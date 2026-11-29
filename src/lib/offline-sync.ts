@@ -5,6 +5,12 @@ import type { AppState, Ingredient, User } from '#lib/types.ts';
 export { isKitchenState, isKitchenStateShape };
 
 export type SyncConflict = { path: string; local: unknown; remote: unknown };
+export type FoldedJournalRef = {
+	writerId: string;
+	writeId?: string;
+	updatedAt: number;
+	createdAt?: number;
+};
 export type PendingKitchen = {
 	userId: string;
 	householdId: string;
@@ -18,6 +24,8 @@ export type PendingKitchen = {
 	createdAt?: number;
 	/** Distinguishes a newer write from an acknowledged snapshot in the same writer slot. */
 	writeId?: string;
+	/** Exact ancestor journal versions already folded into this compacted snapshot. */
+	foldedFrom?: FoldedJournalRef[];
 };
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
@@ -166,6 +174,7 @@ function quarantineSlot(
 		for (const existingKey of existingKeys) {
 			if (storage.getItem(existingKey) === boundedRaw) {
 				storage.removeItem(activeKey);
+				validatedSlotCache.get(storage)?.delete(activeKey);
 				return;
 			}
 		}
@@ -196,6 +205,7 @@ function quarantineSlot(
 			storage.removeItem(evictable.shift()!);
 		}
 		storage.removeItem(activeKey);
+		validatedSlotCache.get(storage)?.delete(activeKey);
 	} catch {
 		// Leave the original untouched for manual recovery if storage refuses writes or removals.
 	}
@@ -244,6 +254,18 @@ export function readQuarantinedJournal(
 	return entries;
 }
 
+function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const ref = value as Partial<FoldedJournalRef>;
+	return (
+		typeof ref.writerId === 'string' &&
+		ref.writerId.length > 0 &&
+		Number.isFinite(ref.updatedAt) &&
+		(ref.writeId === undefined || typeof ref.writeId === 'string') &&
+		(ref.createdAt === undefined || Number.isFinite(ref.createdAt))
+	);
+}
+
 function parsePending(value: unknown, user: User): PendingKitchen | null {
 	if (
 		!value ||
@@ -261,7 +283,10 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 		((value as PendingKitchen).createdAt !== undefined &&
 			!Number.isFinite((value as PendingKitchen).createdAt)) ||
 		((value as PendingKitchen).writeId !== undefined &&
-			typeof (value as PendingKitchen).writeId !== 'string')
+			typeof (value as PendingKitchen).writeId !== 'string') ||
+		((value as PendingKitchen).foldedFrom !== undefined &&
+			(!Array.isArray((value as PendingKitchen).foldedFrom) ||
+				!(value as PendingKitchen).foldedFrom!.every(isFoldedJournalRef)))
 	) {
 		return null;
 	}
@@ -379,10 +404,6 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 	};
 }
 
-function isState(value: unknown): value is AppState {
-	return isKitchenState(value);
-}
-
 /** One durable latest snapshot per account and household; never stores credentials. */
 export function writePending(
 	storage: StorageLike,
@@ -394,6 +415,8 @@ export function writePending(
 	storage.setItem(storageKey, raw);
 	if (options?.prevalidated) {
 		rememberValidatedSlot(storage, storageKey, raw, structuredClone(pending));
+	} else {
+		validatedSlotCache.get(storage)?.delete(storageKey);
 	}
 }
 
@@ -409,6 +432,8 @@ export function writePendingJournal(
 	storage.setItem(storageKey, raw);
 	if (options?.prevalidated) {
 		rememberValidatedSlot(storage, storageKey, raw, structuredClone(pending));
+	} else {
+		validatedSlotCache.get(storage)?.delete(storageKey);
 	}
 }
 
@@ -419,8 +444,8 @@ function sameJournalVersion(current: PendingKitchen, expected: PendingKitchen): 
 		current.updatedAt === expected.updatedAt &&
 		current.createdAt === expected.createdAt &&
 		current.etag === expected.etag &&
-		equal(current.base, expected.base) &&
-		equal(current.local, expected.local)
+		jsonEqual(current.base, expected.base) &&
+		jsonEqual(current.local, expected.local)
 	);
 }
 
@@ -430,22 +455,32 @@ export function clearPendingJournalRecords(
 	user: User,
 	records: PendingJournalRecord[]
 ): void {
+	let firstError: unknown = null;
+	let hasError = false;
 	for (const record of records) {
 		for (const captured of record.keys) {
-			const raw = storage.getItem(captured.key);
-			if (raw === null) continue;
-			let current: PendingKitchen | null = null;
 			try {
-				current = parsePendingSlot(storage, captured.key, raw, user);
-			} catch {
-				current = null;
-			}
-			if (current && sameJournalVersion(current, captured.pending)) {
-				storage.removeItem(captured.key);
-				validatedSlotCache.get(storage)?.delete(captured.key);
+				const raw = storage.getItem(captured.key);
+				if (raw === null) continue;
+				let current: PendingKitchen | null = null;
+				try {
+					current = parsePendingSlot(storage, captured.key, raw, user);
+				} catch {
+					current = null;
+				}
+				if (current && sameJournalVersion(current, captured.pending)) {
+					storage.removeItem(captured.key);
+					validatedSlotCache.get(storage)?.delete(captured.key);
+				}
+			} catch (error) {
+				if (!hasError) {
+					hasError = true;
+					firstError = error;
+				}
 			}
 		}
 	}
+	if (hasError) throw firstError;
 }
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -455,71 +490,104 @@ function isOmittedPropertyValue(value: unknown): boolean {
 	return value === undefined || typeof value === 'function' || typeof value === 'symbol';
 }
 
-function normalizeArrayItem(value: unknown): unknown {
-	if (isOmittedPropertyValue(value)) return null;
-	if (typeof value === 'number' && !Number.isFinite(value)) return null;
-	return value;
-}
-
-/**
- * Structural equality matching `JSON.stringify(a) === JSON.stringify(b)` without allocating
- * serialized buffers across untouched recipes and pantry collections.
- */
-function equal(a: unknown, b: unknown): boolean {
+export function jsonEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (a && typeof a === 'object' && typeof (a as { toJSON?: unknown }).toJSON === 'function') {
+		a = (a as { toJSON: () => unknown }).toJSON();
+	}
+	if (b && typeof b === 'object' && typeof (b as { toJSON?: unknown }).toJSON === 'function') {
+		b = (b as { toJSON: () => unknown }).toJSON();
+	}
 	if (a === b) return true;
 	if (typeof a === 'number' && !Number.isFinite(a)) a = null;
 	if (typeof b === 'number' && !Number.isFinite(b)) b = null;
 	if (a === b) return true;
-	if (a === null || b === null || typeof a !== typeof b) return false;
-	if (typeof a !== 'object') return false;
+	if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
 	if (Array.isArray(a) || Array.isArray(b)) {
 		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-		for (let index = 0; index < a.length; index += 1) {
-			if (!equal(normalizeArrayItem(a[index]), normalizeArrayItem(b[index]))) return false;
+		for (let i = 0; i < a.length; i += 1) {
+			const av = isOmittedPropertyValue(a[i]) ? null : a[i];
+			const bv = isOmittedPropertyValue(b[i]) ? null : b[i];
+			if (!jsonEqual(av, bv)) return false;
 		}
 		return true;
 	}
-	const objA = a as Record<string, unknown>;
-	const objB = b as Record<string, unknown>;
-	if (typeof objA.toJSON === 'function' || typeof objB.toJSON === 'function') {
-		return JSON.stringify(a) === JSON.stringify(b);
+	const aObj = a as Record<string, unknown>;
+	const bObj = b as Record<string, unknown>;
+	const aKeys = Object.keys(aObj);
+	const bKeys = Object.keys(bObj);
+	let aDefined = 0;
+	for (let i = 0; i < aKeys.length; i += 1) {
+		const k = aKeys[i];
+		const av = aObj[k];
+		if (isOmittedPropertyValue(av)) continue;
+		aDefined += 1;
+		if (!Object.hasOwn(bObj, k)) return false;
+		const bv = bObj[k];
+		if (isOmittedPropertyValue(bv) || !jsonEqual(av, bv)) return false;
 	}
-	const keysA = Object.keys(objA);
-	const keysB = Object.keys(objB);
-	let i = 0;
-	let j = 0;
-	while (true) {
-		let valA: unknown;
-		while (i < keysA.length) {
-			valA = objA[keysA[i]];
-			if (!isOmittedPropertyValue(valA)) break;
-			i += 1;
-		}
-		let valB: unknown;
-		while (j < keysB.length) {
-			valB = objB[keysB[j]];
-			if (!isOmittedPropertyValue(valB)) break;
-			j += 1;
-		}
-		if (i >= keysA.length || j >= keysB.length) {
-			return i >= keysA.length && j >= keysB.length;
-		}
-		if (keysA[i] !== keysB[j]) return false;
-		if (
-			!equal(
-				typeof valA === 'number' && !Number.isFinite(valA) ? null : valA,
-				typeof valB === 'number' && !Number.isFinite(valB) ? null : valB
-			)
-		) {
-			return false;
-		}
-		i += 1;
-		j += 1;
+	let bDefined = 0;
+	for (let i = 0; i < bKeys.length; i += 1) {
+		if (!isOmittedPropertyValue(bObj[bKeys[i]])) bDefined += 1;
 	}
+	return aDefined === bDefined;
 }
 
-export function equalKitchenStates(a: unknown, b: unknown): boolean {
-	return equal(a, b);
+export const equalKitchenStates = jsonEqual;
+const equal = jsonEqual;
+
+function isIdRecord(item: unknown): item is Record<string, unknown> & { id: string } {
+	return object(item) && typeof item.id === 'string';
+}
+
+function indexedById(items: unknown[]): Map<string, Record<string, unknown>> | null {
+	if (!items.every(isIdRecord)) return null;
+	if (new Set(items.map((item) => item.id)).size !== items.length) return null;
+	return new Map(items.map((item) => [item.id, item]));
+}
+
+function includesDeltaNode(old: unknown, mine: unknown, candidate: unknown): boolean {
+	if (equal(mine, old)) return true;
+	if (equal(mine, candidate)) return true;
+	if (mine === undefined || candidate === undefined) return false;
+	if (object(mine) && object(candidate) && (old === undefined || object(old))) {
+		for (const name of new Set([
+			...Object.keys(old || {}),
+			...Object.keys(mine),
+			...Object.keys(candidate)
+		])) {
+			if (
+				!includesDeltaNode(
+					(old as Record<string, unknown> | undefined)?.[name],
+					mine[name],
+					candidate[name]
+				)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) {
+		const before = indexedById(old);
+		const left = indexedById(mine);
+		const right = indexedById(candidate);
+		if (before && left && right) {
+			for (const id of new Set([...before.keys(), ...left.keys()])) {
+				if (!includesDeltaNode(before.get(id), left.get(id), right.get(id))) return false;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * True when `target` already incorporates every change between `base` and `local`, ignoring
+ * independent edits or items on untouched fields and peer collections.
+ */
+export function causallyIncludesDelta(base: AppState, local: AppState, target: AppState): boolean {
+	return includesDeltaNode(base, local, target);
 }
 
 function isStandardPantryItem(value: unknown): value is Ingredient {
@@ -705,6 +773,42 @@ function segmentsStartWith(prefix: PathSegment[], full: PathSegment[]): boolean 
 	});
 }
 
+function reconcileOrphanedMeals(
+	state: AppState,
+	localBranch: AppState,
+	remoteBranch: AppState,
+	conflicts: DetailedConflict[],
+	prefer?: 'local' | 'remote'
+): void {
+	// Deleting a recipe while someone plans it must never create an orphaned meal.
+	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	for (const meal of state.meals.filter((meal) => !recipeIds.has(meal.recipeId))) {
+		conflicts.push({
+			path: `kitchen.meals[${meal.id}].recipeId`,
+			local: describeMealRecipe(localBranch, meal.id, meal.recipeId),
+			remote: describeMealRecipe(remoteBranch, meal.id, meal.recipeId),
+			segments: [
+				{ kind: 'prop', key: 'meals' },
+				{ kind: 'id', id: meal.id },
+				{ kind: 'prop', key: 'recipeId' }
+			],
+			orphanedMeal: { mealId: meal.id, recipeId: meal.recipeId }
+		});
+		// Keep the complete proposed meal available for review and backup until a choice is made.
+		const candidates = prefer
+			? (prefer === 'local' ? localBranch : remoteBranch).recipes
+			: [...localBranch.recipes, ...remoteBranch.recipes];
+		const recipe = candidates.find((item) => item.id === meal.recipeId);
+		if (recipe) {
+			if (!recipeIds.has(recipe.id)) {
+				state.recipes.push(structuredClone(recipe));
+			}
+			recipeIds.add(recipe.id);
+		}
+	}
+	state.meals = state.meals.filter((meal) => recipeIds.has(meal.recipeId));
+}
+
 function mergeKitchenStatesDetailed(
 	base: AppState,
 	local: AppState,
@@ -853,33 +957,7 @@ function mergeKitchenStatesDetailed(
 		return conflict(path, segments, mine, theirs);
 	};
 	const state = structuredClone(merge(base, local, remote, 'kitchen', [])) as AppState;
-	// Deleting a recipe while someone plans it must never create an orphaned meal.
-	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
-	for (const meal of state.meals.filter((meal) => !recipeIds.has(meal.recipeId))) {
-		conflicts.push({
-			path: `kitchen.meals[${meal.id}].recipeId`,
-			local: describeMealRecipe(local, meal.id, meal.recipeId),
-			remote: describeMealRecipe(remote, meal.id, meal.recipeId),
-			segments: [
-				{ kind: 'prop', key: 'meals' },
-				{ kind: 'id', id: meal.id },
-				{ kind: 'prop', key: 'recipeId' }
-			],
-			orphanedMeal: { mealId: meal.id, recipeId: meal.recipeId }
-		});
-		{
-			// Keep the complete proposed meal available for review and backup until a choice is made.
-			const candidates = prefer
-				? (prefer === 'local' ? local : remote).recipes
-				: [...local.recipes, ...remote.recipes];
-			const recipe = candidates.find((recipe) => recipe.id === meal.recipeId);
-			if (recipe) {
-				state.recipes.push(structuredClone(recipe));
-				recipeIds.add(recipe.id);
-			}
-		}
-	}
-	state.meals = state.meals.filter((meal) => recipeIds.has(meal.recipeId));
+	reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
 	return { state, conflicts };
 }
 
@@ -929,6 +1007,116 @@ function assertSameSyncIdentity(
 	}
 }
 
+function matchesFoldedRef(record: PendingJournalRecord, ref: FoldedJournalRef): boolean {
+	if (record.writerId !== ref.writerId) return false;
+	if (ref.writeId !== undefined || record.pending.writeId !== undefined) {
+		return Boolean(ref.writeId && record.pending.writeId && ref.writeId === record.pending.writeId);
+	}
+	return record.pending.updatedAt === ref.updatedAt && record.pending.createdAt === ref.createdAt;
+}
+
+/**
+ * True when `target` is listed in `foldedFrom` of at least one surviving unfolded journal record
+ * (directly or transitively through intermediate compacted records).
+ */
+export function isRecordFoldedInto(
+	target: PendingJournalRecord,
+	records: PendingJournalRecord[]
+): boolean {
+	const candidates = records.filter(
+		(record) =>
+			!(record.writerId === target.writerId && sameJournalVersion(record.pending, target.pending))
+	);
+	if (!candidates.length) return false;
+	const unfolded = filterUnfoldedJournalRecords(candidates);
+	const visited = new Set<PendingJournalRecord>(unfolded);
+	const queue = [...unfolded];
+	while (queue.length) {
+		const current = queue.shift()!;
+		for (const ref of current.pending.foldedFrom ?? []) {
+			if (matchesFoldedRef(target, ref)) return true;
+			for (const intermediate of candidates) {
+				if (!visited.has(intermediate) && matchesFoldedRef(intermediate, ref)) {
+					visited.add(intermediate);
+					queue.push(intermediate);
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Omit exact ancestor journal versions that were already folded into a surviving compacted entry,
+ * so a partial retirement failure (`removeItem` error) never replays or conflicts against itself.
+ */
+export function filterUnfoldedJournalRecords(
+	records: PendingJournalRecord[]
+): PendingJournalRecord[] {
+	if (records.length <= 1) return records;
+	let anyHasFoldedFrom = false;
+	for (let i = 0; i < records.length; i += 1) {
+		if (records[i].pending.foldedFrom?.length) {
+			anyHasFoldedFrom = true;
+			break;
+		}
+	}
+	if (!anyHasFoldedFrom) return records;
+
+	const byRecency = [...records].sort(
+		(a, b) =>
+			b.pending.updatedAt - a.pending.updatedAt ||
+			(b.pending.createdAt ?? b.pending.updatedAt) - (a.pending.createdAt ?? a.pending.updatedAt) ||
+			b.writerId.localeCompare(a.writerId)
+	);
+	const foldsMap = new Map<PendingJournalRecord, Set<PendingJournalRecord>>(
+		byRecency.map((record) => [record, new Set()])
+	);
+	let hasAnyFoldEdge = false;
+	for (const compactor of byRecency) {
+		for (const ref of compactor.pending.foldedFrom ?? []) {
+			for (const candidate of byRecency) {
+				if (candidate === compactor) continue;
+				if (matchesFoldedRef(candidate, ref)) {
+					foldsMap.get(compactor)!.add(candidate);
+					hasAnyFoldEdge = true;
+				}
+			}
+		}
+	}
+	if (!hasAnyFoldEdge) return records;
+	for (let i = 0; i < byRecency.length; i += 1) {
+		for (let j = i + 1; j < byRecency.length; j += 1) {
+			const newer = byRecency[i];
+			const older = byRecency[j];
+			if (foldsMap.get(newer)!.has(older) && foldsMap.get(older)!.has(newer)) {
+				foldsMap.get(older)!.delete(newer);
+			}
+		}
+	}
+	const surviving = new Set<PendingJournalRecord>();
+	const folded = new Set<PendingJournalRecord>();
+	const settled = () => surviving.size + folded.size >= byRecency.length;
+	while (!settled()) {
+		const remaining = byRecency.filter((record) => !surviving.has(record) && !folded.has(record));
+		const root =
+			remaining.find((candidate) =>
+				remaining.every((other) => other === candidate || !foldsMap.get(other)!.has(candidate))
+			) || remaining[0];
+		surviving.add(root);
+		const queue = [...foldsMap.get(root)!];
+		while (queue.length) {
+			const target = queue.shift()!;
+			if (surviving.has(target) || folded.has(target)) continue;
+			folded.add(target);
+			for (const nested of foldsMap.get(target)!) {
+				if (!surviving.has(nested) && !folded.has(nested)) queue.push(nested);
+			}
+		}
+	}
+	return records.filter((record) => !folded.has(record));
+}
+
 type CollectionKey = 'pantry' | 'recipes' | 'meals' | 'shopping';
 const COLLECTION_KEYS: readonly CollectionKey[] = ['pantry', 'recipes', 'meals', 'shopping'];
 const APP_STATE_KEY_SET = new Set(['pantry', 'recipes', 'meals', 'shopping', 'preferences']);
@@ -955,7 +1143,14 @@ type IndexedWriter = {
 	changedPrefKeys: Set<string>;
 	baseDiffPrefKeys: Set<string>;
 	hasChanges: boolean;
-	baseHasOrphanedMeal: boolean;
+};
+
+type IndexedJournal = {
+	refState: AppState;
+	refById: Record<CollectionKey, Map<string, Record<string, unknown>>>;
+	refIds: Record<CollectionKey, string[]>;
+	writers: IndexedWriter[];
+	byWriterId: Map<string, IndexedWriter>;
 };
 
 function sameIdList(a: string[], b: string[]): boolean {
@@ -1017,12 +1212,7 @@ function buildCollectionView(
 	};
 }
 
-function indexJournalWriters(stableOrder: PendingJournalRecord[]): {
-	refState: AppState;
-	refById: Record<CollectionKey, Map<string, Record<string, unknown>>>;
-	refIds: Record<CollectionKey, string[]>;
-	writers: IndexedWriter[];
-} | null {
+function indexJournalWriters(stableOrder: PendingJournalRecord[]): IndexedJournal | null {
 	for (const entry of stableOrder) {
 		if (!isIndexableAppState(entry.pending.base) || !isIndexableAppState(entry.pending.local)) {
 			return null;
@@ -1045,6 +1235,7 @@ function indexJournalWriters(stableOrder: PendingJournalRecord[]): {
 		refIds[col] = ids;
 	}
 
+	const byWriterId = new Map<string, IndexedWriter>();
 	const writers: IndexedWriter[] = stableOrder.map((record) => {
 		const baseState = record.pending.base;
 		const localState = record.pending.local;
@@ -1099,11 +1290,7 @@ function indexJournalWriters(stableOrder: PendingJournalRecord[]): {
 		}
 
 		const hasChanges = prefsChanged || COLLECTION_KEYS.some((col) => collectionChanged[col]);
-		const baseHasOrphanedMeal = baseState.meals.some(
-			(meal) => !baseView.recipes.byId.has(meal.recipeId)
-		);
-
-		return {
+		const indexedWriter: IndexedWriter = {
 			record,
 			writerId: record.writerId,
 			baseView,
@@ -1117,12 +1304,13 @@ function indexJournalWriters(stableOrder: PendingJournalRecord[]): {
 			localPrefsMatchesRef,
 			changedPrefKeys,
 			baseDiffPrefKeys,
-			hasChanges,
-			baseHasOrphanedMeal
+			hasChanges
 		};
+		byWriterId.set(record.writerId, indexedWriter);
+		return indexedWriter;
 	});
 
-	return { refState, refById, refIds, writers };
+	return { refState, refById, refIds, writers, byWriterId };
 }
 
 function sameCollectionView(a: IndexedCollectionView, b: IndexedCollectionView): boolean {
@@ -1159,141 +1347,103 @@ function sameIndexedSnapshot(
 	return true;
 }
 
-function mergeNodeCleanlyMatchesTarget(
-	old: unknown,
-	mine: unknown,
-	theirs: unknown,
-	isPantryItem: boolean,
-	isPantryQuantity: boolean,
-	snapshotsDiffer: boolean
-): boolean {
+function walkCausalLeafRelation(
+	a0: unknown,
+	a1: unknown,
+	d0: unknown,
+	d1: unknown,
+	acc: {
+		hasNonDeletionMutation: boolean;
+		sharesMutatedLeaf: boolean;
+		ancestorHoldsDependentPostImage: boolean;
+	}
+): void {
+	const aChanged = !equal(a0, a1);
+	const dChanged = !equal(d0, d1);
+	if (!aChanged && !dChanged) return;
 	if (
-		isPantryQuantity &&
-		snapshotsDiffer &&
-		typeof old === 'number' &&
-		typeof mine === 'number' &&
-		typeof theirs === 'number' &&
-		!equal(mine, old) &&
-		!equal(theirs, old) &&
-		equal(mine, theirs)
+		(a0 === undefined || Array.isArray(a0)) &&
+		(a1 === undefined || Array.isArray(a1)) &&
+		(d0 === undefined || Array.isArray(d0)) &&
+		(d1 === undefined || Array.isArray(d1))
 	) {
-		return false;
+		const mA0 = indexedById(a0 || []);
+		const mA1 = indexedById(a1 || []);
+		const mD0 = indexedById(d0 || []);
+		const mD1 = indexedById(d1 || []);
+		if (mA0 && mA1 && mD0 && mD1) {
+			for (const id of new Set([...mA0.keys(), ...mA1.keys(), ...mD0.keys(), ...mD1.keys()])) {
+				walkCausalLeafRelation(mA0.get(id), mA1.get(id), mD0.get(id), mD1.get(id), acc);
+			}
+			return;
+		}
 	}
-	const descendIntoEqualPantryItem =
-		isPantryItem &&
-		snapshotsDiffer &&
-		equal(mine, theirs) &&
-		hasEqualConcurrentPantryItemQuantityEdit(old, mine, theirs);
-	if (descendIntoEqualPantryItem) return false;
-	if (equal(mine, theirs)) return true;
-	if (equal(mine, old)) return true;
-	if (equal(theirs, old)) return false;
-	if (mine === undefined || theirs === undefined) return false;
-	if (object(mine) && object(theirs) && (old === undefined || object(old))) {
-		const merged: Record<string, unknown> = {};
+	if (
+		(a0 === undefined || object(a0)) &&
+		(a1 === undefined || object(a1)) &&
+		(d0 === undefined || object(d0)) &&
+		(d1 === undefined || object(d1))
+	) {
+		// Whole-entity creation or deletion (e.g. adding or removing an id-keyed item).
+		if (a0 === undefined || a1 === undefined || d0 === undefined || d1 === undefined) {
+			if (aChanged && a1 !== undefined) acc.hasNonDeletionMutation = true;
+			if (aChanged && dChanged) acc.sharesMutatedLeaf = true;
+			if (!aChanged && dChanged && d1 !== undefined && equal(a0, d1)) {
+				acc.ancestorHoldsDependentPostImage = true;
+			}
+			return;
+		}
 		for (const name of new Set([
-			...Object.keys(old || {}),
-			...Object.keys(mine),
-			...Object.keys(theirs)
+			...Object.keys(a0),
+			...Object.keys(a1),
+			...Object.keys(d0),
+			...Object.keys(d1)
 		])) {
-			const childOld = (old as Record<string, unknown> | undefined)?.[name];
-			const childMine = mine[name];
-			const childTheirs = theirs[name];
-			if (
-				!mergeNodeCleanlyMatchesTarget(
-					childOld,
-					childMine,
-					childTheirs,
-					false,
-					isPantryItem && name === 'quantity',
-					snapshotsDiffer
-				)
-			) {
-				return false;
-			}
-			if (childTheirs !== undefined) merged[name] = childTheirs;
+			walkCausalLeafRelation(a0[name], a1[name], d0[name], d1[name], acc);
 		}
-		return equal(merged, theirs);
+		return;
 	}
-	if (Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) {
-		const arrays = [old, mine, theirs];
-		if (
-			arrays.every((items) => items.every((item) => object(item) && typeof item.id === 'string')) &&
-			arrays.every((items) => new Set(items.map((item) => item.id)).size === items.length)
-		) {
-			const [before, left, right] = arrays.map(
-				(items) => new Map(items.map((item) => [item.id as string, item]))
-			);
-			const result: unknown[] = [];
-			for (const id of new Set([...right.keys(), ...left.keys(), ...before.keys()])) {
-				const bVal = before.get(id);
-				const lVal = left.get(id);
-				const rVal = right.get(id);
-				if (!mergeNodeCleanlyMatchesTarget(bVal, lVal, rVal, false, false, snapshotsDiffer)) {
-					return false;
-				}
-				if (rVal !== undefined) result.push(rVal);
-			}
-			return equal(result, theirs);
-		}
+	if (aChanged && a1 !== undefined) acc.hasNonDeletionMutation = true;
+	if (aChanged && dChanged) acc.sharesMutatedLeaf = true;
+	if (!aChanged && dChanged && d1 !== undefined && equal(a0, d1)) {
+		acc.ancestorHoldsDependentPostImage = true;
 	}
-	return false;
 }
 
-function doesDependentIncludeAncestor(ancestor: IndexedWriter, dependent: IndexedWriter): boolean {
-	if (!ancestor.hasChanges || dependent.baseHasOrphanedMeal) return false;
-	const snapshotsDiffer = !sameIndexedSnapshot(ancestor, 'local', dependent, 'base');
-	if (!snapshotsDiffer) return true;
+function analyzeCausalRelation(
+	ancestorBase: AppState,
+	ancestorLocal: AppState,
+	dependentBase: AppState,
+	dependentLocal: AppState
+) {
+	const acc = {
+		hasNonDeletionMutation: false,
+		sharesMutatedLeaf: false,
+		ancestorHoldsDependentPostImage: false
+	};
+	walkCausalLeafRelation(ancestorBase, ancestorLocal, dependentBase, dependentLocal, acc);
+	return acc;
+}
 
-	if (ancestor.prefsChanged) {
+function indexedCausallyIncludesDelta(ancestor: IndexedWriter, dependent: IndexedWriter): boolean {
+	for (const prefKey of ancestor.changedPrefKeys) {
 		if (
-			!mergeNodeCleanlyMatchesTarget(
-				ancestor.basePrefs,
-				ancestor.localPrefs,
-				dependent.basePrefs,
-				false,
-				false,
-				true
+			!includesDeltaNode(
+				ancestor.basePrefs[prefKey],
+				ancestor.localPrefs[prefKey],
+				dependent.basePrefs[prefKey]
 			)
 		) {
 			return false;
 		}
 	}
-
 	for (const col of COLLECTION_KEYS) {
-		if (!ancestor.collectionChanged[col]) continue;
-		const ancBase = ancestor.baseView[col];
-		const ancLocal = ancestor.localView[col];
-		const depBase = dependent.baseView[col];
-
-		if (sameCollectionView(ancLocal, depBase)) {
-			if (col === 'pantry') {
-				for (const id of ancestor.changedIds.pantry) {
-					if (
-						hasEqualConcurrentPantryItemQuantityEdit(
-							ancBase.byId.get(id),
-							ancLocal.byId.get(id),
-							depBase.byId.get(id)
-						)
-					) {
-						return false;
-					}
-				}
-			}
-			continue;
-		}
-		if (sameCollectionView(depBase, ancBase)) {
-			return false;
-		}
 		for (const id of ancestor.changedIds[col]) {
 			if (
-				!mergeNodeCleanlyMatchesTarget(
-					ancBase.byId.get(id),
-					ancLocal.byId.get(id),
-					depBase.byId.get(id),
-					col === 'pantry',
-					false,
-					true
+				!includesDeltaNode(
+					ancestor.baseView[col].byId.get(id),
+					ancestor.localView[col].byId.get(id),
+					dependent.baseView[col].byId.get(id)
 				)
 			) {
 				return false;
@@ -1303,197 +1453,239 @@ function doesDependentIncludeAncestor(ancestor: IndexedWriter, dependent: Indexe
 	return true;
 }
 
-function sameFullCollectionOrderAndTouched(
-	idsA: string[],
-	touchedMapA: Map<string, Record<string, unknown>>,
-	idsB: string[],
-	touchedMapB: Map<string, Record<string, unknown>>,
-	touchedIds: Set<string>
-): boolean {
-	if (!sameIdList(idsA, idsB)) return false;
-	for (const id of touchedIds) {
-		if (!equal(touchedMapA.get(id), touchedMapB.get(id))) return false;
+function indexedAnalyzeCausalRelation(ancestor: IndexedWriter, dependent: IndexedWriter) {
+	const acc = {
+		hasNonDeletionMutation: false,
+		sharesMutatedLeaf: false,
+		ancestorHoldsDependentPostImage: false
+	};
+	if (ancestor.changedPrefKeys.size > 0 || dependent.changedPrefKeys.size > 0) {
+		for (const prefKey of new Set([...ancestor.changedPrefKeys, ...dependent.changedPrefKeys])) {
+			walkCausalLeafRelation(
+				ancestor.basePrefs[prefKey],
+				ancestor.localPrefs[prefKey],
+				dependent.basePrefs[prefKey],
+				dependent.localPrefs[prefKey],
+				acc
+			);
+		}
 	}
-	return true;
+	for (const col of COLLECTION_KEYS) {
+		if (ancestor.changedIds[col].size === 0 && dependent.changedIds[col].size === 0) continue;
+		for (const id of new Set([...ancestor.changedIds[col], ...dependent.changedIds[col]])) {
+			walkCausalLeafRelation(
+				ancestor.baseView[col].byId.get(id),
+				ancestor.localView[col].byId.get(id),
+				dependent.baseView[col].byId.get(id),
+				dependent.localView[col].byId.get(id),
+				acc
+			);
+		}
+	}
+	return acc;
 }
 
-function mergeCollectionIdOrder(
-	col: CollectionKey,
-	oldIds: string[],
-	oldTouchedMap: Map<string, Record<string, unknown>>,
-	mineIds: string[],
-	mineTouchedMap: Map<string, Record<string, unknown>>,
-	theirsIds: string[],
-	theirsTouchedMap: Map<string, Record<string, unknown>>,
-	touchedIds: Set<string>,
-	miniResultItems: Array<Record<string, unknown>>,
-	miniConflicts: DetailedConflict[]
-): { ids: string[]; touchedMap: Map<string, Record<string, unknown>> } {
-	const nextTouchedMap = new Map<string, Record<string, unknown>>();
-	for (const item of miniResultItems) {
-		nextTouchedMap.set(item.id as string, item);
-	}
-	if (
-		sameFullCollectionOrderAndTouched(
-			mineIds,
-			mineTouchedMap,
-			theirsIds,
-			theirsTouchedMap,
-			touchedIds
-		)
-	) {
-		return { ids: mineIds, touchedMap: nextTouchedMap };
-	}
-	const reappendedOrphanRecipeIds = new Set<string>();
-	if (col === 'recipes' && miniConflicts.length) {
-		for (const conflictItem of miniConflicts) {
-			const orphanId = conflictItem.orphanedMeal?.recipeId;
-			if (orphanId && nextTouchedMap.has(orphanId)) {
-				reappendedOrphanRecipeIds.add(orphanId);
-			}
-		}
-	}
-	let candidateOrder: string[];
-	if (
-		sameFullCollectionOrderAndTouched(mineIds, mineTouchedMap, oldIds, oldTouchedMap, touchedIds)
-	) {
-		candidateOrder = theirsIds;
-	} else if (
-		sameFullCollectionOrderAndTouched(
-			theirsIds,
-			theirsTouchedMap,
-			oldIds,
-			oldTouchedMap,
-			touchedIds
-		)
-	) {
-		candidateOrder = mineIds;
-	} else {
-		candidateOrder = [...new Set([...theirsIds, ...mineIds, ...oldIds])];
-	}
-	const resultIds: string[] = [];
-	for (const id of candidateOrder) {
-		if (!touchedIds.has(id)) {
-			resultIds.push(id);
-		} else if (nextTouchedMap.has(id) && !reappendedOrphanRecipeIds.has(id)) {
-			resultIds.push(id);
-		}
-	}
-	if (reappendedOrphanRecipeIds.size > 0) {
-		for (const item of miniResultItems) {
-			const id = item.id as string;
-			if (reappendedOrphanRecipeIds.has(id)) resultIds.push(id);
-		}
-	}
-	return { ids: resultIds, touchedMap: nextTouchedMap };
-}
-
-/** Apply independent writer snapshots in creation order while retaining conflicts between them. */
-export function mergePendingKitchenJournal(
-	records: PendingJournalRecord[],
-	remote: AppState,
-	prefer?: 'local' | 'remote'
-): { state: AppState; conflicts: SyncConflict[] } {
-	if (!records.length) return { state: structuredClone(remote), conflicts: [] };
-	if (records.length === 1) {
-		return mergeKitchenStates(records[0].pending.base, records[0].pending.local, remote, prefer);
-	}
-	const stableOrder = [...records].sort(
-		(a, b) =>
-			(a.pending.createdAt ?? a.pending.updatedAt) - (b.pending.createdAt ?? b.pending.updatedAt) ||
-			a.writerId.localeCompare(b.writerId)
-	);
-
-	const indexed = indexJournalWriters(stableOrder);
+function orderPendingJournalRecordsInternal(
+	stableOrder: PendingJournalRecord[],
+	preIndexed?: IndexedJournal | null
+): PendingJournalRecord[] {
+	if (stableOrder.length <= 1) return stableOrder;
+	const createdAtOf = (record: PendingJournalRecord): number =>
+		record.pending.createdAt ?? record.pending.updatedAt;
 	const dependencies = new Map(stableOrder.map((record) => [record.writerId, new Set<string>()]));
-
-	if (indexed) {
-		// Inverted index of keys where a writer's `base` differs from `refState` so independent
-		// concurrent tabs sharing the same baseline perform zero pair probes.
-		const byBaseDiffKey = new Map<string, IndexedWriter[]>();
-		const nonExactBaseOrderWriters = new Set<IndexedWriter>();
-		const pushDiffWriter = (diffKey: string, writer: IndexedWriter) => {
-			let list = byBaseDiffKey.get(diffKey);
-			if (!list) {
-				list = [];
-				byBaseDiffKey.set(diffKey, list);
-			}
-			list.push(writer);
-		};
-		for (const writer of indexed.writers) {
-			if (writer.baseHasOrphanedMeal) continue;
-			for (const col of COLLECTION_KEYS) {
-				for (const id of writer.baseView[col].diffFromRef) {
-					pushDiffWriter(`c:${col}:${id}`, writer);
-				}
-				if (!writer.baseView[col].matchesRefExact && writer.baseView[col].diffFromRef.size === 0) {
-					nonExactBaseOrderWriters.add(writer);
-				}
-			}
-			for (const prefKey of writer.baseDiffPrefKeys) {
-				pushDiffWriter(`p:${prefKey}`, writer);
-			}
-			if (!writer.basePrefsMatchesRef && writer.baseDiffPrefKeys.size === 0) {
-				nonExactBaseOrderWriters.add(writer);
-			}
+	const dependsOn = (targetId: string, candidateAncestorId: string): boolean => {
+		const visited = new Set<string>();
+		const stack = [targetId];
+		while (stack.length) {
+			const current = stack.pop()!;
+			if (current === candidateAncestorId) return true;
+			if (visited.has(current)) continue;
+			visited.add(current);
+			for (const prev of dependencies.get(current) || []) stack.push(prev);
 		}
+		return false;
+	};
+	const addDependency = (ancestorId: string, dependentId: string): void => {
+		if (ancestorId === dependentId || dependsOn(ancestorId, dependentId)) return;
+		dependencies.get(dependentId)?.add(ancestorId);
+	};
 
-		for (const ancestor of indexed.writers) {
-			if (!ancestor.hasChanges) continue;
-			// Pick a distinguishing edit where ancestor.local differs from refState while ancestor.base
-			// matched refState; any dependent writer MUST carry that diff in dependent.base.
-			let witnessCandidates: Iterable<IndexedWriter> | null = null;
-			for (const col of COLLECTION_KEYS) {
-				for (const id of ancestor.changedIds[col]) {
-					if (!ancestor.baseView[col].diffFromRef.has(id)) {
-						witnessCandidates = byBaseDiffKey.get(`c:${col}:${id}`) ?? [];
-						break;
-					}
-				}
-				if (witnessCandidates !== null) break;
-			}
-			if (witnessCandidates === null && ancestor.prefsChanged) {
-				for (const prefKey of ancestor.changedPrefKeys) {
-					if (!ancestor.baseDiffPrefKeys.has(prefKey)) {
-						witnessCandidates = byBaseDiffKey.get(`p:${prefKey}`) ?? [];
-						break;
-					}
-				}
-			}
-			if (
-				witnessCandidates === null &&
-				!ancestor.prefsChanged &&
-				COLLECTION_KEYS.every((col) => ancestor.changedIds[col].size === 0)
-			) {
-				// Pure collection reorder from refState: only writers with non-ref base order can match.
-				const allBasesMatchRef = COLLECTION_KEYS.every(
-					(col) => !ancestor.collectionChanged[col] || ancestor.baseView[col].matchesRefExact
-				);
-				if (allBasesMatchRef) witnessCandidates = nonExactBaseOrderWriters;
-			}
-			const candidates = witnessCandidates ?? indexed.writers;
-			for (const dependent of candidates) {
-				if (ancestor === dependent) continue;
-				if (doesDependentIncludeAncestor(ancestor, dependent)) {
-					dependencies.get(dependent.writerId)?.add(ancestor.writerId);
-				}
-			}
-		}
-	} else {
-		for (const ancestor of stableOrder) {
-			if (equal(ancestor.pending.base, ancestor.pending.local)) continue;
+	// Tier 1: If `ancestor` folded an earlier snapshot of a peer that later woke up and staged a
+	// newer delta, replay `ancestor` before that peer's post-fold continuation.
+	for (const ancestor of stableOrder) {
+		for (const ref of ancestor.pending.foldedFrom ?? []) {
 			for (const dependent of stableOrder) {
-				if (ancestor === dependent) continue;
-				const probe = mergeKitchenStates(
-					ancestor.pending.base,
-					ancestor.pending.local,
-					dependent.pending.base
-				);
-				if (!probe.conflicts.length && equal(probe.state, dependent.pending.base)) {
-					dependencies.get(dependent.writerId)?.add(ancestor.writerId);
+				if (
+					dependent !== ancestor &&
+					dependent.writerId === ref.writerId &&
+					!matchesFoldedRef(dependent, ref) &&
+					dependent.pending.updatedAt >= ref.updatedAt
+				) {
+					addDependency(ancestor.writerId, dependent.writerId);
 				}
 			}
 		}
+	}
+
+	const byTimestamp = new Map<number, PendingJournalRecord[]>();
+	let hasSameTimestampGroup = false;
+	for (const record of stableOrder) {
+		const ts = createdAtOf(record);
+		let group = byTimestamp.get(ts);
+		if (!group) {
+			group = [];
+			byTimestamp.set(ts, group);
+		} else {
+			hasSameTimestampGroup = true;
+		}
+		group.push(record);
+	}
+
+	if (hasSameTimestampGroup) {
+		const indexed = preIndexed !== undefined ? preIndexed : indexJournalWriters(stableOrder);
+		const tier3Edges: Array<[string, string]> = [];
+		const tier4Edges: Array<[string, string]> = [];
+
+		if (indexed) {
+			for (const groupRecords of byTimestamp.values()) {
+				if (groupRecords.length < 2) continue;
+				const groupWriters = groupRecords
+					.map((record) => indexed.byWriterId.get(record.writerId)!)
+					.filter((writer) => writer.hasChanges);
+				if (groupWriters.length < 2) continue;
+
+				const byBaseDiffKey = new Map<string, IndexedWriter[]>();
+				const nonExactBaseOrderWriters: IndexedWriter[] = [];
+				const pushDiffWriter = (diffKey: string, writer: IndexedWriter) => {
+					let list = byBaseDiffKey.get(diffKey);
+					if (!list) {
+						list = [];
+						byBaseDiffKey.set(diffKey, list);
+					}
+					list.push(writer);
+				};
+				for (const writer of groupWriters) {
+					let hasOrderDiffOnly = false;
+					for (const col of COLLECTION_KEYS) {
+						for (const id of writer.baseView[col].diffFromRef) {
+							pushDiffWriter(`c:${col}:${id}`, writer);
+						}
+						if (
+							!writer.baseView[col].matchesRefExact &&
+							writer.baseView[col].diffFromRef.size === 0
+						) {
+							hasOrderDiffOnly = true;
+						}
+					}
+					for (const prefKey of writer.baseDiffPrefKeys) {
+						pushDiffWriter(`p:${prefKey}`, writer);
+					}
+					if (!writer.basePrefsMatchesRef && writer.baseDiffPrefKeys.size === 0) {
+						hasOrderDiffOnly = true;
+					}
+					if (hasOrderDiffOnly) nonExactBaseOrderWriters.push(writer);
+				}
+
+				const findWitnessCandidates = (ancestor: IndexedWriter): IndexedWriter[] => {
+					for (const col of COLLECTION_KEYS) {
+						for (const id of ancestor.changedIds[col]) {
+							if (!ancestor.baseView[col].diffFromRef.has(id)) {
+								return byBaseDiffKey.get(`c:${col}:${id}`) ?? [];
+							}
+						}
+					}
+					if (ancestor.prefsChanged) {
+						for (const prefKey of ancestor.changedPrefKeys) {
+							if (!ancestor.baseDiffPrefKeys.has(prefKey)) {
+								return byBaseDiffKey.get(`p:${prefKey}`) ?? [];
+							}
+						}
+					}
+					if (
+						!ancestor.prefsChanged &&
+						COLLECTION_KEYS.every((col) => ancestor.changedIds[col].size === 0)
+					) {
+						const allBasesMatchRef = COLLECTION_KEYS.every(
+							(col) => !ancestor.collectionChanged[col] || ancestor.baseView[col].matchesRefExact
+						);
+						if (allBasesMatchRef) return nonExactBaseOrderWriters;
+					}
+					return groupWriters;
+				};
+
+				// Tier 2: Same-timestamp exact full-snapshot handoffs (`ancestor.local === dependent.base`).
+				for (const ancestor of groupWriters) {
+					const candidates = findWitnessCandidates(ancestor);
+					for (const dependent of candidates) {
+						if (ancestor === dependent) continue;
+						if (sameIndexedSnapshot(ancestor, 'local', dependent, 'base')) {
+							addDependency(ancestor.writerId, dependent.writerId);
+						}
+					}
+				}
+
+				// Tiers 3 & 4: Same-timestamp causal inclusion when concurrent peers also contributed to
+				// `dependent.base`.
+				for (const ancestor of groupWriters) {
+					const candidates = findWitnessCandidates(ancestor);
+					for (const dependent of candidates) {
+						if (ancestor === dependent) continue;
+						if (!indexedCausallyIncludesDelta(ancestor, dependent)) continue;
+						const relation = indexedAnalyzeCausalRelation(ancestor, dependent);
+						if (relation.ancestorHoldsDependentPostImage) continue;
+						if (relation.hasNonDeletionMutation) {
+							tier3Edges.push([ancestor.writerId, dependent.writerId]);
+						} else if (relation.sharesMutatedLeaf) {
+							tier4Edges.push([ancestor.writerId, dependent.writerId]);
+						}
+					}
+				}
+			}
+		} else {
+			for (const groupRecords of byTimestamp.values()) {
+				if (groupRecords.length < 2) continue;
+				const changedRecords = groupRecords.filter(
+					(record) => !equal(record.pending.base, record.pending.local)
+				);
+				for (const ancestor of changedRecords) {
+					for (const dependent of changedRecords) {
+						if (ancestor === dependent) continue;
+						if (equal(ancestor.pending.local, dependent.pending.base)) {
+							addDependency(ancestor.writerId, dependent.writerId);
+						}
+					}
+				}
+				for (const ancestor of changedRecords) {
+					for (const dependent of changedRecords) {
+						if (ancestor === dependent) continue;
+						if (
+							!causallyIncludesDelta(
+								ancestor.pending.base,
+								ancestor.pending.local,
+								dependent.pending.base
+							)
+						) {
+							continue;
+						}
+						const relation = analyzeCausalRelation(
+							ancestor.pending.base,
+							ancestor.pending.local,
+							dependent.pending.base,
+							dependent.pending.local
+						);
+						if (relation.ancestorHoldsDependentPostImage) continue;
+						if (relation.hasNonDeletionMutation) {
+							tier3Edges.push([ancestor.writerId, dependent.writerId]);
+						} else if (relation.sharesMutatedLeaf) {
+							tier4Edges.push([ancestor.writerId, dependent.writerId]);
+						}
+					}
+				}
+			}
+		}
+
+		for (const [ancestorId, dependentId] of tier3Edges) addDependency(ancestorId, dependentId);
+		for (const [ancestorId, dependentId] of tier4Edges) addDependency(ancestorId, dependentId);
 	}
 
 	const ordered: PendingJournalRecord[] = [];
@@ -1508,14 +1700,198 @@ export function mergePendingKitchenJournal(
 		ordered.push(next);
 		remaining.delete(next.writerId);
 	}
+	return ordered;
+}
 
-	let composedBase: AppState;
-	let composedLocal: AppState;
-	const rawLocalConflicts: DetailedConflict[] = [];
+/** Order journal snapshots by folded lineage, creation timestamp, and same-timestamp causal inclusion. */
+export function orderPendingJournalRecords(
+	records: PendingJournalRecord[]
+): PendingJournalRecord[] {
+	const createdAtOf = (record: PendingJournalRecord): number =>
+		record.pending.createdAt ?? record.pending.updatedAt;
+	const stableOrder = [...records].sort(
+		(a, b) => createdAtOf(a) - createdAtOf(b) || a.writerId.localeCompare(b.writerId)
+	);
+	return orderPendingJournalRecordsInternal(stableOrder);
+}
+
+function composeDeltaPair(
+	firstBase: AppState,
+	firstLocal: AppState,
+	secondBase: AppState,
+	secondLocal: AppState,
+	prefer?: 'local' | 'remote',
+	localsDifferOverride?: boolean
+): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
+	const conflicts: DetailedConflict[] = [];
+	const localsDiffer = localsDifferOverride ?? !equal(firstLocal, secondLocal);
+	const chooseConflict = (
+		path: string,
+		segments: PathSegment[],
+		b1: unknown,
+		l1: unknown,
+		b2: unknown,
+		l2: unknown
+	): { base: unknown; local: unknown } => {
+		conflicts.push({
+			path,
+			local: l2 === undefined ? undefined : structuredClone(l2),
+			remote: l1 === undefined ? undefined : structuredClone(l1),
+			segments
+		});
+		return prefer === 'local'
+			? { base: b1 !== undefined ? b1 : b2, local: l2 }
+			: { base: b1, local: l1 };
+	};
+	const compose = (
+		b1: unknown,
+		l1: unknown,
+		b2: unknown,
+		l2: unknown,
+		path: string,
+		segments: PathSegment[]
+	): { base: unknown; local: unknown } => {
+		if (equal(l2, b2)) return { base: b1, local: l1 };
+		if (equal(l1, b1)) return { base: b2, local: l2 };
+		if (equal(b2, l1)) return { base: b1, local: l2 };
+
+		if (object(l1) && object(l2)) {
+			if (object(b1) && object(b2)) {
+				const nextBase: Record<string, unknown> = {};
+				const nextLocal: Record<string, unknown> = {};
+				for (const name of new Set([
+					...Object.keys(b1),
+					...Object.keys(l1),
+					...Object.keys(b2),
+					...Object.keys(l2)
+				])) {
+					const entry = compose(b1[name], l1[name], b2[name], l2[name], `${path}.${name}`, [
+						...segments,
+						{ kind: 'prop', key: name }
+					]);
+					if (entry.base !== undefined) nextBase[name] = entry.base;
+					if (entry.local !== undefined) nextLocal[name] = entry.local;
+				}
+				return { base: nextBase, local: nextLocal };
+			}
+			if (b1 === undefined && b2 === undefined) {
+				const nextLocal: Record<string, unknown> = {};
+				for (const name of new Set([...Object.keys(l1), ...Object.keys(l2)])) {
+					const entry = compose(undefined, l1[name], undefined, l2[name], `${path}.${name}`, [
+						...segments,
+						{ kind: 'prop', key: name }
+					]);
+					if (entry.local !== undefined) nextLocal[name] = entry.local;
+				}
+				return { base: undefined, local: nextLocal };
+			}
+		}
+
+		if (Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) {
+			const b1Map = indexedById(b1);
+			const l1Map = indexedById(l1);
+			const b2Map = indexedById(b2);
+			const l2Map = indexedById(l2);
+			if (b1Map && l1Map && b2Map && l2Map) {
+				const entries = new Map<string, { base: unknown; local: unknown }>();
+				for (const id of new Set([
+					...l1Map.keys(),
+					...l2Map.keys(),
+					...b1Map.keys(),
+					...b2Map.keys()
+				])) {
+					entries.set(
+						id,
+						compose(b1Map.get(id), l1Map.get(id), b2Map.get(id), l2Map.get(id), `${path}[${id}]`, [
+							...segments,
+							{ kind: 'id', id }
+						])
+					);
+				}
+				const nextBase = [];
+				for (const id of new Set([
+					...b1Map.keys(),
+					...b2Map.keys(),
+					...l1Map.keys(),
+					...l2Map.keys()
+				])) {
+					const value = entries.get(id)?.base;
+					if (value !== undefined) nextBase.push(value);
+				}
+				const nextLocal = [];
+				for (const id of new Set([
+					...l1Map.keys(),
+					...l2Map.keys(),
+					...b1Map.keys(),
+					...b2Map.keys()
+				])) {
+					const value = entries.get(id)?.local;
+					if (value !== undefined) nextLocal.push(value);
+				}
+				return { base: nextBase, local: nextLocal };
+			}
+		}
+
+		const concurrentPantryQuantity =
+			segments.length === 3 &&
+			segments[0].kind === 'prop' &&
+			segments[0].key === 'pantry' &&
+			segments[1].kind === 'id' &&
+			segments[2].kind === 'prop' &&
+			segments[2].key === 'quantity' &&
+			typeof b1 === 'number' &&
+			typeof l1 === 'number' &&
+			typeof b2 === 'number' &&
+			typeof l2 === 'number' &&
+			localsDiffer;
+		if (equal(l1, l2) && !concurrentPantryQuantity) {
+			return { base: b1, local: l1 };
+		}
+		return chooseConflict(path, segments, b1, l1, b2, l2);
+	};
+
+	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
+	const base = structuredClone(composed.base) as AppState;
+	const local = structuredClone(composed.local) as AppState;
+	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
+	return { base, local, conflicts };
+}
+
+function composePendingKitchenJournalDetailed(
+	records: PendingJournalRecord[],
+	prefer?: 'local' | 'remote',
+	options?: { alreadyUnfolded?: boolean; cloneUntouched?: boolean }
+): {
+	ordered: PendingJournalRecord[];
+	base: AppState;
+	local: AppState;
+	conflicts: DetailedConflict[];
+} | null {
+	const unfolded = options?.alreadyUnfolded ? records : filterUnfoldedJournalRecords(records);
+	if (!unfolded.length) return null;
+	const cloneUntouched = options?.cloneUntouched ?? true;
+	if (unfolded.length === 1) {
+		return {
+			ordered: unfolded,
+			base: cloneUntouched ? structuredClone(unfolded[0].pending.base) : unfolded[0].pending.base,
+			local: cloneUntouched
+				? structuredClone(unfolded[0].pending.local)
+				: unfolded[0].pending.local,
+			conflicts: []
+		};
+	}
+
+	const createdAtOf = (record: PendingJournalRecord): number =>
+		record.pending.createdAt ?? record.pending.updatedAt;
+	const stableOrder = [...unfolded].sort(
+		(a, b) => createdAtOf(a) - createdAtOf(b) || a.writerId.localeCompare(b.writerId)
+	);
+	const indexed = indexJournalWriters(stableOrder);
+	const ordered = orderPendingJournalRecordsInternal(stableOrder, indexed);
+	const rawConflicts: DetailedConflict[] = [];
 
 	if (indexed) {
-		const byWriterId = new Map(indexed.writers.map((w) => [w.writerId, w]));
-		const orderedWriters = ordered.map((record) => byWriterId.get(record.writerId)!);
+		const orderedWriters = ordered.map((record) => indexed.byWriterId.get(record.writerId)!);
 		const touchedIds: Record<CollectionKey, Set<string>> = {
 			pantry: new Set(),
 			recipes: new Set(),
@@ -1528,20 +1904,26 @@ export function mergePendingKitchenJournal(
 				for (const id of writer.localView[col].diffFromRef) touchedIds[col].add(id);
 			}
 		}
-		if (touchedIds.recipes.size > 0) {
-			for (const meal of indexed.refState.meals) {
-				if (touchedIds.recipes.has(meal.recipeId)) {
-					touchedIds.meals.add(meal.id);
-				}
+		for (const meal of indexed.refState.meals) {
+			if (!indexed.refById.recipes.has(meal.recipeId) || touchedIds.recipes.has(meal.recipeId)) {
+				touchedIds.meals.add(meal.id);
 			}
 		}
 		if (touchedIds.meals.size > 0) {
 			for (const mealId of touchedIds.meals) {
+				const refMeal = indexed.refById.meals.get(mealId);
+				if (refMeal && typeof refMeal.recipeId === 'string')
+					touchedIds.recipes.add(refMeal.recipeId);
 				for (const writer of orderedWriters) {
 					const bMeal = writer.baseView.meals.byId.get(mealId);
 					if (bMeal && typeof bMeal.recipeId === 'string') touchedIds.recipes.add(bMeal.recipeId);
 					const lMeal = writer.localView.meals.byId.get(mealId);
 					if (lMeal && typeof lMeal.recipeId === 'string') touchedIds.recipes.add(lMeal.recipeId);
+				}
+			}
+			for (const meal of indexed.refState.meals) {
+				if (touchedIds.recipes.has(meal.recipeId)) {
+					touchedIds.meals.add(meal.id);
 				}
 			}
 		}
@@ -1572,11 +1954,7 @@ export function mergePendingKitchenJournal(
 		const buildMiniSlice = (
 			writer: IndexedWriter,
 			side: 'base' | 'local'
-		): {
-			mini: AppState;
-			ids: Record<CollectionKey, string[]>;
-			touchedMap: Record<CollectionKey, Map<string, Record<string, unknown>>>;
-		} => {
+		): { mini: AppState; ids: Record<CollectionKey, string[]> } => {
 			const views = side === 'base' ? writer.baseView : writer.localView;
 			const fullPrefs =
 				side === 'base'
@@ -1584,23 +1962,18 @@ export function mergePendingKitchenJournal(
 					: writer.record.pending.local.preferences;
 			const miniCollections = {} as Record<CollectionKey, Array<Record<string, unknown>>>;
 			const ids = {} as Record<CollectionKey, string[]>;
-			const touchedMap = {} as Record<CollectionKey, Map<string, Record<string, unknown>>>;
 			for (const col of COLLECTION_KEYS) {
 				const view = views[col];
 				ids[col] = view.ids;
-				const map = new Map<string, Record<string, unknown>>();
 				const arr: Array<Record<string, unknown>> = [];
 				if (touchedIds[col].size > 0) {
 					for (const id of view.ids) {
 						if (touchedIds[col].has(id)) {
-							const item = view.byId.get(id)!;
-							arr.push(item);
-							map.set(id, item);
+							arr.push(view.byId.get(id)!);
 						}
 					}
 				}
 				miniCollections[col] = arr;
-				touchedMap[col] = map;
 			}
 			return {
 				mini: {
@@ -1610,13 +1983,9 @@ export function mergePendingKitchenJournal(
 					shopping: miniCollections.shopping as unknown as AppState['shopping'],
 					preferences: structuredClone(fullPrefs)
 				},
-				ids,
-				touchedMap
+				ids
 			};
 		};
-
-		let curBase = buildMiniSlice(orderedWriters[0], 'base');
-		let curLocal = buildMiniSlice(orderedWriters[0], 'local');
 
 		const statesDifferWithIds = (
 			a: { mini: AppState; ids: Record<CollectionKey, string[]> },
@@ -1629,93 +1998,119 @@ export function mergePendingKitchenJournal(
 			return false;
 		};
 
-		const applyMiniMerge = (
-			oldSlice: {
-				mini: AppState;
-				ids: Record<CollectionKey, string[]>;
-				touchedMap: Record<CollectionKey, Map<string, Record<string, unknown>>>;
-			},
-			mineSlice: {
-				mini: AppState;
-				ids: Record<CollectionKey, string[]>;
-				touchedMap: Record<CollectionKey, Map<string, Record<string, unknown>>>;
-			},
-			theirsSlice: {
-				mini: AppState;
-				ids: Record<CollectionKey, string[]>;
-				touchedMap: Record<CollectionKey, Map<string, Record<string, unknown>>>;
-			}
-		) => {
-			const differ = statesDifferWithIds(mineSlice, theirsSlice);
-			const merged = mergeKitchenStatesDetailed(
-				oldSlice.mini,
-				mineSlice.mini,
-				theirsSlice.mini,
-				'local',
-				differ
-			);
-			const nextIds = {} as Record<CollectionKey, string[]>;
-			const nextTouchedMap = {} as Record<CollectionKey, Map<string, Record<string, unknown>>>;
-			for (const col of COLLECTION_KEYS) {
-				if (!colNeedsOrderMerge[col]) {
-					nextIds[col] = indexed.refIds[col];
-					nextTouchedMap[col] = oldSlice.touchedMap[col];
-				} else {
-					const orderedCol = mergeCollectionIdOrder(
-						col,
-						oldSlice.ids[col],
-						oldSlice.touchedMap[col],
-						mineSlice.ids[col],
-						mineSlice.touchedMap[col],
-						theirsSlice.ids[col],
-						theirsSlice.touchedMap[col],
-						touchedIds[col],
-						merged.state[col] as unknown as Array<Record<string, unknown>>,
-						merged.conflicts
-					);
-					nextIds[col] = orderedCol.ids;
-					nextTouchedMap[col] = orderedCol.touchedMap;
-				}
-			}
-			return {
-				slice: {
-					mini: merged.state,
-					ids: nextIds,
-					touchedMap: nextTouchedMap
-				},
-				conflicts: merged.conflicts
-			};
-		};
+		let curBase = buildMiniSlice(orderedWriters[0], 'base');
+		let curLocal = buildMiniSlice(orderedWriters[0], 'local');
 
 		for (let index = 1; index < orderedWriters.length; index += 1) {
 			const writer = orderedWriters[index];
 			const recBase = buildMiniSlice(writer, 'base');
 			const recLocal = buildMiniSlice(writer, 'local');
-			const rebasedBase = applyMiniMerge(curLocal, curBase, recBase).slice;
-			const rebasedLocal = applyMiniMerge(curBase, curLocal, recBase).slice;
-			const step = applyMiniMerge(recBase, recLocal, rebasedLocal);
-			curBase = rebasedBase;
-			curLocal = step.slice;
-			rawLocalConflicts.push(...step.conflicts);
+			const localsDiffer = statesDifferWithIds(curLocal, recLocal);
+			const step = composeDeltaPair(
+				curBase.mini,
+				curLocal.mini,
+				recBase.mini,
+				recLocal.mini,
+				prefer,
+				localsDiffer
+			);
+			const nextBaseIds = {} as Record<CollectionKey, string[]>;
+			const nextLocalIds = {} as Record<CollectionKey, string[]>;
+			for (const col of COLLECTION_KEYS) {
+				if (!colNeedsOrderMerge[col]) {
+					nextBaseIds[col] = indexed.refIds[col];
+					nextLocalIds[col] = indexed.refIds[col];
+					continue;
+				}
+				const stepBaseTouched = new Set(
+					(step.base[col] as unknown as Array<{ id: string }>).map((item) => item.id)
+				);
+				const stepLocalTouched = new Set(
+					(step.local[col] as unknown as Array<{ id: string }>).map((item) => item.id)
+				);
+				const seenBase = new Set<string>();
+				const baseColIds: string[] = [];
+				for (const list of [
+					curBase.ids[col],
+					recBase.ids[col],
+					curLocal.ids[col],
+					recLocal.ids[col]
+				]) {
+					for (const id of list) {
+						if (seenBase.has(id)) continue;
+						seenBase.add(id);
+						if (!touchedIds[col].has(id) || stepBaseTouched.has(id)) {
+							baseColIds.push(id);
+						}
+					}
+				}
+				nextBaseIds[col] = baseColIds;
+
+				const reappendedRecipeIds = new Set<string>();
+				if (col === 'recipes' && step.conflicts.length) {
+					for (const c of step.conflicts) {
+						const orphanRecipeId = c.orphanedMeal?.recipeId;
+						if (orphanRecipeId && stepLocalTouched.has(orphanRecipeId)) {
+							reappendedRecipeIds.add(orphanRecipeId);
+						}
+					}
+				}
+				const seenLocal = new Set<string>();
+				const localColIds: string[] = [];
+				for (const list of [
+					curLocal.ids[col],
+					recLocal.ids[col],
+					curBase.ids[col],
+					recBase.ids[col]
+				]) {
+					for (const id of list) {
+						if (seenLocal.has(id)) continue;
+						seenLocal.add(id);
+						if (!touchedIds[col].has(id)) {
+							localColIds.push(id);
+						} else if (stepLocalTouched.has(id) && !reappendedRecipeIds.has(id)) {
+							localColIds.push(id);
+						}
+					}
+				}
+				if (reappendedRecipeIds.size > 0) {
+					for (const item of step.local.recipes) {
+						if (reappendedRecipeIds.has(item.id)) localColIds.push(item.id);
+					}
+				}
+				nextLocalIds[col] = localColIds;
+			}
+			curBase = { mini: step.base, ids: nextBaseIds };
+			curLocal = { mini: step.local, ids: nextLocalIds };
+			rawConflicts.push(...step.conflicts);
 		}
 
 		const materializeFullState = (slice: {
 			mini: AppState;
 			ids: Record<CollectionKey, string[]>;
-			touchedMap: Record<CollectionKey, Map<string, Record<string, unknown>>>;
 		}): AppState => {
 			const built = {} as Record<CollectionKey, unknown[]>;
 			for (const col of COLLECTION_KEYS) {
 				if (!colNeedsOrderMerge[col]) {
-					built[col] = indexed.refState[col] as unknown[];
+					built[col] = cloneUntouched
+						? structuredClone(indexed.refState[col] as unknown[])
+						: (indexed.refState[col] as unknown[]);
 				} else {
-					const tMap = slice.touchedMap[col];
+					const tArr = slice.mini[col] as unknown as Array<Record<string, unknown>>;
+					const tMap = new Map<string, Record<string, unknown>>();
+					for (const item of tArr) tMap.set(item.id as string, item);
 					const rMap = indexed.refById[col];
 					const colIds = slice.ids[col];
 					const items = new Array(colIds.length);
 					for (let idx = 0; idx < colIds.length; idx += 1) {
 						const id = colIds[idx];
-						items[idx] = tMap.get(id) ?? rMap.get(id)!;
+						const touchedItem = tMap.get(id);
+						if (touchedItem !== undefined) {
+							items[idx] = touchedItem;
+						} else {
+							const refItem = rMap.get(id)!;
+							items[idx] = cloneUntouched ? structuredClone(refItem) : refItem;
+						}
 					}
 					built[col] = items;
 				}
@@ -1729,37 +2124,85 @@ export function mergePendingKitchenJournal(
 			};
 		};
 
-		composedBase = materializeFullState(curBase);
-		composedLocal = materializeFullState(curLocal);
-	} else {
-		composedBase = structuredClone(ordered[0].pending.base);
-		composedLocal = structuredClone(ordered[0].pending.local);
-		for (let index = 1; index < ordered.length; index += 1) {
-			const record = ordered[index];
-			const rebasedBase = mergeKitchenStates(
-				composedLocal,
-				composedBase,
-				record.pending.base,
-				'local'
-			).state;
-			const rebasedLocal = mergeKitchenStates(
-				composedBase,
-				composedLocal,
-				record.pending.base,
-				'local'
-			).state;
-			const step = mergeKitchenStatesDetailed(
-				record.pending.base,
-				record.pending.local,
-				rebasedLocal,
-				'local'
-			);
-			composedBase = rebasedBase;
-			composedLocal = step.state;
-			rawLocalConflicts.push(...step.conflicts);
-		}
+		return {
+			ordered,
+			base: materializeFullState(curBase),
+			local: materializeFullState(curLocal),
+			conflicts: rawConflicts
+		};
 	}
 
+	let effectiveBase = structuredClone(ordered[0].pending.base);
+	let effectiveLocal = structuredClone(ordered[0].pending.local);
+	for (let index = 1; index < ordered.length; index += 1) {
+		const record = ordered[index];
+		const step = composeDeltaPair(
+			effectiveBase,
+			effectiveLocal,
+			record.pending.base,
+			record.pending.local,
+			prefer
+		);
+		effectiveBase = step.base;
+		effectiveLocal = step.local;
+		rawConflicts.push(...step.conflicts);
+	}
+	return { ordered, base: effectiveBase, local: effectiveLocal, conflicts: rawConflicts };
+}
+
+/** Compose ordered journal records into a single (effectiveBase, effectiveLocal) delta. */
+export function composePendingKitchenJournal(
+	records: PendingJournalRecord[],
+	prefer?: 'local' | 'remote'
+): {
+	ordered: PendingJournalRecord[];
+	base: AppState;
+	local: AppState;
+	conflicts: SyncConflict[];
+} | null {
+	const composed = composePendingKitchenJournalDetailed(records, prefer, { cloneUntouched: true });
+	if (!composed) return null;
+	const conflicts: SyncConflict[] = [];
+	for (const conflict of composed.conflicts) {
+		const entry: SyncConflict = {
+			path: conflict.path,
+			local: conflict.local,
+			remote: conflict.remote
+		};
+		const existingIndex = conflicts.findIndex((item) => item.path === conflict.path);
+		if (existingIndex >= 0) conflicts[existingIndex] = entry;
+		else conflicts.push(entry);
+	}
+	return {
+		ordered: composed.ordered,
+		base: composed.base,
+		local: composed.local,
+		conflicts
+	};
+}
+
+/** Compose writer snapshots into a net baseline/local delta and reconcile once against remote. */
+export function mergePendingKitchenJournal(
+	records: PendingJournalRecord[],
+	remote: AppState,
+	prefer?: 'local' | 'remote'
+): { state: AppState; conflicts: SyncConflict[] } {
+	const unfolded = filterUnfoldedJournalRecords(records);
+	if (!unfolded.length) return { state: structuredClone(remote), conflicts: [] };
+	if (unfolded.length === 1) {
+		return mergeKitchenStates(unfolded[0].pending.base, unfolded[0].pending.local, remote, prefer);
+	}
+	const composed = composePendingKitchenJournalDetailed(unfolded, 'local', {
+		alreadyUnfolded: true,
+		cloneUntouched: false
+	});
+	if (!composed) return { state: structuredClone(remote), conflicts: [] };
+	const {
+		ordered,
+		base: composedBase,
+		local: composedLocal,
+		conflicts: rawLocalConflicts
+	} = composed;
 	const remoteMerged = mergeKitchenStatesDetailed(composedBase, composedLocal, remote, prefer);
 	if (!rawLocalConflicts.length) {
 		return {
