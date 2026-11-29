@@ -32,6 +32,64 @@ const nutrition = z.object({
 	sugar: quantity,
 	protein: quantity
 });
+
+function isPublicHttpsButlerUrl(value: string): boolean {
+	if (!value || value.length > 4000) return false;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
+
+export function isAllowedButlerSource(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return true;
+	if (trimmed.startsWith('//')) return false;
+	const compact = trimmed.replace(/[\u0000-\u0020]+/g, '');
+	if (
+		/^(?:javascript|data|vbscript|file|ftp|ftps|ws|wss|blob|filesystem|about|chrome|view-source|mailto|tel):/i.test(
+			compact
+		)
+	) {
+		return false;
+	}
+	if (/^https?:/i.test(compact)) {
+		return /^https:\/\//i.test(trimmed) && isPublicHttpsButlerUrl(trimmed);
+	}
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]/.test(trimmed)) {
+		return false;
+	}
+	return true;
+}
+
+function normalizeButlerRecipeAttribution(
+	inputRecipe: z.infer<typeof recipe>
+): AppState['recipes'][number] {
+	const { source: rawSource, sourceName: rawSourceName, ...rest } = inputRecipe;
+	let source: string | undefined;
+	let sourceName: string | undefined =
+		rawSourceName !== undefined ? rawSourceName.trim().slice(0, 200) : undefined;
+
+	if (rawSource !== undefined) {
+		const trimmedSource = rawSource.trim();
+		if (!trimmedSource) {
+			source = '';
+		} else if (/^https:\/\//i.test(trimmedSource) && isPublicHttpsButlerUrl(trimmedSource)) {
+			source = trimmedSource;
+		} else {
+			sourceName = (sourceName || trimmedSource).slice(0, 200);
+		}
+	}
+
+	return {
+		...rest,
+		...(source !== undefined ? { source } : {}),
+		...(sourceName !== undefined ? { sourceName } : {})
+	};
+}
+
 const recipe = z.object({
 	id,
 	title: z.string().trim().min(1).max(200),
@@ -59,7 +117,15 @@ const recipe = z.object({
 		.max(250),
 	steps: z.array(text).max(200),
 	nutrition,
-	source: z.string().max(4000).optional(),
+	source: z
+		.string()
+		.max(4000)
+		.refine(
+			isAllowedButlerSource,
+			'Use a public HTTPS recipe URL without credentials, or plain-text source attribution.'
+		)
+		.optional(),
+	sourceName: z.string().max(200).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().max(1000)).max(50).optional(),
 	nutritionStale: z.boolean().optional(),
@@ -306,7 +372,7 @@ export function applyButlerCommands(
 					}
 				}
 				touchedRecipes.add(command.recipe.id);
-				state = upsertRecipe(state, command.recipe, safeNow);
+				state = upsertRecipe(state, normalizeButlerRecipeAttribution(command.recipe), safeNow);
 				recordShoppingScopes(state);
 				break;
 			}

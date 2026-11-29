@@ -2406,3 +2406,223 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('capture falls back to supplied text or photo when public HTTPS fetch fails (e.g. 403) while retaining source link, rejecting unsafe URLs with 400, and cancelling immediately with 499', async () => {
+	const tinyPng =
+		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+	// 1. 403 fetch + pasted recipe text retains validated https:// source, provenance: web-import, and unfetched webpage assumption.
+	let textFallbackPrompts: string[] = [];
+	const textFallback = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://www.seriouseats.com/blocked-chili#section',
+			prompt: '2 lb beef chuck, 2 tbsp chili powder. Simmer 2 hours.'
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			textFallbackPrompts.push(JSON.stringify(body.messages));
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/html' } })
+	)) as { recipe: any; assumptions: string[] };
+
+	assert.equal(textFallback.recipe.source, 'https://www.seriouseats.com/blocked-chili');
+	assert.equal(textFallback.recipe.provenance, 'web-import');
+	assert.ok(
+		textFallback.assumptions.some((note) =>
+			/Could not read the linked recipe webpage.*kept the recipe link/i.test(note)
+		)
+	);
+	assert.equal(textFallbackPrompts.length, 1);
+	assert.match(textFallbackPrompts[0], /Recipe text supplied by the user/);
+	assert.match(textFallbackPrompts[0], /linked recipe webpage could not be fetched/i);
+
+	// 2. 403 fetch + attached photo retains validated https:// source, provenance: web-import, and assumption.
+	let photoProviderCalls = 0;
+	const photoFallback = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://cooking.nytimes.com/recipes/101-roast-chicken',
+			image: tinyPng
+		},
+		async () => {
+			photoProviderCalls += 1;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response('Blocked', { status: 403 })
+	)) as { recipe: any; assumptions: string[] };
+
+	assert.equal(photoProviderCalls, 1);
+	assert.equal(
+		photoFallback.recipe.source,
+		'https://cooking.nytimes.com/recipes/101-roast-chicken'
+	);
+	assert.equal(photoFallback.recipe.provenance, 'web-import');
+	assert.ok(
+		photoFallback.assumptions.some((note) =>
+			/Could not read the linked recipe webpage.*kept the recipe link/i.test(note)
+		)
+	);
+
+	// 3. Standalone 403 URL without text or photo throws an error explaining how to keep the link without calling AI provider.
+	let standaloneProviderCalls = 0;
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'capture-key',
+					url: 'https://www.seriouseats.com/blocked-chili'
+				},
+				async () => {
+					standaloneProviderCalls += 1;
+					throw new Error('provider should not run');
+				},
+				async () => new Response('Forbidden', { status: 403 })
+			),
+		(error: unknown) => {
+			assert.ok(error instanceof AIRequestError);
+			assert.equal(error.status, 502);
+			assert.match(error.message, /status 403/i);
+			assert.match(
+				error.message,
+				/Keep the link in Recipe link.*paste the recipe text or attach a screenshot/i
+			);
+			return true;
+		}
+	);
+	assert.equal(standaloneProviderCalls, 0);
+
+	// 4. validateCaptureRecipeUrl (and private DNS / unsafe redirects) still reject with HTTP 400 BEFORE fallback even when text/photo is supplied.
+	let unsafeProviderCalls = 0;
+	let unsafePageFetches = 0;
+	for (const badUrl of [
+		'http://www.seriouseats.com/chili',
+		'https://chef:secret@www.seriouseats.com/chili',
+		'https://www.seriouseats.com:8443/chili',
+		'https://localhost/chili',
+		'https://kitchen.local/chili',
+		'https://127.0.0.1/chili',
+		'https://10.0.0.8/chili',
+		'https://192.168.1.20/chili'
+	]) {
+		await assert.rejects(
+			() =>
+				runAIRequest(
+					{
+						action: 'capture',
+						provider: 'openai',
+						model: 'gpt-4.1-mini',
+						apiKey: 'capture-key',
+						url: badUrl,
+						prompt: '1 cup rice, 2 cups water. Simmer 18 minutes.',
+						image: tinyPng
+					},
+					async () => {
+						unsafeProviderCalls += 1;
+						throw new Error('provider must not be called on 400 URL error');
+					},
+					async () => {
+						unsafePageFetches += 1;
+						throw new Error('pageFetcher must not be called on invalid URL');
+					}
+				),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	}
+	assert.equal(unsafeProviderCalls, 0);
+	assert.equal(unsafePageFetches, 0);
+
+	// Private DNS resolution (status 400 from pageFetcher) also rejects with 400 without fallback.
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'capture-key',
+					url: 'https://rebind.example/recipe',
+					prompt: '1 cup flour, 1 egg.'
+				},
+				async () => {
+					unsafeProviderCalls += 1;
+					throw new Error('provider must not be called on private DNS');
+				},
+				async () => {
+					throw new AIRequestError('Recipe page host did not resolve to a public address.', 400);
+				}
+			),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+	assert.equal(unsafeProviderCalls, 0);
+
+	// 5. AbortSignal cancellation during page fetch with fallback text/photo aborts immediately with HTTP 499 and zero provider calls.
+	const abortController = new AbortController();
+	let abortProviderCalls = 0;
+	let markFetchStarted!: () => void;
+	const fetchStarted = new Promise<void>((resolve) => (markFetchStarted = resolve));
+	const pendingCapture = runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://www.seriouseats.com/slow-page',
+			prompt: '2 cups oats, 4 cups milk. Simmer 10 minutes.'
+		},
+		async () => {
+			abortProviderCalls += 1;
+			throw new Error('provider must not run after abort');
+		},
+		async (_url, _policy, signal) =>
+			new Promise((_resolve, reject) => {
+				markFetchStarted();
+				signal?.addEventListener(
+					'abort',
+					() => reject(new AIRequestError('Recipe page request timed out.', 504)),
+					{ once: true }
+				);
+			}),
+		undefined,
+		abortController.signal
+	);
+	await fetchStarted;
+	abortController.abort();
+	await assert.rejects(
+		pendingCapture,
+		(error: unknown) => error instanceof AIRequestError && error.status === 499
+	);
+	assert.equal(abortProviderCalls, 0);
+
+	// 6. Nutrition estimation accepts recipes with sourceName.
+	const nutritionResult = await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'nutr-key',
+			recipe: {
+				...capturedRecipe,
+				id: 'attributed-recipe',
+				sourceName: 'Grandma’s Cookbook',
+				source: 'https://www.seriouseats.com/chili'
+			}
+		},
+		async () => jsonResponse({ choices: [{ message: { content: JSON.stringify(nutrition) } }] })
+	);
+	assert.deepEqual(nutritionResult, nutrition);
+});

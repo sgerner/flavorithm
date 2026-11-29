@@ -7,6 +7,20 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+export const MAX_RECIPE_SOURCE_NAME_LENGTH = 200;
+export const MAX_RECIPE_SOURCE_URL_LENGTH = 4_000;
+
+export function isPublicHttpsSourceUrl(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return true;
+	if (trimmed.length > MAX_RECIPE_SOURCE_URL_LENGTH) return false;
+	try {
+		const url = new URL(trimmed);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
@@ -65,6 +79,8 @@ export function hasRecipeEditorChanges(
 		a.difficulty !== b.difficulty ||
 		a.description !== b.description ||
 		a.image !== b.image ||
+		(a.source ?? '') !== (b.source ?? '') ||
+		(a.sourceName ?? '') !== (b.sourceName ?? '') ||
 		initial.tagsText !== current.tagsText ||
 		a.ingredients.length !== b.ingredients.length ||
 		a.steps.length !== b.steps.length
@@ -270,6 +286,14 @@ export function validateRecipeDraft(
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
 		: [];
 	const nutritionValid = isValidNutrition(draft.nutrition);
+	const rawSourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
+	const rawSource = typeof draft.source === 'string' ? draft.source.trim() : '';
+	const sourceNameValid =
+		draft.sourceName === undefined ||
+		(typeof draft.sourceName === 'string' && rawSourceName.length <= MAX_RECIPE_SOURCE_NAME_LENGTH);
+	const sourceUrlValid =
+		draft.source === undefined ||
+		(typeof draft.source === 'string' && isPublicHttpsSourceUrl(rawSource));
 	const coreValid =
 		title.length >= 1 &&
 		title.length <= 200 &&
@@ -301,13 +325,17 @@ export function validateRecipeDraft(
 		steps.length <= MAX_DRAFT_STEPS &&
 		steps.every((step) => step.length <= 10_000);
 
-	if (!coreValid || !nutritionValid) {
+	if (!coreValid || !nutritionValid || !sourceNameValid || !sourceUrlValid) {
 		const error =
 			!coreValid && !nutritionValid
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: !coreValid
+						? 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.'
+						: !sourceNameValid
+							? 'Keep source under 200 characters.'
+							: 'Use a public HTTPS recipe URL without credentials, or leave it blank.';
 		return {
 			ok: false,
 			error,
@@ -316,10 +344,11 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const { source: _rawSource, sourceName: _rawSourceName, ...restDraft } = draft;
 	return {
 		ok: true,
 		recipe: {
-			...draft,
+			...restDraft,
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			cuisine: draft.cuisine.trim().slice(0, 100),
@@ -327,6 +356,8 @@ export function validateRecipeDraft(
 			ingredients,
 			steps,
 			nutrition: { ...draft.nutrition },
+			...(rawSource ? { source: rawSource } : {}),
+			...(rawSourceName ? { sourceName: rawSourceName } : {}),
 			...(options?.assumptions !== undefined
 				? {
 						importNotes: options.assumptions

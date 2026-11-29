@@ -1179,3 +1179,23 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
+
+test('importRecipeFromUrl standalone failed fetches explain how to keep the link and paste text or attach a screenshot', async () => {
+	await assert.rejects(
+		() =>
+			importRecipeFromUrl(
+				{ url: 'https://www.seriouseats.com/blocked-recipe' },
+				async () => new Response('Forbidden', { status: 403 })
+			),
+		(error: unknown) => {
+			assert.ok(error instanceof AIRequestError);
+			assert.equal(error.status, 502);
+			assert.match(error.message, /status 403/i);
+			assert.match(
+				error.message,
+				/Keep the link in Recipe link and paste the recipe text or attach a screenshot/i
+			);
+			return true;
+		}
+	);
+});

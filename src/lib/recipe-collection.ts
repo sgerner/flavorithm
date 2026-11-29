@@ -88,12 +88,57 @@ export function createBlankRecipe(id: string = crypto.randomUUID()): Recipe {
 }
 
 export function finalizeManualRecipe(draft: Recipe): Recipe {
+	const { source: rawSource, sourceName: rawSourceName, ...rest } = draft;
+	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
+	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 	return {
-		...draft,
+		...rest,
+		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		saved: true,
 		provenance: 'manual',
 		nutritionStale: hasZeroNutrition(draft.nutrition)
 	};
+}
+
+function safeDecodeUrlPart(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+export function recipeSourceSearchText(source: string | undefined): string {
+	const trimmed = typeof source === 'string' ? source.trim() : '';
+	if (!trimmed) return '';
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol !== 'https:' || url.username || url.password) return '';
+		const raw = [url.hostname, safeDecodeUrlPart(url.pathname), safeDecodeUrlPart(url.search)]
+			.filter(Boolean)
+			.join(' ');
+		const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
+		return `${raw} ${tokenized}`.trim();
+	} catch {
+		return '';
+	}
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return true;
+	const haystack = [
+		recipe.title,
+		recipe.cuisine,
+		recipe.tags.join(' '),
+		recipe.sourceName ?? '',
+		recipeSourceSearchText(recipe.source)
+	]
+		.filter(Boolean)
+		.join(' ')
+		.toLowerCase();
+	return haystack.includes(needle);
 }
 
 /** Apply a batch atomically, preserving existing recipes when it cannot fit. */

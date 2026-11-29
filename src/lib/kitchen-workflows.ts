@@ -1001,6 +1001,22 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
 	}
+	if (recipe.source === undefined) {
+		if (previous?.source) updated.source = previous.source;
+		else delete updated.source;
+	} else {
+		const trimmedSource = recipe.source.trim();
+		if (trimmedSource) updated.source = trimmedSource;
+		else delete updated.source;
+	}
+	if (recipe.sourceName === undefined) {
+		if (previous?.sourceName) updated.sourceName = previous.sourceName;
+		else delete updated.sourceName;
+	} else {
+		const trimmedSourceName = recipe.sourceName.trim().slice(0, 200);
+		if (trimmedSourceName) updated.sourceName = trimmedSourceName;
+		else delete updated.sourceName;
+	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
 		previous && NUTRITION_KEYS.some((key) => previous.nutrition[key] !== updated.nutrition[key])
@@ -1044,7 +1060,16 @@ export function saveEditedRecipe(
 	updated: Recipe,
 	now: Date = new Date()
 ): AppState {
-	return upsertRecipe(state, { ...updated, saved: true }, now);
+	return upsertRecipe(
+		state,
+		{
+			...updated,
+			source: updated.source?.trim() ?? '',
+			sourceName: updated.sourceName?.trim().slice(0, 200) ?? '',
+			saved: true
+		},
+		now
+	);
 }
 
 /** Delete a recipe, its scheduled/completed meals, rating, and recipe shopping scope, then refresh weeks. */

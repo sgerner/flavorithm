@@ -5,8 +5,11 @@ import {
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
+	MAX_RECIPE_SOURCE_NAME_LENGTH,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
+	isPublicHttpsSourceUrl,
 	isValidServings
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
@@ -216,6 +219,8 @@ export type RecipeDraftValidation = {
 	cuisine: string;
 	difficulty: string;
 	description: string;
+	sourceName: string;
+	source: string;
 	image: string;
 	tags: string;
 	ingredientsList: string;
@@ -238,6 +243,8 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		cuisine: '',
 		difficulty: '',
 		description: '',
+		sourceName: '',
+		source: '',
 		image: '',
 		tags: '',
 		ingredientsList: '',
@@ -308,6 +315,23 @@ export function validateRecipeDraftFields(
 		result.description = 'Keep description under 10,000 characters.';
 		result.hasDetailErrors = true;
 		record('Description');
+	}
+
+	const sourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
+	if (sourceName.length > MAX_RECIPE_SOURCE_NAME_LENGTH) {
+		result.sourceName = 'Keep source under 200 characters.';
+		result.hasDetailErrors = true;
+		record('Source');
+	}
+
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	if (source && !isPublicHttpsSourceUrl(source)) {
+		result.source =
+			source.length > MAX_RECIPE_SOURCE_URL_LENGTH
+				? 'Keep source URL under 4,000 characters.'
+				: 'Use a public HTTPS recipe URL without credentials, or leave it blank.';
+		result.hasDetailErrors = true;
+		record('Source URL');
 	}
 
 	if (options.checkImage) {

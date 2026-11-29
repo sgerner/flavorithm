@@ -20,6 +20,7 @@
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
+	import { cleanRecipeSourceName, safeRecipeSourceUrl } from '#lib/recipe-detail.ts';
 	import {
 		createDraftBaseline,
 		insertDraftItem,
@@ -505,7 +506,8 @@
 		</div>
 		{#if error}<p class="error" id="import-capture-error" role="alert">{error}</p>
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
-					If a website can’t be read, copy its recipe text or attach a screenshot instead.
+					If a website can’t be read, keep its HTTPS link in Recipe link and paste the recipe text
+					or attach a screenshot to create a draft with the source link.
 				</p>{/if}{/if}
 		<div class="capture-actions">
 			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button>{/if}
@@ -539,6 +541,8 @@
 	</form>
 {:else}
 	{@const draft = session.draft!}
+	{@const draftSourceUrl = safeRecipeSourceUrl(draft.source)}
+	{@const draftSourceName = cleanRecipeSourceName(draft.sourceName)}
 	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
@@ -755,6 +759,32 @@
 					<input bind:value={draft.difficulty} maxlength="80" {...field} />
 				{/snippet}
 			</FormField>
+			<FormField id="import-source-name" label="Source" error={draftValidation.sourceName}>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.sourceName}
+						maxlength="200"
+						placeholder="Cookbook, author, or family member (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField
+				id="import-source-url"
+				label="Source URL"
+				help="Optional public HTTPS recipe URL."
+				error={draftValidation.source}
+			>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.source}
+						maxlength="4000"
+						type="url"
+						placeholder="https://… (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 		</details>
 		<details class="import-notes" bind:open={nutritionOpen}>
 			<summary>Nutrition estimates</summary>
@@ -794,8 +824,12 @@
 				retryAvailable = false;
 			}}>Discard draft</button
 		>
-		{#if draft.source}<p class="field-help">
-				<a href={draft.source} target="_blank" rel="noreferrer">Original source</a>
+		{#if draftSourceUrl || draftSourceName}<p class="field-help">
+				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
+						·
+					{/if}{/if}{#if draftSourceUrl}<a href={draftSourceUrl} target="_blank" rel="noreferrer"
+						>Original source</a
+					>{/if}
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'

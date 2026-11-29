@@ -150,6 +150,7 @@
 		finalizeManualRecipe,
 		hasActiveRecipeFilters,
 		insertRecipes,
+		matchesRecipeSearch,
 		MAX_RECIPES,
 		resetRecipeFilterState
 	} from '#lib/recipe-collection.ts';
@@ -858,10 +859,7 @@
 			(r) =>
 				(page !== 'saved' || r.saved) &&
 				(showHiddenRecipes || !r.hidden) &&
-				(!query ||
-					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
-						.toLowerCase()
-						.includes(query.toLowerCase())) &&
+				matchesRecipeSearch(r, query) &&
 				(filter !== 'Quick & easy' || r.time <= 30) &&
 				(filter !== 'Plant-powered' || r.tags.some((t) => /vegetarian|vegan|plant/i.test(t))) &&
 				(filter !== 'Comfort food' || r.tags.some((t) => /comfort/i.test(t))) &&

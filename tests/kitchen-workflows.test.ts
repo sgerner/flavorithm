@@ -1979,3 +1979,63 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('upsertRecipe preserves omitted source and sourceName while saveEditedRecipe clears blank values to undefined for clean offline-sync retirement and export compatibility', async () => {
+	const { isDeepStrictEqual } = await import('node:util');
+	const { mergeKitchenStates } = await import('#lib/offline-sync.ts');
+	const { sanitizeKitchenState: sanitizeExportState } = await import('#lib/kitchen-export.ts');
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const { validateAppState } = await import('#lib/server/db.ts');
+	const now = new Date('2026-11-29T12:00:00Z');
+
+	const baseRecipe = recipe({
+		id: 'family-ragu',
+		title: 'Sunday Ragu',
+		source: 'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe',
+		sourceName: 'Nonna Rosa',
+		saved: true
+	});
+	const initial = state({ recipes: [baseRecipe] });
+
+	// 1. Omitted source & sourceName in upsertRecipe preserve existing attribution.
+	const partialUpdate = structuredClone(baseRecipe);
+	delete partialUpdate.source;
+	delete partialUpdate.sourceName;
+	partialUpdate.servings = 6;
+	const afterUpsert = upsertRecipe(initial, partialUpdate, now);
+	assert.equal(
+		afterUpsert.recipes[0].source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+	assert.equal(afterUpsert.recipes[0].sourceName, 'Nonna Rosa');
+	assert.ok(validateAppState(afterUpsert));
+
+	// 2. Clearing source & sourceName in saveEditedRecipe omits both keys (undefined, never "").
+	const clearedInEditor = saveEditedRecipe(
+		afterUpsert,
+		{ ...afterUpsert.recipes[0], source: '   ', sourceName: '' },
+		now
+	);
+	assert.equal(clearedInEditor.recipes[0].source, undefined);
+	assert.equal(clearedInEditor.recipes[0].sourceName, undefined);
+	assert.equal('source' in clearedInEditor.recipes[0], false);
+	assert.equal('sourceName' in clearedInEditor.recipes[0], false);
+	assert.ok(validateAppState(clearedInEditor));
+
+	// 3. Offline sync matches server-round-tripped JSON cleanly with zero conflicts.
+	const serverRoundTripped = JSON.parse(JSON.stringify(validateAppState(clearedInEditor)));
+	assert.equal(isDeepStrictEqual(clearedInEditor, serverRoundTripped), true);
+	const merged = mergeKitchenStates(afterUpsert, clearedInEditor, serverRoundTripped);
+	assert.deepEqual(merged.conflicts, []);
+	assert.equal('source' in merged.state.recipes[0], false);
+	assert.equal('sourceName' in merged.state.recipes[0], false);
+
+	// 4. Existing household snapshots without sourceName and new snapshots with sourceName export cleanly.
+	const exportedKitchen = sanitizeExportState(afterUpsert);
+	const exportedRagu = exportedKitchen.recipes.find((r) => r.id === 'family-ragu');
+	assert.equal(exportedRagu?.sourceName, 'Nonna Rosa');
+	assert.equal(
+		exportedRagu?.source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+});

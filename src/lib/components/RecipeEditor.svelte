@@ -37,6 +37,8 @@
 	} = $props();
 	const initialDraft = untrack(() => ({
 		...recipe,
+		source: recipe.source ?? '',
+		sourceName: recipe.sourceName ?? '',
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
@@ -250,14 +252,19 @@
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
+		const { source: rawSource, sourceName: rawSourceName, ...restDraft } = draft;
+		const source = typeof rawSource === 'string' ? rawSource.trim() : '';
+		const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 		try {
 			save({
-				...draft,
+				...restDraft,
 				title,
 				description: draft.description.trim().slice(0, 10000),
 				image,
 				cuisine: draft.cuisine.trim().slice(0, 100),
 				difficulty: draft.difficulty.trim().slice(0, 80),
+				...(source ? { source } : {}),
+				...(sourceName ? { sourceName } : {}),
 				tags,
 				ingredients,
 				steps
@@ -391,6 +398,38 @@
 							/>
 						{/snippet}
 					</FormField>{/if}
+				<FormField
+					id="editor-source-name"
+					class="full-field"
+					label="Source"
+					error={validation.sourceName}
+				>
+					{#snippet children(field)}
+						<input
+							bind:value={draft.sourceName}
+							maxlength="200"
+							placeholder="Cookbook, author, or family member (optional)"
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="editor-source-url"
+					class="full-field"
+					label="Source URL"
+					help="Optional public HTTPS recipe URL."
+					error={validation.source}
+				>
+					{#snippet children(field)}
+						<input
+							bind:value={draft.source}
+							maxlength="4000"
+							type="url"
+							placeholder="https://… (optional)"
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
 				<FormField
 					id="editor-tags"
 					class="full-field"
