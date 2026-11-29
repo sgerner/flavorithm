@@ -445,6 +445,7 @@ main {
 	min-height: 78px;
 	border-bottom: 1px solid var(--line);
 	display: flex;
+	flex-wrap: wrap;
 	justify-content: space-between;
 	align-items: center;
 	padding: 8px 43px;
@@ -467,6 +468,8 @@ main {
 .topbar-actions {
 	display: flex;
 	align-items: center;
+	flex-wrap: wrap;
+	justify-content: flex-end;
 	gap: 22px;
 	flex-shrink: 0;
 }
@@ -1407,6 +1410,7 @@ textarea[aria-invalid='true'] {
 .dialog-actions {
 	display: flex;
 	align-items: center;
+	flex-wrap: wrap;
 	gap: 10px;
 	margin-top: 25px;
 }
@@ -1994,7 +1998,12 @@ textarea[aria-invalid='true'] {
 		gap: 9px;
 	}
 	.profile-button small {
-		display: none;
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
 	}
 	main {
 		margin-left: 190px;
@@ -2099,6 +2108,12 @@ textarea[aria-invalid='true'] {
 		font-size: 14px;
 	}
 	.profile-button small {
+		position: static;
+		width: auto;
+		height: auto;
+		overflow: visible;
+		clip: auto;
+		white-space: normal;
 		display: block;
 	}
 	main {
@@ -2124,7 +2139,9 @@ textarea[aria-invalid='true'] {
 		font-size: 14px;
 	}
 	.topbar-actions {
-		gap: 10px;
+		gap: 8px;
+		flex-wrap: wrap;
+		justify-content: flex-end;
 	}
 	.main-content {
 		padding: 28px 20px 0;
@@ -3660,6 +3677,7 @@ textarea[aria-invalid='true'] {
 
 	.page-heading:has(.taste-note) {
 		flex-direction: row;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 	}
@@ -3669,7 +3687,7 @@ textarea[aria-invalid='true'] {
 		align-items: center;
 		justify-content: center;
 		min-height: 44px;
-		padding: 6px 0 6px 8px;
+		padding: 6px 0;
 		margin: 0;
 		border: 0;
 		font-size: 14px;

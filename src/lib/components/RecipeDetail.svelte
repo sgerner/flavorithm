@@ -6,6 +6,7 @@
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import { backdropMotion, dialogMotion, fadeMotion, revealMotion } from '#lib/motion.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import {
 		RATING_STARS,
 		bookmarkLabel,
@@ -28,7 +29,6 @@
 	} from '#lib/recipe-detail.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import {
-		X,
 		Clock,
 		Users,
 		Bookmark,
@@ -150,9 +150,7 @@
 			class="detail-photo"
 			style:background-image={`url(${JSON.stringify(recipe.image || recipePlaceholder(recipe))}), url(${JSON.stringify(recipePlaceholder(recipe))})`}
 		>
-			<button class="icon-button close-detail" onclick={close} aria-label="Close recipe"
-				><X size={22} /></button
-			>
+			<DialogCloseButton class="close-detail" size={22} onclick={close} />
 		</div>
 		<div class="detail-body">
 			{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">

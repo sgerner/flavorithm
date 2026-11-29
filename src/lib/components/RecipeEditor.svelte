@@ -21,6 +21,7 @@
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import FormField from './FormField.svelte';
 	let {
 		recipe,
@@ -278,6 +279,7 @@
 		tabindex="-1"
 		transition:dialogMotion|global
 	>
+		<DialogCloseButton class="dialog-close" size={21} onclick={() => void requestCancel()} />
 		<h2 id="recipe-editor-title">
 			{mode === 'create' ? 'New recipe' : recipe.saved ? 'Edit saved recipe' : 'Edit recipe'}
 		</h2>
@@ -638,7 +640,7 @@
 	}
 	@media (max-width: 650px) {
 		.recipe-editor-dialog {
-			padding: 28px 16px 20px;
+			padding: 48px 16px max(20px, env(safe-area-inset-bottom));
 		}
 	}
 </style>

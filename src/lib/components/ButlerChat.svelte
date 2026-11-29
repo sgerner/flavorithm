@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import {
-		X,
 		Send,
 		Check,
 		RotateCcw,
@@ -13,6 +12,8 @@
 		ArrowRight,
 		Pause
 	} from '@lucide/svelte';
+	import { BASIL_CHAT_LABEL } from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
@@ -279,18 +280,23 @@
 </script>
 
 <button
+	type="button"
 	class="butler-launcher"
 	class:waiting={busy || syncing}
 	class:motion-paused={paused}
 	bind:this={launcher}
 	onclick={toggle}
 	aria-expanded={open}
-	aria-controls="butler-panel"
-	aria-label={open ? 'Close Basil chat' : 'Chat with Basil, your kitchen butler'}
-	title="Chat with Basil"
+	aria-controls={open ? 'butler-panel' : undefined}
+	aria-label={BASIL_CHAT_LABEL}
+	title={BASIL_CHAT_LABEL}
 >
 	<BasilAvatar {mood} size={32} active={false} /><span>Basil</span>
-	{#if busy || syncing}<LoaderCircle size={13} class="spin launcher-spinner" />{/if}
+	{#if busy || syncing}<LoaderCircle
+			size={13}
+			class="spin launcher-spinner"
+			aria-hidden="true"
+		/>{/if}
 </button>
 
 {#if open}
@@ -333,7 +339,7 @@
 				aria-label="Clear conversation"
 				title="Clear conversation"><RotateCcw size={17} /></button
 			>
-			<button class="icon-button" onclick={close} aria-label="Close chat"><X size={20} /></button>
+			<DialogCloseButton size={20} onclick={close} />
 		</header>
 		{#if busy || syncing}<div class="request-progress" aria-hidden="true"></div>{/if}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable transcript needs keyboard focus.) -->
@@ -567,11 +573,11 @@
 		color: var(--muted);
 		font-size: 11px;
 	}
-	.icon-button {
+	header :global(.icon-button) {
 		padding: 10px;
 		border-radius: 8px;
 	}
-	.icon-button:hover {
+	header :global(.icon-button:hover) {
 		background: var(--wash);
 	}
 	.icon-button[aria-pressed='true'] {
@@ -957,7 +963,7 @@
 			font-size: 10px;
 			line-height: 1.2;
 		}
-		header .icon-button {
+		header :global(.icon-button) {
 			min-width: 32px;
 			min-height: 32px;
 			padding: 6px;
