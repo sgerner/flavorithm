@@ -3038,6 +3038,7 @@
 					selected = recipe ?? null;
 				}
 			} else if (effect.type === 'ui') {
+				butlerOpen = false;
 				butlerChat?.close();
 				openButlerControl(effect.action);
 			}

@@ -544,22 +544,23 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	async function start(target: VoiceTarget) {
 		if (getBusy()) return;
-		if (target === 'import') {
-			const session = host.getImportSession();
-			if (session.reviewingDraft) {
-				session.reviewingDraft = false;
-			}
-		}
+		const currentModal = host.getModal();
 		const currentUser = host.getUser();
 		const plan = planVoiceStart({
 			target,
-			modal: host.getModal(),
+			modal: currentModal,
 			provider,
 			localAvailable,
 			signedIn: Boolean(currentUser),
 			apiKey
 		});
 		if (plan.action === 'auth') {
+			if (target === 'import' && currentModal === 'import') {
+				const session = host.getImportSession();
+				if (session.reviewingDraft) {
+					session.reviewingDraft = false;
+				}
+			}
 			host.clearPendingAIContinuation();
 			host.setResumeDialog(plan.resumeDialog);
 			host.openAuthentication();
@@ -567,6 +568,12 @@ export function createVoiceController(host: VoiceControllerHost) {
 			return;
 		}
 		if (plan.action === 'settings') {
+			if (target === 'import' && currentModal === 'import') {
+				const session = host.getImportSession();
+				if (session.reviewingDraft) {
+					session.reviewingDraft = false;
+				}
+			}
 			host.clearPendingAIContinuation();
 			host.setResumeDialog(plan.resumeDialog);
 			void host.openVoiceSettingsModal();
@@ -583,6 +590,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 		returnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
 
 		if (target === 'import') {
+			const session = host.getImportSession();
+			if (session.reviewingDraft) {
+				session.reviewingDraft = false;
+			}
 			if (host.getModal() !== 'import') host.openImportModal();
 		} else if (target === 'pantry') {
 			host.closeMobileNav();
