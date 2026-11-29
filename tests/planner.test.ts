@@ -312,6 +312,7 @@ function createModuleMap() {
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
@@ -332,7 +333,6 @@ function createModuleMap() {
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -439,6 +439,8 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -541,14 +543,14 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		TypeError,
 		RangeError,
 		DOMException,
-		AbortController,
-		AbortSignal,
 		Blob: RecordedBlob,
 		CSS: { escape: (value: string) => value },
 		Promise,
 		URL: customUrl,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
@@ -1392,6 +1394,9 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			if (url === '/api/state') {
 				return Response.json({ state: dataMod.createInitialState() });
 			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
 			return Response.json({ ok: true });
 		}) as typeof fetch);
 
@@ -1496,6 +1501,9 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			if (url === '/api/auth') {
 				return Response.json({ authMode: 'local', user: null });
 			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
 			return Response.json({ ok: true });
 		}) as typeof fetch);
 
@@ -1545,6 +1553,9 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			}
 			if (url === '/api/state') {
 				return Response.json({ state: dataMod.createInitialState() });
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
 			}
 			return Response.json({ ok: true });
 		}) as typeof fetch);
@@ -1601,6 +1612,9 @@ test('refreshNutrition() aborts on RecipeDetail close, recipe switch, or delete 
 				signals.push(init!.signal!);
 				currentPending = createAbortPendingResponse(init!.signal!);
 				return currentPending.promise;
+			}
+			if (String(input).startsWith('/api/models')) {
+				return Response.json({ providers: [] });
 			}
 			return Response.json({ ok: true });
 		}) as typeof fetch);
