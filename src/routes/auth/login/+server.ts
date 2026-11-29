@@ -1,20 +1,28 @@
 import type { RequestHandler } from './$types';
 import { ApiError, clientAddress, consumeRateLimit } from '#lib/server/db.ts';
-import { createOidcAuthorizationRedirect, getAuthMode } from '#lib/server/sso.ts';
+import {
+	createOidcAuthorizationRedirect,
+	getAuthMode,
+	ssoErrorHtmlResponse
+} from '#lib/server/sso.ts';
 
 export const GET: RequestHandler = async (event) => {
 	const { url, cookies, locals } = event;
 	if (locals.authMode !== 'oidc' || getAuthMode() !== 'oidc') {
-		return new Response('Organization sign-in is not enabled.', {
+		return ssoErrorHtmlResponse({
 			status: 404,
-			headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
+			title: 'Sign-in unavailable · Flavorithm',
+			heading: 'Sign-in unavailable',
+			message: 'Organization sign-in is not enabled.'
 		});
 	}
 	const address = clientAddress(event);
 	if (!address) {
-		return new Response('The request source could not be verified.', {
+		return ssoErrorHtmlResponse({
 			status: 403,
-			headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
+			title: 'Unable to start sign-in · Flavorithm',
+			heading: 'Unable to start sign-in',
+			message: 'The request source could not be verified.'
 		});
 	}
 	try {
@@ -34,14 +42,15 @@ export const GET: RequestHandler = async (event) => {
 		});
 	} catch (error) {
 		const limited = error instanceof ApiError && error.status === 429;
-		return new Response(
-			limited
+		return ssoErrorHtmlResponse({
+			status: error instanceof ApiError ? error.status : 503,
+			title: limited
+				? 'Too many sign-in attempts · Flavorithm'
+				: 'Sign-in unavailable · Flavorithm',
+			heading: limited ? 'Too many sign-in attempts' : 'Sign-in unavailable',
+			message: limited
 				? 'Too many sign-in attempts. Please wait before trying again.'
-				: 'Organization sign-in is temporarily unavailable.',
-			{
-				status: error instanceof ApiError ? error.status : 503,
-				headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
-			}
-		);
+				: 'Organization sign-in is temporarily unavailable.'
+		});
 	}
 };
