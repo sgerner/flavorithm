@@ -61,6 +61,7 @@ function createRouteEvent(options: {
 	user?: Record<string, unknown> | null;
 	authMode?: 'local' | 'oidc' | 'proxy' | 'invalid';
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(options.url ?? 'https://kitchen.example.test/api/recipe-import');
 	const headers = new Headers({
@@ -77,7 +78,8 @@ function createRouteEvent(options: {
 	const request = new Request(url, {
 		method: options.method ?? 'POST',
 		headers,
-		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized
+		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized,
+		...(options.signal ? { signal: options.signal } : {})
 	});
 	return {
 		url,
@@ -1339,7 +1341,7 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 	const instanceStart = rawImport.indexOf('<script lang="ts">');
 	const clientScript =
 		rawImport.slice(instanceStart, instanceEnd) +
-		`\n;(globalThis as any).__onImportClient?.({ prepare, get error() { return error; }, get errorCode() { return errorCode; }, get showAISettingsAction() { return showAISettingsAction; }, openSettingsClick() { openSettings?.(); } });\n</script>`;
+		`\n;(globalThis as any).__onImportClient?.({ prepare, openPhotoPicker, get error() { return error; }, get errorCode() { return errorCode; }, get visionBlocked() { return visionBlocked; }, get showAISettingsAction() { return showAISettingsAction; }, openSettingsClick() { handleOpenSettings?.(); } });\n</script>`;
 	const clientJs = ts.transpileModule(
 		compile(clientScript, {
 			filename: 'src/lib/components/RecipeImport.svelte',
@@ -1354,8 +1356,10 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 	let settingsOpened = 0;
 	let clientApi!: {
 		prepare: (event: SubmitEvent) => Promise<void>;
+		openPhotoPicker: () => void;
 		readonly error: string;
 		readonly errorCode: string;
+		readonly visionBlocked: boolean;
 		readonly showAISettingsAction: boolean;
 		openSettingsClick: () => void;
 	};
@@ -1407,9 +1411,13 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 		...importSessionMod.emptyImportSession(),
 		url: 'https://blog.example.com/cornbread'
 	};
+	let liveVisionSupported = true;
 	const dispose = svelteClient.effect_root(() => {
 		clientExports.default(null, {
 			session: liveSession,
+			get visionSupported() {
+				return liveVisionSupported;
+			},
 			capture: async () => {
 				throw nextCaptureError;
 			},
@@ -1426,6 +1434,14 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 		assert.equal(clientApi.showAISettingsAction, true);
 		clientApi.openSettingsClick();
 		assert.equal(settingsOpened, 1);
+
+		// Switching to a text-only model and triggering photo picker clears errorCode so duplicate Settings buttons never render.
+		liveVisionSupported = false;
+		clientApi.openPhotoPicker();
+		assert.equal(clientApi.visionBlocked, true);
+		assert.equal(clientApi.errorCode, '');
+		assert.equal(clientApi.showAISettingsAction, false);
+		liveVisionSupported = true;
 
 		nextCaptureError = Object.assign(new Error(emptyPagePayload.error), { status: 422 });
 		await clientApi.prepare({ preventDefault: () => {} } as SubmitEvent);
@@ -1642,4 +1658,353 @@ test('importRecipeFromUrl and captureRecipe extract validated HTTPS Open Graph a
 		fetchedUrls.some((entry) => new URL(entry).pathname.endsWith('.jpg')),
 		false
 	);
+});
+
+test('POST /api/recipe-import preserves #100/#124/#127 AI security boundaries, post-validation rate limits, mid-TTL OAuth refresh, Host AI isolation, and request cancellation', async (t) => {
+	const unstructuredHtml =
+		'<!doctype html><html><body><article><h1>Braised White Beans</h1><p>Simmer 2 cans cannellini beans with garlic and rosemary for 25 minutes.</p></article></body></html>';
+	const structuredHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Quick Garlic Beans',
+		recipeYield: '2 servings',
+		totalTime: 'PT20M',
+		recipeIngredient: ['2 cans white beans', '3 cloves garlic'],
+		recipeInstructions: ['Simmer beans with sliced garlic.']
+	});
+	const pageFetcher: SecureRecipePageFetcher = async (url) =>
+		new Response(new URL(url).pathname === '/structured' ? structuredHtml : unstructuredHtml, {
+			status: 200,
+			headers: { 'content-type': 'text/html' }
+		});
+	const codexDraftSse = () => {
+		const draftJson = JSON.stringify({
+			title: 'Braised White Beans',
+			description: 'Creamy rosemary white beans.',
+			image: '',
+			time: 25,
+			servings: 2,
+			difficulty: 'Easy',
+			cuisine: 'Italian',
+			tags: ['Beans'],
+			ingredients: [
+				{ name: 'cannellini beans', quantity: 2, unit: 'can' },
+				{ name: 'garlic', quantity: 3, unit: 'clove' }
+			],
+			steps: ['Simmer beans with garlic and rosemary for 25 minutes.'],
+			nutrition: {
+				calories: 310,
+				fat: 7,
+				saturatedFat: 1,
+				sodium: 410,
+				carbs: 46,
+				fiber: 11,
+				sugar: 2,
+				protein: 16
+			},
+			assumptions: []
+		});
+		const sse =
+			`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: draftJson })}\r\n\r\n` +
+			`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+			'data: [DONE]\r\n\r\n';
+		return new Response(sse, {
+			status: 200,
+			headers: { 'content-type': 'text/event-stream' }
+		});
+	};
+
+	// 1. Unauthenticated request returns 401 with session_expired and no-store.
+	const unauthRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.150',
+			user: null,
+			body: { url: 'https://recipes.example.com/structured' }
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(unauthRes.status, 401);
+	assert.equal(unauthRes.headers.get('cache-control'), 'no-store');
+	assert.equal((await unauthRes.json()).code, 'session_expired');
+
+	// 2. Locally invalid JSON, schema errors, and SSRF URLs consume 0 import rate-limit slots.
+	const quotaUser = await backend.registerUser(
+		'Post Validation User',
+		'post-validation-import@example.test',
+		'a strong post validation import password'
+	);
+	for (let i = 0; i < 25; i += 1) {
+		const invalidJsonRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.151',
+				user: quotaUser.user,
+				rawBody: '{invalid-json'
+			}) as never,
+			{ pageFetcher }
+		);
+		assert.equal(invalidJsonRes.status, 400);
+
+		const ssrfUrlRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.151',
+				user: quotaUser.user,
+				body: { url: 'http://127.0.0.1/internal' }
+			}) as never,
+			{ pageFetcher }
+		);
+		assert.equal(ssrfUrlRes.status, 400);
+	}
+	for (let i = 0; i < 20; i += 1) {
+		const validRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.151',
+				user: quotaUser.user,
+				body: { url: 'https://recipes.example.com/structured' }
+			}) as never,
+			{ pageFetcher }
+		);
+		assert.equal(validRes.status, 200);
+	}
+	const twentyFirstRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.151',
+			user: quotaUser.user,
+			body: { url: 'https://recipes.example.com/structured' }
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(twentyFirstRes.status, 429);
+	assert.ok(Number(twentyFirstRes.headers.get('retry-after')) >= 1);
+
+	// 3. Invalid fallback provider/reasoning or missing ChatGPT account consumes 0 ai-user slots and skips OAuth refresh.
+	const aiBoundaryUser = await backend.registerUser(
+		'AI Boundary Chef',
+		'ai-boundary-import@example.test',
+		'a strong ai boundary import password'
+	);
+	const expiredPersonalGrant = storage.saveChatGPTAccount({
+		userId: aiBoundaryUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'expired-personal-import-subject',
+		email: 'ai-boundary-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-personal-token',
+			refreshToken: 'expired-personal-refresh',
+			idToken: 'expired-personal-id',
+			codexAccountId: 'acct-expired-personal'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+	let refreshFetchCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		refreshFetchCalls += 1;
+		throw new Error(
+			'OAuth token refresh must not run on locally invalid reasoning or missing account'
+		);
+	});
+
+	const badReasoningRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.152',
+			user: aiBoundaryUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured',
+				usePersonalAI: true,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredPersonalGrant.id,
+				reasoning: { enabled: false, effort: 'high' }
+			}
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(badReasoningRes.status, 400);
+	assert.equal(refreshFetchCalls, 0);
+
+	const missingAccountRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.153',
+			user: aiBoundaryUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured',
+				usePersonalAI: true,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: 'nonexistent-account-id'
+			}
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(missingAccountRes.status, 404);
+	assert.equal((await missingAccountRes.json()).code, 'chatgpt_account_not_found');
+	assert.equal(refreshFetchCalls, 0);
+
+	// Personal API-key 401 maps to 409 provider_auth (never 401 session_expired).
+	const apiKey401Res = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.154',
+			user: aiBoundaryUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'sk-invalid-key'
+			},
+			fetcher: async () =>
+				Response.json({ error: { message: 'Incorrect API key' } }, { status: 401 })
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(apiKey401Res.status, 409);
+	assert.equal((await apiKey401Res.json()).code, 'provider_auth');
+
+	// 4. Mid-TTL 401 on personal ChatGPT OAuth force-refreshes once via withChatGPTConnection and succeeds.
+	const activePersonalGrant = storage.saveChatGPTAccount({
+		userId: aiBoundaryUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'active-personal-import-subject',
+		email: 'ai-boundary-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'stale-mid-ttl-token',
+			refreshToken: 'valid-refresh-token',
+			idToken: 'valid-id-token',
+			codexAccountId: 'acct-active-personal'
+		},
+		expiresAt: Date.now() + 3600_000,
+		earliestRefreshAt: 0
+	});
+	let tokenRefreshCount = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		tokenRefreshCount += 1;
+		return Response.json({
+			access_token: 'rotated-fresh-token',
+			refresh_token: 'rotated-refresh-token',
+			expires_in: 3600
+		});
+	});
+	const seenAuthHeaders: string[] = [];
+	const midTtlRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.155',
+			user: aiBoundaryUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured',
+				usePersonalAI: true,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: activePersonalGrant.id
+			},
+			fetcher: async (_input, init) => {
+				const auth = new Headers(init?.headers).get('authorization') ?? '';
+				seenAuthHeaders.push(auth);
+				if (auth === 'Bearer stale-mid-ttl-token') {
+					return Response.json({ error: { message: 'Token revoked mid-TTL' } }, { status: 401 });
+				}
+				assert.equal(auth, 'Bearer rotated-fresh-token');
+				return codexDraftSse();
+			}
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(midTtlRes.status, 200);
+	assert.equal(tokenRefreshCount, 1);
+	assert.deepEqual(seenAuthHeaders, ['Bearer stale-mid-ttl-token', 'Bearer rotated-fresh-token']);
+	assert.equal((await midTtlRes.json()).recipe.title, 'Braised White Beans');
+
+	// 5. Host AI default-off FLAVORITHM_HOST_AI_SHARED gate and sharedHost credential retention on 401 -> 503 host_ai_unavailable.
+	const hostAdmin = await backend.registerUser(
+		'Host Boundary Admin',
+		'host-boundary-admin@example.test',
+		'a strong host boundary admin password'
+	);
+	const member = await backend.registerUser(
+		'Host Boundary Member',
+		'host-boundary-member@example.test',
+		'a strong host boundary member password'
+	);
+	const prevHostAdmin = process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+	const prevHostShared = process.env.FLAVORITHM_HOST_AI_SHARED;
+	try {
+		process.env.FLAVORITHM_HOST_ADMIN_USER_ID = hostAdmin.user.id;
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		const hostGrant = storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'host-boundary-subject',
+			email: 'host-boundary-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'host-initial-token',
+				refreshToken: 'host-refresh-token',
+				idToken: 'host-id-token',
+				codexAccountId: 'acct-host-boundary'
+			},
+			expiresAt: Date.now() + 3600_000,
+			earliestRefreshAt: 0
+		});
+		host.configureHostAI(hostAdmin.user.id, hostGrant.id, 'gpt-5-codex');
+
+		// Default-off FLAVORITHM_HOST_AI_SHARED denies non-admin fallback.
+		const unsharedMemberRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.156',
+				user: member.user,
+				body: { url: 'https://recipes.example.com/unstructured' }
+			}) as never,
+			{ pageFetcher }
+		);
+		assert.equal(unsharedMemberRes.status, 422);
+		assert.equal((await unsharedMemberRes.json()).code, 'ai_connection_required');
+
+		// When shared, persistent upstream 401 returns 503 host_ai_unavailable without wiping Host AI credentials.
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+		t.mock.method(globalThis, 'fetch', async () =>
+			Response.json({
+				access_token: 'host-rotated-token',
+				refresh_token: 'host-rotated-refresh',
+				expires_in: 3600
+			})
+		);
+		const shared401Res = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.157',
+				user: member.user,
+				body: { url: 'https://recipes.example.com/unstructured' },
+				fetcher: async () =>
+					Response.json({ error: { message: 'Upstream proxy 401' } }, { status: 401 })
+			}) as never,
+			{ pageFetcher }
+		);
+		assert.equal(shared401Res.status, 503);
+		assert.equal((await shared401Res.json()).code, 'host_ai_unavailable');
+		assert.ok(host.getHostAI(), 'non-terminal upstream 401 must not wipe Host AI credentials');
+	} finally {
+		host.configureHostAI(hostAdmin.user.id);
+		if (prevHostAdmin === undefined) delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		else process.env.FLAVORITHM_HOST_ADMIN_USER_ID = prevHostAdmin;
+		if (prevHostShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		else process.env.FLAVORITHM_HOST_AI_SHARED = prevHostShared;
+	}
+
+	// 6. Aborted request signal returns 499 request_cancelled.
+	const abortController = new AbortController();
+	abortController.abort();
+	const cancelledRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.158',
+			user: aiBoundaryUser.user,
+			body: { url: 'https://recipes.example.com/structured' },
+			signal: abortController.signal
+		}) as never,
+		{ pageFetcher }
+	);
+	assert.equal(cancelledRes.status, 499);
+	assert.equal((await cancelledRes.json()).code, 'request_cancelled');
 });

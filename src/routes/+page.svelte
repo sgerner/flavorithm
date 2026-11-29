@@ -4525,8 +4525,7 @@
 		if (input.image && !usingHostAI) {
 			await ensureModelCatalog();
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
-				resumeDialog = 'import';
-				void openSettings(true);
+				openImportAISettings();
 				notify(
 					'Your selected model accepts text only and cannot read photos. Choose a model with image input in Settings.'
 				);
@@ -6256,10 +6255,6 @@
 				{#if modal === 'import'}<RecipeImport
 						bind:session={importSession}
 						visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-						opensettings={() => {
-							resumeDialog = 'import';
-							void openSettings(true);
-						}}
 						capture={captureImport}
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}

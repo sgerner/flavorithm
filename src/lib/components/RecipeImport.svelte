@@ -82,9 +82,13 @@
 	$effect(() => {
 		if (visionSupported && visionBlocked) {
 			visionBlocked = false;
-			if (error === visionBlockedMessage) error = '';
+			if (error === visionBlockedMessage) {
+				error = '';
+				errorCode = '';
+			}
 		}
 	});
+	let handleOpenSettings = $derived(openSettings ?? opensettings);
 	let dragging = $state(false);
 	let photoInput = $state<HTMLInputElement>();
 	let heading = $state<HTMLHeadingElement>();
@@ -107,9 +111,13 @@
 	let showAISettingsAction = $derived(
 		!busy &&
 			Boolean(error) &&
+			!visionBlocked &&
+			!(session.photo && !visionSupported) &&
+			Boolean(handleOpenSettings) &&
 			(errorCode === 'ai_connection_required' ||
 				errorCode === 'host_ai_unavailable' ||
 				errorCode === 'chatgpt_reauth_required' ||
+				errorCode === 'chatgpt_account_not_found' ||
 				errorCode === 'provider_auth')
 	);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
@@ -260,6 +268,7 @@
 		if (!visionSupported) {
 			visionBlocked = true;
 			error = visionBlockedMessage;
+			errorCode = '';
 			return;
 		}
 		photoInput?.click();
@@ -273,6 +282,7 @@
 		if (!visionSupported) {
 			visionBlocked = true;
 			error = visionBlockedMessage;
+			errorCode = '';
 			if (photoInput) photoInput.value = '';
 			return;
 		}
@@ -348,6 +358,7 @@
 		if (session.photo && !visionSupported) {
 			visionBlocked = true;
 			error = visionBlockedMessage;
+			errorCode = '';
 			return;
 		}
 		error = '';
@@ -577,17 +588,19 @@
 				</div>{/if}
 		</div>
 		{#if error}<p class="error" id="import-capture-error" role="alert">{error}</p>
-			{#if (visionBlocked || (session.photo && !visionSupported)) && opensettings}<button
+			{#if (visionBlocked || (session.photo && !visionSupported)) && handleOpenSettings}<button
 					class="secondary"
 					type="button"
-					onclick={opensettings}>Open AI settings</button
+					onclick={() => handleOpenSettings?.()}>Open AI settings</button
 				>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
 					If a website can’t be read, copy its recipe text or attach a screenshot instead.
 				</p>{/if}{/if}
 		{#if !visionSupported && !error}<p class="field-help" role="status">
-				Your selected model accepts text only. Choose an image-capable model in{#if opensettings}
-					<button class="text-button" type="button" onclick={opensettings}>Settings</button>{:else}
+				Your selected model accepts text only. Choose an image-capable model in{#if handleOpenSettings}
+					<button class="text-button" type="button" onclick={() => handleOpenSettings?.()}
+						>Settings</button
+					>{:else}
 					Settings{/if} to import photos.
 			</p>{/if}
 		<div class="capture-actions">
@@ -595,7 +608,7 @@
 				>{:else if showAISettingsAction}<button
 					class="secondary"
 					type="button"
-					onclick={() => openSettings?.()}><Settings size={16} /> Open Settings</button
+					onclick={() => handleOpenSettings?.()}><Settings size={16} /> Open Settings</button
 				>{/if}
 			<button
 				class="primary full"
@@ -902,6 +915,7 @@
 					session.reviewingDraft = false;
 					draftSubmitted = false;
 					error = '';
+					errorCode = '';
 				}}><ChevronLeft size={18} />Back</button
 			><button class="primary" type="submit" disabled={voiceBusy}
 				><Check size={18} />Save recipe</button

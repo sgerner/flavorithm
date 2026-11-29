@@ -1827,6 +1827,13 @@ export type RecipeUrlImportFallback = {
 	reasoning?: ReasoningSettings;
 	connection?: { accessToken: string; codex?: boolean };
 	fetcher?: Fetcher;
+	onValidated?: () => void;
+	withConnection?: <T>(
+		operation: (resolved: {
+			connection: { accessToken: string; codex?: boolean };
+			fetcher: Fetcher;
+		}) => Promise<T>
+	) => Promise<T>;
 };
 
 function extractHtmlCharset(rawBytes: Uint8Array, contentType: string): string {
@@ -1944,38 +1951,55 @@ export async function importRecipeFromUrl(
 	}
 
 	assertRequestActive(requestSignal);
-	const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
-	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
-		await validateProviderAndReasoning(
-			{
-				provider: fallback.provider,
-				model: fallback.model,
-				apiKey: fallback.apiKey,
-				reasoning: fallback.reasoning
-			},
-			fallback.connection,
-			requestFetcher,
-			requestSignal
-		);
-
 	const prompt = buildCapturePrompt({
 		userText: '',
 		pageText,
 		sourceUrl
 	});
-	assertRequestActive(requestSignal);
-	const modelResult = await callProvider(
-		provider,
-		selectedModel,
-		selectedApiKey,
-		'capture',
-		prompt,
-		undefined,
-		requestFetcher,
-		reasoning,
-		reasoningActive,
-		requestSignal
-	);
+	let notifiedValidated = false;
+	const notifyValidated = () => {
+		if (notifiedValidated) return;
+		notifiedValidated = true;
+		fallback.onValidated?.();
+	};
+	const runFallbackModel = async (
+		connection: { accessToken: string; codex?: boolean } | undefined,
+		baseFetcher: Fetcher
+	) => {
+		const requestFetcher = withRequestSignal(baseFetcher, requestSignal);
+		const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
+			await validateProviderAndReasoning(
+				{
+					provider: fallback.provider,
+					model: fallback.model,
+					apiKey: fallback.apiKey,
+					reasoning: fallback.reasoning
+				},
+				connection,
+				requestFetcher,
+				requestSignal,
+				notifyValidated
+			);
+		notifyValidated();
+		assertRequestActive(requestSignal);
+		return callProvider(
+			provider,
+			selectedModel,
+			selectedApiKey,
+			'capture',
+			prompt,
+			undefined,
+			requestFetcher,
+			reasoning,
+			reasoningActive,
+			requestSignal
+		);
+	};
+	const modelResult = fallback.withConnection
+		? await fallback.withConnection((resolved) =>
+				runFallbackModel(resolved.connection, resolved.fetcher)
+			)
+		: await runFallbackModel(fallback.connection, fallback.fetcher ?? fetch);
 	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
 	if (!parsed.success) throw invalidProviderResult();
 	const { assumptions: modelAssumptions, ...draft } = parsed.data;
