@@ -82,20 +82,37 @@ function injectPlannerHook(svelteSource: string): string {
 		formatCompletedDate,
 		openRecipePicker,
 		choosePickedRecipe,
+		planRecipe,
+		addMeal,
 		openCookDialog,
 		markMealCooked,
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
 		editPlannedMeal,
 		saveMealChanges,
-		planRecipe,
-		addMeal,
 		stepWeek,
 		showCurrentWeek,
 		navigate,
 		clearHouseholdViewState,
 		recordCalendarScroll,
+		setPlannedDraft: (
+			date: string,
+			slot: string,
+			servings: number | null,
+			recipeId?: string
+		) => {
+			mealDate = date;
+			mealSlot = slot;
+			plannedServings = servings;
+			if (recipeId !== undefined) editingMealRecipeId = recipeId;
+		},
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(value: number | undefined) { selectedMealServings = value; },
+		get selectedDetailTab() { return selectedDetailTab; },
+		set selectedDetailTab(value: 'recipe' | 'nutrition') { selectedDetailTab = value; },
 		get mealDate() { return mealDate; },
 		set mealDate(value: string) { mealDate = value; },
 		get mealSlot() { return mealSlot; },
@@ -104,21 +121,22 @@ function injectPlannerHook(svelteSource: string): string {
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealRecipeId() { return editingMealRecipeId; },
 		set editingMealRecipeId(value: string) { editingMealRecipeId = value; },
+		get pickingForSlot() { return pickingForSlot; },
+		set pickingForSlot(value: boolean) { pickingForSlot = value; },
+		get editingMealId() { return editingMealId; },
 		get formSubmitted() { return formSubmitted; },
 		set formSubmitted(value: boolean) { formSubmitted = value; },
 		get mealDateError() { return mealDateError; },
-		get toastUndo() { return toastUndo; },
+		set dialogFormEl(value: HTMLFormElement | undefined) { dialogFormEl = value; },
+		set calendarGrid(value: HTMLDivElement | undefined) { calendarGrid = value; },
 		setCalendarGridForTest: (value: HTMLDivElement | undefined) => {
 			calendarGrid = value;
 		},
 		getPlannerScrollMapForTest: () => new Map(plannerScrollByWeek),
 		getPlannerVisitedForTest: () => plannerVisited,
-		setPlannedDraft: (date: string, slot: string, servings: number, recipeId?: string) => {
-			mealDate = date;
-			mealSlot = slot;
-			plannedServings = servings;
-			if (recipeId !== undefined) editingMealRecipeId = recipeId;
-		},
+		get editingShoppingId() { return editingShoppingId; },
+		set editingShoppingId(value: string) { editingShoppingId = value; },
+		get toastUndo() { return toastUndo; },
 		useLeftovers: (meal: Meal) => { meal.leftoverServings = 0; },
 		rateRecipe: (recipe: Recipe, rating: number) => {
 			recipe.rating = rating;
@@ -227,30 +245,38 @@ type PlannerHarnessApi = {
 	) => string;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
+	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
+	addMeal: (event?: SubmitEvent) => Promise<void>;
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
-	saveMealChanges: () => Promise<void>;
-	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
-	addMeal: (event?: SubmitEvent) => Promise<void>;
+	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
 	stepWeek: (delta: number) => void;
 	showCurrentWeek: () => void;
 	navigate: (id: string) => void;
 	clearHouseholdViewState: () => void;
 	recordCalendarScroll: () => void;
+	setPlannedDraft: (date: string, slot: string, servings: number | null, recipeId?: string) => void;
 	modal: string;
+	selected: Recipe | null;
+	selectedMealServings: number | undefined;
+	selectedDetailTab: 'recipe' | 'nutrition';
 	mealDate: string;
 	mealSlot: string;
 	plannedServings: number | null;
 	editingMealRecipeId: string;
+	pickingForSlot: boolean;
+	readonly editingMealId: string;
 	formSubmitted: boolean;
 	readonly mealDateError: string;
-	readonly toastUndo: (() => void) | null;
+	dialogFormEl: HTMLFormElement | undefined;
+	calendarGrid: HTMLDivElement | undefined;
 	setCalendarGridForTest: (value: any) => void;
 	getPlannerScrollMapForTest: () => Map<number, number>;
 	getPlannerVisitedForTest: () => boolean;
-	setPlannedDraft: (date: string, slot: string, servings: number, recipeId?: string) => void;
+	editingShoppingId: string;
+	readonly toastUndo: (() => void) | null;
 	useLeftovers: (meal: Meal) => void;
 	rateRecipe: (recipe: Recipe, rating: number) => void;
 	logout: () => Promise<void>;
@@ -451,6 +477,7 @@ function createReactivePlanner(options?: {
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
 	const navigatorState = { onLine: options?.onLine ?? true };
+	let mobileViewport = Boolean(options?.mobileViewport);
 	let fetchImpl: typeof fetch =
 		options?.fetch ??
 		(async () =>
@@ -565,20 +592,16 @@ function createReactivePlanner(options?: {
 				reload: () => {}
 			},
 			scrollTo: () => {},
-			...(options?.mobileViewport
-				? {
-						matchMedia: (query: string) => ({
-							matches: query.includes('900px') || query.includes('650px'),
-							media: query,
-							addEventListener: () => {},
-							removeEventListener: () => {}
-						}),
-						getComputedStyle: () => ({
-							scrollPaddingInlineStart: '16px',
-							scrollPaddingLeft: '16px'
-						})
-					}
-				: {})
+			matchMedia: (query: string) => ({
+				matches: mobileViewport && (query.includes('900px') || query.includes('650px')),
+				media: query,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			}),
+			getComputedStyle: () => ({
+				scrollPaddingInlineStart: '16px',
+				scrollPaddingLeft: '16px'
+			})
 		},
 		fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args)
 	};
@@ -597,6 +620,9 @@ function createReactivePlanner(options?: {
 		navigatorState,
 		setFetch: (next: typeof fetch) => {
 			fetchImpl = next;
+		},
+		setMobileViewport: (next: boolean) => {
+			mobileViewport = next;
 		},
 		storage,
 		dispose
@@ -1026,6 +1052,206 @@ test('choosing a recipe for a planner slot keeps valid servings above 24', () =>
 		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
 		assert.equal(api.kitchen.meals[0].recipeId, recipe.id);
 		assert.equal(api.kitchen.meals[0].servings, 250);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('meal handlers enforce slot guards, focus invalid fields, and reset post-schedule UI state cleanly', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setMobileViewport } = harness;
+		const recipe = makeRecipe('r-schedule', 'Roasted Squash');
+		recipe.servings = 2;
+		recipe.ingredients = [{ name: 'butternut squash', quantity: 2, unit: 'each' }];
+		const otherRecipe = makeRecipe('r-other', 'Herb Focaccia');
+		const monday = api.dateKey(api.week[0]);
+		const friday = api.dateKey(api.week[4]);
+		const nextWeekMondayDate = new Date(api.week[0]);
+		nextWeekMondayDate.setDate(nextWeekMondayDate.getDate() + 7);
+		const nextMonday = api.dateKey(nextWeekMondayDate);
+		const nextWeekFridayDate = new Date(nextWeekMondayDate);
+		nextWeekFridayDate.setDate(nextWeekFridayDate.getDate() + 4);
+		const nextFriday = api.dateKey(nextWeekFridayDate);
+		const twoWeeksMondayDate = new Date(nextWeekMondayDate);
+		twoWeeksMondayDate.setDate(twoWeeksMondayDate.getDate() + 7);
+		const twoWeeksMonday = api.dateKey(twoWeeksMondayDate);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [],
+			recipes: [recipe, otherRecipe],
+			meals: [],
+			shopping: []
+		};
+
+		let focusedCount = 0;
+		const fakeForm = {
+			querySelector: () => ({
+				closest: () => null,
+				scrollIntoView: () => {},
+				focus: () => {
+					focusedCount += 1;
+				}
+			})
+		} as unknown as HTMLFormElement;
+		api.dialogFormEl = fakeForm;
+
+		// 1. Invalid slot in choosePickedRecipe skips direct scheduling and opens the plan modal on Dinner.
+		api.page = 'discover';
+		api.openRecipePicker({ date: friday, slot: 'Brunch' });
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.mealSlot, 'Dinner');
+		assert.equal(api.pickingForSlot, false);
+		assert.equal(api.selected?.id, recipe.id);
+
+		// 2. Invalid slot in addMeal is ignored without mutating meals or closing the modal.
+		api.mealSlot = 'Snack';
+		await api.addMeal();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'plan');
+
+		// 3. Invalid date/servings in addMeal marks formSubmitted and focuses the first invalid control.
+		api.mealSlot = 'Dinner';
+		api.mealDate = '';
+		api.plannedServings = 0;
+		await api.addMeal();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'plan');
+		assert.equal(focusedCount, 1);
+
+		// 4. Valid addMeal updates meals synchronously, clears selection/dialog state, navigates to planner,
+		// and sets pendingPlannerScrollDate before page='planner' so target-day scroll is not cancelled.
+		const scrolledLefts: number[] = [];
+		setMobileViewport(true);
+		const todayDate = api.dateKey(new Date());
+		const targetScrollDate = friday > todayDate ? friday : nextFriday;
+		const initialScheduledWeek = targetScrollDate === friday ? monday : nextMonday;
+		const movedScheduledMonday = targetScrollDate === friday ? nextMonday : twoWeeksMonday;
+		api.calendarGrid = {
+			isConnected: true,
+			clientLeft: 0,
+			scrollLeft: 0,
+			scrollWidth: 2460,
+			clientWidth: 390,
+			getBoundingClientRect: () => ({ left: 0 }),
+			querySelectorAll: () => [
+				{ dataset: { date: todayDate }, getBoundingClientRect: () => ({ left: 16 }) },
+				{ dataset: { date: targetScrollDate }, getBoundingClientRect: () => ({ left: 1060 }) }
+			],
+			querySelector: () => ({
+				dataset: { date: todayDate },
+				getBoundingClientRect: () => ({ left: 16 })
+			}),
+			scrollTo: ({ left }: { left: number }) => {
+				scrolledLefts.push(left);
+			}
+		} as unknown as HTMLDivElement;
+
+		api.page = 'discover';
+		api.editingShoppingId = 'stale-shopping-item';
+		api.selectedMealServings = 6;
+		api.selectedDetailTab = 'nutrition';
+		api.mealDate = targetScrollDate;
+		api.mealSlot = 'Breakfast';
+		api.plannedServings = 3;
+
+		const addPromise = api.addMeal();
+		// Synchronous state updates happen before any microtask yield, including #97's weekly shopping scope creation.
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0].date, targetScrollDate);
+		assert.equal(api.kitchen.meals[0].slot, 'Breakfast');
+		assert.equal(api.kitchen.meals[0].servings, 3);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
+			[{ name: 'butternut squash', quantity: 3, sourceKey: `week:${initialScheduledWeek}` }]
+		);
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.mealDate, '');
+		assert.equal(api.mealSlot, 'Dinner');
+		assert.equal(api.plannedServings, 2);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'Meal scheduled.');
+		await addPromise;
+		await svelte.tick();
+		await svelte.tick();
+		assert.deepEqual(scrolledLefts, [1044]);
+
+		// 5. saveMealChanges enforces slot guard + invalid-field focus, promotes sample meals and refreshes
+		// both vacated and target weeks (#97), resets dialog state on valid save, and preserves selected/page.
+		api.kitchen.meals[0].sample = true;
+		const scheduledMeal = api.kitchen.meals[0];
+		api.editingShoppingId = api.kitchen.shopping[0].id;
+		api.page = 'recipes';
+		api.selected = otherRecipe;
+		api.selectedMealServings = 5;
+		api.selectedDetailTab = 'nutrition';
+		api.editPlannedMeal(scheduledMeal);
+		api.setPlannedDraft(movedScheduledMonday, 'Midnight', 4);
+		await api.saveMealChanges();
+		assert.equal(api.kitchen.meals[0].slot, 'Breakfast');
+		assert.equal(api.modal, 'editMeal');
+
+		api.setPlannedDraft('', 'Lunch', null);
+		await api.saveMealChanges();
+		assert.equal(api.formSubmitted, true);
+		assert.equal(focusedCount, 2);
+		assert.equal(api.modal, 'editMeal');
+
+		api.setPlannedDraft(movedScheduledMonday, 'Lunch', 5);
+		void api.saveMealChanges();
+		assert.equal(api.kitchen.meals[0].date, movedScheduledMonday);
+		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
+		assert.equal(api.kitchen.meals[0].servings, 5);
+		assert.equal(api.kitchen.meals[0].sample, undefined);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
+			[{ name: 'butternut squash', quantity: 5, sourceKey: `week:${movedScheduledMonday}` }]
+		);
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.editingMealId, '');
+		assert.equal(api.mealDate, '');
+		assert.equal(api.mealSlot, 'Dinner');
+		assert.equal(api.plannedServings, 2);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'recipes');
+		assert.equal(api.selected?.id, otherRecipe.id);
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// 6. choosePickedRecipe resets dialog/selection state, navigates to planner, populates target week
+		// shopping (#97), and supports Undo (reconciling weekly shopping even if the meal was moved).
+		api.openRecipePicker({ date: friday, slot: 'Dinner' });
+		api.page = 'recipes';
+		api.selected = otherRecipe;
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.kitchen.meals.length, 2);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.sourceKey === `week:${monday}`)?.quantity,
+			2
+		);
+		assert.equal(api.pickingForSlot, false);
+		assert.equal(api.mealDate, '');
+		assert.equal(api.mealSlot, 'Dinner');
+		assert.equal(api.plannedServings, 2);
+		assert.equal(api.selected, null);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, `${recipe.title} scheduled.`);
+		assert.equal(typeof api.toastUndo, 'function');
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === `week:${monday}`),
+			false
+		);
 	} finally {
 		harness.dispose();
 	}

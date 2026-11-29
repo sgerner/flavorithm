@@ -946,6 +946,8 @@ const pageHookCode = `
 		set members(value: Array<{ id: string; name: string; email: string; role: string }>) { members = value; },
 		get mealDate() { return mealDate; },
 		set mealDate(value: string) { mealDate = value; },
+		get mealSlot() { return mealSlot; },
+		set mealSlot(value: string) { mealSlot = value; },
 		get plannedServings() { return plannedServings; },
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealId() { return editingMealId; },
@@ -1014,6 +1016,7 @@ type PageFormApi = {
 	canManageHousehold: boolean;
 	members: Array<{ id: string; name: string; email: string; role: string }>;
 	mealDate: string;
+	mealSlot: string;
 	plannedServings: number | null;
 	editingMealId: string;
 	editingMealRecipeId: string;
@@ -1117,10 +1120,65 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	const planTags = assertValidRenderedAccessibility(planInvalidHtml, '+page plan invalid');
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-invalid'], 'true');
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['min'], renderedTodayKey);
+	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-describedby'], 'plan-date-error');
+	assert.equal(getTagById(planTags, 'plan-date-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(planTags, 'plan-slot')?.attrs['aria-invalid'], 'false');
 	assert.equal(
 		getTagById(planTags, 'plan-servings')?.attrs['aria-describedby'],
 		'plan-servings-help plan-servings-error'
 	);
+	assert.equal(getTagById(planTags, 'plan-servings-error')?.attrs.role, undefined);
+
+	const editMealInvalidHtml = renderPageModal((api) => {
+		const meal = api.kitchen.meals[0];
+		api.editingMealId = meal.id;
+		api.modal = 'editMeal';
+		api.mealDate = '';
+		api.mealSlot = 'Lunch';
+		api.plannedServings = 0;
+		api.formSubmitted = true;
+	});
+	const editMealTags = assertValidRenderedAccessibility(
+		editMealInvalidHtml,
+		'+page editMeal invalid'
+	);
+	assert.equal(getTagById(editMealTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editMealTags, 'edit-meal-date')?.attrs['aria-describedby'],
+		'edit-meal-date-error'
+	);
+	assert.equal(getTagById(editMealTags, 'edit-meal-date-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(editMealTags, 'edit-meal-slot')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editMealTags, 'edit-meal-servings')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editMealTags, 'edit-meal-servings')?.attrs['aria-describedby'],
+		'edit-meal-servings-help edit-meal-servings-error'
+	);
+	assert.equal(getTagById(editMealTags, 'edit-meal-servings-error')?.attrs.role, undefined);
+
+	const editMealServingsOnlyHtml = renderPageModal((api) => {
+		const meal = api.kitchen.meals[0];
+		api.editingMealId = meal.id;
+		api.modal = 'editMeal';
+		api.mealDate = '2026-11-30';
+		api.mealSlot = 'Breakfast';
+		api.plannedServings = 0;
+		api.formSubmitted = true;
+	});
+	const editMealServingsTags = assertValidRenderedAccessibility(
+		editMealServingsOnlyHtml,
+		'+page editMeal servings-only invalid'
+	);
+	assert.equal(getTagById(editMealServingsTags, 'edit-meal-date')?.attrs['aria-invalid'], 'false');
+	assert.equal(
+		getTagById(editMealServingsTags, 'edit-meal-date')?.attrs['aria-describedby'],
+		undefined
+	);
+	assert.equal(
+		getTagById(editMealServingsTags, 'edit-meal-servings')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(getTagById(editMealServingsTags, 'edit-meal-servings-error')?.attrs.role, 'alert');
 
 	const historicalDate = '2026-11-15';
 	const editMealHtml = renderPageModal((api) => {
@@ -1130,10 +1188,13 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		api.mealDate = '2026-11-10';
 		api.formSubmitted = true;
 	});
-	const editMealTags = assertValidRenderedAccessibility(editMealHtml, '+page editMeal invalid');
-	assert.equal(getTagById(editMealTags, 'edit-meal-recipe')?.tag, 'select');
-	assert.equal(getTagById(editMealTags, 'edit-meal-date')?.attrs['min'], historicalDate);
-	assert.equal(getTagById(editMealTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
+	const editMealHistoricalTags = assertValidRenderedAccessibility(
+		editMealHtml,
+		'+page editMeal historical min invalid'
+	);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-recipe')?.tag, 'select');
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['min'], historicalDate);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
 
 	const cookInvalidHtml = renderPageModal((api) => {
 		const meal = api.kitchen.meals[0];
