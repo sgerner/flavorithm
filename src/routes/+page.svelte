@@ -3868,8 +3868,7 @@
 		const additions = buildShoppingList(items, kitchen.pantry, meals);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		selected = null;
 		page = 'shopping';
 		notify(
@@ -4044,8 +4043,7 @@
 			) {
 				kitchen.pantry = previousPantry;
 				kitchen.shopping = previousShopping;
-				if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-					clearEditingShoppingState();
+				pruneEditingShoppingState();
 			} else {
 				notify('Your kitchen changed again. Review the current items before editing.');
 			}

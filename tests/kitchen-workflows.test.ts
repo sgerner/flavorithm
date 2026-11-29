@@ -83,6 +83,7 @@ import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import type {
 	AppState,
 	Ingredient,
+	Meal,
 	Preferences,
 	Recipe,
 	ShoppingItem,
@@ -2247,15 +2248,21 @@ type ShoppingHarnessApi = {
 	page: string;
 	user: User | null;
 	shoppingFilter: ShoppingFilter;
+	shoppingText: string;
+	deductPantry: boolean;
 	readonly checkedCount: number;
 	readonly remainingShoppingCount: number;
 	readonly visibleShopping: ShoppingItem[];
+	addShoppingQuickItem: () => void;
 	exportList: () => Promise<void>;
 	movePurchasedToPantry: () => void;
 	removeShoppingItem: (item: ShoppingItem) => void;
 	freshKitchen: () => void;
 	clearHouseholdViewState: () => void;
 	openButlerControl: (target: string) => void;
+	openCookDialog: (meal: Meal) => void;
+	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	applyButler: (commands: butlerMod.ButlerCommand[], expectedSnapshot: string) => string;
 	startEditingShoppingItem: (item: ShoppingItem) => Promise<void>;
 	setEditingDraftName: (name: string) => void;
 };
@@ -2283,15 +2290,23 @@ function createShoppingPageHarness() {
 		set user(value: User | null) { user = value; },
 		get shoppingFilter() { return shoppingFilter; },
 		set shoppingFilter(value: ShoppingFilter) { shoppingFilter = value; },
+		get shoppingText() { return shoppingText; },
+		set shoppingText(value: string) { shoppingText = value; },
+		get deductPantry() { return deductPantry; },
+		set deductPantry(value: boolean) { deductPantry = value; },
 		get checkedCount() { return checkedCount; },
 		get remainingShoppingCount() { return remainingShoppingCount; },
 		get visibleShopping() { return visibleShopping; },
+		addShoppingQuickItem,
 		exportList,
 		movePurchasedToPantry,
 		removeShoppingItem,
 		freshKitchen,
 		clearHouseholdViewState,
 		openButlerControl,
+		openCookDialog,
+		markMealCooked,
+		applyButler,
 		startEditingShoppingItem,
 		setEditingDraftName: (nextName: string) => {
 			if (editingShoppingDraft) editingShoppingDraft.name = nextName;
@@ -2740,6 +2755,126 @@ test('+page.svelte exportList serializes visibleShopping, gates empty views, and
 		api.kitchen = state({ shopping: [shopping('salt', 'Salt', 1, 'box', false)] });
 		api.shoppingFilter = 'unpurchased';
 		api.clearHouseholdViewState();
+		assert.equal(api.shoppingFilter, 'all');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction and checked-row behavior across filters and exports', async () => {
+	const { createReactiveShopping } = createShoppingPageHarness();
+	const harness = createReactiveShopping();
+	try {
+		const { api, copiedTexts } = harness;
+		api.page = 'shopping';
+		const pasta = recipe({
+			id: 'pasta',
+			title: 'Garlic Pasta',
+			servings: 2,
+			ingredients: [
+				{ name: 'pasta', quantity: 200, unit: 'g' },
+				{ name: 'garlic', quantity: 4, unit: 'clove' }
+			]
+		});
+		const plannedDinner: Meal = {
+			id: 'dinner-1',
+			date: '2026-11-30',
+			slot: 'Dinner',
+			recipeId: 'pasta',
+			servings: 2
+		};
+
+		api.kitchen = refreshWeekShopping(
+			state({
+				recipes: [pasta],
+				pantry: [
+					{ id: 'p-garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' }
+				],
+				meals: [plannedDinner],
+				shopping: [
+					shopping('manual-bought', 'Butter', 1, 'stick', true),
+					shopping('manual-open', 'Lemon', 2, 'each', false)
+				]
+			}),
+			'2026-11-30',
+			new Date('2026-11-30T12:00:00Z')
+		);
+
+		// #79: unchecked retained + generated rows precede checked rows; quick-add inserts ahead of checked rows
+		api.shoppingText = 'Parsley';
+		api.addShoppingQuickItem();
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => ({ name: item.name, checked: item.checked })),
+			[
+				{ name: 'Lemon', checked: false },
+				{ name: 'pasta', checked: false },
+				{ name: 'Parsley', checked: false },
+				{ name: 'Butter', checked: true }
+			]
+		);
+
+		api.shoppingFilter = 'all';
+		await api.exportList();
+		assert.deepEqual(copiedTexts, [
+			'☐ 2 each Lemon\n☐ 200 g pasta\n☐ 1 piece Parsley\n✓ 1 stick Butter'
+		]);
+		copiedTexts.length = 0;
+
+		// #85/#97: UI openCookDialog defaults deductPantry to false; completing without deduction preserves checked weekly rows
+		const pastaRow = api.kitchen.shopping.find((item) => item.name === 'pasta');
+		assert.ok(pastaRow);
+		pastaRow.checked = true;
+		api.shoppingFilter = 'unpurchased';
+
+		api.openCookDialog(plannedDinner);
+		assert.equal(api.deductPantry, false);
+		await api.markMealCooked();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 6);
+		assert.ok(api.kitchen.shopping.some((item) => item.name === 'pasta' && item.checked));
+		assert.equal(api.shoppingFilter, 'unpurchased');
+
+		// #85/#97: Basil meal.complete requires explicit deductPantry and retires checked rows when pantry stock is replenished
+		const secondDinner: Meal = {
+			id: 'dinner-2',
+			date: '2026-12-01',
+			slot: 'Dinner',
+			recipeId: 'pasta',
+			servings: 2
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [...api.kitchen.meals, secondDinner],
+			shopping: [shopping('wk-pasta-checked', 'pasta', 400, 'g', true, 'week:2026-11-30')]
+		};
+		api.shoppingFilter = 'unpurchased';
+		api.applyButler(
+			[
+				{
+					type: 'meal.complete',
+					id: 'dinner-2',
+					deductPantry: true,
+					leftoverServings: 1
+				}
+			],
+			JSON.stringify(api.kitchen)
+		);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 2);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0]?.quantity, 200);
+		assert.equal(api.kitchen.shopping[0]?.checked, true);
+		assert.equal(api.shoppingFilter, 'unpurchased');
+
+		// Replenishing pantry stock via Basil retires the remaining 200g checked weekly row and resets shoppingFilter to 'all'
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: { id: 'p-pasta', name: 'pasta', quantity: 200, unit: 'g', category: 'Pantry' }
+				}
+			],
+			JSON.stringify(api.kitchen)
+		);
+		assert.equal(api.kitchen.shopping.length, 0);
 		assert.equal(api.shoppingFilter, 'all');
 	} finally {
 		harness.dispose();
