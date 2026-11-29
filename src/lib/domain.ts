@@ -445,9 +445,11 @@ const exactCategoryByNormalizedName: Record<string, string> = {
 	'worcestershire sauce': 'Oils & condiments',
 
 	// Spices
+	allspice: 'Spices',
 	'bay leaf': 'Spices',
 	'bay leaves': 'Spices',
 	'black pepper': 'Spices',
+	cardamom: 'Spices',
 	cayenne: 'Spices',
 	'chili flakes': 'Spices',
 	'chili powder': 'Spices',
@@ -467,8 +469,10 @@ const exactCategoryByNormalizedName: Record<string, string> = {
 	'smoked paprika': 'Spices',
 	pepper: 'Spices',
 	'red pepper flakes': 'Spices',
+	saffron: 'Spices',
 	salt: 'Spices',
 	'sea salt': 'Spices',
+	sumac: 'Spices',
 	turmeric: 'Spices'
 };
 

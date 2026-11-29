@@ -241,7 +241,7 @@ type PlannerHarnessApi = {
 	exportList: () => Promise<void>;
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	savePantryEdit: (restoreFocusOrItem?: boolean | AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	cancelPantryEdit: () => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
 	setPantryDraftFields: (patch: Record<string, unknown>) => void;
@@ -1473,7 +1473,7 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 			name: `  Smoked paprika ${'x'.repeat(210)}  `,
 			category: 'Herbs'
 		});
-		await api.savePantryEdit(api.kitchen.pantry[0]);
+		await api.savePantryEdit();
 
 		assert.equal(api.pantryDraft, null);
 		assert.equal(api.kitchen.pantry[0].id, 'lot-paprika');
@@ -1487,7 +1487,7 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 		const previousName = api.kitchen.pantry[0].name;
 		await api.startPantryEdit(api.kitchen.pantry[0]);
 		api.setPantryDraftFields({ name: '   ' });
-		await api.savePantryEdit(api.kitchen.pantry[0]);
+		await api.savePantryEdit();
 		assert.equal(api.kitchen.pantry[0].name, previousName);
 
 		// 3. Cancel restores focus to the row edit trigger without mutating the item.
@@ -1620,6 +1620,36 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		api.setShoppingDraftQuantity(0.5773246);
 		await api.finishEditingShoppingItem(api.kitchen.shopping[0]);
 		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
+
+		// Moving checked sub-0.01 / 6-decimal purchases into pantry preserves 6-decimal precision,
+		// infers canonical categories, and preserves #173 blank-quantity fallback & row-switch auto-save in grouped view.
+		api.kitchen.shopping[0].checked = true;
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		api.page = 'pantry';
+		const milkLot = api.kitchen.pantry.find((item) => item.name === 'milk')!;
+		const saffronLot = api.kitchen.pantry.find((item) => item.name === 'saffron')!;
+		assert.equal(milkLot.quantity, 0.577325);
+		assert.equal(milkLot.category, 'Dairy & eggs');
+		assert.equal(saffronLot.quantity, 0.005);
+		assert.equal(saffronLot.category, 'Spices');
+
+		// Clearing quantity while renaming and switching rows auto-saves without zeroing 0.005 tsp stock;
+		// explicit '0' depletes the second row and updates stock filter counts.
+		await api.startPantryEdit(saffronLot);
+		api.setPantryDraftFields({ name: 'Spanish saffron', quantity: '' });
+		await api.startPantryEdit(milkLot);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.name,
+			'Spanish saffron'
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.quantity, 0.005);
+
+		api.setPantryDraftQuantity('0');
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === milkLot.id)?.quantity, 0);
+		assert.deepEqual(api.pantryStockSummary, { total: 2, inStock: 1, depleted: 1 });
 	} finally {
 		harness.dispose();
 	}
