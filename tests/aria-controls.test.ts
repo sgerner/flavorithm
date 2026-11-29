@@ -975,6 +975,11 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		pantryFilteredDoc,
 		(el) => hasClass(el, 'expiry-filters') && el.attrs.get('role') === 'group'
 	)[0]!;
+	assert.equal(
+		queryAll(filteredExpiryGroup, (el) => hasClass(el, 'filter-count')).length,
+		3,
+		'expected .filter-count badges inside .expiry-filters'
+	);
 	assert.deepEqual(
 		queryAll(filteredExpiryGroup, (el) => el.tag === 'button').map((btn) =>
 			accessibleName(btn, filteredIds)
