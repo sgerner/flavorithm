@@ -381,6 +381,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set prompt(value: string) { prompt = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
@@ -467,6 +469,14 @@ type PageContinuationApi = {
 	mobileNav: boolean;
 	prompt: string;
 	apiKey: string;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: unknown[];
+	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
 	pantryInput: string;
@@ -1447,7 +1457,8 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 	).outputText;
 
 	const recipeImportBodies: Record<string, unknown>[] = [];
-	let return422 = false;
+	let importErrorResponse: { status: number; body: Record<string, unknown> } | null = null;
+	let hostReportedByConnections: { model: string } | null = null;
 	const structuredRecipe = makeRecipe('smashed-potatoes', 'Crispy Smashed Potatoes');
 	structuredRecipe.saved = false;
 	structuredRecipe.provenance = 'web-import';
@@ -1468,17 +1479,27 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: Boolean(hostReportedByConnections),
+						mode: 'local',
+						host: hostReportedByConnections,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
 			if (url.endsWith('/api/recipe-import')) {
 				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
 				recipeImportBodies.push(body);
-				if (return422) {
-					return new Response(
-						JSON.stringify({
-							error:
-								'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
-						}),
-						{ status: 422, headers: { 'content-type': 'application/json' } }
-					);
+				if (importErrorResponse) {
+					const nextError = importErrorResponse;
+					importErrorResponse = null;
+					return new Response(JSON.stringify(nextError.body), {
+						status: nextError.status,
+						headers: { 'content-type': 'application/json' }
+					});
 				}
 				return new Response(
 					JSON.stringify({
@@ -1629,7 +1650,14 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		// 3. HTTP 422 on unstructured page shows Open Settings, invokes openSettings('ai') + { kind: 'import' },
 		//    and closing Settings (both unready and ready) reopens Import a recipe with url and text intact.
 		disposeImport();
-		return422 = true;
+		const unstructured422 = {
+			status: 422,
+			body: {
+				error:
+					'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
+			}
+		};
+		importErrorResponse = unstructured422;
 		api.importSession = {
 			...importSessionMod.emptyImportSession(),
 			url: 'https://blog.example.test/unstructured-chili',
@@ -1687,6 +1715,104 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
 		assert.equal(api.importSession.text, 'Make it vegetarian');
+
+		// 4. Stale Host AI (host_ai_unavailable after host was disabled) refreshes connections and retries with personal AI.
+		disposeImport();
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		hostReportedByConnections = null;
+		importErrorResponse = {
+			status: 503,
+			body: {
+				error: 'Host AI is temporarily unavailable. Try again or use a personal model in Settings.',
+				code: 'host_ai_unavailable'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: 'Make it vegetarian'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		const beforeStaleRetryCount = recipeImportBodies.length;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, beforeStaleRetryCount + 2);
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: false,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: aiConnectionsMod.HOST_CONNECTION_ID
+		});
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount + 1], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'sk-connected-after-422'
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Smashed Potatoes');
+
+		// 5. 422 output_truncated does NOT falsely trigger Open Settings, whereas 409 provider_auth DOES offer Open Settings.
+		disposeImport();
+		importErrorResponse = {
+			status: 422,
+			body: {
+				error: 'The model stopped before finishing its response. Try again or shorten the request.',
+				code: 'output_truncated'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: ''
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, false);
+
+		importErrorResponse = {
+			status: 409,
+			body: {
+				error: 'OpenAI rejected the API key or model access.',
+				code: 'provider_auth'
+			}
+		};
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, true);
 	} finally {
 		disposeImport();
 		harness.dispose();

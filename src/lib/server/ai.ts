@@ -1934,6 +1934,9 @@ export async function importRecipeFromUrl(
 		notes?: string;
 		authenticated?: boolean;
 		resolveFallback?: () => Promise<RecipeUrlImportFallback | null>;
+		runFallback?: <T>(
+			execute: (fallback: RecipeUrlImportFallback, onValidated?: () => void) => Promise<T>
+		) => Promise<{ handled: true; value: T } | { handled: false }>;
 	},
 	pageFetcher: SecureRecipePageFetcher = secureRecipePageFetcher,
 	requestSignal?: AbortSignal
@@ -1976,31 +1979,6 @@ export async function importRecipeFromUrl(
 		throw new AIRequestError('The selected page does not contain readable recipe content.', 422);
 	}
 
-	const fallback = input.resolveFallback ? await input.resolveFallback() : null;
-	if (!fallback) {
-		throw new AIRequestError(
-			input.authenticated === false
-				? 'This page does not include structured recipe data. Sign in and connect a model in Settings to extract it, or paste the recipe text.'
-				: 'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
-			422
-		);
-	}
-
-	assertRequestActive(requestSignal);
-	const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
-	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
-		await validateProviderAndReasoning(
-			{
-				provider: fallback.provider,
-				model: fallback.model,
-				apiKey: fallback.apiKey,
-				reasoning: fallback.reasoning
-			},
-			fallback.connection,
-			requestFetcher,
-			requestSignal
-		);
-
 	const userNotes = combinedNotes
 		? stripDuplicateRecipeTitles(combinedNotes, pageTitles).join('\n')
 		: '';
@@ -2009,40 +1987,84 @@ export async function importRecipeFromUrl(
 		pageText,
 		sourceUrl
 	});
-	assertRequestActive(requestSignal);
-	const modelResult = await callProvider(
-		provider,
-		selectedModel,
-		selectedApiKey,
-		'capture',
-		prompt,
-		undefined,
-		requestFetcher,
-		reasoning,
-		reasoningActive,
-		requestSignal
-	);
-	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-	if (!parsed.success) throw invalidProviderResult();
-	const { assumptions: modelAssumptions, ...draft } = parsed.data;
-	const serverAssumptions: string[] = [];
-	const ingredients = draft.ingredients.map((ingredient) => {
-		const coerced = coerceCaptureIngredient(ingredient);
-		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-		return coerced.ingredient;
-	});
-	return {
-		recipe: {
-			id: crypto.randomUUID(),
-			...draft,
-			ingredients,
-			image: '',
-			...(sourceUrl ? { source: sourceUrl } : {}),
-			saved: false,
-			provenance: 'web-import'
-		},
-		assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions)
+
+	const executeFallback = async (
+		fallback: RecipeUrlImportFallback,
+		onValidated?: () => void
+	): Promise<{ recipe: Recipe; assumptions: string[] }> => {
+		let validatedNotified = false;
+		const notifyValidated = () => {
+			if (validatedNotified) return;
+			validatedNotified = true;
+			onValidated?.();
+		};
+		assertRequestActive(requestSignal);
+		const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
+		const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
+			await validateProviderAndReasoning(
+				{
+					provider: fallback.provider,
+					model: fallback.model,
+					apiKey: fallback.apiKey,
+					reasoning: fallback.reasoning
+				},
+				fallback.connection,
+				requestFetcher,
+				requestSignal,
+				notifyValidated
+			);
+
+		assertRequestActive(requestSignal);
+		notifyValidated();
+		const modelResult = await callProvider(
+			provider,
+			selectedModel,
+			selectedApiKey,
+			'capture',
+			prompt,
+			undefined,
+			requestFetcher,
+			reasoning,
+			reasoningActive,
+			requestSignal
+		);
+		const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
+		if (!parsed.success) throw invalidProviderResult();
+		const { assumptions: modelAssumptions, ...draft } = parsed.data;
+		const serverAssumptions: string[] = [];
+		const ingredients = draft.ingredients.map((ingredient) => {
+			const coerced = coerceCaptureIngredient(ingredient);
+			if (coerced.assumption) serverAssumptions.push(coerced.assumption);
+			return coerced.ingredient;
+		});
+		return {
+			recipe: {
+				id: crypto.randomUUID(),
+				...draft,
+				ingredients,
+				image: '',
+				...(sourceUrl ? { source: sourceUrl } : {}),
+				saved: false,
+				provenance: 'web-import'
+			},
+			assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions)
+		};
 	};
+
+	if (input.runFallback) {
+		const outcome = await input.runFallback(executeFallback);
+		if (outcome.handled) return outcome.value;
+	} else if (input.resolveFallback) {
+		const fallback = await input.resolveFallback();
+		if (fallback) return executeFallback(fallback);
+	}
+
+	throw new AIRequestError(
+		input.authenticated === false
+			? 'This page does not include structured recipe data. Sign in and connect a model in Settings to extract it, or paste the recipe text.'
+			: 'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
+		422
+	);
 }
 
 const MAX_CAPTURE_ASSUMPTIONS = 30;

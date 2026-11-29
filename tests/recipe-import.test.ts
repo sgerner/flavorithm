@@ -51,6 +51,7 @@ function createRouteEvent(options: {
 	user?: Record<string, unknown> | null;
 	authMode?: 'local' | 'oidc' | 'proxy' | 'invalid';
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(options.url ?? 'https://kitchen.example.test/api/recipe-import');
 	const headers = new Headers({
@@ -67,7 +68,8 @@ function createRouteEvent(options: {
 	const request = new Request(url, {
 		method: options.method ?? 'POST',
 		headers,
-		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized
+		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized,
+		signal: options.signal
 	});
 	return {
 		url,
@@ -1515,4 +1517,447 @@ test('importRecipeFromUrl and POST /api/recipe-import extract HTML5 microdata sc
 	assert.equal(per100gResult.recipe.nutrition.calories, 0);
 	assert.equal(per100gResult.recipe.nutritionStale, true);
 	assert.ok(per100gResult.assumptions.some((note) => /100 grams/i.test(note)));
+});
+
+test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI route error, quota, and OAuth refresh semantics', async (t) => {
+	const structuredHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Lemony White Bean Soup',
+		recipeYield: '4 servings',
+		totalTime: 'PT30M',
+		recipeIngredient: ['2 cans cannellini beans', '1 lemon'],
+		recipeInstructions: ['Simmer beans with broth.', 'Finish with lemon juice.']
+	});
+	const unstructuredHtml =
+		'<!doctype html><html><body><article><h1>Skillet Polenta</h1><p>Simmer cornmeal in water and stir in butter.</p></article></body></html>';
+	const mockPageFetcher: SecureRecipePageFetcher = async (url) =>
+		new Response(url.endsWith('/structured-soup') ? structuredHtml : unstructuredHtml, {
+			status: 200,
+			headers: { 'content-type': 'text/html' }
+		});
+	const polentaDraft = {
+		title: 'Skillet Polenta',
+		description: 'Creamy stovetop cornmeal.',
+		image: '',
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Italian',
+		tags: ['Comfort'],
+		ingredients: [
+			{ name: 'cornmeal', quantity: 1, unit: 'cup' },
+			{ name: 'butter', quantity: 2, unit: 'tbsp' }
+		],
+		steps: ['Boil water.', 'Whisk in cornmeal and finish with butter.'],
+		nutrition: {
+			calories: 240,
+			fat: 8,
+			saturatedFat: 5,
+			sodium: 310,
+			carbs: 36,
+			fiber: 3,
+			sugar: 1,
+			protein: 5
+		},
+		assumptions: ['Estimated 4 servings.']
+	};
+	const modelCatalog = {
+		openai: {
+			name: 'OpenAI',
+			models: {
+				'o3-mini': {
+					name: 'o3-mini',
+					reasoning: true,
+					reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+					modalities: { input: ['text'], output: ['text'] }
+				}
+			}
+		}
+	};
+
+	// 1. Unauthenticated POST /api/recipe-import returns 401 session_expired with no-store.
+	const unauthRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.50',
+			body: { url: 'https://recipes.example.com/structured-soup' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(unauthRes.status, 401);
+	assert.equal(unauthRes.headers.get('cache-control'), 'no-store');
+	assert.deepEqual(await unauthRes.json(), {
+		error: 'Authentication required',
+		code: 'session_expired'
+	});
+
+	const guardedUser = await backend.registerUser(
+		'Guarded Import Chef',
+		'guarded-import-chef@example.test',
+		'a strong guarded import chef password'
+	);
+
+	// 2. Aborted request signal returns 499 request_cancelled.
+	const abortedController = new AbortController();
+	abortedController.abort();
+	const abortedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.51',
+			user: guardedUser.user,
+			signal: abortedController.signal,
+			body: { url: 'https://recipes.example.com/unstructured-polenta' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(abortedRes.status, 499);
+	assert.deepEqual(await abortedRes.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+
+	// 3. Signed-in provider 401 on unstructured fallback maps to 409 provider_auth (never 401).
+	const badKeyRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.52',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-invalid-key'
+			},
+			fetcher: async () =>
+				new Response(JSON.stringify({ error: { message: 'Incorrect API key' } }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(badKeyRes.status, 409);
+	assert.equal(badKeyRes.headers.get('cache-control'), 'no-store');
+	const badKeyBody = (await badKeyRes.json()) as { error: string; code?: string };
+	assert.equal(badKeyBody.code, 'provider_auth');
+
+	// 4. Signed-in unstructured fallback preserves AIRequestError.code ('output_truncated') and 429 Retry-After header.
+	const truncatedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.53',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-valid-key'
+			},
+			fetcher: async () =>
+				Response.json({
+					choices: [
+						{
+							finish_reason: 'length',
+							message: { content: '{"title":"Skillet Polenta"' }
+						}
+					]
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(truncatedRes.status, 422);
+	const truncatedBody = (await truncatedRes.json()) as { error: string; code?: string };
+	assert.equal(truncatedBody.code, 'output_truncated');
+
+	const providerLimitedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.54',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-valid-key'
+			},
+			fetcher: async () =>
+				new Response(JSON.stringify({ error: { message: 'Rate limit reached' } }), {
+					status: 429,
+					headers: { 'content-type': 'application/json', 'retry-after': '17' }
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(providerLimitedRes.status, 429);
+	assert.equal(providerLimitedRes.headers.get('retry-after'), '17');
+
+	// 5. Invalid reasoning on an expired ChatGPT grant fails locally with 400 before OAuth refresh or ai-user quota consumption,
+	//    and mid-TTL revoked ChatGPT token refreshes via withChatGPTConnection while consuming ai-user quota only once.
+	const quotaUser = await backend.registerUser(
+		'Import Quota Chef',
+		'import-quota-chef@example.test',
+		'a strong import quota chef password'
+	);
+	const expiredGrant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'expired-import-subject:acct',
+		email: 'expired-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-import-access',
+			refreshToken: 'expired-import-refresh-must-not-run',
+			idToken: 'id-token',
+			codexAccountId: 'acct-expired-import'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		return Response.json({
+			access_token: 'fresh-import-access-token',
+			refresh_token: 'fresh-import-refresh-token',
+			expires_in: 3600
+		});
+	});
+
+	const invalidExpiredRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.55',
+			user: quotaUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id,
+				reasoning: { enabled: false, effort: 'low' }
+			},
+			fetcher: async () => {
+				throw new Error('Upstream fetch must not run for invalid reasoning');
+			}
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(invalidExpiredRes.status, 400);
+	assert.equal(oauthRefreshCalls, 0);
+
+	const retryGrant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'retry-import-subject:acct',
+		email: 'retry-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'revoked-mid-ttl-import-token',
+			refreshToken: 'valid-import-refresh-token',
+			idToken: 'id-token',
+			codexAccountId: 'acct-retry-import'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	let chatgptAttempts = 0;
+	const retriedImportRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.56',
+			user: quotaUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: retryGrant.id
+			},
+			fetcher: async () => {
+				chatgptAttempts += 1;
+				if (chatgptAttempts === 1) {
+					return Response.json({ error: { message: 'Token revoked' } }, { status: 401 });
+				}
+				const sse =
+					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(polentaDraft) })}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+					'data: [DONE]\r\n\r\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { 'content-type': 'text/event-stream' }
+				});
+			}
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(retriedImportRes.status, 200);
+	assert.equal(chatgptAttempts, 2);
+	assert.equal(oauthRefreshCalls, 1);
+
+	// Invalid reasoning failed before consuming ai-user quota, and the retried ChatGPT import consumed only 1 ai-user slot,
+	// so 29 ai-user slots remain (verified via 28 catalog-validated calls on /api/recipe-import before recipe-import-user cap).
+	for (let i = 0; i < 28; i += 1) {
+		const catalogRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: `198.51.101.${i + 1}`,
+				user: quotaUser.user,
+				body: {
+					url: 'https://recipes.example.com/unstructured-polenta',
+					provider: 'openai',
+					model: 'o3-mini',
+					apiKey: 'sk-catalog-check',
+					reasoning: { effort: 'extreme' }
+				},
+				fetcher: async () => Response.json(modelCatalog)
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(catalogRes.status, 400);
+	}
+
+	// 6. #100 Host AI default-off gate + #127 terminal vs non-terminal shared host error handling.
+	const hostAdmin = await backend.registerUser(
+		'Guarded Host Admin',
+		'guarded-host-admin@example.test',
+		'a strong guarded host admin password'
+	);
+	const hostMember = await backend.registerUser(
+		'Guarded Host Member',
+		'guarded-host-member@example.test',
+		'a strong guarded host member password'
+	);
+	const prevAdminId = process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+	const prevShared = process.env.FLAVORITHM_HOST_AI_SHARED;
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = hostAdmin.user.id;
+	delete process.env.FLAVORITHM_HOST_AI_SHARED;
+	try {
+		const hostGrant = storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'guarded-host-subject:acct',
+			email: 'guarded-host-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'private-host-access-secret',
+				refreshToken: 'private-host-refresh-secret',
+				idToken: 'private-host-id',
+				codexAccountId: 'acct-guarded-host'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		host.configureHostAI(hostAdmin.user.id, hostGrant.id, 'gpt-5-codex');
+
+		let forbiddenHostCalls = 0;
+		// Without FLAVORITHM_HOST_AI_SHARED=true, structured pages still import deterministically,
+		// explicit host requests fail with 400, and implicit unstructured requests fail with 422 without touching Host AI.
+		const structuredDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.60',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/structured-soup' },
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(structuredDefaultOffRes.status, 200);
+
+		const explicitHostDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.61',
+				user: hostMember.user,
+				body: {
+					url: 'https://recipes.example.com/unstructured-polenta',
+					usePersonalAI: false,
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: host.HOST_CONNECTION_ID
+				},
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(explicitHostDefaultOffRes.status, 400);
+
+		const implicitUnstructuredDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.62',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(implicitUnstructuredDefaultOffRes.status, 422);
+		assert.equal(forbiddenHostCalls, 0);
+
+		// Enable shared Host AI: non-terminal 401 after refresh retry maps to 503 host_ai_unavailable and keeps stored credentials.
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+		const nonTerminalHostRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.63',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () =>
+					Response.json({ error: { message: 'Temporary upstream 401' } }, { status: 401 })
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(nonTerminalHostRes.status, 503);
+		const nonTerminalBody = (await nonTerminalHostRes.json()) as { error: string; code?: string };
+		assert.equal(nonTerminalBody.code, 'host_ai_unavailable');
+		assert.equal(nonTerminalBody.error.includes('private-host'), false);
+		assert.equal(
+			Boolean(storage.getChatGPTAccount(hostAdmin.user.id, hostGrant.id)?.credentialEnvelope),
+			true
+		);
+
+		// Terminal refresh failure (invalid_grant) maps to 503 host_ai_unavailable and clears stored host credentials.
+		t.mock.method(globalThis, 'fetch', async () =>
+			Response.json({ error: 'invalid_grant' }, { status: 400 })
+		);
+		storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'guarded-host-subject:acct',
+			email: 'guarded-host-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'expired-host-access-secret',
+				refreshToken: 'revoked-host-refresh-secret',
+				idToken: 'private-host-id',
+				codexAccountId: 'acct-guarded-host'
+			},
+			expiresAt: Date.now() - 60_000,
+			earliestRefreshAt: 0
+		});
+		const terminalHostRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.64',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () => new Response()
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(terminalHostRes.status, 503);
+		const terminalBody = (await terminalHostRes.json()) as { error: string; code?: string };
+		assert.equal(terminalBody.code, 'host_ai_unavailable');
+		assert.equal(
+			Boolean(storage.getChatGPTAccount(hostAdmin.user.id, hostGrant.id)?.credentialEnvelope),
+			false
+		);
+	} finally {
+		host.configureHostAI(hostAdmin.user.id);
+		if (prevAdminId === undefined) delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		else process.env.FLAVORITHM_HOST_ADMIN_USER_ID = prevAdminId;
+		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
+	}
 });

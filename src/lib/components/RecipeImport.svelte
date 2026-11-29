@@ -104,7 +104,7 @@
 		)
 	);
 	let showSettingsRecovery = $derived(
-		Boolean(error && (needsAISettings || /connect a model in settings/i.test(error)))
+		Boolean(error && (needsAISettings || /connect a (?:personal )?model in settings/i.test(error)))
 	);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
@@ -384,13 +384,18 @@
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
+				const errStatus = (e as { status?: unknown }).status;
+				const errCode = (e as { code?: unknown }).code;
 				needsAISettings =
 					!currentController.signal.aborted &&
 					e instanceof Error &&
-					(((e as { status?: unknown }).status === 422 &&
-						(e as { code?: unknown }).code !== 'output_truncated' &&
+					((errStatus === 422 &&
+						errCode !== 'output_truncated' &&
 						!/does not contain readable recipe content/i.test(e.message)) ||
-						/connect a model in settings/i.test(e.message));
+						errCode === 'host_ai_unavailable' ||
+						errCode === 'chatgpt_reauth_required' ||
+						errCode === 'provider_auth' ||
+						/connect a (?:personal )?model in settings/i.test(e.message));
 				error = currentController.signal.aborted
 					? 'Request cancelled. Your input is still here; try again when you’re ready.'
 					: e instanceof Error
