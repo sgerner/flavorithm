@@ -566,6 +566,14 @@ function injectPageWorkflowHook(svelteSource: string): string {
 		get searchQuery() { return searchQuery; },
 		set searchQuery(value: string) { searchQuery = value; },
 		get searchResults() { return searchResults; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: typeof chatGPT) { chatGPT = value; },
+		get providers() { return providers; },
+		set providers(value: typeof providers) { providers = value; },
+		get error() { return error; },
+		get toast() { return toast; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: typeof pendingAIContinuation) { pendingAIContinuation = value; },
 		openOnboarding,
 		finishOnboarding,
 		dismissOnboarding,
@@ -577,6 +585,9 @@ function injectPageWorkflowHook(svelteSource: string): string {
 		internetSearch,
 		scanPantryPhoto,
 		refreshNutrition,
+		captureImport,
+		restoreAIContinuation,
+		dismissAIContinuation,
 		closeDialog,
 		handleWindowKeydown,
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, transportCalls: unknown[]) => {
@@ -741,6 +752,23 @@ type PageWorkflowApi = {
 	generatePrompt: string;
 	searchQuery: string;
 	searchResults: Array<{ title: string; url: string; description: string }>;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: Array<{
+			id: string;
+			label: string;
+			planEnabled: boolean;
+			connected: boolean;
+		}>;
+	};
+	providers: aiConnectionsMod.ConnectionProvider[];
+	readonly error: string;
+	readonly toast: string;
+	pendingAIContinuation: aiContinuationMod.PendingAIContinuation | null;
 	openOnboarding: (fromRegistration?: boolean | Event) => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 	dismissOnboarding: () => void;
@@ -752,6 +780,12 @@ type PageWorkflowApi = {
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	refreshNutrition: () => Promise<void>;
+	captureImport: (
+		input: { url?: string; prompt: string; image?: string },
+		signal: AbortSignal
+	) => Promise<unknown>;
+	restoreAIContinuation: () => void;
+	dismissAIContinuation: () => void;
 	closeDialog: () => void;
 	handleWindowKeydown: (event: KeyboardEvent) => void;
 	initKitchenSyncForTest: (
@@ -1305,5 +1339,217 @@ test('+page.svelte isolates useFirstIngredients one-shot prompt from generatePro
 		harness.dispose();
 		if (previousBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
 		else process.env.BRAVE_SEARCH_API_KEY = previousBraveKey;
+	}
+});
+
+test('+page.svelte preserves host-AI opt-in (#100), error/quota guards (#127), explicit personal-AI selection (#134), and one-shot continuation', async () => {
+	const aiPayloads: Record<string, unknown>[] = [];
+	const importPayloads: Record<string, unknown>[] = [];
+	let hostAvailableOnServer = true;
+	let returnRateLimitOnce = false;
+
+	const harness = createReactiveWorkflowPage(async (input, init) => {
+		const url = String(input);
+		if (url.endsWith('/api/connections')) {
+			return jsonResponse({
+				configured: true,
+				mode: 'oauth',
+				host: hostAvailableOnServer ? { model: 'gpt-5-codex' } : null,
+				accounts: []
+			});
+		}
+		if (url.endsWith('/api/recipe-import')) {
+			importPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+			return jsonResponse({ recipe: { ...generatedProviderRecipe, id: 'imp-1' }, assumptions: [] });
+		}
+		if (url.endsWith('/api/ai')) {
+			const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+			aiPayloads.push(body);
+			if (returnRateLimitOnce) {
+				returnRateLimitOnce = false;
+				return new Response(
+					JSON.stringify({ error: 'Upstream rate limit reached.', code: 'provider_rate_limit' }),
+					{
+						status: 429,
+						headers: { 'content-type': 'application/json', 'retry-after': '45' }
+					}
+				);
+			}
+			if (body.usePersonalAI === false && !hostAvailableOnServer) {
+				return jsonResponse(
+					{ error: 'Host AI is no longer shared.', code: 'host_ai_unavailable' },
+					400
+				);
+			}
+			return jsonResponse({
+				recipes: [{ ...generatedProviderRecipe, id: `gen-${aiPayloads.length}` }]
+			});
+		}
+		if (url.includes('/api/models')) {
+			return jsonResponse({
+				providers: [
+					{
+						id: 'openai',
+						name: 'OpenAI',
+						supported: true,
+						models: [
+							{
+								id: 'gpt-4.1-mini',
+								name: 'GPT-4.1 mini',
+								vision: true,
+								reasoning: { efforts: ['low', 'high'], toggle: false }
+							}
+						]
+					}
+				]
+			});
+		}
+		return jsonResponse({ ok: true });
+	});
+
+	try {
+		const { api } = harness;
+		const tomorrow = new Date();
+		tomorrow.setDate(tomorrow.getDate() + 1);
+		const tomorrowIso = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(tomorrow.getDate()).padStart(2, '0')}`;
+		const expiringHerbs: Ingredient = {
+			id: 'exp-herbs',
+			name: 'fresh cilantro',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce',
+			expires: tomorrowIso
+		};
+
+		// 1. Guest one-shot continuation via useFirstIngredients: dismiss leaves generatePrompt untouched; restore runs one-shot without opening modal
+		api.user = null;
+		api.kitchen = {
+			...createInitialState(),
+			pantry: [expiringHerbs]
+		};
+		await api.useFirstIngredients([expiringHerbs]);
+		assert.equal(api.modal, 'auth');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt:
+				'Use these ingredients first, prioritizing them because they are expiring: fresh cilantro. Build a practical recipe that uses as much of them as possible while following my preferences.',
+			oneShot: true
+		});
+		api.dismissAIContinuation();
+		assert.equal(api.generatePrompt, '');
+		assert.equal(api.modal, '');
+
+		await api.useFirstIngredients([expiringHerbs]);
+		assert.equal(api.pendingAIContinuation?.kind, 'generate');
+
+		// Sign in with shared Host AI opted in (#100) AND personal AI also configured
+		api.user = {
+			id: 'chef-host',
+			householdId: 'house-host',
+			name: 'Chef Host',
+			email: 'host@example.test'
+		};
+		api.apiKey = 'sk-personal-key';
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4.1-mini';
+		api.kitchen.preferences.reasoning = { effort: 'high' };
+		api.kitchen.preferences.usePersonalAI = false;
+		api.chatGPT = {
+			configured: true,
+			mode: 'oauth',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.providers = [
+			{
+				id: 'openai',
+				name: 'OpenAI',
+				supported: true,
+				models: [
+					{
+						id: 'gpt-4.1-mini',
+						name: 'GPT-4.1 mini',
+						vision: true,
+						reasoning: { efforts: ['low', 'high'], toggle: false }
+					}
+				]
+			}
+		];
+
+		api.restoreAIContinuation();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, '');
+		assert.equal(api.generatePrompt, '');
+		assert.equal(aiPayloads.length, 1);
+		assert.equal(aiPayloads[0].usePersonalAI, false);
+		assert.equal(aiPayloads[0].connectionId, 'host-chatgpt');
+		assert.equal(aiPayloads[0].provider, 'chatgpt');
+		assert.equal(aiPayloads[0].model, 'gpt-5-codex');
+		assert.equal('apiKey' in aiPayloads[0], false);
+		assert.equal('reasoning' in aiPayloads[0], false);
+
+		// 2. Explicit personal-AI selection (#134): when usePersonalAI is true, both generate and standalone URL import bypass Host AI
+		api.kitchen.preferences.usePersonalAI = true;
+		api.openGenerate();
+		api.generatePrompt = 'quick weeknight noodles';
+		await api.generate();
+		assert.equal(aiPayloads.length, 2);
+		assert.equal(aiPayloads[1].usePersonalAI, true);
+		assert.equal(aiPayloads[1].provider, 'openai');
+		assert.equal(aiPayloads[1].model, 'gpt-4.1-mini');
+		assert.equal(aiPayloads[1].apiKey, 'sk-personal-key');
+		assert.deepEqual(aiPayloads[1].reasoning, { effort: 'high' });
+		assert.equal('connectionId' in aiPayloads[1], false);
+		assert.equal(api.generatePrompt, '');
+
+		await api.captureImport(
+			{ url: 'https://recipes.example.test/noodles', prompt: '' },
+			new AbortController().signal
+		);
+		assert.equal(importPayloads.length, 1);
+		assert.equal(importPayloads[0].usePersonalAI, true);
+		assert.equal(importPayloads[0].provider, 'openai');
+		assert.equal(importPayloads[0].apiKey, 'sk-personal-key');
+		assert.equal('connectionId' in importPayloads[0], false);
+
+		// 3. Host AI stop fallback (#100): if host AI stops mid-session, ai() refreshes /api/connections and falls back to personal AI
+		api.kitchen.preferences.usePersonalAI = false;
+		delete api.kitchen.preferences.reasoning;
+		hostAvailableOnServer = false;
+		api.openGenerate();
+		api.generatePrompt = 'herby roast chicken';
+		await api.generate();
+		assert.equal(aiPayloads.length, 4);
+		assert.equal(aiPayloads[2].usePersonalAI, false);
+		assert.equal(aiPayloads[2].connectionId, 'host-chatgpt');
+		assert.equal(aiPayloads[3].usePersonalAI, true);
+		assert.equal(aiPayloads[3].provider, 'openai');
+		assert.equal(aiPayloads[3].apiKey, 'sk-personal-key');
+		// Catalog reasoner default headroom {} (#127)
+		assert.deepEqual(aiPayloads[3].reasoning, {});
+
+		// 4. Route error/quota handling & omitted-model guard (#127): 429 Retry-After formats wait, preserves generatePrompt until closeDialog
+		api.kitchen.preferences.model = 'retired-model-id';
+		const omittedHtml = renderPage((ssrApi) => {
+			ssrApi.user = JSON.parse(JSON.stringify(api.user));
+			ssrApi.kitchen = JSON.parse(JSON.stringify(api.kitchen));
+			ssrApi.providers = JSON.parse(JSON.stringify(api.providers));
+			ssrApi.openGenerate();
+		});
+		assert.match(omittedHtml, /id="generate-omitted-model-help"/);
+
+		returnRateLimitOnce = true;
+		api.openGenerate();
+		api.generatePrompt = 'keep my draft after 429';
+		await api.generate();
+		assert.match(api.error, /Upstream rate limit reached\. Try again in 45 seconds\./);
+		assert.equal(api.generatePrompt, 'keep my draft after 429');
+		assert.equal(api.modal, 'generate');
+
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.generatePrompt, '');
+	} finally {
+		harness.dispose();
 	}
 });

@@ -1,8 +1,4 @@
-import {
-	HOST_CONNECTION_ID,
-	type ConnectionModel,
-	type ReasoningSettings
-} from './ai-connections.ts';
+import { buildAIPayload, type ConnectionModel } from './ai-connections.ts';
 import { dateOrdinal, parseCalendarDate } from './domain.ts';
 import { expiryStatus } from './kitchen-workflows.ts';
 import type { Ingredient, Preferences, Recipe } from './types.ts';
@@ -367,35 +363,11 @@ export type AIConnectionConfig = {
 	selectedModel?: ConnectionModel;
 };
 
-function buildConnectionFields(config: AIConnectionConfig): {
-	usePersonalAI: boolean;
-	provider: string;
-	model: string;
-	connectionId?: string;
-	apiKey?: string;
-	reasoning?: ReasoningSettings;
-} {
-	if (config.hostMode && config.hostModel) {
-		return {
-			usePersonalAI: false,
-			provider: 'chatgpt',
-			model: config.hostModel,
-			connectionId: HOST_CONNECTION_ID
-		};
+function finalizeConnectionPayload(payload: Record<string, unknown>): Record<string, unknown> {
+	if ('connectionId' in payload && !payload.connectionId) {
+		delete payload.connectionId;
 	}
-	const reasoning =
-		config.preferences.reasoning ?? (config.selectedModel?.reasoning ? {} : undefined);
-	return {
-		usePersonalAI: true,
-		...(config.preferences.provider === 'chatgpt'
-			? config.preferences.chatgptAccountId
-				? { connectionId: config.preferences.chatgptAccountId }
-				: {}
-			: { apiKey: config.apiKey }),
-		provider: config.preferences.provider,
-		model: config.preferences.model,
-		...(reasoning !== undefined ? { reasoning } : {})
-	};
+	return payload;
 }
 
 export function buildAIRequestPayload(args: {
@@ -410,47 +382,69 @@ export function buildAIRequestPayload(args: {
 	now?: Date;
 }): Record<string, unknown> {
 	const extra = args.extra ?? {};
+	const useHost = Boolean(args.connection.hostMode && args.connection.hostModel);
+	const baseOptions = {
+		preferences: args.connection.preferences as Preferences,
+		apiKey: args.connection.apiKey,
+		selectedModel: useHost ? undefined : args.connection.selectedModel,
+		hostModel: useHost ? (args.connection.hostModel ?? undefined) : undefined,
+		usePersonalAI: !useHost
+	};
+
 	switch (args.action) {
 		case 'search': {
 			const querySource = 'searchQuery' in extra ? extra.searchQuery : args.searchQuery;
-			return {
-				action: 'search',
-				prompt: buildSearchQuery(querySource)
-			};
+			return buildAIPayload('search', {
+				...baseOptions,
+				extra: { prompt: buildSearchQuery(querySource) }
+			});
 		}
 		case 'vision': {
-			return {
-				...buildConnectionFields(args.connection),
-				action: 'vision',
-				...(typeof extra.image === 'string' ? { image: extra.image } : {})
-			};
+			return finalizeConnectionPayload(
+				buildAIPayload('vision', {
+					...baseOptions,
+					extra: typeof extra.image === 'string' ? { image: extra.image } : {}
+				})
+			);
 		}
 		case 'nutrition': {
 			const rawRecipe = extra.recipe as Recipe | undefined;
-			return {
-				...buildConnectionFields(args.connection),
-				action: 'nutrition',
-				...(rawRecipe ? { recipe: projectAIRecipe(rawRecipe) } : {})
-			};
+			return finalizeConnectionPayload(
+				buildAIPayload('nutrition', {
+					...baseOptions,
+					extra: rawRecipe ? { recipe: projectAIRecipe(rawRecipe) } : {}
+				})
+			);
 		}
 		case 'generate': {
 			const promptSource = 'prompt' in extra ? extra.prompt : args.generatePrompt;
 			const trimmedPrompt = clampGeneratePrompt(promptSource);
-			return {
-				...buildConnectionFields(args.connection),
-				action: 'generate',
-				pantry: projectGeneratePantry(args.pantry ?? [], args.now),
-				...(args.preferences ? { preferences: projectGeneratePreferences(args.preferences) } : {}),
-				recipes: projectGenerateRecipes(args.recipes ?? []),
-				...(trimmedPrompt ? { prompt: trimmedPrompt } : {})
-			};
+			const projectedPreferences = args.preferences
+				? projectGeneratePreferences(args.preferences)
+				: undefined;
+			const payload = finalizeConnectionPayload(
+				buildAIPayload('generate', {
+					...baseOptions,
+					pantry: projectGeneratePantry(args.pantry ?? [], args.now) as Ingredient[],
+					recipes: projectGenerateRecipes(args.recipes ?? []) as Recipe[],
+					extra: {
+						...(projectedPreferences ? { preferences: projectedPreferences } : {}),
+						...(trimmedPrompt ? { prompt: trimmedPrompt } : {})
+					}
+				})
+			);
+			if (!projectedPreferences) {
+				delete payload.preferences;
+			}
+			return payload;
 		}
 		default: {
-			return {
-				...buildConnectionFields(args.connection),
-				action: args.action,
-				...extra
-			};
+			return finalizeConnectionPayload(
+				buildAIPayload(args.action, {
+					...baseOptions,
+					extra
+				})
+			);
 		}
 	}
 }
