@@ -1,9 +1,11 @@
 <script lang="ts">
 	import {
 		imageLinkLabel,
+		inlineText,
 		parseChatMarkdown,
 		type BlockNode,
-		type InlineNode
+		type InlineNode,
+		type ListItemNode
 	} from '#lib/chat-markdown.ts';
 	let { content }: { content: string } = $props();
 	let blocks = $derived(parseChatMarkdown(content));
@@ -36,18 +38,35 @@
 	{/each}
 {/snippet}
 
+{#snippet renderListItem(item: ListItemNode)}
+	{#if item.checked !== undefined}
+		<li class="task-item">
+			<div class="task-row">
+				<span class="task-check" class:checked={item.checked} aria-hidden="true"
+					>{item.checked ? '✓' : ''}</span
+				><span class="visually-hidden">{item.checked ? 'Completed: ' : 'Incomplete: '}</span>
+				<div class="task-body">{@render renderBlocks(item.children)}</div>
+			</div>
+		</li>
+	{:else}
+		<li>{@render renderBlocks(item.children)}</li>
+	{/if}
+{/snippet}
+
 {#snippet renderBlocks(nodes: BlockNode[])}
 	{#each nodes as node}
 		{#if node.type === 'paragraph'}<p>{@render renderInline(node.children)}</p>
 		{:else if node.type === 'heading'}
 			<svelte:element this={`h${node.depth}`}>{@render renderInline(node.children)}</svelte:element>
-		{:else if node.type === 'code'}<pre><code>{node.text}</code></pre>
+		{:else if node.type === 'code'}
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable code blocks need keyboard focus.) -->
+			<pre tabindex="0" role="region" aria-label={node.label}><code>{node.text}</code></pre>
 		{:else if node.type === 'quote'}<blockquote>{@render renderBlocks(node.children)}</blockquote>
 		{:else if node.type === 'list'}
 			{#if node.ordered}<ol start={node.start || undefined}>
-					{#each node.items as item}<li>{@render renderBlocks(item)}</li>{/each}
+					{#each node.items as item}{@render renderListItem(item)}{/each}
 				</ol>{:else}<ul>
-					{#each node.items as item}<li>{@render renderBlocks(item)}</li>{/each}
+					{#each node.items as item}{@render renderListItem(item)}{/each}
 				</ul>{/if}
 		{:else if node.type === 'rule'}<hr />
 		{:else if node.type === 'table'}
@@ -56,9 +75,10 @@
 				<table>
 					<thead
 						><tr
-							>{#each node.header as cell, i}<th style:text-align={node.align[i] ?? undefined}
-									>{@render renderInline(cell)}</th
-								>{/each}</tr
+							>{#each node.header as cell, i}{#if inlineText(cell)}<th
+										scope="col"
+										style:text-align={node.align[i] ?? undefined}>{@render renderInline(cell)}</th
+									>{:else}<td style:text-align={node.align[i] ?? undefined}></td>{/if}{/each}</tr
 						></thead
 					>
 					<tbody
@@ -112,8 +132,49 @@
 	.chat-markdown :global(ul) {
 		list-style-type: disc;
 	}
+	.chat-markdown :global(ul > li.task-item) {
+		list-style-type: none;
+	}
 	.chat-markdown :global(ol) {
 		list-style-type: decimal;
+	}
+	.task-row {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.45em;
+	}
+	.chat-markdown :global(ul > li.task-item > .task-row) {
+		margin-left: -1.45em;
+	}
+	.task-check {
+		flex: 0 0 auto;
+		display: inline-grid;
+		place-items: center;
+		width: 1em;
+		height: 1em;
+		margin-top: 0.3em;
+		border: 1.5px solid currentColor;
+		border-radius: 0.22em;
+		font-size: 0.85em;
+		line-height: 1;
+		font-weight: 700;
+	}
+	.task-check.checked {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--surface);
+	}
+	.task-body {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	@media (forced-colors: active) {
+		.task-check.checked {
+			background: Highlight;
+			color: HighlightText;
+			border-color: Highlight;
+			forced-color-adjust: none;
+		}
 	}
 	.chat-markdown :global(strong) {
 		font-weight: 700;
