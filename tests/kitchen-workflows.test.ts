@@ -2243,7 +2243,7 @@ function createShoppingPageHarness() {
 		const rendered = render(exports.default, {
 			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 		});
-		return { html: rendered.body.replace(/<!--[\s\S]*?-->/g, ''), api: captured };
+		return { html: rendered.body, api: captured };
 	};
 
 	const createReactiveShopping = () => {
@@ -2386,7 +2386,7 @@ test('+page.svelte shopping view renders remaining counts, gates 100% completion
 			]
 		});
 	});
-	assert.match(partial.html, /<span>Shopping list<\/span><small>2<\/small>/);
+	assert.match(partial.html, /<span>Shopping list<\/span>(?:<!--[^>]*-->)*<small>2<\/small>/);
 	assert.match(partial.html, /1 of 3 purchased/);
 	assert.match(partial.html, /Show all<span>3<\/span>/);
 	assert.match(partial.html, /Hide purchased<span>2<\/span>/);
@@ -2403,7 +2403,7 @@ test('+page.svelte shopping view renders remaining counts, gates 100% completion
 		});
 		api.shoppingFilter = 'unpurchased';
 	});
-	assert.doesNotMatch(completedHidden.html, /<span>Shopping list<\/span><small>/);
+	assert.doesNotMatch(completedHidden.html, /<span>Shopping list<\/span>(?:<!--[^>]*-->)*<small>/);
 	assert.match(completedHidden.html, /Show all<span>2<\/span>/);
 	assert.match(completedHidden.html, /Hide purchased<span>0<\/span>/);
 	assert.match(completedHidden.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
