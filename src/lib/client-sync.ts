@@ -87,6 +87,13 @@ type MemoizedAggregate = {
 	localState: AppState;
 	conflicts: SyncConflict[];
 };
+type QueuedSyncPass = {
+	prefer?: 'local' | 'remote';
+	expectedEtag?: string | null;
+	hasExplicitExpectedEtag: boolean;
+	promise: Promise<void>;
+	resolve: () => void;
+};
 type ActiveContext = {
 	user: User;
 	identity: Identity;
@@ -102,6 +109,7 @@ type ActiveContext = {
 	pendingDurable: boolean;
 	blockedByStorage: boolean;
 	syncing: boolean;
+	queuedSync: QueuedSyncPass | null;
 	initializedOnline: boolean;
 	conflicts: SyncConflict[];
 	storageAlert: string;
@@ -119,8 +127,6 @@ const WRITER_LEASE_PREFIX = 'flavorithm-writer-lease:v1:';
 const writerLeaseKey = (id: string) => `${WRITER_LEASE_PREFIX}${encodeURIComponent(id)}`;
 const STAGE_QUOTA_ALERT =
 	'Offline changes could not be saved on this device. Sync online or back up your changes before closing this tab.';
-const liveWriterIds = new Set<string>();
-const pendingPagehideHandoffs = new WeakMap<SessionStorageLike, () => void>();
 const confirmedKey = (identity: Identity) =>
 	`flavorithm-confirmed:v1:${encodeURIComponent(identity.userId)}:${encodeURIComponent(identity.householdId)}`;
 const identityKey = (identity: Identity) => `${identity.userId}\u0000${identity.householdId}`;
@@ -142,20 +148,6 @@ function randomId(): string {
 		globalThis.crypto?.randomUUID?.() ||
 		`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 	);
-}
-
-function getSessionStorage(session?: SessionStorageLike | null): SessionStorageLike | null {
-	if (session !== undefined) return session;
-	try {
-		if (typeof window !== 'undefined') return window.sessionStorage ?? null;
-	} catch {
-		return null;
-	}
-	try {
-		return globalThis.sessionStorage ?? null;
-	} catch {
-		return null;
-	}
 }
 
 function isSameIdentity(user: User | null | undefined, identity: Identity): user is User {
@@ -329,64 +321,38 @@ export function createKitchenSync(options: {
 		return !!lease && lease.ownerId !== ownerId;
 	}
 
-	function allocateFreshWriterId(now = nowOf()): string {
-		let id = randomId();
-		while (liveWriterIds.has(id) || hasActiveForeignLease(id, now)) {
-			id = randomId();
-		}
-		liveWriterIds.add(id);
-		return id;
-	}
-
-	// Consume and immediately clear any pagehide handoff token in sessionStorage so a single-tab
-	// reload reuses its writer slot while concurrent or duplicated live tabs never inherit it.
-	let inheritedWriterId = '';
+	// Remove any legacy sessionStorage writer-id entry so duplicated or reopened tabs cannot
+	// inherit a shared writer slot. Each controller instance allocates its own writerId, while
+	// sequential compaction folds and retires expired or released ancestor slots.
 	try {
-		const sessionStore = getSessionStorage(options.sessionStorage);
-		const stored = sessionStore?.getItem(WRITER_STORAGE_KEY) || '';
-		if (sessionStore && stored) {
-			pendingPagehideHandoffs.get(sessionStore)?.();
-			pendingPagehideHandoffs.delete(sessionStore);
-		}
+		const sessionStore =
+			options.sessionStorage ??
+			(typeof window !== 'undefined' ? window.sessionStorage : globalThis.sessionStorage);
 		sessionStore?.removeItem(WRITER_STORAGE_KEY);
-		inheritedWriterId = stored.trim();
 	} catch {
 		// Ignore blocked or unavailable sessionStorage in sandboxed contexts.
-		inheritedWriterId = '';
 	}
 
 	const initialNow = nowOf();
 	purgeExpiredLeases(initialNow);
-	let inheritedFromPagehide = false;
-	let writerId: string;
-	if (
-		options.writerId &&
-		!liveWriterIds.has(options.writerId) &&
-		!hasActiveForeignLease(options.writerId, initialNow)
-	) {
-		writerId = options.writerId;
-		liveWriterIds.add(writerId);
-	} else if (!options.writerId && inheritedWriterId && !liveWriterIds.has(inheritedWriterId)) {
-		writerId = inheritedWriterId;
-		liveWriterIds.add(writerId);
-		inheritedFromPagehide = true;
-	} else {
-		writerId = allocateFreshWriterId(initialNow);
+	let writerId =
+		options.writerId && !hasActiveForeignLease(options.writerId, initialNow)
+			? options.writerId
+			: randomId();
+	while (hasActiveForeignLease(writerId, initialNow)) {
+		writerId = randomId();
 	}
-
 	let leaseHeld = false;
-	let pageAlive = true;
-	let unloaded = false;
 	let restagingFromWake = false;
 
-	function acquireOrRefreshLease(opts?: { purge?: boolean; allowTakeover?: boolean }): void {
+	function acquireOrRefreshLease(opts?: { purge?: boolean }): void {
 		const now = nowOf();
 		if (opts?.purge) purgeExpiredLeases(now);
-		if (!opts?.allowTakeover && hasActiveForeignLease(writerId, now)) {
-			liveWriterIds.delete(writerId);
-			writerId = allocateFreshWriterId(now);
-		} else {
-			liveWriterIds.add(writerId);
+		if (hasActiveForeignLease(writerId, now)) {
+			writerId = randomId();
+			while (hasActiveForeignLease(writerId, now)) {
+				writerId = randomId();
+			}
 		}
 		try {
 			const lease: WriterLease = {
@@ -403,7 +369,6 @@ export function createKitchenSync(options: {
 
 	function releaseLease(): void {
 		leaseHeld = false;
-		liveWriterIds.delete(writerId);
 		try {
 			const raw = options.storage.getItem(writerLeaseKey(writerId));
 			if (!raw) return;
@@ -416,65 +381,7 @@ export function createKitchenSync(options: {
 		}
 	}
 
-	function rotateWriterId(): void {
-		releaseLease();
-		writerId = allocateFreshWriterId();
-		acquireOrRefreshLease();
-	}
-
-	acquireOrRefreshLease({ allowTakeover: inheritedFromPagehide });
-
-	try {
-		if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-			const targetWindow = window;
-			const finalizeUnload = () => {
-				unloaded = true;
-				leaseHeld = false;
-				targetWindow.removeEventListener('pagehide', onPageHide);
-				targetWindow.removeEventListener('pageshow', onPageShow);
-			};
-			function onPageHide() {
-				if (unloaded || !pageAlive) return;
-				pageAlive = false;
-				liveWriterIds.delete(writerId);
-				try {
-					const store = getSessionStorage(options.sessionStorage);
-					if (store) {
-						store.setItem(WRITER_STORAGE_KEY, writerId);
-						pendingPagehideHandoffs.set(store, finalizeUnload);
-					}
-				} catch {
-					// Ignore blocked or quota-limited sessionStorage on unload.
-				}
-			}
-			function onPageShow() {
-				if (unloaded || pageAlive) return;
-				pageAlive = true;
-				try {
-					const store = getSessionStorage(options.sessionStorage);
-					if (store) {
-						pendingPagehideHandoffs.delete(store);
-						if (store.getItem(WRITER_STORAGE_KEY) === writerId) {
-							store.removeItem(WRITER_STORAGE_KEY);
-						}
-					}
-				} catch {
-					// Ignore blocked sessionStorage on bfcache restore.
-				}
-				if (liveWriterIds.has(writerId) || hasActiveForeignLease(writerId)) {
-					writerId = allocateFreshWriterId();
-				} else {
-					liveWriterIds.add(writerId);
-				}
-				leaseHeld = true;
-				refreshLease();
-			}
-			targetWindow.addEventListener('pagehide', onPageHide);
-			targetWindow.addEventListener('pageshow', onPageShow);
-		}
-	} catch {
-		// Ignore restricted window globals in sandboxed environments.
-	}
+	acquireOrRefreshLease();
 
 	const statusOf = (context: ActiveContext): SyncStatus => ({
 		ready: context.confirmed && !context.loading,
@@ -754,15 +661,15 @@ export function createKitchenSync(options: {
 		if (memo && sameRecordSequence(records, memo.records) && equal(seed, memo.seed)) {
 			if (!prefer) {
 				return {
-					defaultState: memo.defaultState,
-					localState: memo.localState,
-					conflicts: memo.conflicts
+					defaultState: clone(memo.defaultState),
+					localState: clone(memo.localState),
+					conflicts: clone(memo.conflicts)
 				};
 			}
 			if (prefer === 'local') {
 				return {
-					defaultState: memo.defaultState,
-					localState: memo.localState,
+					defaultState: clone(memo.defaultState),
+					localState: clone(memo.localState),
 					conflicts: []
 				};
 			}
@@ -775,13 +682,13 @@ export function createKitchenSync(options: {
 			context.memoizedAggregate = {
 				records: records.map((record) => ({
 					writerId: record.writerId,
-					pending: record.pending,
-					keys: record.keys
+					pending: clone(record.pending),
+					keys: clone(record.keys)
 				})),
-				seed,
-				defaultState: merged.state,
-				localState,
-				conflicts: merged.conflicts
+				seed: clone(seed),
+				defaultState: clone(merged.state),
+				localState: clone(localState),
+				conflicts: clone(merged.conflicts)
 			};
 			if (prefer === 'local') {
 				return {
@@ -866,9 +773,23 @@ export function createKitchenSync(options: {
 		}
 	}
 
+	function settleQueuedSync(context: ActiveContext | null): void {
+		const queued = context?.queuedSync;
+		if (!queued || !context) return;
+		context.queuedSync = null;
+		queued.resolve();
+	}
+
+	function takeQueuedSync(context: ActiveContext): QueuedSyncPass | null {
+		const queued = context.queuedSync;
+		context.queuedSync = null;
+		return queued;
+	}
+
 	function activate(user: User): ActiveContext | null {
 		const identity = { userId: user.id, householdId: user.householdId };
 		if (!isSameIdentity(options.getUser(), identity)) return null;
+		settleQueuedSync(active);
 		acquireOrRefreshLease();
 		generation += 1;
 		const key = identityKey(identity);
@@ -888,6 +809,7 @@ export function createKitchenSync(options: {
 			pendingDurable: false,
 			blockedByStorage: false,
 			syncing: false,
+			queuedSync: null,
 			initializedOnline: false,
 			conflicts: [],
 			storageAlert: '',
@@ -976,14 +898,6 @@ export function createKitchenSync(options: {
 		context.loadError = '';
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
-		const unfoldedLoaded = filterUnfoldedJournalRecords(loaded.records);
-		if (
-			!options.writerId &&
-			unfoldedLoaded.some((record) => record.writerId === writerId) &&
-			unfoldedLoaded.some((record) => record.writerId !== writerId)
-		) {
-			rotateWriterId();
-		}
 		syncInitialOwnDurable(context, loaded);
 		const firstPending = firstActivePending(loaded.records);
 		const seed = baseline?.state || firstPending?.base || createNewUserState();
@@ -1076,14 +990,6 @@ export function createKitchenSync(options: {
 		if (!context) return false;
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
-		const unfoldedLoaded = filterUnfoldedJournalRecords(loaded.records);
-		if (
-			!options.writerId &&
-			unfoldedLoaded.some((record) => record.writerId === writerId) &&
-			unfoldedLoaded.some((record) => record.writerId !== writerId)
-		) {
-			rotateWriterId();
-		}
 		syncInitialOwnDurable(context, loaded);
 		context.storageAlert = loaded.error;
 		if (loaded.records.length) {
@@ -1624,7 +1530,9 @@ export function createKitchenSync(options: {
 			);
 			context.viewState = next;
 			syncReviewedConflictSeed(merged.conflicts);
-			context.error = context.storageAlert;
+			context.error =
+				context.storageAlert ||
+				(!context.confirmed && !after.records.length ? context.loadError : '');
 			emitStatus(context);
 			return;
 		}
@@ -1750,7 +1658,7 @@ export function createKitchenSync(options: {
 	}
 
 	function refreshLease(): void {
-		if (unloaded || (!leaseHeld && !active)) return;
+		if (!leaseHeld && !active) return;
 		acquireOrRefreshLease({ purge: true });
 		if (restagingFromWake || !active || !isActive(active) || active.syncing || !active.ownDurable) {
 			return;
@@ -1807,13 +1715,49 @@ export function createKitchenSync(options: {
 		}
 	}
 
+	function queueFollowUpSync(
+		context: ActiveContext,
+		prefer?: 'local' | 'remote',
+		expectedEtag?: string | null
+	): Promise<void> {
+		const pinnedExpectedEtag = prefer
+			? expectedEtag !== undefined
+				? expectedEtag
+				: context.reviewedEtag
+			: undefined;
+		if (context.queuedSync) {
+			if (prefer !== undefined) {
+				context.queuedSync.prefer = prefer;
+				context.queuedSync.expectedEtag = pinnedExpectedEtag;
+				context.queuedSync.hasExplicitExpectedEtag = true;
+			}
+			return context.queuedSync.promise;
+		}
+		let resolve!: () => void;
+		const promise = new Promise<void>((res) => {
+			resolve = res;
+		});
+		context.queuedSync = {
+			prefer,
+			expectedEtag: pinnedExpectedEtag,
+			hasExplicitExpectedEtag: prefer !== undefined,
+			promise,
+			resolve
+		};
+		return promise;
+	}
+
 	async function runSync(
 		prefer?: 'local' | 'remote',
 		expectedEtag?: string | null,
-		continuationDepth = 0
+		continuationDepth = 0,
+		followUpMeta?: { priorError?: string; afterUnsavedPass?: boolean }
 	): Promise<void> {
 		const context = active;
-		if (!context || !isActive(context) || context.syncing) return;
+		if (!context || !isActive(context)) return;
+		if (context.syncing || context.queuedSync) {
+			return queueFollowUpSync(context, prefer, expectedEtag);
+		}
 		acquireOrRefreshLease();
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
@@ -1832,7 +1776,10 @@ export function createKitchenSync(options: {
 			context.reviewedEtag = null;
 			context.reviewedState = null;
 			context.error =
-				loaded.error || context.storageAlert || (!context.confirmed ? context.loadError : '');
+				loaded.error ||
+				context.storageAlert ||
+				followUpMeta?.priorError ||
+				(!context.confirmed ? context.loadError : '');
 			emitStatus(context);
 			return;
 		}
@@ -1853,6 +1800,7 @@ export function createKitchenSync(options: {
 		emitStatus(context);
 		let shouldContinue = false;
 		let saved = false;
+		let staleChoiceRejected = false;
 		let savedEtag: string | null = null;
 		let savedState: AppState | null = null;
 		try {
@@ -1887,6 +1835,7 @@ export function createKitchenSync(options: {
 			if (!isActive(context)) return;
 			if (!result.saved) {
 				shouldContinue = false;
+				staleChoiceRejected = !!result.staleEtag;
 				context.conflicts = clone(result.conflicts);
 				context.reviewedEtag = result.conflicts.length ? result.etag : null;
 				context.reviewedState =
@@ -1994,14 +1943,61 @@ export function createKitchenSync(options: {
 				context.error = error instanceof Error ? error.message : 'Could not sync offline changes.';
 			}
 		} finally {
-			if (isActive(context)) {
+			if (!isActive(context)) {
+				settleQueuedSync(context);
+			} else {
 				if (saved) {
 					context.reviewedEtag = context.conflicts.length ? savedEtag : null;
 					context.reviewedState = context.conflicts.length && savedState ? clone(savedState) : null;
 				}
 				context.syncing = false;
 				emitStatus(context);
-				if (shouldContinue && context.pending && !context.conflicts.length) {
+				const queued = takeQueuedSync(context);
+				if (queued) {
+					const hasNewerSinceCaptured = !saved
+						? loadJournal(context).records.some(
+								(record) =>
+									!captured.some(
+										(done) =>
+											done.writerId === record.writerId && sameVersion(done.pending, record.pending)
+									)
+							)
+						: false;
+					const canRunFollowUp =
+						isActive(context) &&
+						(queued.prefer !== undefined ||
+							(!staleChoiceRejected &&
+								!(followUpMeta?.afterUnsavedPass && !hasNewerSinceCaptured))) &&
+						(queued.prefer !== undefined || continuationDepth < MAX_SYNC_CONTINUATIONS);
+					if (!canRunFollowUp) {
+						if (
+							isActive(context) &&
+							continuationDepth >= MAX_SYNC_CONTINUATIONS &&
+							queued.prefer === undefined &&
+							context.pending &&
+							!context.error
+						) {
+							context.error = 'Kitchen changes are updating rapidly. Retry sync to finish saving.';
+							emitStatus(context);
+						}
+						queued.resolve();
+					} else {
+						const nextDepth = queued.prefer !== undefined ? 0 : continuationDepth + 1;
+						const priorError = context.error;
+						const afterUnsavedPass = !saved && queued.prefer === undefined;
+						void runSync(
+							queued.prefer,
+							queued.hasExplicitExpectedEtag ? queued.expectedEtag : undefined,
+							nextDepth,
+							{ priorError, afterUnsavedPass }
+						).finally(() => queued.resolve());
+					}
+				} else if (
+					!context.syncing &&
+					shouldContinue &&
+					context.pending &&
+					!context.conflicts.length
+				) {
 					void runSync(undefined, undefined, continuationDepth + 1);
 				}
 			}
@@ -2009,10 +2005,14 @@ export function createKitchenSync(options: {
 	}
 
 	function sync(prefer?: 'local' | 'remote', expectedEtag?: string | null): Promise<void> {
+		if (active && isActive(active) && (active.syncing || active.queuedSync)) {
+			return queueFollowUpSync(active, prefer, expectedEtag);
+		}
 		return runSync(prefer, expectedEtag, 0);
 	}
 
 	function clearContext(): void {
+		settleQueuedSync(active);
 		generation += 1;
 		active = null;
 		releaseLease();
@@ -2036,6 +2036,16 @@ export function createKitchenSync(options: {
 		);
 	}
 
+	function loadJournalForPendingCheck(context: ActiveContext): boolean {
+		const loaded = loadJournal(context);
+		if (loaded.error) {
+			context.storageAlert ||= loaded.error;
+			if (!context.error) context.error = loaded.error;
+			emitStatus(context);
+		}
+		return loaded.records.length > 0;
+	}
+
 	function hasPending(): boolean {
 		if (!active || !isActive(active)) return false;
 		const context = active;
@@ -2056,7 +2066,7 @@ export function createKitchenSync(options: {
 			if (validated) {
 				return !isRetiredVersion(context, validated.writerId || 'legacy-main', validated);
 			}
-			return loadJournal(context).records.length > 0;
+			return loadJournalForPendingCheck(context);
 		}
 
 		const prefix = `flavorithm-pending-journal:v1:${encodeURIComponent(context.identity.userId)}:${encodeURIComponent(context.identity.householdId)}:`;
@@ -2077,13 +2087,12 @@ export function createKitchenSync(options: {
 						} catch {
 							decodedWriter = '';
 						}
-						if (
-							decodedWriter &&
-							validated.writerId === decodedWriter &&
-							!isRetiredVersion(context, decodedWriter, validated)
-						) {
+						if (!decodedWriter || validated.writerId !== decodedWriter) {
+							sawUncachedCandidate = true;
+						} else if (!isRetiredVersion(context, decodedWriter, validated)) {
 							return true;
 						}
+						continue;
 					}
 					sawUncachedCandidate = true;
 				} else if (storageKey === mainKey) {
@@ -2100,10 +2109,10 @@ export function createKitchenSync(options: {
 				}
 			}
 		} catch {
-			return loadJournal(context).records.length > 0;
+			return loadJournalForPendingCheck(context);
 		}
 		if (!sawUncachedCandidate) return false;
-		return loadJournal(context).records.length > 0;
+		return loadJournalForPendingCheck(context);
 	}
 
 	function snapshot(): PendingKitchen | null {

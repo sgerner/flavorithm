@@ -2160,3 +2160,60 @@ test('property: concurrent and folded multi-writer meal and shopping DAGs preser
 		assert.ok(uploaded);
 	}
 });
+
+test('readPendingJournal isolates cached slot snapshots from caller mutations', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		get length() {
+			return values.size;
+		},
+		key: (index: number) => [...values.keys()][index] ?? null,
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const slotUser = {
+		id: 'cache-user',
+		householdId: 'cache-home',
+		name: 'Cache Chef',
+		email: 'cache@example.test'
+	};
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.pantry.push({
+		id: 'olive-oil',
+		name: 'olive oil',
+		quantity: 2,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	writePendingJournal(
+		storage,
+		{
+			userId: slotUser.id,
+			householdId: slotUser.householdId,
+			base,
+			local,
+			etag: 'etag-1',
+			createdAt: 10,
+			updatedAt: 10,
+			writerId: 'tab-cache',
+			writeId: 'w-1'
+		},
+		{ prevalidated: true }
+	);
+
+	const firstRead = readPendingJournal(storage, slotUser);
+	assert.equal(firstRead.records.length, 1);
+	firstRead.records[0].pending.local.pantry[0].quantity = 999;
+	firstRead.records[0].pending.base.preferences.maxTime = 5;
+
+	const secondRead = readPendingJournal(storage, slotUser);
+	assert.equal(secondRead.records.length, 1);
+	assert.equal(secondRead.records[0].pending.local.pantry[0].quantity, 2);
+	assert.equal(secondRead.records[0].pending.base.preferences.maxTime, base.preferences.maxTime);
+});

@@ -85,6 +85,14 @@ function rememberValidatedSlot(
 	raw: string,
 	pending: PendingKitchen
 ): void {
+	if (
+		typeof pending.userId !== 'string' ||
+		typeof pending.householdId !== 'string' ||
+		!Number.isFinite(pending.updatedAt) ||
+		!(pending.etag === null || typeof pending.etag === 'string')
+	) {
+		return;
+	}
 	let entries = validatedSlotCache.get(storage);
 	if (!entries) {
 		entries = new Map();
@@ -98,7 +106,7 @@ function rememberValidatedSlot(
 		raw,
 		userId: pending.userId,
 		householdId: pending.householdId,
-		pending
+		pending: structuredClone(pending)
 	});
 }
 
@@ -109,7 +117,7 @@ function parsePendingSlot(
 	user: User
 ): PendingKitchen | null {
 	const cached = readCachedSlot(storage, storageKey, raw, user);
-	if (cached) return cached;
+	if (cached) return structuredClone(cached);
 	const pending = parsePending(JSON.parse(raw), user);
 	if (pending) rememberValidatedSlot(storage, storageKey, raw, pending);
 	return pending;
@@ -414,7 +422,7 @@ export function writePending(
 	const raw = JSON.stringify(pending);
 	storage.setItem(storageKey, raw);
 	if (options?.prevalidated) {
-		rememberValidatedSlot(storage, storageKey, raw, structuredClone(pending));
+		rememberValidatedSlot(storage, storageKey, raw, pending);
 	} else {
 		validatedSlotCache.get(storage)?.delete(storageKey);
 	}
@@ -431,7 +439,7 @@ export function writePendingJournal(
 	const raw = JSON.stringify(pending);
 	storage.setItem(storageKey, raw);
 	if (options?.prevalidated) {
-		rememberValidatedSlot(storage, storageKey, raw, structuredClone(pending));
+		rememberValidatedSlot(storage, storageKey, raw, pending);
 	} else {
 		validatedSlotCache.get(storage)?.delete(storageKey);
 	}
