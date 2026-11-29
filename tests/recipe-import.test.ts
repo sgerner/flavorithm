@@ -623,9 +623,9 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 			event: guestEvent as never,
 			resolve: async (ev) =>
 				recipeImportRoute.POST(ev as never, {
-					pageFetcher: async (url, policy, signal) => {
+					pageFetcher: async (url, signal) => {
 						unauthFetches += 1;
-						return mockPageFetcher(url, policy, signal);
+						return mockPageFetcher(url, signal);
 					}
 				})
 		});
@@ -864,7 +864,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 		};
 
 		let literalPinnedCalls = 0;
-		const literalFetcher: SecureRecipePageFetcher = (url, _policy, signal) =>
+		const literalFetcher: SecureRecipePageFetcher = (url, signal) =>
 			fetchCaptureRecipePage(url, {
 				signal,
 				resolveAddresses: async () => ['93.184.216.34'],
@@ -926,7 +926,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 					}
 				}) as never,
 				{
-					pageFetcher: (url, _policy, signal) =>
+					pageFetcher: (url, signal) =>
 						fetchCaptureRecipePage(url, {
 							signal,
 							resolveAddresses: async () => [privateDnsAnswer],
@@ -956,7 +956,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async () => {
@@ -985,7 +985,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async (hostname) =>
@@ -1018,7 +1018,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async () => ['93.184.216.34'],

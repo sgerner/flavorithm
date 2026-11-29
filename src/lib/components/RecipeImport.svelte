@@ -46,6 +46,7 @@
 	import FormField from './FormField.svelte';
 	let {
 		session = $bindable(),
+		visionSupported = true,
 		capture,
 		save,
 		dictate,
@@ -53,6 +54,7 @@
 		voiceBusy = false
 	}: {
 		session: ImportSession;
+		visionSupported?: boolean;
 		capture: (
 			input: { url?: string; prompt: string; image?: string },
 			signal: AbortSignal
@@ -73,6 +75,15 @@
 	let nutritionOpen = $state(
 		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
 	);
+	let visionBlocked = $state(false);
+	const visionBlockedMessage =
+		'Your selected model accepts text only and cannot read photos. Choose a model with image input in Settings, or paste recipe text instead.';
+	$effect(() => {
+		if (visionSupported && visionBlocked) {
+			visionBlocked = false;
+			if (error === visionBlockedMessage) error = '';
+		}
+	});
 	let dragging = $state(false);
 	let photoInput = $state<HTMLInputElement>();
 	let heading = $state<HTMLHeadingElement>();
@@ -85,7 +96,12 @@
 			: emptyRecipeDraftValidation()
 	);
 	let showLinkFallbackHelp = $derived(
-		Boolean(error && (session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1))
+		Boolean(
+			error &&
+			visionSupported &&
+			!visionBlocked &&
+			(session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1)
+		)
 	);
 	let showSettingsRecovery = $derived(
 		Boolean(error && (needsAISettings || /connect a model in settings/i.test(error)))
@@ -233,8 +249,26 @@
 		controller?.abort();
 	});
 
+	function openPhotoPicker() {
+		if (busy || reading || voiceBusy) return;
+		if (!visionSupported) {
+			visionBlocked = true;
+			needsAISettings = false;
+			error = visionBlockedMessage;
+			return;
+		}
+		photoInput?.click();
+	}
+
 	async function attachPhoto(file?: File) {
 		if (!file || busy || reading || voiceBusy) {
+			if (photoInput) photoInput.value = '';
+			return;
+		}
+		if (!visionSupported) {
+			visionBlocked = true;
+			needsAISettings = false;
+			error = visionBlockedMessage;
 			if (photoInput) photoInput.value = '';
 			return;
 		}
@@ -306,6 +340,12 @@
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
+		if (session.photo && !visionSupported) {
+			visionBlocked = true;
+			needsAISettings = false;
+			error = visionBlockedMessage;
+			return;
+		}
 		error = '';
 		needsAISettings = false;
 		if (validateRecipeLink(session.url)) {
@@ -348,6 +388,7 @@
 					!currentController.signal.aborted &&
 					e instanceof Error &&
 					(((e as { status?: unknown }).status === 422 &&
+						(e as { code?: unknown }).code !== 'output_truncated' &&
 						!/does not contain readable recipe content/i.test(e.message)) ||
 						/connect a model in settings/i.test(e.message));
 				error = currentController.signal.aborted
@@ -495,7 +536,7 @@
 				<button
 					class="secondary"
 					type="button"
-					onclick={() => photoInput?.click()}
+					onclick={openPhotoPicker}
 					disabled={busy || reading || voiceBusy}
 					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
@@ -536,9 +577,19 @@
 				</div>{/if}
 		</div>
 		{#if error}<p class="error" id="import-capture-error" role="alert">{error}</p>
+			{#if (visionBlocked || (session.photo && !visionSupported)) && openSettings}<button
+					class="secondary"
+					type="button"
+					onclick={openSettings}>Open AI settings</button
+				>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
 					If a website can’t be read, copy its recipe text or attach a screenshot instead.
 				</p>{/if}{/if}
+		{#if !visionSupported && !error}<p class="field-help" role="status">
+				Your selected model accepts text only. Choose an image-capable model in{#if openSettings}
+					<button class="text-button" type="button" onclick={openSettings}>Settings</button>{:else}
+					Settings{/if} to import photos.
+			</p>{/if}
 		<div class="capture-actions">
 			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button>{/if}
 			{#if showSettingsRecovery}<button

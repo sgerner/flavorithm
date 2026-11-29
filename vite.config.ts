@@ -2,11 +2,21 @@ import adapter from '@sveltejs/adapter-node';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
-export default defineConfig({
+export default defineConfig(({ command }) => ({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
 			adapter: adapter(),
+			onwarn(warning, defaultHandler) {
+				defaultHandler(warning);
+				if (command === 'build' && !warning.filename?.includes('node_modules')) {
+					const filename = warning.filename ?? '<unknown>';
+					const location = warning.start ? `:${warning.start.line}:${warning.start.column}` : '';
+					throw new Error(
+						`Svelte compiler warning in ${filename}${location} (${warning.code}): ${warning.message}`
+					);
+				}
+			},
 			csp: {
 				directives: {
 					'script-src': ['self'],
@@ -24,4 +34,4 @@ export default defineConfig({
 		})
 	],
 	server: { host: '0.0.0.0' }
-});
+}));
