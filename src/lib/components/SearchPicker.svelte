@@ -228,13 +228,22 @@
 	.search-picker.compact .search-control input,
 	.search-picker.compact .search-control input:focus,
 	.search-picker.compact .search-control input:focus-visible {
-		min-height: 42px;
+		min-height: 44px;
 		font-size: 14px;
 	}
-	@media (max-width: 650px), (pointer: coarse) {
+	@media (max-width: 650px) {
 		.search-picker.compact .search-control input,
 		.search-picker.compact .search-control input:focus,
 		.search-picker.compact .search-control input:focus-visible {
+			min-height: 44px;
+			font-size: 16px;
+		}
+	}
+	@media (pointer: coarse) {
+		.search-picker.compact .search-control input,
+		.search-picker.compact .search-control input:focus,
+		.search-picker.compact .search-control input:focus-visible {
+			min-height: 44px;
 			font-size: 16px;
 		}
 	}
@@ -253,6 +262,11 @@
 		z-index: 30;
 		background: var(--paper);
 		box-shadow: 0 12px 32px #0002;
+	}
+	@media (max-height: 500px) {
+		.search-picker.compact .picker-options {
+			max-height: min(220px, 45dvh);
+		}
 	}
 	@media (forced-colors: active) {
 		.search-control:focus-within {
