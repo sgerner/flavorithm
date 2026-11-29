@@ -290,3 +290,91 @@ test('formats recipe, pantry, online search, and Undo status messages clearly', 
 	);
 	assert.equal(formatWebSearchStatus(3), '3 online recipes found.');
 });
+
+test('status store tracks --toast-clearance, restores focus when dismissing or undoing from inside .toast, and clears return focus on owner change', () => {
+	const styleProps = new Map<string, string>();
+	let activeElement: unknown = null;
+	const docBody = {};
+	const docElement = {
+		style: {
+			setProperty: (prop: string, val: string) => styleProps.set(prop, val),
+			removeProperty: (prop: string) => styleProps.delete(prop)
+		}
+	};
+	const makeControl = (inToast = false) => {
+		const calls: Array<{ preventScroll?: boolean } | undefined> = [];
+		const ctrl = {
+			isConnected: true,
+			inert: false,
+			disabled: false,
+			focusCalls: calls,
+			focus(opts?: { preventScroll?: boolean }) {
+				calls.push(opts);
+				activeElement = ctrl;
+			},
+			closest(selector: string) {
+				return selector === '.toast' && inToast ? {} : null;
+			},
+			hasAttribute() {
+				return false;
+			}
+		};
+		return ctrl;
+	};
+
+	const store = createStatusStore({
+		initialOwner: 'u-1:h-1',
+		domEnv: {
+			document: {
+				body: docBody,
+				documentElement: docElement,
+				get activeElement() {
+					return activeElement;
+				}
+			} as unknown as Document,
+			window: {
+				getComputedStyle: () => ({ bottom: '20px' }),
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			} as unknown as Window & typeof globalThis
+		}
+	});
+
+	const trigger = makeControl(false);
+	const undoBtn = makeControl(true);
+	trigger.focus();
+
+	let undone = 0;
+	store.notify('Removed carrots', () => {
+		undone += 1;
+	});
+
+	const action = store.trackToastClearance({
+		offsetHeight: 58,
+		getBoundingClientRect: () => ({ height: 58 }),
+		contains: (node: unknown) => node === undoBtn,
+		addEventListener: () => {},
+		removeEventListener: () => {}
+	} as unknown as HTMLElement);
+	assert.equal(styleProps.get('--toast-clearance'), '90px');
+
+	undoBtn.focus();
+	assert.equal(store.isFocusInToast(), true);
+	assert.equal(store.runToastUndo('u-1:h-1'), true);
+	assert.equal(undone, 1);
+	assert.equal(activeElement, trigger);
+	assert.equal(trigger.focusCalls.at(-1)?.preventScroll, true);
+
+	action.destroy();
+	assert.equal(styleProps.has('--toast-clearance'), false);
+
+	// Owner change drops stored return focus so later dismissals do not jump back to previous owner controls.
+	trigger.focus();
+	store.notify('Removed basil', () => {});
+	store.setOwner('u-2:h-2');
+	const otherControl = makeControl(false);
+	otherControl.focus();
+	store.notify('Welcome');
+	store.dismissToast(true);
+	assert.equal(activeElement, otherControl);
+});

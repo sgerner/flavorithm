@@ -26,6 +26,12 @@ export type NotifyOptions = {
 	actionLabel?: string;
 };
 
+export type ToastDomEnv = {
+	readonly document?: Document;
+	readonly window?: Window & typeof globalThis;
+	readonly ResizeObserver?: typeof ResizeObserver;
+};
+
 const DEFAULT_TOAST_DURATION_MS = 4200;
 const DEFAULT_SEARCH_DEBOUNCE_MS = 300;
 
@@ -112,10 +118,15 @@ export function formatWebSearchStatus(count: number): string {
 	return `${count} online recipe${count === 1 ? '' : 's'} found.`;
 }
 
-export function createStatusStore(options?: { toastDurationMs?: number; initialOwner?: string }) {
+export function createStatusStore(options?: {
+	toastDurationMs?: number;
+	initialOwner?: string;
+	domEnv?: ToastDomEnv;
+}) {
 	const toastDurationMs = options?.toastDurationMs ?? DEFAULT_TOAST_DURATION_MS;
 	const subscribers = new Set<(value: StatusSnapshot) => void>();
 
+	let domEnv: ToastDomEnv | undefined = options?.domEnv;
 	let buffers: [string, string] = ['', ''];
 	let activeSlot: 0 | 1 = 1;
 	let version = 0;
@@ -124,11 +135,124 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 	let currentOwner = options?.initialOwner ?? '';
 	let toastId = 0;
 	let toast: ToastItem | null = null;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
 	let modalScopes: string[] = [];
 	let toastHovered = false;
 	let toastFocused = false;
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+	function getDoc(): Document | undefined {
+		if (domEnv && 'document' in domEnv) return domEnv.document;
+		return typeof document !== 'undefined' ? document : undefined;
+	}
+
+	function getWin(): (Window & typeof globalThis) | undefined {
+		if (domEnv && 'window' in domEnv) return domEnv.window;
+		return typeof window !== 'undefined' ? window : undefined;
+	}
+
+	function getResizeObserver(): typeof ResizeObserver | undefined {
+		if (domEnv && 'ResizeObserver' in domEnv) return domEnv.ResizeObserver;
+		return typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined;
+	}
+
+	function setDomEnv(nextEnv?: ToastDomEnv) {
+		domEnv = nextEnv;
+	}
+
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const doc = getDoc();
+		const active = doc ? doc.activeElement : null;
+		return isInsideToast(active);
+	}
+
+	function rememberToastReturnFocus(candidate: unknown) {
+		if (!candidate || typeof candidate !== 'object') return;
+		const doc = getDoc();
+		if (doc && (candidate === doc.body || candidate === doc.documentElement)) return;
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+
+	function handleWindowFocusIn(event: FocusEvent) {
+		if (isToastVisibleForOwner(toast, currentOwner)) {
+			rememberToastReturnFocus(event.target);
+		}
+	}
+
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			const doc = getDoc();
+			if (activeToastNode !== node || !doc) return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const win = getWin();
+			const computedBottom =
+				win && typeof win.getComputedStyle === 'function'
+					? Number.parseFloat(win.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			doc.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const ResizeObserverCtor = getResizeObserver();
+		const observer = ResizeObserverCtor ? new ResizeObserverCtor(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		const initialWin = getWin();
+		initialWin?.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				(getWin() ?? initialWin)?.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					getDoc()?.documentElement?.style?.removeProperty?.('--toast-clearance');
+				}
+			}
+		};
+	}
 
 	function snapshot(): StatusSnapshot {
 		return {
@@ -170,8 +294,7 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 		toastTimer = setTimeout(() => {
 			toastTimer = undefined;
 			if (toast && toast.id === expectedId && !toast.undo && !toastHovered && !toastFocused) {
-				toast = null;
-				emit();
+				dismissToast();
 			}
 		}, toastDurationMs);
 	}
@@ -228,18 +351,40 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 		freshInCurrentTurn = false;
 		freshTurnToken += 1;
 		toast = null;
+		toastReturnFocus = null;
 		toastHovered = false;
 		toastFocused = false;
 		emit();
+		if (!activeToastNode) {
+			getDoc()?.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
 	}
 
-	function dismissToast() {
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
+		const doc = getDoc();
+		const active = doc ? doc.activeElement : null;
+		const visibleForCurrentOwner = isToastVisibleForOwner(toast, currentOwner);
+		const shouldRestoreFocus =
+			visibleForCurrentOwner &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					Boolean(doc) &&
+					(active === doc?.body || active === doc?.documentElement)));
+		const returnTarget = toastReturnFocus;
 		clearToastTimer();
 		toastHovered = false;
 		toastFocused = false;
-		if (!toast) return;
+		toastReturnFocus = null;
+		const hadToast = Boolean(toast);
 		toast = null;
-		emit();
+		if (hadToast) emit();
+		if (!activeToastNode && doc) {
+			doc.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
 	}
 
 	function notify(message: string, undo?: () => void, notifyOptions?: NotifyOptions) {
@@ -247,6 +392,10 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 		if (!trimmed) return;
 		const toastOwner = notifyOptions?.owner ?? currentOwner;
 		if (toastOwner !== currentOwner) return;
+		const doc = getDoc();
+		if (doc) {
+			rememberToastReturnFocus(doc.activeElement);
+		}
 		clearDebounce();
 		clearToastTimer();
 		toastHovered = false;
@@ -273,12 +422,22 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 			return false;
 		}
 		const callback = toast.undo;
-		clearToastTimer();
-		toastHovered = false;
-		toastFocused = false;
-		toast = null;
-		emit();
+		const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+		dismissToast();
 		callback();
+		const doc = getDoc();
+		const activeAfter = doc ? doc.activeElement : null;
+		if (
+			!toast &&
+			canRestoreFocus(restoreTarget) &&
+			(!doc ||
+				!activeAfter ||
+				activeAfter === doc.body ||
+				activeAfter === doc.documentElement ||
+				isInsideToast(activeAfter))
+		) {
+			restoreTarget.focus({ preventScroll: true });
+		}
 		return true;
 	}
 
@@ -320,10 +479,14 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 		freshInCurrentTurn = false;
 		freshTurnToken += 1;
 		toast = null;
+		toastReturnFocus = null;
 		modalScopes = [];
 		toastHovered = false;
 		toastFocused = false;
 		emit();
+		if (!activeToastNode) {
+			getDoc()?.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
 	}
 
 	return {
@@ -337,12 +500,17 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 		get state() {
 			return snapshot();
 		},
+		setDomEnv,
 		announce,
 		announceDeferred,
 		setOwner,
 		notify,
 		dismissToast,
 		runToastUndo,
+		isFocusInToast,
+		rememberToastReturnFocus,
+		handleWindowFocusIn,
+		trackToastClearance,
 		setToastHovered,
 		setToastFocused,
 		registerModal,
@@ -351,12 +519,17 @@ export function createStatusStore(options?: { toastDurationMs?: number; initialO
 }
 
 export const statusStore = createStatusStore();
+export const setStatusDomEnv = statusStore.setDomEnv;
 export const announce = statusStore.announce;
 export const announceDeferred = statusStore.announceDeferred;
 export const setStatusOwner = statusStore.setOwner;
 export const notifyStatus = statusStore.notify;
 export const dismissToast = statusStore.dismissToast;
 export const runToastUndo = statusStore.runToastUndo;
+export const isFocusInToast = statusStore.isFocusInToast;
+export const rememberToastReturnFocus = statusStore.rememberToastReturnFocus;
+export const handleToastWindowFocusIn = statusStore.handleWindowFocusIn;
+export const trackToastClearance = statusStore.trackToastClearance;
 export const setToastHovered = statusStore.setToastHovered;
 export const setToastFocused = statusStore.setToastFocused;
 export const resetStatus = statusStore.reset;

@@ -171,12 +171,18 @@
 	import {
 		announce,
 		announceDeferred,
+		dismissToast,
 		formatPantryStatus,
 		formatRecipeStatus,
 		formatShoppingStatus,
 		formatWebSearchStatus,
+		handleToastWindowFocusIn,
+		isFocusInToast,
 		notifyStatus,
-		statusStore
+		runToastUndo,
+		setStatusDomEnv,
+		statusStore,
+		trackToastClearance
 	} from '#lib/status.ts';
 	import {
 		appendDictatedText,
@@ -350,6 +356,17 @@
 			observer?.disconnect();
 			window.removeEventListener('resize', syncFilterOverflow);
 		};
+	});
+	setStatusDomEnv({
+		get document() {
+			return typeof document !== 'undefined' ? document : undefined;
+		},
+		get window() {
+			return typeof window !== 'undefined' ? window : undefined;
+		},
+		get ResizeObserver() {
+			return typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined;
+		}
 	});
 	let exporting = $state(false);
 	let busy = $state(false);
@@ -4813,11 +4830,34 @@
 			}
 		}
 	}
+	function handleWindowFocusIn(e: FocusEvent) {
+		handleToastWindowFocusIn(e);
+	}
 	function handleWindowKeydown(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
+		if (e.key !== 'Escape' || e.defaultPrevented) return;
+		const activeToast = statusStore.state.toast;
+		if (activeToast && isFocusInToast(e.target)) {
+			e.preventDefault?.();
+			dismissToast(true);
+			return;
+		}
 		const overlayOpen = Boolean(modal || selected || editingRecipe || butlerOpen || mobileNav);
-		if (!overlayOpen && pantryDraft) {
-			void cancelPantryEdit();
+		if (!overlayOpen) {
+			if (pantryDraft) {
+				e.preventDefault?.();
+				void cancelPantryEdit();
+				return;
+			}
+			if (page === 'shopping' && editingShoppingId) {
+				e.preventDefault?.();
+				void cancelEditingShoppingItem();
+				return;
+			}
+			if (activeToast) {
+				e.preventDefault?.();
+				dismissToast(false, true);
+			}
+			return;
 		}
 		mobileNav = false;
 		if (modal) closeDialog();
@@ -4829,10 +4869,9 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
-		}
-		if (!overlayOpen && !e.defaultPrevented && page === 'shopping' && editingShoppingId) {
-			e.preventDefault();
-			void cancelEditingShoppingItem();
+		} else if (butlerOpen) {
+			if (butlerChat?.close) void butlerChat.close();
+			else butlerOpen = false;
 		}
 	}
 </script>
@@ -4907,7 +4946,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <input
 	class="visually-hidden"
 	tabindex="-1"

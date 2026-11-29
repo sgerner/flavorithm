@@ -8,7 +8,8 @@
 		isToastVisibleForOwner,
 		runToastUndo,
 		setToastFocused,
-		setToastHovered
+		setToastHovered,
+		trackToastClearance
 	} from '#lib/status.ts';
 
 	let {
@@ -137,6 +138,7 @@
 			class="toast"
 			class:modal-toast={modal}
 			use:trackToastNode={visibleToast.id}
+			use:trackToastClearance={visibleToast.message}
 			in:revealMotion={{ y: 25, duration: 250 }}
 			onfocusin={() => setToastFocused(true)}
 			onfocusout={(event) => {
@@ -144,14 +146,12 @@
 				if (!next || !event.currentTarget.contains(next)) setToastFocused(false);
 			}}
 		>
-			<span aria-hidden="true">✳</span>
-			<span class="toast-message">{visibleToast.message}</span>
-			{#if visibleToast.undo}
+			<span aria-hidden="true">✳</span>{visibleToast.message}{#if visibleToast.undo}
 				<button type="button" class="toast-undo" onclick={() => runToastUndo(effectiveOwner)}
 					>{visibleToast.actionLabel || 'Undo'}</button
 				>
 			{/if}
-			<button type="button" onclick={dismissToast} aria-label="Dismiss notification"
+			<button type="button" onclick={() => dismissToast()} aria-label="Dismiss notification"
 				><X size={16} aria-hidden="true" /></button
 			>
 		</div>
