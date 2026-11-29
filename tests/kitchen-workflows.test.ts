@@ -452,6 +452,32 @@ test('reconcileShoppingList preserves sequential tbsp offsets and 0.000001 preci
 	assert.ok(restoredRemainingFlour);
 	assert.equal(restoredRemainingFlour.unit, 'g');
 	assert.equal(restoredRemainingFlour.quantity, 4);
+
+	// Checked bulk gallon or pound purchases never upscale smaller culinary demand units
+	const checkedGallonAgainstTbsp = reconcileShoppingList(
+		[shopping('checked-gal', 'broth', 0.0625, 'gal', true, key)],
+		[shopping('demand-tbsp', 'broth', 80, 'tbsp', false)],
+		key
+	);
+	const remainingTbsp = checkedGallonAgainstTbsp.find((item) => !item.checked);
+	assert.ok(remainingTbsp);
+	assert.equal(remainingTbsp.unit, 'tbsp');
+	assert.equal(remainingTbsp.quantity, 64);
+
+	const recipeBroth = reconcileShoppingList(
+		[],
+		[shopping('req-broth', 'broth', 3, 'cup', false)],
+		'recipe:risotto'
+	);
+	const restoredGallonOffset = restoreShoppingItem(
+		state({ shopping: recipeBroth }),
+		{ ...recipeBroth[0], quantity: 0.125, unit: 'gal', checked: true },
+		new Date('2026-10-20T12:00:00Z')
+	);
+	const remainingCupAfterRestore = restoredGallonOffset.find((item) => !item.checked);
+	assert.ok(remainingCupAfterRestore);
+	assert.equal(remainingCupAfterRestore.unit, 'cup');
+	assert.equal(remainingCupAfterRestore.quantity, 1);
 });
 
 test('purchased shopping rows merge aliases and compatible units without changing an expiring lot', () => {
@@ -1546,6 +1572,137 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.category.length, 100);
 });
 
+test('normalizePantryDraft preserves fallbackQuantity on blank inputs, keeps explicit 0, and normalizes editable names', () => {
+	assert.deepEqual(
+		normalizePantryDraft(
+			{
+				name: '  black beans  ',
+				quantity: '',
+				unit: ' can ',
+				category: ' Canned goods ',
+				expires: ''
+			},
+			{ name: '15-oz cans black beans', quantity: 3 }
+		),
+		{
+			name: 'black beans',
+			quantity: 3,
+			unit: 'can',
+			category: 'Canned goods'
+		}
+	);
+
+	assert.equal(
+		normalizePantryDraft({
+			name: 'Olive oil',
+			fallbackQuantity: 2.5,
+			quantity: null,
+			unit: 'tbsp',
+			category: 'Oils',
+			expires: ''
+		}).quantity,
+		2.5
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: '   ',
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 1.25 }
+		).quantity,
+		1.25
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: '0',
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 4 }
+		).quantity,
+		0
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: 0,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 4 }
+		).quantity,
+		0
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: '   ',
+				quantity: 2,
+				unit: 'can',
+				category: 'Canned goods',
+				expires: ''
+			},
+			{ name: '15-oz cans black beans', quantity: 2 }
+		).name,
+		'15-oz cans black beans'
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: `  ${'n'.repeat(240)}  `,
+				quantity: 1,
+				unit: 'piece',
+				category: 'Pantry',
+				expires: ''
+			},
+			{ name: 'Salt', quantity: 1 }
+		).name.length,
+		200
+	);
+
+	const chili = recipe({
+		id: 'bean-chili',
+		title: 'Black Bean Chili',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	});
+	const beforeRename: Ingredient = {
+		id: 'beans-1',
+		name: '15-oz cans black beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods'
+	};
+	assert.equal(rankPantryRecipes([chili], [beforeRename], preferences()).length, 0);
+
+	const renamed = normalizePantryDraft(
+		{
+			name: 'black beans',
+			quantity: '',
+			unit: beforeRename.unit,
+			category: beforeRename.category,
+			expires: ''
+		},
+		{ name: beforeRename.name, quantity: beforeRename.quantity }
+	);
+	const afterRename: Ingredient = { id: beforeRename.id, ...renamed };
+	assert.equal(afterRename.quantity, 2);
+	assert.equal(rankPantryRecipes([chili], [afterRename], preferences()).length, 1);
+});
+
 test('filterPantryItems and listPantryCategories combine search text, category, and expiry filters', () => {
 	const now = new Date(2026, 10, 21, 12, 0);
 	const items: Ingredient[] = [
@@ -1716,7 +1873,24 @@ test('normalizeShoppingItem trims, bounds lengths, and clamps or defaults quanti
 	normalizeShoppingItem(tiny);
 	assert.equal(tiny.name, 'garlic');
 	assert.equal(tiny.unit, 'cloves');
-	assert.equal(tiny.quantity, 0.01);
+	assert.equal(tiny.quantity, 0.000001);
+
+	const subCent = shopping('saffron', 'saffron', 1, 'tsp', false);
+	const subCentDraft = { name: 'saffron', quantity: 0.005, unit: 'tsp' };
+	normalizeShoppingItem(subCent, subCentDraft);
+	assert.equal(subCent.quantity, 0.005);
+	assert.equal(subCentDraft.quantity, 0.005);
+
+	const emptySubCentDraft = { name: 'saffron', quantity: null, unit: 'tsp' };
+	normalizeShoppingItem(subCent, emptySubCentDraft);
+	assert.equal(subCent.quantity, 0.005);
+	assert.equal(emptySubCentDraft.quantity, 0.005);
+
+	const sixDecimalDraft = { name: 'milk', quantity: 0.5773246, unit: 'cup' };
+	const sixDecimalItem = shopping('milk', 'milk', 1, 'cup', false);
+	normalizeShoppingItem(sixDecimalItem, sixDecimalDraft);
+	assert.equal(sixDecimalItem.quantity, 0.577325);
+	assert.equal(sixDecimalDraft.quantity, 0.577325);
 
 	const nonFinite = shopping('nan', 'salt', Number.NaN, 'tsp', false);
 	normalizeShoppingItem(nonFinite);
@@ -1756,6 +1930,12 @@ test('snapshotShoppingItem and revertShoppingItem restore pre-edit fields while 
 	assert.equal(item.unit, 'tbsp');
 	assert.equal(item.checked, true);
 	assert.equal(item.sourceKey, 'week:2026-10-19');
+
+	const tinyItem = shopping('row-tiny', 'Saffron', 0.005, 'tsp', false);
+	const tinySnapshot = snapshotShoppingItem(tinyItem);
+	tinyItem.quantity = 3;
+	revertShoppingItem(tinyItem, tinySnapshot);
+	assert.equal(tinyItem.quantity, 0.005);
 });
 
 test('restockDepletedPantryItems moves selected or all zero-quantity rows while keeping stored name, unit, and category', () => {
