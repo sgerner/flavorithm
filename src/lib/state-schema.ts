@@ -3,11 +3,17 @@ import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
+const validPublicHttpsUrls = new Set<string>();
+
 function isPublicHttpsUrl(value: string): boolean {
-	if (!value) return true;
+	if (!value || validPublicHttpsUrls.has(value)) return true;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		const valid = url.protocol === 'https:' && !url.username && !url.password;
+		if (valid && validPublicHttpsUrls.size < 1_024) {
+			validPublicHttpsUrls.add(value);
+		}
+		return valid;
 	} catch {
 		return false;
 	}
@@ -144,8 +150,222 @@ export function validateKitchenState(value: unknown): AppState | null {
 	return parsed.success ? (parsed.data as AppState) : null;
 }
 
+const REASONING_EFFORT_RE = /^[a-z_]{1,24}$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function isBoundedString(value: unknown, min: number, max: number): value is string {
+	return typeof value === 'string' && value.length >= min && value.length <= max;
+}
+
+function isTrimmedString(value: unknown, min: number, max: number): value is string {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	return trimmed.length >= min && trimmed.length <= max;
+}
+
+function isBoundedNumber(value: unknown, min: number, max: number): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
+
+function isFastPublicUrl(value: unknown): value is string {
+	return typeof value === 'string' && value.length <= 4_000 && isPublicHttpsUrl(value);
+}
+
+function isFastValidRecipe(recipe: unknown): boolean {
+	if (!isPlainObject(recipe)) return false;
+	if (
+		!isBoundedString(recipe.id, 1, 100) ||
+		!isTrimmedString(recipe.title, 1, 200) ||
+		!isBoundedString(recipe.description, 0, 10_000) ||
+		typeof recipe.image !== 'string' ||
+		!(isFastPublicUrl(recipe.image) || COVER_PATH.test(recipe.image)) ||
+		!isBoundedNumber(recipe.time, 0, 100_000) ||
+		!isBoundedNumber(recipe.servings, 1, 10_000) ||
+		!isBoundedString(recipe.difficulty, 0, 80) ||
+		!isBoundedString(recipe.cuisine, 0, 100)
+	) {
+		return false;
+	}
+	if (!Array.isArray(recipe.tags) || recipe.tags.length > 100) return false;
+	for (let i = 0; i < recipe.tags.length; i += 1) {
+		if (!isBoundedString(recipe.tags[i], 0, 100)) return false;
+	}
+	if (!Array.isArray(recipe.ingredients) || recipe.ingredients.length > 250) return false;
+	for (let i = 0; i < recipe.ingredients.length; i += 1) {
+		const ing = recipe.ingredients[i];
+		if (
+			!isPlainObject(ing) ||
+			!isTrimmedString(ing.name, 1, 200) ||
+			!isBoundedNumber(ing.quantity, 0, 1_000_000) ||
+			!isBoundedString(ing.unit, 0, 40)
+		) {
+			return false;
+		}
+	}
+	if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
+	for (let i = 0; i < recipe.steps.length; i += 1) {
+		if (!isBoundedString(recipe.steps[i], 0, 10_000)) return false;
+	}
+	const n = recipe.nutrition;
+	if (
+		!isPlainObject(n) ||
+		!isBoundedNumber(n.calories, 0, 1_000_000) ||
+		!isBoundedNumber(n.fat, 0, 1_000_000) ||
+		!isBoundedNumber(n.saturatedFat, 0, 1_000_000) ||
+		!isBoundedNumber(n.sodium, 0, 1_000_000) ||
+		!isBoundedNumber(n.carbs, 0, 1_000_000) ||
+		!isBoundedNumber(n.fiber, 0, 1_000_000) ||
+		!isBoundedNumber(n.sugar, 0, 1_000_000) ||
+		!isBoundedNumber(n.protein, 0, 1_000_000)
+	) {
+		return false;
+	}
+	if (recipe.source !== undefined && !isFastPublicUrl(recipe.source)) return false;
+	if (
+		recipe.provenance !== undefined &&
+		recipe.provenance !== 'web-import' &&
+		recipe.provenance !== 'ai-generated' &&
+		recipe.provenance !== 'manual'
+	) {
+		return false;
+	}
+	if (recipe.importNotes !== undefined) {
+		if (!Array.isArray(recipe.importNotes) || recipe.importNotes.length > 30) return false;
+		for (let i = 0; i < recipe.importNotes.length; i += 1) {
+			if (!isTrimmedString(recipe.importNotes[i], 1, 300)) return false;
+		}
+	}
+	if (recipe.nutritionStale !== undefined && typeof recipe.nutritionStale !== 'boolean') {
+		return false;
+	}
+	if (recipe.rating !== undefined && !isBoundedNumber(recipe.rating, 0, 5)) return false;
+	if (recipe.saved !== undefined && typeof recipe.saved !== 'boolean') return false;
+	if (recipe.sampleSaved !== undefined && typeof recipe.sampleSaved !== 'boolean') return false;
+	if (recipe.hidden !== undefined && typeof recipe.hidden !== 'boolean') return false;
+	return true;
+}
+
+function isFastValidKitchenState(value: unknown): boolean {
+	if (!isPlainObject(value)) return false;
+	if (!Array.isArray(value.pantry) || value.pantry.length > 1_000) return false;
+	for (let i = 0; i < value.pantry.length; i += 1) {
+		const item = value.pantry[i];
+		if (
+			!isPlainObject(item) ||
+			!isBoundedString(item.id, 1, 100) ||
+			!isTrimmedString(item.name, 1, 200) ||
+			!isBoundedNumber(item.quantity, 0, 1_000_000) ||
+			!isBoundedString(item.unit, 0, 40) ||
+			!isBoundedString(item.category, 0, 100) ||
+			(item.expires !== undefined && !isBoundedString(item.expires, 0, 50)) ||
+			(item.sample !== undefined && typeof item.sample !== 'boolean')
+		) {
+			return false;
+		}
+	}
+	if (!Array.isArray(value.recipes) || value.recipes.length > MAX_RECIPES) return false;
+	for (let i = 0; i < value.recipes.length; i += 1) {
+		if (!isFastValidRecipe(value.recipes[i])) return false;
+	}
+	if (!Array.isArray(value.meals) || value.meals.length > 1_000) return false;
+	for (let i = 0; i < value.meals.length; i += 1) {
+		const meal = value.meals[i];
+		if (
+			!isPlainObject(meal) ||
+			!isBoundedString(meal.id, 1, 100) ||
+			!isBoundedString(meal.date, 0, 50) ||
+			!isBoundedString(meal.slot, 0, 100) ||
+			!isBoundedString(meal.recipeId, 0, 100) ||
+			!isBoundedNumber(meal.servings, 1, 10_000) ||
+			(meal.completedAt !== undefined && !isBoundedString(meal.completedAt, 0, 50)) ||
+			(meal.leftoverServings !== undefined && !isBoundedNumber(meal.leftoverServings, 0, 10_000)) ||
+			(meal.sample !== undefined && typeof meal.sample !== 'boolean')
+		) {
+			return false;
+		}
+		if (meal.pantryDeductions !== undefined) {
+			if (!Array.isArray(meal.pantryDeductions) || meal.pantryDeductions.length > 250) return false;
+			for (let j = 0; j < meal.pantryDeductions.length; j += 1) {
+				const ded = meal.pantryDeductions[j];
+				if (
+					!isPlainObject(ded) ||
+					!isBoundedString(ded.pantryId, 1, 100) ||
+					!isTrimmedString(ded.name, 1, 200) ||
+					!isBoundedNumber(ded.quantity, 0, 1_000_000) ||
+					!isBoundedString(ded.unit, 0, 40)
+				) {
+					return false;
+				}
+			}
+		}
+	}
+	if (!Array.isArray(value.shopping) || value.shopping.length > 1_000) return false;
+	for (let i = 0; i < value.shopping.length; i += 1) {
+		const item = value.shopping[i];
+		if (
+			!isPlainObject(item) ||
+			!isBoundedString(item.id, 1, 100) ||
+			!isTrimmedString(item.name, 1, 200) ||
+			!isBoundedNumber(item.quantity, 0, 1_000_000) ||
+			!isBoundedString(item.unit, 0, 40) ||
+			typeof item.checked !== 'boolean' ||
+			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200))
+		) {
+			return false;
+		}
+	}
+	const prefs = value.preferences;
+	if (
+		!isPlainObject(prefs) ||
+		!isBoundedString(prefs.diet, 0, 200) ||
+		!isBoundedString(prefs.allergies, 0, 2_000) ||
+		!isBoundedNumber(prefs.maxTime, 0, 100_000) ||
+		!isBoundedString(prefs.complexity, 0, 100) ||
+		!isBoundedString(prefs.theme, 0, 100) ||
+		typeof prefs.dark !== 'boolean' ||
+		!isBoundedString(prefs.provider, 0, 100) ||
+		!isBoundedString(prefs.model, 0, 200) ||
+		(prefs.onboardingStatus !== undefined &&
+			prefs.onboardingStatus !== 'completed' &&
+			prefs.onboardingStatus !== 'skipped') ||
+		(prefs.chatgptAccountId !== undefined && !isBoundedString(prefs.chatgptAccountId, 0, 100)) ||
+		(prefs.usePersonalAI !== undefined && typeof prefs.usePersonalAI !== 'boolean')
+	) {
+		return false;
+	}
+	if (prefs.cuisines !== undefined) {
+		if (!Array.isArray(prefs.cuisines) || prefs.cuisines.length > 8) return false;
+		for (let i = 0; i < prefs.cuisines.length; i += 1) {
+			if (!isTrimmedString(prefs.cuisines[i], 1, 80)) return false;
+		}
+	}
+	if (prefs.reasoning !== undefined) {
+		const r = prefs.reasoning;
+		if (
+			!isPlainObject(r) ||
+			(r.effort !== undefined &&
+				(typeof r.effort !== 'string' || !REASONING_EFFORT_RE.test(r.effort))) ||
+			(r.enabled !== undefined && typeof r.enabled !== 'boolean') ||
+			(r.budgetTokens !== undefined &&
+				(!isBoundedNumber(r.budgetTokens, 0, 32_768) || !Number.isInteger(r.budgetTokens)))
+		) {
+			return false;
+		}
+	}
+	if (prefs.ratings !== undefined) {
+		if (!isPlainObject(prefs.ratings)) return false;
+		for (const [k, v] of Object.entries(prefs.ratings)) {
+			if (!isBoundedString(k, 1, 100) || !isBoundedNumber(v, 0, 5)) return false;
+		}
+	}
+	return true;
+}
+
 export function isKitchenState(value: unknown): value is AppState {
-	return appStateSchema.safeParse(value).success;
+	return isFastValidKitchenState(value) || appStateSchema.safeParse(value).success;
 }
 
 export function isKitchenStateShape(value: unknown): value is AppState {

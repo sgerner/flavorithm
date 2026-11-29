@@ -395,6 +395,7 @@ export function clearPendingJournalRecords(
 }
 
 export function jsonEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
 	if (a && typeof a === 'object' && typeof (a as { toJSON?: unknown }).toJSON === 'function') {
 		a = (a as { toJSON: () => unknown }).toJSON();
 	}
@@ -934,13 +935,15 @@ function mergeKitchenStatesDetailed(
 	};
 	const localNormalized = restoreMealPantryDeductions(base, local);
 	const remoteNormalized = restoreMealPantryDeductions(base, remote);
-	const planningInputsChanged =
-		!equal(local.meals, base.meals) ||
-		!equal(remote.meals, base.meals) ||
-		!equal(local.pantry, base.pantry) ||
-		!equal(remote.pantry, base.pantry) ||
-		!equal(local.recipes, base.recipes) ||
-		!equal(remote.recipes, base.recipes);
+	let cachedPlanningInputsChanged: boolean | undefined;
+	const getPlanningInputsChanged = (): boolean =>
+		(cachedPlanningInputsChanged ??=
+			!equal(local.meals, base.meals) ||
+			!equal(remote.meals, base.meals) ||
+			!equal(local.pantry, base.pantry) ||
+			!equal(remote.pantry, base.pantry) ||
+			!equal(local.recipes, base.recipes) ||
+			!equal(remote.recipes, base.recipes));
 	const refreshedWeekScopes = new Map<string, 'local' | 'remote'>();
 
 	const merge = (
@@ -977,7 +980,7 @@ function mergeKitchenStatesDetailed(
 			if (equal(localItem, oldItem)) return remoteItem;
 			if (equal(remoteItem, oldItem)) return localItem;
 			if (
-				planningInputsChanged &&
+				getPlanningInputsChanged() &&
 				!oldItem?.checked &&
 				(!localItem || (!localItem.checked && Boolean(parseWeekScopeDate(localItem.sourceKey)))) &&
 				(!remoteItem ||
@@ -1121,14 +1124,23 @@ function mergeKitchenStatesDetailed(
 		}
 	}
 
-	if (!equal(local, remote)) {
+	const hasCandidateWeeks =
+		state.meals.some((meal) => !meal.completedAt) ||
+		base.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey))) ||
+		local.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey))) ||
+		remote.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey)));
+	if ((hasCandidateWeeks || refreshedWeekScopes.size > 0) && !equal(local, remote)) {
 		const reconciledScopes = new Set<string>();
 		const stateInputsChanged =
 			!equal(state.meals, base.meals) ||
 			!equal(state.pantry, base.pantry) ||
 			!equal(state.recipes, base.recipes);
 		const bothBranchesDiverged = !equal(local, base) && !equal(remote, base);
-		if ((stateInputsChanged || planningInputsChanged) && bothBranchesDiverged) {
+		if (
+			hasCandidateWeeks &&
+			(stateInputsChanged || getPlanningInputsChanged()) &&
+			bothBranchesDiverged
+		) {
 			const affectedWeeks = new Set<string>();
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
 				const startDate = parseWeekScopeDate(item.sourceKey);
@@ -1389,6 +1401,7 @@ function analyzeCausalRelation(
 export function orderPendingJournalRecords(
 	records: PendingJournalRecord[]
 ): PendingJournalRecord[] {
+	if (records.length <= 1) return [...records];
 	const createdAtOf = (record: PendingJournalRecord): number =>
 		record.pending.createdAt ?? record.pending.updatedAt;
 	const stableOrder = [...records].sort(
@@ -1630,7 +1643,8 @@ function composeDeltaPair(
 
 function composePendingKitchenJournalDetailed(
 	records: PendingJournalRecord[],
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	cloneSingle = true
 ): {
 	ordered: PendingJournalRecord[];
 	base: AppState;
@@ -1640,8 +1654,16 @@ function composePendingKitchenJournalDetailed(
 	const unfolded = filterUnfoldedJournalRecords(records);
 	if (!unfolded.length) return null;
 	const ordered = orderPendingJournalRecords(unfolded);
-	let effectiveBase = structuredClone(ordered[0].pending.base);
-	let effectiveLocal = structuredClone(ordered[0].pending.local);
+	if (ordered.length === 1) {
+		return {
+			ordered,
+			base: cloneSingle ? structuredClone(ordered[0].pending.base) : ordered[0].pending.base,
+			local: cloneSingle ? structuredClone(ordered[0].pending.local) : ordered[0].pending.local,
+			conflicts: []
+		};
+	}
+	let effectiveBase = ordered[0].pending.base;
+	let effectiveLocal = ordered[0].pending.local;
 	const rawConflicts: DetailedConflict[] = [];
 	for (let index = 1; index < ordered.length; index += 1) {
 		const record = ordered[index];
@@ -1696,7 +1718,7 @@ export function mergePendingKitchenJournal(
 	remote: AppState,
 	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const composed = composePendingKitchenJournalDetailed(records, 'local');
+	const composed = composePendingKitchenJournalDetailed(records, 'local', false);
 	if (!composed) return { state: structuredClone(remote), conflicts: [] };
 	const {
 		ordered,
