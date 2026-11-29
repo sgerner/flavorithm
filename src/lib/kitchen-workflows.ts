@@ -219,7 +219,8 @@ export function reconcileShoppingList(
 		const checkedBucket = checkedByBucket.get(key);
 		const resolved = resolveShoppingQuantity(
 			bucket.quantityBase - (checkedBucket?.quantityBase ?? 0),
-			[...bucket.units, ...(checkedBucket?.units ?? [])]
+			bucket.units,
+			checkedBucket?.units
 		);
 		if (!resolved) continue;
 		const reusableId = existingUncheckedIds.get(key);
@@ -251,6 +252,8 @@ export interface ShoppingItemDraft {
 	unit: string;
 }
 
+const MIN_SHOPPING_QUANTITY = 0.000001;
+
 /** Clamp and trim a shopping item's editable fields so inline edits remain valid. */
 export function normalizeShoppingItem(
 	item: ShoppingItem,
@@ -268,12 +271,14 @@ export function normalizeShoppingItem(
 			: Number(rawQuantity);
 	const fallbackQuantity =
 		Number.isFinite(item.quantity) &&
-		item.quantity >= 0.01 &&
+		item.quantity >= MIN_SHOPPING_QUANTITY &&
 		item.quantity <= MAX_SHOPPING_QUANTITY
-			? item.quantity
+			? roundShoppingQuantity(item.quantity)
 			: 1;
 	const quantity = Number.isFinite(parsed)
-		? Math.max(0.01, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+		? roundShoppingQuantity(
+				Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+			)
 		: fallbackQuantity;
 	item.name = name;
 	item.unit = unit;
@@ -502,10 +507,11 @@ export function restoreShoppingItem(
 						Number.isFinite(restoredItem.quantity) && restoredItem.quantity > 0
 							? restoredItem.quantity * restoredUnit.factor
 							: 0;
-					const resolved = resolveShoppingQuantity(collidingBase - restoredBase, [
-						collidingUnit,
-						restoredUnit
-					]);
+					const resolved = resolveShoppingQuantity(
+						collidingBase - restoredBase,
+						[collidingUnit],
+						[restoredUnit]
+					);
 					if (resolved) {
 						replacement.push({
 							...colliding,
