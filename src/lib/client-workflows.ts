@@ -4,7 +4,7 @@ import {
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { migrateGuestKitchenOnSignup, sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
@@ -218,6 +218,7 @@ export async function runHouseholdTransition<
 	fetchState: () => Promise<TState>;
 	adoptState: (state: TState) => void;
 	applyRoster: (roster: TRoster) => void;
+	refreshConnections?: () => Promise<void>;
 }): Promise<void> {
 	const roster = await options.mutateHousehold();
 	options.onMutated();
@@ -226,6 +227,9 @@ export async function runHouseholdTransition<
 	if (!auth.stateLoaded) {
 		const state = await options.fetchState();
 		options.adoptState(state);
+	}
+	if (options.refreshConnections) {
+		await options.refreshConnections();
 	}
 }
 
@@ -330,15 +334,17 @@ export function prepareGuestKitchenForAuth(
  */
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
+	hadAuthenticatedSession?: boolean;
 	getKitchen: () => AppState;
 	authenticateRequest: () => Promise<{ user: User }>;
 	onAuthenticated: (user: User, initialKitchen: AppState) => void;
 	stageGuestKitchen: (guestKitchen: AppState) => void;
 	hasSyncError: () => boolean;
 	clearGuestStorage: () => void;
-	fetchState: () => Promise<{ state?: AppState | null }>;
-	createState: (state: AppState) => Promise<{ state?: AppState | null }>;
-	adoptKitchen: (state: AppState) => void;
+	fetchState: () => Promise<{ state?: AppState | null; etag?: string | null }>;
+	getStateEtag?: () => string | null;
+	createState: (state: AppState) => Promise<{ state?: AppState | null; etag?: string | null }>;
+	adoptKitchen: (state: AppState, etag?: string) => void;
 	hasPendingSnapshot: () => boolean;
 	syncKitchen: () => Promise<void>;
 	isOnline: () => boolean;
@@ -346,38 +352,69 @@ export async function runLocalAuthenticateWorkflow(options: {
 	failStateLoad: (message: string) => void;
 	now?: Date;
 }): Promise<{ user: User; guestKitchen: AppState | null; stateLoaded: boolean }> {
-	const guestKitchen = prepareGuestKitchenForAuth(
-		options.authMode,
-		options.getKitchen(),
-		options.now
-	);
+	const guestKitchen = options.hadAuthenticatedSession
+		? null
+		: prepareGuestKitchenForAuth(options.authMode, options.getKitchen(), options.now);
 	const result = await options.authenticateRequest();
 	const authenticatedUser = result.user;
-	options.onAuthenticated(authenticatedUser, guestKitchen ?? createNewUserState());
-	if (guestKitchen) {
-		options.stageGuestKitchen(guestKitchen);
-		if (!options.hasSyncError()) {
-			options.clearGuestStorage();
-		}
-	}
+	options.onAuthenticated(authenticatedUser, createNewUserState());
 	let stateLoaded = false;
+	if (guestKitchen) {
+		let initialLoadError: unknown = null;
+		let hadServerState = false;
+		let baselineAdopted = false;
+		await migrateGuestKitchenOnSignup({
+			guestState: guestKitchen,
+			loadInitialState: async () => {
+				try {
+					const saved = await options.fetchState();
+					hadServerState = Boolean(saved.state);
+					return {
+						state: saved.state ?? null,
+						etag: saved.etag ?? options.getStateEtag?.() ?? ''
+					};
+				} catch (err) {
+					initialLoadError = err;
+					throw err;
+				}
+			},
+			adoptBaseline: (baseline, etag) => {
+				options.adoptKitchen(baseline, etag);
+				baselineAdopted = true;
+			},
+			stage: (sanitized) => {
+				options.stageGuestKitchen(sanitized);
+				if (baselineAdopted && !options.hasSyncError()) {
+					options.clearGuestStorage();
+				}
+			},
+			sync: async () => {
+				if (!hadServerState && !options.hasPendingSnapshot()) {
+					const created = await options.createState(guestKitchen);
+					options.adoptKitchen(created.state || guestKitchen, created.etag ?? undefined);
+					return;
+				}
+				await options.syncKitchen();
+			},
+			hasPendingFailure: () => options.hasSyncError() || options.hasPendingSnapshot()
+		});
+		if (initialLoadError) {
+			options.failStateLoad((initialLoadError as Error).message);
+		} else {
+			stateLoaded = true;
+		}
+		return { user: authenticatedUser, guestKitchen, stateLoaded };
+	}
+
 	try {
 		const saved = await options.fetchState();
-		if (guestKitchen) {
-			options.adoptKitchen(saved.state || createNewUserState());
-			if (!saved.state && !options.hasPendingSnapshot()) {
-				const created = await options.createState(guestKitchen);
-				options.adoptKitchen(created.state || guestKitchen);
-			} else {
-				await options.syncKitchen();
-			}
-		} else if (saved.state) {
-			options.adoptKitchen(saved.state);
+		if (saved.state) {
+			options.adoptKitchen(saved.state, saved.etag ?? options.getStateEtag?.() ?? undefined);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		} else {
 			const initial = createNewUserState();
 			const created = await options.createState(initial);
-			options.adoptKitchen(created.state || initial);
+			options.adoptKitchen(created.state || initial, created.etag ?? undefined);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		}
 		stateLoaded = true;
@@ -385,4 +422,148 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+/**
+ * Strip the one-time `?reset` token query parameter from a browser URL once reset finishes
+ * or closes, returning the replacement relative URL or null when `?reset` is absent.
+ */
+export function stripResetQueryParam(href: string): string | null {
+	try {
+		const parsed = new URL(href);
+		if (!parsed.searchParams.has('reset')) return null;
+		parsed.searchParams.delete('reset');
+		return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Execute password-recovery link request or token-based password reset, revoking any active
+ * local session state and clearing `?reset` once a password reset completes.
+ */
+export async function runPasswordRecoveryWorkflow(options: {
+	mode: 'recover' | 'reset';
+	requestPasswordReset: () => Promise<unknown>;
+	resetPassword: () => Promise<unknown>;
+	clearRevokedSession: () => void;
+	clearResetUrl?: () => void;
+	onComplete: (mode: 'recover' | 'reset', message: string) => void;
+}): Promise<void> {
+	if (options.mode === 'reset') {
+		await options.resetPassword();
+		options.clearRevokedSession();
+		options.clearResetUrl?.();
+		options.onComplete('reset', 'Password reset. Sign in with your new password.');
+		return;
+	}
+	await options.requestPasswordReset();
+	options.onComplete('recover', 'If an account exists, a reset link is on its way.');
+}
+
+/**
+ * Remove all per-user Flavorithm browser storage entries (pending journals, quarantine backups,
+ * voice preferences, and last-account cache) without touching unrelated keys.
+ */
+export function removeAccountStorageKeys(
+	storage:
+		(Pick<Storage, 'removeItem'> & Partial<Pick<Storage, 'length' | 'key'>>) | null | undefined,
+	userId: string
+): void {
+	if (!storage || !userId) return;
+	const encodedId = encodeURIComponent(userId);
+	try {
+		storage.removeItem('flavorithm-last-account');
+	} catch {
+		// Ignore restricted browser storage.
+	}
+	try {
+		storage.removeItem(`flavorithm-voice:${userId}`);
+		if (encodedId !== userId) storage.removeItem(`flavorithm-voice:${encodedId}`);
+	} catch {
+		// Ignore restricted browser storage.
+	}
+	try {
+		const candidateKeys = new Set<string>();
+		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+			for (let i = 0; i < storage.length; i++) {
+				const k = storage.key(i);
+				if (k) candidateKeys.add(k);
+			}
+		}
+		for (const k of Object.keys(storage)) {
+			candidateKeys.add(k);
+		}
+		for (const key of candidateKeys) {
+			if (!key.startsWith('flavorithm-')) continue;
+			if (
+				key.includes(`:${userId}:`) ||
+				key.includes(`:${encodedId}:`) ||
+				key.endsWith(`:${userId}`) ||
+				key.endsWith(`:${encodedId}`)
+			) {
+				storage.removeItem(key);
+			}
+		}
+	} catch {
+		// Ignore restricted browser storage when enumerating account keys.
+	}
+}
+
+/**
+ * Commit inline edits, flush pending shared household edits when other members remain in the
+ * household, delete the server account, and scrub all local session/storage keys.
+ */
+export async function runDeleteAccountWorkflow<
+	TRoster extends { members?: unknown[] } = { members?: unknown[] }
+>(options: {
+	userId: string | null | undefined;
+	commitInlineEdits: () => void;
+	cancelSaveTimer?: () => void;
+	awaitPendingWrites?: () => Promise<void>;
+	getMemberCount: () => number;
+	fetchHouseholdRoster?: () => Promise<TRoster | null | undefined>;
+	applyHouseholdRoster?: (roster: TRoster) => void;
+	flushSharedKitchen: () => Promise<void>;
+	deleteAccountRequest: () => Promise<unknown>;
+	storage?: (Pick<Storage, 'removeItem'> & Partial<Pick<Storage, 'length' | 'key'>>) | null;
+	clearGuestStorage?: () => void;
+	clearLocalAccountState: () => void;
+	notify: (message: string) => void;
+}): Promise<{ flushedSharedState: boolean }> {
+	options.commitInlineEdits();
+	options.cancelSaveTimer?.();
+	await options.awaitPendingWrites?.();
+	let memberCount = options.getMemberCount();
+	if (memberCount === 0 && options.fetchHouseholdRoster) {
+		try {
+			const roster = await options.fetchHouseholdRoster();
+			if (roster && Array.isArray(roster.members)) {
+				options.applyHouseholdRoster?.(roster);
+				memberCount = roster.members.length;
+			}
+		} catch {
+			// Fall back to solo deletion if household roster cannot be checked.
+		}
+	}
+	let flushedSharedState = false;
+	if (memberCount > 1) {
+		await options.flushSharedKitchen();
+		flushedSharedState = true;
+	}
+	await options.deleteAccountRequest();
+	if (options.userId) {
+		removeAccountStorageKeys(options.storage, options.userId);
+	} else {
+		try {
+			options.storage?.removeItem('flavorithm-last-account');
+		} catch {
+			// Ignore restricted browser storage.
+		}
+	}
+	options.clearLocalAccountState();
+	options.clearGuestStorage?.();
+	options.notify('Your account and personal data have been deleted.');
+	return { flushedSharedState };
 }

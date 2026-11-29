@@ -80,7 +80,6 @@
 		ChevronLeft,
 		ChevronRight,
 		LogOut,
-		Copy,
 		Download,
 		Share2,
 		Leaf,
@@ -123,6 +122,7 @@
 		movePurchasesToPantry,
 		normalizeIngredientName,
 		normalizePantryDraft,
+		promoteSampleBookmark,
 		promoteSampleIngredient,
 		normalizeShoppingItem,
 		recipeForEdit,
@@ -167,6 +167,8 @@
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import AIConnection from '#lib/components/AIConnection.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import AccountDialogs from '#lib/components/AccountDialogs.svelte';
+	import HouseholdDialogs from '#lib/components/HouseholdDialogs.svelte';
 	import {
 		appendDictatedText,
 		isVoiceTargetActive,
@@ -194,16 +196,21 @@
 		entitledChatGPTAccountId,
 		reconcileChatGPTPreferences,
 		runConcurrentModelCatalog,
+		runDeleteAccountWorkflow,
 		runHouseholdTransition,
 		runLocalAuthenticateWorkflow,
 		runOpenSettingsWorkflow,
+		runPasswordRecoveryWorkflow,
 		runReconnectWorkflow,
 		runSampleCleanupWorkflow,
-		runSignedInHydration
+		runSignedInHydration,
+		stripResetQueryParam
 	} from '#lib/client-workflows.ts';
 	import {
 		clearGuestData,
 		clearGuestKitchen,
+		hasCurrentGuestSchema,
+		markGuestSchemaCurrent,
 		quarantineLegacyKitchen,
 		sanitizeKitchenState
 	} from '#lib/guest-storage.ts';
@@ -724,7 +731,7 @@
 	let showStarter = $state(true);
 	let imageInput: HTMLInputElement;
 	let deferredInstall = $state<any>(null);
-	async function refreshAuth() {
+	async function refreshAuth(options?: { skipConnectionRefresh?: boolean }) {
 		const data = await request('/api/auth');
 		const previousMode = installationAuthMode;
 		const previousUser = user;
@@ -736,6 +743,9 @@
 		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
+		const sameUser = Boolean(
+			previousUser && nextUser && previousUser.id === nextUser.id && !(modeChanged && managedAuth)
+		);
 		const changedIdentity =
 			Boolean(previousUser) !== Boolean(nextUser) ||
 			Boolean(
@@ -753,7 +763,7 @@
 			importSession = emptyImportSession();
 			resumeDialog = '';
 			clearPendingAIState();
-			clearAIConnectionState();
+			clearAIConnectionState({ keepApiKey: sameUser });
 			clearHouseholdViewState();
 			resetPantryFilters();
 			stateEtag = null;
@@ -781,6 +791,9 @@
 				} catch (e) {
 					kitchenSync?.failLoad((e as Error).message);
 					throw e;
+				}
+				if (sameUser && !options?.skipConnectionRefresh) {
+					await refreshConnections().catch(() => {});
 				}
 			} else if (managedAuth) {
 				clearManagedIdentity();
@@ -1265,6 +1278,7 @@
 		if (!managedAuth && !user && guestPersistenceReady) {
 			try {
 				localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitized));
+				markGuestSchemaCurrent(localStorage);
 			} catch {
 				notify(
 					'Device storage is full. Export your kitchen before leaving.',
@@ -1284,7 +1298,7 @@
 	});
 	function safeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
 		try {
-			return typeof window !== 'undefined' ? window[kind] : (globalThis[kind] ?? null);
+			return (typeof window !== 'undefined' ? window[kind] : undefined) ?? globalThis[kind] ?? null;
 		} catch {
 			return null;
 		}
@@ -1365,13 +1379,15 @@
 			showStarter = false;
 		} else {
 			const started = localStorage.getItem('flavorithm-started') === 'yes';
+			const schemaCurrent = hasCurrentGuestSchema(localStorage);
 			try {
 				// The legacy key could contain a signed-in household. Preserve it separately without loading it.
 				quarantineLegacyKitchen(localStorage);
 				const local = localStorage.getItem('flavorithm-guest-kitchen');
 				if (local) {
 					const sanitized = sanitizeKitchenState(JSON.parse(local));
-					const loaded = started ? sanitized : backfillSampleData(sanitized);
+					const loaded =
+						started || schemaCurrent ? sanitized : backfillSampleData(sanitized, { schemaCurrent });
 					if (!themes.includes(loaded.preferences.theme)) loaded.preferences.theme = 'nosh';
 					kitchen = loaded;
 				}
@@ -1391,9 +1407,10 @@
 			resetToken = reset;
 			modal = 'reset';
 		}
-		if (returnFromChatGPT || reset || verificationToken) {
+		const stripResetNow = Boolean(reset && managedAuth);
+		if (returnFromChatGPT || stripResetNow || verificationToken) {
 			pageUrl.searchParams.delete('chatgpt');
-			pageUrl.searchParams.delete('reset');
+			if (stripResetNow) pageUrl.searchParams.delete('reset');
 			pageUrl.searchParams.delete('verify');
 			window.history.replaceState({}, '', `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 		}
@@ -1404,6 +1421,11 @@
 					localStorage.removeItem('flavorithm-last-account');
 					clearGuestData(localStorage);
 					quarantineLegacyKitchen(localStorage);
+					if (modal === 'reset') {
+						resetToken = '';
+						modal = '';
+						clearResetUrlFromHistory();
+					}
 					kitchen = createInitialState();
 					kitchenLoaded = false;
 					showStarter = false;
@@ -1550,11 +1572,12 @@
 			voiceCapture?.cancel();
 		};
 	});
-	function adoptKitchen(state: AppState) {
+	function adoptKitchen(state: AppState, explicitEtag?: string) {
+		if (explicitEtag !== undefined) stateEtag = explicitEtag || null;
 		const sanitized = sanitizeKitchenState(state);
 		if (user && kitchenSync) {
 			const snapshotUser = $state.snapshot(user);
-			kitchenSync.initialize(snapshotUser, sanitized, stateEtag || '');
+			kitchenSync.initialize(snapshotUser, sanitized, explicitEtag ?? (stateEtag || ''));
 			saveLastAccount(snapshotUser);
 		} else kitchen = sanitized;
 	}
@@ -1775,17 +1798,37 @@
 			commitInlineEdits();
 			clearTimeout(saveTimer);
 			const isRegister = authMode === 'register';
+			const previousUser = user;
 			const {
 				user: authenticatedUser,
 				guestKitchen,
 				stateLoaded
 			} = await runLocalAuthenticateWorkflow({
 				authMode,
+				hadAuthenticatedSession: Boolean(previousUser),
 				getKitchen: () => kitchen,
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
 					password = '';
+					if (previousUser || scanBusy) cancelScan(true);
+					kitchenSync?.clearContext();
+					clearVoiceSession(false);
+					if (previousUser) {
+						pantryInput = '';
+						importSession = emptyImportSession();
+						resumeDialog = '';
+						clearPendingAIState();
+						resetPantryFilters();
+						inviteCode = '';
+						currentInviteId = '';
+						joinCode = '';
+						members = [];
+						householdInvites = [];
+						canManageHousehold = false;
+						cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+					}
+					clearAIConnectionState();
 					showStarter = false;
 					clearHouseholdViewState();
 					stateEtag = null;
@@ -1805,6 +1848,7 @@
 					clearGuestData(localStorage);
 				},
 				fetchState: () => request('/api/state'),
+				getStateEtag: () => stateEtag,
 				createState: (state) => request('/api/state', { state }, 'PUT'),
 				adoptKitchen,
 				hasPendingSnapshot: () => Boolean(kitchenSync?.snapshot()),
@@ -1909,10 +1953,10 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
-	function clearAIConnectionState() {
+	function clearAIConnectionState(options?: { keepApiKey?: boolean }) {
 		connectionAttempt++;
 		connectionActive = false;
-		apiKey = '';
+		if (!options?.keepApiKey) apiKey = '';
 		providers = [];
 		accountModels = [];
 		catalogVersion++;
@@ -3161,9 +3205,11 @@
 	}
 
 	function saveRecipe(r: Recipe) {
-		r.saved = !r.saved;
-		delete r.sampleSaved;
-		kitchen.recipes = [...kitchen.recipes];
+		const promoted = promoteSampleBookmark({ ...r, saved: !r.saved });
+		r.saved = promoted.saved;
+		if (promoted.sampleSaved !== undefined) r.sampleSaved = promoted.sampleSaved;
+		else delete r.sampleSaved;
+		kitchen.recipes = kitchen.recipes.map((item) => (item.id === r.id ? promoted : item));
 		notify(r.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
@@ -3848,9 +3894,11 @@
 					}),
 				onMutated: () => {
 					joinedHousehold = true;
+					cancelScan(true);
 					kitchenSync?.clearContext();
+					clearVoiceSession(false);
 					clearPendingAIState();
-					clearAIConnectionState();
+					clearAIConnectionState({ keepApiKey: true });
 					clearHouseholdViewState();
 					stateEtag = null;
 					kitchen = createNewUserState();
@@ -3858,10 +3906,14 @@
 					inviteCode = '';
 					currentInviteId = '';
 				},
-				refreshAuth,
+				refreshAuth: () => refreshAuth({ skipConnectionRefresh: true }),
 				fetchState: () => request('/api/state'),
 				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
+				applyRoster: applyHouseholdRoster,
+				refreshConnections: () =>
+					refreshConnections().catch(() =>
+						notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
+					)
 			});
 			modal = 'household';
 			syncing = false;
@@ -3911,6 +3963,13 @@
 			busy = false;
 		}
 	}
+	function clearResetUrlFromHistory() {
+		if (typeof window === 'undefined') return;
+		const cleaned = stripResetQueryParam(window.location.href);
+		if (cleaned !== null) {
+			window.history.replaceState({}, '', cleaned);
+		}
+	}
 	function closeDialog() {
 		if (
 			modal === 'settings' &&
@@ -3921,6 +3980,11 @@
 				chatGPTAuthorizationUrl)
 		) {
 			void cancelChatGPTDevice();
+		}
+		if (modal === 'reset') {
+			resetToken = '';
+			password = '';
+			clearResetUrlFromHistory();
 		}
 		if (modal === 'plan') {
 			selected = null;
@@ -4148,57 +4212,51 @@
 		busy = true;
 		try {
 			syncing = true;
-			clearTimeout(saveTimer);
-			await writeChain;
-			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
-			cancelScan(true);
-			if (user) {
-				try {
-					const store = safeBrowserStorage('localStorage');
-					if (store) {
-						const encodedId = encodeURIComponent(user.id);
-						for (const key of Object.keys(store)) {
-							if (
-								key.startsWith('flavorithm-') &&
-								(key.includes(`:${user.id}:`) || key.includes(`:${encodedId}:`))
-							)
-								store.removeItem(key);
-						}
-					}
-				} catch {
-					// Ignore blocked browser storage when clearing account keys.
-				}
-			}
-			kitchenSync?.clearContext();
-			clearHouseholdViewState();
-			try {
-				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
-			} catch {
-				// Ignore blocked browser storage.
-			}
-			user = null;
-			inviteCode = '';
-			currentInviteId = '';
-			joinCode = '';
-			members = [];
-			householdInvites = [];
-			canManageHousehold = false;
-			clearVoiceSession();
-			pantryInput = '';
-			importSession = emptyImportSession();
-			resumeDialog = '';
-			clearPendingAIState();
-			clearAIConnectionState();
-			resetPantryFilters();
-			deletePassword = '';
-			stateEtag = null;
-			kitchen = createInitialState();
-			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
-			clearGuestData(localStorage);
-			quarantineLegacyKitchen(localStorage);
-			syncing = false;
-			modal = '';
-			notify('Your account and personal data have been deleted.');
+			await runDeleteAccountWorkflow({
+				userId: user?.id,
+				commitInlineEdits,
+				cancelSaveTimer: () => clearTimeout(saveTimer),
+				awaitPendingWrites: async () => {
+					await writeChain;
+				},
+				getMemberCount: () => members.length,
+				fetchHouseholdRoster: () => request('/api/household'),
+				applyHouseholdRoster,
+				flushSharedKitchen: () => flushKitchen(),
+				deleteAccountRequest: () =>
+					request('/api/auth', { action: 'deleteAccount', password: deletePassword }),
+				storage: safeBrowserStorage('localStorage'),
+				clearGuestStorage: () => {
+					clearGuestData(localStorage);
+					quarantineLegacyKitchen(localStorage);
+				},
+				clearLocalAccountState: () => {
+					cancelScan(true);
+					kitchenSync?.clearContext();
+					clearHouseholdViewState();
+					user = null;
+					inviteCode = '';
+					currentInviteId = '';
+					joinCode = '';
+					members = [];
+					householdInvites = [];
+					canManageHousehold = false;
+					clearVoiceSession();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					resumeDialog = '';
+					clearPendingAIState();
+					clearAIConnectionState();
+					resetPantryFilters();
+					deletePassword = '';
+					stateEtag = null;
+					kitchen = createInitialState();
+					cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+					syncing = false;
+					modal = '';
+				},
+				notify
+			});
 		} catch (e) {
 			error = (e as Error).message;
 			syncing = false;
@@ -4234,8 +4292,9 @@
 			return;
 		}
 		error = '';
+		const mode = modal === 'reset' ? 'reset' : 'recover';
 		const fieldErr =
-			modal === 'reset' ? validatePassword(password, 'reset') : validateEmail(email, 'recover');
+			mode === 'reset' ? validatePassword(password, 'reset') : validateEmail(email, 'recover');
 		if (fieldErr) {
 			formSubmitted = true;
 			await tick();
@@ -4245,19 +4304,53 @@
 		formSubmitted = false;
 		busy = true;
 		try {
-			if (modal === 'reset') {
-				await request('/api/auth', { action: 'resetPassword', token: resetToken, password });
-				password = '';
-				resetToken = '';
-				modal = 'auth';
-				authMode = 'login';
-				notify('Password reset. Sign in with your new password.');
-			} else {
-				await request('/api/auth', { action: 'requestPasswordReset', email });
-				notify('If an account exists, a reset link is on its way.');
-				modal = 'auth';
-				authMode = 'login';
-			}
+			await runPasswordRecoveryWorkflow({
+				mode,
+				requestPasswordReset: () => request('/api/auth', { action: 'requestPasswordReset', email }),
+				resetPassword: () =>
+					request('/api/auth', { action: 'resetPassword', token: resetToken, password }),
+				clearRevokedSession: () => {
+					const hadUser = Boolean(user);
+					cancelScan(true);
+					kitchenSync?.clearContext();
+					clearHouseholdViewState();
+					try {
+						safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
+					} catch {
+						// Ignore blocked browser storage.
+					}
+					user = null;
+					inviteCode = '';
+					currentInviteId = '';
+					joinCode = '';
+					members = [];
+					householdInvites = [];
+					canManageHousehold = false;
+					clearVoiceSession();
+					clearPendingAIState();
+					clearAIConnectionState();
+					stateEtag = null;
+					if (hadUser) {
+						pantryInput = '';
+						importSession = emptyImportSession();
+						resumeDialog = '';
+						resetPantryFilters();
+						kitchen = createInitialState();
+						cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+					}
+					syncing = false;
+				},
+				clearResetUrl: clearResetUrlFromHistory,
+				onComplete: (completedMode, message) => {
+					if (completedMode === 'reset') {
+						password = '';
+						resetToken = '';
+					}
+					modal = 'auth';
+					authMode = 'login';
+					notify(message);
+				}
+			});
 		} catch (e) {
 			error = (e as Error).message;
 			await tick();
@@ -4279,9 +4372,11 @@
 				mutateHousehold: () => request('/api/household', { action: 'leave' }),
 				onMutated: () => {
 					leftHousehold = true;
+					cancelScan(true);
 					kitchenSync?.clearContext();
+					clearVoiceSession(false);
 					clearPendingAIState();
-					clearAIConnectionState();
+					clearAIConnectionState({ keepApiKey: true });
 					clearHouseholdViewState();
 					stateEtag = null;
 					kitchen = createNewUserState();
@@ -4290,10 +4385,14 @@
 					currentInviteId = '';
 					memberToRemove = null;
 				},
-				refreshAuth,
+				refreshAuth: () => refreshAuth({ skipConnectionRefresh: true }),
 				fetchState: () => request('/api/state'),
 				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
+				applyRoster: applyHouseholdRoster,
+				refreshConnections: () =>
+					refreshConnections().catch(() =>
+						notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
+					)
 			});
 			syncing = false;
 			modal = '';
@@ -5742,94 +5841,37 @@
 							>
 						</div>
 					</form>
-				{:else if modal === 'auth' && managedAuth}<span class="dialog-spark">✳</span>
-					<h2>Managed by your organization</h2>
-					<p class="muted">
-						Your account and access are managed by your organization's identity provider.
-					</p>
-					{#if providerLoginUrl}<a class="primary full" href={providerLoginUrl}
-							>Continue with organization sign-in <ArrowRight size={17} /></a
-						>{:else}<p class="muted">
-							Sign in through your organization's access proxy, then reload Flavorithm.
-						</p>{/if}
-				{:else if modal === 'auth'}<span class="dialog-spark">✳</span>
-					<h2>{authMode === 'register' ? 'Create an account' : 'Sign in'}</h2>
-					<p class="muted">Sync your pantry, recipes, and household.</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={authenticate}>
-						{#if authMode === 'register'}<FormField
-								id="auth-name"
-								label="Your name"
-								help="Use 2 to 80 characters."
-								error={authNameError}
-							>
-								{#snippet children(field)}
-									<input maxlength="80" autocomplete="name" bind:value={name} {...field} />
-								{/snippet}
-							</FormField>{/if}
-						<FormField
-							id="auth-email"
-							label="Email address"
-							error={authEmailError}
-							errorId={error ? 'auth-form-error' : undefined}
-							invalid={Boolean(authEmailError || error)}
-						>
-							{#snippet children(field)}
-								<input type="email" autocomplete="email" bind:value={email} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField
-							id="auth-password"
-							label="Password"
-							help={authMode === 'register'
-								? 'Use 10 to 128 characters.'
-								: 'Enter your account password.'}
-							error={authPasswordError}
-							errorId={error && authMode === 'login' ? 'auth-form-error' : undefined}
-							invalid={Boolean(authPasswordError || (error && authMode === 'login'))}
-						>
-							{#snippet children(field)}
-								<input
-									type="password"
-									maxlength="128"
-									autocomplete={authMode === 'register' ? 'new-password' : 'current-password'}
-									bind:value={password}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
-						{#if authMode === 'login' && capabilities.emailDelivery}<button
-								type="button"
-								class="text-button"
-								onclick={() => {
-									modal = 'recover';
-									formSubmitted = false;
-									error = '';
-								}}>Forgot your password?</button
-							>{/if}{#if error || authValidationSummary}<p
-								class="error"
-								id="auth-form-error"
-								role="alert"
-							>
-								{error || authValidationSummary}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							>{busy
-								? 'Opening your kitchen…'
-								: authMode === 'register'
-									? 'Create account'
-									: 'Sign in'}<ArrowRight size={17} /></button
-						>
-					</form>
-					<button
-						class="text-button full"
-						onclick={() => {
+				{:else if modal === 'auth'}
+					<AccountDialogs
+						{modal}
+						{managedAuth}
+						{providerLoginUrl}
+						emailDelivery={capabilities.emailDelivery}
+						{busy}
+						{error}
+						{authNameError}
+						{authEmailError}
+						{authPasswordError}
+						{authValidationSummary}
+						bind:authMode
+						bind:name
+						bind:email
+						bind:password
+						bind:formEl={dialogFormEl}
+						onAuthenticate={authenticate}
+						onDeleteAccount={deleteAccount}
+						onRecover={recover}
+						onOpenRecover={() => {
+							modal = 'recover';
+							formSubmitted = false;
+							error = '';
+						}}
+						onToggleAuthMode={() => {
 							authMode = authMode === 'register' ? 'login' : 'register';
 							formSubmitted = false;
 							error = '';
 						}}
-						>{authMode === 'register'
-							? 'Already have a kitchen? Sign in'
-							: 'New around here? Create an account'}</button
-					>
+					/>
 				{:else if modal === 'generate'}<span class="dialog-spark">✴</span>
 					<h2>Generate recipes</h2>
 					<p class="muted">
@@ -6048,273 +6090,79 @@
 							}}>Done <Check size={17} /></button
 						>
 					</div>
-				{:else if modal === 'household'}
-					{@const showSoloHouseholdHelp =
-						members.length <= 1 && (members.length === 1 || !householdBusy)}
-					<span class="dialog-spark">✳</span>
-					<h2>Your household</h2>
-					<p class="muted">Shared pantry, recipes, meals, and shopping.</p>
-					{#if householdBusy}<p class="muted" role="status">Updating household…</p>{/if}
-					<div class="household-members">
-						{#each members as member (member.id)}<div class="member-row">
-								<span class="profile-avatar"
-									>{member.name.trim().charAt(0).toUpperCase() || '•'}</span
-								>
-								<div class="member-copy">
-									<b>{member.name}{member.id === user?.id ? ' · You' : ''}</b><span
-										>{member.email}</span
-									>
-								</div>
-								<span class="member-role" class:owner-role={member.role === 'owner'}
-									>{member.role === 'owner' ? 'Owner' : 'Member'}</span
-								>
-								{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
-										class="text-button danger member-remove"
-										disabled={householdBusy}
-										onclick={() => askRemoveMember(member)}>Remove</button
-									>{/if}
-							</div>{/each}
-					</div>
-					{#if canManageHousehold}<section class="household-invites">
-							<h3>Invitations</h3>
-							{#if householdInvites.length}<div class="invite-list">
-									{#each householdInvites as invite (invite.inviteId)}<div class="invite-row">
-											<span
-												>Expires {new Date(invite.expiresAt).toLocaleDateString('en', {
-													month: 'short',
-													day: 'numeric'
-												})}</span
-											><button
-												class="text-button danger"
-												disabled={householdBusy}
-												onclick={() => revokeInvite(invite.inviteId)}>Revoke</button
-											>
-										</div>{/each}
-								</div>{:else}<p class="muted">No active invitations.</p>{/if}
-							<button class="primary full" disabled={householdBusy} onclick={invite}
-								><Plus size={17} /> Create invitation</button
-							>
-							{#if inviteCode}<div class="invite-code">
-									<code>{inviteCode}</code><button
-										class="icon-button"
-										aria-label="Copy invitation"
-										aria-describedby="household-invite-help"
-										onclick={() =>
-											navigator.clipboard
-												.writeText(inviteCode)
-												.then(() => notify('Invite code copied.'))
-												.catch(() => notify('Select and copy the code manually.'))}
-										><Copy size={17} /></button
-									>
-								</div>
-								<p class="field-help" id="household-invite-help">
-									Share privately. This code works once.
-								</p>{/if}
-						</section>{:else}<p class="muted">
-							Only the household owner can manage invitations or remove members.
-						</p>{/if}
-					<hr />
-					<h3>Have an invitation?</h3>
-					<form novalidate bind:this={dialogFormEl} onsubmit={join}>
-						<FormField
-							id="household-join-code"
-							label="Invite code"
-							help="Paste the one-time invitation code shared by your household owner."
-							helpIds={showSoloHouseholdHelp ? ['household-solo-help'] : []}
-							error={joinCodeError}
-							errorId={error ? 'household-form-error' : undefined}
-							invalid={Boolean(joinCodeError || error)}
-							alert={!error}
-						>
-							{#snippet children(field)}
-								<input
-									bind:value={joinCode}
-									placeholder="Paste invitation code"
-									autocomplete="off"
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
-						<button type="submit" class="secondary full" disabled={householdBusy}
-							>Join household <ArrowRight size={17} /></button
-						>
-					</form>
-					{#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
-					{#if members.length > 1}
-						<button
-							class="text-button danger full"
-							disabled={householdBusy}
-							onclick={() => {
-								modal = 'leave';
-								error = '';
-							}}>Leave this household</button
-						>
-					{:else if showSoloHouseholdHelp}
-						<p class="field-help" id="household-solo-help">
-							You already have your own personal kitchen. Invite someone above to share it, or enter
-							an invite code to join another household.
-						</p>
-					{/if}
-				{:else if modal === 'confirmJoin'}
-					<h2>Replace your personal kitchen?</h2>
-					<p class="muted">
-						Joining this household will replace your current personal kitchen, including any saved
-						recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup
-						first if you want to keep a copy.
-					</p>
-					<button class="secondary full" disabled={householdBusy} onclick={exportKitchen}
-						><Download size={17} /> Export backup</button
-					>
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={householdBusy}
-							onclick={() => {
-								error = '';
-								modal = 'household';
-							}}>Cancel</button
-						><button
-							class="primary danger-action"
-							disabled={householdBusy}
-							onclick={() => join(true)}>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
-						>
-					</div>
-				{:else if modal === 'removeMember'}
-					<h2>Remove household member?</h2>
-					<p class="muted">
-						{memberToRemove?.name} will lose access to this shared kitchen. Their account will remain
-						active.
-					</p>
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={householdBusy}
-							onclick={() => {
-								memberToRemove = null;
-								error = '';
-								modal = 'household';
-							}}>Keep member</button
-						><button
-							class="primary danger-action"
-							disabled={householdBusy}
-							onclick={confirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
-						>
-					</div>
-				{:else if modal === 'leave'}
-					{@const nextHouseholdOwner = canManageHousehold
-						? members.find((member) => member.id !== user?.id)
-						: undefined}
-					<h2>Leave this household?</h2>
-					<p class="muted">
-						Leaving gives you a new personal kitchen. The shared pantry and recipes stay with your
-						household. You can rejoin with a new invitation.
-					</p>
-					{#if nextHouseholdOwner}
-						<p class="field-help" id="leave-owner-help">
-							Ownership of this household will transfer to <b>{nextHouseholdOwner.name}</b>.
-						</p>
-					{/if}
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={busy || householdBusy}
-							onclick={() => {
-								error = '';
-								modal = 'household';
-							}}>Stay in household</button
-						><button
-							class="primary danger-action"
-							aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-							disabled={busy || householdBusy}
-							onclick={leaveHousehold}
-							>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
-						>
-					</div>
-				{:else if modal === 'delete' && !managedAuth}
-					<h2>Delete your account?</h2>
-					<p class="muted">
-						This permanently deletes your account, preferences, and sessions. Your shared kitchen
-						remains for other members; a household with no members is deleted. This cannot be
-						undone.
-					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={deleteAccount}>
-						<FormField
-							id="delete-password"
-							label="Confirm with your password"
-							help="Enter your current password to confirm permanent deletion."
-							error={deletePasswordError}
-							errorId={error ? 'delete-form-error' : undefined}
-							invalid={Boolean(deletePasswordError || error)}
-							alert={!error}
-						>
-							{#snippet children(field)}
-								<input
-									type="password"
-									maxlength="128"
-									autocomplete="current-password"
-									bind:value={deletePassword}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>{#if error}<p class="error" id="delete-form-error" role="alert">
-								{error}
-							</p>{/if}<button type="submit" class="primary danger-button full" disabled={busy}
-							>Permanently delete my account</button
-						>
-					</form>
-				{:else if (modal === 'reset' || (modal === 'recover' && capabilities.emailDelivery)) && !managedAuth}<span
-						class="dialog-spark">✳</span
-					>
-					<h2>{modal === 'reset' ? 'Reset password' : 'Forgot your password?'}</h2>
-					<p class="muted">
-						{modal === 'reset'
-							? 'Choose a new password to open your kitchen again.'
-							: 'We’ll email a link to reset your password.'}
-					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={recover}>
-						{#if modal === 'reset'}<FormField
-								id="reset-password"
-								label="New password"
-								help="Use 10 to 128 characters."
-								error={resetPasswordError}
-								errorId={error ? 'recover-form-error' : undefined}
-								invalid={Boolean(resetPasswordError || error)}
-								alert={!error}
-							>
-								{#snippet children(field)}
-									<input
-										type="password"
-										maxlength="128"
-										autocomplete="new-password"
-										bind:value={password}
-										{...field}
-									/>
-								{/snippet}
-							</FormField>{:else}<FormField
-								id="recover-email"
-								label="Email address"
-								help="We’ll send a reset link if an account matches this email."
-								error={recoverEmailError}
-								errorId={error ? 'recover-form-error' : undefined}
-								invalid={Boolean(recoverEmailError || error)}
-								alert={!error}
-							>
-								{#snippet children(field)}
-									<input type="email" autocomplete="email" bind:value={email} {...field} />
-								{/snippet}
-							</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
-								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							>{busy
-								? 'One moment…'
-								: modal === 'reset'
-									? 'Reset password'
-									: 'Send reset link'}<ArrowRight size={17} /></button
-						>
-					</form>
+				{:else if modal === 'household' || modal === 'confirmJoin' || modal === 'removeMember' || modal === 'leave'}
+					<HouseholdDialogs
+						{modal}
+						{user}
+						{members}
+						{householdInvites}
+						{canManageHousehold}
+						{householdBusy}
+						{busy}
+						{inviteCode}
+						{memberToRemove}
+						{joinCodeError}
+						{error}
+						bind:joinCode
+						bind:formEl={dialogFormEl}
+						onAskRemoveMember={askRemoveMember}
+						onRevokeInvite={revokeInvite}
+						onCreateInvite={invite}
+						onCopyInvite={() =>
+							navigator.clipboard
+								.writeText(inviteCode)
+								.then(() => notify('Invite code copied.'))
+								.catch(() => notify('Select and copy the code manually.'))}
+						onJoin={join}
+						onConfirmJoin={() => join(true)}
+						onOpenLeave={() => {
+							modal = 'leave';
+							error = '';
+						}}
+						onCancelSubdialog={() => {
+							error = '';
+							modal = 'household';
+						}}
+						onCancelRemoveMember={() => {
+							memberToRemove = null;
+							error = '';
+							modal = 'household';
+						}}
+						onConfirmRemoveMember={confirmRemoveMember}
+						onLeaveHousehold={leaveHousehold}
+						onExportKitchen={exportKitchen}
+					/>
+				{:else if (modal === 'delete' || modal === 'reset' || (modal === 'recover' && capabilities.emailDelivery)) && !managedAuth}
+					<AccountDialogs
+						{modal}
+						{managedAuth}
+						{providerLoginUrl}
+						emailDelivery={capabilities.emailDelivery}
+						{busy}
+						{error}
+						{deletePasswordError}
+						{resetPasswordError}
+						{recoverEmailError}
+						bind:authMode
+						bind:name
+						bind:email
+						bind:password
+						bind:deletePassword
+						bind:formEl={dialogFormEl}
+						onAuthenticate={authenticate}
+						onDeleteAccount={deleteAccount}
+						onRecover={recover}
+						onOpenRecover={() => {
+							modal = 'recover';
+							formSubmitted = false;
+							error = '';
+						}}
+						onToggleAuthMode={() => {
+							authMode = authMode === 'register' ? 'login' : 'register';
+							formSubmitted = false;
+							error = '';
+						}}
+					/>
 				{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
 					<h2>Delete saved recipe?</h2>
 					<p class="muted">
@@ -7122,55 +6970,6 @@
 			grid-column: 2;
 			justify-content: flex-start;
 		}
-	}
-	.household-members {
-		margin-top: 10px;
-	}
-	.household-members .member-row {
-		gap: 9px;
-		flex-wrap: wrap;
-		padding: 12px 0;
-	}
-	.member-copy {
-		min-width: 0;
-		flex: 1 1 125px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.member-copy span {
-		font-size: 13px;
-		color: var(--muted);
-		overflow-wrap: anywhere;
-	}
-	.member-remove {
-		min-height: 40px;
-		padding-inline: 6px;
-		font-size: 13px;
-	}
-	.household-invites {
-		margin-top: 22px;
-		padding: 18px 0 4px;
-		border-top: 1px solid var(--line);
-	}
-	.household-invites h3 {
-		margin-bottom: 6px;
-	}
-	.invite-list {
-		margin: 8px 0 14px;
-	}
-	.invite-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		min-height: 44px;
-		border-bottom: 1px solid var(--line);
-		font-size: 14px;
-	}
-	.invite-row button {
-		min-height: 40px;
-		padding-inline: 6px;
 	}
 	.staged-scan {
 		display: flex;

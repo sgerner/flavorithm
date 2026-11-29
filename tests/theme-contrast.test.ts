@@ -983,12 +983,16 @@ test('zero custom foreground declarations lack a paired or theme-verified backgr
 	assert.ok(appCss.includes('@media (forced-colors: active)'));
 	assert.ok(appCss.includes('@media (prefers-contrast: more)'));
 
-	// Confirm .danger-action moved to global app.css is only used in +page.svelte
+	// Confirm .danger-action moved to global app.css is only used in household and recipe danger dialogs
 	const dangerActionFiles = collectStyleFiles(path.join(ROOT, 'src'))
 		.filter((file) => fs.readFileSync(file, 'utf8').includes('danger-action'))
 		.map((file) => path.relative(ROOT, file))
 		.sort();
-	assert.deepEqual(dangerActionFiles, ['src/app.css', 'src/routes/+page.svelte']);
+	assert.deepEqual(dangerActionFiles, [
+		'src/app.css',
+		'src/lib/components/HouseholdDialogs.svelte',
+		'src/routes/+page.svelte'
+	]);
 });
 
 test('selectorSpecificity evaluates :where() and :not() in linear time without backtracking', () => {

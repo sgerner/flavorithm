@@ -17,6 +17,28 @@ type RemovableStorage = Pick<Storage, 'removeItem'>;
 
 const GUEST_KITCHEN_KEY = 'flavorithm-guest-kitchen';
 const GUEST_STARTED_KEY = 'flavorithm-started';
+export const GUEST_SCHEMA_KEY = 'flavorithm-guest-schema';
+export const GUEST_SCHEMA_VERSION = '1';
+
+/** Check whether browser storage carries a current guest provenance schema marker. */
+export function hasCurrentGuestSchema(
+	storage: Pick<Storage, 'getItem'> | null | undefined
+): boolean {
+	try {
+		return storage?.getItem(GUEST_SCHEMA_KEY) === GUEST_SCHEMA_VERSION;
+	} catch {
+		return false;
+	}
+}
+
+/** Record that the persisted guest kitchen snapshot already carries explicit sample provenance. */
+export function markGuestSchemaCurrent(storage: Pick<Storage, 'setItem'> | null | undefined): void {
+	try {
+		storage?.setItem(GUEST_SCHEMA_KEY, GUEST_SCHEMA_VERSION);
+	} catch {
+		// Restricted or full storage is handled by the guest kitchen writer.
+	}
+}
 
 /** Preserve ambiguous pre-isolation data without exposing it as a guest kitchen. */
 export function quarantineLegacyKitchen(storage: StorageLike): void {
@@ -41,11 +63,16 @@ export function clearGuestKitchen(storage: RemovableStorage): void {
 	}
 }
 
-/** Clear all guest-only browser keys, including the sample-kitchen dismissal flag. */
+/** Clear all guest-only browser keys, including sample dismissal and schema markers. */
 export function clearGuestData(storage: RemovableStorage): void {
 	clearGuestKitchen(storage);
 	try {
 		storage.removeItem(GUEST_STARTED_KEY);
+	} catch {
+		// Restricted storage must not block account transitions.
+	}
+	try {
+		storage.removeItem(GUEST_SCHEMA_KEY);
 	} catch {
 		// Restricted storage must not block account transitions.
 	}

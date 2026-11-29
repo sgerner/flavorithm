@@ -3,15 +3,21 @@ import assert from 'node:assert/strict';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import {
+	GUEST_SCHEMA_KEY,
+	GUEST_SCHEMA_VERSION,
 	clearGuestData,
 	clearGuestKitchen,
+	hasCurrentGuestSchema,
+	markGuestSchemaCurrent,
 	migrateGuestKitchenOnSignup,
 	quarantineLegacyKitchen,
 	sanitizeKitchenState
 } from '../src/lib/guest-storage.ts';
 import {
+	backfillSampleData,
 	clearSampleData,
 	hasSampleData,
+	promoteSampleBookmark,
 	promoteSampleIngredient
 } from '../src/lib/kitchen-workflows.ts';
 import type { AppState, User } from '../src/lib/types.ts';
@@ -515,4 +521,47 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	const manualAfterCleanup = cleaned.recipes.find((item) => item.id === 'manual-pasta');
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
+});
+
+test('guest schema marker and false sample flags survive reload and clear cleanly on signup', () => {
+	const store = memoryStorage(new Map());
+	assert.equal(hasCurrentGuestSchema(store), false);
+	markGuestSchemaCurrent(store);
+	assert.equal(store.getItem(GUEST_SCHEMA_KEY), GUEST_SCHEMA_VERSION);
+	assert.equal(hasCurrentGuestSchema(store), true);
+
+	const guest = createInitialState();
+	guest.pantry = guest.pantry.map((item) =>
+		item.id === 'pantry-eggs' ? promoteSampleIngredient({ ...item, quantity: 10 }) : item
+	);
+	guest.recipes = guest.recipes.map((recipe) =>
+		recipe.id === 'lemon-herb-chicken' ? promoteSampleBookmark({ ...recipe, saved: true }) : recipe
+	);
+	store.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitizeKitchenState(guest)));
+
+	// Simulate page reload before dismissing starter banner ('flavorithm-started' unset).
+	const schemaCurrent = hasCurrentGuestSchema(store);
+	const parsedReload = sanitizeKitchenState(JSON.parse(store.getItem('flavorithm-guest-kitchen')!));
+	const loaded = schemaCurrent ? parsedReload : backfillSampleData(parsedReload, { schemaCurrent });
+	assert.equal(loaded.pantry.find((item) => item.id === 'pantry-eggs')?.sample, false);
+	assert.equal(
+		loaded.recipes.find((recipe) => recipe.id === 'lemon-herb-chicken')?.sampleSaved,
+		false
+	);
+
+	// Signup preparation keeps promoted eggs and lemon-herb-chicken while stripping untouched samples.
+	const prepared = clearSampleData(loaded);
+	assert.deepEqual(
+		prepared.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
+		[{ id: 'pantry-eggs', quantity: 10 }]
+	);
+	assert.deepEqual(
+		prepared.recipes.filter((recipe) => recipe.saved).map((recipe) => recipe.id),
+		['lemon-herb-chicken']
+	);
+
+	clearGuestData(store);
+	assert.equal(store.getItem('flavorithm-guest-kitchen'), null);
+	assert.equal(store.getItem(GUEST_SCHEMA_KEY), null);
+	assert.equal(hasCurrentGuestSchema(store), false);
 });

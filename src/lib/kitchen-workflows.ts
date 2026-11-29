@@ -1200,20 +1200,20 @@ export function hasSampleData(
 
 /** Promote an edited sample pantry ingredient to user-owned stock. */
 export function promoteSampleIngredient(item: Ingredient): Ingredient {
-	const { sample: _sample, ...promoted } = item;
-	return promoted;
+	if (item.sample === undefined) return { ...item };
+	return { ...item, sample: false };
 }
 
 /** Promote an edited sample meal entry to user-owned status. */
 export function promoteSampleMeal(meal: Meal): Meal {
-	const { sample: _sample, ...promoted } = meal;
-	return promoted;
+	if (meal.sample === undefined) return { ...meal };
+	return { ...meal, sample: false };
 }
 
 /** Promote an edited or toggled recipe bookmark out of sample status. */
 export function promoteSampleBookmark(recipe: Recipe): Recipe {
-	const { sampleSaved: _sampleSaved, ...promoted } = recipe;
-	return promoted;
+	if (recipe.sampleSaved === undefined) return { ...recipe };
+	return { ...recipe, sampleSaved: false };
 }
 
 function stableDataSnapshot(value: unknown): string | undefined {
@@ -1232,7 +1232,10 @@ function stableDataSnapshot(value: unknown): string | undefined {
  * provenance for planned meals, so their IDs and dates cannot safely distinguish a starter from
  * a user-rescheduled meal.
  */
-export function backfillSampleData(state: AppState): AppState {
+export function backfillSampleData(
+	state: AppState,
+	options?: { schemaCurrent?: boolean }
+): AppState {
 	if (
 		!state ||
 		typeof state !== 'object' ||
@@ -1242,6 +1245,7 @@ export function backfillSampleData(state: AppState): AppState {
 	) {
 		return state;
 	}
+	if (options?.schemaCurrent) return state;
 	const alreadyTagged =
 		state.pantry.some((item) => item?.sample !== undefined) ||
 		state.meals.some((meal) => meal?.sample !== undefined) ||
@@ -1283,8 +1287,12 @@ function weekEndKey(startKey: string): string | undefined {
  * promoted kitchen data and refreshing generated weekly shopping lists.
  */
 export function clearSampleData(state: AppState, now: Date = new Date()): AppState {
-	const pantry = state.pantry.filter((item) => !item.sample).map((item) => ({ ...item }));
-	const meals = state.meals.filter((meal) => !meal.sample).map((meal) => ({ ...meal }));
+	const pantry = state.pantry
+		.filter((item) => !item.sample)
+		.map(({ sample: _sample, ...rest }) => ({ ...rest }));
+	const meals = state.meals
+		.filter((meal) => !meal.sample)
+		.map(({ sample: _sample, ...rest }) => ({ ...rest }));
 	const recipes = state.recipes.map((recipe) => {
 		const { sampleSaved, ...rest } = recipe;
 		return sampleSaved ? { ...rest, saved: false } : { ...rest };

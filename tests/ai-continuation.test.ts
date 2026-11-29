@@ -427,6 +427,68 @@ function injectContinuationHook(svelteSource: string): string {
 		cancelScan,
 		addIngredients,
 		logout,
+		get authMode() { return authMode; },
+		set authMode(value: string) { authMode = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get resetToken() { return resetToken; },
+		set resetToken(value: string) { resetToken = value; },
+		get joinCode() { return joinCode; },
+		set joinCode(value: string) { joinCode = value; },
+		get members() { return members; },
+		set members(value: Array<{ id: string; name: string; email: string; role: string }>) { members = value; },
+		get scanBusy() { return scanBusy; },
+		get voiceTarget() { return voiceTarget; },
+		set voiceTarget(value: any) { voiceTarget = value; },
+		authenticate,
+		recover,
+		join,
+		leaveHousehold,
+		initKitchenSync() {
+			kitchenSync = createKitchenSync({
+				storage: localStorage,
+				getUser: () => user,
+				getState: () => kitchen,
+				setState: (next) => { kitchen = next; },
+				onStatus: (status) => {
+					syncReady = status.ready;
+					pendingSync = status.pending;
+					syncErrors = status.error;
+				},
+				transport: (owner) => ({
+					identity: { userId: owner.id, householdId: owner.householdId },
+					get: async () => {
+						const res = await fetch('/api/state', { credentials: 'include' });
+						const data = await res.json();
+						return {
+							state: data.state,
+							etag: res.headers.get('etag') || '',
+							userId: owner.id,
+							householdId: owner.householdId
+						};
+					},
+					put: async (candidate, etag) => {
+						const res = await fetch('/api/state', {
+							method: 'PUT',
+							credentials: 'include',
+							headers: {
+								'content-type': 'application/json',
+								...(etag ? { 'if-match': etag } : { 'if-none-match': '*' })
+							},
+							body: JSON.stringify({ state: candidate })
+						});
+						const data = await res.json();
+						if (!res.ok) throw new Error(data.error || 'Sync failed');
+						return { state: data.state ?? candidate, etag: res.headers.get('etag') || '"v2"' };
+					}
+				})
+			});
+		},
+		hasKitchenSyncSnapshot() { return Boolean(kitchenSync?.snapshot()); },
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
 		clearManagedIdentity,
@@ -507,6 +569,21 @@ type PageContinuationApi = {
 	cancelScan: (silent?: boolean) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	logout: () => Promise<void>;
+	authMode: string;
+	name: string;
+	email: string;
+	password: string;
+	resetToken: string;
+	joinCode: string;
+	members: Array<{ id: string; name: string; email: string; role: string }>;
+	readonly scanBusy: boolean;
+	voiceTarget: string;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	recover: (event: SubmitEvent) => Promise<void>;
+	join: (eventOrConfirm?: SubmitEvent | boolean) => Promise<void>;
+	leaveHousehold: () => Promise<void>;
+	initKitchenSync: () => void;
+	hasKitchenSyncSnapshot: () => boolean;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	clearManagedIdentity: () => void;
@@ -517,7 +594,7 @@ type PageContinuationApi = {
 const noopComponent = () => {};
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
-function makeMemoryStorage() {
+function makeMemoryStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'clear'> {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
@@ -537,7 +614,7 @@ function makeMemoryStorage() {
 			}
 			return undefined;
 		}
-	});
+	}) as unknown as Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'clear'>;
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -719,8 +796,15 @@ function createReactivePage(options?: {
 		},
 		window: {
 			location: {
+				href: 'https://cook.example.test/?reset=tok-initial',
 				assign: (url: string) => assignedUrls.push(url),
 				reload: () => {}
+			},
+			history: {
+				replaceState: (_state: unknown, _title: string, url: string) => {
+					const win = sandbox.window as { location: { href: string } };
+					win.location.href = new URL(url, 'https://cook.example.test').toString();
+				}
 			},
 			scrollTo: () => {}
 		},
@@ -750,6 +834,10 @@ function createReactivePage(options?: {
 		assignedUrls,
 		reopenedPrompts,
 		getButlerCloseCalls: () => butlerCloseCalls,
+		getHref: () => (sandbox.window as { location: { href: string } }).location.href,
+		setHref: (href: string) => {
+			(sandbox.window as { location: { href: string } }).location.href = href;
+		},
 		imageInputStub,
 		storage,
 		dispose
@@ -1202,8 +1290,12 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		api.resumeDialog = 'import';
 	}
 
-	function assertClearedSessionState(api: PageContinuationApi, imageInputStub: { value: string }) {
-		assert.equal(api.apiKey, '');
+	function assertClearedSessionState(
+		api: PageContinuationApi,
+		imageInputStub: { value: string },
+		expectedApiKey = ''
+	) {
+		assert.equal(api.apiKey, expectedApiKey);
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.stagedScanFile, null);
 		assert.equal(imageInputStub.value, '');
@@ -1259,12 +1351,12 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.user?.id, 'user-b');
 		assertClearedSessionState(api, imageInputStub);
 
-		// 5. refreshAuth() household switch: userB (house-b) -> userB (house-shared)
+		// 5. refreshAuth() household switch: userB (house-b) -> userB (house-shared) preserves user-owned apiKey
 		seedSensitiveSessionState(api, imageInputStub);
 		currentAuthUser = { ...userB, householdId: 'house-shared' };
 		await api.refreshAuth();
 		assert.equal(api.user?.householdId, 'house-shared');
-		assertClearedSessionState(api, imageInputStub);
+		assertClearedSessionState(api, imageInputStub, 'sk-private-session');
 
 		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
 		seedSensitiveSessionState(api, imageInputStub);
@@ -1335,6 +1427,266 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('in-tab authenticate clears apiKey, voice, and active scans; resetPassword clears revoked session; household transitions preserve personal AI; and shared deleteAccount flushes state', async () => {
+	let activeAuthUser: User | null = { ...userA };
+	let serverState: AppState = dataMod.createNewUserState();
+	let chatgptRefreshCount = 0;
+	const requestLog: string[] = [];
+	let releaseSlowVision!: () => void;
+	const visionGate = new Promise<void>((resolve) => {
+		releaseSlowVision = resolve;
+	});
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method || 'GET';
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				requestLog.push('GET /api/auth');
+				return new Response(
+					JSON.stringify({
+						user: activeAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: true, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				requestLog.push(`POST /api/auth:${body.action}`);
+				if (body.action === 'login') {
+					activeAuthUser = { ...userB };
+					return new Response(JSON.stringify({ user: activeAuthUser }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'resetPassword') {
+					activeAuthUser = null;
+					return new Response(JSON.stringify({ user: null }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/state') && method === 'GET') {
+				requestLog.push('GET /api/state');
+				return new Response(JSON.stringify({ state: structuredClone(serverState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-1"' }
+				});
+			}
+			if (url.endsWith('/api/state') && method === 'PUT') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				serverState = structuredClone(body.state);
+				requestLog.push('PUT /api/state');
+				return new Response(JSON.stringify({ state: structuredClone(serverState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-2"' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				chatgptRefreshCount++;
+				requestLog.push('GET /api/connections/chatgpt');
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'oauth',
+						accounts: [{ id: 'acct-b', label: 'Ben ChatGPT', connected: true, planEnabled: true }]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/household') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				requestLog.push(`POST /api/household:${body.action}`);
+				if (body.action === 'join') {
+					activeAuthUser = { ...userB, householdId: 'house-shared' };
+					const sharedState = dataMod.createNewUserState();
+					sharedState.preferences.usePersonalAI = true;
+					sharedState.preferences.provider = 'openai';
+					sharedState.preferences.model = 'gpt-4o-mini';
+					serverState = sharedState;
+					return new Response(
+						JSON.stringify({
+							members: [
+								{ id: 'user-a', name: 'Ada', email: 'ada@example.test', role: 'owner' },
+								{ id: 'user-b', name: 'Ben', email: 'ben@example.test', role: 'member' }
+							],
+							invites: [],
+							canManage: false
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'leave') {
+					activeAuthUser = { ...userB, householdId: 'house-b-solo' };
+					const personalState = dataMod.createNewUserState();
+					personalState.preferences.usePersonalAI = true;
+					personalState.preferences.provider = 'openai';
+					personalState.preferences.model = 'gpt-4o-mini';
+					serverState = personalState;
+					return new Response(
+						JSON.stringify({
+							members: [{ id: 'user-b', name: 'Ben', email: 'ben@example.test', role: 'owner' }],
+							invites: [],
+							canManage: true
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+			}
+			if (url.endsWith('/api/household') && method === 'GET') {
+				requestLog.push('GET /api/household');
+				return new Response(
+					JSON.stringify({
+						members: [
+							{ id: 'user-a', name: 'Ada', email: 'ada@example.test', role: 'owner' },
+							{ id: 'user-b', name: 'Ben', email: 'ben@example.test', role: 'member' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				requestLog.push(`POST /api/ai:${body.action}:${body.apiKey ?? ''}`);
+				if (body.action === 'vision') {
+					await visionGate;
+					init?.signal?.throwIfAborted();
+					return new Response(JSON.stringify({ ingredients: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						recipes: [makeRecipe('generated-risotto', 'Generated Risotto')]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, providers: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api, storage, getHref, setHref } = harness;
+		api.initKitchenSync();
+
+		// 1. User A enters apiKey and starts an active photo scan; User B signing in clears apiKey, voice, and cancels the scan.
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-user-a-secret';
+		api.voiceTarget = 'pantry';
+		const photoA = new File([new Uint8Array([1, 2, 3])], 'fridge.jpg', { type: 'image/jpeg' });
+		const scanTask = api.scanPantryPhoto(photoA);
+		await Promise.resolve();
+		assert.equal(api.scanBusy, true);
+
+		api.modal = 'auth';
+		api.authMode = 'login';
+		api.email = userB.email;
+		api.password = 'ValidPass12345!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(api.user?.id, 'user-b');
+		assert.equal(api.apiKey, '');
+		assert.equal(api.scanBusy, false);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.voiceTarget, '');
+		releaseSlowVision();
+		await scanTask;
+
+		// 2. Password reset clears revoked session state (user, kitchenSync, flavorithm-last-account) and strips ?reset from URL.
+		storage.setItem('flavorithm-last-account', JSON.stringify(userB));
+		setHref('https://cook.example.test/?reset=valid-reset-token');
+		api.modal = 'reset';
+		api.resetToken = 'valid-reset-token';
+		api.password = 'NewResetPassword123!';
+		await api.recover({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(api.user, null);
+		assert.equal(api.hasKitchenSyncSnapshot(), false);
+		assert.equal(storage.getItem('flavorithm-last-account'), null);
+		assert.equal(getHref(), 'https://cook.example.test/');
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+
+		// 3. Joining and leaving a household when usePersonalAI === true keeps apiKey, refreshes /api/connections/chatgpt, and runs generate() immediately.
+		activeAuthUser = { ...userB };
+		await api.authenticate({
+			preventDefault: () => {
+				api.email = userB.email;
+				api.password = 'NewResetPassword123!';
+			}
+		} as unknown as SubmitEvent);
+		api.apiKey = 'sk-ben-personal';
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		const refreshesBeforeJoin = chatgptRefreshCount;
+
+		api.joinCode = 'invite-code-12345';
+		await api.join(true);
+		assert.equal((api.user as User | null)?.householdId, 'house-shared');
+		assert.equal(api.apiKey, 'sk-ben-personal');
+		assert.ok(chatgptRefreshCount > refreshesBeforeJoin);
+
+		api.prompt = 'Quick herb risotto';
+		api.modal = 'generate';
+		await api.generate();
+		assert.ok(requestLog.includes('POST /api/ai:generate:sk-ben-personal'));
+		assert.notEqual(api.modal, 'settings');
+
+		const refreshesBeforeLeave = chatgptRefreshCount;
+		await api.leaveHousehold();
+		assert.equal((api.user as User | null)?.householdId, 'house-b-solo');
+		assert.equal(api.apiKey, 'sk-ben-personal');
+		assert.ok(chatgptRefreshCount > refreshesBeforeLeave);
+
+		// 4. Shared-household account deletion commits inline edits, flushes pending pantry item to /api/state BEFORE deleteAccount, and deletes flavorithm-voice:<userId>.
+		activeAuthUser = { ...userB, householdId: 'house-shared' };
+		await api.refreshAuth();
+		api.members = []; // Simulate opening Settings -> Delete account without opening Household dialog first!
+		storage.setItem(`flavorithm-voice:${userB.id}`, '{"provider":"groq"}');
+		api.kitchen.pantry = [
+			{ id: 'shared-leeks', name: 'leeks', quantity: 2, unit: 'bunch', category: 'Produce' }
+		];
+		api.pantryDraft = {
+			id: 'shared-leeks',
+			quantity: 5,
+			unit: 'bunch',
+			category: 'Produce',
+			expires: ''
+		};
+		requestLog.length = 0;
+		api.deletePassword = 'NewResetPassword123!';
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		const putIdx = requestLog.indexOf('PUT /api/state');
+		const delIdx = requestLog.indexOf('POST /api/auth:deleteAccount');
+		assert.ok(
+			putIdx >= 0 && putIdx < delIdx,
+			`Expected PUT /api/state before deleteAccount, got ${requestLog.join(', ')}`
+		);
+		assert.equal(serverState.pantry.find((i) => i.id === 'shared-leeks')?.quantity, 5);
+		assert.equal(storage.getItem(`flavorithm-voice:${userB.id}`), null);
+		assert.equal(api.user, null);
 	} finally {
 		harness.dispose();
 	}

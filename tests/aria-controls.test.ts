@@ -775,6 +775,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeImport.svelte': {
 					__esModule: true,
 					default: noopComponent,

@@ -616,6 +616,18 @@ const voiceSettingsSsrMod = compileServerModule(
 	{ './FormField.svelte': formFieldMod }
 ).exports;
 
+const accountDialogsSsrMod = compileServerModule(
+	'src/lib/components/AccountDialogs.svelte',
+	readFileSync('src/lib/components/AccountDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
+const householdDialogsSsrMod = compileServerModule(
+	'src/lib/components/HouseholdDialogs.svelte',
+	readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
 const aiConnectionSsrMod = compileServerModule(
 	'src/lib/components/AIConnection.svelte',
 	readFileSync('src/lib/components/AIConnection.svelte', 'utf8'),
@@ -973,6 +985,8 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/SyncStatus.svelte': { default: noopComponent },
 	'#lib/components/AIConnection.svelte': aiConnectionSsrMod,
 	'#lib/components/VoiceSettings.svelte': voiceSettingsSsrMod,
+	'#lib/components/AccountDialogs.svelte': accountDialogsSsrMod,
+	'#lib/components/HouseholdDialogs.svelte': householdDialogsSsrMod,
 	'#lib/components/RecipeImport.svelte': {
 		default: noopComponent,
 		emptyImportSession: importSessionMod.emptyImportSession
@@ -1198,6 +1212,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
@@ -1368,4 +1384,73 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	} finally {
 		dispose();
 	}
+});
+
+test('extracted AccountDialogs and HouseholdDialogs render accessible subdialogs and error associations', () => {
+	const AccountDialogs = accountDialogsSsrMod.default;
+	const HouseholdDialogs = householdDialogsSsrMod.default;
+	const noop = () => {};
+
+	const managedHtml = render(AccountDialogs, {
+		props: {
+			modal: 'auth',
+			managedAuth: true,
+			providerLoginUrl: 'https://sso.example.test/login',
+			onAuthenticate: noop,
+			onDeleteAccount: noop,
+			onRecover: noop,
+			onOpenRecover: noop,
+			onToggleAuthMode: noop
+		}
+	}).body;
+	assertValidRenderedAccessibility(managedHtml, 'AccountDialogs managed auth');
+	assert.match(managedHtml, /Continue with organization sign-in/);
+
+	const deleteHtml = render(AccountDialogs, {
+		props: {
+			modal: 'delete',
+			managedAuth: false,
+			deletePasswordError: 'Enter your current password.',
+			onAuthenticate: noop,
+			onDeleteAccount: noop,
+			onRecover: noop,
+			onOpenRecover: noop,
+			onToggleAuthMode: noop
+		}
+	}).body;
+	const deleteTags = assertValidRenderedAccessibility(deleteHtml, 'AccountDialogs delete');
+	assert.equal(getTagById(deleteTags, 'delete-password')?.attrs['aria-invalid'], 'true');
+
+	const leaveHtml = render(HouseholdDialogs, {
+		props: {
+			modal: 'leave',
+			user: {
+				id: 'owner-1',
+				householdId: 'house-1',
+				name: 'Owner Chef',
+				email: 'owner@example.test'
+			},
+			canManageHousehold: true,
+			members: [
+				{ id: 'owner-1', name: 'Owner Chef', email: 'owner@example.test', role: 'owner' },
+				{ id: 'member-2', name: 'Partner Chef', email: 'partner@example.test', role: 'member' }
+			],
+			onAskRemoveMember: noop,
+			onRevokeInvite: noop,
+			onCreateInvite: noop,
+			onCopyInvite: noop,
+			onJoin: noop,
+			onConfirmJoin: noop,
+			onOpenLeave: noop,
+			onCancelSubdialog: noop,
+			onCancelRemoveMember: noop,
+			onConfirmRemoveMember: noop,
+			onLeaveHousehold: noop,
+			onExportKitchen: noop
+		}
+	}).body;
+	assertValidRenderedAccessibility(leaveHtml, 'HouseholdDialogs leave');
+	assert.match(leaveHtml, /id="leave-owner-help"/);
+	assert.match(leaveHtml, /aria-describedby="leave-owner-help"/);
+	assert.match(leaveHtml, /Partner Chef/);
 });

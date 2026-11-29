@@ -7,13 +7,17 @@ import {
 	entitledChatGPTAccountId,
 	prepareGuestKitchenForAuth,
 	reconcileChatGPTPreferences,
+	removeAccountStorageKeys,
 	runConcurrentModelCatalog,
+	runDeleteAccountWorkflow,
 	runHouseholdTransition,
 	runLocalAuthenticateWorkflow,
 	runOpenSettingsWorkflow,
+	runPasswordRecoveryWorkflow,
 	runReconnectWorkflow,
 	runSampleCleanupWorkflow,
-	runSignedInHydration
+	runSignedInHydration,
+	stripResetQueryParam
 } from '../src/lib/client-workflows.ts';
 import { clearGuestData, clearGuestKitchen } from '../src/lib/guest-storage.ts';
 import {
@@ -918,4 +922,236 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		loginAdopted?.pantry.map((item) => item.id),
 		['acct-salt']
 	);
+});
+
+test('runLocalAuthenticateWorkflow routes registration through migrateGuestKitchenOnSignup and preserves guest storage if staging fails', async () => {
+	const events: string[] = [];
+	const storage = memoryStorage();
+	storage.setItem('flavorithm-guest-kitchen', '{"pantry":[{"id":"p1","name":"leeks"}]}');
+	storage.setItem('flavorithm-started', 'yes');
+
+	let guest = createInitialState();
+	guest.pantry = guest.pantry.map((item) =>
+		item.id === 'pantry-eggs' ? promoteSampleIngredient({ ...item, quantity: 8 }) : item
+	);
+
+	// 1. Quota/staging failure preserves guest storage keys while adopting server baseline first.
+	const quotaOutcome = await runLocalAuthenticateWorkflow({
+		authMode: 'register',
+		getKitchen: () => guest,
+		authenticateRequest: async () => ({
+			user: { id: 'u1', householdId: 'h1', name: 'Ada', email: 'ada@example.test' }
+		}),
+		onAuthenticated: () => {
+			events.push('authenticated');
+		},
+		fetchState: async () => {
+			events.push('fetchState');
+			return { state: createNewUserState(), etag: '"v1"' };
+		},
+		adoptKitchen: (_state, etag) => {
+			events.push(`adopt:${etag ?? ''}`);
+		},
+		stageGuestKitchen: () => {
+			events.push('stage');
+		},
+		hasSyncError: () => true,
+		clearGuestStorage: () => {
+			events.push('clearGuestStorage');
+			clearGuestData(storage);
+		},
+		createState: async (state) => ({ state }),
+		hasPendingSnapshot: () => true,
+		syncKitchen: async () => {
+			events.push('sync');
+		},
+		isOnline: () => true,
+		retrySync: async () => {},
+		failStateLoad: () => {}
+	});
+	assert.equal(quotaOutcome.stateLoaded, true);
+	assert.deepEqual(events, ['authenticated', 'fetchState', 'adopt:"v1"', 'stage', 'sync']);
+	assert.notEqual(storage.getItem('flavorithm-guest-kitchen'), null);
+
+	// 2. Offline initial fetch still adopts empty baseline, stages durably into pending journal, and clears guest storage once staged without error.
+	events.length = 0;
+	let loadFailedMessage = '';
+	const offlineOutcome = await runLocalAuthenticateWorkflow({
+		authMode: 'register',
+		getKitchen: () => guest,
+		authenticateRequest: async () => ({
+			user: { id: 'u2', householdId: 'h2', name: 'Linus', email: 'linus@example.test' }
+		}),
+		onAuthenticated: () => {
+			events.push('authenticated');
+		},
+		fetchState: async () => {
+			events.push('fetchState');
+			throw new Error('Network offline');
+		},
+		adoptKitchen: (_state, etag) => {
+			events.push(`adopt:${etag ?? ''}`);
+		},
+		stageGuestKitchen: () => {
+			events.push('stage');
+		},
+		hasSyncError: () => false,
+		clearGuestStorage: () => {
+			events.push('clearGuestStorage');
+			clearGuestData(storage);
+		},
+		createState: async (state) => ({ state }),
+		hasPendingSnapshot: () => true,
+		syncKitchen: async () => {
+			events.push('sync');
+		},
+		isOnline: () => false,
+		retrySync: async () => {},
+		failStateLoad: (msg) => {
+			loadFailedMessage = msg;
+			events.push('failLoad');
+		}
+	});
+	assert.equal(offlineOutcome.stateLoaded, false);
+	assert.equal(loadFailedMessage, 'Network offline');
+	assert.deepEqual(events, [
+		'authenticated',
+		'fetchState',
+		'adopt:',
+		'stage',
+		'clearGuestStorage',
+		'failLoad'
+	]);
+	assert.equal(storage.getItem('flavorithm-guest-kitchen'), null);
+});
+
+test('runPasswordRecoveryWorkflow, stripResetQueryParam, runHouseholdTransition refreshConnections, and runDeleteAccountWorkflow preserve contracts', async () => {
+	assert.equal(
+		stripResetQueryParam('https://cook.example.test/?reset=tok-123&foo=bar#top'),
+		'/?foo=bar#top'
+	);
+	assert.equal(stripResetQueryParam('https://cook.example.test/?foo=bar'), null);
+
+	const recoverySteps: string[] = [];
+	await runPasswordRecoveryWorkflow({
+		mode: 'reset',
+		requestPasswordReset: async () => {
+			recoverySteps.push('request');
+		},
+		resetPassword: async () => {
+			recoverySteps.push('resetPassword');
+		},
+		clearRevokedSession: () => {
+			recoverySteps.push('clearSession');
+		},
+		clearResetUrl: () => {
+			recoverySteps.push('clearUrl');
+		},
+		onComplete: (mode, message) => {
+			recoverySteps.push(`done:${mode}:${message}`);
+		}
+	});
+	assert.deepEqual(recoverySteps, [
+		'resetPassword',
+		'clearSession',
+		'clearUrl',
+		'done:reset:Password reset. Sign in with your new password.'
+	]);
+
+	// Household transition awaits refreshConnections after adopting target kitchen.
+	const hhSteps: string[] = [];
+	await runHouseholdTransition({
+		mutateHousehold: async () => {
+			hhSteps.push('mutate');
+			return { members: [{ id: 'u1' }] };
+		},
+		onMutated: () => hhSteps.push('onMutated'),
+		applyRoster: () => hhSteps.push('applyRoster'),
+		refreshAuth: async () => {
+			hhSteps.push('refreshAuth');
+			return { stateLoaded: false };
+		},
+		fetchState: async () => {
+			hhSteps.push('fetchState');
+			return { state: createNewUserState() };
+		},
+		adoptState: () => hhSteps.push('adoptState'),
+		refreshConnections: async () => {
+			hhSteps.push('refreshConnections');
+		}
+	});
+	assert.deepEqual(hhSteps, [
+		'mutate',
+		'onMutated',
+		'applyRoster',
+		'refreshAuth',
+		'fetchState',
+		'adoptState',
+		'refreshConnections'
+	]);
+
+	// Account deletion flushes shared state when >1 members exist (including lazy roster fetch) and deletes flavorithm-voice:<userId>.
+	const rawMap = new Map<string, string>([
+		['flavorithm-last-account', '{"id":"user:1"}'],
+		['flavorithm-voice:user:1', '{"provider":"groq"}'],
+		['flavorithm-voice:user%3A1', '{"provider":"deepgram"}'],
+		['flavorithm-pending-journal:v1:user%3A1:house-1:writer-1', '{}'],
+		['flavorithm-voice:other-user', '{"provider":"browser"}']
+	]);
+	const enumerableStore = {
+		get length() {
+			return rawMap.size;
+		},
+		key: (idx: number) => [...rawMap.keys()][idx] ?? null,
+		getItem: (k: string) => rawMap.get(k) ?? null,
+		setItem: (k: string, v: string) => void rawMap.set(k, v),
+		removeItem: (k: string) => void rawMap.delete(k)
+	};
+
+	const delSteps: string[] = [];
+	const delResult = await runDeleteAccountWorkflow({
+		userId: 'user:1',
+		commitInlineEdits: () => delSteps.push('commitInline'),
+		cancelSaveTimer: () => delSteps.push('cancelTimer'),
+		awaitPendingWrites: async () => {
+			delSteps.push('awaitWrites');
+		},
+		getMemberCount: () => 0,
+		fetchHouseholdRoster: async () => {
+			delSteps.push('fetchRoster');
+			return { members: [{ id: 'user:1' }, { id: 'user:2' }] };
+		},
+		flushSharedKitchen: async () => {
+			delSteps.push('flushShared');
+		},
+		deleteAccountRequest: async () => {
+			delSteps.push('deleteAccount');
+		},
+		storage: enumerableStore,
+		clearGuestStorage: () => delSteps.push('clearGuest'),
+		clearLocalAccountState: () => delSteps.push('clearLocal'),
+		notify: (msg) => delSteps.push(`notify:${msg}`)
+	});
+	assert.equal(delResult.flushedSharedState, true);
+	assert.deepEqual(delSteps, [
+		'commitInline',
+		'cancelTimer',
+		'awaitWrites',
+		'fetchRoster',
+		'flushShared',
+		'deleteAccount',
+		'clearLocal',
+		'clearGuest',
+		'notify:Your account and personal data have been deleted.'
+	]);
+	assert.equal(rawMap.has('flavorithm-last-account'), false);
+	assert.equal(rawMap.has('flavorithm-voice:user:1'), false);
+	assert.equal(rawMap.has('flavorithm-voice:user%3A1'), false);
+	assert.equal(rawMap.has('flavorithm-pending-journal:v1:user%3A1:house-1:writer-1'), false);
+	assert.equal(rawMap.get('flavorithm-voice:other-user'), '{"provider":"browser"}');
+
+	// Direct removeAccountStorageKeys check
+	rawMap.set('flavorithm-voice:solo-id', '{"provider":"local"}');
+	removeAccountStorageKeys(enumerableStore, 'solo-id');
+	assert.equal(rawMap.has('flavorithm-voice:solo-id'), false);
 });

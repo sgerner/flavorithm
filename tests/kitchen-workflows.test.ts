@@ -1979,3 +1979,57 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('promoted sample items persist explicit false markers so backfillSampleData never re-tags them on reload', () => {
+	const guest = createInitialState();
+	// Promote one starter ingredient and one starter bookmark, and remove all remaining sample records.
+	guest.pantry = guest.pantry
+		.filter((item) => item.id === 'pantry-eggs')
+		.map((item) => promoteSampleIngredient({ ...item }));
+	guest.meals = guest.meals
+		.filter((meal) => meal.id === 'meal-week-tue')
+		.map((meal) => promoteSampleMeal({ ...meal }));
+	guest.recipes = guest.recipes.map((item) => {
+		if (item.id === 'lemon-herb-chicken') {
+			// Simulate guest unsaving and re-saving a starter recipe without editing its body.
+			const unsaved = promoteSampleBookmark({ ...item, saved: false });
+			return promoteSampleBookmark({ ...unsaved, saved: true });
+		}
+		if (item.sampleSaved) {
+			return promoteSampleBookmark({ ...item, saved: false });
+		}
+		return item;
+	});
+
+	assert.equal(guest.pantry[0].sample, false);
+	assert.equal(guest.meals[0].sample, false);
+	assert.equal(guest.recipes.find((item) => item.id === 'lemon-herb-chicken')?.sampleSaved, false);
+	assert.equal(hasSampleData(guest), false);
+
+	// Reload simulation when flavorithm-started is still unset: backfillSampleData must not re-tag.
+	const backfilled = backfillSampleData(structuredClone(guest));
+	assert.equal(hasSampleData(backfilled), false);
+	assert.equal(backfilled.pantry[0].sample, false);
+	assert.equal(
+		backfilled.recipes.find((item) => item.id === 'lemon-herb-chicken')?.sampleSaved,
+		false
+	);
+
+	// Even when all items have undefined sample markers, schemaCurrent: true prevents legacy backfill.
+	const unflaggedSeedClone = createInitialState();
+	for (const item of unflaggedSeedClone.pantry) delete item.sample;
+	for (const meal of unflaggedSeedClone.meals) delete meal.sample;
+	for (const item of unflaggedSeedClone.recipes) delete item.sampleSaved;
+	const schemaGuarded = backfillSampleData(unflaggedSeedClone, { schemaCurrent: true });
+	assert.equal(hasSampleData(schemaGuarded), false);
+
+	// clearSampleData keeps promoted records and strips transient false flags cleanly.
+	const cleaned = clearSampleData(backfilled);
+	assert.equal(cleaned.pantry.length, 1);
+	assert.equal('sample' in cleaned.pantry[0], false);
+	assert.equal(cleaned.meals.length, 1);
+	assert.equal('sample' in cleaned.meals[0], false);
+	const savedChicken = cleaned.recipes.find((item) => item.id === 'lemon-herb-chicken')!;
+	assert.equal(savedChicken.saved, true);
+	assert.equal('sampleSaved' in savedChicken, false);
+});
