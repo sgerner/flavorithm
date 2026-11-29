@@ -2507,29 +2507,6 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
-	const compileSsrChild = (filename: string) => {
-		const childJs = ts.transpileModule(
-			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const childExports: Record<string, unknown> = {};
-		runInNewContext(childJs, {
-			exports: childExports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
-			}
-		});
-		return childExports;
-	};
-	const ssrModMap: Record<string, unknown> = {
-		...modMap,
-		'#lib/components/MobileDrawer.svelte': compileSsrChild(
-			'src/lib/components/MobileDrawer.svelte'
-		),
-		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
-	};
-
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2538,6 +2515,34 @@ function createShoppingPageHarness() {
 			removeItem: (key: string) => void store.delete(key),
 			clear: () => store.clear()
 		};
+	};
+
+	const compilePrimitiveServerMod = (filename: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const primitiveExports: Record<string, unknown> = {};
+		const primitiveSandbox: Record<string, unknown> = {
+			exports: primitiveExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected primitive SSR dependency ${id} in ${filename}`);
+			}
+		};
+		primitiveSandbox.globalThis = primitiveSandbox;
+		runInNewContext(code, primitiveSandbox);
+		return primitiveExports;
+	};
+
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compilePrimitiveServerMod(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compilePrimitiveServerMod(
+			'src/lib/components/ModalDialog.svelte'
+		)
 	};
 
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
