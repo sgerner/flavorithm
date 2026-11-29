@@ -2,6 +2,7 @@ import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import type { AppState, User } from '#lib/types.ts';
 import {
+	canonicalEqual,
 	clearPendingJournalRecords,
 	isKitchenState,
 	isKitchenStateShape,
@@ -92,7 +93,7 @@ const clone = <T>(value: T): T => {
 		return JSON.parse(JSON.stringify(value)) as T;
 	}
 };
-const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const equal = canonicalEqual;
 const enumerableStorage = (storage: StorageLike) =>
 	typeof storage.length === 'number' && typeof storage.key === 'function';
 
@@ -470,15 +471,23 @@ export function createKitchenSync(options: {
 				serverState,
 				'local'
 			);
-			if (merged.conflicts.length) continue;
-			const pending: PendingKitchen = {
-				...record.pending,
-				base: clone(serverState),
-				local: clone(merged.state),
-				etag,
-				updatedAt: Date.now(),
-				writeId: randomId()
-			};
+			const pending: PendingKitchen = merged.conflicts.length
+				? {
+						...record.pending,
+						base: clone(previous.pending.local),
+						local: clone(record.pending.local),
+						etag,
+						updatedAt: Date.now(),
+						writeId: randomId()
+					}
+				: {
+						...record.pending,
+						base: clone(serverState),
+						local: clone(merged.state),
+						etag,
+						updatedAt: Date.now(),
+						writeId: randomId()
+					};
 			const updated: PendingJournalRecord = {
 				writerId: record.writerId,
 				pending,
@@ -702,7 +711,11 @@ export function createKitchenSync(options: {
 			return;
 		}
 		context.validationError = false;
-		if (own && (equal(next, own.pending.base) || equal(validatedNext, own.pending.base))) {
+		if (
+			own &&
+			!context.syncing &&
+			(equal(next, own.pending.base) || equal(validatedNext, own.pending.base))
+		) {
 			try {
 				acknowledge(context, [own]);
 				const after = loadJournal(context);
@@ -954,9 +967,11 @@ export function createKitchenSync(options: {
 			context.storageAlert = afterSaveError || remaining.error;
 			const merged = updateAggregate(context, remaining, result.state);
 			if (remaining.records.length) {
-				context.viewState = clone(merged.state);
 				context.error = afterSaveError || remaining.error;
-				setContextState(context, merged.state);
+				if (!merged.conflicts.length) {
+					context.viewState = clone(merged.state);
+					setContextState(context, merged.state);
+				}
 				const hasNewerRecords = remaining.records.some(
 					(record) =>
 						!captured.some(
@@ -994,6 +1009,55 @@ export function createKitchenSync(options: {
 					context.reviewedState = context.conflicts.length && savedState ? clone(savedState) : null;
 				}
 				context.syncing = false;
+				if (context.baseline) {
+					const current = loadJournal(context);
+					const baselineState = context.baseline.state;
+					const noopRecords = current.records.filter(
+						(record) =>
+							equal(record.pending.base, baselineState) &&
+							equal(record.pending.local, baselineState)
+					);
+					if (noopRecords.length) {
+						let noopRetireError = '';
+						try {
+							acknowledge(context, noopRecords);
+							if (hasUnretiredJournalVersion(options.storage, noopRecords)) {
+								context.retiredRecords.push(...clone(noopRecords));
+								noopRetireError =
+									'The reverted offline changes could not be removed from this device.';
+							}
+						} catch {
+							context.retiredRecords.push(...clone(noopRecords));
+							noopRetireError =
+								'The reverted offline changes could not be removed from this device.';
+						}
+						const after = loadJournal(context);
+						if (noopRetireError) context.storageAlert = noopRetireError;
+						if (after.records.length) {
+							const seed =
+								context.reviewedState || context.baseline.state || after.records[0].pending.base;
+							const mergedAfterNoop = updateAggregate(context, after, seed);
+							if (!mergedAfterNoop.conflicts.length) {
+								context.reviewedEtag = null;
+								context.reviewedState = null;
+							}
+							if (noopRetireError) context.error = noopRetireError;
+						} else {
+							context.pending = null;
+							context.pendingDurable = false;
+							context.blockedByStorage = !!after.error;
+							context.conflicts = [];
+							context.reviewedEtag = null;
+							context.reviewedState = null;
+							shouldContinue = false;
+							context.error =
+								noopRetireError ||
+								after.error ||
+								context.storageAlert ||
+								(!context.confirmed ? context.loadError : '');
+						}
+					}
+				}
 				emitStatus(context);
 				if (shouldContinue && context.pending && !context.conflicts.length) {
 					void runSync(undefined, undefined, continuationDepth + 1);

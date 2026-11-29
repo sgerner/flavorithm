@@ -332,8 +332,8 @@ function sameJournalVersion(current: PendingKitchen, expected: PendingKitchen): 
 		current.updatedAt === expected.updatedAt &&
 		current.createdAt === expected.createdAt &&
 		current.etag === expected.etag &&
-		JSON.stringify(current.base) === JSON.stringify(expected.base) &&
-		JSON.stringify(current.local) === JSON.stringify(expected.local)
+		canonicalEqual(current.base, expected.base) &&
+		canonicalEqual(current.local, expected.local)
 	);
 }
 
@@ -359,9 +359,37 @@ export function clearPendingJournalRecords(
 	}
 }
 
-const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
+
+/** Compare JSON-compatible values structurally without sensitivity to object key order. */
+export function canonicalEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) {
+		return true;
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		for (let index = 0; index < a.length; index += 1) {
+			const left = a[index] === undefined ? null : a[index];
+			const right = b[index] === undefined ? null : b[index];
+			if (!canonicalEqual(left, right)) return false;
+		}
+		return true;
+	}
+	if (object(a) && object(b)) {
+		const leftKeys = Object.keys(a).filter((name) => a[name] !== undefined);
+		const rightKeys = Object.keys(b).filter((name) => b[name] !== undefined);
+		if (leftKeys.length !== rightKeys.length) return false;
+		for (const name of leftKeys) {
+			if (b[name] === undefined || !canonicalEqual(a[name], b[name])) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+const equal = canonicalEqual;
 
 function hasEqualConcurrentPantryQuantityEdit(
 	base: unknown,

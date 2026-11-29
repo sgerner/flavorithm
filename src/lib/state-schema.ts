@@ -79,9 +79,9 @@ export const preferencesSchema = z.object({
 			budgetTokens: z.number().int().min(0).max(32_768).optional()
 		})
 		.optional(),
+	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional(),
 	chatgptAccountId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional(),
-	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+	usePersonalAI: z.boolean().optional()
 });
 
 export const appStateSchema = z.object({

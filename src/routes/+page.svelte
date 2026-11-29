@@ -192,6 +192,7 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		entitledChatGPTAccountId,
+		mergeKitchenUndo,
 		reconcileChatGPTPreferences,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
@@ -1675,8 +1676,7 @@
 		const parsed = parseIngredientLines(boundedInput);
 		const rejectedInput = Math.max(0, segments.length - parsed.length);
 		commitInlineEdits();
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		const previousPantryState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const existingKeys = new Set(
 			kitchen.pantry
 				.filter((item) => !item.sample && !item.expires?.trim())
@@ -1721,8 +1721,7 @@
 		kitchen.shopping = updated.shopping;
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
+		const appliedPantryState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		pantryInput = '';
 		stagedScanFile = null;
 		modal = '';
@@ -1736,12 +1735,10 @@
 		notify(
 			`${acceptedCount} ingredient${acceptedCount === 1 ? '' : 's'} added to your pantry${suffix}.`,
 			() => {
-				if (
-					JSON.stringify(kitchen.pantry) === appliedPantry &&
-					JSON.stringify(kitchen.shopping) === appliedShopping
-				) {
-					kitchen.pantry = previousPantry;
-					kitchen.shopping = previousShopping;
+				const reverted = mergeKitchenUndo(appliedPantryState, previousPantryState, kitchen);
+				if (reverted) {
+					kitchen.pantry = reverted.pantry;
+					kitchen.shopping = reverted.shopping;
 					if (
 						editingShoppingId &&
 						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
@@ -2663,9 +2660,11 @@
 			}
 		}
 		const appliedSnapshot = JSON.stringify(kitchen);
+		const appliedState = JSON.parse(appliedSnapshot) as AppState;
 		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				kitchen = previousKitchen;
+			const reverted = mergeKitchenUndo(appliedState, previousKitchen, kitchen);
+			if (reverted) {
+				kitchen = reverted;
 				pruneEditingShoppingState();
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
