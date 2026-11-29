@@ -341,3 +341,58 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.match(deletePreview, new RegExp(recipe.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 	assert.doesNotMatch(deletePreview, /Kitchen update/);
 });
+
+test('recipe.delete joins shopping.delete targeting that recipe:<id> scope and applies cleanly in one card', () => {
+	const kitchen = createInitialState();
+	const recipe = kitchen.recipes[0]!;
+	const otherRecipe = kitchen.recipes[1]!;
+	kitchen.meals = [
+		{ id: 'meal-to-remove', date: '2026-10-24', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	kitchen.shopping = [
+		{
+			id: 'recipe-unchecked',
+			name: 'carrot',
+			quantity: 4,
+			unit: 'each',
+			checked: false,
+			sourceKey: `recipe:${recipe.id}`
+		},
+		{
+			id: 'recipe-checked',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'cup',
+			checked: true,
+			sourceKey: `recipe:${recipe.id}`
+		},
+		{
+			id: 'other-recipe-item',
+			name: 'lemon',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: `recipe:${otherRecipe.id}`
+		}
+	];
+	const input = [
+		{ type: 'recipe.delete', id: recipe.id },
+		{ type: 'meal.delete', id: 'meal-to-remove' },
+		{ type: 'shopping.delete', id: 'recipe-unchecked' },
+		{ type: 'shopping.delete', id: 'recipe-checked' },
+		{ type: 'shopping.delete', id: 'other-recipe-item' }
+	];
+	const actions = buildButlerActions(input, kitchen);
+	assert.equal(actions.length, 2);
+	assert.deepEqual(actions[0].commands, input.slice(0, 4));
+	assert.equal(actions[0].destructive, true);
+	assert.deepEqual(actions[1].commands, [input[4]]);
+
+	const applied = applyButlerCommands(kitchen, actions[0].commands).state;
+	assert.equal(
+		applied.recipes.some((item) => item.id === recipe.id),
+		false
+	);
+	assert.equal(applied.meals.length, 0);
+	assert.deepEqual(applied.shopping, [kitchen.shopping[2]]);
+});

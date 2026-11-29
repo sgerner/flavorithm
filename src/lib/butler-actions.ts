@@ -32,6 +32,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 	};
 	const mealCommands: { index: number; recipeId: string }[] = [];
 	const recipeChanges = new Map<string, number[]>();
+	const recipeDeletes = new Map<string, number[]>();
 	let planIndex: number | undefined;
 
 	commands.forEach((command, index) => {
@@ -46,6 +47,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			case 'recipe.delete':
 				share(index, `recipe:${command.id}`);
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
+				recipeDeletes.set(command.id, [...(recipeDeletes.get(command.id) ?? []), index]);
 				break;
 			case 'recipe.open':
 				share(index, `recipe:${command.id}`);
@@ -118,6 +120,20 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			for (const recipeIndex of recipeChanges.get(meal.recipeId) ?? []) join(index, recipeIndex);
 		}
 	}
+	const shoppingScopeById = new Map<string, string | undefined>(
+		kitchen.shopping.map((item) => [item.id, item.sourceKey])
+	);
+	for (const command of commands) {
+		if (command.type === 'shopping.upsert') {
+			shoppingScopeById.set(command.item.id, command.item.sourceKey);
+		}
+	}
+	commands.forEach((command, index) => {
+		if (command.type !== 'shopping.delete') return;
+		const recipeId = shoppingScopeById.get(command.id)?.match(/^recipe:(.+)$/)?.[1];
+		if (!recipeId) return;
+		for (const recipeIndex of recipeDeletes.get(recipeId) ?? []) join(index, recipeIndex);
+	});
 
 	const groups = new Map<number, { index: number; command: ButlerCommand }[]>();
 	commands.forEach((command, index) => {

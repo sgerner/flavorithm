@@ -132,7 +132,7 @@ test('butler chat preserves a valid command when an invalid sibling is dropped a
 	}
 });
 
-test('butler chat cascade-drops dependent commands while counting only per-command validation failures', async () => {
+test('butler chat cascade-drops dependent commands and counts every omitted action', async () => {
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
@@ -169,8 +169,8 @@ test('butler chat cascade-drops dependent commands while counting only per-comma
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.equal(cascaded.reply, 'I have added the garlic; the soup card needed another pass.');
 	assert.deepEqual(cascaded.commands, [validPantryCommand]);
-	// 1 invalid command (`recipe.upsert`) + 4 cascade-dropped dependents -> droppedCommands counts only the 1 validation failure
-	assert.equal(cascaded.droppedCommands, 1);
+	// 1 invalid command (`recipe.upsert`) + 4 cascade-dropped dependents -> droppedCommands counts all 5 omitted commands
+	assert.equal(cascaded.droppedCommands, 5);
 	const applied = applyButlerCommands(kitchen, cascaded.commands);
 	assert.ok(applied.state.pantry.some((item) => item.id === 'garlic-1'));
 
@@ -194,7 +194,165 @@ test('butler chat cascade-drops dependent commands while counting only per-comma
 		})
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.deepEqual(multiInvalidCascaded.commands, [validPantryCommand]);
-	assert.equal(multiInvalidCascaded.droppedCommands, 2);
+	assert.equal(multiInvalidCascaded.droppedCommands, 4);
+});
+
+test('context-aware isolation preserves valid siblings for existing kitchen entities and drops uncoupled pantry completions and shopping refreshes', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const savedRecipe = kitchen.recipes[0]!;
+	const existingMeal = kitchen.meals[0]!;
+	const existingPantry = kitchen.pantry[0]!;
+	kitchen.shopping = [
+		{
+			id: 'shop-1',
+			name: 'Milk',
+			quantity: 1,
+			unit: 'L',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		}
+	];
+	const existingShopping = kitchen.shopping[0]!;
+	const contextRequest = {
+		...request,
+		context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+	};
+
+	// 1. Existing recipe, meal, pantry, and shopping IDs survive failed sibling upserts
+	const validDinner = {
+		type: 'meal.upsert',
+		meal: {
+			id: 'friday-supper',
+			date: '2026-10-24',
+			slot: 'Dinner',
+			recipeId: savedRecipe.id,
+			servings: 4
+		}
+	};
+	const openSaved = { type: 'recipe.open', id: savedRecipe.id, mode: 'detail' };
+	const completeExistingMeal = {
+		type: 'meal.complete',
+		id: existingMeal.id,
+		deductPantry: false,
+		leftoverServings: 1
+	};
+	const deleteExistingPantry = { type: 'pantry.delete', id: existingPantry.id };
+	const deleteExistingShopping = { type: 'shopping.delete', id: existingShopping.id };
+	const refreshWeek = { type: 'shopping.generate', weekStart: '2026-10-19' };
+
+	const preservedSiblings = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Scheduled your saved dish and refreshed weekly groceries.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: { id: savedRecipe.id, title: savedRecipe.title, servings: 0 }
+				},
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: existingMeal.id,
+						date: '2026-02-31',
+						slot: 'Dinner',
+						recipeId: savedRecipe.id,
+						servings: 2
+					}
+				},
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: existingPantry.id,
+						name: existingPantry.name,
+						quantity: -2,
+						unit: 'g',
+						category: 'Pantry'
+					}
+				},
+				{
+					type: 'shopping.upsert',
+					item: {
+						id: existingShopping.id,
+						name: existingShopping.name,
+						quantity: -1,
+						unit: 'L',
+						checked: false
+					}
+				},
+				validDinner,
+				openSaved,
+				completeExistingMeal,
+				deleteExistingPantry,
+				deleteExistingShopping,
+				refreshWeek
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(preservedSiblings.commands, [
+		validDinner,
+		openSaved,
+		completeExistingMeal,
+		deleteExistingPantry,
+		deleteExistingShopping,
+		refreshWeek
+	]);
+	assert.equal(preservedSiblings.droppedCommands, 4);
+	assert.doesNotThrow(() => applyButlerCommands(kitchen, preservedSiblings.commands));
+
+	// 2. Dropping any pantry mutation also drops meal.complete(deductPantry: true) and uncoupled shopping.generate
+	const pantryCoupledDrop = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Tried to log produce, finish dinner, and refresh shopping.',
+			commands: [
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'bad-spinach',
+						name: 'Spinach',
+						quantity: 2,
+						unit: 'bunch',
+						category: 'Produce',
+						expires: 'tomorrow'
+					}
+				},
+				{ type: 'meal.complete', id: existingMeal.id, deductPantry: true },
+				{ type: 'shopping.generate', weekStart: '2026-10-19' }
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(pantryCoupledDrop.commands, []);
+	assert.equal(pantryCoupledDrop.droppedCommands, 3);
+
+	// 3. Failed plan mutation drops shopping.generate even if an unrelated pantry/preference change survives
+	const validGarlic = {
+		type: 'pantry.upsert',
+		item: { id: 'garlic-fresh', name: 'Garlic', quantity: 6, unit: 'cloves', category: 'Produce' }
+	};
+	const uncoupledShoppingDrop = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Tried to schedule dinner and refresh the week.',
+			commands: [
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: 'bad-plan',
+						date: '2026-02-31',
+						slot: 'Dinner',
+						recipeId: savedRecipe.id,
+						servings: 2
+					}
+				},
+				validGarlic,
+				{ type: 'shopping.generate', weekStart: '2026-10-19' }
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(uncoupledShoppingDrop.commands, [validGarlic]);
+	assert.equal(uncoupledShoppingDrop.droppedCommands, 2);
 });
 
 test('butler chat requires bounded conversation and kitchen context before inference', async () => {

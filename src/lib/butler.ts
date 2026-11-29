@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import {
 	activeWeeklyScopes,
 	completeMeal,
@@ -247,8 +248,8 @@ type PantryMutation =
 			kind: 'upsert';
 			beforeCurrent?: AppState['pantry'][number];
 			beforeStep?: AppState['pantry'][number];
+			beforeDeduction?: AppState['pantry'][number];
 			after: AppState['pantry'][number];
-			afterDeduction: boolean;
 	  }
 	| {
 			kind: 'delete';
@@ -258,13 +259,28 @@ type PantryMutation =
 
 function reducesIngredientStock(
 	before: AppState['pantry'][number] | undefined,
-	after: AppState['pantry'][number]
+	after: AppState['pantry'][number],
+	now: Date
 ): boolean {
-	if (!before || !(before.quantity > 0)) return false;
+	if (!before || !(before.quantity > 0) || !isUsablePantryExpiry(before.expires, now)) return false;
+	if (!isUsablePantryExpiry(after.expires, now)) return true;
 	if (normalizeName(after.name) !== normalizeName(before.name)) return true;
 	const nextInBeforeUnit = convertCompatibleQuantity(after.quantity, after.unit, before.unit);
 	if (nextInBeforeUnit === undefined) return true;
 	return nextInBeforeUnit + 1e-9 < before.quantity;
+}
+
+function increasesUsableStock(
+	before: AppState['pantry'][number],
+	after: AppState['pantry'][number],
+	now: Date
+): boolean {
+	if (!isUsablePantryExpiry(after.expires, now) || !(after.quantity > 0)) return false;
+	if (!isUsablePantryExpiry(before.expires, now) || !(before.quantity > 0)) return true;
+	if (normalizeName(after.name) !== normalizeName(before.name)) return false;
+	const nextInBeforeUnit = convertCompatibleQuantity(after.quantity, after.unit, before.unit);
+	if (nextInBeforeUnit === undefined) return false;
+	return nextInBeforeUnit > before.quantity + 1e-9;
 }
 
 /** Validate and apply a complete proposal without mutating the caller's kitchen. */
@@ -283,7 +299,9 @@ export function applyButlerCommands(
 	let pantryChanged = false;
 	const pantryMutations: PantryMutation[] = [];
 	const deductedIngredientNames = new Set<string>();
-	const deductedPantryIds = new Set<string>();
+	const deductedBaselineById = new Map<string, AppState['pantry'][number]>();
+	const retiredMealIds = new Set<string>();
+	const retiredShoppingIds = new Set<string>();
 
 	const recordShoppingScopes = (nextState: AppState) => {
 		for (const week of activeWeeklyScopes(nextState.shopping)) touchedWeeks.add(week);
@@ -298,6 +316,8 @@ export function applyButlerCommands(
 	recordShoppingScopes(state);
 
 	for (const command of commands) {
+		const prevMealIds = state.meals.map((item) => item.id);
+		const prevShoppingIds = state.shopping.map((item) => item.id);
 		switch (command.type) {
 			case 'recipe.upsert': {
 				for (const meal of state.meals) {
@@ -330,8 +350,8 @@ export function applyButlerCommands(
 					kind: 'upsert',
 					beforeCurrent: current.pantry.find((item) => item.id === promoted.id),
 					beforeStep: previous,
-					after: promoted,
-					afterDeduction: deductedPantryIds.has(promoted.id)
+					beforeDeduction: deductedBaselineById.get(promoted.id),
+					after: promoted
 				});
 				const nextPantry = upsert(state.pantry, promoted);
 				const nextShopping = added
@@ -364,7 +384,10 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'meal.delete': {
-				requireId(state.meals, command.id);
+				if (!state.meals.some((item) => item.id === command.id)) {
+					if (retiredMealIds.has(command.id)) break;
+					requireId(state.meals, command.id);
+				}
 				const removed = state.meals.find((item) => item.id === command.id);
 				if (removed) touchedWeeks.add(weekStartForDate(removed.date));
 				state = deleteMeal(state, command.id, safeNow);
@@ -401,7 +424,9 @@ export function applyButlerCommands(
 				if (state.pantry !== beforePantry) {
 					for (const item of state.pantry) {
 						const prev = beforePantry.find((entry) => entry.id === item.id);
-						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
+						if (prev && item.quantity < prev.quantity && !deductedBaselineById.has(item.id)) {
+							deductedBaselineById.set(item.id, prev);
+						}
 					}
 				}
 				recordShoppingScopes(state);
@@ -412,7 +437,10 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				break;
 			case 'shopping.delete': {
-				requireId(state.shopping, command.id);
+				if (!state.shopping.some((item) => item.id === command.id)) {
+					if (retiredShoppingIds.has(command.id)) break;
+					requireId(state.shopping, command.id);
+				}
 				const removed = state.shopping.find((item) => item.id === command.id);
 				const week = removed?.checked
 					? removed.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1]
@@ -430,9 +458,38 @@ export function applyButlerCommands(
 				state = refreshWeekShopping(state, startKey, safeNow);
 				break;
 			}
-			case 'preferences.update':
-				state = { ...state, preferences: { ...state.preferences, ...command.preferences } };
+			case 'preferences.update': {
+				const { ratings: incomingRatings, ...otherPreferences } = command.preferences;
+				let nextRatings = state.preferences.ratings ? { ...state.preferences.ratings } : undefined;
+				let nextRecipes = state.recipes;
+				if (incomingRatings !== undefined) {
+					nextRatings = { ...(nextRatings ?? {}) };
+					const recipesById = new Map(state.recipes.map((item) => [item.id, { ...item }] as const));
+					let recipesTouched = false;
+					for (const [recipeId, score] of Object.entries(incomingRatings)) {
+						const targetRecipe = recipesById.get(recipeId);
+						if (targetRecipe) {
+							nextRatings = applyRecipeRating(targetRecipe, nextRatings, score);
+							recipesTouched = true;
+						} else if (score !== undefined) {
+							nextRatings = { ...(nextRatings ?? {}), [recipeId]: score };
+						}
+					}
+					if (recipesTouched) {
+						nextRecipes = state.recipes.map((item) => recipesById.get(item.id) ?? item);
+					}
+				}
+				state = {
+					...state,
+					recipes: nextRecipes,
+					preferences: {
+						...state.preferences,
+						...otherPreferences,
+						...(nextRatings !== undefined ? { ratings: nextRatings } : {})
+					}
+				};
 				break;
+			}
 			case 'recipe.open':
 				requireId(state.recipes, command.id);
 				effects.push(command);
@@ -442,15 +499,27 @@ export function applyButlerCommands(
 				effects.push(command);
 				break;
 		}
+		const nextMealIds = new Set(state.meals.map((item) => item.id));
+		for (const mealId of prevMealIds) {
+			if (!nextMealIds.has(mealId)) retiredMealIds.add(mealId);
+		}
+		const nextShoppingIds = new Set(state.shopping.map((item) => item.id));
+		for (const shoppingId of prevShoppingIds) {
+			if (!nextShoppingIds.has(shoppingId)) retiredShoppingIds.add(shoppingId);
+		}
 	}
 	if (deductedIngredientNames.size > 0) {
 		for (const mutation of pantryMutations) {
 			if (mutation.kind === 'delete') {
-				const existing = mutation.beforeCurrent ?? mutation.beforeStep;
+				const candidates = [mutation.beforeCurrent, mutation.beforeStep];
 				if (
-					existing &&
-					existing.quantity > 0 &&
-					deductedIngredientNames.has(normalizeName(existing.name))
+					candidates.some(
+						(existing) =>
+							existing &&
+							existing.quantity > 0 &&
+							isUsablePantryExpiry(existing.expires, safeNow) &&
+							deductedIngredientNames.has(normalizeName(existing.name))
+					)
 				) {
 					throw new Error(
 						'Meal completion already deducts recipe ingredients from the pantry. Remove duplicate pantry reductions and try again.'
@@ -465,9 +534,10 @@ export function applyButlerCommands(
 					deductedIngredientNames.has(normalizeName(mutation.after.name));
 				if (
 					matchesRecipe &&
-					(mutation.afterDeduction ||
-						reducesIngredientStock(mutation.beforeCurrent, mutation.after) ||
-						reducesIngredientStock(mutation.beforeStep, mutation.after))
+					((mutation.beforeDeduction !== undefined &&
+						!increasesUsableStock(mutation.beforeDeduction, mutation.after, safeNow)) ||
+						reducesIngredientStock(mutation.beforeCurrent, mutation.after, safeNow) ||
+						reducesIngredientStock(mutation.beforeStep, mutation.after, safeNow))
 				) {
 					throw new Error(
 						'Meal completion already deducts recipe ingredients from the pantry. Remove duplicate pantry reductions and try again.'

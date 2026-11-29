@@ -10,6 +10,7 @@ import {
 	type UnitInfo
 } from './domain.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
@@ -997,9 +998,22 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
 	const updated = promoteSampleBookmark(cloneRecipe(recipe));
-	if (previous?.provenance === 'manual') updated.provenance = 'manual';
-	else if (updated.provenance === undefined && previous?.provenance) {
+	if (previous?.provenance === 'manual' || previous?.provenance === 'web-import') {
 		updated.provenance = previous.provenance;
+	} else if (updated.provenance === undefined && previous?.provenance) {
+		updated.provenance = previous.provenance;
+	}
+	if (updated.source === undefined && previous?.source !== undefined) {
+		updated.source = previous.source;
+	} else if (updated.source === '' && previous?.source) {
+		updated.source = previous.source;
+	}
+	if (updated.importNotes === undefined && previous?.importNotes !== undefined) {
+		updated.importNotes = [...previous.importNotes];
+	}
+	const existingRating = previous?.rating ?? state.preferences.ratings?.[updated.id];
+	if (updated.rating === undefined && existingRating !== undefined) {
+		updated.rating = existingRating;
 	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
@@ -1022,10 +1036,7 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 		updated.rating !== undefined
 			? {
 					...state.preferences,
-					ratings: {
-						...state.preferences.ratings,
-						[updated.id]: updated.rating
-					}
+					ratings: applyRecipeRating(updated, state.preferences.ratings, updated.rating)
 				}
 			: state.preferences;
 

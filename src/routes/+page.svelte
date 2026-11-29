@@ -2594,10 +2594,11 @@
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
 		const snapshot = JSON.stringify(kitchen);
-		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
+		const { diet, allergies, maxTime, complexity, cuisines, theme, dark, ratings } =
+			kitchen.preferences;
 		const context = JSON.stringify({
 			...JSON.parse(snapshot),
-			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark },
+			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark, ratings },
 			today: dateKey(new Date()),
 			availableThemes: themes,
 			recipeDrafts,

@@ -420,6 +420,7 @@ function injectContinuationHook(svelteSource: string): string {
 		closeDialog,
 		generate,
 		askButler,
+		applyButler,
 		captureImport,
 		refreshNutrition,
 		scan,
@@ -497,6 +498,7 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
 	captureImport: (
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
@@ -1335,6 +1337,107 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('askButler sends preferences.ratings inside kitchen chat context', async () => {
+	let capturedPayload: Record<string, unknown> | undefined;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				capturedPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+				return new Response(
+					JSON.stringify({ reply: 'Noted your five-star favourite.', commands: [] }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('lemon-pasta', 'Lemon Pasta');
+		recipe.image = 'https://example.com/lemon-pasta.jpg';
+		recipe.rating = 5;
+		recipe.provenance = 'web-import';
+		recipe.source = 'https://example.com/lemon-pasta';
+		recipe.importNotes = ['Normalized lemon zest unit.'];
+		const sideSoup = makeRecipe('herb-soup', 'Herb Soup');
+		sideSoup.rating = 4;
+		api.user = { ...userA };
+		api.kitchen.recipes = [recipe, sideSoup];
+		api.kitchen.meals = [
+			{ id: 'soup-night', date: '2026-10-25', slot: 'Dinner', recipeId: 'herb-soup', servings: 2 }
+		];
+		api.kitchen.shopping = [
+			{
+				id: 'soup-broth',
+				name: 'broth',
+				quantity: 2,
+				unit: 'cups',
+				checked: false,
+				sourceKey: 'recipe:herb-soup'
+			}
+		];
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.kitchen.preferences.ratings = { 'lemon-pasta': 5, 'herb-soup': 4 };
+		api.apiKey = 'sk-test-key';
+
+		const result = await api.askButler('What dishes have I rated highest?', []);
+		assert.deepEqual(result, { reply: 'Noted your five-star favourite.', commands: [] });
+		assert.ok(capturedPayload);
+		const parsedContext = JSON.parse(String(capturedPayload.context)) as {
+			preferences?: { ratings?: Record<string, number> };
+		};
+		assert.deepEqual(parsedContext.preferences?.ratings, { 'lemon-pasta': 5, 'herb-soup': 4 });
+
+		const snapshot = JSON.stringify(api.kitchen);
+		const {
+			rating: _r,
+			source: _s,
+			importNotes: _n,
+			...scaledPasta
+		} = {
+			...recipe,
+			servings: 6,
+			provenance: 'ai-generated' as const
+		};
+		const nextSnapshot = api.applyButler(
+			[
+				{ type: 'recipe.upsert', recipe: scaledPasta },
+				{ type: 'recipe.delete', id: 'herb-soup' },
+				{ type: 'meal.delete', id: 'soup-night' },
+				{ type: 'shopping.delete', id: 'soup-broth' }
+			],
+			snapshot
+		);
+		assert.equal(nextSnapshot, JSON.stringify(api.kitchen));
+		const updatedPasta = api.kitchen.recipes.find((item) => item.id === 'lemon-pasta')!;
+		assert.equal(updatedPasta.servings, 6);
+		assert.equal(updatedPasta.rating, 5);
+		assert.equal(updatedPasta.provenance, 'web-import');
+		assert.equal(updatedPasta.source, 'https://example.com/lemon-pasta');
+		assert.deepEqual(updatedPasta.importNotes, ['Normalized lemon zest unit.']);
+		assert.deepEqual(api.kitchen.preferences.ratings, { 'lemon-pasta': 5 });
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.throws(
+			() => api.applyButler([{ type: 'navigate', page: 'saved' }], snapshot),
+			/kitchen changed since this proposal/i
+		);
 	} finally {
 		harness.dispose();
 	}

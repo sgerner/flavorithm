@@ -427,7 +427,7 @@ export async function runAIRequest(
 		request.reasoning
 	);
 
-	return validateResult(request.action, modelResult);
+	return validateResult(request.action, modelResult, request.context);
 }
 
 async function validateProviderAndReasoning(
@@ -939,19 +939,62 @@ function rawStringId(value: unknown): string | undefined {
 	return trimmed.length > 0 && trimmed.length <= 100 ? trimmed : undefined;
 }
 
-function isolateButlerChatResult(value: unknown) {
+function parseButlerContext(context?: string) {
+	const recipes = new Set<string>();
+	const meals = new Set<string>();
+	const pantry = new Set<string>();
+	const shopping = new Set<string>();
+	const scheduledRecipeIds = new Set<string>();
+	if (!context) return { recipes, meals, pantry, shopping, scheduledRecipeIds };
+	try {
+		const parsed = JSON.parse(context);
+		if (parsed && typeof parsed === 'object') {
+			const record = parsed as Record<string, unknown>;
+			const collectIds = (items: unknown, target: Set<string>) => {
+				if (!Array.isArray(items)) return;
+				for (const entry of items) {
+					const id = rawStringId((entry as Record<string, unknown> | undefined)?.id);
+					if (id) target.add(id);
+				}
+			};
+			collectIds(record.recipes, recipes);
+			collectIds(record.meals, meals);
+			collectIds(record.pantry, pantry);
+			collectIds(record.shopping, shopping);
+			if (Array.isArray(record.meals)) {
+				for (const entry of record.meals) {
+					if (!entry || typeof entry !== 'object') continue;
+					const meal = entry as Record<string, unknown>;
+					const recipeId = rawStringId(meal.recipeId);
+					if (recipeId && !meal.completedAt) scheduledRecipeIds.add(recipeId);
+				}
+			}
+		}
+	} catch {
+		// Non-JSON context falls back to empty sets.
+	}
+	return { recipes, meals, pantry, shopping, scheduledRecipeIds };
+}
+
+function isNonKitchenCommandType(type: unknown): boolean {
+	return type === 'navigate' || type === 'recipe.open' || type === 'ui';
+}
+
+function isolateButlerChatResult(value: unknown, context?: string) {
 	const envelope = ButlerChatEnvelopeSchema.safeParse(value);
 	if (!envelope.success) throw invalidProviderResult();
+	const existing = parseButlerContext(context);
 	const parsedCommands: ButlerCommand[] = [];
-	const validRecipeIds = new Set<string>();
-	const validMealIds = new Set<string>();
-	const validPantryIds = new Set<string>();
-	const validShoppingIds = new Set<string>();
+	const validRecipeIds = new Set<string>(existing.recipes);
+	const validMealIds = new Set<string>(existing.meals);
+	const validPantryIds = new Set<string>(existing.pantry);
+	const validShoppingIds = new Set<string>(existing.shopping);
 	const droppedRecipeIds = new Set<string>();
 	const droppedMealIds = new Set<string>();
 	const droppedPantryIds = new Set<string>();
 	const droppedShoppingIds = new Set<string>();
-	let invalidCommands = 0;
+	let droppedPantryChange = false;
+	let droppedKitchenChange = false;
 
 	for (const rawCommand of envelope.data.commands) {
 		const parsed = ButlerCommandSchema.safeParse(rawCommand);
@@ -963,9 +1006,17 @@ function isolateButlerChatResult(value: unknown) {
 			else if (parsed.data.type === 'shopping.upsert') validShoppingIds.add(parsed.data.item.id);
 			continue;
 		}
-		invalidCommands += 1;
-		if (rawCommand && typeof rawCommand === 'object') {
-			const candidate = rawCommand as Record<string, any>;
+		const candidate =
+			rawCommand && typeof rawCommand === 'object'
+				? (rawCommand as Record<string, any>)
+				: undefined;
+		if (!isNonKitchenCommandType(candidate?.type)) {
+			droppedKitchenChange = true;
+		}
+		if (typeof candidate?.type === 'string' && candidate.type.startsWith('pantry.')) {
+			droppedPantryChange = true;
+		}
+		if (candidate) {
 			if (candidate.type === 'recipe.upsert') {
 				const id = rawStringId(candidate.recipe?.id);
 				if (id) droppedRecipeIds.add(id);
@@ -989,14 +1040,18 @@ function isolateButlerChatResult(value: unknown) {
 
 	const afterRecipeFilter = parsedCommands.filter((command) => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
-			validMealIds.delete(command.meal.id);
-			droppedMealIds.add(command.meal.id);
+			droppedKitchenChange = true;
+			if (!existing.meals.has(command.meal.id)) {
+				validMealIds.delete(command.meal.id);
+				droppedMealIds.add(command.meal.id);
+			}
 			return false;
 		}
 		if (
 			(command.type === 'recipe.open' || command.type === 'recipe.delete') &&
 			droppedRecipeIds.has(command.id)
 		) {
+			if (command.type === 'recipe.delete') droppedKitchenChange = true;
 			return false;
 		}
 		return true;
@@ -1005,19 +1060,50 @@ function isolateButlerChatResult(value: unknown) {
 		if (command.type === 'meal.upsert') droppedMealIds.delete(command.meal.id);
 	}
 
-	const commands = afterRecipeFilter.filter((command) => {
+	const afterDependencyFilter = afterRecipeFilter.filter((command) => {
 		if (
 			(command.type === 'meal.complete' || command.type === 'meal.delete') &&
 			droppedMealIds.has(command.id)
 		) {
+			droppedKitchenChange = true;
 			return false;
 		}
-		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) return false;
-		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) return false;
+		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) {
+			droppedPantryChange = true;
+			droppedKitchenChange = true;
+			return false;
+		}
+		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) {
+			droppedKitchenChange = true;
+			return false;
+		}
 		return true;
 	});
 
-	const droppedCommands = invalidCommands;
+	const afterPantryCoupling = droppedPantryChange
+		? afterDependencyFilter.filter((command) => {
+				if (command.type === 'meal.complete' && command.deductPantry) {
+					droppedKitchenChange = true;
+					return false;
+				}
+				return true;
+			})
+		: afterDependencyFilter;
+
+	const hasRemainingPlanMutation = afterPantryCoupling.some(
+		(command) =>
+			command.type === 'meal.upsert' ||
+			command.type === 'meal.delete' ||
+			command.type === 'meal.complete' ||
+			(command.type === 'recipe.upsert' && existing.scheduledRecipeIds.has(command.recipe.id)) ||
+			(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id))
+	);
+	const commands =
+		droppedKitchenChange && !hasRemainingPlanMutation
+			? afterPantryCoupling.filter((command) => command.type !== 'shopping.generate')
+			: afterPantryCoupling;
+
+	const droppedCommands = envelope.data.commands.length - commands.length;
 	return droppedCommands > 0
 		? { reply: envelope.data.reply, commands, droppedCommands }
 		: { reply: envelope.data.reply, commands };
@@ -1025,11 +1111,12 @@ function isolateButlerChatResult(value: unknown) {
 
 function validateResult(
 	action: Exclude<AIAction, 'search' | 'import' | 'capture'>,
-	value: unknown
+	value: unknown,
+	context?: string
 ) {
 	switch (action) {
 		case 'chat':
-			return isolateButlerChatResult(value);
+			return isolateButlerChatResult(value, context);
 		case 'generate': {
 			const result = GeneratedRecipesSchema.safeParse(value);
 			if (!result.success) throw invalidProviderResult();

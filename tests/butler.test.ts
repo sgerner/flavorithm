@@ -1256,3 +1256,228 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('batch cascades treat retired shopping and meal rows as deleted while rejecting unknown IDs', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+	const current = createInitialState();
+	const recipe = current.recipes[0]!;
+	current.pantry = [];
+	current.meals = [
+		{ id: 'dinner-1', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	current.shopping = [
+		{
+			id: 'checked-milk',
+			name: 'milk',
+			quantity: 1,
+			unit: 'l',
+			checked: true,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'recipe-carrot',
+			name: 'carrot',
+			quantity: 3,
+			unit: 'each',
+			checked: false,
+			sourceKey: `recipe:${recipe.id}`
+		}
+	];
+
+	// Purchase transfer: pantry.upsert retires checked-milk before shopping.delete runs
+	const transferred = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-milk', name: 'milk', quantity: 1, unit: 'l', category: 'Dairy' }
+			},
+			{ type: 'shopping.delete', id: 'checked-milk' }
+		],
+		now
+	).state;
+	assert.equal(transferred.pantry.find((item) => item.id === 'p-milk')?.quantity, 1);
+	assert.equal(
+		transferred.shopping.some((item) => item.id === 'checked-milk'),
+		false
+	);
+
+	// Recipe deletion: deleteRecipe removes dinner-1 and recipe-carrot before meal.delete and shopping.delete run
+	const cascadedDelete = applyButlerCommands(
+		current,
+		[
+			{ type: 'recipe.delete', id: recipe.id },
+			{ type: 'meal.delete', id: 'dinner-1' },
+			{ type: 'shopping.delete', id: 'recipe-carrot' }
+		],
+		now
+	).state;
+	assert.equal(
+		cascadedDelete.recipes.some((item) => item.id === recipe.id),
+		false
+	);
+	assert.equal(cascadedDelete.meals.length, 0);
+	assert.equal(
+		cascadedDelete.shopping.some((item) => item.id === 'recipe-carrot'),
+		false
+	);
+
+	// Unknown IDs that were never present still fail atomically
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					{ type: 'recipe.delete', id: recipe.id },
+					{ type: 'meal.delete', id: 'never-existed' }
+				],
+				now
+			),
+		/no longer exists/
+	);
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					{
+						type: 'pantry.upsert',
+						item: { id: 'p-milk', name: 'milk', quantity: 1, unit: 'l', category: 'Dairy' }
+					},
+					{ type: 'shopping.delete', id: 'never-existed' }
+				],
+				now
+			),
+		/no longer exists/
+	);
+});
+
+test('meal.complete guards allow expired lot deletions and post-deduction restocks above initial stock while rejecting stale echoes', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const recipe = structuredClone(current.recipes[0]!);
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'garlic', quantity: 3, unit: 'cloves' }];
+	current.recipes = [recipe];
+	current.pantry = [
+		{
+			id: 'expired-garlic',
+			name: 'garlic',
+			quantity: 5,
+			unit: 'cloves',
+			category: 'Produce',
+			expires: '2026-10-01'
+		},
+		{
+			id: 'fresh-garlic',
+			name: 'garlic',
+			quantity: 8,
+			unit: 'cloves',
+			category: 'Produce',
+			expires: '2026-11-05'
+		}
+	];
+	current.meals = [
+		{ id: 'tonight', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+
+	// Deleting an expired lot and restocking the deducted lot above initial stock (8 -> 5 -> 12) succeeds
+	const cleanedAndRestocked = applyButlerCommands(
+		current,
+		[
+			{ type: 'pantry.delete', id: 'expired-garlic' },
+			{ type: 'meal.complete', id: 'tonight', deductPantry: true },
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'fresh-garlic',
+					name: 'garlic',
+					quantity: 12,
+					unit: 'cloves',
+					category: 'Produce',
+					expires: '2026-11-05'
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		cleanedAndRestocked.pantry.some((item) => item.id === 'expired-garlic'),
+		false
+	);
+	assert.equal(cleanedAndRestocked.pantry.find((item) => item.id === 'fresh-garlic')?.quantity, 12);
+	assert.ok(cleanedAndRestocked.meals[0]?.completedAt);
+
+	// Stale echo equal to initial lot quantity (8) after deduction is rejected
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					{ type: 'meal.complete', id: 'tonight', deductPantry: true },
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'fresh-garlic',
+							name: 'garlic',
+							quantity: 8,
+							unit: 'cloves',
+							category: 'Produce',
+							expires: '2026-11-05'
+						}
+					}
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
+});
+
+test('recipe.upsert preserves omitted rating, source, importNotes, and web-import provenance, and preferences.update merges ratings cleanly', () => {
+	const current = createInitialState();
+	const imported = {
+		...structuredClone(current.recipes[0]!),
+		id: 'imported-pasta',
+		title: 'Imported Lemon Pasta',
+		source: 'https://example.com/lemon-pasta',
+		provenance: 'web-import' as const,
+		importNotes: ['Defaulted cooking time to 20 minutes.'],
+		rating: 5,
+		saved: true
+	};
+	const secondRecipe = {
+		...structuredClone(current.recipes[1]!),
+		id: 'herb-soup',
+		rating: 4,
+		saved: true
+	};
+	current.recipes = [imported, secondRecipe];
+	current.preferences.ratings = { 'imported-pasta': 5, 'herb-soup': 4 };
+
+	const {
+		rating: _omittedRating,
+		source: _omittedSource,
+		importNotes: _omittedNotes,
+		...scaledPayload
+	} = {
+		...imported,
+		servings: 6,
+		provenance: 'ai-generated' as const
+	};
+	const afterScaleAndRate = applyButlerCommands(current, [
+		{ type: 'recipe.upsert', recipe: scaledPayload },
+		{ type: 'preferences.update', preferences: { ratings: { 'herb-soup': 3 } } }
+	]).state;
+
+	const updatedImported = afterScaleAndRate.recipes.find((item) => item.id === 'imported-pasta')!;
+	assert.equal(updatedImported.servings, 6);
+	assert.equal(updatedImported.provenance, 'web-import');
+	assert.equal(updatedImported.source, 'https://example.com/lemon-pasta');
+	assert.deepEqual(updatedImported.importNotes, ['Defaulted cooking time to 20 minutes.']);
+	assert.equal(updatedImported.rating, 5);
+	assert.equal(afterScaleAndRate.recipes.find((item) => item.id === 'herb-soup')?.rating, 3);
+	assert.deepEqual(afterScaleAndRate.preferences.ratings, {
+		'imported-pasta': 5,
+		'herb-soup': 3
+	});
+});
