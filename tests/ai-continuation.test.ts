@@ -1234,3 +1234,98 @@ test('clearVoiceSession, discardVoiceRecording, runIdentityResetWorkflow, and ru
 	assert.equal(defaultPrevented, true);
 	assert.equal(editingShopping, false);
 });
+
+test('runScanPantryPhotoWorkflow gates text-only models via ensureVisionSupport and records scan continuation', async () => {
+	const file = new File([new Uint8Array([1, 2, 3])], 'fridge.jpg', { type: 'image/jpeg' });
+	let modal = 'pantry';
+	let staged: File | null = null;
+	let openedSettings = false;
+	let recorded: PendingAIContinuation | null = null;
+	let notice = '';
+	let preparedCount = 0;
+
+	await runScanPantryPhotoWorkflow({
+		file,
+		fromContinuation: false,
+		isBusy: () => false,
+		getModal: () => modal,
+		setModal: (next) => {
+			modal = next;
+		},
+		getPage: () => 'discover',
+		hasOverlay: () => false,
+		getStagedScanFile: () => staged,
+		setStagedScanFile: (next) => {
+			staged = next;
+		},
+		needAI: async () => true,
+		ensureVisionSupport: async () => 'unsupported',
+		onVisionUnsupported: () => {
+			openedSettings = true;
+			modal = 'settings';
+		},
+		recordContinuation: (continuation) => {
+			recorded = continuation;
+			return true;
+		},
+		nextGeneration: () => 1,
+		getGeneration: () => 1,
+		setController: () => {},
+		setScanBusy: () => {},
+		getOwnerKey: () => 'user-a:house-a',
+		preparePhoto: async () => {
+			preparedCount += 1;
+			return 'data:image/jpeg;base64,AAA';
+		},
+		requestVision: async () => ({ ingredients: [] }),
+		formatUnitDisplay: (unit) => unit,
+		getPantryInput: () => '',
+		setPantryInput: () => {},
+		clearImageInput: () => {},
+		notify: (message) => {
+			notice = message;
+		}
+	});
+
+	assert.equal(openedSettings, true);
+	assert.equal(modal, 'settings');
+	assert.equal(staged, file);
+	assert.deepEqual(recorded, { kind: 'scan', returnToPantryModal: true });
+	assert.match(notice, /accepts text only and cannot scan photos/i);
+	assert.equal(preparedCount, 0);
+});
+
+test('RecipeDiscoveryModals renders omittedModel guidance, 2000-char bounds, and busy Cancel actions', () => {
+	const generateView = renderComponent('#lib/components/RecipeDiscoveryModals.svelte', {
+		modal: 'generate',
+		prompt: 'spicy noodles',
+		preferences: structuredClone(defaultPreferences),
+		omittedModel: 'gpt-legacy-retired',
+		busy: true
+	});
+	const generatePrompt = queryAll(generateView.document, '#generate-prompt')[0];
+	assert.ok(generatePrompt);
+	assert.equal(generatePrompt.getAttribute('maxlength'), '2000');
+	assert.match(
+		generatePrompt.getAttribute('aria-describedby') ?? '',
+		/generate-omitted-model-help/
+	);
+	assert.match(generateView.html, /gpt-legacy-retired/);
+	assert.ok(
+		queryAll(generateView.document, 'button').some((btn) => btn.textContent?.trim() === 'Cancel')
+	);
+
+	const searchView = renderComponent('#lib/components/RecipeDiscoveryModals.svelte', {
+		modal: 'search',
+		prompt: 'pasta',
+		preferences: structuredClone(defaultPreferences),
+		recipeSearchAvailable: true,
+		busy: true
+	});
+	const searchInput = queryAll(searchView.document, '#search-query')[0];
+	assert.ok(searchInput);
+	assert.equal(searchInput.getAttribute('maxlength'), '2000');
+	assert.ok(
+		queryAll(searchView.document, 'button').some((btn) => btn.textContent?.trim() === 'Cancel')
+	);
+});

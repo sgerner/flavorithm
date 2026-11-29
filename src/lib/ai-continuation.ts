@@ -319,6 +319,8 @@ export type ScanPantryPhotoWorkflowOptions = {
 	getStagedScanFile: () => File | null;
 	setStagedScanFile: (file: File | null) => void;
 	needAI: () => Promise<boolean>;
+	ensureVisionSupport?: () => Promise<'ready' | 'busy' | 'unsupported'>;
+	onVisionUnsupported?: () => Promise<void> | void;
 	recordContinuation: (continuation: PendingAIContinuation) => boolean;
 	nextGeneration: () => number;
 	getGeneration: () => number;
@@ -350,6 +352,21 @@ export async function runScanPantryPhotoWorkflow(
 			options.setModal('pantry');
 		}
 		return;
+	}
+	if (options.ensureVisionSupport) {
+		const visionStatus = await options.ensureVisionSupport();
+		if (visionStatus === 'busy' || options.isBusy()) return;
+		if (visionStatus === 'unsupported') {
+			await options.onVisionUnsupported?.();
+			options.recordContinuation({
+				kind: 'scan',
+				returnToPantryModal: startedInPantryModal || Boolean(options.fromContinuation)
+			});
+			options.notify(
+				'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
+			);
+			return;
+		}
 	}
 	const generation = options.nextGeneration();
 	const currentController = new AbortController();

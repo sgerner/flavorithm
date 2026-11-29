@@ -11,11 +11,13 @@
 		recipes?: readonly Recipe[];
 		recipeSearchAvailable?: boolean;
 		searchResults?: ReadonlyArray<{ title: string; url: string; description: string }>;
+		omittedModel?: string;
 		error?: string;
 		busy?: boolean;
 		formEl?: HTMLFormElement | undefined;
 		onGenerate?: (event: SubmitEvent) => void;
 		onSearch?: (event: SubmitEvent) => void;
+		onCancel?: (message: string) => void;
 		onOpenImport?: () => void;
 		onImportUrl?: (url: string) => void;
 		onOpenOnboarding?: () => void;
@@ -28,11 +30,13 @@
 		recipes = [],
 		recipeSearchAvailable = false,
 		searchResults = [],
+		omittedModel = '',
 		error = '',
 		busy = false,
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
 		onGenerate = (event: SubmitEvent) => event.preventDefault(),
 		onSearch = (event: SubmitEvent) => event.preventDefault(),
+		onCancel = () => {},
 		onOpenImport = () => {},
 		onImportUrl = () => {},
 		onOpenOnboarding = () => {}
@@ -46,12 +50,14 @@
 		<FormField
 			id="generate-prompt"
 			label="What are you in the mood for?"
+			helpIds={[omittedModel ? 'generate-omitted-model-help' : undefined]}
 			errorId={error ? 'generate-form-error' : undefined}
 			invalid={Boolean(error)}
 		>
 			{#snippet children(field)}
 				<textarea
 					rows="3"
+					maxlength="2000"
 					bind:value={prompt}
 					placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 					{...field}></textarea>
@@ -93,11 +99,23 @@
 				/>
 			{/snippet}
 		</FormField>
+		{#if omittedModel}<p class="field-help" id="generate-omitted-model-help" role="status">
+				Model “{omittedModel}” is not in the loaded catalog. Choose an available model in Settings
+				if generation fails.
+			</p>{/if}
 		{#if error}<p class="error" id="generate-form-error" role="alert">
 				{error}
-			</p>{/if}<button type="submit" class="primary full" disabled={busy}
-			><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
-		>
+			</p>{/if}
+		<div class="dialog-actions">
+			{#if busy}<button
+					class="secondary"
+					type="button"
+					onclick={() => onCancel('Request cancelled. Your prompt is still here.')}>Cancel</button
+				>{/if}
+			<button type="submit" class="primary full" disabled={busy}
+				><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
+			>
+		</div>
 	</form>
 {:else if modal === 'taste'}<span class="dialog-spark">✷</span>
 	<h2>Recipe preferences</h2>
@@ -125,12 +143,25 @@
 			invalid={Boolean(error)}
 		>
 			{#snippet children(field)}
-				<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+				<input
+					bind:value={prompt}
+					maxlength="2000"
+					placeholder="Lemony weeknight pasta…"
+					{...field}
+				/>
 			{/snippet}
 		</FormField>
-		<button type="submit" class="primary full" disabled={busy || !recipeSearchAvailable}
-			><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
-		>{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
+		<div class="dialog-actions">
+			{#if busy}<button
+					class="secondary"
+					type="button"
+					onclick={() => onCancel('Search cancelled. Your query is still here.')}>Cancel</button
+				>{/if}
+			<button type="submit" class="primary full" disabled={busy || !recipeSearchAvailable}
+				><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
+			>
+		</div>
+		{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 	</form>
 	<button type="button" class="secondary full" onclick={onOpenImport}
 		><Plus size={17} />Import text, a link, or a photo</button
