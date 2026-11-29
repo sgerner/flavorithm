@@ -763,3 +763,60 @@ test('/api/ai consumes quota once before token refresh/catalog fetches, maps pro
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
 });
+
+test('capture with url + pasted text preserves pre-quota SSRF URL validation and 499 cancellation safeguards', async () => {
+	const user = await backend.registerUser(
+		'Capture Safeguard Chef',
+		'capture-safeguard-ai@example.com',
+		'a secure capture safeguard password'
+	);
+	let upstreamCalls = 0;
+
+	// 35 invalid/private URL capture requests with fallback text must all return 400 without consuming the 30/hr ai-user quota.
+	for (let i = 0; i < 35; i += 1) {
+		const badUrlRes = await aiRoute.POST(
+			makeAIEvent(
+				user.user,
+				{
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'sk-test',
+					url: 'https://127.0.0.1/private-recipe',
+					prompt: '2 cups flour\n1 tsp salt\nBake until golden.'
+				},
+				async () => {
+					upstreamCalls += 1;
+					return new Response();
+				}
+			) as never
+		);
+		assert.equal(badUrlRes.status, 400);
+	}
+	assert.equal(upstreamCalls, 0);
+
+	// Aborted capture with valid URL + pasted text returns 499 request_cancelled without calling upstream AI.
+	const abortController = new AbortController();
+	abortController.abort();
+	const cancelledRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'sk-test',
+				url: 'https://www.seriouseats.com/classic-pancakes',
+				prompt: '2 cups flour\n1 tsp salt\nCook on griddle.'
+			},
+			async () => {
+				upstreamCalls += 1;
+				return new Response();
+			},
+			{ signal: abortController.signal }
+		) as never
+	);
+	assert.equal(cancelledRes.status, 499);
+	assert.equal(((await cancelledRes.json()) as { code?: string }).code, 'request_cancelled');
+	assert.equal(upstreamCalls, 0);
+});

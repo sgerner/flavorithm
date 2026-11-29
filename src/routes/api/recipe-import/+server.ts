@@ -1,15 +1,17 @@
 import { z } from 'zod';
 import type { RequestEvent } from './$types';
+import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import {
 	AIRequestError,
 	importRecipeFromUrl,
+	validateAIRequest,
 	type RecipeUrlImportFallback,
 	type SecureRecipePageFetcher
 } from '#lib/server/ai.ts';
-import { ChatGPTInferenceError } from '#lib/server/chatgpt-inference.ts';
-import { getChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
+import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { ApiError, assertSameOrigin, clientAddress, consumeRateLimit } from '#lib/server/db.ts';
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
+import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 
 const MAX_IMPORT_REQUEST_BYTES = 64_000;
 
@@ -39,22 +41,39 @@ export type RecipeImportRouteOptions = {
 	pageFetcher?: SecureRecipePageFetcher;
 };
 
+function withNoStore(response: Response): Response {
+	if (!response.headers.has('cache-control')) {
+		response.headers.set('cache-control', 'no-store');
+	}
+	return response;
+}
+
 export const POST = async (event: RequestEvent, options: RecipeImportRouteOptions = {}) => {
+	let user: NonNullable<typeof event.locals.user> | null = null;
+	let usingHostAI = false;
+	let hostTarget: { userId: string; accountId: string } | null = null;
+	let personalAccountId = '';
+	let isChatGPTProvider = false;
 	try {
 		assertSameOrigin(event.request);
 		if (event.request.headers.get('sec-fetch-site') === 'cross-site') {
 			throw new ApiError(403, 'Cross-origin request rejected');
 		}
 
-		const user = event.locals.user;
+		user = event.locals.user;
 		if (!user) {
-			throw new ApiError(401, 'Authentication required');
+			return withNoStore(sessionExpiredResponse());
+		}
+		const currentUser = user;
+
+		if (event.request.signal.aborted) {
+			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
 		}
 
 		const ip = clientAddress(event);
 		if (!ip) throw new ApiError(403, 'The request source could not be verified');
 		consumeRateLimit(`recipe-import-ip:${ip}`, 20, 15 * 60 * 1000);
-		consumeRateLimit(`recipe-import-user:${user.id}`, 30, 60 * 60 * 1000);
+		consumeRateLimit(`recipe-import-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
 		if (contentLength > MAX_IMPORT_REQUEST_BYTES) {
@@ -67,6 +86,11 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			rawBody = JSON.parse(raw);
 		} catch (error) {
 			if (error instanceof AIRequestError) throw error;
+			if (event.request.signal.aborted) {
+				throw new AIRequestError('The AI request was cancelled.', 499, {
+					code: 'request_cancelled'
+				});
+			}
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
 
@@ -76,12 +100,19 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 		}
 		const payload = parsed.data;
 
+		let quotaConsumed = false;
+		const consumeQuotaOnce = () => {
+			if (quotaConsumed) return;
+			quotaConsumed = true;
+			consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
+		};
+
 		const result = await importRecipeFromUrl(
 			{
 				url: payload.url,
 				authenticated: true,
 				resolveFallback: async (): Promise<RecipeUrlImportFallback | null> => {
-					const host = getHostAIFor(user.id);
+					const host = getHostAIFor(currentUser.id);
 					const provider = payload.provider?.trim();
 					const model = payload.model?.trim();
 					const explicitPersonal = payload.usePersonalAI === true;
@@ -99,14 +130,41 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 						explicitPersonal || (!explicitHost && (hasPersonalApiKey || hasPersonalChatGPT));
 
 					if (host && !usePersonal) {
-						consumeRateLimit(`ai-user:${user.id}`, 30, 60 * 60 * 1000);
-						const resolved = await getChatGPTConnection(host.userId, host.accountId, event.fetch);
+						usingHostAI = true;
+						hostTarget = { userId: host.userId, accountId: host.accountId };
+						isChatGPTProvider = true;
+						if (!getChatGPTAccount(host.userId, host.accountId)) {
+							throw new ChatGPTOAuthError(
+								404,
+								'ChatGPT account was not found.',
+								'chatgpt_account_not_found'
+							);
+						}
+						consumeQuotaOnce();
 						return {
 							provider: 'chatgpt',
 							model: host.model,
-							connection: { accessToken: resolved.accessToken, codex: resolved.codex },
-							fetcher: resolved.fetcher
+							onValidated: consumeQuotaOnce,
+							runWithConnection: (fn) =>
+								withChatGPTConnection(
+									host.userId,
+									host.accountId,
+									event.fetch,
+									(resolved) =>
+										fn({
+											connection: { accessToken: resolved.accessToken, codex: resolved.codex },
+											fetcher: resolved.fetcher
+										}),
+									{ sharedHost: true }
+								)
 						};
+					}
+
+					if (!host && explicitHost) {
+						throw new ApiError(
+							400,
+							'Host AI is not enabled. Connect a personal model in Settings.'
+						);
 					}
 
 					if (!provider || !model) return null;
@@ -114,26 +172,68 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 					if (provider === 'chatgpt') {
 						const accountId = payload.connectionId?.trim() ?? '';
 						if (!accountId || accountId === HOST_CONNECTION_ID) return null;
-						consumeRateLimit(`ai-user:${user.id}`, 30, 60 * 60 * 1000);
-						const resolved = await getChatGPTConnection(user.id, accountId, event.fetch);
+						isChatGPTProvider = true;
+						personalAccountId = accountId;
+						if (!getChatGPTAccount(currentUser.id, accountId)) {
+							throw new ChatGPTOAuthError(
+								404,
+								'ChatGPT account was not found.',
+								'chatgpt_account_not_found'
+							);
+						}
+						validateAIRequest(
+							{
+								action: 'capture',
+								provider: 'chatgpt',
+								model,
+								connectionId: accountId,
+								reasoning: payload.reasoning,
+								url: payload.url
+							},
+							{
+								signal: event.request.signal,
+								requireRouteConnectionId: true
+							}
+						);
+						consumeQuotaOnce();
 						return {
 							provider: 'chatgpt',
 							model,
 							reasoning: payload.reasoning,
-							connection: { accessToken: resolved.accessToken, codex: resolved.codex },
-							fetcher: resolved.fetcher
+							onValidated: consumeQuotaOnce,
+							runWithConnection: (fn) =>
+								withChatGPTConnection(currentUser.id, accountId, event.fetch, (resolved) =>
+									fn({
+										connection: { accessToken: resolved.accessToken, codex: resolved.codex },
+										fetcher: resolved.fetcher
+									})
+								)
 						};
 					}
 
 					const apiKey = payload.apiKey?.trim() ?? '';
 					if (!apiKey) return null;
-					consumeRateLimit(`ai-user:${user.id}`, 30, 60 * 1000 * 60);
+					validateAIRequest(
+						{
+							action: 'capture',
+							provider,
+							model,
+							apiKey,
+							reasoning: payload.reasoning,
+							url: payload.url
+						},
+						{
+							signal: event.request.signal,
+							requireRouteConnectionId: true
+						}
+					);
 					return {
 						provider,
 						model,
 						apiKey,
 						reasoning: payload.reasoning,
-						fetcher: event.fetch
+						fetcher: event.fetch,
+						onValidated: consumeQuotaOnce
 					};
 				}
 			},
@@ -145,27 +245,15 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			headers: { 'cache-control': 'no-store' }
 		});
 	} catch (error) {
-		if (error instanceof ChatGPTInferenceError) {
-			return Response.json(
-				{ error: error.message, code: error.code },
-				{ status: error.status, headers: { 'cache-control': 'no-store' } }
-			);
-		}
-		if (error instanceof ApiError) {
-			return Response.json(
-				{ error: error.message },
-				{ status: error.status, headers: { 'cache-control': 'no-store' } }
-			);
-		}
-		if (error instanceof AIRequestError) {
-			return Response.json(
-				{ error: error.message },
-				{ status: error.status, headers: { 'cache-control': 'no-store' } }
-			);
-		}
-		return Response.json(
-			{ error: 'The recipe URL could not be imported.' },
-			{ status: 500, headers: { 'cache-control': 'no-store' } }
+		return withNoStore(
+			mapSignedInAIRouteError(error, {
+				userId: user?.id ?? '',
+				usingHostAI,
+				hostTarget,
+				personalAccountId,
+				isChatGPTProvider,
+				fallbackMessage: 'The recipe URL could not be imported.'
+			})
 		);
 	}
 };
@@ -177,6 +265,12 @@ async function readLimitedBody(request: Request) {
 	let size = 0;
 	try {
 		while (true) {
+			if (request.signal.aborted) {
+				void reader.cancel().catch(() => undefined);
+				throw new AIRequestError('The AI request was cancelled.', 499, {
+					code: 'request_cancelled'
+				});
+			}
 			const { done, value } = await reader.read();
 			if (done) break;
 			size += value.byteLength;
@@ -186,6 +280,12 @@ async function readLimitedBody(request: Request) {
 			}
 			chunks.push(value);
 		}
+	} catch (error) {
+		if (error instanceof AIRequestError) throw error;
+		if (request.signal.aborted) {
+			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
+		}
+		throw error;
 	} finally {
 		reader.releaseLock();
 	}

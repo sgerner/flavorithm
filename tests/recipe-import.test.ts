@@ -49,6 +49,7 @@ function createRouteEvent(options: {
 	user?: Record<string, unknown> | null;
 	authMode?: 'local' | 'oidc' | 'proxy' | 'invalid';
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(options.url ?? 'https://kitchen.example.test/api/recipe-import');
 	const headers = new Headers({
@@ -65,7 +66,8 @@ function createRouteEvent(options: {
 	const request = new Request(url, {
 		method: options.method ?? 'POST',
 		headers,
-		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized
+		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized,
+		signal: options.signal
 	});
 	return {
 		url,
@@ -1198,4 +1200,201 @@ test('importRecipeFromUrl standalone failed fetches explain how to keep the link
 			return true;
 		}
 	);
+});
+
+test('POST /api/recipe-import preserves session_expired, provider_auth, host_ai_unavailable, cancellation, Retry-After, and pre-quota validation safeguards', async () => {
+	const unstructuredHtml = `<!doctype html><html><body><main><h1>Skillet Flatbread</h1><p>Mix flour, yogurt, and salt, then sear in a hot skillet.</p></main></body></html>`;
+	const mockPageFetcher: SecureRecipePageFetcher = async () =>
+		new Response(unstructuredHtml, {
+			status: 200,
+			headers: { 'content-type': 'text/html; charset=utf-8' }
+		});
+
+	// 1. Unauthenticated requests return 401 with code: 'session_expired' and no-store caching.
+	const unauthRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.140',
+			body: { url: 'https://recipes.example.com/flatbread' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(unauthRes.status, 401);
+	assert.equal(unauthRes.headers.get('cache-control'), 'no-store');
+	assert.deepEqual(await unauthRes.json(), {
+		error: 'Authentication required',
+		code: 'session_expired'
+	});
+
+	const cook = await backend.registerUser(
+		'Safeguard Cook',
+		'safeguard-import-cook@example.test',
+		'a strong safeguard cook password'
+	);
+
+	// 2. Upstream API-key 401 on unstructured fallback maps to 409 provider_auth (never 401 session expiry).
+	const badKeyRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.141',
+			user: cook.user,
+			body: {
+				url: 'https://recipes.example.com/flatbread',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-invalid'
+			},
+			fetcher: async () =>
+				new Response(JSON.stringify({ error: { message: 'Incorrect API key' } }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(badKeyRes.status, 409);
+	assert.equal(badKeyRes.headers.get('cache-control'), 'no-store');
+	assert.equal(((await badKeyRes.json()) as { code?: string }).code, 'provider_auth');
+
+	// 3. Aborted request returns 499 with code: 'request_cancelled' without fetching page or calling AI.
+	const abortController = new AbortController();
+	abortController.abort();
+	let abortedPageFetches = 0;
+	const cancelledRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.142',
+			user: cook.user,
+			signal: abortController.signal,
+			body: { url: 'https://recipes.example.com/flatbread' }
+		}) as never,
+		{
+			pageFetcher: async () => {
+				abortedPageFetches += 1;
+				return new Response(unstructuredHtml, { headers: { 'content-type': 'text/html' } });
+			}
+		}
+	);
+	assert.equal(cancelledRes.status, 499);
+	assert.equal(abortedPageFetches, 0);
+	assert.equal(((await cancelledRes.json()) as { code?: string }).code, 'request_cancelled');
+
+	// 4. Explicit Host AI when disabled returns 400; missing/broken shared Host AI grant returns 503 host_ai_unavailable.
+	const disabledHostRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.143',
+			user: cook.user,
+			body: {
+				url: 'https://recipes.example.com/flatbread',
+				usePersonalAI: false,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: host.HOST_CONNECTION_ID
+			}
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(disabledHostRes.status, 400);
+
+	const hostAdmin = await backend.registerUser(
+		'Safeguard Host Admin',
+		'safeguard-host-admin@example.test',
+		'a strong safeguard host admin password'
+	);
+	const prevAdminId = process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+	const prevShared = process.env.FLAVORITHM_HOST_AI_SHARED;
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = hostAdmin.user.id;
+	process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+	try {
+		const hostGrant = storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'safeguard-host-subject',
+			email: 'safeguard-host-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'expired-or-revoked-host-token',
+				refreshToken: '',
+				idToken: 'host-id-token',
+				codexAccountId: 'acct-safeguard-host'
+			},
+			expiresAt: Date.now() + 3600_000,
+			earliestRefreshAt: 0
+		});
+		host.configureHostAI(hostAdmin.user.id, hostGrant.id, 'gpt-5-codex');
+		const brokenHostRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.144',
+				user: cook.user,
+				body: { url: 'https://recipes.example.com/flatbread' },
+				fetcher: async () => Response.json({ error: { message: 'Unauthorized' } }, { status: 401 })
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(brokenHostRes.status, 503);
+		assert.equal(((await brokenHostRes.json()) as { code?: string }).code, 'host_ai_unavailable');
+	} finally {
+		host.configureHostAI(hostAdmin.user.id);
+		if (prevAdminId === undefined) delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		else process.env.FLAVORITHM_HOST_ADMIN_USER_ID = prevAdminId;
+		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
+	}
+
+	// 5. Invalid reasoning on unstructured fallback returns 400 without consuming ai-user quota, and 429 includes Retry-After.
+	const quotaCook = await backend.registerUser(
+		'Quota Guard Importer',
+		'quota-guard-importer@example.test',
+		'a strong quota guard importer password'
+	);
+	let providerInvocations = 0;
+	for (let i = 0; i < 20; i += 1) {
+		const invalidReasoningRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: `198.51.100.${150 + i}`,
+				user: quotaCook.user,
+				body: {
+					url: 'https://recipes.example.com/flatbread',
+					usePersonalAI: true,
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-valid',
+					reasoning: { enabled: false, effort: 'high' }
+				},
+				fetcher: async () => {
+					providerInvocations += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(invalidReasoningRes.status, 400);
+	}
+	assert.equal(providerInvocations, 0);
+
+	const rateLimitedCook = await backend.registerUser(
+		'Retry Header Importer',
+		'retry-header-importer@example.test',
+		'a strong retry header importer password'
+	);
+	for (let i = 0; i < 20; i += 1) {
+		const res = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.200',
+				user: rateLimitedCook.user,
+				body: { url: 'https://recipes.example.com/flatbread' }
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(res.status, 422);
+	}
+	const retryHeaderRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.200',
+			user: rateLimitedCook.user,
+			body: { url: 'https://recipes.example.com/flatbread' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(retryHeaderRes.status, 429);
+	assert.ok(Number(retryHeaderRes.headers.get('retry-after')) >= 1);
 });

@@ -573,3 +573,49 @@ test('If-None-Match: * initializes missing household_state at version 1 while pr
 		{ status: 401 }
 	);
 });
+
+test('recipe source and sourceName edits update household_state without touching user_preferences and skip writes on unchanged repeats', async () => {
+	const { user } = await backend.registerUser(
+		'Attribution Chef',
+		'attribution-writes@example.test',
+		'a very secure attribution password'
+	);
+	let etag = backend.getStateEtag(user);
+	const initial = structuredClone(backend.getState(user)!);
+	const baselinePrefs = getVersionRows(user).preferences!;
+	const baselineHousehold = getVersionRows(user).household!;
+
+	// 1. Add sourceName + source to first recipe -> household_state increments, user_preferences untouched.
+	initial.recipes[0] = {
+		...initial.recipes[0]!,
+		sourceName: 'Grandma',
+		source: 'https://recipes.example.com/grandmas-soup'
+	};
+	const addRes = await putStateDirect(user, initial, { ifMatch: etag });
+	assert.equal(addRes.status, 200);
+	etag = addRes.headers.get('etag')!;
+	assert.equal(getVersionRows(user).household?.version, baselineHousehold.version + 1);
+	assert.equal(getVersionRows(user).preferences?.version, baselinePrefs.version);
+	assert.equal(backend.getState(user)?.recipes[0]?.sourceName, 'Grandma');
+	assert.equal(
+		backend.getState(user)?.recipes[0]?.source,
+		'https://recipes.example.com/grandmas-soup'
+	);
+
+	// 2. Identical save with sourceName + source skips both table writes.
+	const repeatRes = await putStateDirect(user, initial, { ifMatch: etag });
+	assert.equal(repeatRes.status, 200);
+	assert.equal(repeatRes.headers.get('etag'), etag);
+	assert.equal(getVersionRows(user).household?.version, baselineHousehold.version + 1);
+	assert.equal(getVersionRows(user).preferences?.version, baselinePrefs.version);
+
+	// 3. Clearing sourceName and source updates household_state cleanly.
+	const cleared = structuredClone(initial);
+	delete cleared.recipes[0]!.sourceName;
+	delete cleared.recipes[0]!.source;
+	const clearRes = await putStateDirect(user, cleared, { ifMatch: etag });
+	assert.equal(clearRes.status, 200);
+	assert.equal(getVersionRows(user).household?.version, baselineHousehold.version + 2);
+	assert.equal(backend.getState(user)?.recipes[0]?.sourceName, undefined);
+	assert.equal(backend.getState(user)?.recipes[0]?.source, undefined);
+});
