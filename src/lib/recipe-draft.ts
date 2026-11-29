@@ -32,7 +32,7 @@ export function normalizeImportNotes(notes: readonly string[] | null | undefined
 	if (!Array.isArray(notes)) return [];
 	return notes
 		.filter((note): note is string => typeof note === 'string')
-		.map((note) => note.trim().slice(0, MAX_IMPORT_NOTE_LENGTH))
+		.map((note) => note.trim().slice(0, MAX_IMPORT_NOTE_LENGTH).trim())
 		.filter(Boolean)
 		.slice(0, MAX_IMPORT_NOTES);
 }

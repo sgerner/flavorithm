@@ -224,27 +224,30 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
+	function resetForSessionReplacement(nextSession: ImportSession) {
+		observedSession = nextSession;
+		observedDraft = nextSession.draft;
+		captureGeneration++;
+		controller?.abort();
+		controller = undefined;
+		photoGeneration++;
+		photoController?.abort();
+		photoController = undefined;
+		busy = false;
+		reading = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = nextSession.draft ? !isValidNutrition(nextSession.draft.nutrition) : false;
+		tagsText = nextSession.draft ? formatRecipeTags(nextSession.draft.tags) : '';
+		visionBlocked = false;
+		error = '';
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
 	$effect(() => {
 		if (session !== observedSession) {
-			observedSession = session;
-			observedDraft = session.draft;
-			captureGeneration++;
-			controller?.abort();
-			controller = undefined;
-			photoGeneration++;
-			photoController?.abort();
-			photoController = undefined;
-			busy = false;
-			reading = false;
-			captureSubmitted = false;
-			draftSubmitted = false;
-			moreDetailsOpen = false;
-			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
-			tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
-			visionBlocked = false;
-			error = '';
-			retryAvailable = false;
-			if (photoInput) photoInput.value = '';
+			resetForSessionReplacement(session);
 		} else if (session.draft !== observedDraft) {
 			observedDraft = session.draft;
 			tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
@@ -417,15 +420,7 @@
 						const restored = cloneImportSession(replaced);
 						session = restored;
 						if (alive) {
-							observedSession = session;
-							observedDraft = session.draft;
-							tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
-							draftSubmitted = false;
-							captureSubmitted = false;
-							visionBlocked = false;
-							error = '';
-							retryAvailable = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+							resetForSessionReplacement(restored);
 						}
 					});
 				}

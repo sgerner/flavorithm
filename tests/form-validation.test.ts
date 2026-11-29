@@ -1637,6 +1637,9 @@ test('RecipeImport renders accessible tag controls, supports undo on re-prepare,
 	initialSession.text = 'chickpea stew';
 	const sessionSignal = svelteClient.state(initialSession);
 	let nextCaptureResult: { recipe: Recipe; assumptions: string[] } | null = null;
+	let pendingCaptureHandler:
+		((signal: AbortSignal) => Promise<{ recipe: Recipe; assumptions: string[] } | null>) | null =
+		null;
 	const savedRecipes: Recipe[] = [];
 	const notifications: Array<{ message: string; undo?: () => void }> = [];
 	let api!: ImportClientApi;
@@ -1651,7 +1654,8 @@ test('RecipeImport renders accessible tag controls, supports undo on re-prepare,
 		set session(next: importSessionMod.ImportSession) {
 			svelteClient.set(sessionSignal, next);
 		},
-		capture: async () => nextCaptureResult,
+		capture: async (_input: unknown, signal: AbortSignal) =>
+			pendingCaptureHandler ? pendingCaptureHandler(signal) : nextCaptureResult,
 		save: (recipe: Recipe) => {
 			savedRecipes.push(recipe);
 		},
@@ -1725,9 +1729,25 @@ test('RecipeImport renders accessible tag controls, supports undo on re-prepare,
 		assert.equal(api.session.draft?.title, 'Creamy Pasta');
 		assert.equal(api.tagsText, 'comfort');
 
-		// Clicking Undo restores prior draft fields, tags, baseline, and assumptions!
+		// Starting a third prepare and clicking Undo while in-flight aborts the active capture signal and restores prior draft!
+		api.session.reviewingDraft = false;
+		let thirdSignal: AbortSignal | undefined;
+		let resolveThirdCapture!: () => void;
+		pendingCaptureHandler = (signal) =>
+			new Promise((resolve) => {
+				thirdSignal = signal;
+				resolveThirdCapture = () => resolve(null);
+			});
+		const thirdPreparePromise = api.prepare(submitEvent);
+		assert.equal(thirdSignal?.aborted, false);
+
 		notifications[0].undo!();
 		svelteClient.flush();
+		assert.equal(thirdSignal?.aborted, true);
+		resolveThirdCapture();
+		pendingCaptureHandler = null;
+		await thirdPreparePromise;
+
 		const restoredSession = svelteClient.get<importSessionMod.ImportSession>(sessionSignal);
 		assert.equal(restoredSession.draft?.title, 'Edited Chicken Stew');
 		assert.equal(restoredSession.draft?.servings, 6);
