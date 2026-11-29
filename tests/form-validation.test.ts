@@ -522,10 +522,14 @@ test('extracted modal components resolve aria-describedby and keep unique IDs ac
 	}).html;
 	const planTags = assertValidRenderedAccessibility(planInvalidHtml, 'MealModals plan invalid');
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-describedby'], 'plan-date-error');
+	assert.equal(getTagById(planTags, 'plan-date-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(planTags, 'plan-slot')?.attrs['aria-invalid'], 'false');
 	assert.equal(
 		getTagById(planTags, 'plan-servings')?.attrs['aria-describedby'],
 		'plan-servings-help plan-servings-error'
 	);
+	assert.equal(getTagById(planTags, 'plan-servings-error')?.attrs.role, undefined);
 
 	const editMealInvalidHtml = renderComponent('#lib/components/MealModals.svelte', {
 		modal: 'editMeal',
@@ -533,6 +537,7 @@ test('extracted modal components resolve aria-describedby and keep unique IDs ac
 		meals: initial.meals,
 		editingMealId: initial.meals[0]!.id,
 		mealDate: '',
+		mealSlot: 'Lunch',
 		plannedServings: 0,
 		formSubmitted: true
 	}).html;
@@ -541,6 +546,43 @@ test('extracted modal components resolve aria-describedby and keep unique IDs ac
 		'MealModals editMeal invalid'
 	);
 	assert.equal(getTagById(editMealTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editMealTags, 'edit-meal-date')?.attrs['aria-describedby'],
+		'edit-meal-date-error'
+	);
+	assert.equal(getTagById(editMealTags, 'edit-meal-date-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(editMealTags, 'edit-meal-slot')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editMealTags, 'edit-meal-servings')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editMealTags, 'edit-meal-servings')?.attrs['aria-describedby'],
+		'edit-meal-servings-help edit-meal-servings-error'
+	);
+	assert.equal(getTagById(editMealTags, 'edit-meal-servings-error')?.attrs.role, undefined);
+
+	const editMealServingsOnlyHtml = renderComponent('#lib/components/MealModals.svelte', {
+		modal: 'editMeal',
+		recipes: initial.recipes,
+		meals: initial.meals,
+		editingMealId: initial.meals[0]!.id,
+		mealDate: '2026-11-30',
+		mealSlot: 'Breakfast',
+		plannedServings: 0,
+		formSubmitted: true
+	}).html;
+	const editMealServingsTags = assertValidRenderedAccessibility(
+		editMealServingsOnlyHtml,
+		'MealModals editMeal servings-only invalid'
+	);
+	assert.equal(getTagById(editMealServingsTags, 'edit-meal-date')?.attrs['aria-invalid'], 'false');
+	assert.equal(
+		getTagById(editMealServingsTags, 'edit-meal-date')?.attrs['aria-describedby'],
+		undefined
+	);
+	assert.equal(
+		getTagById(editMealServingsTags, 'edit-meal-servings')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(getTagById(editMealServingsTags, 'edit-meal-servings-error')?.attrs.role, 'alert');
 
 	const cookMeal = initial.meals[0]!;
 	const cookInvalidHtml = renderComponent('#lib/components/MealModals.svelte', {

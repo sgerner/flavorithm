@@ -6,6 +6,7 @@
 		validateMealDate,
 		validatePlannedServings
 	} from '#lib/form-validation.ts';
+	import { MEAL_SLOTS } from '#lib/planner.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import type { Meal, Recipe } from '#lib/types.ts';
@@ -81,40 +82,44 @@
 	);
 </script>
 
+{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
+	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
+		{#snippet children(field)}
+			<input type="date" bind:value={mealDate} {...field} />
+		{/snippet}
+	</FormField>
+	<FormField id={`${idPrefix}-slot`} label="Meal">
+		{#snippet children(field)}
+			<select bind:value={mealSlot} {...field}
+				>{#each MEAL_SLOTS as slot}<option>{slot}</option>{/each}</select
+			>
+		{/snippet}
+	</FormField>
+	<FormField
+		id={`${idPrefix}-servings`}
+		label="Servings"
+		help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+		error={mealServingsError}
+		alert={!mealDateError}
+	>
+		{#snippet children(field)}
+			<input
+				type="number"
+				min="1"
+				max={MAX_SERVINGS}
+				step="1"
+				bind:value={plannedServings}
+				{...field}
+			/>
+		{/snippet}
+	</FormField>
+{/snippet}
+
 {#if modal === 'editMeal'}
 	<h2>Edit planned meal</h2>
 	<p class="muted">{editingMealRecipe?.title}</p>
 	<form novalidate bind:this={formEl} onsubmit={onSaveMealChanges}>
-		<FormField id="edit-meal-date" label="When are we cooking?" error={mealDateError} alert>
-			{#snippet children(field)}
-				<input type="date" bind:value={mealDate} {...field} />
-			{/snippet}
-		</FormField>
-		<FormField id="edit-meal-slot" label="Meal">
-			{#snippet children(field)}
-				<select bind:value={mealSlot} {...field}
-					><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-				>
-			{/snippet}
-		</FormField>
-		<FormField
-			id="edit-meal-servings"
-			label="Servings"
-			help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-			error={mealServingsError}
-			alert={!mealDateError}
-		>
-			{#snippet children(field)}
-				<input
-					type="number"
-					min="1"
-					max={MAX_SERVINGS}
-					step="1"
-					bind:value={plannedServings}
-					{...field}
-				/>
-			{/snippet}
-		</FormField>
+		{@render mealPlanFields('edit-meal')}
 		<div class="dialog-actions">
 			<button type="button" class="secondary" onclick={onCancel}>Cancel</button><button
 				type="submit"
@@ -168,36 +173,7 @@
 	<h2>Schedule a recipe</h2>
 	<p class="muted">{selectedRecipe?.title}</p>
 	<form novalidate bind:this={formEl} onsubmit={onAddMeal}>
-		<FormField id="plan-date" label="When are we cooking?" error={mealDateError} alert>
-			{#snippet children(field)}
-				<input type="date" bind:value={mealDate} {...field} />
-			{/snippet}
-		</FormField>
-		<FormField id="plan-slot" label="Meal">
-			{#snippet children(field)}
-				<select bind:value={mealSlot} {...field}
-					><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-				>
-			{/snippet}
-		</FormField>
-		<FormField
-			id="plan-servings"
-			label="Servings"
-			help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-			error={mealServingsError}
-			alert={!mealDateError}
-		>
-			{#snippet children(field)}
-				<input
-					type="number"
-					min="1"
-					max={MAX_SERVINGS}
-					step="1"
-					bind:value={plannedServings}
-					{...field}
-				/>
-			{/snippet}
-		</FormField>
+		{@render mealPlanFields('plan')}
 		<button type="submit" class="primary full"
 			><CalendarDays size={17} /> Put it on the calendar</button
 		>

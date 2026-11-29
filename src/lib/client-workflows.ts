@@ -22,7 +22,7 @@ import {
 	upsertMeal,
 	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
-import { dateKey, MEAL_SLOTS, weekOffsetFromStarts } from '#lib/planner.ts';
+import { dateKey, isMealSlot, weekOffsetFromStarts } from '#lib/planner.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Preferences, Recipe, ShoppingItem, User } from '#lib/types.ts';
 import type { ResumeDialog, VoiceState, VoiceTarget } from '#lib/voice-capture.ts';
@@ -598,8 +598,42 @@ export function weekOffsetForTargetDate(
 	return weekOffsetFromStarts(start, weekStartForDate(dateKey(today)));
 }
 
-function isMealSlotName(slot: string): boolean {
-	return (MEAL_SLOTS as readonly string[]).includes(slot);
+export function hasValidMealForm(mealDate: string, servings: number | null): servings is number {
+	return (
+		!validateMealDate(mealDate) &&
+		!validatePlannedServings(servings) &&
+		typeof servings === 'number'
+	);
+}
+
+export function finishScheduledMeal(
+	scheduledDate: string,
+	options: {
+		currentWeekOffset: number;
+		currentPage: string;
+		pruneEditingShoppingState: () => void;
+		setWeekOffset: (offset: number) => void;
+		setPendingPlannerScrollDate: (date: string) => void;
+		clearSelection: () => void;
+		resetMealDialogState: () => void;
+		closeModal: () => void;
+		setPage: (page: string) => void;
+		scrollCalendarToDate: (date: string) => void | Promise<void>;
+		today?: Date;
+	}
+): void {
+	options.pruneEditingShoppingState();
+	options.setWeekOffset(
+		weekOffsetForTargetDate(scheduledDate, options.currentWeekOffset, options.today)
+	);
+	if (options.currentPage !== 'planner') {
+		options.setPendingPlannerScrollDate(scheduledDate);
+	}
+	options.clearSelection();
+	options.resetMealDialogState();
+	options.closeModal();
+	options.setPage('planner');
+	void options.scrollCalendarToDate(scheduledDate);
 }
 
 export function runChoosePickedRecipeWorkflow(options: {
@@ -624,7 +658,7 @@ export function runChoosePickedRecipeWorkflow(options: {
 	createId?: () => string;
 	today?: Date;
 }): void {
-	if (options.pickingForSlot && options.mealDate && isMealSlotName(options.mealSlot)) {
+	if (options.pickingForSlot && options.mealDate && isMealSlot(options.mealSlot)) {
 		const scheduledDate = options.mealDate;
 		const scheduledSlot = options.mealSlot;
 		const scheduledWeek = weekStartForDate(scheduledDate);
@@ -638,18 +672,7 @@ export function runChoosePickedRecipeWorkflow(options: {
 			servings
 		};
 		options.setKitchen(upsertMeal(options.getKitchen(), created));
-		options.pruneEditingShoppingState();
-		options.setWeekOffset(
-			weekOffsetForTargetDate(scheduledDate, options.currentWeekOffset, options.today)
-		);
-		if (options.currentPage !== 'planner') {
-			options.setPendingPlannerScrollDate(scheduledDate);
-		}
-		options.clearSelection();
-		options.resetMealDialogState();
-		options.closeModal();
-		options.setPage('planner');
-		void options.scrollCalendarToDate(scheduledDate);
+		finishScheduledMeal(scheduledDate, options);
 		options.notify(`${options.recipe.title} scheduled.`, () => {
 			const current = options.getKitchen();
 			const existing = current.meals.find((entry) => entry.id === created.id);
@@ -690,12 +713,8 @@ export async function runAddPlannedMealWorkflow(options: {
 	createId?: () => string;
 	today?: Date;
 }): Promise<boolean> {
-	if (!options.selectedRecipe || !isMealSlotName(options.mealSlot)) return false;
-	if (
-		validateMealDate(options.mealDate) ||
-		validatePlannedServings(options.plannedServings) ||
-		typeof options.plannedServings !== 'number'
-	) {
+	if (!options.selectedRecipe || !isMealSlot(options.mealSlot)) return false;
+	if (!hasValidMealForm(options.mealDate, options.plannedServings)) {
 		options.setFormSubmitted(true);
 		await options.focusInvalidField();
 		return false;
@@ -712,18 +731,7 @@ export async function runAddPlannedMealWorkflow(options: {
 			servings: Math.round(options.plannedServings)
 		})
 	);
-	options.pruneEditingShoppingState();
-	options.setWeekOffset(
-		weekOffsetForTargetDate(scheduledDate, options.currentWeekOffset, options.today)
-	);
-	if (options.currentPage !== 'planner') {
-		options.setPendingPlannerScrollDate(scheduledDate);
-	}
-	options.clearSelection();
-	options.resetMealDialogState();
-	options.closeModal();
-	options.setPage('planner');
-	void options.scrollCalendarToDate(scheduledDate);
+	finishScheduledMeal(scheduledDate, options);
 	options.notify('Meal scheduled.');
 	return true;
 }
@@ -748,12 +756,8 @@ export async function runSaveMealChangesWorkflow(options: {
 }): Promise<boolean> {
 	const current = options.getKitchen();
 	const meal = current.meals.find((item) => item.id === options.editingMealId);
-	if (!meal || !isMealSlotName(options.mealSlot)) return false;
-	if (
-		validateMealDate(options.mealDate) ||
-		validatePlannedServings(options.plannedServings) ||
-		typeof options.plannedServings !== 'number'
-	) {
+	if (!meal || !isMealSlot(options.mealSlot)) return false;
+	if (!hasValidMealForm(options.mealDate, options.plannedServings)) {
 		options.setFormSubmitted(true);
 		await options.focusInvalidField();
 		return false;

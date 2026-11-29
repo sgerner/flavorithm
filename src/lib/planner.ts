@@ -38,6 +38,10 @@ export type PlannerMealPartition = PlannerMealBuckets & {
 	visibleCompletedMeals: Meal[];
 };
 
+export function isMealSlot(slot: string): slot is MealSlot {
+	return (MEAL_SLOTS as readonly string[]).includes(slot);
+}
+
 export function mealSlotKey(date: string, slot: string): string {
 	return `${date}:${slot}`;
 }
@@ -177,4 +181,62 @@ export function calendarDayScrollLeft(metrics: CalendarScrollMetrics): number {
 		metrics.dayLeft - scrollportLeft + metrics.scrollLeft - (metrics.scrollPaddingStart || 0);
 	const maxLeft = Math.max(0, metrics.scrollWidth - metrics.clientWidth);
 	return Math.max(0, Math.min(rawLeft, maxLeft));
+}
+
+export type ScrollableCalendarDay = {
+	readonly getBoundingClientRect: () => { readonly left: number };
+};
+
+export type ScrollableCalendarGrid = {
+	readonly clientLeft: number;
+	readonly scrollLeft: number;
+	readonly scrollWidth: number;
+	readonly clientWidth: number;
+	readonly getBoundingClientRect: () => { readonly left: number };
+	readonly querySelectorAll: (selector: string) => Iterable<ScrollableCalendarDay>;
+	readonly querySelector: (selector: string) => ScrollableCalendarDay | null;
+	readonly scrollTo: (options: { left: number; behavior: 'instant' | 'smooth' }) => void;
+};
+
+/** Locate a target YYYY-MM-DD day card inside a scrollable calendar grid and scroll it into view. */
+export function scrollCalendarGridToDate(
+	calendarGrid: ScrollableCalendarGrid,
+	targetDate: string,
+	options: {
+		todayDateKey: string;
+		styles?: {
+			readonly scrollPaddingInlineStart?: string;
+			readonly scrollPaddingLeft?: string;
+		} | null;
+		instant?: boolean;
+	}
+): boolean {
+	const dayCard =
+		Array.from(calendarGrid.querySelectorAll('.calendar-day')).find(
+			(day) => (day as { dataset?: { date?: string } }).dataset?.date === targetDate
+		) ??
+		(targetDate === options.todayDateKey
+			? calendarGrid.querySelector('.calendar-day.today')
+			: null);
+	if (!dayCard) return false;
+	const gridRect = calendarGrid.getBoundingClientRect();
+	const dayRect = dayCard.getBoundingClientRect();
+	const scrollPaddingStart =
+		Number.parseFloat(options.styles?.scrollPaddingInlineStart ?? '') ||
+		Number.parseFloat(options.styles?.scrollPaddingLeft ?? '') ||
+		0;
+	const left = calendarDayScrollLeft({
+		dayLeft: dayRect.left,
+		gridLeft: gridRect.left,
+		clientLeft: calendarGrid.clientLeft,
+		scrollLeft: calendarGrid.scrollLeft,
+		scrollPaddingStart,
+		scrollWidth: calendarGrid.scrollWidth,
+		clientWidth: calendarGrid.clientWidth
+	});
+	calendarGrid.scrollTo({
+		left,
+		behavior: options.instant ? 'instant' : 'smooth'
+	});
+	return true;
 }

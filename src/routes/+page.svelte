@@ -21,9 +21,9 @@
 	} from '#lib/motion.ts';
 	import {
 		COOKED_HISTORY_PAGE_SIZE,
-		calendarDayScrollLeft,
 		dateKey,
-		partitionMealsSinglePass
+		partitionMealsSinglePass,
+		scrollCalendarGridToDate
 	} from '#lib/planner.ts';
 	import { flip } from 'svelte/animate';
 	import {
@@ -3048,33 +3048,10 @@
 		) {
 			return;
 		}
-		const dayCard =
-			Array.from(calendarGrid.querySelectorAll<HTMLElement>('.calendar-day')).find(
-				(day) => day.dataset.date === targetDate
-			) ??
-			(targetDate === dateKey(new Date())
-				? calendarGrid.querySelector<HTMLElement>('.calendar-day.today')
-				: null);
-		if (!dayCard) return;
-		const gridRect = calendarGrid.getBoundingClientRect();
-		const dayRect = dayCard.getBoundingClientRect();
-		const styles = window.getComputedStyle(calendarGrid);
-		const scrollPaddingStart =
-			Number.parseFloat(styles.scrollPaddingInlineStart) ||
-			Number.parseFloat(styles.scrollPaddingLeft) ||
-			0;
-		const left = calendarDayScrollLeft({
-			dayLeft: dayRect.left,
-			gridLeft: gridRect.left,
-			clientLeft: calendarGrid.clientLeft,
-			scrollLeft: calendarGrid.scrollLeft,
-			scrollPaddingStart,
-			scrollWidth: calendarGrid.scrollWidth,
-			clientWidth: calendarGrid.clientWidth
-		});
-		calendarGrid.scrollTo({
-			left,
-			behavior: instant || prefersReducedMotion() ? 'instant' : 'smooth'
+		scrollCalendarGridToDate(calendarGrid, targetDate, {
+			todayDateKey: dateKey(new Date()),
+			styles: window.getComputedStyle(calendarGrid),
+			instant: instant || prefersReducedMotion()
 		});
 	}
 	function showCurrentWeek() {
@@ -3090,6 +3067,10 @@
 		cookingMealId = '';
 		deductPantry = false;
 		leftoverServings = 0;
+	}
+	async function focusInvalidDialogField() {
+		await tick();
+		focusFirstInvalid(dialogFormEl);
 	}
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
@@ -3312,10 +3293,7 @@
 			setFormSubmitted: (submitted) => {
 				formSubmitted = submitted;
 			},
-			focusInvalidField: async () => {
-				await tick();
-				focusFirstInvalid(dialogFormEl);
-			},
+			focusInvalidField: focusInvalidDialogField,
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
 				kitchen = next;
@@ -3350,10 +3328,7 @@
 			setFormSubmitted: (submitted) => {
 				formSubmitted = submitted;
 			},
-			focusInvalidField: async () => {
-				await tick();
-				focusFirstInvalid(dialogFormEl);
-			},
+			focusInvalidField: focusInvalidDialogField,
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
 				kitchen = next;
@@ -3469,10 +3444,7 @@
 			setFormSubmitted: (submitted) => {
 				formSubmitted = submitted;
 			},
-			focusInvalidField: async () => {
-				await tick();
-				focusFirstInvalid(dialogFormEl);
-			},
+			focusInvalidField: focusInvalidDialogField,
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
 				kitchen = next;
