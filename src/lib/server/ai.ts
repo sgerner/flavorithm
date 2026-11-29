@@ -1539,11 +1539,13 @@ async function captureRecipe(
 		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
 		return coerced.ingredient;
 	});
-	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings);
+	const captureAdaptation = { userText, hasImage: Boolean(image) };
+	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
 	const skippedNutritionNote = skippedCaptureNutritionNote(
 		sourceRecipe,
 		draft.servings,
-		mergeNutrition
+		mergeNutrition,
+		captureAdaptation
 	);
 	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
 	const prefixAssumptions =
@@ -1553,14 +1555,16 @@ async function captureRecipe(
 		serverAssumptions,
 		prefixAssumptions
 	);
+	const nutrition = mergeNutrition
+		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
+		: draft.nutrition;
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
-			nutrition: mergeNutrition
-				? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
-				: draft.nutrition,
+			nutrition,
+			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
 			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? '',
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
@@ -1726,6 +1730,7 @@ export async function importRecipeFromUrl(
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
+			...(isAllZeroNutrition(draft.nutrition) ? { nutritionStale: true } : {}),
 			image: '',
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
@@ -1805,9 +1810,11 @@ function coerceCaptureIngredient(ingredient: Recipe['ingredients'][number]): {
 function skippedCaptureNutritionNote(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
-	mergeNutrition: boolean
+	mergeNutrition: boolean,
+	options?: { userText?: string; hasImage?: boolean }
 ): string | undefined {
 	if (!sourceRecipe || mergeNutrition) return undefined;
+	if (options?.userText || options?.hasImage) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
 	if (sourceRecipe.servingSize) {
 		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
@@ -1989,58 +1996,100 @@ function htmlToRecipeText(html: string): string {
 		if (HTML_BLOCK_ELEMENTS.has(token.name)) boundary();
 	}
 
-	return (
-		normalizeHtmlText(mainText) ||
-		normalizeHtmlText(articleText) ||
-		normalizeHtmlText(documentText)
-	).slice(0, 20_000);
+	const normalizedMain = normalizeHtmlText(mainText);
+	const normalizedArticle = normalizeHtmlText(articleText);
+	const normalizedDocument = normalizeHtmlText(documentText);
+	return selectPrimaryHtmlText(normalizedMain, normalizedArticle, normalizedDocument).slice(
+		0,
+		20_000
+	);
+}
+
+function selectPrimaryHtmlText(main: string, article: string, documentText: string): string {
+	for (const candidate of [main, article]) {
+		if (!candidate) continue;
+		if (!isMinorHtmlContainerText(candidate, documentText)) return candidate;
+	}
+	return documentText;
+}
+
+function isMinorHtmlContainerText(candidate: string, documentText: string): boolean {
+	if (candidate.length >= 200) return false;
+	const candidateReadable = countReadableCharacters(candidate);
+	const documentReadable = countReadableCharacters(documentText);
+	return documentReadable >= candidateReadable * 2 && documentReadable - candidateReadable >= 40;
+}
+
+function countReadableCharacters(text: string): number {
+	let count = 0;
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (
+			(code >= 48 && code <= 57) ||
+			(code >= 65 && code <= 90) ||
+			(code >= 97 && code <= 122) ||
+			code >= 192
+		) {
+			count += 1;
+		}
+	}
+	return count;
 }
 
 function createHtmlTextBuffer() {
-	return { parts: [] as string[], length: 0, lastCharacter: '' };
+	return {
+		parts: [] as string[],
+		length: 0,
+		pendingSpace: false,
+		newlineCount: 0
+	};
 }
 
 function appendHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>, text: string) {
-	const available = 20_000 - buffer.length;
-	if (available <= 0 || !text) return;
-	let addition = text.slice(0, available);
-	if (addition === '\n' && buffer.lastCharacter === '\n') return;
-	if (addition.length > 1 && buffer.lastCharacter === '\n') {
-		addition = addition.replace(/^\n+/, '\n');
+	if (buffer.length >= 20_000 || !text) return;
+	if (text === '\n') {
+		buffer.pendingSpace = false;
+		if (buffer.length > 0 && buffer.newlineCount < 2) {
+			buffer.parts.push('\n');
+			buffer.length += 1;
+			buffer.newlineCount += 1;
+		}
+		return;
 	}
-	if (!addition) return;
-	buffer.parts.push(addition);
-	buffer.length += addition.length;
-	buffer.lastCharacter = addition[addition.length - 1];
+	let chunk = '';
+	for (let index = 0; index < text.length && buffer.length < 20_000; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code === 13) continue;
+		if (code === 10) {
+			buffer.pendingSpace = false;
+			if (buffer.length > 0 && buffer.newlineCount < 2) {
+				chunk += '\n';
+				buffer.length += 1;
+				buffer.newlineCount += 1;
+			}
+			continue;
+		}
+		if (code === 32 || code === 9 || code === 12) {
+			if (buffer.length > 0 && buffer.newlineCount === 0) {
+				buffer.pendingSpace = true;
+			}
+			continue;
+		}
+		if (buffer.pendingSpace) {
+			chunk += ' ';
+			buffer.length += 1;
+			buffer.pendingSpace = false;
+			if (buffer.length >= 20_000) break;
+		}
+		chunk += text[index];
+		buffer.length += 1;
+		buffer.newlineCount = 0;
+	}
+	if (chunk) buffer.parts.push(chunk);
 }
 
 function normalizeHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>) {
-	const input = buffer.parts.join('');
-	const output: string[] = [];
-	let pendingSpace = false;
-	let newlineCount = 0;
-	for (let index = 0; index < input.length; index += 1) {
-		const character = input[index];
-		if (character === '\r') continue;
-		if (character === '\n') {
-			while (output.at(-1) === ' ') output.pop();
-			if (output && newlineCount < 2) {
-				output.push('\n');
-				newlineCount += 1;
-			}
-			pendingSpace = false;
-			continue;
-		}
-		if (character === ' ' || character === '\t' || character === '\f') {
-			pendingSpace = output.length > 0 && newlineCount === 0;
-			continue;
-		}
-		if (pendingSpace) output.push(' ');
-		output.push(character);
-		pendingSpace = false;
-		newlineCount = 0;
-	}
-	return output.join('').trim();
+	return buffer.parts.join('').trim();
 }
 
 function hasHiddenHtmlAncestor(hiddenDepth: Map<string, number>) {
@@ -2745,10 +2794,18 @@ function parseStructuredNutrition(
 	return Object.keys(result).length ? result : undefined;
 }
 
+function isAllZeroNutrition(nutrition: Recipe['nutrition']): boolean {
+	return (Object.keys(STRUCTURED_NUTRITION_FIELDS) as Array<keyof Recipe['nutrition']>).every(
+		(key) => nutrition[key] === 0
+	);
+}
+
 function canMergeSourceNutrition(
 	sourceRecipe: ImportedRecipeData | undefined,
-	servings: number
+	servings: number,
+	options?: { userText?: string; hasImage?: boolean }
 ): sourceRecipe is ImportedRecipeData & { nutrition: Partial<Recipe['nutrition']> } {
+	if (options?.userText || options?.hasImage) return false;
 	if (!sourceRecipe?.nutrition) return false;
 	if (!sourceRecipe.servingSize) return true;
 	const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
@@ -2871,10 +2928,15 @@ function isSingleContainerYield(recipeYield: string): boolean {
 
 function findMatchingYieldCount(recipeYield: string, servingUnit: string): number | undefined {
 	const targetSingular = singularizeBasisUnit(servingUnit);
-	const segments = recipeYield
+	const strippedSegments = recipeYield
 		.split(/[,;]/)
 		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
 		.filter(Boolean);
+	const parenSegments = recipeYield
+		.split(/[,;()]/)
+		.map((segment) => segment.trim())
+		.filter(Boolean);
+	const segments = [...strippedSegments, ...parenSegments];
 	for (const segment of segments) {
 		const match = /^(?:makes\s+|yields?\s+)?(\d+)\s+([a-z][a-z\s-]{0,30})$/i.exec(segment);
 		if (!match) continue;

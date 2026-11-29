@@ -378,6 +378,163 @@ test('importRecipeFromUrl records dismissible assumptions for missing metadata, 
 	assert.ok(backend.validateAppState(state));
 });
 
+test('importRecipeFromUrl parses piece yields over container yields, strips colon section headers, and flags partial or all-zero nutrition stale', async () => {
+	assert.deepEqual(parseRecipeServings('1 loaf, 12 slices'), { servings: 12, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf (12 slices)'), { servings: 12, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('2 cups'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('500 g'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('4'), { servings: 4, inferred: false });
+	assert.deepEqual(parseRecipeServings('4-6'), { servings: 4, inferred: false });
+
+	const loafSlicesHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Lemon Poppy Seed Loaf',
+		recipeYield: ['1 loaf', '12 slices'],
+		totalTime: 'PT55M',
+		recipeIngredient: [
+			'Batter:',
+			'2 cups all-purpose flour',
+			'1 tbsp poppy seeds',
+			'Glaze:',
+			'1 cup powdered sugar',
+			'2 tbsp lemon juice'
+		],
+		recipeInstructions: ['Mix batter and bake.', 'Whisk glaze and spoon over cooled loaf.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '210 kcal',
+			fatContent: '6 g',
+			saturatedFatContent: '3.5 g',
+			sodiumContent: '165 mg',
+			carbohydrateContent: '36 g',
+			fiberContent: '1 g',
+			sugarContent: '19 g',
+			proteinContent: '3 g'
+		}
+	});
+
+	const loafSlicesResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/lemon-loaf' },
+		async () =>
+			new Response(loafSlicesHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(loafSlicesResult.recipe.servings, 12);
+	assert.equal(loafSlicesResult.recipe.nutrition.calories, 210);
+	assert.equal(loafSlicesResult.recipe.nutrition.sugar, 19);
+	assert.equal(loafSlicesResult.recipe.nutritionStale, undefined);
+	assert.deepEqual(loafSlicesResult.recipe.ingredients, [
+		{ name: 'all-purpose flour', quantity: 2, unit: 'cup' },
+		{ name: 'poppy seeds', quantity: 1, unit: 'tbsp' },
+		{ name: 'powdered sugar', quantity: 1, unit: 'cup' },
+		{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+	]);
+
+	const containerOnlyAndPartialMacrosHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'High-Protein Cottage Cheese Bread',
+		recipeYield: '1 loaf',
+		totalTime: 'PT45M',
+		recipeIngredient: ['2 cups oat flour', '1 cup cottage cheese'],
+		recipeInstructions: ['Blend and bake until golden.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			calories: '195 kcal',
+			proteinContent: '28 g'
+		}
+	});
+
+	const partialResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/protein-bread' },
+		async () =>
+			new Response(containerOnlyAndPartialMacrosHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(partialResult.recipe.servings, 4);
+	assert.equal(partialResult.recipe.nutrition.calories, 195);
+	assert.equal(partialResult.recipe.nutrition.protein, 28);
+	assert.equal(partialResult.recipe.nutrition.fat, 0);
+	assert.equal(partialResult.recipe.nutritionStale, true);
+	assert.ok(
+		partialResult.assumptions.some((note) => /Servings were not listed.*defaulted to 4/i.test(note))
+	);
+	assert.ok(
+		partialResult.assumptions.some((note) => /Some nutrition fields were not listed/i.test(note))
+	);
+
+	const allHeadersDraft = buildStructuredRecipeDraft(
+		{
+			title: 'Header Fallback Check',
+			description: '',
+			image: '',
+			yield: '4',
+			time: 15,
+			ingredients: ['Batter:', 'Glaze:'],
+			steps: ['Combine and serve.']
+		},
+		'https://recipes.example.com/header-fallback'
+	);
+	assert.equal(allHeadersDraft.recipe.servings, 4);
+	assert.deepEqual(
+		allHeadersDraft.recipe.ingredients.map((item) => item.name),
+		['Batter', 'Glaze']
+	);
+
+	const unstructuredHtml =
+		'<!doctype html><html><body><article><h1>Quick Broth</h1><p>Simmer kombu and bonito flakes in 4 cups water.</p></article></body></html>';
+	const zeroFallback = await importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/quick-broth',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-zero-test',
+				fetcher: async () =>
+					Response.json({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										title: 'Quick Broth',
+										description: '',
+										image: '',
+										time: 10,
+										servings: 4,
+										difficulty: 'Easy',
+										cuisine: 'Japanese',
+										tags: ['Soup'],
+										ingredients: [{ name: 'water', quantity: 4, unit: 'cup' }],
+										steps: ['Simmer gently for 10 minutes.'],
+										nutrition: {
+											calories: 0,
+											fat: 0,
+											saturatedFat: 0,
+											sodium: 0,
+											carbs: 0,
+											fiber: 0,
+											sugar: 0,
+											protein: 0
+										},
+										assumptions: []
+									})
+								}
+							}
+						]
+					})
+			})
+		},
+		async () =>
+			new Response(unstructuredHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(zeroFallback.recipe.nutritionStale, true);
+});
+
 test('importRecipeFromUrl falls back to connected AI on unstructured pages with a single HTML fetch or returns clear 422 guidance', async () => {
 	const unstructuredHtml = `<!doctype html>
 <html>
