@@ -2384,6 +2384,27 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
+	const compileSsrComponent = (filename: string) => {
+		const componentExports: Record<string, unknown> = {};
+		const componentJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		runInNewContext(componentJs, {
+			exports: componentExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR component dependency ${id} in ${filename}`);
+			}
+		});
+		return componentExports;
+	};
+	modMap['#lib/components/MobileDrawer.svelte'] = compileSsrComponent(
+		'src/lib/components/MobileDrawer.svelte'
+	);
+	modMap['#lib/components/ModalDialog.svelte'] = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte'
+	);
 
 	const makeStorage = () => {
 		const store = new Map<string, string>();
