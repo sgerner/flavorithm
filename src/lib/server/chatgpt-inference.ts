@@ -1,4 +1,19 @@
 import { formatRetryWait, parseRetryAfter, type ReasoningSettings } from '#lib/ai-connections.ts';
+
+const wrappedCatalogFetchers = new WeakMap<typeof fetch, typeof fetch>();
+
+export function registerWrappedCatalogFetcher(
+	wrapped: typeof fetch,
+	underlying: typeof fetch
+): typeof fetch {
+	wrappedCatalogFetchers.set(wrapped, wrappedCatalogFetchers.get(underlying) ?? underlying);
+	return wrapped;
+}
+
+export function unwrapCatalogFetcher(fetcher: typeof fetch): typeof fetch | undefined {
+	return wrappedCatalogFetchers.get(fetcher);
+}
+
 /** Official Sign in with ChatGPT plan inference, over the public Responses API. */
 export class ChatGPTInferenceError extends Error {
 	status: number;
@@ -110,6 +125,25 @@ async function limitedJson(response: Response) {
 		reader.releaseLock();
 	}
 }
+function normalizeReasoningLevels(
+	levels: unknown
+): { efforts: string[]; toggle: false } | undefined {
+	if (!Array.isArray(levels)) return undefined;
+	const efforts: string[] = [];
+	for (const level of levels) {
+		const raw =
+			typeof level === 'string'
+				? level
+				: level && typeof level === 'object'
+					? (level as { effort?: unknown }).effort
+					: undefined;
+		if (typeof raw === 'string' && /^[a-z_]{1,24}$/.test(raw) && !efforts.includes(raw)) {
+			efforts.push(raw);
+		}
+	}
+	return efforts.length ? { efforts, toggle: false } : undefined;
+}
+
 export async function listChatGPTModels(
 	accessToken: string,
 	fetcher: typeof fetch = fetch
@@ -146,23 +180,17 @@ export async function listChatGPTModels(
 				typeof model.slug === 'string' &&
 				typeof model.display_name === 'string'
 		)
-		.map((model: any) => ({
-			id: model.slug,
-			name: model.display_name,
-			...(Array.isArray(model.supported_reasoning_levels)
-				? {
-						reasoning: {
-							efforts: model.supported_reasoning_levels
-								.map((level: any) => level?.effort)
-								.filter((effort: unknown) => typeof effort === 'string'),
-							toggle: false
-						}
-					}
-				: {}),
-			vision: Array.isArray(model.input_modalities)
-				? model.input_modalities.includes('image')
-				: false
-		}));
+		.map((model: any) => {
+			const reasoning = normalizeReasoningLevels(model.supported_reasoning_levels);
+			return {
+				id: model.slug,
+				name: model.display_name,
+				...(reasoning ? { reasoning } : {}),
+				vision: Array.isArray(model.input_modalities)
+					? model.input_modalities.includes('image')
+					: false
+			};
+		});
 	if (!models.length)
 		throw new ChatGPTInferenceError(
 			'No eligible ChatGPT models are available for this account.',
