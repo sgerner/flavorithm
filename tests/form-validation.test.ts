@@ -970,7 +970,8 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
-		finishOnboarding
+		finishOnboarding,
+		openRecipeCookDialog
 	});
 `;
 
@@ -1029,6 +1030,7 @@ type PageFormApi = {
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
+	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1127,11 +1129,10 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		const todayMeal = api.kitchen.meals[0];
 		const now = new Date();
 		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-		api.cookingMealId = '';
-		api.cookingRecipeId = todayMeal.recipeId;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
 		api.cookingServings = 0;
 		api.leftoverServings = 5;
-		api.modal = 'cookMeal';
 		api.formSubmitted = true;
 	});
 	const directCookTags = assertValidRenderedAccessibility(
@@ -1144,6 +1145,29 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	);
 	assert.equal(getTagById(directCookTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'false');
 	assert.equal(getTagById(directCookTags, 'cook-deduct')?.attrs['aria-invalid'], 'false');
+
+	const stalePlanCookHtml = renderPageModal((api) => {
+		const todayMeal = api.kitchen.meals[0];
+		const now = new Date();
+		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
+		todayMeal.completedAt = '2026-11-29T12:00:00.000Z';
+		api.formSubmitted = true;
+	});
+	const stalePlanTags = assertValidRenderedAccessibility(
+		stalePlanCookHtml,
+		'+page direct recipe cookMeal stale plan'
+	);
+	assert.equal(getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
+		'cook-todays-plan-help cook-todays-plan-error'
+	);
+	assert.match(
+		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
+		/already marked cooked/i
+	);
 
 	const householdHtml = renderPageModal((api) => {
 		api.modal = 'household';

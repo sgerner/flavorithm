@@ -35,6 +35,7 @@
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
 	import {
+		describeBy,
 		focusFirstInvalid,
 		validateEmail,
 		validateInviteCode,
@@ -731,6 +732,9 @@
 	let cookingMealId = $state('');
 	let cookingRecipeId = $state('');
 	let cookingServings = $state<number | null>(2);
+	let plannedCookMealId = $state('');
+	let plannedCookMealDate = $state('');
+	let plannedCookMealSlot = $state('');
 	let completeTodaysPlan = $state(false);
 	let deductPantry = $state(false);
 	let leftoverServings = $state<number | null>(0);
@@ -759,6 +763,17 @@
 	let cookingServingsError = $derived(
 		formSubmitted && modal === 'cookMeal' && !activeCookingMeal
 			? validatePlannedServings(cookingServings)
+			: ''
+	);
+	let cookPlanError = $derived(
+		formSubmitted && modal === 'cookMeal' && !activeCookingMeal && completeTodaysPlan
+			? validatePlannedCookTarget(
+					kitchen.meals,
+					plannedCookMealId,
+					cookingRecipeId,
+					plannedCookMealDate,
+					plannedCookMealSlot
+				).error
 			: ''
 	);
 	let effectiveCookMaxServings = $derived(
@@ -3445,9 +3460,47 @@
 		cookingMealId = '';
 		cookingRecipeId = '';
 		cookingServings = 2;
+		plannedCookMealId = '';
+		plannedCookMealDate = '';
+		plannedCookMealSlot = '';
 		completeTodaysPlan = false;
 		deductPantry = false;
 		leftoverServings = 0;
+	}
+	function validatePlannedCookTarget(
+		meals: Meal[],
+		targetMealId: string,
+		recipeId: string,
+		expectedDate: string,
+		expectedSlot: string
+	): { meal?: Meal; error: string } {
+		const slotLabel = (expectedSlot.trim() || 'meal').toLowerCase();
+		if (!targetMealId) {
+			return {
+				error: `Today’s planned ${slotLabel} is no longer available. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		const target = meals.find((item) => item.id === targetMealId);
+		if (!target) {
+			return {
+				error: `Today’s planned ${slotLabel} was deleted. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		if (target.completedAt) {
+			return {
+				error: `Today’s planned ${slotLabel} was already marked cooked. Uncheck this option to log a separate unscheduled cook, and review pantry deduction before saving.`
+			};
+		}
+		if (
+			target.recipeId !== recipeId ||
+			(expectedDate && target.date !== expectedDate) ||
+			(expectedSlot && target.slot !== expectedSlot)
+		) {
+			return {
+				error: `Today’s planned ${slotLabel} was moved. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		return { meal: target, error: '' };
 	}
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
@@ -3700,23 +3753,28 @@
 		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
+		lastModal = 'cookMeal';
 		modal = 'cookMeal';
 	}
 	function openRecipeCookDialog(recipe: Recipe, servings = recipe.servings) {
 		const normalizedServings = isValidServings(servings)
 			? servings
 			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
+		const todayDate = dateKey(new Date());
 		const todaysMeal = kitchen.meals.find(
-			(item) =>
-				item.recipeId === recipe.id && !item.completedAt && item.date === dateKey(new Date())
+			(item) => item.recipeId === recipe.id && !item.completedAt && item.date === todayDate
 		);
 		resetMealDialogState();
 		cookingRecipeId = recipe.id;
 		cookingServings = normalizedServings;
+		plannedCookMealId = todaysMeal?.id ?? '';
+		plannedCookMealDate = todaysMeal?.date ?? '';
+		plannedCookMealSlot = todaysMeal?.slot ?? '';
 		completeTodaysPlan = Boolean(todaysMeal);
 		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
+		lastModal = 'cookMeal';
 		selectedMealServings = normalizedServings;
 		modal = 'cookMeal';
 	}
@@ -3730,9 +3788,21 @@
 		const recipeId = scheduledMeal?.recipeId ?? cookingRecipeId;
 		if (!recipeId) return;
 
+		const plannedTarget =
+			!scheduledMeal && completeTodaysPlan
+				? validatePlannedCookTarget(
+						kitchen.meals,
+						plannedCookMealId,
+						recipeId,
+						plannedCookMealDate,
+						plannedCookMealSlot
+					)
+				: { meal: undefined, error: '' };
+
 		if (
 			(!scheduledMeal &&
 				(validatePlannedServings(cookingServings) || typeof cookingServings !== 'number')) ||
+			plannedTarget.error ||
 			validateLeftoverServings(
 				leftoverServings,
 				scheduledMeal
@@ -3750,14 +3820,7 @@
 		}
 		formSubmitted = false;
 		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
-		const todaysPlannedMeal =
-			!scheduledMeal && completeTodaysPlan
-				? kitchen.meals.find(
-						(item) =>
-							item.recipeId === recipeId && !item.completedAt && item.date === dateKey(new Date())
-					)
-				: undefined;
-		const mealToComplete = scheduledMeal ?? todaysPlannedMeal;
+		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
 
 		if (mealToComplete) {
 			let nextKitchen = kitchen;
@@ -6903,14 +6966,7 @@
 						: undefined}
 					{@const targetRecipeId = cookingMeal?.recipeId ?? cookingRecipeId}
 					{@const cookingRecipe = targetRecipeId ? recipesById.get(targetRecipeId) : undefined}
-					{@const todaysPlannedMeal = !cookingMeal
-						? kitchen.meals.find(
-								(meal) =>
-									meal.recipeId === cookingRecipe?.id &&
-									!meal.completedAt &&
-									meal.date === dateKey(new Date())
-							)
-						: undefined}
+					{@const plannedCookSlotLabel = (plannedCookMealSlot.trim() || 'meal').toLowerCase()}
 					{@const displayCookServings =
 						typeof cookingServings === 'number' && isValidServings(cookingServings)
 							? cookingServings
@@ -6936,20 +6992,31 @@
 									/>
 								{/snippet}
 							</FormField>{/if}
-						{#if todaysPlannedMeal}<label class="cook-option" for="cook-todays-plan"
+						{#if !cookingMeal && (plannedCookMealId || completeTodaysPlan)}<label
+								class="cook-option"
+								for="cook-todays-plan"
 								><input
 									id="cook-todays-plan"
 									type="checkbox"
-									aria-describedby="cook-todays-plan-help"
-									aria-invalid="false"
+									aria-describedby={describeBy(
+										'cook-todays-plan-help',
+										cookPlanError && 'cook-todays-plan-error'
+									)}
+									aria-invalid={cookPlanError ? 'true' : 'false'}
 									bind:checked={completeTodaysPlan}
 								/><span
-									><b>Complete today’s planned {todaysPlannedMeal.slot.toLowerCase()}</b><small
+									><b>Complete today’s planned {plannedCookSlotLabel}</b><small
 										id="cook-todays-plan-help"
 										>Marks your scheduled meal cooked instead of adding a duplicate history entry.</small
 									></span
 								></label
-							>{/if}
+							>{#if cookPlanError}<p
+									class="error cook-option-error"
+									id="cook-todays-plan-error"
+									role="alert"
+								>
+									{cookPlanError}
+								</p>{/if}{/if}
 						<label class="cook-option" for="cook-deduct"
 							><input
 								id="cook-deduct"
@@ -7587,6 +7654,9 @@
 	.cook-option small {
 		color: var(--muted);
 		line-height: 1.5;
+	}
+	.cook-option-error {
+		margin: -12px 0 22px;
 	}
 	@media (max-width: 650px) {
 		.pantry-controls {
