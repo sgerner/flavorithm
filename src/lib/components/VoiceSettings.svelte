@@ -110,10 +110,16 @@
 	#voice-settings-heading {
 		scroll-margin-top: 16px;
 	}
+	a {
+		display: inline-flex;
+		align-items: center;
+		min-width: 44px;
+		min-height: 44px;
+	}
 	.voice-links {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 16px;
+		gap: 8px 16px;
 		font-size: 16px;
 	}
 	select,
