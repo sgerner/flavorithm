@@ -38,6 +38,7 @@
 		capture,
 		save,
 		dictate,
+		clearVoice,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
@@ -47,6 +48,7 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		clearVoice?: () => void;
 		voiceBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
@@ -386,6 +388,27 @@
 			error = (e as Error).message;
 		}
 	}
+	function clearSource() {
+		clearImportSourceInPlace(session);
+		clearVoice?.();
+		error = '';
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function discardDraft() {
+		clearVoice?.();
+		session = emptyImportSession();
+		error = '';
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = false;
+		retryAvailable = false;
+	}
 </script>
 
 <div class:draft-heading={isReviewingImportDraft(session)}>
@@ -478,16 +501,7 @@
 						type="button"
 						class="text-button"
 						disabled={busy || reading || voiceBusy}
-						onclick={() => {
-							clearImportSourceInPlace(session);
-							error = '';
-							captureSubmitted = false;
-							draftSubmitted = false;
-							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
-							retryAvailable = false;
-							if (photoInput) photoInput.value = '';
-						}}>Clear</button
+						onclick={clearSource}>Clear</button
 					>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
@@ -781,19 +795,7 @@
 					</FormField>{/each}
 			</div>
 		</details>
-		<button
-			class="text-button"
-			type="button"
-			onclick={() => {
-				session = emptyImportSession();
-				error = '';
-				captureSubmitted = false;
-				draftSubmitted = false;
-				moreDetailsOpen = false;
-				nutritionOpen = false;
-				retryAvailable = false;
-			}}>Discard draft</button
-		>
+		<button class="text-button" type="button" onclick={discardDraft}>Discard draft</button>
 		{#if draft.source}<p class="field-help">
 				<a href={draft.source} target="_blank" rel="noreferrer">Original source</a>
 			</p>{:else}<p class="field-help">

@@ -46,6 +46,7 @@ import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -613,6 +614,7 @@ function createReactivePage(options?: {
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -624,6 +626,7 @@ function createReactivePage(options?: {
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,

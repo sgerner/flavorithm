@@ -69,6 +69,21 @@ addUnits('count:head', 'count', 1, 'head', [
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
 addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
+addUnits('count:loaf', 'count', 1, 'loaf', ['loaf', 'loaves']);
+addUnits('count:bottle', 'count', 1, 'bottle', ['bottle', 'bottles']);
+addUnits('count:package', 'count', 1, 'package', [
+	'package',
+	'packages',
+	'pack',
+	'packs',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets'
+]);
+addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
+addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
+addUnits('count:jar', 'count', 1, 'jar', ['jar', 'jars']);
 addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
 addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
 
@@ -230,10 +245,31 @@ function parseLeadingQuantity(text: string): { quantity: number; rest: string } 
 	return undefined;
 }
 
-export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
+export function hasNonPositiveLeadingQuantity(raw: string): boolean {
 	let working = raw.trim().replace(/\s+/g, ' ');
 	working = working.replace(/^[-*•]\s+/, '').trim();
-	working = working.replace(/[.,;:]$/, '').trim();
+	working = working.replace(/[.,;:]+$/, '').trim();
+	if (!working || /^\[[^\[\]]*\]$/.test(working)) return false;
+	const categoryMatch = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(working);
+	if (categoryMatch && categoryMatch[1].trim()) {
+		working = categoryMatch[1]
+			.trim()
+			.replace(/[.,;:]+$/, '')
+			.trim();
+	}
+	if (!working) return false;
+	const leading = parseLeadingQuantity(working);
+	return leading !== undefined && !(leading.quantity > 0);
+}
+
+export function parseIngredientLine(
+	raw: string,
+	options?: { maxNameLength?: number }
+): ParsedIngredient | undefined {
+	const maxNameLength = options?.maxNameLength ?? 100;
+	let working = raw.trim().replace(/\s+/g, ' ');
+	working = working.replace(/^[-*•]\s+/, '').trim();
+	working = working.replace(/[.,;:]+$/, '').trim();
 	if (!working || /^\[[^\[\]]*\]$/.test(working)) return undefined;
 
 	let category = 'Pantry';
@@ -241,7 +277,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	if (categoryMatch && categoryMatch[1].trim()) {
 		working = categoryMatch[1]
 			.trim()
-			.replace(/[.,;:]$/, '')
+			.replace(/[.,;:]+$/, '')
 			.trim();
 		const parsedCategory = categoryMatch[2].trim().replace(/\s+/g, ' ').slice(0, 60);
 		if (parsedCategory) category = parsedCategory;
@@ -250,7 +286,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 
 	const leading = parseLeadingQuantity(working);
 	if (!leading) {
-		const name = working.slice(0, 100).trim();
+		const name = working.slice(0, maxNameLength).trim();
 		return name ? { name, quantity: 1, unit: 'each', category } : undefined;
 	}
 	if (!(leading.quantity > 0)) return undefined;
@@ -265,9 +301,9 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 		if (/^of$/i.test(candidateName)) candidateName = '';
 		else candidateName = candidateName.replace(/^of\s+/i, '').trim();
 		candidateName = candidateName
-			.replace(/[.,;:]$/, '')
+			.replace(/[.,;:]+$/, '')
 			.trim()
-			.slice(0, 100)
+			.slice(0, maxNameLength)
 			.trim();
 		if (candidateName) {
 			return {
@@ -281,17 +317,24 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 
 	const fallbackName = rest
 		.replace(/^of\s+/i, '')
-		.replace(/[.,;:]$/, '')
+		.replace(/[.,;:]+$/, '')
 		.trim()
-		.slice(0, 100)
+		.slice(0, maxNameLength)
 		.trim();
 	return fallbackName ? { name: fallbackName, quantity, unit: 'each', category } : undefined;
 }
 
 export function parseIngredientLines(input: string): ParsedIngredient[] {
-	return input
+	const segments = input
 		.split(/[,;\r\n]+(?![^\[\]]*\])/)
-		.map((segment) => parseIngredientLine(segment))
+		.map((segment) => segment.trim())
+		.filter(Boolean);
+	return segments
+		.map((segment, index) =>
+			parseIngredientLine(
+				segments.length > 1 && index > 0 ? segment.replace(/^([-*•]\s+)?and\s+/i, '$1') : segment
+			)
+		)
 		.filter((item): item is ParsedIngredient => item !== undefined);
 }
 

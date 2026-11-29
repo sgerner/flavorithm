@@ -1,3 +1,8 @@
+import {
+	hasNonPositiveLeadingQuantity,
+	parseIngredientLine,
+	roundShoppingQuantity
+} from './domain.ts';
 import type { ShoppingItem } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
@@ -5,13 +10,12 @@ export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
 export type ResumeDialog = '' | VoiceDialog;
 
-const QUICK_SHOPPING_ITEM_PATTERN =
-	/^(\d+(?:\.\d+)?)(?:\s*(g|grams?|kg|kilograms?|mg|oz|ounces?|lbs?|pounds?|ml|milliliters?|millilitres?|l|liters?|litres?|cups?|tbsp|tablespoons?|tsp|teaspoons?|pt|pints?|qt|quarts?|gal|gallons?|pieces?|whole|each|cans?|cloves?|bunch(?:es)?|heads?|slices?|loaf|loaves|bottles?|packs?|packages?|bags?|boxes?|jars?)\s+(?:of\s+)?|\s+)(.+)$/i;
-
 class VoiceUserError extends Error {
-	constructor(message: string) {
+	readonly status?: number;
+	constructor(message: string, status?: number) {
 		super(message);
 		this.name = 'VoiceUserError';
+		this.status = status;
 	}
 }
 
@@ -47,12 +51,45 @@ export function appendVoiceTranscript(
 export type QuickShoppingParseOptions = {
 	createId?: () => string;
 	split?: boolean;
+	typedPrefix?: string;
 };
 
 export type QuickShoppingParseResult = {
 	items: ShoppingItem[];
 	error?: string;
 };
+
+function parseQuickShoppingChunk(
+	chunk: string,
+	split: boolean,
+	createId: () => string
+): QuickShoppingParseResult {
+	const segments = (split ? chunk.split(/[,;\r\n]+(?![^\[\]]*\])/) : [chunk])
+		.map((segment) => segment.trim())
+		.filter(Boolean);
+	const items: ShoppingItem[] = [];
+	for (let i = 0; i < segments.length; i++) {
+		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
+		if (split && segments.length > 1 && i > 0) {
+			value = value.replace(/^([-*•]\s+)?and\s+/i, '$1').trim();
+		}
+		if (!value) continue;
+		if (hasNonPositiveLeadingQuantity(value)) {
+			return { items: [], error: 'Enter a quantity above zero.' };
+		}
+		const parsed = parseIngredientLine(value, { maxNameLength: 200 });
+		if (!parsed) continue;
+		const quantity = Math.min(1_000_000, roundShoppingQuantity(parsed.quantity) || parsed.quantity);
+		items.push({
+			id: createId(),
+			name: parsed.name,
+			quantity,
+			unit: parsed.unit.slice(0, 40),
+			checked: false
+		});
+	}
+	return { items };
+}
 
 export function parseQuickShoppingItems(
 	input: string,
@@ -62,47 +99,25 @@ export function parseQuickShoppingItems(
 		typeof options === 'function' ? { createId: options } : (options ?? {});
 	const createId = resolvedOptions.createId ?? (() => globalThis.crypto.randomUUID());
 	const split = resolvedOptions.split ?? true;
-	const segments = (split ? input.split(/[,\n;]/) : [input])
-		.map((segment) => segment.trim())
-		.filter(Boolean);
-	const items: ShoppingItem[] = [];
-	for (let i = 0; i < segments.length; i++) {
-		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
-		if (split && segments.length > 1 && i > 0) value = value.replace(/^and\s+/i, '').trim();
-		if (!value) continue;
-		const match = value.match(QUICK_SHOPPING_ITEM_PATTERN);
-		if (match) {
-			const parsedQuantity = Number(match[1]);
-			if (!Number.isFinite(parsedQuantity) || parsedQuantity <= 0) {
-				return { items: [], error: 'Enter a quantity above zero.' };
+	const prefix = resolvedOptions.typedPrefix?.replace(/[\s,;.]+$/, '').trim() ?? '';
+	if (split && prefix) {
+		const trimmed = input.trim();
+		if (trimmed.replace(/[\s,;.]+$/, '').trim() === prefix) {
+			return parseQuickShoppingChunk(prefix, false, createId);
+		}
+		if (trimmed.startsWith(prefix)) {
+			const remainder = trimmed.slice(prefix.length);
+			const separatorMatch = /^\s*[,;\r\n]+\s*(.*)$/s.exec(remainder);
+			if (separatorMatch) {
+				const prefixResult = parseQuickShoppingChunk(prefix, false, createId);
+				if (prefixResult.error) return prefixResult;
+				const suffixResult = parseQuickShoppingChunk(separatorMatch[1], true, createId);
+				if (suffixResult.error) return suffixResult;
+				return { items: [...prefixResult.items, ...suffixResult.items] };
 			}
-			const rawName = match[3].trim().slice(0, 200);
-			if (!rawName) continue;
-			const quantity = Math.min(
-				1_000_000,
-				Math.round(parsedQuantity * 100) / 100 || parsedQuantity
-			);
-			const unit = (match[2] ? match[2].toLowerCase() : 'piece').slice(0, 40);
-			items.push({
-				id: createId(),
-				name: rawName,
-				quantity,
-				unit,
-				checked: false
-			});
-		} else {
-			const rawName = value.slice(0, 200);
-			if (!rawName) continue;
-			items.push({
-				id: createId(),
-				name: rawName,
-				quantity: 1,
-				unit: 'piece',
-				checked: false
-			});
 		}
 	}
-	return { items };
+	return parseQuickShoppingChunk(input, split, createId);
 }
 
 export function resolveVoiceProvider(
@@ -273,11 +288,10 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 		const base = current.replace(/\s+$/, '');
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
-	if (target === 'shopping') {
-		return appendVoiceTranscript(current, text, ', ', 2000);
-	}
-	const base = current.trim().replace(/,+\s*$/, '');
-	return [base, text].filter(Boolean).join(', ');
+	const maxLength = target === 'shopping' ? 2000 : 20000;
+	const cleaned = text.replace(/\.+$/, '').trim();
+	if (!cleaned) return current.slice(0, maxLength);
+	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }
 
 function statusFallbackMessage(status: number): string {
@@ -334,13 +348,13 @@ export class VoiceCapture {
 	private callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	};
 	constructor(callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	}) {
 		this.callbacks = callbacks;
@@ -613,7 +627,10 @@ export class VoiceCapture {
 					typeof (parsed as { error?: unknown }).error === 'string'
 						? (parsed as { error: string }).error.trim()
 						: '';
-				throw new VoiceUserError(serverMessage || statusFallbackMessage(response.status));
+				throw new VoiceUserError(
+					serverMessage || statusFallbackMessage(response.status),
+					response.status
+				);
 			}
 			if (!validJson || parsed === null || typeof parsed !== 'object') {
 				throw new VoiceUserError(
@@ -641,7 +658,8 @@ export class VoiceCapture {
 				this.callbacks.error(
 					error instanceof VoiceUserError
 						? error.message
-						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.'
+						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.',
+					error instanceof VoiceUserError ? error.status : undefined
 				);
 			}
 		} finally {

@@ -1,0 +1,762 @@
+import {
+	canAppendImportTranscript,
+	isReviewingImportDraft,
+	type ImportSession
+} from '#lib/import-session.ts';
+import type { User } from '#lib/types.ts';
+import {
+	appendDictatedText,
+	isVoiceTargetActive,
+	parseQuickShoppingItems,
+	planVoiceRetry,
+	planVoiceStart,
+	VoiceCapture,
+	type QuickShoppingParseResult,
+	type ResumeDialog,
+	type VoiceState,
+	type VoiceTarget
+} from '#lib/voice-capture.ts';
+import { voiceProviders, type VoiceOptions, type VoiceProvider } from '#lib/voice-config.ts';
+
+export type VoiceBannerElements = {
+	sessionEl: HTMLDivElement | null;
+	stopButton: HTMLButtonElement | null;
+	cancelButton: HTMLButtonElement | null;
+	retryButton: HTMLButtonElement | null;
+};
+
+export type VoiceCaptureCallbacks = {
+	state: (value: VoiceState) => void;
+	text: (value: string) => void;
+	error: (value: string, status?: number) => void;
+	retained?: (value: boolean) => void;
+};
+
+export type VoiceCaptureLike = {
+	readonly hasRetainedAudio: boolean;
+	start: (options: VoiceOptions) => Promise<void>;
+	retry: (options: VoiceOptions) => Promise<void>;
+	stop: () => void;
+	cancel: () => void;
+	discard: () => void;
+};
+
+export type VoiceRecordingBinding = {
+	ownerId: string;
+	target: VoiceTarget;
+	importSession: ImportSession | null;
+};
+
+export type VoiceControllerSnapshot = {
+	provider: VoiceProvider;
+	model: string;
+	apiKey: string;
+	localAvailable: boolean;
+	state: VoiceState;
+	starting: boolean;
+	retained: boolean;
+	error: string;
+	target: VoiceTarget | '';
+	ownerId: string;
+	busy: boolean;
+	shoppingTypedPrefix: string;
+	shoppingDictated: boolean;
+};
+
+export type VoiceControllerHost = {
+	getUser: () => User | null;
+	getModal: () => string;
+	setModal: (modal: string) => void;
+	getPage: () => string;
+	navigate: (page: string) => void;
+	getOverlay: () => boolean;
+	getResumeDialog: () => ResumeDialog;
+	setResumeDialog: (value: ResumeDialog) => void;
+	clearPendingAIContinuation: () => void;
+	clearModalError: () => void;
+	closeMobileNav: () => void;
+	openAuthentication: () => void;
+	openVoiceSettingsModal: () => void | Promise<void>;
+	openImportModal: () => void;
+	getImportSession: () => ImportSession;
+	getPantryInput: () => string;
+	setPantryInput: (value: string) => void;
+	getShoppingText: () => string;
+	setShoppingText: (value: string) => void;
+	notify: (message: string) => void;
+	onUnauthorized?: () => void | Promise<void>;
+	tick?: () => Promise<void>;
+	fetchImpl?: typeof fetch;
+	getStorage?: () => Pick<Storage, 'getItem'> | null;
+	createCapture?: (callbacks: VoiceCaptureCallbacks) => VoiceCaptureLike;
+	onChange?: (snapshot: VoiceControllerSnapshot) => void;
+};
+
+export function createInitialVoiceSnapshot(): VoiceControllerSnapshot {
+	return {
+		provider: 'auto',
+		model: '',
+		apiKey: '',
+		localAvailable: false,
+		state: 'idle',
+		starting: false,
+		retained: false,
+		error: '',
+		target: '',
+		ownerId: '',
+		busy: false,
+		shoppingTypedPrefix: '',
+		shoppingDictated: false
+	};
+}
+
+export function createVoiceController(host: VoiceControllerHost) {
+	let provider: VoiceProvider = 'auto';
+	let model = '';
+	let apiKey = '';
+	let localAvailable = false;
+	let state: VoiceState = 'idle';
+	let starting = false;
+	let retained = false;
+	let error = '';
+	let binding: VoiceRecordingBinding | null = null;
+	let shoppingTypedPrefix = '';
+	let shoppingDictated = false;
+	let activeAccountId = '';
+	let availabilityRequestId = 0;
+
+	let capture: VoiceCaptureLike | undefined;
+	let returnFocus: HTMLElement | null = null;
+	let shoppingMicButton: HTMLButtonElement | null = null;
+	let bannerElements: VoiceBannerElements = {
+		sessionEl: null,
+		stopButton: null,
+		cancelButton: null,
+		retryButton: null
+	};
+
+	const nextTick = () => (host.tick ? host.tick() : Promise.resolve());
+	const getBusy = () => starting || state !== 'idle';
+	const getTarget = (): VoiceTarget | '' => binding?.target ?? '';
+	const getOwnerId = (): string => binding?.ownerId ?? '';
+
+	function snapshot(): VoiceControllerSnapshot {
+		return {
+			provider,
+			model,
+			apiKey,
+			localAvailable,
+			state,
+			starting,
+			retained,
+			error,
+			target: getTarget(),
+			ownerId: getOwnerId(),
+			busy: getBusy(),
+			shoppingTypedPrefix,
+			shoppingDictated
+		};
+	}
+
+	function emit() {
+		host.onChange?.(snapshot());
+	}
+
+	function isFocusManagedByVoice(): boolean {
+		if (typeof document === 'undefined') return false;
+		const active = document.activeElement;
+		return (
+			!active ||
+			active === document.body ||
+			active === returnFocus ||
+			active === shoppingMicButton ||
+			Boolean(bannerElements.sessionEl?.contains(active))
+		);
+	}
+
+	function scheduleIdleFocus(endedTarget: VoiceTarget | '', restoreEl: HTMLElement | null) {
+		if (!endedTarget || !restoreEl) return;
+		void nextTick().then(() => {
+			if (
+				!getBusy() &&
+				!retained &&
+				isVoiceTargetActive(endedTarget, {
+					modal: host.getModal(),
+					page: host.getPage(),
+					overlay: host.getOverlay(),
+					reviewingDraft: isReviewingImportDraft(host.getImportSession())
+				}) &&
+				restoreEl.isConnected &&
+				!(restoreEl as HTMLButtonElement).disabled
+			) {
+				restoreEl.focus();
+			}
+		});
+	}
+
+	function clearSession(restoreFocus = true) {
+		const target = getTarget();
+		const restoreEl = target === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
+		const shouldRestore = restoreFocus && Boolean(target) && isFocusManagedByVoice();
+		const current = capture;
+		capture = undefined;
+		current?.cancel();
+		starting = false;
+		state = 'idle';
+		retained = false;
+		error = '';
+		binding = null;
+		returnFocus = null;
+		emit();
+		if (shouldRestore) {
+			scheduleIdleFocus(target, restoreEl);
+		}
+	}
+
+	function resetShoppingDraft() {
+		if (!shoppingTypedPrefix && !shoppingDictated) return;
+		shoppingTypedPrefix = '';
+		shoppingDictated = false;
+		emit();
+	}
+
+	function loadSavedPreferences(ownerId: string) {
+		provider = 'auto';
+		model = '';
+		const storage =
+			host.getStorage?.() ??
+			(typeof localStorage !== 'undefined' ? (localStorage as Pick<Storage, 'getItem'>) : null);
+		if (!storage || !ownerId) return;
+		try {
+			const saved = JSON.parse(storage.getItem(`flavorithm-voice:${ownerId}`) || '{}');
+			const spec = voiceProviders.find((item) => item.id === saved.provider);
+			if (spec) {
+				provider = spec.id;
+				model =
+					'models' in spec
+						? (spec.models as readonly string[]).includes(saved.model)
+							? saved.model
+							: spec.models[0]
+						: '';
+			}
+		} catch {
+			// Ignore malformed or inaccessible local voice preference JSON.
+		}
+	}
+
+	function probeLocalAvailability(ownerId: string) {
+		const fetchFn = host.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+		if (!fetchFn || !ownerId) {
+			localAvailable = false;
+			emit();
+			return;
+		}
+		const requestId = ++availabilityRequestId;
+		void fetchFn('/api/voice')
+			.then((res) => (res.ok ? res.json() : null))
+			.then((data) => {
+				if (requestId !== availabilityRequestId) return;
+				if (host.getUser()?.id === ownerId) {
+					localAvailable = Boolean(data?.localAvailable);
+					emit();
+				}
+			})
+			.catch(() => {
+				if (requestId !== availabilityRequestId) return;
+				if (host.getUser()?.id === ownerId) {
+					localAvailable = false;
+					emit();
+				}
+			});
+	}
+
+	function hasRetainedForOwner(userId: string | null | undefined): boolean {
+		if (!userId) return false;
+		return Boolean(retained && capture?.hasRetainedAudio && binding?.ownerId === userId);
+	}
+
+	function syncUser(user: User | null): { preservedRetained: boolean; switchedAccount: boolean } {
+		const nextId = user?.id ?? '';
+		if (!nextId) {
+			availabilityRequestId++;
+			if (retained && capture?.hasRetainedAudio && binding?.ownerId) {
+				activeAccountId = binding.ownerId;
+				localAvailable = false;
+				emit();
+				return { preservedRetained: true, switchedAccount: false };
+			}
+			if (activeAccountId) {
+				clearSession(false);
+				shoppingTypedPrefix = '';
+				shoppingDictated = false;
+				apiKey = '';
+				provider = 'auto';
+				model = '';
+				localAvailable = false;
+				activeAccountId = '';
+				emit();
+			} else if (localAvailable) {
+				localAvailable = false;
+				emit();
+			}
+			return { preservedRetained: false, switchedAccount: false };
+		}
+
+		const foreignRetained = Boolean(binding?.ownerId && binding.ownerId !== nextId);
+		const switchedAccount = Boolean(
+			(activeAccountId && activeAccountId !== nextId) || foreignRetained
+		);
+		if (switchedAccount) {
+			clearSession(false);
+			shoppingTypedPrefix = '';
+			shoppingDictated = false;
+			apiKey = '';
+			localAvailable = false;
+			activeAccountId = nextId;
+			loadSavedPreferences(nextId);
+			emit();
+			probeLocalAvailability(nextId);
+			return { preservedRetained: false, switchedAccount: true };
+		}
+
+		if (hasRetainedForOwner(nextId)) {
+			activeAccountId = nextId;
+			emit();
+			probeLocalAvailability(nextId);
+			return { preservedRetained: true, switchedAccount: false };
+		}
+
+		if (activeAccountId !== nextId) {
+			if (getBusy() && (!binding?.ownerId || binding.ownerId !== nextId)) {
+				clearSession(false);
+			}
+			activeAccountId = nextId;
+			localAvailable = false;
+			loadSavedPreferences(nextId);
+			emit();
+			probeLocalAvailability(nextId);
+			return { preservedRetained: false, switchedAccount: false };
+		}
+
+		return { preservedRetained: Boolean(retained), switchedAccount: false };
+	}
+
+	function signOut() {
+		availabilityRequestId++;
+		clearSession(false);
+		shoppingTypedPrefix = '';
+		shoppingDictated = false;
+		apiKey = '';
+		provider = 'auto';
+		model = '';
+		localAvailable = false;
+		activeAccountId = '';
+		emit();
+	}
+
+	function syncView(view: {
+		modal: string;
+		page: string;
+		overlay: boolean;
+		reviewingDraft: boolean;
+	}) {
+		const target = getTarget();
+		if (!target) return;
+		if (getBusy() && !isVoiceTargetActive(target, view)) {
+			clearSession(true);
+		}
+	}
+
+	function clearImportAudio(restoreFocus = false) {
+		if (getTarget() === 'import') {
+			clearSession(restoreFocus);
+		}
+	}
+
+	function openSettings() {
+		const modal = host.getModal();
+		const target = getTarget();
+		if (target === 'import') {
+			const session = host.getImportSession();
+			if (session.reviewingDraft) session.reviewingDraft = false;
+		}
+		host.clearPendingAIContinuation();
+		if (modal === 'pantry' || modal === 'import') host.setResumeDialog(modal);
+		else if (target === 'pantry' || target === 'import') host.setResumeDialog(target);
+		else host.setResumeDialog('');
+		void host.openVoiceSettingsModal();
+	}
+
+	function discardRecording() {
+		capture?.discard();
+		clearSession(true);
+	}
+
+	async function retry() {
+		const target = getTarget();
+		if (getBusy() || !capture?.hasRetainedAudio || !target || !binding) return;
+		const currentUser = host.getUser();
+		if (binding.ownerId && currentUser && currentUser.id !== binding.ownerId) {
+			signOut();
+			syncUser(currentUser);
+			return;
+		}
+		if (target === 'import') {
+			const currentSession = host.getImportSession();
+			if (!binding.importSession || currentSession !== binding.importSession) {
+				clearSession(false);
+				return;
+			}
+			if (currentSession.reviewingDraft) {
+				currentSession.reviewingDraft = false;
+			}
+		}
+		const plan = planVoiceRetry({
+			modal: host.getModal(),
+			voiceTarget: target,
+			provider,
+			localAvailable,
+			signedIn: Boolean(currentUser),
+			apiKey
+		});
+		if (plan.action === 'auth') {
+			host.clearPendingAIContinuation();
+			host.setResumeDialog(plan.resumeDialog);
+			host.openAuthentication();
+			host.notify(plan.message);
+			return;
+		}
+		if (plan.action === 'settings') {
+			host.clearPendingAIContinuation();
+			host.setResumeDialog(plan.resumeDialog);
+			void host.openVoiceSettingsModal();
+			host.notify(plan.message);
+			return;
+		}
+		if (plan.action === 'error') {
+			error = plan.message;
+			emit();
+			host.notify(plan.message);
+			return;
+		}
+		error = '';
+		emit();
+		await capture.retry({
+			provider: plan.provider,
+			model,
+			apiKey
+		});
+	}
+
+	function applyShoppingTranscript(text: string) {
+		const current = host.getShoppingText();
+		if (!shoppingDictated) {
+			shoppingTypedPrefix = current.replace(/[\s,;.]+$/, '').trim();
+			shoppingDictated = true;
+		}
+		const next = appendDictatedText('shopping', current, text);
+		host.setShoppingText(next);
+	}
+
+	function onShoppingInput(nextValue: string) {
+		const trimmed = nextValue.trim();
+		if (!trimmed) {
+			resetShoppingDraft();
+			return;
+		}
+		if (!shoppingDictated) return;
+		if (shoppingTypedPrefix) {
+			const stripped = trimmed.replace(/[\s,;.]+$/, '').trim();
+			if (stripped === shoppingTypedPrefix) {
+				shoppingTypedPrefix = '';
+				shoppingDictated = false;
+				emit();
+				return;
+			}
+			if (!trimmed.startsWith(shoppingTypedPrefix)) {
+				shoppingTypedPrefix = '';
+				emit();
+			}
+		}
+	}
+
+	function parseShoppingQuickAdd(raw: string, createId?: () => string): QuickShoppingParseResult {
+		return parseQuickShoppingItems(raw, {
+			split: shoppingDictated,
+			typedPrefix: shoppingTypedPrefix,
+			createId
+		});
+	}
+
+	async function start(target: VoiceTarget) {
+		if (getBusy()) return;
+		if (target === 'import') {
+			const session = host.getImportSession();
+			if (session.reviewingDraft) {
+				session.reviewingDraft = false;
+			}
+		}
+		const currentUser = host.getUser();
+		const plan = planVoiceStart({
+			target,
+			modal: host.getModal(),
+			provider,
+			localAvailable,
+			signedIn: Boolean(currentUser),
+			apiKey
+		});
+		if (plan.action === 'auth') {
+			host.clearPendingAIContinuation();
+			host.setResumeDialog(plan.resumeDialog);
+			host.openAuthentication();
+			host.notify(plan.message);
+			return;
+		}
+		if (plan.action === 'settings') {
+			host.clearPendingAIContinuation();
+			host.setResumeDialog(plan.resumeDialog);
+			void host.openVoiceSettingsModal();
+			host.notify(plan.message);
+			return;
+		}
+
+		const activeEl =
+			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+				? document.activeElement
+				: null;
+		clearSession(false);
+		host.setResumeDialog('');
+		returnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
+
+		if (target === 'import') {
+			if (host.getModal() !== 'import') host.openImportModal();
+		} else if (target === 'pantry') {
+			host.closeMobileNav();
+			host.clearModalError();
+			host.setModal('pantry');
+		} else {
+			host.closeMobileNav();
+			host.clearModalError();
+			host.setModal('');
+			if (host.getPage() !== 'shopping') host.navigate('shopping');
+		}
+
+		const startedOwner = host.getUser()?.id ?? '';
+		const startedImportSession = target === 'import' ? host.getImportSession() : null;
+		starting = true;
+		binding = {
+			ownerId: startedOwner,
+			target,
+			importSession: startedImportSession
+		};
+		emit();
+
+		const createCaptureInstance =
+			host.createCapture ?? ((callbacks: VoiceCaptureCallbacks) => new VoiceCapture(callbacks));
+		const instance = createCaptureInstance({
+			state: (value) => {
+				if (capture !== instance) return;
+				const focusInVoiceUi = isFocusManagedByVoice();
+				state = value;
+				if (value === 'recording') {
+					emit();
+					if (focusInVoiceUi) {
+						void nextTick().then(() => {
+							if (capture === instance && state === 'recording') {
+								bannerElements.stopButton?.focus();
+							}
+						});
+					}
+				} else if (value === 'transcribing') {
+					emit();
+					if (focusInVoiceUi) {
+						void nextTick().then(() => {
+							if (capture === instance && state === 'transcribing') {
+								bannerElements.cancelButton?.focus();
+							}
+						});
+					}
+				} else if (value === 'idle') {
+					starting = false;
+					if (instance.hasRetainedAudio) {
+						emit();
+						if (focusInVoiceUi) {
+							void nextTick().then(() => {
+								if (capture === instance && retained) {
+									bannerElements.retryButton?.focus();
+								}
+							});
+						}
+					} else {
+						const endedTarget = getTarget();
+						const restoreEl =
+							endedTarget === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
+						binding = null;
+						returnFocus = null;
+						emit();
+						if (focusInVoiceUi) {
+							scheduleIdleFocus(endedTarget, restoreEl);
+						}
+					}
+				}
+			},
+			retained: (value) => {
+				if (capture === instance) {
+					retained = value;
+					emit();
+				}
+			},
+			text: (text) => {
+				if (
+					capture !== instance ||
+					getTarget() !== target ||
+					!isVoiceTargetActive(target, {
+						modal: host.getModal(),
+						page: host.getPage(),
+						overlay: host.getOverlay(),
+						reviewingDraft: isReviewingImportDraft(host.getImportSession())
+					})
+				) {
+					return;
+				}
+				const liveUserId = host.getUser()?.id ?? '';
+				if (target === 'import') {
+					const liveSession = host.getImportSession();
+					if (
+						!startedImportSession ||
+						!canAppendImportTranscript({
+							modal: host.getModal(),
+							currentSession: liveSession,
+							startedSession: startedImportSession,
+							currentUserId: liveUserId || undefined,
+							startedUserId: startedOwner || undefined
+						})
+					) {
+						return;
+					}
+					error = '';
+					liveSession.text = appendDictatedText('import', liveSession.text, text);
+					emit();
+				} else if (target === 'pantry') {
+					if (liveUserId !== startedOwner) return;
+					error = '';
+					host.setPantryInput(
+						appendDictatedText('pantry', host.getPantryInput(), text).slice(0, 20000)
+					);
+					emit();
+					host.notify('Review your ingredients, then add them.');
+				} else {
+					if (liveUserId !== startedOwner) return;
+					error = '';
+					applyShoppingTranscript(text);
+					emit();
+					host.notify('Review your items, then add them.');
+				}
+			},
+			error: (message, status) => {
+				if (capture === instance) {
+					error = message;
+					emit();
+					host.notify(message);
+					if (status === 401) {
+						void host.onUnauthorized?.();
+					}
+				}
+			}
+		});
+
+		capture = instance;
+		void nextTick().then(() => {
+			if (capture === instance && isFocusManagedByVoice()) {
+				if (state === 'recording') bannerElements.stopButton?.focus();
+				else if (starting) bannerElements.cancelButton?.focus();
+			}
+		});
+
+		try {
+			await instance.start({ provider: plan.provider, model, apiKey });
+		} finally {
+			if (capture === instance) {
+				const focusInVoiceUi = isFocusManagedByVoice();
+				starting = false;
+				if (state === 'idle' && !instance.hasRetainedAudio) {
+					const endedTarget = getTarget();
+					const restoreEl =
+						endedTarget === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
+					binding = null;
+					returnFocus = null;
+					emit();
+					if (focusInVoiceUi) {
+						scheduleIdleFocus(endedTarget, restoreEl);
+					}
+				} else {
+					emit();
+				}
+			}
+		}
+	}
+
+	return {
+		get snapshot() {
+			return snapshot();
+		},
+		setProvider(value: VoiceProvider) {
+			if (provider === value) return;
+			provider = value;
+			emit();
+		},
+		setModel(value: string) {
+			if (model === value) return;
+			model = value;
+			emit();
+		},
+		setApiKey(value: string) {
+			if (apiKey === value) return;
+			apiKey = value;
+			emit();
+		},
+		setLocalAvailable(value: boolean) {
+			if (localAvailable === value) return;
+			localAvailable = value;
+			emit();
+		},
+		setShoppingMicButton(el: HTMLButtonElement | null | undefined) {
+			shoppingMicButton = el ?? null;
+		},
+		registerBannerElements(elements: VoiceBannerElements) {
+			bannerElements = elements;
+		},
+		hasRetainedForOwner,
+		syncUser,
+		signOut,
+		syncView,
+		clearSession,
+		clearImportAudio,
+		openSettings,
+		discardRecording,
+		retry,
+		start,
+		stop() {
+			capture?.stop();
+		},
+		dictate() {
+			if (getBusy()) return;
+			void start('pantry');
+		},
+		dictateRecipe() {
+			if (getBusy()) return;
+			void start('import');
+		},
+		dictateShopping() {
+			if (getBusy()) return;
+			void start('shopping');
+		},
+		onShoppingInput,
+		resetShoppingDraft,
+		parseShoppingQuickAdd,
+		destroy() {
+			availabilityRequestId++;
+			clearSession(false);
+		}
+	};
+}
