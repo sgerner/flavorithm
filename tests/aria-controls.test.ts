@@ -17,6 +17,7 @@ import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
@@ -388,6 +389,7 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/identity-headers.ts': identityHeadersMod,
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),

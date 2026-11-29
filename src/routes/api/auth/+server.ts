@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { z } from 'zod';
 import {
 	ApiError,
+	assertIdentityPreconditions,
 	assertSameOrigin,
 	clientAddress,
 	consumeRateLimit,
@@ -104,10 +105,24 @@ export const POST: RequestHandler = async (event) => {
 		if (authMode !== 'local') {
 			throw new ApiError(403, 'Local password authentication is disabled for this installation.');
 		}
-		const parsed = authActionSchema.safeParse(await readJson(event.request));
+		const rawBody = await readJson(event.request);
+		const parsed = authActionSchema.safeParse(rawBody);
 		if (!parsed.success)
 			throw new ApiError(400, 'Please provide a valid auth action, email and password');
 		const payload = parsed.data;
+		if (
+			(payload.action === 'logout' ||
+				payload.action === 'deleteAccount' ||
+				payload.action === 'requestEmailVerification') &&
+			event.locals.user
+		) {
+			assertIdentityPreconditions(event.locals.user, {
+				request: event.request,
+				url: event.url,
+				body: rawBody,
+				checkHousehold: false
+			});
+		}
 		if (payload.action === 'logout') {
 			deleteSession(event.cookies.get('flavorithm_session'));
 			event.cookies.delete('flavorithm_session', { path: '/' });

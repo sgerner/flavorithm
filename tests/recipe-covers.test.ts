@@ -383,3 +383,110 @@ test('solo recipe covers block solo leave and unconfirmed household join without
 	assert.equal(joined.householdId, partner.householdId);
 	assert.equal(readCover(soloHouseholdId, coverId), undefined);
 });
+
+test('POST /api/recipe-covers returns 409 identity_mismatch when uploader leaves or deletes household mid-upload', async () => {
+	const { user: host } = await backend.registerUser(
+		'Mid-upload Host',
+		'midupload-host@example.com',
+		'secure midupload host pass'
+	);
+	const { user: uploader } = await backend.registerUser(
+		'Mid-upload Member',
+		'midupload-member@example.com',
+		'secure midupload member pass'
+	);
+	const invite = backend.createHouseholdInvite(host);
+	const sharedMember = backend.joinHousehold(uploader, invite.inviteCode, { confirmReplace: true });
+	const sharedHouseholdId = sharedMember.householdId;
+
+	const jpeg = await sharp({
+		create: { width: 80, height: 60, channels: 3, background: '#884422' }
+	})
+		.jpeg()
+		.toBuffer();
+
+	// 1. Member is removed from the shared household while the JPEG upload stream is already in flight.
+	let releaseUploadBody!: () => void;
+	const bodyGate = new Promise<void>((resolve) => {
+		releaseUploadBody = resolve;
+	});
+	const inFlightStream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			await bodyGate;
+			controller.enqueue(new Uint8Array(jpeg));
+			controller.close();
+		}
+	});
+	const pendingUpload = upload.POST({
+		locals: { user: { ...sharedMember } },
+		url: new URL('http://localhost/api/recipe-covers'),
+		request: new Request('http://localhost/api/recipe-covers', {
+			method: 'POST',
+			headers: {
+				Origin: 'http://localhost',
+				'Content-Type': 'image/jpeg',
+				'X-Flavorithm-User-Id': sharedMember.id,
+				'X-Flavorithm-Household-Id': sharedHouseholdId
+			},
+			body: inFlightStream,
+			duplex: 'half'
+		} as RequestInit)
+	} as never);
+
+	backend.removeHouseholdMember(host, sharedMember.id);
+	releaseUploadBody();
+
+	const removedResponse = await pendingUpload;
+	assert.equal(removedResponse.status, 409);
+	const removedPayload = await removedResponse.json();
+	assert.equal(removedPayload.code, 'identity_mismatch');
+
+	const leakedCovers = backend
+		.getDatabase()
+		.prepare('SELECT COUNT(*) AS count FROM recipe_covers WHERE household_id = ?')
+		.get(sharedHouseholdId) as { count: number };
+	assert.equal(leakedCovers.count, 0);
+
+	// 2. Solo household is deleted via confirmReplace join mid-upload -> returns 409 instead of 500 FK error.
+	const { user: soloUploader } = await backend.registerUser(
+		'Mid-upload Solo',
+		'midupload-solo@example.com',
+		'secure midupload solo pass'
+	);
+	const deletedSoloHouseholdId = soloUploader.householdId;
+	const secondInvite = backend.createHouseholdInvite(host);
+
+	let releaseSoloStream!: () => void;
+	const soloGate = new Promise<void>((resolve) => {
+		releaseSoloStream = resolve;
+	});
+	const soloStream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			await soloGate;
+			controller.enqueue(new Uint8Array(jpeg));
+			controller.close();
+		}
+	});
+	const pendingSoloUpload = upload.POST({
+		locals: { user: { ...soloUploader } },
+		url: new URL('http://localhost/api/recipe-covers'),
+		request: new Request('http://localhost/api/recipe-covers', {
+			method: 'POST',
+			headers: {
+				Origin: 'http://localhost',
+				'Content-Type': 'image/jpeg',
+				'X-Flavorithm-User-Id': soloUploader.id,
+				'X-Flavorithm-Household-Id': deletedSoloHouseholdId
+			},
+			body: soloStream,
+			duplex: 'half'
+		} as RequestInit)
+	} as never);
+
+	backend.joinHousehold(soloUploader, secondInvite.inviteCode, { confirmReplace: true });
+	releaseSoloStream();
+
+	const deletedHouseholdResponse = await pendingSoloUpload;
+	assert.equal(deletedHouseholdResponse.status, 409);
+	assert.equal((await deletedHouseholdResponse.json()).code, 'identity_mismatch');
+});

@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { z } from 'zod';
 import {
 	ApiError,
+	assertIdentityPreconditions,
 	assertSameOrigin,
 	createHouseholdInvite,
 	consumeRateLimit,
@@ -27,22 +28,30 @@ const actionSchema = z.discriminatedUnion('action', [
 	z.object({ action: z.literal('leave') })
 ]);
 
-export const GET: RequestHandler = async ({ locals }) => {
-	if (!locals.user) return Response.json({ error: 'Authentication required' }, { status: 401 });
-	const members = listHouseholdMembers(locals.user);
-	return Response.json({
-		members,
-		invites: listHouseholdInvites(locals.user),
-		canManage: members.some((member) => member.id === locals.user?.id && member.role === 'owner')
-	});
+export const GET: RequestHandler = async ({ locals, request, url }) => {
+	try {
+		if (!locals.user) return Response.json({ error: 'Authentication required' }, { status: 401 });
+		assertIdentityPreconditions(locals.user, { request, url });
+		const members = listHouseholdMembers(locals.user);
+		return Response.json({
+			members,
+			invites: listHouseholdInvites(locals.user),
+			canManage: members.some((member) => member.id === locals.user?.id && member.role === 'owner')
+		});
+	} catch (error) {
+		return errorResponse(error);
+	}
 };
 
 export const POST: RequestHandler = async (event) => {
 	try {
 		assertSameOrigin(event.request);
 		if (!event.locals.user) throw new ApiError(401, 'Authentication required');
+		assertIdentityPreconditions(event.locals.user, { request: event.request, url: event.url });
+		const rawBody = await readJson(event.request);
+		assertIdentityPreconditions(event.locals.user, { body: rawBody });
 		consumeRateLimit(`household-user:${event.locals.user.id}`, 40, 60 * 60 * 1000);
-		const parsed = actionSchema.safeParse(await readJson(event.request));
+		const parsed = actionSchema.safeParse(rawBody);
 		if (!parsed.success) throw new ApiError(400, 'Please provide a valid household action');
 		if (parsed.data.action === 'createInvite')
 			return Response.json(createHouseholdInvite(event.locals.user));

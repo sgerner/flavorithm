@@ -3,7 +3,12 @@ import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-
 import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import type { RequestHandler } from './$types';
 import { AIRequestError, runAIRequest } from '#lib/server/ai.ts';
-import { ApiError, assertSameOrigin, consumeRateLimit } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
@@ -18,7 +23,7 @@ export const POST: RequestHandler = async (event) => {
 		user = event.locals.user;
 		if (!user) return sessionExpiredResponse();
 		const currentUser = user;
-		consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
+		assertIdentityPreconditions(currentUser, { request: event.request, url: event.url });
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
 		if (contentLength > MAX_REQUEST_BYTES) {
@@ -33,6 +38,8 @@ export const POST: RequestHandler = async (event) => {
 			if (error instanceof AIRequestError) throw error;
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
+		assertIdentityPreconditions(currentUser, { body });
+		consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 
 		const isObjectBody = Boolean(body && typeof body === 'object' && !Array.isArray(body));
 		const record = isObjectBody ? (body as Record<string, unknown>) : null;

@@ -8,7 +8,13 @@ import {
 } from '#lib/server/ai.ts';
 import { ChatGPTInferenceError } from '#lib/server/chatgpt-inference.ts';
 import { getChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { ApiError, assertSameOrigin, clientAddress, consumeRateLimit } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	clientAddress,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 
 const MAX_IMPORT_REQUEST_BYTES = 64_000;
@@ -50,11 +56,10 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 		if (!user) {
 			throw new ApiError(401, 'Authentication required');
 		}
+		assertIdentityPreconditions(user, { request: event.request, url: event.url });
 
 		const ip = clientAddress(event);
 		if (!ip) throw new ApiError(403, 'The request source could not be verified');
-		consumeRateLimit(`recipe-import-ip:${ip}`, 20, 15 * 60 * 1000);
-		consumeRateLimit(`recipe-import-user:${user.id}`, 30, 60 * 60 * 1000);
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
 		if (contentLength > MAX_IMPORT_REQUEST_BYTES) {
@@ -69,6 +74,9 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			if (error instanceof AIRequestError) throw error;
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
+		assertIdentityPreconditions(user, { body: rawBody });
+		consumeRateLimit(`recipe-import-ip:${ip}`, 20, 15 * 60 * 1000);
+		consumeRateLimit(`recipe-import-user:${user.id}`, 30, 60 * 60 * 1000);
 
 		const parsed = recipeImportRequestSchema.safeParse(rawBody);
 		if (!parsed.success) {
@@ -152,8 +160,11 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			);
 		}
 		if (error instanceof ApiError) {
+			if (error.status === 409 && error.code === 'identity_mismatch') {
+				return Response.json({ error: error.message, code: error.code }, { status: 409 });
+			}
 			return Response.json(
-				{ error: error.message },
+				{ error: error.message, ...(error.code ? { code: error.code } : {}) },
 				{ status: error.status, headers: { 'cache-control': 'no-store' } }
 			);
 		}

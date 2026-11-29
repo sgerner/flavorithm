@@ -2,11 +2,11 @@ import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { listChatGPTModels } from '#lib/server/chatgpt-inference.ts';
-import { ApiError } from '#lib/server/db.ts';
+import { ApiError, assertIdentityPreconditions } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
 import { getPublicModelCatalog } from '#lib/server/ai.ts';
 
-export const GET: RequestHandler = async ({ locals, fetch, url }) => {
+export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 	if (!locals.user) return sessionExpiredResponse();
 	const currentUser = locals.user;
 	let usingHostAI = false;
@@ -15,6 +15,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url }) => {
 	const isChatGPTProvider = url.searchParams.get('connection') === 'chatgpt';
 
 	try {
+		assertIdentityPreconditions(currentUser, { request, url });
 		if (isChatGPTProvider) {
 			const accountId = url.searchParams.get('accountId');
 			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');
