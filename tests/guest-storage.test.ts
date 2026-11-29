@@ -516,3 +516,27 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
+
+test('sanitizeKitchenState canonicalizes legacy diet strings and preserves custom Basil values', () => {
+	const cases: Array<[string, string]> = [
+		['Vegetarian', 'vegetarian'],
+		['Vegan', 'vegan'],
+		['Pescatarian', 'pescatarian'],
+		['Gluten-free', 'gluten-free'],
+		['Dairy-free', 'dairy-free'],
+		['Low-carb', 'low-carb'],
+		['No dietary restriction', 'none'],
+		['A bit of everything', 'none'],
+		['', 'none'],
+		['   ', 'none'],
+		['Mediterranean', 'Mediterranean']
+	];
+
+	for (const [rawDiet, expected] of cases) {
+		const state = createInitialState();
+		state.preferences.diet = rawDiet;
+		const sanitized = sanitizeKitchenState(state);
+		assert.equal(sanitized.preferences.diet, expected);
+		assert.ok(validateAppState(sanitized));
+	}
+});

@@ -29,7 +29,7 @@
 </script>
 
 <script lang="ts">
-	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
+	import { prepareAIPhoto } from '#lib/cover-upload.ts';
 	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -46,6 +46,8 @@
 		validateRegistrationName
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
+	import DietaryStyleSelect from '#lib/components/DietaryStyleSelect.svelte';
+	import { normalizeDietaryStyle } from '#lib/dietary.ts';
 	import {
 		backdropMotion,
 		dialogMotion,
@@ -94,11 +96,13 @@
 	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState, defaultPreferences } from '#lib/data.ts';
 	import {
+		MAX_SCAN_PHOTO_BYTES,
 		SCAN_PHOTO_ACCEPT,
 		applyGenerateGuestFilters,
 		captureGenerateGuestFilters,
 		hasAIConnection,
 		isSupportedScanPhotoType,
+		readScanPhotoDataUrl,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
 		type PendingAIContinuation
@@ -341,18 +345,45 @@
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
+	let scanReading = $state(false);
+	let scanError = $state('');
 	let scanController: AbortController | undefined;
+	let scanReadController: AbortController | undefined;
 	let scanGeneration = 0;
+	function clearStagedScan() {
+		scanReadController?.abort();
+		scanReadController = undefined;
+		scanReading = false;
+		stagedScanFile = null;
+		stagedScanPreview = '';
+		stagedScanName = '';
+		scanError = '';
+		if (imageInput) imageInput.value = '';
+	}
 	function cancelScan(silent = false) {
-		if (!scanBusy && !stagedScanFile) return;
-		const wasBusy = scanBusy;
+		if (!scanBusy && !scanReading && (!silent || (!stagedScanFile && !stagedScanPreview))) {
+			if (silent) {
+				scanError = '';
+				if (imageInput) imageInput.value = '';
+			}
+			return;
+		}
+		const wasBusy = scanBusy || scanReading;
 		scanGeneration++;
 		scanController?.abort();
 		scanController = undefined;
 		scanBusy = false;
-		stagedScanFile = null;
-		if (imageInput) imageInput.value = '';
-		if (!silent && wasBusy) notify('Photo scan cancelled.');
+		if (silent) {
+			clearStagedScan();
+		} else {
+			scanReadController?.abort();
+			scanReadController = undefined;
+			scanReading = false;
+			if (wasBusy) {
+				scanError = 'Photo scan cancelled.';
+				notify('Photo scan cancelled.');
+			}
+		}
 	}
 	let mobileNav = $state(false);
 	let mobileCalendar = $state(
@@ -411,10 +442,15 @@
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
+		quizDiet = normalizeDietaryStyle(kitchen.preferences.diet);
 		quizAllergies = kitchen.preferences.allergies;
 		formSubmitted = false;
 		modal = 'onboarding';
+	}
+	function openGenerate() {
+		kitchen.preferences.diet = normalizeDietaryStyle(kitchen.preferences.diet);
+		modal = 'generate';
+		error = '';
 	}
 	function openAuthentication() {
 		if (installationAuthMode === 'oidc') {
@@ -506,7 +542,7 @@
 			maxTime: quizTime,
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
-			diet: quizDiet,
+			diet: normalizeDietaryStyle(quizDiet),
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
@@ -635,6 +671,8 @@
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
+	let stagedScanPreview = $state('');
+	let stagedScanName = $state('');
 	let resumeDialog = $state<ResumeDialog>('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
@@ -1724,7 +1762,7 @@
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		pantryInput = '';
-		stagedScanFile = null;
+		clearStagedScan();
 		modal = '';
 		const acceptedCount = additions.length;
 		const suffix =
@@ -1819,6 +1857,7 @@
 			});
 			if (!isRegister && pendingAIContinuation?.kind === 'generate') {
 				applyGenerateGuestFilters(kitchen.preferences, pendingAIContinuation.guestFilters);
+				kitchen.preferences.diet = normalizeDietaryStyle(kitchen.preferences.diet);
 			}
 			syncing = false;
 			if (stateLoaded) {
@@ -1906,8 +1945,7 @@
 
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
-		stagedScanFile = null;
-		if (imageInput) imageInput.value = '';
+		clearStagedScan();
 	}
 	function clearAIConnectionState() {
 		connectionAttempt++;
@@ -2400,6 +2438,7 @@
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
+				kitchen.preferences.diet = normalizeDietaryStyle(kitchen.preferences.diet);
 				modal = 'generate';
 				break;
 			case 'butler':
@@ -2444,7 +2483,7 @@
 				if (continuation.returnToPantryModal) {
 					modal = 'pantry';
 				} else {
-					stagedScanFile = null;
+					clearStagedScan();
 					modal = '';
 				}
 				break;
@@ -2724,13 +2763,13 @@
 				void openLeaveHousehold();
 				break;
 			case 'scan':
-				if (!scanBusy && !busy && !voiceBusy) imageInput?.click();
+				void openPhotoScan();
 				break;
 			case 'dictate':
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				openGenerate();
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
@@ -2774,26 +2813,82 @@
 			busy = false;
 		}
 	}
+	async function openPhotoScan() {
+		if (scanBusy || scanReading || busy || voiceBusy) return;
+		if (!isAIReady() && !(await needAI())) {
+			pendingAIContinuation = null;
+			resumeDialog = 'pantry';
+			return;
+		}
+		pendingAIContinuation = null;
+		resumeDialog = '';
+		mobileNav = false;
+		error = '';
+		scanError = '';
+		modal = 'pantry';
+		if ((imageInput as HTMLInputElement | undefined)?.inert) {
+			await tick();
+		}
+		imageInput?.click();
+	}
+	async function stageScanPhoto(file?: File) {
+		if (!file || scanBusy || scanReading || busy || voiceBusy) return;
+		scanError = '';
+		if (!isSupportedScanPhotoType(file.type)) {
+			scanError = 'Choose a JPG, PNG, or WebP photo.';
+			notify(scanError);
+			return;
+		}
+		if (file.size > MAX_SCAN_PHOTO_BYTES) {
+			scanError = 'Choose a photo under 5 MB.';
+			notify(scanError);
+			return;
+		}
+		const generation = ++scanGeneration;
+		const readController = new AbortController();
+		scanReadController = readController;
+		scanReading = true;
+		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+		try {
+			const preview = await readScanPhotoDataUrl(file, readController.signal);
+			if (
+				generation !== scanGeneration ||
+				readController.signal.aborted ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+			) {
+				return;
+			}
+			stagedScanFile = file;
+			stagedScanPreview = preview;
+			stagedScanName = file.name || 'pantry-photo.jpg';
+		} catch (e) {
+			if (generation === scanGeneration && !readController.signal.aborted) {
+				scanError =
+					e instanceof Error && e.message
+						? e.message
+						: 'Could not read that photo. Try another file.';
+				notify(scanError);
+			}
+		} finally {
+			if (generation === scanGeneration) {
+				scanReading = false;
+				scanReadController = undefined;
+			}
+		}
+	}
 	async function scan(event: Event) {
 		const input = (event.currentTarget ?? event.target) as HTMLInputElement | null;
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
-		if (!file || scanBusy || busy || voiceBusy) return;
-		if (!isSupportedScanPhotoType(file.type)) {
-			notify('Choose a JPG, PNG, or WebP photo.');
-			return;
-		}
-		if (file.size > MAX_AI_PHOTO_INPUT_BYTES) {
-			notify('Choose a photo under 20 MB.');
-			return;
-		}
-		await scanPantryPhoto(file);
+		await stageScanPhoto(file);
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
-		if (scanBusy || busy || voiceBusy) return;
+		if (scanBusy || scanReading || busy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
+		scanError = '';
 		stagedScanFile = file;
+		if (!stagedScanName) stagedScanName = file.name || 'pantry-photo.jpg';
 		if (!(await needAI())) {
 			if (
 				!recordAIContinuation({
@@ -2821,7 +2916,7 @@
 				return;
 			const items = Array.isArray(result?.ingredients) ? result.ingredients : [];
 			if (!items.length) {
-				if (stagedScanFile === file) stagedScanFile = null;
+				if (stagedScanFile === file) clearStagedScan();
 				notify('No ingredients detected in that photo.');
 				return;
 			}
@@ -2842,7 +2937,7 @@
 				})
 				.join('\n');
 			pantryInput = [pantryInput.trim(), recognized].filter(Boolean).join('\n').slice(0, 20000);
-			if (stagedScanFile === file) stagedScanFile = null;
+			if (stagedScanFile === file) clearStagedScan();
 			modal = 'pantry';
 			notify('Review what we spotted before adding it.');
 		} catch (e) {
@@ -2858,13 +2953,13 @@
 				) {
 					modal = 'pantry';
 				}
-				notify(
-					currentController.signal.aborted
-						? 'Photo scan cancelled.'
-						: e instanceof Error && e.message
-							? e.message
-							: 'Could not recognize ingredients from that photo.'
-				);
+				const message = currentController.signal.aborted
+					? 'Photo scan cancelled.'
+					: e instanceof Error && e.message
+						? e.message
+						: 'Could not recognize ingredients from that photo.';
+				scanError = message;
+				notify(message);
 			}
 		} finally {
 			if (generation === scanGeneration) {
@@ -3960,6 +4055,7 @@
 		}
 		formSubmitted = false;
 		error = '';
+		scanError = '';
 	}
 	function openImport(text?: string) {
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
@@ -4465,7 +4561,7 @@
 	aria-label="Scan pantry ingredients from a photo"
 	bind:this={imageInput}
 	onchange={scan}
-	disabled={scanBusy || busy || voiceBusy}
+	disabled={scanBusy || scanReading || busy || voiceBusy}
 />
 <a
 	class="skip-link"
@@ -4613,8 +4709,8 @@
 							type="button"
 							aria-label="Scan ingredients from a photo"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}><Camera size={19} /></button
+							disabled={scanBusy || scanReading || busy || voiceBusy}
+							onclick={() => void openPhotoScan()}><Camera size={19} /></button
 						>
 						<button
 							class="secondary"
@@ -4639,8 +4735,8 @@
 									type="button"
 									aria-label="Scan ingredients from a photo"
 									aria-busy={scanBusy}
-									disabled={scanBusy || busy || voiceBusy}
-									onclick={() => imageInput.click()}><Camera size={20} /></button
+									disabled={scanBusy || scanReading || busy || voiceBusy}
+									onclick={() => void openPhotoScan()}><Camera size={20} /></button
 								><button
 									class="banner-icon"
 									type="button"
@@ -4677,12 +4773,7 @@
 							<button class="secondary" onclick={() => openImport()}
 								><Plus size={17} />Import</button
 							>
-							<button
-								class="primary"
-								onclick={() => {
-									modal = 'generate';
-									error = '';
-								}}><Sparkles size={17} /> Generate</button
+							<button class="primary" onclick={openGenerate}><Sparkles size={17} /> Generate</button
 							>
 						</div>
 					</div>
@@ -4757,12 +4848,8 @@
 										class="text-button"
 										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
 									>{/if}
-								<button
-									class="secondary"
-									onclick={() => {
-										modal = 'generate';
-										error = '';
-									}}><Sparkles size={16} /> Generate with AI</button
+								<button class="secondary" onclick={openGenerate}
+									><Sparkles size={16} /> Generate with AI</button
 								>
 							</div>
 						</div>
@@ -4901,8 +4988,8 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}
+							disabled={scanBusy || scanReading || busy || voiceBusy}
+							onclick={() => void openPhotoScan()}
 							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
 						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
 							><Mic size={17} /> Tell us what you have</button
@@ -5654,15 +5741,7 @@
 							<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 							<FormField id="onboarding-diet" label="Dietary style">
 								{#snippet children(field)}
-									<select bind:value={quizDiet} {...field}
-										><option value="none">No dietary restriction</option><option value="vegetarian"
-											>Vegetarian</option
-										><option value="vegan">Vegan</option><option value="pescatarian"
-											>Pescatarian</option
-										><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-											>Dairy-free</option
-										></select
-									>
+									<DietaryStyleSelect bind:value={quizDiet} {...field} />
 								{/snippet}
 							</FormField>
 							<FormField
@@ -5710,34 +5789,54 @@
 									{...field}></textarea>
 							{/snippet}
 						</FormField>
-						{#if stagedScanFile}<div class="staged-scan" role="status">
-								<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						{#if stagedScanFile || stagedScanPreview}<div
+								class="staged-scan"
+								role="status"
+								in:revealMotion
+							>
+								<div class="staged-scan-preview">
+									{#if stagedScanPreview}<img
+											src={stagedScanPreview}
+											alt="Attached pantry ingredients"
+										/>{/if}<span
+										>{stagedScanName || stagedScanFile?.name || 'pantry-photo.jpg'}</span
+									>
+								</div>
 								<div class="staged-scan-actions">
 									<button
 										class="secondary"
 										type="button"
-										disabled={scanBusy || busy || voiceBusy}
-										onclick={() => stagedScanFile && scanPantryPhoto(stagedScanFile)}
-										>{scanBusy ? 'Scanning…' : 'Scan photo'}</button
+										aria-busy={scanBusy}
+										disabled={scanBusy || scanReading || busy || voiceBusy}
+										onclick={() => stagedScanFile && void scanPantryPhoto(stagedScanFile)}
+										><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Scan photo'}</button
 									><button
 										class="text-button"
 										type="button"
-										disabled={scanBusy || busy || voiceBusy}
-										onclick={() => (stagedScanFile = null)}>Remove</button
+										disabled={scanBusy || scanReading || busy || voiceBusy}
+										onclick={clearStagedScan}>Remove photo</button
 									>
 								</div>
 							</div>{/if}
+						{#if scanError}<p class="error scan-error" id="pantry-scan-error" role="alert">
+								{scanError}
+							</p>{/if}
 						<div class="dialog-actions">
-							<button type="button" class="secondary" disabled={voiceBusy || busy} onclick={dictate}
-								><Mic size={17} /> Use voice</button
+							<button
+								type="button"
+								class="secondary"
+								disabled={voiceBusy || scanBusy || scanReading || busy}
+								onclick={dictate}><Mic size={17} /> Use voice</button
 							><button
 								type="button"
 								class="secondary"
-								aria-busy={scanBusy}
-								onclick={() => imageInput.click()}
-								disabled={scanBusy || busy || voiceBusy}
-								><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
-							><button type="submit" class="primary" disabled={voiceBusy || busy}
+								onclick={() => void openPhotoScan()}
+								disabled={scanBusy || scanReading || busy || voiceBusy}
+								><Camera size={17} /> {scanReading ? 'Reading photo…' : 'Use photo'}</button
+							><button
+								type="submit"
+								class="primary"
+								disabled={voiceBusy || scanBusy || scanReading || busy}
 								>Add ingredients <ArrowRight size={17} /></button
 							>
 						</div>
@@ -5862,11 +5961,7 @@
 							</FormField>
 							<FormField id="generate-diet" label="Dietary style">
 								{#snippet children(field)}
-									<select bind:value={kitchen.preferences.diet} {...field}
-										><option value="none">A bit of everything</option><option>Vegetarian</option
-										><option>Vegan</option><option>Pescatarian</option><option>Gluten-free</option
-										><option>Low-carb</option></select
-									>
+									<DietaryStyleSelect bind:value={kitchen.preferences.diet} {...field} />
 								{/snippet}
 							</FormField>
 						</div>
@@ -7177,17 +7272,42 @@
 		align-items: center;
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 10px;
+		gap: 12px;
 		margin: 12px 0;
 		padding: 10px 12px;
-		background: var(--wash);
+		background: var(--surface);
+		color: var(--ink);
 		border: 1px solid var(--line);
 		font-size: 14px;
+	}
+	.staged-scan-preview {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		min-width: 0;
+		flex: 1 1 200px;
+	}
+	.staged-scan-preview img {
+		width: 64px;
+		height: 64px;
+		flex: 0 0 64px;
+		object-fit: cover;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.staged-scan-preview span {
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.staged-scan-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 8px;
+	}
+	.scan-error {
+		margin: 8px 0 4px;
+		color: var(--danger-ink);
 	}
 	@media (forced-colors: active) {
 		.expiry-filters :global(button.active) {

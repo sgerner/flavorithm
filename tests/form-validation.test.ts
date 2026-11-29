@@ -18,6 +18,7 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import { COVER_PATH } from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import { createInitialState } from '../src/lib/data.ts';
+import * as dietaryMod from '../src/lib/dietary.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
@@ -294,6 +295,7 @@ function compileServerModule(
 		},
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
+		'#lib/dietary.ts': dietaryMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -603,6 +605,11 @@ function assertValidRenderedAccessibility(html: string, contextLabel: string): P
 const formFieldMod = compileServerModule(
 	'src/lib/components/FormField.svelte',
 	readFileSync('src/lib/components/FormField.svelte', 'utf8')
+).exports;
+
+const dietaryStyleSelectSsrMod = compileServerModule(
+	'src/lib/components/DietaryStyleSelect.svelte',
+	readFileSync('src/lib/components/DietaryStyleSelect.svelte', 'utf8')
 ).exports;
 
 const searchPickerSsrMod = compileServerModule(
@@ -958,6 +965,7 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
+		openGenerate,
 		finishOnboarding
 	});
 `;
@@ -965,6 +973,7 @@ const pageHookCode = `
 const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	'#lib/components/FormField.svelte': formFieldMod,
+	'#lib/components/DietaryStyleSelect.svelte': dietaryStyleSelectSsrMod,
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
 	'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -1006,6 +1015,7 @@ type PageFormApi = {
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
+	openGenerate: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 };
 
@@ -1121,9 +1131,17 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		api.openOnboarding();
 	});
 	const onboardingTags = assertValidRenderedAccessibility(onboardingHtml, '+page onboarding');
+	assert.equal(getTagById(onboardingTags, 'onboarding-diet')?.tag, 'select');
 	const onboardingAllergies = getTagById(onboardingTags, 'onboarding-allergies');
 	assert.equal(onboardingAllergies?.attrs.maxlength, '2000');
 	assert.equal(onboardingAllergies?.attrs['aria-invalid'], 'false');
+
+	const generateHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Dairy-free';
+		api.openGenerate();
+	});
+	const generateTags = assertValidRenderedAccessibility(generateHtml, '+page generate');
+	assert.equal(getTagById(generateTags, 'generate-diet')?.tag, 'select');
 
 	const searchHtml = renderPageModal((api) => {
 		api.capabilities = { emailDelivery: false, recipeSearch: false };
@@ -1164,6 +1182,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/DietaryStyleSelect.svelte': { default: noopComponent },
+		'#lib/dietary.ts': dietaryMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),

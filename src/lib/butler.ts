@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizeDietaryStyle } from './dietary.ts';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import {
@@ -430,9 +431,16 @@ export function applyButlerCommands(
 				state = refreshWeekShopping(state, startKey, safeNow);
 				break;
 			}
-			case 'preferences.update':
-				state = { ...state, preferences: { ...state.preferences, ...command.preferences } };
+			case 'preferences.update': {
+				const nextPreferences = {
+					...command.preferences,
+					...(command.preferences.diet !== undefined
+						? { diet: normalizeDietaryStyle(command.preferences.diet) }
+						: {})
+				};
+				state = { ...state, preferences: { ...state.preferences, ...nextPreferences } };
 				break;
+			}
 			case 'recipe.open':
 				requireId(state.recipes, command.id);
 				effects.push(command);

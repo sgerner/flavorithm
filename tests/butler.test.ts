@@ -1256,3 +1256,25 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('preferences.update canonicalizes legacy dietary style labels while preserving custom Basil diets', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const base = createInitialState();
+
+	const legacyCases: Array<[string, string]> = [
+		['Vegetarian', 'vegetarian'],
+		['Dairy-free', 'dairy-free'],
+		['Low-carb', 'low-carb'],
+		['', 'none'],
+		['Mediterranean', 'Mediterranean']
+	];
+
+	for (const [inputDiet, expectedDiet] of legacyCases) {
+		const updated = applyButlerCommands(
+			base,
+			[{ type: 'preferences.update', preferences: { diet: inputDiet } }],
+			now
+		).state;
+		assert.equal(updated.preferences.diet, expectedDiet);
+	}
+});

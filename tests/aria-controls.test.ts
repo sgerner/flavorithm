@@ -14,6 +14,7 @@ import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
+import * as dietaryMod from '../src/lib/dietary.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
@@ -406,6 +407,13 @@ const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
 	baseModMap
 );
+const DietaryStyleSelectServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/DietaryStyleSelect.svelte'),
+		'DietaryStyleSelect.svelte'
+	),
+	{ ...baseModMap, '#lib/dietary.ts': dietaryMod }
+);
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -749,6 +757,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
 				'#lib/data.ts': dataMod,
+				'#lib/dietary.ts': dietaryMod,
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/kitchen-workflows.ts': workflowsMod,
@@ -768,6 +777,10 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
+				},
+				'#lib/components/DietaryStyleSelect.svelte': {
+					__esModule: true,
+					default: DietaryStyleSelectServer
 				},
 				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },

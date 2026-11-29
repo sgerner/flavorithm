@@ -1,6 +1,7 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { COVER_PATH } from './cover-upload.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from './data.ts';
+import { normalizeDietaryStyle } from './dietary.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import type {
 	AppState,
@@ -308,7 +309,10 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 
 function sanitizePreferences(value: unknown, fallback: Preferences): Preferences {
 	if (!isRecord(value)) return structuredClone(fallback);
-	const diet = clampString(value.diet, 200, fallback.diet);
+	const diet = normalizeDietaryStyle(
+		typeof value.diet === 'string' ? value.diet : fallback.diet,
+		fallback.diet
+	);
 	const allergies = clampString(value.allergies, 2_000, fallback.allergies);
 	const maxTime = clampNumber(value.maxTime, 0, 100_000, fallback.maxTime);
 	const complexity = clampString(value.complexity, 100, fallback.complexity);

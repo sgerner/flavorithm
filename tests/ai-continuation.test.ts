@@ -10,12 +10,14 @@ import ts from 'typescript';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import {
+	MAX_SCAN_PHOTO_BYTES,
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
 	applyGenerateGuestFilters,
 	captureGenerateGuestFilters,
 	hasAIConnection,
 	isSupportedScanPhotoType,
+	readScanPhotoDataUrl,
 	resolvePostSetupAction,
 	shouldOpenPantryOnScanError,
 	transitionButlerOwner,
@@ -28,6 +30,7 @@ import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import { defaultPreferences } from '../src/lib/data.ts';
+import * as dietaryMod from '../src/lib/dietary.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
@@ -385,6 +388,12 @@ function injectContinuationHook(svelteSource: string): string {
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get stagedScanPreview() { return stagedScanPreview; },
+		set stagedScanPreview(value: string) { stagedScanPreview = value; },
+		get stagedScanName() { return stagedScanName; },
+		set stagedScanName(value: string) { stagedScanName = value; },
+		get scanError() { return scanError; },
+		set scanError(value: string) { scanError = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryDraft() { return pantryDraft; },
@@ -422,9 +431,12 @@ function injectContinuationHook(svelteSource: string): string {
 		askButler,
 		captureImport,
 		refreshNutrition,
+		openPhotoScan,
+		clearStagedScan,
 		scan,
 		scanPantryPhoto,
 		cancelScan,
+		applyButler,
 		addIngredients,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
@@ -459,6 +471,9 @@ type PageContinuationApi = {
 	apiKey: string;
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
+	stagedScanPreview: string;
+	stagedScanName: string;
+	scanError: string;
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
 	importSession: {
@@ -502,9 +517,12 @@ type PageContinuationApi = {
 		signal: AbortSignal
 	) => Promise<unknown>;
 	refreshNutrition: () => Promise<void>;
+	openPhotoScan: () => Promise<void>;
+	clearStagedScan: () => void;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	logout: () => Promise<void>;
 	deletePassword: string;
@@ -600,6 +618,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/dietary.ts': dietaryMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -636,7 +655,14 @@ function createReactivePage(options?: {
 	const assignedUrls: string[] = [];
 	const reopenedPrompts: string[] = [];
 	let butlerCloseCalls = 0;
-	const imageInputStub = { value: '', files: [] as File[] };
+	const imageInputStub = {
+		value: '',
+		files: [] as File[],
+		clickCalls: 0,
+		click() {
+			this.clickCalls++;
+		}
+	};
 	const storage = makeMemoryStorage();
 	const defaultFetch = async (input: string | URL | Request) => {
 		const url = String(input);
@@ -1016,10 +1042,10 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(api.modal, '');
 		assert.equal(api.toastMessage, 'Choose a JPG, PNG, or WebP photo.');
 
-		// 2. Oversized > 20 MB photo is rejected before needAI() and clears input values immediately
+		// 2. Oversized > 5 MB photo is rejected locally and clears input values immediately
 		const hugePhoto = new File([new Uint8Array(1)], 'huge.jpg', { type: 'image/jpeg' });
 		Object.defineProperty(hugePhoto, 'size', {
-			value: coverUploadMod.MAX_AI_PHOTO_INPUT_BYTES + 1
+			value: MAX_SCAN_PHOTO_BYTES + 1
 		});
 		eventInput.value = 'C:\\fakepath\\huge.jpg';
 		eventInput.files = [hugePhoto];
@@ -1028,10 +1054,12 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(eventInput.value, '');
 		assert.equal(imageInputStub.value, '');
 		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanPreview, '');
 		assert.equal(api.modal, '');
-		assert.equal(api.toastMessage, 'Choose a photo under 20 MB.');
+		assert.equal(api.scanError, 'Choose a photo under 5 MB.');
+		assert.equal(api.toastMessage, 'Choose a photo under 5 MB.');
 
-		// 3. Valid photo when guest stages file, clears input immediately, and records scan continuation
+		// 3. Valid photo stages locally via onchange with zero modal changes and zero AI requests
 		const validPhoto = new File([new Uint8Array([1, 2, 3])], 'groceries.png', {
 			type: 'image/png'
 		});
@@ -1042,15 +1070,27 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(eventInput.value, '');
 		assert.equal(imageInputStub.value, '');
 		assert.equal(api.stagedScanFile, validPhoto);
+		assert.equal(api.stagedScanName, 'groceries.png');
+		assert.match(api.stagedScanPreview, /^data:image\/png;base64,/);
+		assert.equal(api.modal, '');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// Explicit Scan photo submission when guest records scan continuation without losing staged photo
+		await api.scanPantryPhoto(validPhoto);
+		assert.equal(api.stagedScanFile, validPhoto);
+		assert.match(api.stagedScanPreview, /^data:image\/png;base64,/);
 		assert.equal(api.modal, 'auth');
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
 			kind: 'scan',
 			returnToPantryModal: false
 		});
 
-		// cancelScan clears stagedScanFile
-		api.cancelScan(true);
+		// clearStagedScan (Remove photo) clears staged file, preview, name, and scanError
+		api.clearStagedScan();
 		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanPreview, '');
+		assert.equal(api.stagedScanName, '');
+		assert.equal(api.scanError, '');
 		api.pendingAIContinuation = null;
 
 		// 4. Error while an unrelated modal (e.g. 'generate') opened mid-scan does NOT pull user into 'pantry'
@@ -1114,20 +1154,179 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(api.modal, '');
 		assert.equal(api.toastMessage, 'Upstream vision timeout.');
 
-		// 6. Error when current surface IS pantry opens 'pantry' so staged photo retry bar is shown
+		// 6. Error when current surface IS pantry opens 'pantry' and retains staged photo + preview for one-click retry
 		api.page = 'pantry';
 		api.modal = '';
+		await api.scan({
+			currentTarget: { value: 'C:\\fakepath\\groceries.png', files: [validPhoto] }
+		} as unknown as Event);
 		await api.scanPantryPhoto(validPhoto, false);
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, validPhoto);
+		assert.match(api.stagedScanPreview, /^data:image\/png;base64,/);
+		assert.equal(api.scanError, 'Upstream vision timeout.');
 
-		// Adding manual ingredients clears stagedScanFile
+		// Non-silent cancelScan mid-flight retains staged photo + preview for retry
+		let markVisionStarted!: () => void;
+		const visionStarted = new Promise<void>((resolve) => {
+			markVisionStarted = resolve;
+		});
+		let unblockCancelable!: () => void;
+		const cancelGate = new Promise<void>((resolve) => {
+			unblockCancelable = resolve;
+		});
+		const cancelHarness = createReactivePage({
+			fetchImpl: async (input, init) => {
+				if (String(input).endsWith('/api/ai')) {
+					markVisionStarted();
+					await cancelGate;
+					init?.signal?.throwIfAborted();
+					return new Response(JSON.stringify({ ingredients: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						providers: [],
+						accounts: [],
+						configured: false,
+						mode: 'unavailable'
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+		});
+		try {
+			const c = cancelHarness.api;
+			c.user = { ...userA };
+			c.kitchen.preferences.provider = 'openai';
+			c.kitchen.preferences.model = 'gpt-4o-mini';
+			c.apiKey = 'sk-ready';
+			c.modal = 'pantry';
+			await c.scan({
+				currentTarget: { value: 'C:\\fakepath\\groceries.png', files: [validPhoto] }
+			} as unknown as Event);
+			const inflight = c.scanPantryPhoto(validPhoto, false);
+			await visionStarted;
+			c.cancelScan();
+			unblockCancelable();
+			await inflight;
+			assert.equal(c.stagedScanFile, validPhoto);
+			assert.match(c.stagedScanPreview, /^data:image\/png;base64,/);
+			assert.equal(c.scanError, 'Photo scan cancelled.');
+			assert.equal(c.toastMessage, 'Photo scan cancelled.');
+		} finally {
+			cancelHarness.dispose();
+		}
+
+		// Adding manual ingredients clears stagedScanFile and stagedScanPreview
 		api.pantryInput = '2 lemons';
 		await api.addIngredients();
 		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanPreview, '');
 		assert.equal(api.modal, '');
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('openPhotoScan preflights needAI() before opening file picker across guest, unconfigured AI, and Basil scan actions', async () => {
+	const harness = createReactivePage();
+	try {
+		const { api, imageInputStub } = harness;
+
+		// 1. Guest trigger opens auth, sets resumeDialog = 'pantry', and skips file picker
+		api.user = null;
+		api.modal = '';
+		await api.openPhotoScan();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(imageInputStub.clickCalls, 0);
+
+		// Closing auth restores Add ingredients modal
+		api.closeDialog();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.resumeDialog, '');
+
+		// 2. Signed-in user without AI connection opens settings, sets resumeDialog = 'pantry', and skips file picker
+		api.user = { ...userA };
+		api.apiKey = '';
+		api.modal = '';
+		await api.openPhotoScan();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(imageInputStub.clickCalls, 0);
+
+		// Closing settings restores Add ingredients modal
+		api.closeDialog();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.resumeDialog, '');
+
+		// 3. Ready AI connection opens Add ingredients and triggers file picker
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		api.modal = '';
+		api.mobileNav = true;
+		await api.openPhotoScan();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.mobileNav, false);
+		assert.equal(api.resumeDialog, '');
+		assert.equal(imageInputStub.clickCalls, 1);
+
+		// 4. Basil ui 'scan' command routes through openPhotoScan
+		api.modal = '';
+		const snapshot = JSON.stringify(api.kitchen);
+		api.applyButler([{ type: 'ui', action: 'scan' }], snapshot);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'pantry');
+		assert.equal(imageInputStub.clickCalls, 2);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('readScanPhotoDataUrl uses FileReader when available and supports AbortSignal cancellation', async () => {
+	const originalFileReader = (globalThis as Record<string, unknown>).FileReader;
+	try {
+		class MockFileReader {
+			result: string | null = null;
+			onload: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onabort: (() => void) | null = null;
+			aborted = false;
+			readAsDataURL(blob: Blob) {
+				setTimeout(() => {
+					if (this.aborted) return;
+					this.result = `data:${blob.type || 'image/jpeg'};base64,bW9jaw==`;
+					this.onload?.();
+				}, 5);
+			}
+			abort() {
+				this.aborted = true;
+				this.onabort?.();
+			}
+		}
+		(globalThis as Record<string, unknown>).FileReader = MockFileReader;
+
+		const file = new File([new Uint8Array([1, 2, 3])], 'shelf.webp', { type: 'image/webp' });
+		const dataUrl = await readScanPhotoDataUrl(file);
+		assert.equal(dataUrl, 'data:image/webp;base64,bW9jaw==');
+
+		const controller = new AbortController();
+		const pending = readScanPhotoDataUrl(file, controller.signal);
+		controller.abort();
+		await assert.rejects(pending, (err: unknown) => (err as DOMException)?.name === 'AbortError');
+	} finally {
+		if (originalFileReader === undefined) {
+			delete (globalThis as Record<string, unknown>).FileReader;
+		} else {
+			(globalThis as Record<string, unknown>).FileReader = originalFileReader;
+		}
 	}
 });
 
@@ -1187,6 +1386,8 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		api.stagedScanFile = new File([new Uint8Array([1, 2])], 'private-receipt.jpg', {
 			type: 'image/jpeg'
 		});
+		api.stagedScanPreview = 'data:image/jpeg;base64,cHJpdmF0ZQ==';
+		api.stagedScanName = 'private-receipt.jpg';
 		imageInputStub.value = 'C:\\fakepath\\private-receipt.jpg';
 		api.selected = recipe;
 		api.selectedMealServings = 5;
@@ -1206,6 +1407,8 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.apiKey, '');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanPreview, '');
+		assert.equal(api.stagedScanName, '');
 		assert.equal(imageInputStub.value, '');
 		assert.equal(api.selected, null);
 		assert.equal(api.selectedMealServings, undefined);
