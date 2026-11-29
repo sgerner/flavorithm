@@ -1135,6 +1135,8 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
