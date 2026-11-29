@@ -1601,6 +1601,8 @@ test(
 		};
 
 		let hiddenToggled = false;
+		const filteredCuisines: string[] = [];
+		const filteredTags: string[] = [];
 		const detailProps = svelteInternalClient.proxy({
 			recipe: sampleRecipe,
 			close: () => {},
@@ -1615,6 +1617,16 @@ test(
 				hiddenToggled = true;
 				cardTrigger.remove();
 			},
+			filterByCuisine: (cuisine: string) => {
+				filteredCuisines.push(cuisine);
+				detailProps.activeCuisine = cuisine;
+			},
+			filterByTag: (tag: string) => {
+				filteredTags.push(tag);
+				detailProps.activeTags = [tag];
+			},
+			activeCuisine: '',
+			activeTags: [] as string[],
 			busy: false,
 			completedSteps: [] as number[]
 		});
@@ -1632,6 +1644,28 @@ test(
 		assert.equal(dialog.getAttribute('aria-modal'), 'true');
 		assert.equal(dialog.getAttribute('aria-label'), 'Rosemary Focaccia');
 		assert.equal(doc.activeElement, dialog.querySelector('.close-detail'));
+
+		const cuisineButton = dialog.querySelector('.cuisine-badge')!;
+		assert.ok(cuisineButton);
+		assert.equal(cuisineButton.getAttribute('aria-pressed'), 'false');
+		assert.equal(cuisineButton.classList.contains('active'), false);
+		cuisineButton.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		assert.deepEqual(filteredCuisines, ['Italian']);
+		assert.equal(cuisineButton.getAttribute('aria-pressed'), 'true');
+		assert.equal(cuisineButton.classList.contains('active'), true);
+
+		const recipeTagsList = dialog.querySelector('.recipe-tags')!;
+		assert.ok(recipeTagsList);
+		const tagButton = recipeTagsList.querySelector('button')!;
+		assert.ok(tagButton);
+		assert.equal(tagButton.getAttribute('aria-pressed'), 'false');
+		assert.equal(tagButton.classList.contains('active'), false);
+		tagButton.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		assert.deepEqual(filteredTags, ['Bread']);
+		assert.equal(tagButton.getAttribute('aria-pressed'), 'true');
+		assert.equal(tagButton.classList.contains('active'), true);
 
 		const stepsList = dialog.querySelector('.steps-list')!;
 		const stepButtons = stepsList.querySelectorAll('button');

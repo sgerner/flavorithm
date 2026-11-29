@@ -148,6 +148,20 @@
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
 	}
+
+	function normalizeFacetKey(value: string): string {
+		return value.trim().replace(/\s+/g, ' ').toLowerCase();
+	}
+
+	function isCuisineActive(cuisine: string): boolean {
+		const target = normalizeFacetKey(cuisine);
+		return Boolean(target) && normalizeFacetKey(activeCuisine) === target;
+	}
+
+	function isTagActive(tag: string): boolean {
+		const target = normalizeFacetKey(tag);
+		return Boolean(target) && activeTags.some((entry) => normalizeFacetKey(entry) === target);
+	}
 </script>
 
 <ModalDialog
@@ -169,8 +183,8 @@
 				{#if recipe.cuisine.trim()}<button
 						type="button"
 						class="cuisine-badge"
-						class:active={activeCuisine.trim().replace(/\s+/g, ' ').toLowerCase() ===
-							recipe.cuisine.trim().replace(/\s+/g, ' ').toLowerCase()}
+						class:active={isCuisineActive(recipe.cuisine)}
+						aria-pressed={isCuisineActive(recipe.cuisine)}
 						onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
 					>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
 					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
@@ -194,11 +208,8 @@
 						<button
 							type="button"
 							class="recipe-badge"
-							class:active={activeTags.some(
-								(entry) =>
-									entry.trim().replace(/\s+/g, ' ').toLowerCase() ===
-									tag.trim().replace(/\s+/g, ' ').toLowerCase()
-							)}
+							class:active={isTagActive(tag)}
+							aria-pressed={isTagActive(tag)}
 							onclick={() => filterByTag?.(tag)}>{tag}</button
 						>
 					</li>{/each}

@@ -631,6 +631,61 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		pressedButtons.map((btn) => accessibleName(btn, pressedIds)),
 		expectedNames
 	);
+
+	// Cuisine and tag badges render accessible buttons with aria-pressed and active state while Hidden stays static
+	const inactiveCuisineBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(inactiveCuisineBtn, 'expected .cuisine-badge button in RecipeDetail');
+	assert.equal(inactiveCuisineBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveCuisineBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveCuisineBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveCuisineBtn, unpressedIds), 'Italian');
+
+	const inactiveTagBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(inactiveTagBtn, 'expected .recipe-badge tag button in RecipeDetail');
+	assert.equal(inactiveTagBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveTagBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveTagBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveTagBtn, unpressedIds), 'Bread');
+
+	const activeBadgesDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				...baseProps,
+				recipe: { ...recipe, hidden: true },
+				activeCuisine: '  italian ',
+				activeTags: ['BREAD']
+			}
+		}).body
+	);
+	const activeBadgesIds = assertUniqueIds(activeBadgesDoc);
+	const activeCuisineBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0]!;
+	assert.equal(activeCuisineBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeCuisineBtn, 'active'), true);
+	assert.equal(accessibleName(activeCuisineBtn, activeBadgesIds), 'Italian');
+
+	const activeTagBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0]!;
+	assert.equal(activeTagBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeTagBtn, 'active'), true);
+	assert.equal(accessibleName(activeTagBtn, activeBadgesIds), 'Bread');
+
+	const staticHiddenBadge = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'li' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(staticHiddenBadge, 'expected static <li class="recipe-badge">Hidden</li>');
+	assert.equal(visibleText(staticHiddenBadge), 'Hidden');
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
