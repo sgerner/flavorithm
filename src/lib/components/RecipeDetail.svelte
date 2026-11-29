@@ -75,6 +75,7 @@
 		tab?: RecipeTab;
 	} = $props();
 	let nutritionMode = $state<NutritionMode>('serving');
+	let cancelHandler = $derived(cancelNutrition ?? oncancel);
 	let completed = $derived(
 		completedSteps.filter(
 			(step) => Number.isInteger(step) && step >= 0 && step < recipe.steps.length
@@ -397,10 +398,10 @@
 								? 'Refreshing nutrition estimate…'
 								: 'Refresh nutrition estimate with AI'}</button
 						>
-						{#if busy}<button
+						{#if busy && cancelHandler}<button
 								type="button"
 								class="secondary nutrition-cancel-button"
-								onclick={() => (cancelNutrition ?? oncancel)?.()}>Cancel</button
+								onclick={cancelHandler}>Cancel</button
 							>{/if}
 					</div>
 				</div>{/if}

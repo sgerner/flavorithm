@@ -26,6 +26,7 @@ import {
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
+import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
 
 function deferred<T>() {
@@ -1105,4 +1106,22 @@ test('applyScopedNutritionResult updates only the target recipe without null cra
 	assert.equal(invalidPayload.applied, false);
 	assert.equal(invalidPayload.invalid, true);
 	assert.equal(invalidPayload.recipes[0]?.nutrition.calories, 300);
+
+	// 6. Mid-flight ingredient or servings edits detected via baseline skip stale overwrites.
+	const baselineA = createDraftBaseline(recipeA);
+	const editedIngredientsA: Recipe = {
+		...recipeA,
+		ingredients: [{ name: 'tomato', quantity: 4, unit: 'each' }]
+	};
+	const whenEdited = applyScopedNutritionResult({
+		recipes: [editedIngredientsA],
+		selected: editedIngredientsA,
+		targetRecipeId: 'recipe-a',
+		nutrition: refreshedNutrition,
+		baseline: baselineA
+	});
+	assert.equal(whenEdited.applied, false);
+	assert.equal(whenEdited.invalid, false);
+	assert.equal(whenEdited.recipes[0]?.nutrition.calories, 300);
+	assert.equal(whenEdited.recipes[0]?.nutritionStale, true);
 });

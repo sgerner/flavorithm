@@ -6,7 +6,11 @@ import {
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
-import { isValidNutrition } from '#lib/recipe-draft.ts';
+import {
+	hasIngredientsOrServingsChanged,
+	isValidNutrition,
+	type RecipeDraftBaseline
+} from '#lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -535,6 +539,7 @@ export function applyScopedNutritionResult(options: {
 	selected: Recipe | null;
 	targetRecipeId: string;
 	nutrition: unknown;
+	baseline?: RecipeDraftBaseline;
 }): { applied: boolean; invalid: boolean; recipes: Recipe[]; selected: Recipe | null } {
 	const raw =
 		options.nutrition &&
@@ -564,8 +569,22 @@ export function applyScopedNutritionResult(options: {
 			selected: options.selected
 		};
 	}
+	const target = options.recipes[index]!;
+	if (
+		options.baseline &&
+		(hasIngredientsOrServingsChanged(target, options.baseline) ||
+			(options.selected?.id === options.targetRecipeId &&
+				hasIngredientsOrServingsChanged(options.selected, options.baseline)))
+	) {
+		return {
+			applied: false,
+			invalid: false,
+			recipes: options.recipes,
+			selected: options.selected
+		};
+	}
 	const updatedRecipe: Recipe = {
-		...options.recipes[index]!,
+		...target,
 		nutrition: { ...candidate },
 		nutritionStale: false
 	};

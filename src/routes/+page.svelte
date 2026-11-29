@@ -235,7 +235,7 @@
 		isReviewingImportDraft,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
-	import { isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
+	import { createDraftBaseline, isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	type AuthMode = 'local' | 'oidc' | 'proxy' | 'invalid';
 	let { data }: { data: PageData } = $props();
 	let kitchen = $state<AppState>(createInitialState());
@@ -1804,6 +1804,7 @@
 				syncing = true;
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
+					cancelAllAIWorkflows();
 					user = null;
 					kitchenSync?.clearContext();
 					localStorage.removeItem('flavorithm-last-account');
@@ -2206,6 +2207,7 @@
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
+					cancelAllAIWorkflows();
 					password = '';
 					showStarter = false;
 					clearHouseholdViewState();
@@ -2980,6 +2982,7 @@
 			const code = (err as { code?: string })?.code;
 			if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
 				await refreshConnections().catch(() => {});
+				if (signal?.aborted) throw err;
 				if (!chatGPT.host) {
 					if (hasPersonalAIReady()) {
 						return await request('/api/ai', buildPayload(false), 'POST', signal);
@@ -4361,6 +4364,7 @@
 		householdBusy = true;
 		let joinedHousehold = false;
 		try {
+			cancelAllAIWorkflows();
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
@@ -4416,6 +4420,7 @@
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		const recipeSnapshot = $state.snapshot(selected);
+		const baseline = createDraftBaseline(recipeSnapshot);
 		selectedDetailTab = 'nutrition';
 		const reservedAttempt = nutritionWorkflow.reserve();
 		if (!(await needAI())) {
@@ -4457,7 +4462,8 @@
 				recipes: kitchen.recipes,
 				selected,
 				targetRecipeId: targetId,
-				nutrition: result
+				nutrition: result,
+				baseline
 			});
 			if (updated.invalid) {
 				throw new Error('The AI provider returned invalid nutrition values.');
@@ -4955,6 +4961,7 @@
 		error = '';
 		let leftHousehold = false;
 		try {
+			cancelAllAIWorkflows();
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
@@ -6336,7 +6343,7 @@
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
-		busy={nutritionBusy}
+		busy={nutritionBusy && nutritionRecipeId === selected.id}
 		rate={(n) => {
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
 			const stored = kitchen.recipes.find((item) => item.id === selected!.id);

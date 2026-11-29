@@ -2105,6 +2105,44 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 		detailRendered,
 		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
 	);
+	const detailLegacyCancelRendered = render(detailExports.default, {
+		props: {
+			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
+			tab: 'nutrition',
+			busy: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			oncancel: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		}
+	}).body;
+	assert.match(
+		detailLegacyCancelRendered,
+		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
+	);
+	const detailWithoutCancelRendered = render(detailExports.default, {
+		props: {
+			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
+			tab: 'nutrition',
+			busy: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		}
+	}).body;
+	assert.doesNotMatch(detailWithoutCancelRendered, /nutrition-cancel-button/);
 
 	// 4. AIConnection.svelte non-device busy state renders Cancel beside Connecting…
 	const aiConnSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
@@ -2164,6 +2202,106 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 	}).body;
 	assert.match(aiConnRendered, /aria-busy="true"[^>]*>[\s\S]*?Connecting…/);
 	assert.match(aiConnRendered, /class="secondary cancel-action[^"]*"[^>]*>Cancel<\/button>/);
+});
+
+test('ai() preserves Host AI fallback when active but short-circuits fallback and Settings if cancelled during refreshConnections()', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setFetch } = harness;
+		api.user = {
+			id: 'user-host-fallback',
+			householdId: 'home-host-fallback',
+			name: 'Barbara Liskov',
+			email: 'liskov@example.test'
+		};
+		api.ready = true;
+		api.kitchenLoaded = true;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-mini' },
+			accounts: []
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-fallback';
+
+		let aiCalls = 0;
+		let releaseRefreshConnections!: () => void;
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				aiCalls += 1;
+				if (aiCalls === 1) {
+					return Response.json(
+						{ error: 'Shared Host AI is unavailable.', code: 'host_ai_unavailable' },
+						{ status: 503 }
+					);
+				}
+				const body = init?.body ? JSON.parse(String(init.body)) : {};
+				assert.equal(body.provider, 'openai');
+				assert.equal(body.apiKey, 'sk-personal-fallback');
+				return Response.json({
+					recipes: [makeRecipe('fallback-skillet', 'Personal Fallback Skillet')]
+				});
+			}
+			if (url === '/api/connections/chatgpt') {
+				return new Promise<Response>((resolve) => {
+					releaseRefreshConnections = () =>
+						resolve(
+							Response.json({
+								configured: true,
+								mode: 'local',
+								host: null,
+								accounts: []
+							})
+						);
+				});
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		// 1. Cancelling while refreshConnections() is probing Host AI status suppresses personal-AI retry and Settings popup.
+		api.modal = 'generate';
+		api.prompt = 'Quick chickpea curry';
+		const cancelledRun = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(aiCalls, 1);
+		api.cancelGenerate();
+		releaseRefreshConnections();
+		await cancelledRun;
+		assert.equal(aiCalls, 1, 'must not retry with personal AI after cancellation');
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, 'Quick chickpea curry');
+		assert.equal(api.error, '');
+
+		// 2. Non-cancelled Host AI unavailability still falls back to ready personal AI and clears custom prompt on success (#100/#127).
+		aiCalls = 0;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-mini' },
+			accounts: []
+		};
+		const fallbackRun = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(aiCalls, 1);
+		releaseRefreshConnections();
+		await fallbackRun;
+		assert.equal(aiCalls, 2, 'expected fallback retry with personal AI when not cancelled');
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === 'fallback-skillet'),
+			true
+		);
+		assert.equal(api.prompt, '');
+		assert.equal(api.modal, '');
+	} finally {
+		harness.dispose();
+	}
 });
 
 test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp and 6-decimal inline edits', async () => {
