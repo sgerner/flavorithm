@@ -294,13 +294,25 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
 				? raw.sourceKey.trim().slice(0, 200)
 				: undefined;
+		const edited = typeof raw.edited === 'boolean' ? raw.edited : undefined;
+		const cleanedOriginKey =
+			typeof raw.originKey === 'string'
+				? raw.originKey
+						.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+						.trim()
+						.slice(0, 260)
+						.trim()
+				: '';
+		const originKey = cleanedOriginKey || undefined;
 		result.push({
 			id,
 			name,
 			quantity,
 			unit,
 			checked,
-			...(sourceKey !== undefined ? { sourceKey } : {})
+			...(sourceKey !== undefined ? { sourceKey } : {}),
+			...(edited !== undefined ? { edited } : {}),
+			...(originKey !== undefined ? { originKey } : {})
 		});
 	}
 	return result;

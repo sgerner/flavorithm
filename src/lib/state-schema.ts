@@ -121,7 +121,15 @@ export const appStateSchema = z.object({
 				quantity: z.number().min(0).max(1_000_000),
 				unit: z.string().max(40),
 				checked: z.boolean(),
-				sourceKey: z.string().max(200).optional()
+				sourceKey: z.string().max(200).optional(),
+				edited: z.boolean().optional(),
+				originKey: z
+					.string()
+					.trim()
+					.min(1)
+					.max(260)
+					.regex(/^[^\u0000-\u001f\u007f-\u009f]+$/)
+					.optional()
 			})
 		)
 		.max(1_000),

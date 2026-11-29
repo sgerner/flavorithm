@@ -516,3 +516,50 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
+
+test('sanitizeKitchenState and validateAppState preserve edited shopping rows in identical key order and clamp originKey', () => {
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'unedited-1',
+			name: 'lime',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'edited-1',
+			name: 'organic avocado',
+			quantity: 3,
+			unit: 'bag',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			edited: true,
+			originKey: '5:count:avocado'
+		}
+	];
+
+	const validated = validateAppState(base);
+	assert.ok(validated);
+	const sanitized = sanitizeKitchenState(base);
+	assert.equal(JSON.stringify(sanitized), JSON.stringify(base));
+	assert.equal(JSON.stringify(validated), JSON.stringify(base));
+	assert.equal('edited' in validated.shopping[0], false);
+	assert.equal('originKey' in validated.shopping[0], false);
+
+	// Reject control characters or >260 length at server boundary while clamping in guest storage
+	const nonPrintable = structuredClone(base);
+	nonPrintable.shopping[1].originKey = 'avocado\u0000count';
+	assert.equal(validateAppState(nonPrintable), null);
+	const sanitizedControl = sanitizeKitchenState(nonPrintable);
+	assert.ok(validateAppState(sanitizedControl));
+	assert.equal(sanitizedControl.shopping[1].originKey, 'avocado count');
+
+	const oversized = structuredClone(base);
+	oversized.shopping[1].originKey = 'o'.repeat(300);
+	assert.equal(validateAppState(oversized), null);
+	const sanitizedOversized = sanitizeKitchenState(oversized);
+	assert.ok(validateAppState(sanitizedOversized));
+	assert.equal(sanitizedOversized.shopping[1].originKey?.length, 260);
+});

@@ -10,9 +10,11 @@ import {
 	expiryStatus,
 	normalizeName,
 	promoteSampleIngredient,
+	recipeNeedsNutritionRefresh,
 	refreshRecipeShopping,
 	refreshWeekShopping,
 	retireCheckedShoppingItems,
+	shoppingOriginKey,
 	unitInfo,
 	upsertMeal,
 	upsertRecipe,
@@ -110,7 +112,15 @@ const shopping = z.object({
 	quantity,
 	unit: z.string().max(40),
 	checked: z.boolean(),
-	sourceKey: z.string().max(200).optional()
+	sourceKey: z.string().max(200).optional(),
+	edited: z.boolean().optional(),
+	originKey: z
+		.string()
+		.trim()
+		.min(1)
+		.max(260)
+		.regex(/^[^\u0000-\u001f\u007f-\u009f]+$/)
+		.optional()
 });
 const preferences = z
 	.object({
@@ -300,12 +310,15 @@ export function applyButlerCommands(
 	for (const command of commands) {
 		switch (command.type) {
 			case 'recipe.upsert': {
-				for (const meal of state.meals) {
-					if (!meal.completedAt && meal.recipeId === command.recipe.id) {
-						touchedWeeks.add(weekStartForDate(meal.date));
+				const previousRecipe = state.recipes.find((item) => item.id === command.recipe.id);
+				if (!previousRecipe || recipeNeedsNutritionRefresh(previousRecipe, command.recipe)) {
+					for (const meal of state.meals) {
+						if (!meal.completedAt && meal.recipeId === command.recipe.id) {
+							touchedWeeks.add(weekStartForDate(meal.date));
+						}
 					}
+					touchedRecipes.add(command.recipe.id);
 				}
-				touchedRecipes.add(command.recipe.id);
 				state = upsertRecipe(state, command.recipe, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -407,10 +420,49 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				break;
 			}
-			case 'shopping.upsert':
-				state = { ...state, shopping: upsert(state.shopping, command.item) };
+			case 'shopping.upsert': {
+				const existingItem = state.shopping.find((item) => item.id === command.item.id);
+				let nextItem: AppState['shopping'][number] = command.item;
+				if (command.item.sourceKey) {
+					const sameScopeExisting =
+						existingItem?.sourceKey === command.item.sourceKey ? existingItem : undefined;
+					const changed = Boolean(
+						sameScopeExisting &&
+						(sameScopeExisting.name !== command.item.name ||
+							sameScopeExisting.quantity !== command.item.quantity ||
+							sameScopeExisting.unit !== command.item.unit)
+					);
+					const shouldPin = Boolean(
+						changed ||
+						command.item.edited ||
+						command.item.originKey ||
+						sameScopeExisting?.edited ||
+						sameScopeExisting?.originKey
+					);
+					if (shouldPin) {
+						const originKey =
+							command.item.originKey ??
+							sameScopeExisting?.originKey ??
+							shoppingOriginKey(
+								sameScopeExisting?.name ?? command.item.name,
+								sameScopeExisting?.unit ?? command.item.unit
+							);
+						nextItem = {
+							id: command.item.id,
+							name: command.item.name,
+							quantity: command.item.quantity,
+							unit: command.item.unit,
+							checked: command.item.checked,
+							sourceKey: command.item.sourceKey,
+							edited: true,
+							originKey
+						};
+					}
+				}
+				state = { ...state, shopping: upsert(state.shopping, nextItem) };
 				recordShoppingScopes(state);
 				break;
+			}
 			case 'shopping.delete': {
 				requireId(state.shopping, command.id);
 				const removed = state.shopping.find((item) => item.id === command.id);
@@ -427,7 +479,7 @@ export function applyButlerCommands(
 			case 'shopping.generate': {
 				const startKey = command.weekStart ?? weekStartForDate(safeNow);
 				touchedWeeks.add(startKey);
-				state = refreshWeekShopping(state, startKey, safeNow);
+				state = refreshWeekShopping(state, startKey, safeNow, { resetEdits: true });
 				break;
 			}
 			case 'preferences.update':

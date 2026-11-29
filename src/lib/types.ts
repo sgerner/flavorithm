@@ -59,6 +59,8 @@ export type ShoppingItem = {
 	checked: boolean;
 	category?: string;
 	sourceKey?: string;
+	edited?: boolean;
+	originKey?: string;
 };
 export type Preferences = {
 	diet: string;

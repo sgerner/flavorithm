@@ -921,3 +921,59 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 		}
 	]);
 });
+
+test('edited shopping items validate and converge cleanly across three-way merge and journal retirement', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const user = { id: 'u1', householdId: 'h1', name: 'Alex', email: 'alex@example.test' };
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'gen-avo',
+			name: 'avocado',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		}
+	];
+
+	const local = structuredClone(base);
+	local.shopping[0] = {
+		id: 'gen-avo',
+		name: 'avocado',
+		quantity: 3,
+		unit: 'bag',
+		checked: false,
+		sourceKey: 'week:2026-10-19',
+		edited: true,
+		originKey: '5:count:avocado'
+	};
+
+	const serverValidated = validateKitchenState(local);
+	assert.ok(serverValidated);
+	assert.equal(JSON.stringify(serverValidated), JSON.stringify(local));
+
+	writePending(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local,
+		etag: 'v1',
+		updatedAt: 10
+	});
+	const loaded = readPendingJournal(storage, user);
+	assert.equal(loaded.records.length, 1);
+
+	const mergedWithServer = mergePendingKitchenJournal(loaded.records, serverValidated);
+	assert.equal(mergedWithServer.conflicts.length, 0);
+	assert.equal(JSON.stringify(mergedWithServer.state), JSON.stringify(serverValidated));
+});

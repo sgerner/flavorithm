@@ -341,6 +341,7 @@ function compileServerModule(
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -958,7 +959,18 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
-		finishOnboarding
+		finishOnboarding,
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get editingShoppingId() { return editingShoppingId; },
+		get editingShoppingDraft() { return editingShoppingDraft; },
+		get toastUndo() { return toastUndo; },
+		startEditingShoppingItem,
+		finishEditingShoppingItem,
+		cancelEditingShoppingItem,
+		removeShoppingItem,
+		navigate,
+		exportList
 	});
 `;
 
@@ -1007,6 +1019,24 @@ type PageFormApi = {
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
+	page: string;
+	readonly editingShoppingId: string;
+	readonly editingShoppingDraft: {
+		id: string;
+		name: string;
+		quantity: number | string | null;
+		unit: string;
+	} | null;
+	readonly toastUndo: (() => void) | null;
+	startEditingShoppingItem: (
+		item: AppState['shopping'][number],
+		field?: 'name' | 'quantity' | 'unit'
+	) => Promise<void>;
+	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	cancelEditingShoppingItem: () => Promise<void>;
+	removeShoppingItem: (item: AppState['shopping'][number]) => void;
+	navigate: (id: string) => void;
+	exportList: () => Promise<void>;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1231,6 +1261,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -1365,6 +1396,106 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.preferences.onboardingStatus, 'completed');
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
+
+		// 4. Shopping inline edit buffers drafts, focuses quantity/field, supports Cancel, normalizes on Done/switch/export/navigate, and restores pre-edit values on Remove + Undo.
+		const focusedSelectors: string[] = [];
+		let copiedText = '';
+		sandbox.CSS = { escape: (val: string) => val };
+		sandbox.document = {
+			querySelector: (selector: string) => ({
+				focus: () => {
+					focusedSelectors.push(selector);
+				}
+			})
+		};
+		(sandbox.navigator as Record<string, unknown>).clipboard = {
+			writeText: async (text: string) => {
+				copiedText = text;
+			}
+		};
+
+		api.page = 'shopping';
+		api.kitchen.shopping = [
+			{
+				id: 'row-avo',
+				name: 'avocado',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				sourceKey: 'week:2026-10-19'
+			},
+			{
+				id: 'row-spinach',
+				name: 'spinach',
+				quantity: 2,
+				unit: 'cup',
+				checked: false,
+				sourceKey: 'week:2026-10-19'
+			}
+		];
+
+		// Opening Edit from quantity area focuses [data-shopping-quantity]
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-quantity="row-avo"]');
+
+		// Clearing draft fields leaves kitchen.shopping unchanged until committed; Cancel restores original row and focuses [data-shopping-edit]
+		api.editingShoppingDraft!.name = '';
+		api.editingShoppingDraft!.quantity = null;
+		api.editingShoppingDraft!.unit = '';
+		assert.equal(api.kitchen.shopping[0].name, 'avocado');
+		assert.equal(api.kitchen.shopping[0].quantity, 2);
+		assert.equal(api.kitchen.shopping[0].unit, 'each');
+
+		await api.cancelEditingShoppingItem();
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-edit="row-avo"]');
+		assert.equal(api.kitchen.shopping[0].name, 'avocado');
+		assert.equal(api.kitchen.shopping[0].quantity, 2);
+		assert.equal(api.kitchen.shopping[0].unit, 'each');
+		assert.equal('edited' in api.kitchen.shopping[0], false);
+
+		// Mid-edit Remove + Undo restores pre-edit values (not draft 88 crate)
+		await api.startEditingShoppingItem(api.kitchen.shopping[0], 'unit');
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-unit="row-avo"]');
+		api.editingShoppingDraft!.quantity = 88;
+		api.editingShoppingDraft!.unit = 'crate';
+		api.removeShoppingItem(api.kitchen.shopping[0]);
+		assert.equal(
+			api.kitchen.shopping.some((entry) => entry.id === 'row-avo'),
+			false
+		);
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		const restoredAvo = api.kitchen.shopping.find((entry) => entry.id === 'row-avo');
+		assert.ok(restoredAvo);
+		assert.equal(restoredAvo.name, 'avocado');
+		assert.equal(restoredAvo.quantity, 2);
+		assert.equal(restoredAvo.unit, 'each');
+		assert.equal('edited' in restoredAvo, false);
+
+		// Submitting Done normalizes blank name/quantity against pre-edit values and pins changed unit
+		await api.startEditingShoppingItem(restoredAvo);
+		api.editingShoppingDraft!.name = '   ';
+		api.editingShoppingDraft!.quantity = null;
+		api.editingShoppingDraft!.unit = 'bag';
+		await api.finishEditingShoppingItem(restoredAvo);
+		assert.equal(restoredAvo.name, 'avocado');
+		assert.equal(restoredAvo.quantity, 2);
+		assert.equal(restoredAvo.unit, 'bag');
+		assert.equal(restoredAvo.edited, true);
+		assert.ok(restoredAvo.originKey);
+
+		// Exporting commits active draft edits first
+		const spinachRow = api.kitchen.shopping.find((entry) => entry.id === 'row-spinach')!;
+		await api.startEditingShoppingItem(spinachRow);
+		api.editingShoppingDraft!.name = 'baby spinach';
+		api.editingShoppingDraft!.quantity = 3;
+		await api.exportList();
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(spinachRow.name, 'baby spinach');
+		assert.equal(spinachRow.quantity, 3);
+		assert.equal(spinachRow.edited, true);
+		assert.match(copiedText, /3 cup baby spinach/);
 	} finally {
 		dispose();
 	}

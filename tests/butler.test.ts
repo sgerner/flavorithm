@@ -1256,3 +1256,100 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('applyButlerCommands preserves pinned shopping edits across background commands and resets unchecked pins on shopping.generate', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const current = createInitialState();
+	const recipe = structuredClone(current.recipes[0]);
+	recipe.id = 'taco-bowl';
+	recipe.servings = 2;
+	recipe.ingredients = [
+		{ name: 'avocado', quantity: 2, unit: 'each' },
+		{ name: 'baby potatoes', quantity: 2, unit: 'lb' },
+		{ name: 'lime', quantity: 2, unit: 'each' }
+	];
+	current.recipes = [recipe];
+	current.pantry = [];
+	current.meals = [
+		{ id: 'm-taco', date: '2026-10-21', slot: 'Dinner', recipeId: 'taco-bowl', servings: 2 }
+	];
+	current.shopping = [];
+
+	// Generate initial weekly list via shopping.generate
+	const generated = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const avo = generated.shopping.find((item) => item.name === 'avocado')!;
+	const potato = generated.shopping.find((item) => item.name === 'baby potatoes')!;
+
+	// Reject non-printable or oversized originKey in ButlerCommandSchema
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, edited: true, originKey: 'bad\u0000origin' }
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, edited: true, originKey: 'x'.repeat(261) }
+		}).success,
+		false
+	);
+
+	// Edit avocado -> 3 bag and rename checked baby potatoes -> fresh baby potatoes, then run pantry.upsert and metadata-only recipe.upsert
+	const afterBackground = applyButlerCommands(
+		generated,
+		[
+			{
+				type: 'shopping.upsert',
+				item: { ...avo, quantity: 3, unit: 'bag' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: { ...potato, name: 'fresh baby potatoes', checked: true }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-salt', name: 'salt', quantity: 1, unit: 'cup', category: 'Spices' }
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: { ...recipe, title: 'Crispy Taco Bowl' }
+			}
+		],
+		now
+	).state;
+
+	const pinnedAvo = afterBackground.shopping.find((item) => item.id === avo.id);
+	assert.ok(pinnedAvo);
+	assert.equal(pinnedAvo.quantity, 3);
+	assert.equal(pinnedAvo.unit, 'bag');
+	assert.equal(pinnedAvo.edited, true);
+	assert.ok(pinnedAvo.originKey);
+	assert.equal(
+		afterBackground.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1,
+		'renamed checked row never duplicates baby potatoes'
+	);
+
+	// Explicit shopping.generate clears unchecked pins while checked renamed potatoes still offset original deficit
+	const afterExplicitGenerate = applyButlerCommands(
+		afterBackground,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const recalculatedAvo = afterExplicitGenerate.shopping.find((item) => item.name === 'avocado');
+	assert.ok(recalculatedAvo);
+	assert.equal(recalculatedAvo.quantity, 2);
+	assert.equal(recalculatedAvo.unit, 'each');
+	assert.equal('edited' in recalculatedAvo, false);
+	assert.equal('originKey' in recalculatedAvo, false);
+	assert.equal(
+		afterExplicitGenerate.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1
+	);
+});
