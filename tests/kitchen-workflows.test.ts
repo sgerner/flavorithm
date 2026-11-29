@@ -45,6 +45,7 @@ import {
 	filterPantryItems,
 	filterShoppingItems,
 	formatShoppingExportText,
+	gatePantryIntake,
 	hasSampleData,
 	listPantryCategories,
 	movePurchasesToPantry,
@@ -604,6 +605,90 @@ test('pantry transfers clamp negative or null baseline stock, cap quantities at 
 		capped.some((item) => item.name === 'brand-new-ingredient'),
 		false
 	);
+
+	// gatePantryIntake normalizes name/unit/quantity bounds, supports fallbackUnit, keeps unsliced
+	// category, ignores invalid rows for skippedCapacity, and reserves free slots for sample/expiring lots.
+	const nearFullPantry: Ingredient[] = [
+		...Array.from({ length: 997 }, (_, index) => pantry(`stocked-${index}`, 1, 'piece')),
+		{ ...pantry('olive oil', 1, 'cup'), sample: true },
+		pantry('milk', 1, 'cup', '2026-11-05')
+	];
+	assert.equal(nearFullPantry.length, 999);
+
+	const rawCategory = `   ${'c'.repeat(100)}extra`;
+	const gated = gatePantryIntake(
+		nearFullPantry,
+		[
+			{
+				name: `  ${'n'.repeat(230)}  `,
+				quantity: 2_500_000,
+				unit: `  ${'u'.repeat(55)}  `,
+				category: rawCategory
+			},
+			// Merges into existing unexpired stocked-0 lot even after lot 1,000 is reserved above
+			{ name: 'stocked-0', quantity: 2, unit: 'each', category: 'Pantry' },
+			// Same normalized bucket as the newly reserved 200-char name above -> merges without extra slot
+			{
+				name: 'n'.repeat(200),
+				quantity: 3,
+				unit: 'u'.repeat(40),
+				category: 'Pantry'
+			},
+			// Sample and expiring lots cannot merge, so both exceed the 1,000-lot limit
+			{ name: 'extra virgin olive oil', quantity: 1, unit: 'tbsp', category: 'Pantry' },
+			{ name: 'milk', quantity: 2, unit: 'cups', category: 'Dairy' },
+			// Invalid or sub-0.000001 entries do not reserve capacity or increment skippedCapacity
+			{ name: '   ', quantity: 2, unit: '', category: 'Pantry' },
+			{ name: 'pepper', quantity: 0, unit: 'tsp', category: 'Spices' },
+			{ name: 'nutmeg', quantity: 1e-7, unit: 'tsp', category: 'Spices' }
+		],
+		{ fallbackUnit: 'each' }
+	);
+	assert.equal(gated.skippedCapacity, 2);
+	assert.equal(gated.accepted.length, 3);
+	assert.equal(gated.accepted[0].name, 'n'.repeat(200));
+	assert.equal(gated.accepted[0].unit, 'u'.repeat(40));
+	assert.equal(gated.accepted[0].quantity, 1_000_000);
+	assert.equal(gated.accepted[0].category, rawCategory);
+
+	// Sub-0.01 remainders (0.005, 0.000001) and 6-decimal rounding from #160 pass through cleanly
+	const preciseIntake = gatePantryIntake(
+		[],
+		[
+			{ name: ' saffron ', quantity: 0.005, unit: ' tsp ' },
+			{ name: ' vanilla ', quantity: 0.000001, unit: ' tsp ' },
+			{ name: ' milk ', quantity: 0.5773246, unit: ' cup ' },
+			{ name: ' trace ', quantity: 0.0000004, unit: ' tsp ' }
+		]
+	);
+	assert.deepEqual(preciseIntake, {
+		accepted: [
+			{ name: 'saffron', quantity: 0.005, unit: 'tsp' },
+			{ name: 'vanilla', quantity: 0.000001, unit: 'tsp' },
+			{ name: 'milk', quantity: 0.577325, unit: 'cup' }
+		],
+		skippedCapacity: 0
+	});
+
+	const withFallback = gatePantryIntake(
+		[],
+		[
+			{ name: ' garlic ', quantity: 4, unit: '   ' },
+			{ name: ' basil ', quantity: 1, unit: ' bunch ' }
+		],
+		{ fallbackUnit: 'each' }
+	);
+	assert.deepEqual(withFallback, {
+		accepted: [
+			{ name: 'garlic', quantity: 4, unit: 'each' },
+			{ name: 'basil', quantity: 1, unit: 'bunch' }
+		],
+		skippedCapacity: 0
+	});
+	assert.deepEqual(gatePantryIntake([], [{ name: 'garlic', quantity: 4, unit: '   ' }]), {
+		accepted: [],
+		skippedCapacity: 0
+	});
 });
 
 test('completing a meal deducts compatible pantry quantities once and never goes below zero', () => {
@@ -818,6 +903,44 @@ test('adding non-expired pantry stock retires checked rows once per scope and re
 	assert.equal(transferred.shopping.length, 1);
 	assert.equal(transferred.shopping[0].checked, false);
 	assert.equal(transferred.shopping[0].quantity, 12);
+
+	// At 999 pantry lots (including sample and expiring entries), movePurchasesToPantry trims before
+	// slicing 100-char categories, merges unexpired user lots, and retains overflowed checked rows.
+	const paddedCategory = `   ${'Produce-'.repeat(13)}`; // 3 leading spaces + 104 chars
+	const capacityPantry: Ingredient[] = [
+		...Array.from({ length: 997 }, (_, index) => pantry(`staple-${index}`, 1, 'each')),
+		{ ...pantry('chickpea', 1, 'can'), sample: true },
+		pantry('spinach', 2, 'cup', '2026-10-25')
+	];
+	const cappedMove = movePurchasesToPantry(
+		state({
+			pantry: capacityPantry,
+			shopping: [
+				shopping('sub-min-skip', 'saffron', 1e-7, 'tsp', true),
+				{
+					...shopping('new-avocado', 'avocados', 0.005, 'tsp', true),
+					category: paddedCategory
+				},
+				shopping('merge-staple', 'staple-0', 0.5773246, 'piece', true),
+				shopping('overflow-sample-match', 'garbanzo beans', 1, 'can', true),
+				shopping('overflow-expiring-match', 'baby spinach', 1, 'cup', true),
+				shopping('unchecked-keep', 'lemon', 2, 'each', false)
+			]
+		}),
+		now,
+		() => 'moved-avocado'
+	);
+	assert.equal(cappedMove.pantry.length, 1_000);
+	assert.equal(cappedMove.pantry.find((item) => item.id === 'staple-0-each')?.quantity, 1.577325);
+	const movedAvocado = cappedMove.pantry.find((item) => item.id === 'moved-avocado');
+	assert.ok(movedAvocado);
+	assert.equal(movedAvocado.quantity, 0.005);
+	assert.equal(movedAvocado.category, paddedCategory.trim().slice(0, 100));
+	assert.equal(movedAvocado.category.length, 100);
+	assert.deepEqual(
+		cappedMove.shopping.map((item) => item.id),
+		['sub-min-skip', 'overflow-sample-match', 'overflow-expiring-match', 'unchecked-keep']
+	);
 });
 
 test('shopForScope clears completed recipe scopes, preserves partial mid-trip rows, and counts unchecked items', () => {
@@ -2385,29 +2508,6 @@ function createShoppingPageHarness() {
 		}
 	};
 
-	const compileSsrChild = (filename: string) => {
-		const childJs = ts.transpileModule(
-			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const childExports: Record<string, unknown> = {};
-		runInNewContext(childJs, {
-			exports: childExports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
-			}
-		});
-		return childExports;
-	};
-	const ssrModMap: Record<string, unknown> = {
-		...modMap,
-		'#lib/components/MobileDrawer.svelte': compileSsrChild(
-			'src/lib/components/MobileDrawer.svelte'
-		),
-		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
-	};
-
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2416,6 +2516,34 @@ function createShoppingPageHarness() {
 			removeItem: (key: string) => void store.delete(key),
 			clear: () => store.clear()
 		};
+	};
+
+	const compilePrimitiveServerMod = (filename: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const primitiveExports: Record<string, unknown> = {};
+		const primitiveSandbox: Record<string, unknown> = {
+			exports: primitiveExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected primitive SSR dependency ${id} in ${filename}`);
+			}
+		};
+		primitiveSandbox.globalThis = primitiveSandbox;
+		runInNewContext(code, primitiveSandbox);
+		return primitiveExports;
+	};
+
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compilePrimitiveServerMod(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compilePrimitiveServerMod(
+			'src/lib/components/ModalDialog.svelte'
+		)
 	};
 
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
