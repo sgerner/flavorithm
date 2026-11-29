@@ -212,13 +212,16 @@
 					: 'smooth'
 		});
 	}
+	function focusLauncherIfInteractive() {
+		if (launcher?.isConnected && !launcher.closest?.('[inert], [hidden]')) {
+			launcher.focus({ preventScroll: true });
+		}
+	}
 	export async function close() {
 		resetReaction();
 		open = false;
 		await tick();
-		if (!launcher?.closest?.('[inert]')) {
-			launcher?.focus({ preventScroll: true });
-		}
+		focusLauncherIfInteractive();
 	}
 	export async function reopen(fallbackPrompt = '') {
 		await tick();
@@ -302,7 +305,7 @@
 		class:motion-paused={paused}
 		style={viewportStyle}
 		id="butler-panel"
-		use:focusTrap
+		use:focusTrap={{ returnFocus: () => launcher }}
 		role="dialog"
 		aria-modal="true"
 		tabindex="-1"
