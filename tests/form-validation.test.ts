@@ -752,6 +752,37 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'true'
 	);
 
+	const persistedLegacyRecipe = structuredClone(sampleRecipe);
+	persistedLegacyRecipe.ingredients = [
+		{ name: 'Kosher salt', quantity: 0, unit: 'to taste' },
+		{ name: 'All-purpose flour', quantity: 0, unit: 'g' },
+		{ name: 'Melted butter for brushing', quantity: 1, unit: 'for brushing' }
+	];
+	editorCompiled.sandbox.__onEditorInit = undefined;
+	const editorCoercedHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: persistedLegacyRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorCoercedTags = assertValidRenderedAccessibility(
+		editorCoercedHtml,
+		'RecipeEditor coerced legacy ingredients'
+	);
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-0-quantity')?.attrs.value, '0.25');
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-0-unit')?.attrs.value, 'tsp');
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-1-quantity')?.attrs.value, '10');
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-1-unit')?.attrs.value, 'g');
+	assert.equal(
+		getTagById(editorCoercedTags, 'editor-ingredient-2-name')?.attrs.value,
+		'Melted butter'
+	);
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-2-quantity')?.attrs.value, '10');
+	assert.equal(getTagById(editorCoercedTags, 'editor-ingredient-2-unit')?.attrs.value, 'g');
+
 	// 3. RecipeImport capture & draft-review states (including unique #recipe-import-title)
 	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
 	const hookedImport = injectScriptHook(
@@ -1369,3 +1400,148 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		dispose();
 	}
 });
+
+test('RecipeEditor client lifecycle coerces persisted rows cleanly and normalizes residual phrase units before save validation', async () => {
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorClientInit?.({
+			get draft() { return draft; },
+			get submitted() { return submitted; },
+			get confirmingDiscard() { return confirmingDiscard; },
+			requestCancel,
+			saveDraft
+		});`
+	);
+	const scriptEnd =
+		hookedEditor.indexOf('</script>', hookedEditor.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditor.slice(0, scriptEnd), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({})
+		},
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'./FormField.svelte': { __esModule: true, default: noopComponent }
+	};
+
+	type EditorClientApi = {
+		draft: Recipe;
+		readonly submitted: boolean;
+		readonly confirmingDiscard: boolean;
+		requestCancel: () => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const exports: { default?: any } = {};
+	let api!: EditorClientApi;
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		Set,
+		URL,
+		Error,
+		Promise
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onEditorClientInit = (captured: EditorClientApi) => {
+		api = captured;
+	};
+	runInNewContext(editorClientJs, sandbox);
+
+	const persisted = structuredClone(createInitialState().recipes[0]);
+	persisted.ingredients = [
+		{ name: 'Kosher salt, to taste', quantity: 0, unit: 'to taste' },
+		{ name: 'All-purpose flour', quantity: 0, unit: 'g' }
+	];
+
+	let cancelCalls = 0;
+	const savedRecipes: Recipe[] = [];
+	const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(
+			{},
+			{
+				recipe: persisted,
+				mode: 'edit',
+				canUploadCover: false,
+				cancel: () => {
+					cancelCalls += 1;
+				},
+				save: (next: Recipe) => {
+					savedRecipes.push(next);
+				}
+			}
+		);
+	});
+
+	try {
+		assert.deepEqual(
+			svelte.untrack(() => $stateSnapshot(api.draft.ingredients)),
+			[
+				{ name: 'Kosher salt', quantity: 0.25, unit: 'tsp' },
+				{ name: 'All-purpose flour', quantity: 10, unit: 'g' }
+			]
+		);
+
+		// Cancel without user edits closes immediately rather than prompting to discard coerced defaults.
+		await api.requestCancel();
+		assert.equal(cancelCalls, 1);
+		assert.equal(api.confirmingDiscard, false);
+
+		// Residual phrase units entered during editing normalize before positive-quantity validation.
+		api.draft.ingredients.push(
+			{ name: 'Melted butter for brushing', quantity: 1, unit: 'for brushing' },
+			{ name: 'Lemon wedges', quantity: 1, unit: 'to serve' },
+			{ name: 'Olive oil', quantity: 0, unit: 'for frying' }
+		);
+		await api.saveDraft(submitEvent);
+		assert.equal(api.submitted, false);
+		assert.equal(savedRecipes.length, 1);
+		assert.deepEqual($stateSnapshot(savedRecipes[0].ingredients), [
+			{ name: 'Kosher salt', quantity: 0.25, unit: 'tsp' },
+			{ name: 'All-purpose flour', quantity: 10, unit: 'g' },
+			{ name: 'Melted butter', quantity: 10, unit: 'g' },
+			{ name: 'Lemon wedges', quantity: 1, unit: 'each' },
+			{ name: 'Olive oil', quantity: 1, unit: 'tbsp' }
+		]);
+
+		// Explicit 0 on a quantitative unit still fails editor validation.
+		api.draft.ingredients[1] = { name: 'All-purpose flour', quantity: 0, unit: 'g' };
+		await api.saveDraft(submitEvent);
+		assert.equal(api.submitted, true);
+		assert.equal(savedRecipes.length, 1);
+	} finally {
+		dispose();
+	}
+});
+
+function $stateSnapshot<T>(value: T): T {
+	return JSON.parse(JSON.stringify(value));
+}

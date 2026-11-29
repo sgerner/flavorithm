@@ -1,3 +1,4 @@
+import { coerceRecipeIngredient, isQualifierUnit } from '#lib/domain.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -175,14 +176,51 @@ export function describeInvalidControl(control: {
 
 export type RecipeDraftBaseline = Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'>;
 
+export function normalizeDraftIngredient(item: RecipeIngredient): RecipeIngredient {
+	const name = typeof item.name === 'string' ? item.name.trim() : '';
+	const unit = typeof item.unit === 'string' ? item.unit.trim() : '';
+	if (
+		name.length >= 1 &&
+		typeof item.quantity === 'number' &&
+		Number.isFinite(item.quantity) &&
+		item.quantity >= 0 &&
+		isQualifierUnit(unit)
+	) {
+		return coerceRecipeIngredient({ name, quantity: item.quantity, unit }).ingredient;
+	}
+	return {
+		...item,
+		name,
+		unit
+	};
+}
+
+export function coerceEditorIngredient(item: RecipeIngredient): RecipeIngredient {
+	const name = typeof item.name === 'string' ? item.name.trim() : '';
+	const unit = typeof item.unit === 'string' ? item.unit.trim() : '';
+	if (
+		name.length >= 1 &&
+		typeof item.quantity === 'number' &&
+		Number.isFinite(item.quantity) &&
+		item.quantity >= 0 &&
+		(item.quantity === 0 || isQualifierUnit(unit))
+	) {
+		return coerceRecipeIngredient({ name, quantity: item.quantity, unit }).ingredient;
+	}
+	return { ...item };
+}
+
 export function createDraftBaseline(recipe: RecipeDraftBaseline): RecipeDraftBaseline {
 	return {
 		servings: recipe.servings,
-		ingredients: recipe.ingredients.map((item) => ({
-			name: item.name.trim(),
-			quantity: item.quantity,
-			unit: item.unit.trim()
-		})),
+		ingredients: recipe.ingredients.map((item) => {
+			const normalized = normalizeDraftIngredient(item);
+			return {
+				name: normalized.name,
+				quantity: normalized.quantity,
+				unit: normalized.unit
+			};
+		}),
 		nutrition: { ...recipe.nutrition }
 	};
 }
@@ -260,11 +298,7 @@ export function validateRecipeDraft(
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
 	const ingredients = Array.isArray(draft.ingredients)
-		? draft.ingredients.map((item) => ({
-				...item,
-				name: typeof item.name === 'string' ? item.name.trim() : '',
-				unit: typeof item.unit === 'string' ? item.unit.trim() : ''
-			}))
+		? draft.ingredients.map((item) => normalizeDraftIngredient(item))
 		: [];
 	const steps = Array.isArray(draft.steps)
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)

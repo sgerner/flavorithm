@@ -12,12 +12,14 @@
 	} from '#lib/form-validation.ts';
 	import { backdropMotion, dialogMotion } from '#lib/motion.ts';
 	import {
+		coerceEditorIngredient,
 		hasRecipeEditorChanges,
 		insertDraftItem,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
-		moveDraftItem
+		moveDraftItem,
+		normalizeDraftIngredient
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
@@ -38,7 +40,7 @@
 	const initialDraft = untrack(() => ({
 		...recipe,
 		tags: [...recipe.tags],
-		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		ingredients: recipe.ingredients.map((item) => coerceEditorIngredient(item)),
 		steps: [...recipe.steps],
 		nutrition: { ...recipe.nutrition }
 	}));
@@ -217,6 +219,7 @@
 		if (uploading) return;
 		uploadError = '';
 		confirmingDiscard = false;
+		draft.ingredients = draft.ingredients.map((item) => normalizeDraftIngredient(item));
 		const check = validateRecipeDraftFields(draft, {
 			tagsText,
 			checkImage: true,

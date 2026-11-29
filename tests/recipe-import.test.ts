@@ -154,7 +154,37 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: 'Kosher salt, to taste',
-			expected: { quantity: 1, unit: 'pinch', name: 'Kosher salt' },
+			expected: { quantity: 0.25, unit: 'tsp', name: 'Kosher salt' },
+			inferred: true
+		},
+		{
+			line: 'Kosher salt to taste',
+			expected: { quantity: 0.25, unit: 'tsp', name: 'Kosher salt' },
+			inferred: true
+		},
+		{
+			line: 'Olive oil for frying',
+			expected: { quantity: 1, unit: 'tbsp', name: 'Olive oil' },
+			inferred: true
+		},
+		{
+			line: 'Melted butter for brushing',
+			expected: { quantity: 10, unit: 'g', name: 'Melted butter' },
+			inferred: true
+		},
+		{
+			line: 'All-purpose flour for dusting',
+			expected: { quantity: 10, unit: 'g', name: 'All-purpose flour' },
+			inferred: true
+		},
+		{
+			line: 'Lemon wedges to serve',
+			expected: { quantity: 1, unit: 'each', name: 'Lemon wedges' },
+			inferred: true
+		},
+		{
+			line: '0 g bread flour',
+			expected: { quantity: 10, unit: 'g', name: 'bread flour' },
 			inferred: true
 		},
 		{
@@ -185,7 +215,10 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 				'2 tablespoons olive oil',
 				'400g canned tomatoes',
 				'2 cans chickpeas, drained',
-				'3 cloves garlic, minced'
+				'3 cloves garlic, minced',
+				'Unsalted butter for greasing',
+				'All-purpose flour for dusting',
+				'Kosher salt to taste'
 			],
 			steps: ['Warm olive oil and garlic.', 'Simmer tomatoes and chickpeas.']
 		},
@@ -195,7 +228,10 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	const pantry = [
 		{ id: 'p1', name: 'olive oil', quantity: 3, unit: 'tsp', category: 'Pantry' },
 		{ id: 'p2', name: 'canned tomatoes', quantity: 0.15, unit: 'kg', category: 'Pantry' },
-		{ id: 'p3', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Pantry' }
+		{ id: 'p3', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Pantry' },
+		{ id: 'p4', name: 'butter', quantity: 50, unit: 'g', category: 'Dairy' },
+		{ id: 'p5', name: 'flour', quantity: 100, unit: 'g', category: 'Pantry' },
+		{ id: 'p6', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' }
 	];
 	const meals = [
 		{ id: 'm1', date: '2026-11-22', slot: 'dinner' as const, recipeId: recipe.id, servings: 4 }
@@ -223,7 +259,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	);
 	assert.deepEqual(
 		afterCooking.pantry.map((item) => item.quantity),
-		[0, 0, 0]
+		[0, 0, 0, 40, 90, 0.75]
 	);
 });
 
@@ -329,7 +365,7 @@ test('importRecipeFromUrl extracts schema.org/Recipe deterministically without c
 		{ name: 'dry orzo', quantity: 1.5, unit: 'cup' },
 		{ name: 'vegetable broth', quantity: 6, unit: 'cup' },
 		{ name: 'lemons', quantity: 2, unit: 'each' },
-		{ name: 'Sea salt', quantity: 1, unit: 'pinch' }
+		{ name: 'Sea salt', quantity: 0.25, unit: 'tsp' }
 	]);
 	assert.equal(result.assumptions.length, 2);
 	assert.match(result.assumptions[0], /lemons/);

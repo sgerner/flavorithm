@@ -4,17 +4,21 @@ import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/
 import { rankRecipes } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	coerceRecipeIngredient,
 	formatRecipeQuantity,
+	isQualifierUnit,
 	normalizeName,
 	parseCalendarDate,
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
+	stripIngredientQualifiers,
 	unitInfo
 } from '../src/lib/domain.ts';
 import {
 	clearSampleData,
 	completeMeal,
+	convertCompatibleQuantity,
 	transferPurchasedItemsToPantry
 } from '../src/lib/kitchen-workflows.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
@@ -677,4 +681,155 @@ test('quick-add, dictated, and scanned lines match in rankRecipes, buildShopping
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'avocado')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'olive oil')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'parsley')?.quantity, 1);
+});
+
+test('pinch and dash convert as 1/16 and 1/8 tsp volume without downscaling tsp shopping deficits', () => {
+	const tsp = unitInfo('tsp');
+	const pinch = unitInfo('pinch');
+	const dash = unitInfo('dash');
+	assert.equal(pinch.dimension, 'volume');
+	assert.equal(pinch.system, 'count');
+	assert.equal(pinch.factor, tsp.factor / 16);
+	assert.equal(dash.dimension, 'volume');
+	assert.equal(dash.system, 'count');
+	assert.equal(dash.factor, tsp.factor / 8);
+
+	const spiced = recipe({
+		id: 'spiced-soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'kosher salt', quantity: 2, unit: 'pinches' },
+			{ name: 'cayenne', quantity: 1, unit: 'dash' }
+		]
+	});
+	const stocked = [pantry('salt', 1, 'tsp'), pantry('cayenne', 0.5, 'tsp')];
+	assert.deepEqual(buildShoppingList([spiced], stocked), []);
+
+	const initial = createNewUserState();
+	const afterCooking = completeMeal(
+		{
+			...initial,
+			pantry: stocked,
+			recipes: [spiced],
+			meals: [
+				{ id: 'm-spice', date: '2026-11-28', slot: 'Dinner', recipeId: 'spiced-soup', servings: 2 }
+			]
+		},
+		'm-spice',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-28T18:00:00Z')
+	);
+	assert.equal(afterCooking.pantry.find((i) => i.name === 'salt')?.quantity, 0.875);
+	assert.equal(afterCooking.pantry.find((i) => i.name === 'cayenne')?.quantity, 0.375);
+
+	// Small customary volume deficits keep tsp instead of downscaling into pinches or dashes.
+	const tinyTspDeficit = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'vanilla extract', quantity: 1, unit: 'tsp' }] })],
+		[pantry('vanilla extract', 0.98, 'tsp')]
+	);
+	assert.equal(tinyTspDeficit.length, 1);
+	assert.equal(tinyTspDeficit[0].unit, 'tsp');
+	assert.equal(tinyTspDeficit[0].quantity, 0.02);
+});
+
+test('coerceRecipeIngredient strips qualifiers, maps staple categories and 0 g defaults, and matches stocked staples', () => {
+	assert.equal(isQualifierUnit('to taste'), true);
+	assert.equal(isQualifierUnit('to serve'), true);
+	assert.equal(isQualifierUnit('for brushing'), true);
+	assert.equal(isQualifierUnit('tbsp'), false);
+
+	assert.equal(stripIngredientQualifiers('Olive oil for frying'), 'Olive oil');
+	assert.equal(stripIngredientQualifiers('Melted butter, for brushing'), 'Melted butter');
+	assert.equal(stripIngredientQualifiers('All-purpose flour for dusting'), 'All-purpose flour');
+	assert.equal(stripIngredientQualifiers('Lemon wedges to serve'), 'Lemon wedges');
+
+	assert.deepEqual(
+		coerceRecipeIngredient({
+			name: 'Extra-virgin olive oil, for drizzling',
+			quantity: 1,
+			unit: 'for drizzling'
+		}).ingredient,
+		{ name: 'Extra-virgin olive oil', quantity: 1, unit: 'tbsp' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({
+			name: 'Melted butter for brushing',
+			quantity: 2,
+			unit: 'for brushing'
+		}).ingredient,
+		{ name: 'Melted butter', quantity: 10, unit: 'g' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({
+			name: 'All-purpose flour for dusting',
+			quantity: 1,
+			unit: 'for dusting'
+		}).ingredient,
+		{ name: 'All-purpose flour', quantity: 10, unit: 'g' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'Kosher salt, to taste', quantity: 0, unit: 'to taste' })
+			.ingredient,
+		{ name: 'Kosher salt', quantity: 0.25, unit: 'tsp' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'Lemon wedges to serve', quantity: 1, unit: 'to serve' })
+			.ingredient,
+		{ name: 'Lemon wedges', quantity: 1, unit: 'each' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'Flour tortillas, to serve', quantity: 1, unit: 'to serve' })
+			.ingredient,
+		{ name: 'Flour tortillas', quantity: 1, unit: 'each' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'plain flour', quantity: 0, unit: 'g' }).ingredient,
+		{ name: 'plain flour', quantity: 10, unit: 'g' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'chickpeas', quantity: 0, unit: 'can' }).ingredient,
+		{ name: 'chickpeas', quantity: 1, unit: 'can' }
+	);
+	assert.deepEqual(
+		coerceRecipeIngredient({ name: 'tofu', quantity: 0, unit: 'package' }).ingredient,
+		{ name: 'tofu', quantity: 1, unit: 'package' }
+	);
+
+	// Modifier aliases match stocked butter, flour, and salt in compatible dimensions, while tsp salt stays separate from g salt.
+	assert.equal(normalizeName('unsalted butter'), 'butter');
+	assert.equal(normalizeName('melted butter'), 'butter');
+	assert.equal(normalizeName('all-purpose flour'), 'flour');
+	assert.equal(normalizeName('kosher salt'), 'salt');
+	assert.equal(normalizeName('flaky sea salt'), 'salt');
+	assert.equal(convertCompatibleQuantity(100, 'g', 'tsp'), undefined);
+
+	const pastry = recipe({
+		id: 'pastry',
+		servings: 4,
+		ingredients: [
+			coerceRecipeIngredient({ name: 'Unsalted butter', quantity: 1, unit: 'for greasing' })
+				.ingredient,
+			coerceRecipeIngredient({ name: 'All-purpose flour', quantity: 1, unit: 'for dusting' })
+				.ingredient,
+			coerceRecipeIngredient({ name: 'Kosher salt', quantity: 0, unit: 'to taste' }).ingredient,
+			coerceRecipeIngredient({ name: 'Extra-virgin olive oil', quantity: 1, unit: 'for brushing' })
+				.ingredient
+		]
+	});
+	const volumeAndMassPantry = [
+		pantry('butter', 100, 'g'),
+		pantry('flour', 500, 'g'),
+		pantry('salt', 2, 'tsp'),
+		pantry('olive oil', 4, 'tbsp')
+	];
+	assert.deepEqual(buildShoppingList([pastry], volumeAndMassPantry), []);
+
+	// Seasonings estimated in tsp remain isolated from mass (g) salt lots.
+	const massSaltOnly = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'kosher salt', quantity: 0.25, unit: 'tsp' }] })],
+		[pantry('salt', 200, 'g')]
+	);
+	assert.equal(massSaltOnly.length, 1);
+	assert.equal(massSaltOnly[0].unit, 'tsp');
+	assert.equal(massSaltOnly[0].quantity, 0.25);
 });

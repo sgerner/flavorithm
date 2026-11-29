@@ -1,4 +1,9 @@
-import { unitInfo } from './domain.ts';
+import {
+	coerceRecipeIngredient,
+	extractIngredientQualifier,
+	stripIngredientQualifiers,
+	unitInfo
+} from './domain.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -206,7 +211,7 @@ const TWO_WORD_UNITS = [
 const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
 
 const TRAILING_PREP_PATTERN =
-	/,\s*(?:(?:finely|roughly|coarsely|thinly|thickly|freshly|lightly|well)\s+)?(?:chopped|diced|minced|sliced|grated|shredded|crushed|peeled|seeded|cored|halved|quartered|cubed|julienned|torn|trimmed|rinsed|drained|drained and rinsed|rinsed and drained|melted|softened|beaten|whisked|sifted|toasted|roasted|warmed|cooled|chilled|thawed|divided|optional|to taste|as needed|for serving|for garnish|for drizzling|for dusting|for greasing|room temperature|at room temperature|plus more\b[^,]*).*$/i;
+	/,\s*(?:(?:finely|roughly|coarsely|thinly|thickly|freshly|lightly|well)\s+)?(?:chopped|diced|minced|sliced|grated|shredded|crushed|peeled|seeded|cored|halved|quartered|cubed|julienned|torn|trimmed|rinsed|drained|drained and rinsed|rinsed and drained|melted|softened|beaten|whisked|sifted|toasted|roasted|warmed|cooled|chilled|thawed|divided|optional|to taste|to serve|to garnish|as needed|if needed|as desired|if desired|for serving|for garnish|for garnishing|for frying|for pan|for the pan|for greasing|for dusting|for brushing|for topping|for drizzling|for coating|for dipping|for finishing|room temperature|at room temperature|plus more\b[^,]*).*$/i;
 
 export function isStandaloneRecipeUrl(value: string): boolean {
 	return /^https?:\/\/[^\s]+$/i.test(value.trim());
@@ -364,6 +369,9 @@ function stripLeadingOf(value: string): string {
 function cleanIngredientName(raw: string, fallback: string): string {
 	let cleaned = stripLeadingOf(raw).replace(/\s+/g, ' ').trim();
 
+	const preStripped = stripIngredientQualifiers(cleaned);
+	if (preStripped) cleaned = preStripped;
+
 	// Remove parenthetical notes when doing so preserves a meaningful name.
 	const withoutParens = cleaned
 		.replace(/\([^()]*\)/g, ' ')
@@ -374,16 +382,29 @@ function cleanIngredientName(raw: string, fallback: string): string {
 	const withoutPrep = cleaned.replace(TRAILING_PREP_PATTERN, '').trim();
 	if (withoutPrep) cleaned = withoutPrep;
 
-	const withoutTasteSuffix = cleaned
-		.replace(/\s+(?:to taste|for garnish|for serving|as needed)$/i, '')
+	const withoutQualifier = stripIngredientQualifiers(cleaned)
 		.replace(/^[,\-–—:;.\s]+|[,\-–—:;.\s]+$/g, '')
 		.trim();
-	if (withoutTasteSuffix) cleaned = withoutTasteSuffix;
+	if (withoutQualifier) cleaned = withoutQualifier;
 
-	const finalName = (cleaned || fallback.replace(/\s+/g, ' ').trim() || 'Ingredient')
-		.slice(0, 100)
-		.trim();
+	const fallbackClean = stripIngredientQualifiers(fallback.replace(/\s+/g, ' ').trim());
+	const finalName = (cleaned || fallbackClean || 'Ingredient').slice(0, 100).trim();
 	return finalName || 'Ingredient';
+}
+
+function detectLineQualifier(raw: string): string | undefined {
+	const direct = extractIngredientQualifier(raw).qualifier;
+	if (direct) return direct;
+	const withoutPrep = raw.replace(TRAILING_PREP_PATTERN, '').trim();
+	if (withoutPrep !== raw.trim()) {
+		const tail = raw.slice(withoutPrep.length);
+		const fromTail = extractIngredientQualifier(`item ${tail}`).qualifier;
+		if (fromTail) return fromTail;
+	}
+	if (/\bto\s+taste\b/i.test(raw)) return 'to taste';
+	if (/\bto\s+serve\b/i.test(raw)) return 'to serve';
+	if (/\bas\s+needed\b/i.test(raw)) return 'as needed';
+	return undefined;
 }
 
 function clampPositiveQuantity(value: number): number {
@@ -400,7 +421,7 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		.replace(/^[•*▪◦\-–—]+\s*/, '')
 		.trim();
 	const normalized = normalizeFractions(decoded);
-	const toTaste = /\bto taste\b/i.test(decoded);
+	const lineQualifier = detectLineQualifier(decoded);
 
 	// Check "a pinch of salt" / "an ounce of ..."
 	const articleMatch = /^(?:a|an)\s+(.+)$/i.exec(normalized);
@@ -431,17 +452,23 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 			const afterParenUnit = matchLeadingUnit(afterParen, false);
 			if (afterParenUnit) {
 				const name = cleanIngredientName(afterParenUnit.rest, afterParen);
+				if (!positiveValid) {
+					const coerced = coerceRecipeIngredient({
+						name,
+						quantity: 0,
+						unit: afterParenUnit.unit
+					});
+					return {
+						ingredient: coerced.ingredient,
+						inferredNote: `Defaulted "${coerced.ingredient.name}" quantity to ${coerced.ingredient.quantity} ${coerced.ingredient.unit}.`
+					};
+				}
 				return {
 					ingredient: {
 						name,
 						quantity,
 						unit: afterParenUnit.unit.slice(0, 40)
-					},
-					...(!positiveValid
-						? {
-								inferredNote: `Defaulted "${name}" quantity to ${quantity} ${afterParenUnit.unit}.`
-							}
-						: {})
+					}
 				};
 			}
 			const parenSize = parseLeadingNumber(parenMatch[1]);
@@ -449,6 +476,13 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 				const parenUnit = canonicalUnit(parenSize.rest.replace(/^[-\s]+/, ''));
 				if (parenUnit && parenUnit !== 'each') {
 					const name = cleanIngredientName(afterParen, afterParen);
+					if (!positiveValid) {
+						const coerced = coerceRecipeIngredient({ name, quantity: 0, unit: parenUnit });
+						return {
+							ingredient: coerced.ingredient,
+							inferredNote: `Defaulted "${coerced.ingredient.name}" quantity to ${coerced.ingredient.quantity} ${coerced.ingredient.unit}.`
+						};
+					}
 					quantity = clampPositiveQuantity(quantity * parenSize.value);
 					return {
 						ingredient: {
@@ -469,6 +503,17 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 			const containerUnit = matchLeadingUnit(hyphenSizeContainer[1], false);
 			if (containerUnit) {
 				const name = cleanIngredientName(containerUnit.rest, hyphenSizeContainer[1]);
+				if (!positiveValid) {
+					const coerced = coerceRecipeIngredient({
+						name,
+						quantity: 0,
+						unit: containerUnit.unit
+					});
+					return {
+						ingredient: coerced.ingredient,
+						inferredNote: `Defaulted "${coerced.ingredient.name}" quantity to ${coerced.ingredient.quantity} ${coerced.ingredient.unit}.`
+					};
+				}
 				return {
 					ingredient: {
 						name,
@@ -482,29 +527,41 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		const unitMatch = matchLeadingUnit(remainder, true);
 		if (unitMatch) {
 			const name = cleanIngredientName(unitMatch.rest, remainder || decoded);
+			if (!positiveValid) {
+				const coerced = coerceRecipeIngredient({ name, quantity: 0, unit: unitMatch.unit });
+				return {
+					ingredient: coerced.ingredient,
+					inferredNote: `Defaulted "${coerced.ingredient.name}" quantity to ${coerced.ingredient.quantity} ${coerced.ingredient.unit}.`
+				};
+			}
 			return {
 				ingredient: {
 					name,
 					quantity,
 					unit: unitMatch.unit.slice(0, 40)
-				},
-				...(!positiveValid
-					? { inferredNote: `Defaulted "${name}" quantity to ${quantity} ${unitMatch.unit}.` }
-					: {})
+				}
 			};
 		}
 
 		const name = cleanIngredientName(remainder, decoded);
-		const defaultUnit = toTaste ? 'pinch' : 'each';
+		if (!positiveValid) {
+			const coerced = coerceRecipeIngredient({
+				name,
+				quantity: 0,
+				unit: lineQualifier ?? ''
+			});
+			return {
+				ingredient: coerced.ingredient,
+				inferredNote: `Defaulted "${coerced.ingredient.name}" to ${coerced.ingredient.quantity} ${coerced.ingredient.unit}.`
+			};
+		}
 		return {
 			ingredient: {
 				name,
 				quantity,
-				unit: defaultUnit
+				unit: 'each'
 			},
-			inferredNote: !positiveValid
-				? `Defaulted "${name}" to ${quantity} ${defaultUnit}.`
-				: `Defaulted "${name}" unit to "${defaultUnit}".`
+			inferredNote: `Defaulted "${name}" unit to "each".`
 		};
 	}
 
@@ -537,14 +594,24 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 	}
 
 	const name = cleanIngredientName(normalized, decoded);
-	const defaultUnit = toTaste ? 'pinch' : 'each';
+	if (lineQualifier) {
+		const coerced = coerceRecipeIngredient({
+			name,
+			quantity: 0,
+			unit: lineQualifier
+		});
+		return {
+			ingredient: coerced.ingredient,
+			inferredNote: `Estimated ${coerced.ingredient.quantity} ${coerced.ingredient.unit} for "${coerced.ingredient.name}" (${lineQualifier}).`
+		};
+	}
 	return {
 		ingredient: {
 			name,
 			quantity: 1,
-			unit: defaultUnit
+			unit: 'each'
 		},
-		inferredNote: `Defaulted "${name}" to 1 ${defaultUnit} (no quantity or unit listed).`
+		inferredNote: `Defaulted "${name}" to 1 each (no quantity or unit listed).`
 	};
 }
 

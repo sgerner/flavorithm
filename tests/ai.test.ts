@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { beforeEach, test } from 'node:test';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
+import { buildShoppingList } from '../src/lib/domain.ts';
+import { validateRecipeDraft } from '../src/lib/recipe-draft.ts';
 import {
 	AIRequestError,
 	fetchCaptureRecipePage,
@@ -1240,7 +1242,10 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 								{ name: 'pork shoulder', quantity: 3, unit: 'lb' },
 								{ name: 'kosher salt', quantity: 0, unit: 'to taste' },
 								{ name: 'black pepper', quantity: 0, unit: 'pinch' },
-								{ name: 'olive oil', quantity: 0, unit: 'for frying' }
+								{ name: 'olive oil', quantity: 0, unit: 'for frying' },
+								{ name: 'melted butter for brushing', quantity: 1, unit: 'for brushing' },
+								{ name: 'all-purpose flour', quantity: 0, unit: 'g' },
+								{ name: 'lemon wedges to serve', quantity: 1, unit: 'to serve' }
 							],
 							steps: [detailedStep, '   '],
 							assumptions: Array.from({ length: 30 }, (_, index) => `Model note ${index + 1}`)
@@ -1270,6 +1275,21 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 	assert.equal(anthropicResult.recipe.ingredients[1].unit, 'tsp');
 	assert.equal(anthropicResult.recipe.ingredients[2].unit, 'pinch');
 	assert.equal(anthropicResult.recipe.ingredients[3].unit, 'tbsp');
+	assert.deepEqual(anthropicResult.recipe.ingredients[4], {
+		name: 'melted butter',
+		quantity: 10,
+		unit: 'g'
+	});
+	assert.deepEqual(anthropicResult.recipe.ingredients[5], {
+		name: 'all-purpose flour',
+		quantity: 10,
+		unit: 'g'
+	});
+	assert.deepEqual(anthropicResult.recipe.ingredients[6], {
+		name: 'lemon wedges',
+		quantity: 1,
+		unit: 'each'
+	});
 	assert.equal(anthropicResult.assumptions.length, 30);
 	assert.ok(anthropicResult.assumptions.every((note: string) => note.length <= 300));
 	assert.ok(anthropicResult.assumptions.some((note: string) => /kosher salt/i.test(note)));
@@ -1748,6 +1768,62 @@ test('import normalizes a real allowlisted JSON-LD recipe and preserves server-v
 	assert.equal(result.recipes[0].nutrition.sodium, 600);
 	assert.match(result.recipes[0].id, /^[0-9a-f-]{36}$/i);
 	assert.equal(JSON.stringify(result).includes('temporary-import-key'), false);
+	assert.match(observedPrompt, /never use qualifier phrases as units/i);
+
+	const qualifiedImport = (await runAIRequest(
+		{
+			action: 'import',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'temporary-import-key',
+			url: 'https://www.allrecipes.com/recipe/selected/'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...generatedRecipe,
+								ingredients: [
+									{ name: 'chickpeas', quantity: 1, unit: 'can' },
+									{ name: 'kosher salt, to taste', quantity: 0, unit: 'to taste' },
+									{ name: 'melted butter', quantity: 1, unit: 'for brushing' },
+									{ name: 'all-purpose flour', quantity: 0, unit: 'g' },
+									{ name: 'lime wedges to serve', quantity: 1, unit: 'to serve' }
+								]
+							})
+						}
+					}
+				]
+			}),
+		pageFetcher
+	)) as any;
+
+	assert.deepEqual(qualifiedImport.recipes[0].ingredients, [
+		{ name: 'chickpeas', quantity: 1, unit: 'can' },
+		{ name: 'kosher salt', quantity: 0.25, unit: 'tsp' },
+		{ name: 'melted butter', quantity: 10, unit: 'g' },
+		{ name: 'all-purpose flour', quantity: 10, unit: 'g' },
+		{ name: 'lime wedges', quantity: 1, unit: 'each' }
+	]);
+	const draftSaved = validateRecipeDraft(qualifiedImport.recipes[0]);
+	assert.equal(draftSaved.ok, true);
+	if (draftSaved.ok) {
+		const remainingToBuy = buildShoppingList(
+			[draftSaved.recipe],
+			[
+				{ id: 'p-chickpeas', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Canned' },
+				{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' },
+				{ id: 'p-butter', name: 'butter', quantity: 50, unit: 'g', category: 'Dairy' },
+				{ id: 'p-flour', name: 'flour', quantity: 100, unit: 'g', category: 'Pantry' }
+			]
+		);
+		assert.deepEqual(
+			remainingToBuy.map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit })),
+			[{ name: 'lime wedges', quantity: 1, unit: 'each' }]
+		);
+	}
 });
 
 test('import routes Anthropic requests with text-only content, import schema, and reasoning budget', async () => {

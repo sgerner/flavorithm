@@ -4,6 +4,7 @@ import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { buildShoppingList } from '#lib/domain.ts';
 import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import {
+	coerceEditorIngredient,
 	createDraftBaseline,
 	describeInvalidControl,
 	hasIngredientsOrServingsChanged,
@@ -18,6 +19,7 @@ import {
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
+	normalizeDraftIngredient,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
 	validateRecipeDraft
@@ -293,6 +295,56 @@ test('manual nutrition overrides keep nutritionStale false even when quantities 
 	assert.equal(result.recipe.nutritionStale, false);
 	assert.equal(result.recipe.nutrition.calories, 380);
 	assert.equal(result.recipe.nutrition.protein, 22);
+});
+
+test('validateRecipeDraft and coerceEditorIngredient normalize phrase units before positive-quantity checks while rejecting 0 g', () => {
+	const draftWithPhrases = sampleDraft({
+		ingredients: [
+			{ name: 'Chickpeas', quantity: 2, unit: 'cans' },
+			{ name: 'Kosher salt, to taste', quantity: 0, unit: 'to taste' },
+			{ name: 'Melted butter', quantity: 1, unit: 'for brushing' },
+			{ name: 'Olive oil for frying', quantity: 1, unit: 'for frying' },
+			{ name: 'Lemon wedges', quantity: 1, unit: 'to serve' }
+		]
+	});
+	const baseline = createDraftBaseline(draftWithPhrases);
+	const saved = validateRecipeDraft(draftWithPhrases, { baseline });
+	assert.equal(saved.ok, true);
+	if (saved.ok) {
+		assert.deepEqual(saved.recipe.ingredients, [
+			{ name: 'Chickpeas', quantity: 2, unit: 'cans' },
+			{ name: 'Kosher salt', quantity: 0.25, unit: 'tsp' },
+			{ name: 'Melted butter', quantity: 10, unit: 'g' },
+			{ name: 'Olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'Lemon wedges', quantity: 1, unit: 'each' }
+		]);
+		assert.equal(saved.recipe.nutritionStale, false);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [saved.recipe] }));
+	}
+
+	// Non-phrase zero quantities remain invalid in draft form validation, while persisted editor init coerces them.
+	const zeroGramDraft = sampleDraft({
+		ingredients: [{ name: 'All-purpose flour', quantity: 0, unit: 'g' }]
+	});
+	assert.equal(validateRecipeDraft(zeroGramDraft).ok, false);
+	assert.deepEqual(
+		normalizeDraftIngredient({ name: 'All-purpose flour', quantity: 0, unit: 'g' }),
+		{
+			name: 'All-purpose flour',
+			quantity: 0,
+			unit: 'g'
+		}
+	);
+	assert.deepEqual(coerceEditorIngredient({ name: 'All-purpose flour', quantity: 0, unit: 'g' }), {
+		name: 'All-purpose flour',
+		quantity: 10,
+		unit: 'g'
+	});
+	assert.deepEqual(coerceEditorIngredient({ name: '', quantity: 0, unit: '' }), {
+		name: '',
+		quantity: 0,
+		unit: ''
+	});
 });
 
 test('invalid nutrition values fail validation and flag nutritionInvalid to open details', () => {

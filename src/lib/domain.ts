@@ -23,6 +23,8 @@ addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilogram', 'kilograms']);
 addUnits('mass', 'metric', 0.001, 'mg', ['mg', 'milligram', 'milligrams']);
 addUnits('mass', 'customary', 28.349523125, 'oz', ['oz', 'ounce', 'ounces']);
 addUnits('mass', 'customary', 453.59237, 'lb', ['lb', 'lbs', 'pound', 'pounds']);
+const TSP_ML = 4.928921594;
+
 addUnits('volume', 'metric', 1, 'ml', [
 	'ml',
 	'milliliter',
@@ -31,7 +33,7 @@ addUnits('volume', 'metric', 1, 'ml', [
 	'millilitres'
 ]);
 addUnits('volume', 'metric', 1000, 'l', ['l', 'liter', 'liters', 'litre', 'litres']);
-addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'teaspoon', 'teaspoons']);
+addUnits('volume', 'customary', TSP_ML, 'tsp', ['tsp', 'teaspoon', 'teaspoons']);
 addUnits('volume', 'customary', 14.78676478, 'tbsp', ['tbsp', 'tablespoon', 'tablespoons']);
 addUnits('volume', 'customary', 236.5882365, 'cup', ['cup', 'cups']);
 addUnits('volume', 'customary', 29.5735295625, 'fl oz', [
@@ -69,8 +71,8 @@ addUnits('count:head', 'count', 1, 'head', [
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
 addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
-addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
-addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
+addUnits('volume', 'count', TSP_ML / 16, 'pinch', ['pinch', 'pinches']);
+addUnits('volume', 'count', TSP_ML / 8, 'dash', ['dash', 'dashes']);
 
 const sortedUnitAliases = Object.keys(unitAliases).sort((a, b) => b.length - a.length);
 
@@ -129,7 +131,35 @@ const ingredientAliases: Record<string, string> = {
 	'boneless skinless chicken breast': 'chicken breast',
 	'boneless chicken breast': 'chicken breast',
 	'persian cucumber': 'cucumber',
-	'persian cucumbers': 'cucumber'
+	'persian cucumbers': 'cucumber',
+	'unsalted butter': 'butter',
+	'salted butter': 'butter',
+	'melted butter': 'butter',
+	'softened butter': 'butter',
+	'cold butter': 'butter',
+	'chilled butter': 'butter',
+	'room temperature butter': 'butter',
+	'room-temperature butter': 'butter',
+	'melted unsalted butter': 'butter',
+	'unsalted melted butter': 'butter',
+	'softened unsalted butter': 'butter',
+	'all-purpose flour': 'flour',
+	'all purpose flour': 'flour',
+	'plain flour': 'flour',
+	'unbleached flour': 'flour',
+	'unbleached all-purpose flour': 'flour',
+	'unbleached all purpose flour': 'flour',
+	'kosher salt': 'salt',
+	'sea salt': 'salt',
+	'fine sea salt': 'salt',
+	'flaky sea salt': 'salt',
+	'flaky salt': 'salt',
+	'coarse salt': 'salt',
+	'coarse kosher salt': 'salt',
+	'fine salt': 'salt',
+	'table salt': 'salt',
+	'iodized salt': 'salt',
+	'cooking salt': 'salt'
 };
 
 const singulars: Record<string, string> = {
@@ -170,6 +200,245 @@ export function unitInfo(unit: string): UnitInfo {
 			system: 'custom'
 		}
 	);
+}
+
+const QUALIFIER_PHRASE_SOURCE =
+	'(?:a pinch to taste|pinches to taste|pinch to taste|to taste|to serve|to garnish|as needed|if needed|as desired|if desired|optional|for (?:the )?(?:serving|garnish|garnishing|(?:pan[- ]|deep[- ]|shallow[- ])?frying|pan|greasing|buttering|oiling|dusting|flouring|brushing|topping|drizzling|coating|searing|dipping|finishing))';
+
+const STANDALONE_QUALIFIER_RE = new RegExp(
+	`^(?:plus more(?: ${QUALIFIER_PHRASE_SOURCE})?|${QUALIFIER_PHRASE_SOURCE})$`,
+	'i'
+);
+
+const TRAILING_QUALIFIER_RE = new RegExp(
+	`(?:[,;:\\-–—] ?| )(plus more(?: ${QUALIFIER_PHRASE_SOURCE})?|${QUALIFIER_PHRASE_SOURCE})$`,
+	'i'
+);
+
+export function isQualifierUnit(unit: string): boolean {
+	let cleaned = cleanText(unit);
+	if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+		cleaned = cleanText(cleaned.slice(1, -1));
+	}
+	return Boolean(cleaned) && STANDALONE_QUALIFIER_RE.test(cleaned);
+}
+
+export function extractIngredientQualifier(value: string): { name: string; qualifier?: string } {
+	let working = value.replace(/\s+/g, ' ').trim();
+	working = working.replace(/^[,\-–—:;.\s]+|[,\-–—:;.\s]+$/g, '').trim();
+	if (!working) return { name: '' };
+
+	let qualifier: string | undefined;
+	for (let pass = 0; pass < 4; pass++) {
+		if (working.endsWith(')')) {
+			const open = working.lastIndexOf('(');
+			if (open > 0) {
+				const inside = working
+					.slice(open + 1, -1)
+					.replace(/\s+/g, ' ')
+					.trim();
+				if (isQualifierUnit(inside)) {
+					const candidate = working
+						.slice(0, open)
+						.replace(/[,\-–—:;.\s]+$/, '')
+						.trim();
+					if (candidate) {
+						qualifier ??= inside;
+						working = candidate;
+						continue;
+					}
+				}
+			}
+		}
+
+		const match = TRAILING_QUALIFIER_RE.exec(working);
+		if (!match) break;
+		const candidate = working
+			.slice(0, match.index)
+			.replace(/[,\-–—:;.\s]+$/, '')
+			.trim();
+		if (!candidate) break;
+		qualifier ??= match[1].trim();
+		working = candidate;
+	}
+
+	return qualifier ? { name: working, qualifier } : { name: working };
+}
+
+export function stripIngredientQualifiers(value: string): string {
+	return extractIngredientQualifier(value).name;
+}
+
+const NON_DAIRY_BUTTER_RE =
+	/\b(?:peanut|almond|cashew|sunflower|hazelnut|pistachio|macadamia|walnut|pecan|nut|seed|apple|pumpkin|maple|cookie|cocoa|shea) butter\b/;
+const COUNTABLE_COMPOUND_RE =
+	/\b(?:tortillas?|wraps?|pitas?|naan|breads?|toasts?|rolls?|buns?|bagels?|crackers?|chips|cookies?|biscuits?|cakes?|muffins?|lettuces?|beans?|peas|olives|wedges|slices|leaves|sprigs|stalks|spears|florets|heads|halves|quarters|fillets?|steaks?|chops?|breasts?|thighs?|drumsticks?|wings?|eggs)\b|\begg\b(?! wash)/;
+const FRESH_GARNISH_RE =
+	/\b(?:parsley|cilantro|basil|mint|dill|chives|scallions?|green onions?|lemons?|limes?|avocados?)\b|\bfresh coriander\b/;
+const VEGETABLE_PEPPER_RE =
+	/\b(?:bell|sweet|jalapeno|jalapeño|serrano|poblano|anaheim|habanero|banana|cherry|padron|padrón|shishito|cubanelle|fresno|thai|green|yellow|orange|roasted) peppers?\b|\bred peppers\b/;
+
+function estimateQualifierQuantityAndUnit(
+	cleanName: string,
+	qualifier: string
+): { quantity: number; unit: string } {
+	const nameLower = cleanText(cleanName);
+	if (!COUNTABLE_COMPOUND_RE.test(nameLower)) {
+		const isSolidFat =
+			(/\bbutter\b/.test(nameLower) && !NON_DAIRY_BUTTER_RE.test(nameLower)) ||
+			/\b(?:ghee|lard|shortening|margarine|tallow|suet|schmaltz)\b/.test(nameLower);
+		const isFlourOrStarch =
+			/\b(?:flours?|cornstarch|cornflour|cornmeal|semolina|arrowroot)\b/.test(nameLower) ||
+			/\b(?:potato|tapioca|corn|rice) starch\b/.test(nameLower);
+		if (isSolidFat || isFlourOrStarch) {
+			return { quantity: 10, unit: 'g' };
+		}
+
+		const isLiquid =
+			(/\boils?\b/.test(nameLower) && !/\boil[- ]cured\b/.test(nameLower)) ||
+			(/\bcreams?\b/.test(nameLower) && !/\b(?:cream cheese|ice cream)\b/.test(nameLower)) ||
+			(/\bmilks?\b/.test(nameLower) && !/\bmilk chocolate\b/.test(nameLower)) ||
+			(/\bwater\b/.test(nameLower) && !/\bwater chestnuts?\b/.test(nameLower)) ||
+			/\b(?:drippings|vinegars?|sauces?|tamari|aminos|honey|syrups?|molasses|agave|buttermilk|broths?|stocks?|juices?|wines?|sherry|mirin|sake|glazes?|dressings?|vinaigrettes?|brine|egg wash)\b/.test(
+				nameLower
+			);
+		if (isLiquid) {
+			return { quantity: 1, unit: 'tbsp' };
+		}
+
+		const isSpicePepper =
+			/\b(?:peppercorns?|(?:black|white|cracked|ground|crushed|cayenne|sichuan|lemon) pepper)\b/.test(
+				nameLower
+			) ||
+			/(?:^| )pepper flakes\b/.test(nameLower) ||
+			(/(?:^pepper$|\bsalt and pepper\b)/.test(nameLower) && !VEGETABLE_PEPPER_RE.test(nameLower));
+		const isSeasoning =
+			(/\bsalts?\b/.test(nameLower) && !/\bsalt (?:cod|pork|beef)\b/.test(nameLower)) ||
+			isSpicePepper ||
+			(/\bcoriander\b/.test(nameLower) && !/\bfresh coriander\b/.test(nameLower)) ||
+			(/\bsugars?\b/.test(nameLower) &&
+				!/\bsugar (?:snap|peas|cookies?|cones?)\b/.test(nameLower)) ||
+			/\b(?:cayenne|paprika|cumin|turmeric|cinnamon|nutmeg|allspice|cardamom|flakes|seasonings?|powders?|spices?|oregano|sumac|za'?atar|garam masala|msg)\b/.test(
+				nameLower
+			);
+		if (isSeasoning) {
+			return { quantity: 0.25, unit: 'tsp' };
+		}
+
+		if (
+			/^(?:(?:a )?pinch(?:es)? )?to taste$/i.test(cleanText(qualifier)) &&
+			!FRESH_GARNISH_RE.test(nameLower) &&
+			!VEGETABLE_PEPPER_RE.test(nameLower)
+		) {
+			return { quantity: 0.25, unit: 'tsp' };
+		}
+	}
+
+	return { quantity: 1, unit: 'each' };
+}
+
+export type CoercedRecipeIngredient = {
+	ingredient: { name: string; quantity: number; unit: string };
+	coerced: boolean;
+	reason?: 'qualifier' | 'zero';
+	rawUnit: string;
+};
+
+export function coerceRecipeIngredient(input: {
+	name: string;
+	quantity: number;
+	unit: string;
+}): CoercedRecipeIngredient {
+	const rawName = input.name.replace(/\s+/g, ' ').trim();
+	const rawUnit = input.unit.replace(/\s+/g, ' ').trim();
+	const extracted = extractIngredientQualifier(rawName);
+	const cleanName = (extracted.name || rawName).slice(0, 100).trim();
+	const unitIsQualifier = isQualifierUnit(rawUnit);
+
+	if (unitIsQualifier) {
+		const estimated = estimateQualifierQuantityAndUnit(cleanName, rawUnit);
+		return {
+			ingredient: {
+				name: cleanName,
+				quantity: estimated.quantity,
+				unit: estimated.unit
+			},
+			coerced: true,
+			reason: 'qualifier',
+			rawUnit
+		};
+	}
+
+	if (Number.isFinite(input.quantity) && input.quantity > 0 && rawUnit.length > 0) {
+		const nameChanged = cleanName !== input.name;
+		return {
+			ingredient: nameChanged
+				? { name: cleanName, quantity: input.quantity, unit: rawUnit.slice(0, 40) }
+				: input,
+			coerced: false,
+			rawUnit
+		};
+	}
+
+	if (!rawUnit) {
+		const estimated = estimateQualifierQuantityAndUnit(cleanName, extracted.qualifier ?? '');
+		return {
+			ingredient: {
+				name: cleanName,
+				quantity: estimated.quantity,
+				unit: estimated.unit
+			},
+			coerced: true,
+			reason: extracted.qualifier ? 'qualifier' : 'zero',
+			rawUnit: extracted.qualifier ?? ''
+		};
+	}
+
+	const unitLower = cleanText(rawUnit);
+	let quantity = 1;
+	let unit = unitAliases[unitLower]?.display ?? rawUnit;
+	if (/^(?:g|gr|grams?)$/i.test(unitLower)) {
+		quantity = 10;
+		unit = 'g';
+	} else if (/^(?:tsp|tsps|teaspoons?)$/i.test(unitLower)) {
+		quantity = 0.25;
+		unit = 'tsp';
+	} else if (/^(?:tbsp|tbs|tbsps|tablespoons?)$/i.test(unitLower)) {
+		quantity = 0.5;
+		unit = 'tbsp';
+	} else if (/^(?:c|cups?)$/i.test(unitLower)) {
+		quantity = 0.25;
+		unit = 'cup';
+	} else if (/^(?:oz|ounces?)$/i.test(unitLower)) {
+		quantity = 0.5;
+		unit = 'oz';
+	} else if (/^(?:lb|lbs|pounds?)$/i.test(unitLower)) {
+		quantity = 0.5;
+		unit = 'lb';
+	} else if (/^(?:fl\.? oz|fluid (?:oz|ounces?))$/i.test(unitLower)) {
+		quantity = 0.5;
+		unit = 'fl oz';
+	} else if (/^(?:ml|millilit(?:er|re)s?)$/i.test(unitLower)) {
+		quantity = 5;
+		unit = 'ml';
+	} else if (/^(?:l|lit(?:er|re)s?)$/i.test(unitLower)) {
+		quantity = 0.1;
+		unit = 'l';
+	} else if (/^(?:kg|kilos?|kilograms?)$/i.test(unitLower)) {
+		quantity = 0.1;
+		unit = 'kg';
+	}
+
+	return {
+		ingredient: {
+			name: cleanName,
+			quantity,
+			unit: unit.slice(0, 40)
+		},
+		coerced: true,
+		reason: 'zero',
+		rawUnit
+	};
 }
 
 const MIN_READABLE_SHOPPING_QUANTITY = 0.05;
