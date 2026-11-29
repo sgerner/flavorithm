@@ -4,6 +4,7 @@ import type { AppState, User } from '#lib/types.ts';
 import {
 	causallyIncludesDelta,
 	clearPendingJournalRecords,
+	cloneKitchenValue,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
@@ -24,8 +25,8 @@ import {
 	type PendingKitchen,
 	type QuarantinedJournalEntry,
 	type SyncConflict,
-	writePending,
-	writePendingJournal
+	writeValidatedPending,
+	writeValidatedPendingJournal
 } from '#lib/offline-sync.ts';
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
@@ -113,13 +114,7 @@ const STAGE_QUOTA_ALERT =
 const confirmedKey = (identity: Identity) =>
 	`flavorithm-confirmed:v1:${encodeURIComponent(identity.userId)}:${encodeURIComponent(identity.householdId)}`;
 const identityKey = (identity: Identity) => `${identity.userId}\u0000${identity.householdId}`;
-const clone = <T>(value: T): T => {
-	try {
-		return structuredClone(value);
-	} catch {
-		return JSON.parse(JSON.stringify(value)) as T;
-	}
-};
+const clone = cloneKitchenValue;
 const equal = jsonEqual;
 const enumerableStorage = (
 	storage: StorageLike
@@ -162,20 +157,31 @@ function firstActivePending(records: PendingJournalRecord[]): PendingKitchen | u
 	return unfolded.length ? orderPendingJournalRecords(unfolded)[0].pending : undefined;
 }
 
+const MAX_CONFIRMED_PARSE_CACHE = 16;
+const confirmedParseCache = new Map<string, { raw: string; parsed: ConfirmedKitchen }>();
+
 function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitchen | null {
 	try {
-		const value = JSON.parse(storage.getItem(confirmedKey(identity)) || 'null');
+		const raw = storage.getItem(confirmedKey(identity));
+		if (!raw) return null;
+		const cacheKey = identityKey(identity);
+		const hit = confirmedParseCache.get(cacheKey);
+		if (hit && hit.raw === raw) {
+			return hit.parsed;
+		}
+		const value = JSON.parse(raw);
 		if (
 			value?.userId !== identity.userId ||
 			value?.householdId !== identity.householdId ||
 			!isKitchenStateShape(value.state) ||
 			typeof value.etag !== 'string'
 		) {
+			confirmedParseCache.delete(cacheKey);
 			return null;
 		}
 		const rawState = clone(value.state);
 		const normalizedState = isKitchenState(rawState) ? rawState : sanitizeKitchenState(rawState);
-		return {
+		const confirmed: ConfirmedKitchen = {
 			userId: value.userId,
 			householdId: value.householdId,
 			state: normalizedState,
@@ -183,6 +189,15 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 			etag: value.etag,
 			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
 		};
+		if (
+			!confirmedParseCache.has(cacheKey) &&
+			confirmedParseCache.size >= MAX_CONFIRMED_PARSE_CACHE
+		) {
+			const oldest = confirmedParseCache.keys().next().value;
+			if (oldest !== undefined) confirmedParseCache.delete(oldest);
+		}
+		confirmedParseCache.set(cacheKey, { raw, parsed: clone(confirmed) });
+		return confirmed;
 	} catch {
 		return null;
 	}
@@ -656,16 +671,22 @@ export function createKitchenSync(options: {
 		else context.legacyReference = null;
 		baselines.set(context.key, baseline);
 		try {
-			options.storage.setItem(
-				confirmedKey(context.identity),
-				JSON.stringify({
-					userId: baseline.userId,
-					householdId: baseline.householdId,
-					state: baseline.state,
-					etag: baseline.etag,
-					updatedAt: baseline.updatedAt
-				})
-			);
+			const serialized = JSON.stringify({
+				userId: baseline.userId,
+				householdId: baseline.householdId,
+				state: baseline.state,
+				etag: baseline.etag,
+				updatedAt: baseline.updatedAt
+			});
+			options.storage.setItem(confirmedKey(context.identity), serialized);
+			if (
+				!confirmedParseCache.has(context.key) &&
+				confirmedParseCache.size >= MAX_CONFIRMED_PARSE_CACHE
+			) {
+				const oldest = confirmedParseCache.keys().next().value;
+				if (oldest !== undefined) confirmedParseCache.delete(oldest);
+			}
+			confirmedParseCache.set(context.key, { raw: serialized, parsed: clone(baseline) });
 			unpersistedBaselines.delete(context.key);
 		} catch (error) {
 			unpersistedBaselines.add(context.key);
@@ -753,8 +774,9 @@ export function createKitchenSync(options: {
 				}))
 			};
 			try {
-				if (enumerableStorage(options.storage)) writePendingJournal(options.storage, pending);
-				else writePending(options.storage, pending);
+				if (enumerableStorage(options.storage))
+					writeValidatedPendingJournal(options.storage, pending);
+				else writeValidatedPending(options.storage, pending);
 				rememberRecord(context, updated, true);
 			} catch {
 				rememberRecord(context, updated, false);
@@ -1280,14 +1302,17 @@ export function createKitchenSync(options: {
 			}
 		}
 		const firstPending = firstActivePending(loaded.records);
-		const rawBase = clone(
+		const rawBaseSource =
 			effectiveOwn?.pending.base ||
-				unacknowledgedVanishedBase ||
-				context.viewState ||
-				baseline?.state ||
-				createNewUserState()
-		);
-		const base = isKitchenState(rawBase) ? rawBase : sanitizeKitchenState(rawBase);
+			unacknowledgedVanishedBase ||
+			context.viewState ||
+			baseline?.state ||
+			createNewUserState();
+		const baseAlreadyValidated =
+			rawBaseSource === effectiveOwn?.pending.base || rawBaseSource === baseline?.state;
+		const rawBase = clone(rawBaseSource);
+		const base =
+			baseAlreadyValidated || isKitchenState(rawBase) ? rawBase : sanitizeKitchenState(rawBase);
 		const conflictSeed = context.reviewedState || baseline?.state || firstPending?.base || base;
 		const conflictSeedEtag = baseline?.etag ?? firstPending?.etag ?? null;
 		const syncReviewedConflictSeed = (conflicts: SyncConflict[]) => {
@@ -1426,11 +1451,11 @@ export function createKitchenSync(options: {
 		let persistenceError = '';
 		try {
 			if (enumerableStorage(options.storage)) {
-				writePendingJournal(options.storage, pending);
+				writeValidatedPendingJournal(options.storage, pending);
 			} else {
 				// Minimal Storage shims retain the single-slot legacy format; real localStorage journals
 				// use one full snapshot per writer to avoid doubling storage usage.
-				writePending(options.storage, pending);
+				writeValidatedPending(options.storage, pending);
 			}
 			durable = true;
 		} catch {
