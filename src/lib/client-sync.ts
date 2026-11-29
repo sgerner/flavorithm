@@ -347,7 +347,7 @@ export function createKitchenSync(options: {
 			householdId: context.identity.householdId,
 			base: clone(context.baseline?.state || first.base || createNewUserState()),
 			local: clone(local),
-			etag: context.baseline?.etag ?? first.etag ?? null,
+			etag: context.baseline?.etag || first.etag || null,
 			updatedAt: Math.max(...records.map((record) => record.pending.updatedAt))
 		};
 	}
@@ -515,8 +515,9 @@ export function createKitchenSync(options: {
 		const seed = context.baseline?.state || loaded.records[0]?.pending.base || createNewUserState();
 		if (loaded.records.length) {
 			const merged = updateAggregate(context, loaded, seed, undefined, true);
-			context.reviewedEtag = merged.conflicts.length ? (context.baseline?.etag ?? null) : null;
-			context.reviewedState = merged.conflicts.length ? clone(seed) : null;
+			context.reviewedEtag = merged.conflicts.length ? context.baseline?.etag || null : null;
+			context.reviewedState =
+				merged.conflicts.length && context.baseline?.etag ? clone(context.baseline.state) : null;
 		} else {
 			context.reviewedEtag = null;
 			context.reviewedState = null;
@@ -592,8 +593,8 @@ export function createKitchenSync(options: {
 		context.storageAlert = initAlert;
 		context.error = initAlert;
 		context.viewState = clone(merged.state);
-		context.reviewedEtag = merged.conflicts.length ? etag : null;
-		context.reviewedState = merged.conflicts.length ? clone(normalizedRemote) : null;
+		context.reviewedEtag = merged.conflicts.length ? etag || null : null;
+		context.reviewedState = merged.conflicts.length && etag ? clone(normalizedRemote) : null;
 		setContextState(context, merged.state);
 		emitStatus(context);
 	}
@@ -606,10 +607,11 @@ export function createKitchenSync(options: {
 		if (loaded.records.length) {
 			const seed =
 				context.baseline?.state || loaded.records[0].pending.base || createNewUserState();
-			const seedEtag = context.baseline?.etag ?? loaded.records[0].pending.etag ?? null;
+			const seedEtag = context.baseline?.etag || loaded.records[0].pending.etag || null;
 			const merged = updateAggregate(context, loaded, seed, undefined, true);
 			context.reviewedEtag = merged.conflicts.length ? seedEtag : null;
-			context.reviewedState = merged.conflicts.length ? clone(seed) : null;
+			context.reviewedState =
+				merged.conflicts.length && context.baseline?.etag ? clone(context.baseline.state) : null;
 			emitStatus(context);
 			return true;
 		}
@@ -653,14 +655,16 @@ export function createKitchenSync(options: {
 		const base = isKitchenState(rawBase) ? rawBase : sanitizeKitchenState(rawBase);
 		const conflictSeed =
 			context.reviewedState || context.baseline?.state || loaded.records[0]?.pending.base || base;
-		const conflictSeedEtag = context.baseline?.etag ?? loaded.records[0]?.pending.etag ?? null;
+		const conflictSeedEtag = context.baseline?.etag || loaded.records[0]?.pending.etag || null;
+		const confirmedConflictSeed =
+			context.reviewedState || (context.baseline?.etag ? context.baseline.state : null);
 		const syncReviewedConflictSeed = (conflicts: SyncConflict[]) => {
 			if (!conflicts.length) {
 				context.reviewedEtag = null;
 				context.reviewedState = null;
 			} else if (context.reviewedEtag === null) {
 				context.reviewedEtag = conflictSeedEtag;
-				context.reviewedState = clone(conflictSeed);
+				context.reviewedState = confirmedConflictSeed ? clone(confirmedConflictSeed) : null;
 			}
 		};
 		if (!own && equal(next, context.viewState)) {
@@ -743,7 +747,7 @@ export function createKitchenSync(options: {
 			householdId: context.identity.householdId,
 			base,
 			local: validatedNext,
-			etag: own?.pending.etag ?? (context.baseline?.etag || null),
+			etag: own ? own.pending.etag || null : context.baseline?.etag || null,
 			createdAt: own?.pending.createdAt ?? now,
 			updatedAt: now,
 			writerId,
@@ -871,10 +875,30 @@ export function createKitchenSync(options: {
 				put: async (state, etag) => {
 					if (!isActive(context))
 						throw Object.assign(new Error('Kitchen account changed.'), { status: 409 });
-					return raw.put(state, etag);
+					try {
+						const result = await raw.put(state, etag);
+						if (!isActive(context))
+							throw Object.assign(new Error('Kitchen account changed.'), { status: 409 });
+						return result;
+					} catch (error) {
+						if (!isActive(context))
+							throw Object.assign(new Error('Kitchen account changed.'), { status: 409 });
+						throw error;
+					}
 				}
 			};
-			const result = await syncPendingKitchenJournal(captured, guarded, prefer, pinnedEtag);
+			const result = await syncPendingKitchenJournal(captured, guarded, prefer, pinnedEtag, {
+				baseline: context.baseline
+					? {
+							state: clone(context.baseline.state),
+							etag: context.baseline.etag
+						}
+					: null,
+				reviewedState:
+					prefer && pinnedEtag && pinnedEtag === context.reviewedEtag && context.reviewedState
+						? clone(context.reviewedState)
+						: null
+			});
 			if (!isActive(context)) return;
 			if (!result.saved) {
 				context.conflicts = clone(result.conflicts);

@@ -138,7 +138,9 @@ test('a failed network sync keeps a durable queue that restores after reload', a
 			get: async () => {
 				throw new Error('Network unavailable');
 			},
-			put: async (state) => ({ state, etag: 'unused' })
+			put: async () => {
+				throw new Error('Network unavailable');
+			}
 		})
 	});
 	first.controller.initialize(user, base, 'v1');
@@ -171,7 +173,10 @@ test('switching accounts while a GET is in flight prevents the stale callback fr
 				? {
 						identity: { userId: userA.id, householdId: userA.householdId },
 						get: () => getA.promise,
-						put: async (state) => {
+						put: async (state, etag) => {
+							if (etag === 'a1') {
+								throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+							}
 							writesA += 1;
 							return { state, etag: 'saved-a' };
 						}
@@ -269,7 +274,10 @@ test('unresolved conflicts retain the queue until an explicit resolution is chos
 			const transport = transportFor(user, remote, 'v2');
 			return {
 				...transport,
-				put: async (state) => {
+				put: async (state, etag) => {
+					if (etag !== 'v2') {
+						throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+					}
 					writes += 1;
 					return { state, etag: 'v3' };
 				}
@@ -344,7 +352,7 @@ test('storage quota failure keeps edits pending in memory for backup and online 
 	assert.equal(sync.controller.snapshot()?.local.preferences.maxTime, 20);
 
 	await sync.controller.sync();
-	assert.equal(reads, 1);
+	assert.equal(reads, 0);
 	assert.equal(writes, 1);
 	assert.equal(savedStates.at(-1)?.preferences.maxTime, 20);
 	assert.equal(sync.controller.snapshot(), null);
@@ -479,12 +487,7 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 	const editB = structuredClone(base);
 	editB.pantry.push({ id: 'peer', name: 'oats', quantity: 1, unit: 'bag', category: 'Pantry' });
 	const firstPut = deferred<{ state: AppState; etag: string }>();
-	const secondGet = deferred<{
-		state: AppState;
-		etag: string;
-		userId: string;
-		householdId: string;
-	}>();
+	const secondPut = deferred<{ state: AppState; etag: string }>();
 	let server = structuredClone(base);
 	let getCount = 0;
 	let putCount = 0;
@@ -492,17 +495,9 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 		identity: { userId: user.id, householdId: user.householdId },
 		get: async () => {
 			getCount += 1;
-			if (getCount === 1)
-				return {
-					state: structuredClone(server),
-					etag: 'v1',
-					userId: user.id,
-					householdId: user.householdId
-				};
-			if (getCount === 2) return secondGet.promise;
 			return {
 				state: structuredClone(server),
-				etag: 'v2',
+				etag: putCount === 0 ? 'v1' : 'v2',
 				userId: user.id,
 				householdId: user.householdId
 			};
@@ -511,7 +506,7 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 			putCount += 1;
 			if (putCount === 1) return firstPut.promise;
 			server = structuredClone(state);
-			return { state: structuredClone(server), etag: 'v3' };
+			return secondPut.promise;
 		}
 	});
 	const tabA = harness({ user, storage, transport });
@@ -530,20 +525,16 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 	firstPut.resolve({ state: structuredClone(editA), etag: 'v2' });
 	server = structuredClone(editA);
 	await inFlight;
-	for (let attempt = 0; attempt < 20 && getCount < 2; attempt += 1) {
+	for (let attempt = 0; attempt < 20 && putCount < 2; attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	}
-	assert.equal(getCount, 2);
+	assert.equal(getCount, 0);
+	assert.equal(putCount, 2);
 	assert.ok(
 		storage.getItem(peerKey),
 		'the peer journal entry must survive the older acknowledgement'
 	);
-	secondGet.resolve({
-		state: structuredClone(server),
-		etag: 'v2',
-		userId: user.id,
-		householdId: user.householdId
-	});
+	secondPut.resolve({ state: structuredClone(server), etag: 'v3' });
 	for (let attempt = 0; attempt < 30 && tabA.controller.snapshot(); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	}
@@ -1445,6 +1436,9 @@ test('advancing server ETag during review blocks sync(local) from writing and re
 				householdId: user.householdId
 			}),
 			put: async (state, etag) => {
+				if (etag !== currentEtag) {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
 				putCalls.push({ etag, state: structuredClone(state) });
 				remote = structuredClone(state);
 				currentEtag = 'etag-4';
@@ -1509,7 +1503,10 @@ test('partner editing an independent field at etag-3 halts sync(remote), keeps l
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state) => {
+			put: async (state, etag) => {
+				if (etag !== currentEtag) {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
 				writes += 1;
 				return { state, etag: 'etag-4' };
 			}
@@ -1561,7 +1558,7 @@ test('a 412 on PUT during conflict resolution does not retry against newer ETags
 			identity: { userId: user.id, householdId: user.householdId },
 			get: async () => {
 				getCalls += 1;
-				return getCalls <= 2
+				return getCalls === 1
 					? {
 							state: structuredClone(remoteAtEtag2),
 							etag: 'etag-2',
@@ -1585,7 +1582,9 @@ test('a 412 on PUT during conflict resolution does not retry against newer ETags
 	sync.controller.initialize(user, base, 'etag-1');
 	sync.controller.stage(local);
 	await sync.controller.sync();
+	assert.deepEqual(attemptedPutEtags, ['etag-1']);
 	assert.equal(sync.statuses.at(-1)?.reviewedEtag, 'etag-2');
+	attemptedPutEtags.length = 0;
 
 	await sync.controller.sync('local');
 	assert.deepEqual(attemptedPutEtags, ['etag-2']);
@@ -1622,7 +1621,7 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 				identity: { userId: user.id, householdId: user.householdId },
 				get: async () => {
 					getCount += 1;
-					if (getCount === 3) return followUpGet.promise;
+					if (getCount === 2) return followUpGet.promise;
 					return {
 						state: structuredClone(server),
 						etag: currentEtag,
@@ -1630,7 +1629,10 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 						householdId: user.householdId
 					};
 				},
-				put: async (state) => {
+				put: async (state, etag) => {
+					if (etag !== currentEtag) {
+						throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+					}
 					putCount += 1;
 					if (putCount === 1) {
 						server = structuredClone(state);
@@ -1659,21 +1661,19 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 
 		const savedFirst = structuredClone(base);
 		savedFirst.preferences.maxTime = choice === 'local' ? 20 : 60;
-		server = structuredClone(savedFirst);
-		currentEtag = 'etag-3';
-		firstPut.resolve({ state: structuredClone(savedFirst), etag: 'etag-3' });
-		await resolving;
-
-		for (let attempt = 0; attempt < 20 && getCount < 3; attempt += 1) {
-			await new Promise((resolve) => setTimeout(resolve, 0));
-		}
-		assert.equal(getCount, 3);
-
-		// Partner concurrently updates allergies on the server at etag-4; follow-up sync must pause!
 		const partnerUpdated = structuredClone(savedFirst);
 		partnerUpdated.preferences.allergies = 'peanuts';
 		server = structuredClone(partnerUpdated);
 		currentEtag = 'etag-4';
+		firstPut.resolve({ state: structuredClone(savedFirst), etag: 'etag-3' });
+		await resolving;
+
+		for (let attempt = 0; attempt < 20 && getCount < 2; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		assert.equal(getCount, 2);
+
+		// Partner concurrently updated allergies on the server at etag-4; follow-up sync must pause!
 		followUpGet.resolve({
 			state: structuredClone(partnerUpdated),
 			etag: 'etag-4',
@@ -1815,7 +1815,10 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state) => {
+			put: async (state, etag) => {
+				if (etag !== 'etag-3') {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
 				writes += 1;
 				return { state, etag: 'etag-4' };
 			}
@@ -1830,4 +1833,99 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(writes, 0);
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
+});
+
+test('online save from a confirmed conflict-free baseline sends 1 PUT with If-Match and 0 GET requests', async () => {
+	const user = makeUser('opt-u', 'opt-h');
+	const base = createNewUserState();
+	let gets = 0;
+	const puts: Array<{ etag: string; pantryIds: string[] }> = [];
+	const sync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				gets += 1;
+				throw new Error('GET /api/state must not be called on uncontended confirmed save');
+			},
+			put: async (state, etag) => {
+				const validated = requireValidState(state);
+				puts.push({ etag, pantryIds: validated.pantry.map((item) => item.id) });
+				return { state: structuredClone(validated), etag: 'etag-2' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'etag-1');
+	const edited = structuredClone(base);
+	edited.pantry.push({
+		id: 'chickpeas',
+		name: 'chickpeas',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	sync.controller.stage(edited);
+	await sync.controller.sync();
+
+	assert.equal(gets, 0);
+	assert.deepEqual(puts, [{ etag: 'etag-1', pantryIds: ['chickpeas'] }]);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.statuses.at(-1)?.ready, true);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '');
+});
+
+test('switching accounts while an optimistic PUT is in flight aborts without GET fallback or cross-account state mutation', async () => {
+	const userA = makeUser('user-opt-a', 'home-opt-a');
+	const userB = makeUser('user-opt-b', 'home-opt-b');
+	const baseA = createNewUserState();
+	const localA = structuredClone(baseA);
+	localA.preferences.maxTime = 15;
+	const baseB = createNewUserState();
+	baseB.preferences.allergies = 'mustard';
+
+	const putA = deferred<{ state: AppState; etag: string }>();
+	let getsA = 0;
+	const sync = harness({
+		user: userA,
+		transport: (owner) =>
+			owner.id === userA.id
+				? {
+						identity: { userId: userA.id, householdId: userA.householdId },
+						get: async () => {
+							getsA += 1;
+							return {
+								state: baseA,
+								etag: 'a2',
+								userId: userA.id,
+								householdId: userA.householdId
+							};
+						},
+						put: () => putA.promise
+					}
+				: transportFor(userB, baseB, 'b1')
+	});
+
+	sync.controller.initialize(userA, baseA, 'a1');
+	sync.controller.stage(localA);
+	const inFlight = sync.controller.sync();
+	await Promise.resolve();
+
+	sync.user = userB;
+	sync.controller.initialize(userB, baseB, 'b1');
+	putA.reject(Object.assign(new Error('Precondition Failed'), { status: 412 }));
+	await inFlight;
+
+	assert.equal(getsA, 0);
+	assert.equal(sync.state.preferences.allergies, 'mustard');
+	assert.equal(sync.controller.snapshot(), null);
+	assert.ok(
+		[...sync.storage.values.keys()].some(
+			(key) =>
+				key.startsWith(
+					`flavorithm-pending-journal:v1:${encodeURIComponent(userA.id)}:${encodeURIComponent(userA.householdId)}:`
+				) && sync.storage.values.has(key)
+		)
+	);
 });

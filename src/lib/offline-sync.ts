@@ -846,12 +846,27 @@ function prepareMergedStateForPut(mergedState: AppState, remoteState: AppState):
 	return repairLegacyKitchenState(mergedState, remoteState) ?? sanitizeKitchenState(mergedState);
 }
 
-/** Reconcile every account-scoped writer delta against current server state before the write. */
+export type KitchenSyncBaseline = {
+	state: AppState;
+	etag: string | null;
+};
+
+export type KitchenSyncOptions = {
+	baseline?: KitchenSyncBaseline | null;
+	reviewedState?: AppState | null;
+};
+
+function hasNonEmptyEtag(etag: string | null | undefined): etag is string {
+	return typeof etag === 'string' && etag.trim().length > 0;
+}
+
+/** Reconcile account-scoped writer deltas using optimistic conditional writes when a baseline is confirmed. */
 export async function syncPendingKitchenJournal(
 	records: PendingJournalRecord[],
 	transport: KitchenTransport,
 	prefer?: 'local' | 'remote',
-	reviewedEtag?: string | null
+	reviewedEtag?: string | null,
+	options?: KitchenSyncOptions
 ): Promise<KitchenSyncResult> {
 	const identity = { ...transport.identity };
 	if (!records.length) throw new Error('There are no offline changes to sync.');
@@ -864,10 +879,39 @@ export async function syncPendingKitchenJournal(
 	if (prefer) {
 		const expectedEtag =
 			reviewedEtag !== undefined ? reviewedEtag : (records[0]?.pending.etag ?? null);
+		const reviewedState = options?.reviewedState ?? null;
+		if (hasNonEmptyEtag(expectedEtag) && reviewedState) {
+			const resolved = mergePendingKitchenJournal(records, reviewedState, prefer);
+			assertSameSyncIdentity(identity, transport.identity);
+			try {
+				const result = await transport.put(
+					prepareMergedStateForPut(resolved.state, reviewedState),
+					expectedEtag
+				);
+				assertSameSyncIdentity(identity, transport.identity);
+				return { ...result, conflicts: [], saved: true };
+			} catch (error) {
+				if ((error as { status?: number }).status !== 412) throw error;
+				assertSameSyncIdentity(identity, transport.identity);
+				const latest = await transport.get();
+				assertSameSyncIdentity(identity, latest);
+				assertSameSyncIdentity(identity, transport.identity);
+				const recomputed = mergePendingKitchenJournal(records, latest.state);
+				return {
+					state: recomputed.state,
+					etag: latest.etag,
+					conflicts: recomputed.conflicts,
+					saved: false,
+					staleEtag: true,
+					remoteState: structuredClone(latest.state)
+				};
+			}
+		}
+		assertSameSyncIdentity(identity, transport.identity);
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
-		if (typeof expectedEtag !== 'string' || remote.etag !== expectedEtag) {
+		if (!hasNonEmptyEtag(expectedEtag) || remote.etag !== expectedEtag) {
 			const recomputed = mergePendingKitchenJournal(records, remote.state);
 			return {
 				state: recomputed.state,
@@ -880,13 +924,16 @@ export async function syncPendingKitchenJournal(
 		}
 		const resolved = mergePendingKitchenJournal(records, remote.state, prefer);
 		try {
+			assertSameSyncIdentity(identity, transport.identity);
 			const result = await transport.put(
 				prepareMergedStateForPut(resolved.state, remote.state),
 				expectedEtag
 			);
+			assertSameSyncIdentity(identity, transport.identity);
 			return { ...result, conflicts: [], saved: true };
 		} catch (error) {
 			if ((error as { status?: number }).status !== 412) throw error;
+			assertSameSyncIdentity(identity, transport.identity);
 			const latest = await transport.get();
 			assertSameSyncIdentity(identity, latest);
 			assertSameSyncIdentity(identity, transport.identity);
@@ -901,7 +948,39 @@ export async function syncPendingKitchenJournal(
 			};
 		}
 	}
+	const baseline = options?.baseline ?? null;
+	const baselineEtag = baseline?.etag;
+	const canAttemptOptimisticPut =
+		baseline !== null &&
+		hasNonEmptyEtag(baselineEtag) &&
+		records.every((record) => hasNonEmptyEtag(record.pending.etag));
+	const optimisticMerge =
+		canAttemptOptimisticPut && baseline
+			? mergePendingKitchenJournal(records, baseline.state)
+			: null;
+	const useOptimisticAttempt = Boolean(optimisticMerge && !optimisticMerge.conflicts.length);
 	for (let attempt = 0; attempt < 3; attempt += 1) {
+		if (
+			attempt === 0 &&
+			useOptimisticAttempt &&
+			baseline &&
+			hasNonEmptyEtag(baselineEtag) &&
+			optimisticMerge
+		) {
+			assertSameSyncIdentity(identity, transport.identity);
+			try {
+				const result = await transport.put(
+					prepareMergedStateForPut(optimisticMerge.state, baseline.state),
+					baselineEtag
+				);
+				assertSameSyncIdentity(identity, transport.identity);
+				return { ...result, conflicts: [], saved: true };
+			} catch (error) {
+				if ((error as { status?: number }).status !== 412) throw error;
+				continue;
+			}
+		}
+		assertSameSyncIdentity(identity, transport.identity);
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
@@ -916,10 +995,12 @@ export async function syncPendingKitchenJournal(
 			};
 		}
 		try {
+			assertSameSyncIdentity(identity, transport.identity);
 			const result = await transport.put(
 				prepareMergedStateForPut(merged.state, remote.state),
 				remote.etag
 			);
+			assertSameSyncIdentity(identity, transport.identity);
 			return { ...result, conflicts: [], saved: true };
 		} catch (error) {
 			if ((error as { status?: number }).status !== 412 || attempt === 2) throw error;
