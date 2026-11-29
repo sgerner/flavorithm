@@ -417,6 +417,7 @@ export function buildShoppingList(
 	meals?: Meal[],
 	now: Date = new Date()
 ): ShoppingItem[] {
+	if (recipes.length === 0 || meals?.length === 0) return [];
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const todayOrdinal = dateOrdinal(localCalendarDate(safeNow));
 	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
@@ -492,6 +493,7 @@ export function buildShoppingList(
 			buckets.set(key, bucket);
 		}
 	}
+	if (buckets.size === 0) return [];
 
 	const pantryByBucket = new Map<
 		string,
@@ -499,6 +501,11 @@ export function buildShoppingList(
 	>();
 	for (const item of pantry) {
 		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
+		const normalizedName = normalizeName(item.name);
+		const unit = unitInfo(item.unit);
+		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const bucket = buckets.get(key);
+		if (!bucket) continue;
 		const rawExpires = item.expires?.trim();
 		let expiryOrdinal: number | undefined;
 		if (rawExpires) {
@@ -506,11 +513,6 @@ export function buildShoppingList(
 			if (!parsedExpiry) continue;
 			expiryOrdinal = dateOrdinal(parsedExpiry);
 		}
-		const normalizedName = normalizeName(item.name);
-		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
-		const bucket = buckets.get(key);
-		if (!bucket) continue;
 		bucket.units.push(unit);
 		const lots = pantryByBucket.get(key) ?? [];
 		lots.push({

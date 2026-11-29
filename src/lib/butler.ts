@@ -12,6 +12,7 @@ import {
 	promoteSampleIngredient,
 	refreshRecipeShopping,
 	refreshWeekShopping,
+	refreshWeeks,
 	retireCheckedShoppingItems,
 	unitInfo,
 	upsertMeal,
@@ -478,7 +479,7 @@ export function applyButlerCommands(
 	}
 	if (pantryChanged) {
 		recordShoppingScopes(state);
-		for (const week of touchedWeeks) state = refreshWeekShopping(state, week, safeNow);
+		state = refreshWeeks(state, touchedWeeks, safeNow);
 		for (const recipeId of touchedRecipes) {
 			if (state.recipes.some((item) => item.id === recipeId)) {
 				state = refreshRecipeShopping(state, recipeId, safeNow, {

@@ -384,6 +384,16 @@ export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
 	return [...weeks];
 }
 
+function partitionShoppingByChecked(shopping: ShoppingItem[]): ShoppingItem[] {
+	const unchecked: ShoppingItem[] = [];
+	const checked: ShoppingItem[] = [];
+	for (const item of shopping) {
+		if (item.checked) checked.push(item);
+		else unchecked.push(item);
+	}
+	return [...unchecked, ...checked].slice(0, MAX_SHOPPING_ITEMS);
+}
+
 function refreshWeekShoppingItems(
 	state: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'>,
 	startDate: string | undefined,
@@ -392,10 +402,18 @@ function refreshWeekShoppingItems(
 	if (!startDate) return undefined;
 	const dates = weekDatesForStart(startDate);
 	if (!dates) return undefined;
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const sourceKey = `week:${startDate}`;
 	const meals = state.meals.filter((meal) => !meal.completedAt && dates.has(meal.date));
+	if (meals.length === 0) {
+		const hasUncheckedRows = state.shopping.some(
+			(item) => !item.checked && item.sourceKey === sourceKey
+		);
+		if (!hasUncheckedRows) return partitionShoppingByChecked(state.shopping);
+		return reconcileShoppingList(state.shopping, [], sourceKey);
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const additions = buildShoppingList(state.recipes, state.pantry, meals, safeNow);
-	return reconcileShoppingList(state.shopping, additions, `week:${startDate}`);
+	return reconcileShoppingList(state.shopping, additions, sourceKey);
 }
 
 /** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
@@ -408,12 +426,129 @@ export function refreshWeekShopping(
 	return shopping ? { ...state, shopping } : state;
 }
 
-function refreshWeeks(state: AppState, weekStarts: Iterable<string>, now: Date): AppState {
-	let next = state;
+/**
+ * Refresh multiple weekly shopping-list scopes while skipping checked-only historical weeks
+ * with zero uncompleted meals and pre-indexing recipes and pantry lots once across active weeks.
+ */
+export function refreshWeeks(
+	state: AppState,
+	weekStarts: Iterable<string>,
+	now: Date = new Date()
+): AppState {
+	const validWeeks: Array<{ dates: Set<string>; sourceKey: string }> = [];
 	for (const startDate of new Set(weekStarts)) {
-		next = refreshWeekShopping(next, startDate, now);
+		if (!startDate) continue;
+		const dates = weekDatesForStart(startDate);
+		if (!dates) continue;
+		validWeeks.push({ dates, sourceKey: `week:${startDate}` });
 	}
-	return next;
+	if (validWeeks.length === 0) return state;
+
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const uncompletedMealsByDate = new Map<string, Array<{ meal: Meal; index: number }>>();
+	for (let index = 0; index < state.meals.length; index++) {
+		const meal = state.meals[index];
+		if (meal.completedAt) continue;
+		const bucket = uncompletedMealsByDate.get(meal.date);
+		if (bucket) bucket.push({ meal, index });
+		else uncompletedMealsByDate.set(meal.date, [{ meal, index }]);
+	}
+
+	const uncheckedSourceKeys = new Set<string>();
+	for (const item of state.shopping) {
+		if (!item.checked && item.sourceKey) uncheckedSourceKeys.add(item.sourceKey);
+	}
+
+	let recipesById: Map<string, Recipe> | undefined;
+	let pantryByKey: Map<string, Ingredient[]> | undefined;
+	let shopping = state.shopping;
+	let partitioned = false;
+
+	for (const { dates, sourceKey } of validWeeks) {
+		const matchedEntries: Array<{ meal: Meal; index: number }> = [];
+		let matchedDateCount = 0;
+		for (const date of dates) {
+			const entries = uncompletedMealsByDate.get(date);
+			if (!entries) continue;
+			matchedDateCount += 1;
+			matchedEntries.push(...entries);
+		}
+		if (matchedEntries.length === 0) {
+			if (!uncheckedSourceKeys.has(sourceKey)) {
+				if (!partitioned) {
+					shopping = partitionShoppingByChecked(shopping);
+					partitioned = true;
+				}
+				continue;
+			}
+			shopping = reconcileShoppingList(shopping, [], sourceKey);
+			partitioned = true;
+			continue;
+		}
+
+		if (matchedDateCount > 1) {
+			matchedEntries.sort((a, b) => a.index - b.index);
+		}
+		const weekMeals = matchedEntries.map((entry) => entry.meal);
+
+		recipesById ??= new Map(state.recipes.map((recipe) => [recipe.id, recipe]));
+		const weekRecipes: Recipe[] = [];
+		const seenRecipeIds = new Set<string>();
+		const weekBucketKeys = new Set<string>();
+		for (const meal of weekMeals) {
+			if (!Number.isFinite(meal.servings) || !(meal.servings > 0)) continue;
+			if (seenRecipeIds.has(meal.recipeId)) continue;
+			const recipe = recipesById.get(meal.recipeId);
+			if (!recipe) continue;
+			seenRecipeIds.add(meal.recipeId);
+			weekRecipes.push(recipe);
+			for (const ingredient of recipe.ingredients) {
+				if (
+					!Number.isFinite(ingredient.quantity) ||
+					!(ingredient.quantity > 0) ||
+					!ingredient.unit.trim()
+				)
+					continue;
+				weekBucketKeys.add(bucketKey(ingredient.name, ingredient.unit));
+			}
+		}
+
+		if (weekBucketKeys.size === 0) {
+			if (!uncheckedSourceKeys.has(sourceKey)) {
+				if (!partitioned) {
+					shopping = partitionShoppingByChecked(shopping);
+					partitioned = true;
+				}
+				continue;
+			}
+			shopping = reconcileShoppingList(shopping, [], sourceKey);
+			partitioned = true;
+			continue;
+		}
+
+		if (!pantryByKey) {
+			pantryByKey = new Map<string, Ingredient[]>();
+			for (const item of state.pantry) {
+				if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
+				const key = bucketKey(item.name, item.unit);
+				const group = pantryByKey.get(key);
+				if (group) group.push(item);
+				else pantryByKey.set(key, [item]);
+			}
+		}
+
+		const weekPantry: Ingredient[] = [];
+		for (const key of weekBucketKeys) {
+			const group = pantryByKey.get(key);
+			if (group) weekPantry.push(...group);
+		}
+
+		const additions = buildShoppingList(weekRecipes, weekPantry, weekMeals, safeNow);
+		shopping = reconcileShoppingList(shopping, additions, sourceKey);
+		partitioned = true;
+	}
+
+	return { ...state, shopping };
 }
 
 function nextFreeItemId(item: ShoppingItem, usedIds: Set<string>): string {

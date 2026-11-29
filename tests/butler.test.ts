@@ -1215,6 +1215,132 @@ test('pantry.upsert and pantry.delete refresh touched and existing shopping scop
 		)?.quantity,
 		4
 	);
+
+	// 45 retained week:* scopes: checked-only history stays intact, stale unchecked rows clear,
+	// unchecked rows precede checked rows, and p50 pantry reconciliation runs under 50 ms.
+	const multiWeekKitchen = structuredClone(base);
+	const extraRecipes = Array.from({ length: 40 }, (_, index) => ({
+		...structuredClone(recipe),
+		id: `recipe-${index}`,
+		title: `Weeknight Dish ${index}`,
+		ingredients: [
+			{ name: index === 0 ? 'carrot' : `spice-${index}`, quantity: 2, unit: 'each' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		]
+	}));
+	multiWeekKitchen.recipes = [recipe, ...extraRecipes];
+	multiWeekKitchen.pantry = Array.from({ length: 120 }, (_, index) => ({
+		id: `pantry-${index}`,
+		name: `staple-${index}`,
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry',
+		expires: '2027-03-15'
+	}));
+
+	const startMonday = new Date('2025-12-15T12:00:00Z');
+	for (let w = 0; w < 43; w++) {
+		const weekKey = new Date(startMonday.getTime() + w * 7 * 86_400_000).toISOString().slice(0, 10);
+		multiWeekKitchen.shopping.push({
+			id: `hist-checked-${w}`,
+			name: `bought-${w}`,
+			quantity: 1,
+			unit: 'each',
+			checked: true,
+			sourceKey: `week:${weekKey}`
+		});
+		multiWeekKitchen.meals.push({
+			id: `cooked-${w}`,
+			date: weekKey,
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 2,
+			completedAt: `${weekKey}T19:00:00.000Z`
+		});
+	}
+	// Week 44: empty week with a stale unchecked deficit and a checked purchase
+	multiWeekKitchen.shopping.push(
+		{
+			id: 'stale-week-unchecked',
+			name: 'onion',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-12'
+		},
+		{
+			id: 'stale-week-checked',
+			name: 'onion',
+			quantity: 1,
+			unit: 'each',
+			checked: true,
+			sourceKey: 'week:2026-10-12'
+		}
+	);
+	// Week 45: active planned week + trailing manual unchecked item placed after checked history
+	multiWeekKitchen.meals.push({
+		id: 'active-friday',
+		date: '2026-10-23',
+		slot: 'Dinner',
+		recipeId: recipe.id,
+		servings: 2
+	});
+	multiWeekKitchen.shopping.push(
+		{
+			id: 'active-carrot',
+			name: 'carrot',
+			quantity: 4,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'manual-unchecked-after-checked',
+			name: 'coffee beans',
+			quantity: 1,
+			unit: 'lb',
+			checked: false
+		}
+	);
+
+	const reconciled45 = applyButlerCommands(multiWeekKitchen, [pantryCommand], now).state;
+	assert.equal(
+		reconciled45.shopping.some((item) => item.id === 'stale-week-unchecked'),
+		false
+	);
+	assert.equal(
+		reconciled45.shopping.some((item) => item.id === 'stale-week-checked' && item.checked),
+		true
+	);
+	assert.equal(
+		reconciled45.shopping.filter((item) => item.id.startsWith('hist-checked-')).length,
+		43
+	);
+	assert.equal(
+		reconciled45.shopping.find(
+			(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'carrot'
+		)?.quantity,
+		1
+	);
+	const firstChecked = reconciled45.shopping.findIndex((item) => item.checked);
+	const lastUnchecked = reconciled45.shopping.findLastIndex((item) => !item.checked);
+	assert.ok(firstChecked > lastUnchecked);
+
+	for (let warmup = 0; warmup < 5; warmup++) {
+		applyButlerCommands(multiWeekKitchen, [pantryCommand], now);
+	}
+	const durationsMs: number[] = [];
+	for (let sample = 0; sample < 25; sample++) {
+		const startedAt = performance.now();
+		applyButlerCommands(multiWeekKitchen, [pantryCommand], now);
+		durationsMs.push(performance.now() - startedAt);
+	}
+	durationsMs.sort((a, b) => a - b);
+	const p50Ms = durationsMs[Math.floor(durationsMs.length / 2)];
+	assert.ok(
+		p50Ms < 50,
+		`Expected 45-week Butler pantry refresh p50 < 50ms, got ${p50Ms.toFixed(2)}ms`
+	);
 });
 
 test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when deductPantry is false', () => {

@@ -193,6 +193,31 @@ test('overdue meals enforce a today floor while keeping today-expiring, ISO, and
 	);
 	assert.equal(invalidNow.length, 1);
 	assert.equal(invalidNow[0].quantity, 50);
+
+	// Malformed expiry lots are rejected before unit registration so they never alter unit selection
+	const malformedUnitIgnored = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'flour', quantity: 1, unit: 'kg' }] })],
+		[
+			{ ...pantry('flour', 1, 'lb'), id: 'malformed-lb', expires: '2026-02-30' },
+			pantry('flour', 0.996, 'kg')
+		],
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		malformedUnitIgnored.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'flour', quantity: 4, unit: 'g' }]
+	);
+	assert.deepEqual(buildShoppingList([], [pantry('flour', 1, 'kg')]), []);
+	assert.deepEqual(
+		buildShoppingList(
+			[tomatoRecipe],
+			[pantry('tomato', 50, 'g')],
+			[{ id: 'missing', date: '2026-10-22', slot: 'Dinner', recipeId: 'unknown', servings: 2 }],
+			now
+		),
+		[]
+	);
 });
 
 test('a blank recipe serving baseline cannot use pantry stock to claim the recipe is covered', () => {
