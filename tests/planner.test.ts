@@ -227,6 +227,7 @@ function createModuleMap() {
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
@@ -248,7 +249,6 @@ function createModuleMap() {
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/butler.ts': butlerMod,
@@ -357,6 +357,8 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -458,13 +460,14 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		TypeError,
 		RangeError,
 		DOMException,
-		AbortSignal,
 		Blob: RecordedBlob,
 		CSS: { escape: (value: string) => value },
 		Promise,
 		URL: customUrl,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
@@ -1180,6 +1183,8 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout: (fn: () => void, ms?: number) => {
@@ -1194,7 +1199,7 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 			pendingTimers.delete(handle);
 			clearTimeout(handle);
 		},
-		setInterval,
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
 		clearInterval,
 		requestIdleCallback: (cb: () => void) => {
 			const id = nextIdleId++;
@@ -1209,8 +1214,11 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 		navigator: navState,
 		document: {
 			documentElement: { dataset: {}, classList: { toggle: () => {} } },
+			visibilityState: 'visible',
 			activeElement: null,
-			getElementById: () => null
+			getElementById: () => null,
+			addEventListener: () => {},
+			removeEventListener: () => {}
 		},
 		window: {
 			location: {
@@ -1220,6 +1228,8 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 			},
 			history: { replaceState: () => {} },
 			scrollTo: () => {},
+			setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+			clearInterval,
 			addEventListener: (type: string, fn: () => void) => {
 				if (!windowListeners.has(type)) windowListeners.set(type, new Set());
 				windowListeners.get(type)!.add(fn);
