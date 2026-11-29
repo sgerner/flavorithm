@@ -8,12 +8,13 @@ timeout, and cancel superseded pull-request runs while letting `main`, manual,
 and scheduled runs finish.
 
 Dependabot checks npm packages, GitHub Actions, the Dockerfile, and
-`deploy/skynet/compose.override.yml` weekly. Minor and patch npm updates are
-grouped; major npm updates remain separate for review. GitHub Actions updates
-are grouped. Dependency updates run the same CI as other pull requests.
-GitHub's Dependabot alerts and automated security-fix pull requests should also
-be enabled in repository settings. GitGuardian already checks this repository
-for secrets.
+`deploy/skynet/compose.override.yml` weekly. Minor and patch `prettier*`
+updates are isolated in a `formatters` group, other minor and patch npm updates
+share `compatible-updates`, and major npm updates remain separate for review.
+GitHub Actions updates are grouped. Dependency updates run the same CI as other
+pull requests. GitHub's Dependabot alerts and automated security-fix pull
+requests should also be enabled in repository settings. GitGuardian already
+checks this repository for secrets.
 
 The Security workflow runs CodeQL for JavaScript/TypeScript and Actions, plus
 a full lockfile dependency audit (including bundled dependencies), on pull
