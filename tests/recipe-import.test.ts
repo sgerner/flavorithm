@@ -1234,7 +1234,10 @@ test('buildStructuredRecipeDraft and importRecipeFromUrl resolve relative JSON-L
 		'http://cdn.example.com/insecure.jpg',
 		'https://user:pass@cdn.example.com/private.jpg',
 		'https://cdn.example.com:8443/port.jpg',
-		'https://localhost/internal.jpg'
+		'https://localhost/internal.jpg',
+		'https://127.0.0.1/loopback.jpg',
+		'https://169.254.169.254/metadata.jpg',
+		'https://[::1]/ipv6-loopback.jpg'
 	]) {
 		const rejected = buildStructuredRecipeDraft(
 			{

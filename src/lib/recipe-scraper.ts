@@ -601,6 +601,58 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 	return 'Medium';
 }
 
+function isPublicIpv4Literal(value: string): boolean {
+	const parts = value.split('.').map(Number);
+	const [a, b] = parts;
+	if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255))
+		return false;
+	if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+	if (a === 100 && b >= 64 && b <= 127) return false;
+	if (a === 169 && b === 254) return false;
+	if (a === 172 && b >= 16 && b <= 31) return false;
+	if (a === 192 && (b === 0 || b === 168)) return false;
+	if (a === 192 && b === 88 && parts[2] === 99) return false;
+	if (a === 198 && (b === 18 || b === 19 || (b === 51 && parts[2] === 100))) return false;
+	if (a === 203 && b === 0 && parts[2] === 113) return false;
+	return true;
+}
+
+function isPublicIpv6Literal(value: string): boolean {
+	if (value.includes('%') || value.includes('.')) return false;
+	const halves = value.toLowerCase().split('::');
+	if (halves.length > 2) return false;
+	const left = halves[0] ? halves[0].split(':') : [];
+	const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+	const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
+	if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && fill < 1)) return false;
+	const groups = [...left, ...Array.from({ length: fill }, () => '0'), ...right];
+	if (groups.length !== 8) return false;
+	let parsed = 0n;
+	for (const group of groups) {
+		if (!/^[0-9a-f]{1,4}$/.test(group)) return false;
+		parsed = (parsed << 16n) | BigInt(Number.parseInt(group, 16));
+	}
+	const globalUnicastStart = 0x20000000000000000000000000000000n;
+	const globalUnicastEnd = 0x40000000000000000000000000000000n;
+	if (parsed < globalUnicastStart || parsed >= globalUnicastEnd) return false;
+	const protocolAssignmentsStart = 0x20010000000000000000000000000000n;
+	const protocolAssignmentsEnd = 0x20010200000000000000000000000000n;
+	const documentationStart = 0x20010db8000000000000000000000000n;
+	const documentationEnd = 0x20010dc0000000000000000000000000n;
+	const sixToFourStart = 0x20020000000000000000000000000000n;
+	const sixToFourEnd = 0x20030000000000000000000000000000n;
+	const documentationV6Start = 0x3fff0000000000000000000000000000n;
+	const documentationV6End = 0x3fff0010000000000000000000000000n;
+	if (
+		(parsed >= protocolAssignmentsStart && parsed < protocolAssignmentsEnd) ||
+		(parsed >= documentationStart && parsed < documentationEnd) ||
+		(parsed >= sixToFourStart && parsed < sixToFourEnd) ||
+		(parsed >= documentationV6Start && parsed < documentationV6End)
+	)
+		return false;
+	return true;
+}
+
 function safeHttpsImage(value: string, baseUrl?: string): string {
 	const trimmed = value.trim();
 	if (!trimmed || trimmed.length > 4_000 || trimmed.startsWith('#')) return '';
@@ -617,7 +669,10 @@ function safeHttpsImage(value: string, baseUrl?: string): string {
 			}
 		}
 		const url = parsedBase ? new URL(trimmed, parsedBase) : new URL(trimmed);
-		const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+		const rawHostname = url.hostname.toLowerCase();
+		const isIpv6 = rawHostname.startsWith('[') && rawHostname.endsWith(']');
+		const hostname = isIpv6 ? rawHostname.slice(1, -1) : rawHostname;
+		const isIpv4 = !isIpv6 && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname);
 		if (
 			url.protocol !== 'https:' ||
 			url.username ||
@@ -626,7 +681,9 @@ function safeHttpsImage(value: string, baseUrl?: string): string {
 			hostname.endsWith('.') ||
 			hostname === 'localhost' ||
 			hostname.endsWith('.localhost') ||
-			hostname.endsWith('.local')
+			hostname.endsWith('.local') ||
+			(isIpv4 && !isPublicIpv4Literal(hostname)) ||
+			(isIpv6 && !isPublicIpv6Literal(hostname))
 		) {
 			return '';
 		}
