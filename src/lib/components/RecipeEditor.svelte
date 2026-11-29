@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
 	import { focusTrap } from '#lib/focus.ts';
 	import {
@@ -338,12 +338,16 @@
 						></textarea>
 					{/snippet}
 				</FormField>
-				<div class="full-field cover-picker">
-					<img
-						src={draft.image || recipePlaceholder(draft)}
-						alt="Recipe cover preview"
-						onerror={(event) => recipeImageError(event, draft)}
-					/>
+				<div
+					class="full-field cover-picker"
+					use:recipeCover={{
+						id: draft.id,
+						title: draft.title,
+						tags: draft.tags,
+						image: draft.image
+					}}
+				>
+					<img src={draft.image || recipePlaceholder(draft)} alt="Recipe cover preview" />
 					{#if canUploadCover}<input
 							hidden
 							type="file"
@@ -641,6 +645,11 @@
 	@media (max-width: 650px) {
 		.recipe-editor-dialog {
 			padding: 48px 16px max(20px, env(safe-area-inset-bottom));
+		}
+	}
+	@media (max-height: 500px) {
+		.recipe-editor-dialog {
+			padding: 20px 16px 20px;
 		}
 	}
 </style>
