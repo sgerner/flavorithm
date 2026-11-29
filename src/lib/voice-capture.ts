@@ -266,6 +266,121 @@ export function resolveClosedDialog(
 	};
 }
 
+export type VoiceContinuation = {
+	surface: VoiceTarget | '';
+	reopenSettings: boolean;
+};
+
+export function captureVoiceContinuation(input: {
+	modal: string;
+	page: string;
+	voiceTarget: VoiceTarget | '';
+	existing?: VoiceContinuation | null;
+	reopenSettings?: boolean;
+}): VoiceContinuation {
+	const surface: VoiceTarget | '' =
+		input.modal === 'pantry' || input.modal === 'import'
+			? input.modal
+			: input.voiceTarget === 'pantry' ||
+				  input.voiceTarget === 'import' ||
+				  input.voiceTarget === 'shopping'
+				? input.voiceTarget
+				: input.existing?.surface
+					? input.existing.surface
+					: input.page === 'shopping'
+						? 'shopping'
+						: '';
+	return {
+		surface,
+		reopenSettings: Boolean(input.reopenSettings)
+	};
+}
+
+export function resolveVoicePostAuth(
+	continuation: VoiceContinuation | null
+):
+	| { action: 'none' }
+	| { action: 'settings'; continuation: VoiceContinuation }
+	| { action: 'surface'; surface: VoiceTarget | ''; continuation: null } {
+	if (!continuation) return { action: 'none' };
+	if (continuation.reopenSettings) {
+		return {
+			action: 'settings',
+			continuation: { surface: continuation.surface, reopenSettings: false }
+		};
+	}
+	return {
+		action: 'surface',
+		surface: continuation.surface,
+		continuation: null
+	};
+}
+
+export function resolveClosedVoiceContinuation(
+	currentModal: string,
+	continuation: VoiceContinuation | null
+): {
+	handled: boolean;
+	modal: string;
+	navigateShopping: boolean;
+	continuation: VoiceContinuation | null;
+} {
+	if (
+		continuation &&
+		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+	) {
+		if (continuation.surface === 'pantry' || continuation.surface === 'import') {
+			return {
+				handled: true,
+				modal: continuation.surface,
+				navigateShopping: false,
+				continuation: null
+			};
+		}
+		if (continuation.surface === 'shopping') {
+			return {
+				handled: true,
+				modal: '',
+				navigateShopping: true,
+				continuation: null
+			};
+		}
+		return {
+			handled: true,
+			modal: '',
+			navigateShopping: false,
+			continuation: null
+		};
+	}
+	return {
+		handled: false,
+		modal: '',
+		navigateShopping: false,
+		continuation: currentModal === 'pantry' || currentModal === 'import' ? null : continuation
+	};
+}
+
+export function planRetainedVoiceTrigger(input: {
+	hasRetainedAudio: boolean;
+	retainedTarget: VoiceTarget | '';
+	confirmedReplace?: boolean;
+	modal: string;
+	page: string;
+	overlay: boolean;
+	reviewingDraft: boolean;
+}): 'proceed' | 'reopen' | 'confirm-replace' {
+	if (!input.hasRetainedAudio || !input.retainedTarget || input.confirmedReplace) {
+		return 'proceed';
+	}
+	const active = isVoiceTargetActive(input.retainedTarget, {
+		modal: input.modal,
+		page: input.page,
+		overlay: input.overlay,
+		reviewingDraft: input.reviewingDraft
+	});
+	return active ? 'confirm-replace' : 'reopen';
+}
+
 export function appendDictatedText(target: VoiceTarget, current: string, incoming: string): string {
 	const text = incoming.trim();
 	if (!text) return target === 'import' ? current.slice(0, 20000) : current;
@@ -386,6 +501,21 @@ export class VoiceCapture {
 		if (this.recorder?.state === 'recording') this.recorder.stop();
 		this.clearRetained();
 		this.release();
+		this.setState('idle');
+	}
+
+	abortUpload() {
+		if (!this.retainedAudio) {
+			this.cancel();
+			return;
+		}
+		this.cancelled = true;
+		this.stopping = true;
+		this.abort.abort();
+		this.recognition?.abort();
+		if (this.recorder?.state === 'recording') this.recorder.stop();
+		this.release();
+		this.setRetained(true);
 		this.setState('idle');
 	}
 
@@ -512,7 +642,6 @@ export class VoiceCapture {
 		} catch (error) {
 			this.release();
 			if (!this.cancelled) {
-				this.setState('idle');
 				this.callbacks.error(
 					error instanceof DOMException && error.name === 'NotAllowedError'
 						? 'Allow microphone access in your browser to use voice input.'
@@ -522,6 +651,7 @@ export class VoiceCapture {
 								? error.message
 								: 'Microphone recording could not start.'
 				);
+				this.setState('idle');
 			}
 		}
 	}

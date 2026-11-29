@@ -38,7 +38,9 @@
 		capture,
 		save,
 		dictate,
-		voiceBusy = false
+		voiceBusy = false,
+		voiceBlocking = voiceBusy,
+		stopVoice
 	}: {
 		session: ImportSession;
 		capture: (
@@ -48,6 +50,8 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		voiceBusy?: boolean;
+		voiceBlocking?: boolean;
+		stopVoice?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -216,10 +220,11 @@
 	});
 
 	async function attachPhoto(file?: File) {
-		if (!file || busy || reading || voiceBusy) {
+		if (!file || busy || reading || voiceBlocking) {
 			if (photoInput) photoInput.value = '';
 			return;
 		}
+		stopVoice?.();
 		reading = true;
 		error = '';
 		const targetSession = session;
@@ -268,7 +273,7 @@
 	function drop(event: DragEvent) {
 		event.preventDefault();
 		dragging = false;
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		const file = event.dataTransfer?.files[0];
 		if (file) {
 			void attachPhoto(file);
@@ -285,7 +290,13 @@
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
 		const url = session.url.trim();
-		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
+		if (
+			busy ||
+			reading ||
+			voiceBlocking ||
+			!alive ||
+			(!url && !session.text.trim() && !session.photo)
+		)
 			return;
 		error = '';
 		if (validateRecipeLink(session.url)) {
@@ -294,6 +305,7 @@
 			focusFirstInvalid(captureFormEl);
 			return;
 		}
+		stopVoice?.();
 		captureSubmitted = false;
 		retryAvailable = false;
 		busy = true;
@@ -353,7 +365,8 @@
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
-		if (voiceBusy) return;
+		if (voiceBlocking) return;
+		stopVoice?.();
 		const draft = session.draft;
 		if (!draft) return;
 		error = '';
@@ -459,13 +472,16 @@
 					onchange={(e) => attachPhoto(e.currentTarget.files?.[0])}
 					tabindex="-1"
 					aria-label="Recipe photo"
-					disabled={busy || reading || voiceBusy}
+					disabled={busy || reading || voiceBlocking}
 				/>
 				<button
 					class="secondary"
 					type="button"
-					onclick={() => photoInput?.click()}
-					disabled={busy || reading || voiceBusy}
+					onclick={() => {
+						stopVoice?.();
+						photoInput?.click();
+					}}
+					disabled={busy || reading || voiceBlocking}
 					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
 				<button
@@ -477,8 +493,9 @@
 				{#if session.url || session.text || session.photo}<button
 						type="button"
 						class="text-button"
-						disabled={busy || reading || voiceBusy}
+						disabled={busy || reading || voiceBlocking}
 						onclick={() => {
+							stopVoice?.();
 							clearImportSourceInPlace(session);
 							error = '';
 							captureSubmitted = false;
@@ -495,8 +512,9 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						disabled={busy || voiceBusy}
+						disabled={busy || voiceBlocking}
 						onclick={() => {
+							stopVoice?.();
 							session.photo = '';
 							session.photoName = '';
 						}}><X size={18} /></button
@@ -514,7 +532,7 @@
 				type="submit"
 				disabled={busy ||
 					reading ||
-					voiceBusy ||
+					voiceBlocking ||
 					(!session.url.trim() && !session.text.trim() && !session.photo)}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
@@ -525,8 +543,9 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				disabled={voiceBusy}
+				disabled={voiceBlocking}
 				onclick={() => {
+					stopVoice?.();
 					error = '';
 					captureSubmitted = false;
 					session.reviewingDraft = true;
