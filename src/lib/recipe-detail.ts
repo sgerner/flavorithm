@@ -1,8 +1,18 @@
 import { formatRecipeQuantity } from './domain.ts';
+import {
+	evaluateRecipeConflicts,
+	type RecipeConflictAdvisory,
+	type RecipeIngredientConflict
+} from './discovery.ts';
 import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
-export { isValidServings };
+export {
+	evaluateRecipeConflicts,
+	isValidServings,
+	type RecipeConflictAdvisory,
+	type RecipeIngredientConflict
+};
 
 export const MIN_RECIPE_SERVINGS = 1;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;

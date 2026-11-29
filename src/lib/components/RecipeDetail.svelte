@@ -9,6 +9,7 @@
 	import {
 		RATING_STARS,
 		bookmarkLabel,
+		evaluateRecipeConflicts,
 		formatScaledIngredientQuantity,
 		isValidServings,
 		nextRatingStarForKey,
@@ -26,7 +27,7 @@
 		type NutritionMode,
 		type RecipeTab
 	} from '#lib/recipe-detail.ts';
-	import type { Recipe } from '#lib/types.ts';
+	import type { Preferences, Recipe } from '#lib/types.ts';
 	import {
 		X,
 		Clock,
@@ -51,6 +52,7 @@
 		remove,
 		toggleHidden,
 		busy,
+		preferences,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -66,10 +68,15 @@
 		remove: () => void;
 		toggleHidden: () => void;
 		busy: boolean;
+		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
 	} = $props();
+	let conflict = $derived(evaluateRecipeConflicts(recipe, preferences));
+	let conflictByIndex = $derived(
+		new Map(conflict.ingredientConflicts.map((entry) => [entry.index, entry]))
+	);
 	let nutritionMode = $state<NutritionMode>('serving');
 	let completed = $derived(
 		completedSteps.filter(
@@ -175,6 +182,19 @@
 					{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
 					{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
 				</ul>{/if}
+			{#if conflict.hasConflict}<div
+					class="recipe-advisory-banner"
+					role="note"
+					aria-label="Dietary and ingredient advisory"
+				>
+					<div class="advisory-badge-row">
+						{#each conflict.badges as badge}<strong class="advisory-badge">{badge}</strong>{/each}
+					</div>
+					{#if conflict.ingredientSummary}<p class="advisory-banner-match">
+							{conflict.ingredientSummary}
+						</p>{/if}
+					<p class="advisory-banner-note">{conflict.advisoryNote}</p>
+				</div>{/if}
 			<div class="detail-actions">
 				<button
 					class="primary"
@@ -270,7 +290,9 @@
 							</div>
 						</div>
 						<ul class="ingredients-list">
-							{#each recipe.ingredients as item}<li>
+							{#each recipe.ingredients as item, index}{@const rowConflict =
+									conflictByIndex.get(index)}
+								<li class:ingredient-conflict={Boolean(rowConflict)}>
 									<span
 										>{formatScaledIngredientQuantity(
 											item.quantity,
@@ -278,7 +300,12 @@
 											activeServings
 										)}
 										{item.unit}</span
-									>{item.name}
+									>
+									<div class="ingredient-row-copy">
+										{item.name}{#if rowConflict}<mark class="advisory-badge ingredient-advisory-tag"
+												>{rowConflict.reasons.join(' · ')}</mark
+											>{/if}
+									</div>
 								</li>{/each}
 						</ul>
 					</div>

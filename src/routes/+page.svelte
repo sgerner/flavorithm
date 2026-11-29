@@ -141,7 +141,14 @@
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
-	import { rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+	import {
+		evaluateRecipeConflicts,
+		formatSavedPreferencesSummary,
+		hasActiveDietaryRestrictions,
+		normalizeDietChoice,
+		rankPantryRecipes,
+		rankRecipes
+	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
@@ -252,10 +259,20 @@
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
 	let showHiddenRecipes = $state(false);
-	let lastActivePill = $state<'filter' | 'hidden'>('filter');
+	let hideConflictingRecipes = $state(false);
+	let lastActivePill = $state<'filter' | 'hidden' | 'hide-conflicts'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state({ left: false, right: false });
-	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
+	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
+	let activeRecipeFilters = $derived(
+		hasActiveRecipeFilters({
+			filter,
+			query,
+			showHiddenRecipes,
+			hideConflictingRecipes:
+				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
+		})
+	);
 	function syncFilterOverflow() {
 		if (!filterTabs) {
 			filterOverflow = { left: false, right: false };
@@ -274,11 +291,14 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 	}
 	$effect(() => {
 		const currentPage = page;
 		const currentFilter = filter;
 		const currentHidden = showHiddenRecipes;
+		const currentHideConflicts =
+			currentPage === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
 		const preferred = lastActivePill;
 		const container = filterTabs;
 		if ((currentPage !== 'discover' && currentPage !== 'saved') || !container) return;
@@ -286,13 +306,17 @@
 		void tick().then(() => {
 			if (cancelled || filterTabs !== container) return;
 			const targetKey =
-				preferred === 'hidden' && currentHidden
-					? 'hidden'
-					: currentFilter !== DEFAULT_RECIPE_FILTER
-						? currentFilter
-						: currentHidden
-							? 'hidden'
-							: DEFAULT_RECIPE_FILTER;
+				preferred === 'hide-conflicts' && currentHideConflicts
+					? 'hide-conflicts'
+					: preferred === 'hidden' && currentHidden
+						? 'hidden'
+						: currentFilter !== DEFAULT_RECIPE_FILTER
+							? currentFilter
+							: currentHideConflicts
+								? 'hide-conflicts'
+								: currentHidden
+									? 'hidden'
+									: DEFAULT_RECIPE_FILTER;
 			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
 			const pill = buttons.find((button) => button.dataset.filter === targetKey);
 			if (pill) {
@@ -388,6 +412,7 @@
 	let quizCuisines = $state<string[]>([]);
 	let quizDiet = $state('none');
 	let quizAllergies = $state('');
+	let quizDietaryOpen = $state(false);
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
 	let lastModal = '';
@@ -411,8 +436,9 @@
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
+		quizDiet = normalizeDietChoice(kitchen.preferences.diet);
 		quizAllergies = kitchen.preferences.allergies;
+		quizDietaryOpen = hasActiveDietaryRestrictions(kitchen.preferences);
 		formSubmitted = false;
 		modal = 'onboarding';
 	}
@@ -443,6 +469,7 @@
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		shoppingFilter = 'all';
+		hideConflictingRecipes = false;
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 	}
 	function saveLastAccount(account: User) {
@@ -496,8 +523,11 @@
 		runtimeLogoutUrl = typeof data.logoutUrl === 'string' ? data.logoutUrl : null;
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
-	function dismissOnboarding() {
+	function dismissPreferencePrompt() {
 		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
+	}
+	function dismissOnboarding() {
+		dismissPreferencePrompt();
 		completePostSetupSurface();
 	}
 	function finishOnboarding(event: SubmitEvent) {
@@ -510,6 +540,9 @@
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
+		if (!hasActiveDietaryRestrictions(kitchen.preferences)) {
+			hideConflictingRecipes = false;
+		}
 		completePostSetupSurface();
 		notify('Preferences saved.');
 	}
@@ -853,11 +886,17 @@
 				)
 			: []
 	);
+	let rankedPickerRecipes = $derived(
+		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences)
+	);
 	let recipes = $derived.by(() => {
+		const shouldHideConflicts =
+			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
 		const matches = kitchen.recipes.filter(
 			(r) =>
 				(page !== 'saved' || r.saved) &&
 				(showHiddenRecipes || !r.hidden) &&
+				(!shouldHideConflicts || !evaluateRecipeConflicts(r, kitchen.preferences).hasConflict) &&
 				(!query ||
 					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
 						.toLowerCase()
@@ -875,9 +914,7 @@
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
 		}
-		return filter === 'For you'
-			? rankRecipes(matches, kitchen.pantry, kitchen.preferences)
-			: matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+		return rankRecipes(matches, kitchen.pantry, kitchen.preferences);
 	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
@@ -1235,6 +1272,9 @@
 	}
 
 	let syncing = $state(false);
+	let showPreferenceSetupPrompt = $derived(
+		Boolean(user) && kitchenLoaded && !syncing && !kitchen.preferences.onboardingStatus
+	);
 	$effect(() => {
 		page;
 		if (ready) window.scrollTo({ top: 0, behavior: 'instant' });
@@ -1837,7 +1877,6 @@
 				modal = target;
 			} else {
 				modal = '';
-				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus) openOnboarding();
 			}
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
@@ -4586,6 +4625,28 @@
 					>
 				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
+				{#if page === 'discover' && showPreferenceSetupPrompt}<div
+						class="preference-setup-prompt"
+						role="region"
+						aria-label="Set up recipe preferences"
+					>
+						<div class="preference-setup-copy">
+							<strong>Personalize your kitchen</strong>
+							<span
+								>Save your cooking time, favorite cuisines, dietary style, or ingredients to avoid.</span
+							>
+						</div>
+						<div class="preference-setup-actions">
+							<button type="button" class="secondary" onclick={openOnboarding}
+								><SlidersHorizontal size={15} /> Set preferences</button
+							><button
+								type="button"
+								class="text-button"
+								aria-label="Dismiss recipe preferences prompt"
+								onclick={dismissPreferencePrompt}>Dismiss</button
+							>
+						</div>
+					</div>{/if}
 				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
 					<div>
 						<h1>
@@ -4716,6 +4777,15 @@
 												aria-hidden="true"
 											/>{/if}{item}</ToggleButton
 									>{/each}
+								{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+										data-filter="hide-conflicts"
+										class={{ active: hideConflictingRecipes }}
+										pressed={hideConflictingRecipes}
+										onclick={() => {
+											lastActivePill = 'hide-conflicts';
+											hideConflictingRecipes = !hideConflictingRecipes;
+										}}>Hide conflicts</ToggleButton
+									>{/if}
 								<ToggleButton
 									data-filter="hidden"
 									class={{ active: showHiddenRecipes }}
@@ -4768,7 +4838,11 @@
 						</div>
 					{/if}
 					<div class="recipe-grid">
-						{#each recipes as recipe, i (recipe.id)}<article
+						{#each recipes as recipe, i (recipe.id)}{@const cardConflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}
+							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
@@ -4815,6 +4889,16 @@
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
 											{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
 										</ul>{/if}
+									{#if cardConflict.hasConflict}<div class="recipe-advisory">
+											<div class="advisory-badge-row">
+												{#each cardConflict.badges as badge}<span class="advisory-badge"
+														>{badge}</span
+													>{/each}
+											</div>
+											{#if cardConflict.ingredientSummary}<span class="advisory-ingredients"
+													>{cardConflict.ingredientSummary}</span
+												>{/if}
+										</div>{/if}
 									<div class="recipe-meta">
 										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
 												><ChefHat size={14} />{recipe.difficulty}</span
@@ -5519,6 +5603,7 @@
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
+		preferences={kitchen.preferences}
 		initialServings={selectedMealServings ?? selected.servings}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
@@ -5650,7 +5735,7 @@
 									>{/each}
 							</div>
 						</fieldset>
-						<details class="quiz-dietary">
+						<details class="quiz-dietary" bind:open={quizDietaryOpen}>
 							<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 							<FormField id="onboarding-diet" label="Dietary style">
 								{#snippet children(field)}
@@ -5661,7 +5746,7 @@
 											>Pescatarian</option
 										><option value="gluten-free">Gluten-free</option><option value="dairy-free"
 											>Dairy-free</option
-										></select
+										><option value="low-carb">Low-carb</option></select
 									>
 								{/snippet}
 							</FormField>
@@ -5919,9 +6004,7 @@
 					<div class="settings-section">
 						<h3>Recipe preferences</h3>
 						<p class="muted">
-							{kitchen.preferences.maxTime} minutes · {kitchen.preferences.complexity} · {kitchen.preferences.cuisines?.join(
-								', '
-							) || 'Open to every cuisine'}
+							{formatSavedPreferencesSummary(kitchen.preferences)}
 						</p>
 						<button class="secondary" onclick={openOnboarding}
 							>Edit my taste preferences <SlidersHorizontal size={16} /></button
@@ -6458,9 +6541,10 @@
 				{:else if modal === 'pickRecipe'}
 					<h2>Choose a recipe</h2>
 					<div class="pick-list">
-						{#each kitchen.recipes as recipe}<button
-								type="button"
-								onclick={() => choosePickedRecipe(recipe)}
+						{#each rankedPickerRecipes as recipe}{@const pickerConflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}<button type="button" onclick={() => choosePickedRecipe(recipe)}
 								><img
 									src={recipe.image || recipePlaceholder(recipe)}
 									onerror={(event) => recipeImageError(event, recipe)}
@@ -6469,18 +6553,30 @@
 									height="60"
 									loading="lazy"
 									decoding="async"
-								/><span
-									><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+								/><span class="pick-item-copy"
+									><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+									>{#if pickerConflict.hasConflict}<span class="picker-advisory"
+											>{#each pickerConflict.badges as badge}<strong class="advisory-badge"
+													>{badge}</strong
+												>{/each}{#if pickerConflict.ingredientSummary}<span
+													class="advisory-ingredients">{pickerConflict.ingredientSummary}</span
+												>{/if}</span
+										>{/if}</span
 								><Plus size={17} /></button
 							>{/each}
 					</div>
 				{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
 					<h2>Recipe preferences</h2>
 					<p class="muted">
-						Rate recipes after cooking. Your favorite cuisines, cooking times, and complexity are
-						included in the prompt for your next AI recipe.
+						Rate recipes after cooking. Your favorite cuisines, cooking times, dietary style, and
+						avoided ingredients guide ranking and your next AI recipe.
 					</p>
-					<div class="taste-summary">{String(preferenceSummary(kitchen.recipes))}</div>
+					<div class="taste-summary">
+						<div class="taste-saved-preferences">
+							{formatSavedPreferencesSummary(kitchen.preferences)}
+						</div>
+						<div>{String(preferenceSummary(kitchen.recipes))}</div>
+					</div>
 					<button class="primary full" onclick={openOnboarding}
 						>Edit preferences <ArrowRight size={17} /></button
 					>
