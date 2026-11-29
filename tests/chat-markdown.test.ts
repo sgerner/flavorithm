@@ -41,8 +41,19 @@ const ChatMarkdownComponent = (() => {
 	return moduleObj.exports.default as svelte.Component<{ content: string }>;
 })();
 
+function stripHtmlComments(html: string): string {
+	let result = html;
+	while (true) {
+		const start = result.indexOf('<!--');
+		if (start === -1) return result;
+		const end = result.indexOf('-->', start + 4);
+		if (end === -1) return result.slice(0, start);
+		result = result.slice(0, start) + result.slice(end + 3);
+	}
+}
+
 function renderChatMarkdown(content: string): string {
-	return render(ChatMarkdownComponent, { props: { content } }).body.replace(/<!--[\s\S]*?-->/g, '');
+	return stripHtmlComments(render(ChatMarkdownComponent, { props: { content } }).body);
 }
 
 test('raw HTML remains literal text and unsafe link destinations are not clickable', () => {
