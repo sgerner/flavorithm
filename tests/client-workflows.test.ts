@@ -1010,6 +1010,20 @@ test('createAIWorkflowController isolates per-action signals, generations, owner
 		scan: false
 	});
 	assert.equal(teardownCalls, 1);
+
+	// 5. Pre-flight reservation cancels cleanly before begin(..., reserved) or on owner mismatch.
+	const reservedGen = controller.reserve('generate', 'u1:h1');
+	assert.equal(controller.isReserved('generate', reservedGen, 'u1:h1'), true);
+	assert.equal(controller.isReserved('generate', reservedGen, 'u1:h2'), false);
+	assert.equal(busyState.generate, false);
+	assert.equal(controller.begin('generate', 'u1:h2', reservedGen), null);
+	assert.equal(controller.cancel('generate'), true);
+	assert.equal(controller.isReserved('generate', reservedGen, 'u1:h1'), false);
+	assert.equal(controller.begin('generate', 'u1:h1', reservedGen), null);
+
+	const reservedScan = controller.reserve('scan', 'u1:h1');
+	assert.deepEqual(controller.cancelAll(), ['scan']);
+	assert.equal(controller.begin('scan', 'u1:h1', reservedScan), null);
 });
 
 test('applyGuardedNutritionRefresh validates 8 macros, handles closed or switched selected, and blocks diverged snapshots', () => {
@@ -1041,7 +1055,7 @@ test('applyGuardedNutritionRefresh validates 8 macros, handles closed or switche
 		protein: 22
 	};
 
-	// 1. Rejects flat/missing/NaN macros without mutating recipes or zero-clamping in guest-storage.
+	// 1. Rejects missing/partial/NaN macros without mutating recipes or zero-clamping in guest-storage.
 	assert.deepEqual(
 		applyGuardedNutritionRefresh({
 			recipes: [recipeA, recipeB],
@@ -1066,6 +1080,33 @@ test('applyGuardedNutritionRefresh validates 8 macros, handles closed or switche
 		}),
 		{ status: 'invalid-nutrition' }
 	);
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [recipeA, recipeB],
+			selected: recipeA,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: { nutrition: { calories: -5 } }
+		}),
+		{ status: 'invalid-nutrition' }
+	);
+
+	// Accepts both wrapped { nutrition } envelopes and flat 8-macro objects.
+	const fromEnvelope = applyGuardedNutritionRefresh({
+		recipes: [recipeA, recipeB],
+		selected: recipeA,
+		targetId: 'recipe-a',
+		baseline,
+		expectedOwner: 'u1:h1',
+		currentOwner: 'u1:h1',
+		nutrition: { nutrition: refreshedMacros }
+	});
+	assert.equal(fromEnvelope.status, 'updated');
+	if (fromEnvelope.status === 'updated') {
+		assert.deepEqual(fromEnvelope.selected?.nutrition, refreshedMacros);
+	}
 
 	// 2. Updates only recipeA when selected closed (null) or switched to recipeB.
 	const whenClosed = applyGuardedNutritionRefresh({

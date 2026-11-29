@@ -390,12 +390,12 @@
 					<div class="nutrition-actions">
 						{#if busy && cancelHandler}<button
 								type="button"
-								class="secondary"
+								class="secondary nutrition-cancel-button"
 								onclick={cancelHandler}>Cancel</button
 							>{/if}
 						<button
 							type="button"
-							class="text-button full"
+							class="text-button full nutrition-refresh-button"
 							aria-busy={busy}
 							onclick={nutrition}
 							disabled={busy}
@@ -473,6 +473,7 @@
 		margin: 14px auto 0;
 	}
 	.nutrition-actions .secondary {
+		min-width: 44px;
 		min-height: 44px;
 	}
 	.nutrition-actions .text-button {

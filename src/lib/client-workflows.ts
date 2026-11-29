@@ -411,7 +411,10 @@ export type AIWorkflowRun<TAction extends string = AIWorkflowAction> = {
 };
 
 export type AIWorkflowController<TAction extends string = AIWorkflowAction> = {
-	begin: (action: TAction, owner: string) => AIWorkflowRun<TAction>;
+	reserve: (action: TAction, owner: string) => number;
+	isReserved: (action: TAction, generation: number, currentOwner?: string) => boolean;
+	begin(action: TAction, owner: string): AIWorkflowRun<TAction>;
+	begin(action: TAction, owner: string, expectedGeneration: number): AIWorkflowRun<TAction> | null;
 	cancel: (action: TAction) => boolean;
 	cancelAll: () => TAction[];
 	isActive: (action: TAction) => boolean;
@@ -420,6 +423,7 @@ export type AIWorkflowController<TAction extends string = AIWorkflowAction> = {
 
 type WorkflowSlotInternal = {
 	active: boolean;
+	reserved: boolean;
 	generation: number;
 	owner: string;
 	controller?: AbortController;
@@ -445,27 +449,68 @@ export function createAIWorkflowController<TAction extends string = AIWorkflowAc
 	const initialActions =
 		options?.actions ?? (['generate', 'nutrition', 'search', 'scan'] as unknown as TAction[]);
 	for (const action of initialActions) {
-		slots.set(action, { active: false, generation: 0, owner: '' });
+		slots.set(action, { active: false, reserved: false, generation: 0, owner: '' });
 	}
 
 	function ensureSlot(action: TAction): WorkflowSlotInternal {
 		let slot = slots.get(action);
 		if (!slot) {
-			slot = { active: false, generation: 0, owner: '' };
+			slot = { active: false, reserved: false, generation: 0, owner: '' };
 			slots.set(action, slot);
 		}
 		return slot;
 	}
 
-	function begin(action: TAction, owner: string): AIWorkflowRun<TAction> {
+	function reserve(action: TAction, owner: string): number {
 		const slot = ensureSlot(action);
 		if (slot.controller) {
 			slot.controller.abort();
 			slot.controller = undefined;
 		}
 		const generation = ++slot.generation;
+		slot.reserved = true;
+		slot.owner = owner;
+		if (slot.active) {
+			slot.active = false;
+			options?.onStateChange?.(action, false);
+		}
+		return generation;
+	}
+
+	function isReserved(action: TAction, generation: number, currentOwner?: string): boolean {
+		const slot = ensureSlot(action);
+		return (
+			slot.reserved &&
+			slot.generation === generation &&
+			(currentOwner === undefined || slot.owner === currentOwner)
+		);
+	}
+
+	function begin(action: TAction, owner: string): AIWorkflowRun<TAction>;
+	function begin(
+		action: TAction,
+		owner: string,
+		expectedGeneration: number
+	): AIWorkflowRun<TAction> | null;
+	function begin(
+		action: TAction,
+		owner: string,
+		expectedGeneration?: number
+	): AIWorkflowRun<TAction> | null {
+		const slot = ensureSlot(action);
+		if (expectedGeneration !== undefined) {
+			if (!slot.reserved || slot.generation !== expectedGeneration || slot.owner !== owner) {
+				return null;
+			}
+		}
+		if (slot.controller) {
+			slot.controller.abort();
+			slot.controller = undefined;
+		}
+		const generation = expectedGeneration ?? ++slot.generation;
 		const controller = new AbortController();
 		slot.controller = controller;
+		slot.reserved = false;
 		slot.owner = owner;
 		const wasActive = slot.active;
 		slot.active = true;
@@ -482,6 +527,7 @@ export function createAIWorkflowController<TAction extends string = AIWorkflowAc
 				slot.owner === currentOwner,
 			finish: () => {
 				if (slot.generation !== generation) return;
+				slot.reserved = false;
 				slot.controller = undefined;
 				if (slot.active) {
 					slot.active = false;
@@ -493,8 +539,9 @@ export function createAIWorkflowController<TAction extends string = AIWorkflowAc
 
 	function cancel(action: TAction): boolean {
 		const slot = ensureSlot(action);
-		const wasActive = slot.active;
+		const hadPending = slot.active || slot.reserved;
 		slot.generation++;
+		slot.reserved = false;
 		if (slot.controller) {
 			slot.controller.abort();
 			slot.controller = undefined;
@@ -503,21 +550,25 @@ export function createAIWorkflowController<TAction extends string = AIWorkflowAc
 			slot.active = false;
 			options?.onStateChange?.(action, false);
 		}
-		return wasActive;
+		return hadPending;
 	}
 
 	function cancelAll(): TAction[] {
 		const cancelled: TAction[] = [];
 		for (const [action, slot] of slots.entries()) {
 			const wasActive = slot.active;
+			const hadPending = slot.active || slot.reserved;
 			slot.generation++;
+			slot.reserved = false;
 			if (slot.controller) {
 				slot.controller.abort();
 				slot.controller = undefined;
 			}
+			if (hadPending) {
+				cancelled.push(action);
+			}
 			if (wasActive) {
 				slot.active = false;
-				cancelled.push(action);
 				options?.onStateChange?.(action, false);
 			}
 		}
@@ -540,6 +591,8 @@ export function createAIWorkflowController<TAction extends string = AIWorkflowAc
 	}
 
 	return {
+		reserve,
+		isReserved,
 		begin,
 		cancel,
 		cancelAll,
@@ -575,10 +628,14 @@ export function applyGuardedNutritionRefresh(options: {
 	if (options.currentOwner !== options.expectedOwner) {
 		return { status: 'owner-changed' };
 	}
-	const candidate =
-		options.nutrition && typeof options.nutrition === 'object'
-			? (options.nutrition as Recipe['nutrition'])
-			: null;
+	const raw =
+		options.nutrition &&
+		typeof options.nutrition === 'object' &&
+		'nutrition' in options.nutrition &&
+		(options.nutrition as { nutrition?: unknown }).nutrition !== undefined
+			? (options.nutrition as { nutrition: unknown }).nutrition
+			: options.nutrition;
+	const candidate = raw && typeof raw === 'object' ? (raw as Recipe['nutrition']) : null;
 	if (!candidate || !isValidNutrition(candidate)) {
 		return { status: 'invalid-nutrition' };
 	}

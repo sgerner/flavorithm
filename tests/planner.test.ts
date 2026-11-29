@@ -127,6 +127,10 @@ function injectPlannerHook(svelteSource: string): string {
 		get toastActionLabel() { return toastActionLabel; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: typeof chatGPT) { chatGPT = value; },
 		get selected() { return selected; },
 		set selected(value: Recipe | null) { selected = value; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -165,6 +169,10 @@ function injectPlannerHook(svelteSource: string): string {
 		cancelNutrition,
 		internetSearch,
 		cancelSearch,
+		closeDialog,
+		openImport,
+		askDeleteRecipe,
+		confirmDeleteRecipe,
 		useFirstIngredients,
 		cookFromPantry,
 		authenticate,
@@ -269,6 +277,21 @@ type PlannerHarnessApi = {
 	readonly toast: string;
 	readonly toastActionLabel: string;
 	modal: string;
+	error: string;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: Array<{
+			id: string;
+			label: string;
+			planEnabled: boolean;
+			connected: boolean;
+			updatedAt?: number;
+		}>;
+	};
 	selected: Recipe | null;
 	selectedDetailTab: 'recipe' | 'nutrition';
 	apiKey: string;
@@ -292,6 +315,10 @@ type PlannerHarnessApi = {
 	cancelNutrition: () => void;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	cancelSearch: () => void;
+	closeDialog: () => void;
+	openImport: (text?: string) => void;
+	askDeleteRecipe: (recipe: Recipe) => void;
+	confirmDeleteRecipe: () => void;
 	useFirstIngredients: (items: AppState['pantry']) => void;
 	cookFromPantry: () => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
@@ -1825,7 +1852,7 @@ test('+page.svelte cancel handlers preserve user inputs, scoped busy flags lock 
 		genCall1.resolve(Response.json({ recipes: [] }));
 		await genTask;
 
-		// 5. Entering a custom craving in Generate recipes sends only custom prompt (no stale expiring prompt).
+		// 5. Entering a custom craving in Generate recipes sends only custom prompt (no stale expiring prompt) and clears prompt on success (#127).
 		api.prompt = 'Crispy Sichuan eggplant';
 		api.pantryGenerationMode = false;
 		const customGenTask = api.generate();
@@ -1835,6 +1862,7 @@ test('+page.svelte cancel handlers preserve user inputs, scoped busy flags lock 
 		genCall2.resolve(Response.json({ recipes: [] }));
 		await customGenTask;
 		assert.equal(api.generateBusy, false);
+		assert.equal(api.prompt, '');
 
 		// 6. Cancelling search and nutrition preserves searchQuery, searchResults, and selected recipe.
 		const searchTask2 = api.internetSearch();
@@ -1929,6 +1957,215 @@ test('RecipeDetail and +page.svelte render active Cancel controls and keep dialo
 	assert.match(rawPageSource, /class="text-button use-first"\s+disabled=\{generateBusy\}/);
 	assert.match(rawPageSource, /onclick=\{cancelGenerate\}\s*>\s*Cancel\s*<\/button\s*>/);
 	assert.match(rawPageSource, /onclick=\{cancelSearch\}\s*>\s*Cancel\s*<\/button\s*>/);
+});
+
+test('+page.svelte preserves #100/#127 host-AI fallback while short-circuiting on abort, aborts silently on dialog dismiss, and coordinates #222 nutrition/delete guards', async () => {
+	const harness = createReactivePlanner();
+	const { api, setFetch } = harness;
+
+	try {
+		api.user = {
+			id: 'coord-chef',
+			householdId: 'coord-home',
+			name: 'Coord Chef',
+			email: 'coord@example.test'
+		};
+		api.capabilities = { emailDelivery: true, recipeSearch: true };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4.1-mini';
+		api.kitchen.preferences.usePersonalAI = false;
+		api.apiKey = 'sk-personal-fallback';
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+
+		// 1. Aborting an active Host AI request never triggers refreshConnections() or personal AI fallback retry.
+		let aiAttempts = 0;
+		let connectionRefreshCalls = 0;
+		const signals: AbortSignal[] = [];
+		setFetch(((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				aiAttempts += 1;
+				const sig = init?.signal!;
+				signals.push(sig);
+				return new Promise<Response>((_resolve, reject) => {
+					sig.addEventListener(
+						'abort',
+						() =>
+							reject(
+								Object.assign(new Error('The AI request was cancelled.'), {
+									status: 400,
+									code: 'host_ai_unavailable'
+								})
+							),
+						{ once: true }
+					);
+				});
+			}
+			if (url === '/api/connections/chatgpt') {
+				connectionRefreshCalls += 1;
+				return Promise.resolve(
+					Response.json({ configured: true, mode: 'local', host: null, accounts: [] })
+				);
+			}
+			return Promise.resolve(Response.json({ ok: true, providers: [] }));
+		}) as typeof fetch);
+
+		api.modal = 'generate';
+		api.prompt = 'Smoky mushroom risotto';
+		const abortedHostGen = api.generate();
+		await Promise.resolve();
+		assert.equal(aiAttempts, 1);
+		api.closeDialog();
+		await abortedHostGen;
+		assert.equal(signals[0]?.aborted, true);
+		assert.equal(aiAttempts, 1, 'aborted host request must not retry with personal AI');
+		assert.equal(connectionRefreshCalls, 0, 'aborted host request must not refresh connections');
+		assert.equal(api.modal, '');
+		assert.equal(api.prompt, 'Smoky mushroom risotto');
+		assert.equal(api.error, '');
+
+		// 2. Non-aborted host_ai_unavailable refreshes connections and falls back to personal AI (#100/#127).
+		const observedPayloads: Array<Record<string, unknown>> = [];
+		setFetch(((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				observedPayloads.push(body);
+				if (observedPayloads.length === 1) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								error: 'Host AI is unavailable.',
+								code: 'host_ai_unavailable'
+							}),
+							{ status: 503, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				return Promise.resolve(Response.json({ recipes: [] }));
+			}
+			if (url === '/api/connections/chatgpt') {
+				connectionRefreshCalls += 1;
+				return Promise.resolve(
+					Response.json({ configured: true, mode: 'local', host: null, accounts: [] })
+				);
+			}
+			return Promise.resolve(Response.json({ ok: true, providers: [] }));
+		}) as typeof fetch);
+
+		api.modal = 'generate';
+		await api.generate();
+		assert.equal(connectionRefreshCalls, 1);
+		assert.equal(observedPayloads.length, 2);
+		assert.equal(observedPayloads[0]?.usePersonalAI, false);
+		assert.equal(observedPayloads[1]?.usePersonalAI, true);
+		assert.equal(observedPayloads[1]?.apiKey, 'sk-personal-fallback');
+		assert.equal(api.prompt, '');
+
+		// 3. Dismissing search via closeDialog() or openImport() aborts search silently and preserves searchQuery.
+		const searchSignals: AbortSignal[] = [];
+		setFetch(((input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input) === '/api/ai') {
+				const sig = init?.signal!;
+				searchSignals.push(sig);
+				return new Promise<Response>((_resolve, reject) => {
+					sig.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+						once: true
+					});
+				});
+			}
+			return Promise.resolve(Response.json({ ok: true, providers: [] }));
+		}) as typeof fetch);
+
+		api.modal = 'search';
+		api.searchQuery = 'roasted cauliflower shawarma';
+		const dismissedSearch1 = api.internetSearch();
+		await Promise.resolve();
+		api.closeDialog();
+		await dismissedSearch1;
+		assert.equal(searchSignals[0]?.aborted, true);
+		assert.equal(api.searchBusy, false);
+		assert.equal(api.searchQuery, 'roasted cauliflower shawarma');
+		assert.equal(api.error, '');
+
+		api.modal = 'search';
+		const dismissedSearch2 = api.internetSearch();
+		await Promise.resolve();
+		api.openImport();
+		await dismissedSearch2;
+		assert.equal(searchSignals[1]?.aborted, true);
+		assert.equal(api.searchBusy, false);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.searchQuery, 'roasted cauliflower shawarma');
+
+		// 4. confirmDeleteRecipe() aborts active nutrition refresh for that recipe, and flat macro responses also apply cleanly (#222 parity).
+		const savedRecipe: Recipe = {
+			...JSON.parse(JSON.stringify(api.kitchen.recipes[0]!)),
+			id: 'deletable-soup',
+			saved: true,
+			nutritionStale: true
+		};
+		const secondRecipe: Recipe = {
+			...JSON.parse(JSON.stringify(api.kitchen.recipes[1]!)),
+			id: 'flat-macro-salad',
+			saved: true,
+			nutritionStale: true
+		};
+		api.kitchen.recipes = [savedRecipe, secondRecipe];
+
+		let resolveFlatNutrition!: (res: Response) => void;
+		const nutSignals: AbortSignal[] = [];
+		setFetch(((input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input) === '/api/ai') {
+				const sig = init?.signal!;
+				nutSignals.push(sig);
+				return new Promise<Response>((resolve, reject) => {
+					resolveFlatNutrition = resolve;
+					sig.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+						once: true
+					});
+				});
+			}
+			return Promise.resolve(Response.json({ ok: true, providers: [] }));
+		}) as typeof fetch);
+
+		api.modal = '';
+		api.selected = savedRecipe;
+		const deletedNutRun = api.refreshNutrition();
+		await Promise.resolve();
+		assert.equal(api.nutritionBusy, true);
+		api.askDeleteRecipe(savedRecipe);
+		api.confirmDeleteRecipe();
+		await deletedNutRun;
+		assert.equal(nutSignals[0]?.aborted, true);
+		assert.equal(api.nutritionBusy, false);
+
+		api.selected = secondRecipe;
+		const flatNutRun = api.refreshNutrition();
+		await Promise.resolve();
+		resolveFlatNutrition(
+			Response.json({
+				calories: 340,
+				fat: 12,
+				saturatedFat: 2,
+				sodium: 310,
+				carbs: 40,
+				fiber: 8,
+				sugar: 5,
+				protein: 17
+			})
+		);
+		await flatNutRun;
+		assert.equal(api.selected?.nutrition.calories, 340);
+		assert.equal(api.selected?.nutritionStale, false);
+	} finally {
+		harness.dispose();
+	}
 });
 
 test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp and 6-decimal inline edits', async () => {

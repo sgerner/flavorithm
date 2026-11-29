@@ -373,25 +373,29 @@
 		}
 	});
 	function cancelScan(silent = false) {
-		const wasBusy = aiWorkflows.cancel('scan');
-		if (!wasBusy && !stagedScanFile) return;
+		const wasBusy = scanBusy;
+		const hadPending = aiWorkflows.cancel('scan');
+		if (!hadPending && !stagedScanFile) return;
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
 	}
 	function cancelGenerate() {
+		const wasBusy = generateBusy;
 		if (!aiWorkflows.cancel('generate')) return;
 		error = '';
-		notify('Recipe generation cancelled.');
+		if (wasBusy) notify('Recipe generation cancelled.');
 	}
 	function cancelNutrition() {
+		const wasBusy = nutritionBusy;
 		if (!aiWorkflows.cancel('nutrition')) return;
-		notify('Nutrition refresh cancelled.');
+		if (wasBusy) notify('Nutrition refresh cancelled.');
 	}
 	function cancelSearch() {
+		const wasBusy = searchBusy;
 		if (!aiWorkflows.cancel('search')) return;
 		error = '';
-		notify('Recipe search cancelled.');
+		if (wasBusy) notify('Recipe search cancelled.');
 	}
 	let mobileNav = $state(false);
 	let mobileCalendar = $state(
@@ -2350,7 +2354,9 @@
 						(catalog.reason as Error)?.message || 'The provider catalog could not be loaded.';
 				}
 				if (account.status === 'fulfilled')
-					accountModels = account.value?.providers[0]?.models || [];
+					accountModels = Array.isArray(account.value?.providers?.[0]?.models)
+						? account.value.providers[0].models
+						: [];
 				else {
 					accountModels = [];
 					const code = (account.reason as { code?: string })?.code;
@@ -2953,10 +2959,12 @@
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
+			if (signal?.aborted) throw err;
 			const status = (err as { status?: number })?.status;
 			const code = (err as { code?: string })?.code;
 			if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
 				await refreshConnections().catch(() => {});
+				if (signal?.aborted) throw err;
 				if (!chatGPT.host) {
 					if (hasPersonalAIReady()) {
 						return await request('/api/ai', buildPayload(false), 'POST', signal);
@@ -3172,6 +3180,8 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (generateBusy) return;
+		const startedInGenerateModal = modal === 'generate';
 		const currentPrompt = prompt;
 		const { effectivePrompt, usedPantryPrompt } = resolveGenerationPrompt({
 			prompt: currentPrompt,
@@ -3182,13 +3192,19 @@
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
 			: undefined;
 		const initialOwner = formatKitchenOwner(user);
+		const reserved = aiWorkflows.reserve('generate', initialOwner);
 		if (!(await needAI())) {
-			if (formatKitchenOwner(user) !== initialOwner) return;
+			if (!aiWorkflows.isReserved('generate', reserved, formatKitchenOwner(user))) return;
+			aiWorkflows.cancel('generate');
 			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
 			return;
 		}
-		if (formatKitchenOwner(user) !== initialOwner) return;
-		const run = aiWorkflows.begin('generate', formatKitchenOwner(user));
+		if (startedInGenerateModal && modal !== 'generate') {
+			aiWorkflows.cancel('generate');
+			return;
+		}
+		const run = aiWorkflows.begin('generate', formatKitchenOwner(user), reserved);
+		if (!run) return;
 		error = '';
 		try {
 			const result = await ai('generate', { prompt: effectivePrompt }, run.signal);
@@ -3197,6 +3213,8 @@
 			if (usedPantryPrompt) {
 				pantryPrompt = '';
 				pantryGenerationMode = false;
+			} else {
+				prompt = '';
 			}
 			modal = '';
 			page = 'discover';
@@ -3208,7 +3226,7 @@
 			error = (e as Error).message;
 			notify(error);
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (modal === 'generate') focusFirstInvalid(dialogFormEl);
 		} finally {
 			run.finish();
 		}
@@ -3250,8 +3268,10 @@
 		const startedInPantryModal = modal === 'pantry';
 		stagedScanFile = file;
 		const initialOwner = formatKitchenOwner(user);
+		const reserved = aiWorkflows.reserve('scan', initialOwner);
 		if (!(await needAI())) {
-			if (formatKitchenOwner(user) !== initialOwner) return;
+			if (!aiWorkflows.isReserved('scan', reserved, formatKitchenOwner(user))) return;
+			aiWorkflows.cancel('scan');
 			if (
 				!recordAIContinuation({
 					kind: 'scan',
@@ -3262,11 +3282,18 @@
 			}
 			return;
 		}
-		if (formatKitchenOwner(user) !== initialOwner) return;
+		if (!aiWorkflows.isReserved('scan', reserved, formatKitchenOwner(user))) return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (formatKitchenOwner(user) !== initialOwner || scanBusy || voiceBusy) return;
+			if (
+				!aiWorkflows.isReserved('scan', reserved, formatKitchenOwner(user)) ||
+				scanBusy ||
+				voiceBusy
+			) {
+				return;
+			}
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
+				aiWorkflows.cancel('scan');
 				await openSettings(true);
 				recordAIContinuation({
 					kind: 'scan',
@@ -3278,7 +3305,8 @@
 				return;
 			}
 		}
-		const run = aiWorkflows.begin('scan', formatKitchenOwner(user));
+		const run = aiWorkflows.begin('scan', formatKitchenOwner(user), reserved);
+		if (!run) return;
 		try {
 			const image = await prepareAIPhoto(file, { signal: run.signal });
 			const result = await ai('vision', { image }, run.signal);
@@ -3640,6 +3668,8 @@
 		);
 	}
 	function openNewRecipe() {
+		if (modal === 'generate') aiWorkflows.cancel('generate');
+		if (modal === 'search') aiWorkflows.cancel('search');
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -3770,6 +3800,7 @@
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
+		if (nutritionRecipeId === recipe.id) aiWorkflows.cancel('nutrition');
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
@@ -4368,15 +4399,17 @@
 		}
 	}
 	async function refreshNutrition() {
-		if (!selected) return;
+		if (!selected || (nutritionBusy && nutritionRecipeId === selected.id)) return;
 		const recipeSnapshot = $state.snapshot(selected) as Recipe;
 		const targetId = recipeSnapshot.id;
 		const targetServings = selectedMealServings;
 		const baseline = createDraftBaseline(recipeSnapshot);
 		selectedDetailTab = 'nutrition';
 		const initialOwner = formatKitchenOwner(user);
+		const reserved = aiWorkflows.reserve('nutrition', initialOwner);
 		if (!(await needAI())) {
-			if (formatKitchenOwner(user) !== initialOwner) return;
+			if (!aiWorkflows.isReserved('nutrition', reserved, formatKitchenOwner(user))) return;
+			aiWorkflows.cancel('nutrition');
 			recordAIContinuation({
 				kind: 'nutrition',
 				recipeId: targetId,
@@ -4384,8 +4417,8 @@
 			});
 			return;
 		}
-		if (formatKitchenOwner(user) !== initialOwner) return;
-		const run = aiWorkflows.begin('nutrition', formatKitchenOwner(user));
+		const run = aiWorkflows.begin('nutrition', formatKitchenOwner(user), reserved);
+		if (!run) return;
 		nutritionRecipeId = targetId;
 		try {
 			const result = await ai('nutrition', { recipe: recipeSnapshot }, run.signal);
@@ -4397,7 +4430,7 @@
 				baseline,
 				expectedOwner: run.owner,
 				currentOwner: formatKitchenOwner(user),
-				nutrition: result?.nutrition
+				nutrition: result
 			});
 			if (outcome.status === 'invalid-nutrition') {
 				throw new Error('The AI provider returned invalid nutrition values.');
@@ -4415,6 +4448,8 @@
 		}
 	}
 	function closeDialog() {
+		if (modal === 'generate') aiWorkflows.cancel('generate');
+		if (modal === 'search') aiWorkflows.cancel('search');
 		if (
 			modal === 'settings' &&
 			(connectionActive ||
@@ -4466,6 +4501,8 @@
 		error = '';
 	}
 	function openImport(text?: string) {
+		if (modal === 'generate') aiWorkflows.cancel('generate');
+		if (modal === 'search') aiWorkflows.cancel('search');
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
 		if (text !== undefined) {
@@ -4961,6 +4998,7 @@
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (searchBusy) return;
 		if (!capabilities.recipeSearch) {
 			error = 'Web recipe search is not configured for this kitchen.';
 			await tick();
@@ -4971,18 +5009,29 @@
 			openAuthentication();
 			return;
 		}
+		const startedInSearchModal = modal === 'search';
 		const run = aiWorkflows.begin('search', formatKitchenOwner(user));
 		error = '';
 		try {
 			const queryText = (searchQuery.trim() || 'seasonal weeknight recipes').slice(0, 2000);
 			const result = await ai('search', { prompt: queryText }, run.signal);
-			if (!run.isCurrent(formatKitchenOwner(user))) return;
+			if (
+				!run.isCurrent(formatKitchenOwner(user)) ||
+				(startedInSearchModal && modal !== 'search')
+			) {
+				return;
+			}
 			searchResults = Array.isArray(result?.results) ? result.results : [];
 		} catch (e) {
-			if (!run.isCurrent(formatKitchenOwner(user))) return;
+			if (
+				!run.isCurrent(formatKitchenOwner(user)) ||
+				(startedInSearchModal && modal !== 'search')
+			) {
+				return;
+			}
 			error = (e as Error).message;
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (modal === 'search') focusFirstInvalid(dialogFormEl);
 		} finally {
 			run.finish();
 		}
@@ -6603,8 +6652,10 @@
 								{error}
 							</p>{/if}
 						<div class="ai-form-actions">
-							{#if generateBusy}<button type="button" class="secondary" onclick={cancelGenerate}
-									>Cancel</button
+							{#if generateBusy}<button
+									type="button"
+									class="secondary cancel-workflow-button"
+									onclick={cancelGenerate}>Cancel</button
 								>{/if}<button
 								type="submit"
 								class="primary full"
@@ -7445,8 +7496,10 @@
 							{/snippet}
 						</FormField>
 						<div class="ai-form-actions">
-							{#if searchBusy}<button type="button" class="secondary" onclick={cancelSearch}
-									>Cancel</button
+							{#if searchBusy}<button
+									type="button"
+									class="secondary cancel-workflow-button"
+									onclick={cancelSearch}>Cancel</button
 								>{/if}<button
 								type="submit"
 								class="primary full"
@@ -8226,10 +8279,12 @@
 		margin-top: 14px;
 	}
 	.ai-form-actions .secondary {
+		min-width: 44px;
 		min-height: 44px;
 	}
 	.ai-form-actions .primary {
 		flex: 1 1 200px;
+		min-height: 44px;
 		margin-top: 0;
 	}
 	@media (forced-colors: active) {
