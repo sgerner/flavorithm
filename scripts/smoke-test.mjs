@@ -1,50 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { setTimeout as pause } from 'node:timers/promises';
 import { createInitialState } from '../src/lib/data.ts';
+import { waitForExternalServer, withSmokeServer } from './smoke-server.mjs';
 
 const composeYaml = readFileSync(new URL('../compose.yml', import.meta.url), 'utf8');
 const healthcheckMatch = composeYaml.match(/fetch\('([^']+)'\)/);
 assert.equal(healthcheckMatch?.[1], 'http://127.0.0.1:3000/api/auth');
 
-// Exercise the built server against a disposable in-memory database or an external URL.
-const externalUrl = process.env.FLAVORITHM_SMOKE_URL?.trim();
-const baseUrl = externalUrl ? new URL(externalUrl).origin : 'http://127.0.0.1:5187';
-const origin = process.env.ORIGIN ? new URL(process.env.ORIGIN).origin : baseUrl;
-const server = externalUrl
-	? null
-	: spawn(process.execPath, ['server.mjs'], {
-			env: {
-				...process.env,
-				HOST: '127.0.0.1',
-				PORT: '5187',
-				ORIGIN: origin,
-				FLAVORITHM_DB_PATH: ':memory:',
-				FLAVORITHM_AUTH_MODE: 'local',
-				// Keep this smoke entirely offline; device endpoints are exercised with signed mocks.
-				FLAVORITHM_CHATGPT_AUTH_FLOW: 'local',
-				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: ''
-			},
-			stdio: ['ignore', 'pipe', 'pipe']
-		});
-let serverOutput = '';
-if (server) {
-	server.stdout.on('data', (chunk) => (serverOutput += chunk));
-	server.stderr.on('data', (chunk) => (serverOutput += chunk));
-}
 const password = 'Only a disposable test password 123!';
-try {
-	for (let i = 0; i < 150; i++) {
-		if (server && server.exitCode !== null) throw new Error(`Test server stopped: ${serverOutput}`);
-		try {
-			const response = await fetch(baseUrl);
-			if (response.ok) break;
-		} catch {}
-		if (i === 149) throw new Error('Test server did not start');
-		await pause(100);
-	}
+
+/**
+ * @param {{ baseUrl: string; origin: string; external: boolean }} context
+ */
+async function runSmokeSuite({ baseUrl, origin, external }) {
 	const home = await fetch(baseUrl);
 	assert.match(await home.text(), /Flavorithm/);
 	assert.match(home.headers.get('content-security-policy') ?? '', /script-src 'self'/);
@@ -63,47 +31,23 @@ try {
 		logoutUrl: null,
 		capabilities: { emailDelivery: false, recipeSearch: false }
 	});
-	if (!externalUrl) {
-		const brokenOrigin = 'http://127.0.0.1:5189';
-		const brokenServer = spawn(process.execPath, ['server.mjs'], {
-			env: {
-				...process.env,
-				HOST: '127.0.0.1',
-				PORT: '5189',
-				ORIGIN: brokenOrigin,
-				FLAVORITHM_DB_PATH: ':memory:',
-				FLAVORITHM_AUTH_MODE: 'proxy',
-				FLAVORITHM_PROXY_SHARED_SECRET: '',
-				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: ''
+	if (!external) {
+		await withSmokeServer(
+			{
+				env: {
+					FLAVORITHM_DB_PATH: ':memory:',
+					FLAVORITHM_AUTH_MODE: 'proxy',
+					FLAVORITHM_PROXY_SHARED_SECRET: '',
+					RESEND_API_KEY: '',
+					BRAVE_SEARCH_API_KEY: ''
+				}
 			},
-			stdio: ['ignore', 'pipe', 'pipe']
-		});
-		let brokenOutput = '';
-		brokenServer.stdout.on('data', (chunk) => (brokenOutput += chunk));
-		brokenServer.stderr.on('data', (chunk) => (brokenOutput += chunk));
-		try {
-			/** @type {Response | undefined} */
-			let brokenProbe;
-			for (let i = 0; i < 100; i++) {
-				if (brokenServer.exitCode !== null)
-					throw new Error(`Broken-auth test server stopped: ${brokenOutput}`);
-				try {
-					brokenProbe = await fetch(`${brokenOrigin}/api/auth`);
-					break;
-				} catch {}
-				if (i === 99) throw new Error('Broken-auth test server did not start');
-				await pause(100);
+			async ({ baseUrl: brokenOrigin }) => {
+				const brokenProbe = await fetch(`${brokenOrigin}/api/auth`);
+				assert.equal(brokenProbe.status, 503);
+				assert.equal((await fetch(`${brokenOrigin}/manifest.webmanifest`)).status, 200);
 			}
-			assert.ok(brokenProbe);
-			assert.equal(brokenProbe.status, 503);
-			assert.equal((await fetch(`${brokenOrigin}/manifest.webmanifest`)).status, 200);
-		} finally {
-			if (brokenServer.exitCode === null && brokenServer.signalCode === null) {
-				brokenServer.kill('SIGTERM');
-				await new Promise((resolve) => brokenServer.once('exit', resolve));
-			}
-		}
+		);
 	}
 	let anonymous = await fetch(`${baseUrl}/api/state`);
 	assert.equal(anonymous.status, 401);
@@ -154,7 +98,7 @@ try {
 	const connections = await owner('/api/connections/chatgpt');
 	assert.equal(connections.response.status, 200);
 	assert.deepEqual(connections.data.accounts, []);
-	if (connections.data.mode === 'local' || !externalUrl) {
+	if (connections.data.mode === 'local' || !external) {
 		assert.equal(connections.data.mode, 'local');
 		const started = await owner('/api/connections/chatgpt', { action: 'start' });
 		assert.equal(started.response.status, 200);
@@ -280,9 +224,31 @@ try {
 	console.log(
 		'Production HTTP smoke test passed: auth, sessions, shared state, private ratings, ETags, CSRF, export, deletion, PWA assets, OAuth start/denial, account isolation, and security headers.'
 	);
-} finally {
-	if (server && server.exitCode === null && server.signalCode === null) {
-		server.kill('SIGTERM');
-		await new Promise((resolve) => server.once('exit', resolve));
-	}
+}
+
+// Exercise the built server against a disposable in-memory database or an external URL.
+const externalUrl = process.env.FLAVORITHM_SMOKE_URL?.trim();
+const configuredOrigin = process.env.ORIGIN ? new URL(process.env.ORIGIN).origin : undefined;
+
+if (externalUrl) {
+	const baseUrl = new URL(externalUrl).origin;
+	await waitForExternalServer(baseUrl);
+	await runSmokeSuite({ baseUrl, origin: configuredOrigin ?? baseUrl, external: true });
+} else {
+	await withSmokeServer(
+		{
+			origin: configuredOrigin,
+			env: {
+				FLAVORITHM_DB_PATH: ':memory:',
+				FLAVORITHM_AUTH_MODE: 'local',
+				// Keep this smoke entirely offline; device endpoints are exercised with signed mocks.
+				FLAVORITHM_CHATGPT_AUTH_FLOW: 'local',
+				RESEND_API_KEY: '',
+				BRAVE_SEARCH_API_KEY: ''
+			}
+		},
+		async ({ baseUrl, origin }) => {
+			await runSmokeSuite({ baseUrl, origin, external: false });
+		}
+	);
 }

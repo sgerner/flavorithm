@@ -16,13 +16,13 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 2. `npm run check` — sync SvelteKit types, run `svelte-check`, and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types.
 3. `npm test` — run unit and integration tests.
 4. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`).
-5. `npm run test:smoke` — start `server.mjs` against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test production HTTP routes (requires `npm run build` first when starting locally because `server.mjs` imports `./build/handler.js`).
-6. `npm run test:sso` — start `server.mjs` (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test SSO and trusted-proxy authentication (requires `npm run build` first when starting locally).
+5. `npm run test:smoke` — verify `./build/handler.js` exists and is fresh, bind `server.mjs` on ephemeral `127.0.0.1` loopback ports against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`, skipping local `build/` checks), and smoke-test production HTTP routes.
+6. `npm run test:sso` — verify `./build/handler.js` exists and is fresh, bind `server.mjs` on an ephemeral `127.0.0.1` loopback port (or target a running container via `FLAVORITHM_SMOKE_URL`, skipping local `build/` checks), and smoke-test SSO and trusted-proxy authentication.
 7. `docker build --tag flavorithm:ci .` — verify the production container image build (requires a running Docker daemon); CI also runs `npm run readiness` and runs `npm run test:smoke` and `npm run test:sso` against hardened `flavorithm:ci` containers via `FLAVORITHM_SMOKE_URL`.
 8. `npm audit --omit=dev --audit-level=high` — audit production dependencies for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; CI runs this after `npm ci --ignore-scripts`).
 
 ### Notes and edge cases
 
-- Rebuild after edits: editing source files after `npm run build` leaves stale output in `build/`, so re-run `npm run build` before re-running `npm run test:smoke` or `npm run test:sso`.
+- Rebuild after edits: editing build inputs (`src/`, `static/`, `package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig.json`, or `tsconfig.service-worker.json`) after `npm run build` leaves stale output in `build/`; local `npm run test:smoke` and `npm run test:sso` runs fail fast when `./build/handler.js` is missing or stale, so re-run `npm run build` first.
 - Docker availability: environments without a running Docker daemon cannot run `docker build --tag flavorithm:ci .`.
 - Network availability: offline environments cannot reach the npm registry during `npm audit --omit=dev --audit-level=high`.
