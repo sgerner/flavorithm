@@ -397,6 +397,17 @@ export function createNewUserState(): AppState {
 	};
 }
 
+/** An unhydrated signed-in session starts empty without starter recipes until a baseline is confirmed. */
+export function createUnhydratedState(): AppState {
+	return {
+		pantry: [],
+		recipes: [],
+		meals: [],
+		shopping: [],
+		preferences: structuredClone(defaultPreferences)
+	};
+}
+
 function dateAtWeekday(day: number): string {
 	const today = new Date();
 	const mondayOffset = (today.getDay() + 6) % 7;

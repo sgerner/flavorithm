@@ -805,10 +805,10 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		authMode: 'register',
 		getKitchen: () => liveKitchen,
 		authenticateRequest: async () => ({ user: registeredUser }),
-		onAuthenticated: (nextUser, initialKitchen) => {
+		onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 			liveKitchen = initialKitchen;
 			activeUser = nextUser;
-			sync.prepare(nextUser);
+			sync.prepare(nextUser, newAccountBaseline ? { newAccountBaseline } : undefined);
 		},
 		stageGuestKitchen: (cleanedGuest) => {
 			liveKitchen = cleanedGuest;
@@ -918,4 +918,123 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		loginAdopted?.pantry.map((item) => item.id),
 		['acct-salt']
 	);
+});
+
+test('bundled hydration, auth, and household transition workflows avoid redundant /api/state and /api/auth round-trips', async () => {
+	// 1. runSignedInHydration uses bundledState when provided and skips fetchState while running fetchConnections concurrently.
+	const bundledKitchen = createNewUserState();
+	bundledKitchen.pantry.push({
+		id: 'bundled-lentils',
+		name: 'red lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	let fetchStateCalls = 0;
+	let adoptedFromBundle: AppState | null = null;
+	let connectionsLoaded = false;
+
+	await runSignedInHydration<{ state: AppState | null }, { configured: boolean }>({
+		returnFromChatGPT: false,
+		bundledState: { state: bundledKitchen },
+		fetchState: async () => {
+			fetchStateCalls += 1;
+			throw new Error('fetchState should not run when bundledState is present');
+		},
+		fetchConnections: async () => ({ configured: true }),
+		adoptState: ({ state }) => {
+			adoptedFromBundle = state;
+		},
+		openSettings: async () => {},
+		onConnections: (res) => {
+			connectionsLoaded = res.configured;
+		},
+		onConnectionsError: () => {}
+	});
+	assert.equal(fetchStateCalls, 0);
+	assert.deepEqual(adoptedFromBundle, bundledKitchen);
+	assert.equal(connectionsLoaded, true);
+
+	// 2. Bundled login adopts { user, state, etag } directly and failed login seeds empty unhydrated state without starter recipes.
+	const loginUser: User = {
+		id: 'bundled-login-user',
+		householdId: 'bundled-login-home',
+		name: 'Ada Lovelace',
+		email: 'ada@example.test'
+	};
+	let loginFetchCalls = 0;
+	let adoptedLoginEtag: string | null | undefined;
+	let seededInitialKitchen = null as AppState | null;
+	const bundledLoginOutcome = await runLocalAuthenticateWorkflow({
+		authMode: 'login',
+		getKitchen: () => createInitialState(),
+		authenticateRequest: async () => ({
+			user: loginUser,
+			state: bundledKitchen,
+			etag: 'etag-bundled-login'
+		}),
+		onAuthenticated: (_u, initialKitchen) => {
+			seededInitialKitchen = initialKitchen;
+		},
+		stageGuestKitchen: () => {},
+		hasSyncError: () => false,
+		clearGuestStorage: () => {},
+		fetchState: async () => {
+			loginFetchCalls += 1;
+			return { state: null };
+		},
+		createState: async (state) => ({ state }),
+		adoptKitchen: (_state, etag) => {
+			adoptedLoginEtag = etag;
+		},
+		hasPendingSnapshot: () => false,
+		syncKitchen: async () => {},
+		isOnline: () => true,
+		retrySync: async () => {},
+		failStateLoad: () => {}
+	});
+	assert.equal(bundledLoginOutcome.stateLoaded, true);
+	assert.equal(loginFetchCalls, 0);
+	assert.equal(adoptedLoginEtag, 'etag-bundled-login');
+	assert.equal(seededInitialKitchen?.recipes.length, 0);
+
+	// 3. Bundled household transition runs onMutated purge before adopting bundled { user, state, etag } with zero follow-up requests.
+	const events: string[] = [];
+	const transitionedUser: User = {
+		id: 'member-1',
+		householdId: 'new-shared-home',
+		name: 'Member One',
+		email: 'member@example.test'
+	};
+	await runHouseholdTransition({
+		mutateHousehold: async () => ({
+			user: transitionedUser,
+			state: bundledKitchen,
+			etag: 'etag-household-v1',
+			members: [{ id: 'member-1' }],
+			invites: [],
+			canManage: false
+		}),
+		onMutated: () => {
+			events.push('purged');
+		},
+		adoptBundledTransition: ({ user, etag }) => {
+			events.push(`adopted:${user.householdId}:${etag}`);
+		},
+		refreshAuth: async () => {
+			events.push('refreshAuth');
+			return { stateLoaded: false };
+		},
+		fetchState: async () => {
+			events.push('fetchState');
+			return { state: bundledKitchen };
+		},
+		adoptState: () => {
+			events.push('adoptFallback');
+		},
+		applyRoster: () => {
+			events.push('roster');
+		}
+	});
+	assert.deepEqual(events, ['purged', 'roster', 'adopted:new-shared-home:etag-household-v1']);
 });

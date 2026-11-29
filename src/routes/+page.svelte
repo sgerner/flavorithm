@@ -92,7 +92,12 @@
 		RefreshCw
 	} from '@lucide/svelte';
 	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
-	import { createInitialState, createNewUserState, defaultPreferences } from '#lib/data.ts';
+	import {
+		createInitialState,
+		createNewUserState,
+		createUnhydratedState,
+		defaultPreferences
+	} from '#lib/data.ts';
 	import {
 		SCAN_PHOTO_ACCEPT,
 		applyGenerateGuestFilters,
@@ -208,7 +213,7 @@
 		sanitizeKitchenState
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
-	import { createKitchenSync } from '#lib/client-sync.ts';
+	import { createKitchenSync, purgeHouseholdStorage } from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import RecipeImport, {
 		emptyImportSession,
@@ -240,12 +245,26 @@
 	let providerLogoutUrl = $derived(authMetadataLoaded ? runtimeLogoutUrl : data.logoutUrl);
 	let online = $state(true);
 	let syncReady = $state(false);
+	let syncEditable = $state(false);
+	let syncHasConfirmedBaseline = $state(false);
 	let pendingSync = $state(false);
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
-	let kitchenSync: ReturnType<typeof createKitchenSync> | undefined;
+	let kitchenSync = $state<ReturnType<typeof createKitchenSync> | undefined>(undefined);
+	let unhydratedReadOnly = $derived(Boolean(user && kitchenSync) && !syncEditable);
+	function guardKitchenMutation(): boolean {
+		if (!unhydratedReadOnly) return true;
+		notify('Your kitchen has not finished loading. Retry sync before making changes.');
+		return false;
+	}
+	function purgeFormerHousehold(previous: Pick<User, 'id' | 'householdId'> | null | undefined) {
+		if (!previous) return;
+		kitchenSync?.purgeHousehold(previous);
+		const store = safeBrowserStorage('localStorage');
+		if (store) purgeHouseholdStorage(store, previous);
+	}
 	const PANTRY_FILTER = 'From my pantry';
 	let page = $state('discover');
 	let filter = $state(DEFAULT_RECIPE_FILTER);
@@ -408,6 +427,7 @@
 		'American'
 	];
 	function openOnboarding() {
+		if (!guardKitchenMutation()) return;
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -497,11 +517,16 @@
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
 	function dismissOnboarding() {
+		if (unhydratedReadOnly) {
+			completePostSetupSurface();
+			return;
+		}
 		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
 		completePostSetupSurface();
 	}
 	function finishOnboarding(event: SubmitEvent) {
 		event.preventDefault();
+		if (!guardKitchenMutation()) return;
 		Object.assign(kitchen.preferences, {
 			maxTime: quizTime,
 			complexity: quizComplexity,
@@ -724,10 +749,11 @@
 	let showStarter = $state(true);
 	let imageInput: HTMLInputElement;
 	let deferredInstall = $state<any>(null);
-	async function refreshAuth() {
-		const data = await request('/api/auth');
+	async function refreshAuth(options?: { hydrate?: boolean }) {
+		const hydrate = Boolean(options?.hydrate);
+		const data = await request(hydrate ? '/api/auth?hydrate=1' : '/api/auth');
 		const previousMode = installationAuthMode;
-		const previousUser = user;
+		const previousUser = user ? ($state.snapshot(user) as User) : null;
 		updateAuthMetadata(data);
 		capabilities = {
 			emailDelivery: Boolean(data.capabilities?.emailDelivery),
@@ -747,7 +773,16 @@
 		if (modeChanged && managedAuth) clearManagedIdentity();
 		if (changedIdentity) {
 			cancelScan(true);
-			kitchenSync?.clearContext();
+			if (
+				previousUser &&
+				nextUser &&
+				previousUser.id === nextUser.id &&
+				previousUser.householdId !== nextUser.householdId
+			) {
+				purgeFormerHousehold(previousUser);
+			} else {
+				kitchenSync?.clearContext();
+			}
 			clearVoiceSession();
 			pantryInput = '';
 			importSession = emptyImportSession();
@@ -756,8 +791,8 @@
 			clearAIConnectionState();
 			clearHouseholdViewState();
 			resetPantryFilters();
-			stateEtag = null;
-			if (nextUser) kitchen = createNewUserState();
+			if (!hydrate || !data.state) stateEtag = null;
+			if (nextUser) kitchen = createUnhydratedState();
 		}
 		user = nextUser;
 		if (managedAuth && !user) {
@@ -771,10 +806,13 @@
 				showStarter = false;
 				kitchenSync?.prepare(snapshotUser);
 				kitchenLoaded = true;
-				saveLastAccount(snapshotUser);
+				if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 				try {
-					const latest = await request('/api/state');
-					adoptKitchen(latest.state || createNewUserState());
+					const latest =
+						hydrate && 'state' in data && data.state
+							? { state: data.state, etag: data.etag ?? stateEtag }
+							: await request('/api/state');
+					adoptKitchen(latest.state || createNewUserState(), latest.etag);
 					kitchenLoaded = true;
 					stateLoaded = true;
 					if (online && kitchenSync?.snapshot()) await retrySync();
@@ -794,10 +832,13 @@
 			showStarter = false;
 			kitchenSync?.prepare(snapshotUser);
 			kitchenLoaded = true;
-			saveLastAccount(snapshotUser);
+			if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 			try {
-				const latest = await request('/api/state');
-				adoptKitchen(latest.state || createNewUserState());
+				const latest =
+					hydrate && 'state' in data && data.state
+						? { state: data.state, etag: data.etag ?? stateEtag }
+						: await request('/api/state');
+				adoptKitchen(latest.state || createNewUserState(), latest.etag);
 				kitchenLoaded = true;
 				stateLoaded = true;
 				if (online && kitchenSync?.snapshot()) await retrySync();
@@ -908,6 +949,7 @@
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (!guardKitchenMutation()) return;
 		pantryDraft = {
 			id: item.id,
 			quantity: item.quantity,
@@ -921,6 +963,10 @@
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
+		if (!guardKitchenMutation()) {
+			pantryDraft = null;
+			return;
+		}
 		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
@@ -972,6 +1018,7 @@
 		}
 	}
 	function removePantryItem(item: AppState['pantry'][number]) {
+		if (!guardKitchenMutation()) return;
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
 	}
@@ -1095,6 +1142,7 @@
 			clearEditingShoppingState();
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (!guardKitchenMutation()) return;
 		if (editingShoppingId && editingShoppingId !== item.id) {
 			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 			if (active) applyShoppingEdit(active);
@@ -1113,6 +1161,10 @@
 			?.focus();
 	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (!guardKitchenMutation()) {
+			clearEditingShoppingState();
+			return;
+		}
 		const id = item.id;
 		applyShoppingEdit(item);
 		clearEditingShoppingState();
@@ -1129,6 +1181,7 @@
 		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
+		if (!guardKitchenMutation()) return;
 		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
@@ -1142,6 +1195,7 @@
 		});
 	}
 	function consumeLeftoverServing(meal: Meal) {
+		if (!guardKitchenMutation()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -1159,6 +1213,7 @@
 		);
 	}
 	function clearMealLeftovers(meal: Meal) {
+		if (!guardKitchenMutation()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -1170,6 +1225,7 @@
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
+		if (!guardKitchenMutation()) return;
 		const removed = structuredClone($state.snapshot(meal));
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
@@ -1230,7 +1286,13 @@
 				...(typeof data?.code === 'string' ? { code: data.code } : {})
 			});
 		}
-		if (url === '/api/state') stateEtag = data.state ? response.headers.get('etag') : null;
+		if (data && typeof data === 'object' && 'state' in data) {
+			stateEtag = data.state
+				? typeof data.etag === 'string' && data.etag
+					? data.etag
+					: response.headers.get('etag')
+				: null;
+		}
 		return data;
 	}
 
@@ -1275,9 +1337,9 @@
 				);
 			}
 		}
-		if (user) kitchenSync?.stage(sanitized);
+		if (user && !unhydratedReadOnly) kitchenSync?.stage(sanitized);
 		clearTimeout(saveTimer);
-		if (user && pendingSync && !syncing && !syncErrors && online)
+		if (user && !unhydratedReadOnly && pendingSync && !syncing && !syncErrors && online)
 			saveTimer = setTimeout(() => {
 				void retrySync();
 			}, 500);
@@ -1303,7 +1365,7 @@
 	}
 	onMount(() => {
 		online = navigator.onLine;
-		kitchenSync = createKitchenSync({
+		const syncController = createKitchenSync({
 			storage: safeBrowserStorage('localStorage') ?? createMemoryStorageFallback(),
 			sessionStorage: safeBrowserStorage('sessionStorage'),
 			getUser: () => user,
@@ -1318,6 +1380,8 @@
 				conflicts = status.conflicts;
 				reviewedEtag = status.reviewedEtag;
 				syncErrors = status.error;
+				syncEditable = status.ready || status.pending || Boolean(syncController.canEdit());
+				syncHasConfirmedBaseline = status.ready || Boolean(syncController.hasConfirmedBaseline());
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -1357,6 +1421,7 @@
 				}
 			})
 		});
+		kitchenSync = syncController;
 		if (managedAuth) {
 			localStorage.removeItem('flavorithm-last-account');
 			clearGuestData(localStorage);
@@ -1397,7 +1462,7 @@
 			pageUrl.searchParams.delete('verify');
 			window.history.replaceState({}, '', `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 		}
-		request('/api/auth')
+		request('/api/auth?hydrate=1')
 			.then(async (data) => {
 				updateAuthMetadata(data);
 				if (managedAuth) {
@@ -1425,21 +1490,28 @@
 					syncing = false;
 				} else {
 					clearHouseholdViewState();
-					kitchen = createNewUserState();
+					kitchen = createUnhydratedState();
 					user = nextUser;
 					showStarter = false;
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
-					saveLastAccount(nextUser);
+					if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(nextUser);
 					const owner = nextUser.id;
 					const attempt = connectionAttempt;
 					try {
 						await runSignedInHydration({
 							returnFromChatGPT,
+							bundledState:
+								'state' in data && data.state
+									? {
+											state: data.state as AppState,
+											etag: (data.etag as string | null) ?? stateEtag
+										}
+									: null,
 							fetchState: () => request('/api/state'),
 							fetchConnections: () => request('/api/connections/chatgpt'),
 							adoptState: (saved) => {
-								adoptKitchen(saved.state || createNewUserState());
+								adoptKitchen(saved.state || createNewUserState(), saved.etag);
 								kitchenLoaded = true;
 								showStarter = false;
 								syncing = false;
@@ -1466,7 +1538,9 @@
 						kitchenSync?.failLoad((stateError as Error).message);
 						if (managedAuth) renewManagedSession(stateError);
 						notify(
-							'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
+							kitchenSync?.canEdit()
+								? 'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
+								: 'Could not load your kitchen. Retry sync before making changes.'
 						);
 					}
 				}
@@ -1488,6 +1562,7 @@
 				}
 			})
 			.catch((error) => {
+				let restoredLocalAccount = false;
 				if (managedAuth) {
 					clearManagedIdentity();
 					renewManagedSession(error);
@@ -1496,12 +1571,18 @@
 						const cached = JSON.parse(localStorage.getItem('flavorithm-last-account') || 'null');
 						if (cached?.id && cached?.householdId) {
 							clearHouseholdViewState();
-							kitchen = createNewUserState();
+							kitchen = createUnhydratedState();
 							user = cached;
 							showStarter = false;
-							kitchenLoaded = true;
-							kitchenSync?.restore(cached);
-							if (online) kitchenSync?.failLoad((error as Error).message);
+							restoredLocalAccount = Boolean(kitchenSync?.restore(cached));
+							kitchenLoaded = restoredLocalAccount;
+							if (online || !restoredLocalAccount) {
+								kitchenSync?.failLoad(
+									online
+										? (error as Error).message
+										: 'Reconnect and retry sync to load your kitchen.'
+								);
+							}
 						}
 					} catch {}
 				}
@@ -1509,7 +1590,9 @@
 				notify(
 					managedAuth
 						? 'Your organization session could not be confirmed. Reconnect to continue.'
-						: 'Working locally. Pending edits will retry when you reconnect.'
+						: user && !restoredLocalAccount
+							? 'Could not load your kitchen. Reconnect and retry sync before making changes.'
+							: 'Working locally. Pending edits will retry when you reconnect.'
 				);
 			})
 			.finally(() => {
@@ -1550,7 +1633,8 @@
 			voiceCapture?.cancel();
 		};
 	});
-	function adoptKitchen(state: AppState) {
+	function adoptKitchen(state: AppState, etagOverride?: string | null) {
+		if (etagOverride !== undefined) stateEtag = etagOverride;
 		const sanitized = sanitizeKitchenState(state);
 		if (user && kitchenSync) {
 			const snapshotUser = $state.snapshot(user);
@@ -1574,7 +1658,7 @@
 		try {
 			await runReconnectWorkflow({
 				hadPreviousUser: Boolean(user),
-				refreshAuth,
+				refreshAuth: () => refreshAuth({ hydrate: !syncReady && !kitchenSync?.snapshot() }),
 				getCurrentUser: () => user,
 				onSignedOut: () => {
 					kitchenSync?.clearContext();
@@ -1622,6 +1706,7 @@
 	}
 
 	function freshKitchen() {
+		if (!guardKitchenMutation()) return;
 		runSampleCleanupWorkflow({
 			commitInlineEdits: () => {
 				commitInlineEdits();
@@ -1660,6 +1745,7 @@
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (voiceBusy || busy) return;
+		if (!guardKitchenMutation()) return;
 		if (validatePantryInput(pantryInput)) {
 			formSubmitted = true;
 			await tick();
@@ -1784,16 +1870,18 @@
 				getKitchen: () => kitchen,
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
-				onAuthenticated: (nextUser, initialKitchen) => {
+				onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 					password = '';
 					showStarter = false;
 					clearHouseholdViewState();
-					stateEtag = null;
+					if (!newAccountBaseline) stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
-					kitchenSync?.prepare(nextUser);
+					kitchenSync?.prepare(nextUser, newAccountBaseline ? { newAccountBaseline } : undefined);
 					kitchenLoaded = true;
-					saveLastAccount(nextUser);
+					if (newAccountBaseline || kitchenSync?.hasConfirmedBaseline()) {
+						saveLastAccount(nextUser);
+					}
 				},
 				stageGuestKitchen: (cleanedGuest) => {
 					kitchen = cleanedGuest;
@@ -1806,7 +1894,7 @@
 				},
 				fetchState: () => request('/api/state'),
 				createState: (state) => request('/api/state', { state }, 'PUT'),
-				adoptKitchen,
+				adoptKitchen: (state, etag) => adoptKitchen(state, etag),
 				hasPendingSnapshot: () => Boolean(kitchenSync?.snapshot()),
 				syncKitchen: async () => {
 					await kitchenSync?.sync();
@@ -1817,7 +1905,7 @@
 					kitchenSync?.failLoad(message);
 				}
 			});
-			if (!isRegister && pendingAIContinuation?.kind === 'generate') {
+			if (!isRegister && stateLoaded && pendingAIContinuation?.kind === 'generate') {
 				applyGenerateGuestFilters(kitchen.preferences, pendingAIContinuation.guestFilters);
 			}
 			syncing = false;
@@ -1845,7 +1933,9 @@
 			notify(
 				syncedCleanly
 					? `Welcome to your kitchen, ${firstName}.`
-					: 'Account ready. Kitchen sync failed—your items are saved on this device.'
+					: guestKitchen
+						? 'Account ready. Kitchen sync failed—your items are saved on this device.'
+						: 'Signed in, but your kitchen could not be loaded. Retry sync before making changes.'
 			);
 		} catch (e) {
 			error = (e as Error).message;
@@ -2043,6 +2133,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
+		if (!guardKitchenMutation()) return;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		connectionAttempt++;
@@ -2627,6 +2718,9 @@
 		return result as ButlerChatResult;
 	}
 	function applyButler(commands: unknown[], expectedSnapshot: string) {
+		if (unhydratedReadOnly) {
+			throw new Error('Your kitchen has not finished loading. Retry sync before applying changes.');
+		}
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
@@ -2748,6 +2842,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!guardKitchenMutation()) return;
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -2780,6 +2875,7 @@
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
 		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!guardKitchenMutation()) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -2993,6 +3089,7 @@
 	}
 	async function startDictation(target: VoiceTarget) {
 		if (voiceBusy) return;
+		if (!guardKitchenMutation()) return;
 		const plan = planVoiceStart({
 			target,
 			modal,
@@ -3161,12 +3258,14 @@
 	}
 
 	function saveRecipe(r: Recipe) {
+		if (!guardKitchenMutation()) return;
 		r.saved = !r.saved;
 		delete r.sampleSaved;
 		kitchen.recipes = [...kitchen.recipes];
 		notify(r.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
+		if (!guardKitchenMutation()) return;
 		const hidden = !recipe.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
 			item.id === recipe.id ? { ...item, hidden } : item
@@ -3179,6 +3278,7 @@
 		);
 	}
 	function openNewRecipe() {
+		if (!guardKitchenMutation()) return;
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -3191,6 +3291,7 @@
 		editingRecipe = createBlankRecipe();
 	}
 	function openRecipeEditor(recipe: Recipe) {
+		if (!guardKitchenMutation()) return;
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
 		selected = null;
@@ -3199,6 +3300,7 @@
 		editingRecipe = draft;
 	}
 	function saveEditedRecipe(updated: Recipe) {
+		if (!guardKitchenMutation()) return;
 		if (editingRecipeMode === 'create') {
 			const saved = finalizeManualRecipe(updated);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
@@ -3238,6 +3340,7 @@
 		);
 	}
 	function askDeleteRecipe(recipe: Recipe) {
+		if (!guardKitchenMutation()) return;
 		if (!recipe.saved) return;
 		recipeToDelete = recipe;
 		selected = null;
@@ -3306,6 +3409,7 @@
 		leftoverServings = 0;
 	}
 	function confirmDeleteRecipe() {
+		if (!guardKitchenMutation()) return;
 		const recipe = recipeToDelete;
 		if (!recipe) return;
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
@@ -3331,6 +3435,7 @@
 		}
 	}
 	function addShoppingQuickItem() {
+		if (!guardKitchenMutation()) return;
 		const raw = shoppingText.trim();
 		if (!raw) return;
 		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
@@ -3359,6 +3464,7 @@
 		}
 	}
 	function movePurchasedToPantry() {
+		if (!guardKitchenMutation()) return;
 		commitInlineEdits();
 		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
@@ -3429,6 +3535,7 @@
 		);
 	}
 	function shoppingFor(items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) {
+		if (!guardKitchenMutation()) return;
 		if (meals?.some((meal) => !Number.isFinite(meal.servings) || meal.servings <= 0)) {
 			notify('Enter a valid serving count before making a shopping list.');
 			return;
@@ -3448,6 +3555,7 @@
 		);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
+		if (!guardKitchenMutation()) return;
 		resetMealDialogState();
 		selected = null;
 		selectedMealServings = undefined;
@@ -3463,6 +3571,7 @@
 		modal = 'pickRecipe';
 	}
 	function choosePickedRecipe(recipe: Recipe) {
+		if (!guardKitchenMutation()) return;
 		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
@@ -3500,6 +3609,7 @@
 		planRecipe(recipe, recipe.servings);
 	}
 	function planRecipe(r: Recipe, servings = r.servings) {
+		if (!guardKitchenMutation()) return;
 		resetMealDialogState();
 		plannedServings = servings;
 		selected = r;
@@ -3509,6 +3619,7 @@
 		modal = 'plan';
 	}
 	function editPlannedMeal(meal: Meal) {
+		if (!guardKitchenMutation()) return;
 		if (meal.completedAt) return;
 		resetMealDialogState();
 		editingMealId = meal.id;
@@ -3520,6 +3631,7 @@
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!guardKitchenMutation()) return;
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
 		if (!meal || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
 		if (
@@ -3548,6 +3660,7 @@
 		notify('Meal plan updated.');
 	}
 	function openCookDialog(meal: Meal) {
+		if (!guardKitchenMutation()) return;
 		if (meal.completedAt) return;
 		resetMealDialogState();
 		cookingMealId = meal.id;
@@ -3558,6 +3671,7 @@
 	}
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!guardKitchenMutation()) return;
 		const meal = kitchen.meals.find((item) => item.id === cookingMealId);
 		if (!meal) return;
 		if (
@@ -3586,6 +3700,7 @@
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
+		if (!guardKitchenMutation()) return;
 		commitInlineEdits();
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
@@ -3663,6 +3778,7 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!guardKitchenMutation()) return;
 		if (!selected || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
 		if (
 			validateMealDate(mealDate) ||
@@ -3839,6 +3955,7 @@
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
+			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
 			await runHouseholdTransition({
 				mutateHousehold: () =>
 					request('/api/household', {
@@ -3848,17 +3965,23 @@
 					}),
 				onMutated: () => {
 					joinedHousehold = true;
+					purgeFormerHousehold(previousHousehold);
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
+					kitchen = createUnhydratedState();
 					joinCode = '';
 					inviteCode = '';
 					currentInviteId = '';
 				},
-				refreshAuth,
+				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					user = nextUser;
+					showStarter = false;
+					kitchenLoaded = true;
+					adoptKitchen(state, etag);
+				},
+				refreshAuth: () => refreshAuth({ hydrate: true }),
 				fetchState: () => request('/api/state'),
 				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
 				applyRoster: applyHouseholdRoster
@@ -3887,6 +4010,7 @@
 	}
 	async function refreshNutrition() {
 		if (!selected) return;
+		if (!guardKitchenMutation()) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		selectedDetailTab = 'nutrition';
@@ -3962,6 +4086,7 @@
 		error = '';
 	}
 	function openImport(text?: string) {
+		if (!guardKitchenMutation()) return;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
 		if (text !== undefined) {
@@ -3973,6 +4098,7 @@
 		modal = 'import';
 	}
 	function importRecipe(url: string) {
+		if (!guardKitchenMutation()) return;
 		if (voiceTarget === 'import') clearVoiceSession();
 		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
 		importSession = session;
@@ -4049,6 +4175,7 @@
 		return ai('capture', input, signal);
 	}
 	function saveImportedRecipe(recipe: Recipe) {
+		if (!guardKitchenMutation()) return;
 		const previousPage = page;
 		const previousQuery = query;
 		const previousFilter = filter;
@@ -4105,7 +4232,7 @@
 			commitInlineEdits();
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
-			if (ready && currentUser && (!managedAuth || kitchenLoaded)) {
+			if (ready && currentUser && !unhydratedReadOnly && (!managedAuth || kitchenLoaded)) {
 				kitchenSync?.stage(sanitizeKitchenState(currentState));
 			}
 			const result = await exportKitchenArchive({
@@ -4115,6 +4242,9 @@
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
 				quarantined: currentUser ? kitchenSync?.quarantined() : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
+				confirmed: currentUser
+					? syncHasConfirmedBaseline || Boolean(kitchenSync?.hasConfirmedBaseline())
+					: undefined,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser ? fetch : undefined
 			});
@@ -4275,22 +4405,29 @@
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
+			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
 			await runHouseholdTransition({
 				mutateHousehold: () => request('/api/household', { action: 'leave' }),
 				onMutated: () => {
 					leftHousehold = true;
+					purgeFormerHousehold(previousHousehold);
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
+					kitchen = createUnhydratedState();
 					joinCode = '';
 					inviteCode = '';
 					currentInviteId = '';
 					memberToRemove = null;
 				},
-				refreshAuth,
+				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					user = nextUser;
+					showStarter = false;
+					kitchenLoaded = true;
+					adoptKitchen(state, etag);
+				},
+				refreshAuth: () => refreshAuth({ hydrate: true }),
 				fetchState: () => request('/api/state'),
 				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
 				applyRoster: applyHouseholdRoster
@@ -4503,8 +4640,10 @@
 			<button onclick={household}><Users size={18} /> My household <Plus size={15} /></button
 			><button onclick={() => openSettings()}><Settings size={18} /> Settings & themes</button
 			><ToggleButton
+				disabled={unhydratedReadOnly}
 				pressed={kitchen.preferences.dark}
 				onclick={() => {
+					if (!guardKitchenMutation()) return;
 					kitchen.preferences.dark = !kitchen.preferences.dark;
 				}}
 				>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
@@ -4543,8 +4682,12 @@
 				<ToggleButton
 					class="icon-button"
 					label="Dark color mode"
+					disabled={unhydratedReadOnly}
 					pressed={kitchen.preferences.dark}
-					onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
+					onclick={() => {
+						if (!guardKitchenMutation()) return;
+						kitchen.preferences.dark = !kitchen.preferences.dark;
+					}}
 					>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
 							size={18}
 							aria-hidden="true"
@@ -4598,6 +4741,7 @@
 					<button
 						class="text-button taste-note"
 						aria-label="Recipe preferences"
+						disabled={unhydratedReadOnly}
 						onclick={openOnboarding}
 						><span class="preference-label">Preferences</span><SlidersHorizontal
 							size={18}
@@ -4605,22 +4749,31 @@
 					>
 				</section>
 				{#if page === 'discover'}<div class="mobile-pantry-actions">
-						<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
-							><Plus size={18} />Ingredients</button
+						<button
+							class="secondary"
+							type="button"
+							disabled={unhydratedReadOnly}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								modal = 'pantry';
+							}}><Plus size={18} />Ingredients</button
 						>
 						<button
 							class="secondary"
 							type="button"
 							aria-label="Scan ingredients from a photo"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}><Camera size={19} /></button
+							disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								imageInput.click();
+							}}><Camera size={19} /></button
 						>
 						<button
 							class="secondary"
 							type="button"
 							aria-label="Dictate ingredients"
-							disabled={busy || voiceBusy}
+							disabled={unhydratedReadOnly || busy || voiceBusy}
 							onclick={dictate}><Mic size={19} /></button
 						>
 					</div>{/if}
@@ -4632,20 +4785,29 @@
 							<h2>What’s in your kitchen?</h2>
 							<p>Add ingredients to inspire your recipes.</p>
 							<div class="banner-actions">
-								<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
-									><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
+								<button
+									class="cream-button"
+									type="button"
+									disabled={unhydratedReadOnly}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										modal = 'pantry';
+									}}><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
 								><button
 									class="banner-icon"
 									type="button"
 									aria-label="Scan ingredients from a photo"
 									aria-busy={scanBusy}
-									disabled={scanBusy || busy || voiceBusy}
-									onclick={() => imageInput.click()}><Camera size={20} /></button
+									disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										imageInput.click();
+									}}><Camera size={20} /></button
 								><button
 									class="banner-icon"
 									type="button"
 									aria-label="Dictate ingredients"
-									disabled={busy || voiceBusy}
+									disabled={unhydratedReadOnly || busy || voiceBusy}
 									onclick={dictate}><Mic size={20} /></button
 								>
 							</div>
@@ -4672,14 +4834,17 @@
 							</h2>
 						</div>
 						<div class="recipe-actions">
-							<button class="secondary" onclick={openNewRecipe}><Plus size={17} />New recipe</button
+							<button class="secondary" disabled={unhydratedReadOnly} onclick={openNewRecipe}
+								><Plus size={17} />New recipe</button
 							>
-							<button class="secondary" onclick={() => openImport()}
+							<button class="secondary" disabled={unhydratedReadOnly} onclick={() => openImport()}
 								><Plus size={17} />Import</button
 							>
 							<button
 								class="primary"
+								disabled={unhydratedReadOnly}
 								onclick={() => {
+									if (!guardKitchenMutation()) return;
 									modal = 'generate';
 									error = '';
 								}}><Sparkles size={17} /> Generate</button
@@ -4759,7 +4924,9 @@
 									>{/if}
 								<button
 									class="secondary"
+									disabled={unhydratedReadOnly}
 									onclick={() => {
+										if (!guardKitchenMutation()) return;
 										modal = 'generate';
 										error = '';
 									}}><Sparkles size={16} /> Generate with AI</button
@@ -4791,6 +4958,7 @@
 									><button
 										class:saved={recipe.saved}
 										class="save-recipe"
+										disabled={unhydratedReadOnly}
 										onclick={() => saveRecipe(recipe)}
 										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
 										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
@@ -4833,8 +5001,11 @@
 								<Heart size={36} />
 								<h2>No saved recipes yet</h2>
 								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<button
+									type="button"
+									class="secondary"
+									disabled={unhydratedReadOnly}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
 								<Heart size={36} />
@@ -4853,14 +5024,23 @@
 								>
 							</div>{:else}<div class="empty-state">
 								<Heart size={36} />
-								<h2>No recipes found</h2>
-								<p>Add a new recipe, import a link, or generate ideas to get started.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<h2>{unhydratedReadOnly ? 'Kitchen sync required' : 'No recipes found'}</h2>
+								<p>
+									{unhydratedReadOnly
+										? 'Your kitchen has not finished loading yet. Retry sync above before making changes.'
+										: 'Add a new recipe, import a link, or generate ideas to get started.'}
+								</p>
+								<button
+									type="button"
+									class="secondary"
+									disabled={unhydratedReadOnly}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
+							disabled={unhydratedReadOnly}
 							onclick={() => {
+								if (!guardKitchenMutation()) return;
 								modal = 'search';
 								error = '';
 							}}>Find recipes online <ArrowUpRight size={16} /></button
@@ -4872,8 +5052,13 @@
 						<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
 						<p>Track ingredients and quantities you have on hand.</p>
 					</div>
-					<button class="primary" onclick={() => (modal = 'pantry')}
-						><Plus size={18} /> Add ingredients</button
+					<button
+						class="primary"
+						disabled={unhydratedReadOnly}
+						onclick={() => {
+							if (!guardKitchenMutation()) return;
+							modal = 'pantry';
+						}}><Plus size={18} /> Add ingredients</button
 					>
 				</section>
 				<div class="pantry-summary">
@@ -4881,19 +5066,26 @@
 						><span><b>{kitchen.pantry.length}</b> ingredients</span
 						>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
 								class="depleted-actions"
-								><button class="text-button restock-depleted" onclick={() => restockPantryItems()}
+								><button
+									class="text-button restock-depleted"
+									disabled={unhydratedReadOnly}
+									onclick={() => restockPantryItems()}
 									><ShoppingBasket size={16} />Restock depleted items</button
 								><button
 									class="text-button"
+									disabled={unhydratedReadOnly}
 									onclick={() => {
+										if (!guardKitchenMutation()) return;
 										commitInlineEdits();
 										kitchen.pantry = kitchen.pantry.filter(
 											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 										);
 									}}>Clear depleted items</button
 								></span
-							>{/if}{#if hasSampleRecords}<button class="text-button" onclick={freshKitchen}
-								>Clear sample data</button
+							>{/if}{#if hasSampleRecords}<button
+								class="text-button"
+								disabled={unhydratedReadOnly}
+								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
 					>
 					<div>
@@ -4901,11 +5093,16 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}
-							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
-						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
-							><Mic size={17} /> Tell us what you have</button
+							disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								imageInput.click();
+							}}><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
+						><button
+							class="secondary"
+							type="button"
+							disabled={unhydratedReadOnly || busy || voiceBusy}
+							onclick={dictate}><Mic size={17} /> Tell us what you have</button
 						>
 					</div>
 				</div>
@@ -5078,6 +5275,7 @@
 													>{#if depleted}<button
 															type="button"
 															class="text-button restock-item"
+															disabled={unhydratedReadOnly}
 															aria-label={`Restock ${item.name}`}
 															onclick={() => restockPantryItems([item.id])}
 															><ShoppingBasket size={14} />Restock</button
@@ -5110,11 +5308,13 @@
 												type="button"
 												class="text-button pantry-edit-button"
 												data-pantry-edit={item.id}
+												disabled={unhydratedReadOnly}
 												aria-label={`Edit ${item.name}`}
 												onclick={() => startPantryEdit(item)}>Edit</button
 											><button
 												type="button"
 												class="icon-button pantry-remove-button"
+												disabled={unhydratedReadOnly}
 												aria-label={`Remove ${item.name}`}
 												onclick={() => removePantryItem(item)}
 												><X size={16} aria-hidden="true" /></button
@@ -5147,7 +5347,7 @@
 						<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
 						<p>Schedule meals and build your weekly shopping list.</p>
 					</div>
-					<button class="primary" onclick={() => openRecipePicker()}
+					<button class="primary" disabled={unhydratedReadOnly} onclick={() => openRecipePicker()}
 						><Plus size={17} /> Plan a meal</button
 					>
 				</section>
@@ -5171,7 +5371,9 @@
 					</div>
 					<button
 						class="secondary"
+						disabled={unhydratedReadOnly}
 						onclick={() => {
+							if (!guardKitchenMutation()) return;
 							const meals = kitchen.meals.filter(
 								(m) => !m.completedAt && week.some((d) => dateKey(d) === m.date)
 							);
@@ -5229,18 +5431,23 @@
 																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
 															>{:else}<button
 																class="text-button"
+																disabled={unhydratedReadOnly}
 																onclick={() => editPlannedMeal(meal)}>Edit</button
-															><button class="text-button" onclick={() => openCookDialog(meal)}
-																>Cooked</button
+															><button
+																class="text-button"
+																disabled={unhydratedReadOnly}
+																onclick={() => openCookDialog(meal)}>Cooked</button
 															>{/if}
 														<button
 															class="remove-meal"
+															disabled={unhydratedReadOnly}
 															aria-label="Remove planned meal"
 															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
 														>
 													</div>
 												</div>{/if}{/each}<button
 											class="add-meal"
+											disabled={unhydratedReadOnly}
 											onclick={() => openRecipePicker({ date: dayKey, slot })}
 											aria-label={`Plan ${slot} for ${day.toDateString()}`}
 											><Plus size={17} /></button
@@ -5277,10 +5484,12 @@
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
+													disabled={unhydratedReadOnly}
 													aria-label={`Use 1 leftover of ${recipe.title}`}
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
+													disabled={unhydratedReadOnly}
 													aria-label={`Clear leftovers for ${recipe.title}`}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
@@ -5367,6 +5576,7 @@
 								aria-label="Add shopping item"
 								placeholder="Anything else for the basket?"
 								maxlength="2000"
+								disabled={unhydratedReadOnly}
 								bind:value={shoppingText}
 								oninput={() => {
 									if (!shoppingText.trim()) shoppingVoiceInput = false;
@@ -5376,9 +5586,10 @@
 								type="button"
 								class="icon-button"
 								aria-label="Dictate shopping items"
-								aria-disabled={voiceBusy || undefined}
+								disabled={unhydratedReadOnly}
+								aria-disabled={voiceBusy || unhydratedReadOnly || undefined}
 								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
+							><button type="submit" class="text-button" disabled={unhydratedReadOnly}>Add</button>
 						</form>
 						{#each visibleShopping as item (item.id)}<div
 								class:checked={item.checked}
@@ -5390,11 +5601,13 @@
 								<button
 									type="button"
 									role="checkbox"
+									disabled={unhydratedReadOnly}
 									aria-checked={item.checked}
 									class="check-box"
 									class:checked={item.checked}
 									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
 									onclick={() => {
+										if (!guardKitchenMutation()) return;
 										item.checked = !item.checked;
 										if (
 											shoppingFilter === 'unpurchased' &&
@@ -5455,7 +5668,11 @@
 											type="button"
 											tabindex="-1"
 											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
+											disabled={unhydratedReadOnly}
+											onclick={() => {
+												if (!guardKitchenMutation()) return;
+												item.checked = !item.checked;
+											}}>{item.name}</button
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
@@ -5464,6 +5681,7 @@
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}
+											disabled={unhydratedReadOnly}
 											aria-label={`Edit ${item.name}`}
 											onclick={() => void startEditingShoppingItem(item)}>Edit</button
 										></span
@@ -5472,6 +5690,7 @@
 								<button
 									type="button"
 									class="icon-button"
+									disabled={unhydratedReadOnly}
 									aria-label={`Remove ${item.name}`}
 									onclick={() => removeShoppingItem(item)}><X size={15} /></button
 								>
@@ -5487,12 +5706,16 @@
 									<Check size={16} />All {checkedCount}
 									{checkedCount === 1 ? 'item' : 'items'} purchased.
 								</p>
-								<button class="text-button" onclick={movePurchasedToPantry}
+								<button
+									class="text-button"
+									disabled={unhydratedReadOnly}
+									onclick={movePurchasedToPantry}
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
 								>
 							</div>{/if}
 						{#if !kitchen.shopping.length || visibleShopping.length}<button
 								class="text-button shopping-transfer"
+								disabled={unhydratedReadOnly}
 								onclick={movePurchasedToPantry}
 								>Put purchased items in my pantry <ArrowRight size={16} /></button
 							>{/if}
@@ -5545,7 +5768,9 @@
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
 		{busy}
+		readOnly={unhydratedReadOnly}
 		rate={(n) => {
+			if (!guardKitchenMutation()) return;
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
 			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
 			if (stored && stored !== selected!) {
@@ -5897,8 +6122,12 @@
 						<div class="theme-grid" role="group" aria-label="Color theme">
 							{#each themes as theme}<ToggleButton
 									class={{ active: kitchen.preferences.theme === theme }}
+									disabled={unhydratedReadOnly}
 									pressed={kitchen.preferences.theme === theme}
-									onclick={() => (kitchen.preferences.theme = theme)}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										kitchen.preferences.theme = theme;
+									}}
 									>{theme}{#if kitchen.preferences.theme === theme}<Check
 											size={13}
 											aria-hidden="true"
@@ -5907,8 +6136,12 @@
 						</div>
 						<ToggleButton
 							class={{ secondary: true, active: kitchen.preferences.dark }}
+							disabled={unhydratedReadOnly}
 							pressed={kitchen.preferences.dark}
-							onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								kitchen.preferences.dark = !kitchen.preferences.dark;
+							}}
 							>{#if kitchen.preferences.dark}<Sun size={16} aria-hidden="true" />{:else}<Moon
 									size={16}
 									aria-hidden="true"
@@ -5923,7 +6156,7 @@
 								', '
 							) || 'Open to every cuisine'}
 						</p>
-						<button class="secondary" onclick={openOnboarding}
+						<button class="secondary" disabled={unhydratedReadOnly} onclick={openOnboarding}
 							>Edit my taste preferences <SlidersHorizontal size={16} /></button
 						>
 					</div>
@@ -6481,7 +6714,7 @@
 						included in the prompt for your next AI recipe.
 					</p>
 					<div class="taste-summary">{String(preferenceSummary(kitchen.recipes))}</div>
-					<button class="primary full" onclick={openOnboarding}
+					<button class="primary full" disabled={unhydratedReadOnly} onclick={openOnboarding}
 						>Edit preferences <ArrowRight size={17} /></button
 					>
 				{:else if modal === 'search'}<span class="dialog-spark">✳</span>

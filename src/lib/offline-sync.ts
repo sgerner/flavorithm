@@ -23,12 +23,47 @@ type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
 const key = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-pending:${user.id}:${user.householdId}`;
+const confirmedStorageKey = (user: Pick<User, 'id' | 'householdId'>) =>
+	`flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`;
 const journalPrefix = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
 const quarantinePrefix = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-quarantined-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
 export const MAX_PENDING_JOURNAL_ENTRIES = 64;
 export const MAX_QUARANTINED_JOURNAL_ENTRIES = 8;
+
+/** Purge cached confirmed baselines, pending journals, and quarantined entries for a household. */
+export function purgeHouseholdStorage(
+	storage: StorageLike,
+	user: Pick<User, 'id' | 'householdId'>
+): void {
+	const jPrefix = journalPrefix(user);
+	const qPrefix = quarantinePrefix(user);
+	const keysToRemove = new Set<string>([
+		confirmedStorageKey(user),
+		key(user),
+		`${qPrefix}legacy-main`
+	]);
+	try {
+		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+			for (let index = 0; index < storage.length; index += 1) {
+				const storageKey = storage.key(index);
+				if (storageKey && (storageKey.startsWith(jPrefix) || storageKey.startsWith(qPrefix))) {
+					keysToRemove.add(storageKey);
+				}
+			}
+		}
+	} catch {
+		// Best-effort enumeration; known fixed keys are still removed below.
+	}
+	for (const storageKey of keysToRemove) {
+		try {
+			storage.removeItem(storageKey);
+		} catch {
+			// Ignore blocked or read-only storage errors during cleanup.
+		}
+	}
+}
 
 export type PendingJournalRecord = {
 	writerId: string;

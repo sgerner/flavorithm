@@ -1,5 +1,4 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
-import { createNewUserState } from '#lib/data.ts';
 import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
@@ -52,6 +51,7 @@ export type KitchenExportOptions = {
 	pendingSnapshot?: PendingKitchen | null;
 	quarantined?: QuarantinedJournalEntry[];
 	hasPendingSync?: boolean;
+	confirmed?: boolean;
 	storage?: StorageReader | null;
 	fetcher?: typeof fetch;
 	fetchAccountExport?: (signal?: AbortSignal) => Promise<ServerExportPayload | null>;
@@ -264,6 +264,7 @@ export function resolveClientKitchenState(options: {
 }): {
 	state: AppState;
 	baseline: AppState | null;
+	hasConfirmedBaseline: boolean;
 	hasQueuedChanges: boolean;
 } {
 	const activeState = sanitizeKitchenState(options.state);
@@ -272,6 +273,7 @@ export function resolveClientKitchenState(options: {
 		return {
 			state: activeState,
 			baseline: null,
+			hasConfirmedBaseline: false,
 			hasQueuedChanges: false
 		};
 	}
@@ -312,7 +314,13 @@ export function resolveClientKitchenState(options: {
 	const mergedLocal =
 		baseState && queuedState
 			? sanitizeKitchenState(mergeKitchenStates(baseState, activeState, queuedState, 'local').state)
-			: activeState;
+			: confirmedBaseline &&
+				  activeState.pantry.length === 0 &&
+				  activeState.recipes.length === 0 &&
+				  activeState.meals.length === 0 &&
+				  activeState.shopping.length === 0
+				? confirmedBaseline
+				: activeState;
 
 	const hasQueuedChanges =
 		Boolean(validSnapshot && !deepEqual(sanitizeKitchenState(validSnapshot.base), mergedLocal)) ||
@@ -322,6 +330,7 @@ export function resolveClientKitchenState(options: {
 	return {
 		state: mergedLocal,
 		baseline: baseState,
+		hasConfirmedBaseline: Boolean(confirmedBaseline),
 		hasQueuedChanges
 	};
 }
@@ -546,6 +555,19 @@ export async function exportKitchenArchive(
 		options.quarantined
 	);
 
+	const hasConfirmedBaseline =
+		options.confirmed !== undefined
+			? options.confirmed || resolved.hasConfirmedBaseline
+			: options.storage !== undefined && options.storage !== null
+				? resolved.hasConfirmedBaseline
+				: true;
+	const canExportLocalFallback =
+		hasConfirmedBaseline || resolved.hasQueuedChanges || quarantinedEntries.length > 0;
+	const unhydratedExportMessage = (reason: KitchenExportFallbackReason) =>
+		reason === 'session-expired'
+			? 'Your session expired before your kitchen loaded on this device. Sign in and sync before exporting.'
+			: 'Your account kitchen has not loaded on this device yet. Reconnect and retry sync before exporting.';
+
 	const isOnline =
 		options.online ?? (typeof navigator === 'undefined' ? true : Boolean(navigator.onLine));
 
@@ -560,6 +582,9 @@ export async function exportKitchenArchive(
 			: undefined);
 
 	if (!isOnline || !accountLoader) {
+		if (!canExportLocalFallback) {
+			throw new KitchenExportError('offline', unhydratedExportMessage('offline'));
+		}
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -625,8 +650,7 @@ export async function exportKitchenArchive(
 		}
 		const serverState = sanitizeKitchenState(serverPayload.state);
 
-		const mergeBase =
-			resolved.baseline ?? (resolved.hasQueuedChanges ? createNewUserState() : null);
+		const mergeBase = resolved.baseline;
 		const mergedState = mergeBase
 			? sanitizeKitchenState(
 					mergeKitchenStates(mergeBase, resolved.state, serverState, 'local').state
@@ -643,6 +667,9 @@ export async function exportKitchenArchive(
 		});
 	} catch (error) {
 		const fallbackReason = classifyExportError(error);
+		if (!canExportLocalFallback) {
+			throw new KitchenExportError(fallbackReason, unhydratedExportMessage(fallbackReason));
+		}
 		return serializeKitchenExport(
 			{
 				exportedAt,

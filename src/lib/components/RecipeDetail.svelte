@@ -51,6 +51,7 @@
 		remove,
 		toggleHidden,
 		busy,
+		readOnly = false,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -66,6 +67,7 @@
 		remove: () => void;
 		toggleHidden: () => void;
 		busy: boolean;
+		readOnly?: boolean;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
@@ -128,6 +130,7 @@
 	}
 
 	function handleRatingKeydown(event: KeyboardEvent, currentStar: number) {
+		if (readOnly) return;
 		const nextStar = nextRatingStarForKey(currentStar, event.key);
 		if (nextStar === undefined) return;
 		event.preventDefault();
@@ -178,35 +181,41 @@
 			<div class="detail-actions">
 				<button
 					class="primary"
-					disabled={!validServings}
+					disabled={readOnly || !validServings}
 					aria-describedby={!validServings
 						? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 						: undefined}
 					onclick={() => {
-						if (isValidServings(servingCount)) plan(servingCount);
+						if (!readOnly && isValidServings(servingCount)) plan(servingCount);
 					}}><CalendarPlus size={17} /> Plan a meal</button
 				><button
 					class="secondary"
-					disabled={!validServings}
+					disabled={readOnly || !validServings}
 					aria-describedby={!validServings
 						? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 						: undefined}
 					onclick={() => {
-						if (isValidServings(servingCount)) shop(servingCount);
+						if (!readOnly && isValidServings(servingCount)) shop(servingCount);
 					}}><ShoppingBasket size={17} /> Shopping list</button
 				><button
 					class:active={recipe.saved}
 					class="icon-button"
+					disabled={readOnly}
 					onclick={save}
 					aria-pressed={Boolean(recipe.saved)}
 					aria-label={bookmarkLabel(recipe.saved)}
 					><Bookmark size={19} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 				>
-				<button class="secondary recipe-manage-button" onclick={toggleHidden}
+				<button class="secondary recipe-manage-button" disabled={readOnly} onclick={toggleHidden}
 					>{recipe.hidden ? 'Restore' : 'Hide'}</button
 				>
-				{#if recipe.saved}<button class="secondary recipe-manage-button" onclick={edit}>Edit</button
-					><button class="text-button recipe-manage-button" onclick={remove}>Delete</button>{/if}
+				{#if recipe.saved}<button
+						class="secondary recipe-manage-button"
+						disabled={readOnly}
+						onclick={edit}>Edit</button
+					><button class="text-button recipe-manage-button" disabled={readOnly} onclick={remove}
+						>Delete</button
+					>{/if}
 			</div>
 			<p class="field-help" id="servings-help">
 				Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, plan, or shop.
@@ -382,7 +391,7 @@
 							analysis.
 						</p>
 					</div>
-					<button class="text-button full" onclick={nutrition} disabled={busy}
+					<button class="text-button full" onclick={nutrition} disabled={busy || readOnly}
 						>Refresh nutrition estimate with AI</button
 					>
 				</div>{/if}
@@ -397,6 +406,7 @@
 								bind:this={starButtons[index]}
 								type="button"
 								role="radio"
+								disabled={readOnly}
 								tabindex={ratingTabIndex(recipe.rating, n)}
 								aria-checked={recipe.rating === n}
 								aria-label={starRatingLabel(n)}
@@ -411,6 +421,7 @@
 					{#if recipe.rating !== undefined}<button
 							type="button"
 							class="text-button clear-rating"
+							disabled={readOnly}
 							onclick={() => {
 								rate(undefined);
 								starButtons[0]?.focus();

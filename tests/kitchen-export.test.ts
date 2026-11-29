@@ -10,13 +10,15 @@ import * as svelte from 'svelte';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
-const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
+const { createInitialState, createNewUserState, createUnhydratedState } =
+	await import('../src/lib/data.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
 	ACCOUNT_EXPORT_MAX_ATTEMPTS,
 	ACCOUNT_EXPORT_TIMEOUT_MS,
 	KITCHEN_EXPORT_FILENAME,
+	KitchenExportError,
 	exportFallbackNotice,
 	exportKitchenArchive,
 	exportNoticeForSource,
@@ -412,7 +414,7 @@ test('online export merges provisional #121 edits staged before initial load com
 			throw new Error('Unused transport');
 		}
 	});
-	sync.prepare(user);
+	sync.prepare(user, { newAccountBaseline: createNewUserState() });
 	sync.failLoad('Could not load your kitchen.');
 
 	const provisionalEdit = structuredClone(currentState);
@@ -842,4 +844,150 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 		error: 'A saved offline journal entry could not be read safely and was quarantined.'
 	});
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
+});
+
+test('exportKitchenArchive blocks unhydrated zero-pantry offline fallback downloads while allowing cached confirmed baselines and new-account guest signups', async () => {
+	const user: User = {
+		id: 'unhydrated-cook',
+		name: 'Unhydrated Cook',
+		email: 'unhydrated@example.test',
+		householdId: 'unhydrated-home'
+	};
+	const emptyStorage = memoryStorage();
+	const unhydratedState = createUnhydratedState();
+
+	// 1. Offline signed-in session without confirmed baseline, pending edits, or quarantined entries throws instead of downloading an empty archive.
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: false,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'offline' &&
+			/has not loaded on this device yet/i.test(err.message)
+	);
+
+	// 2. Online signed-in session whose /api/export fails (network error / 401) while unhydrated also blocks empty fallback downloads.
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: true,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow,
+				fetcher: (async () => {
+					throw new TypeError('Failed to fetch');
+				}) as typeof fetch
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'network-error' &&
+			/retry sync before exporting/i.test(err.message)
+	);
+
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: true,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow,
+				fetcher: (async () =>
+					Response.json({ error: 'Authentication required' }, { status: 401 })) as typeof fetch
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'session-expired' &&
+			/expired before your kitchen loaded/i.test(err.message)
+	);
+
+	// 3. Cached confirmed baseline on device (even with zero pending edits) permits offline backup.
+	const confirmedStorage = memoryStorage();
+	const confirmedKitchen = createNewUserState();
+	confirmedKitchen.pantry.push({
+		id: 'cached-rice',
+		name: 'Basmati rice',
+		quantity: 3,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	let liveConfirmed = structuredClone(confirmedKitchen);
+	const confirmedSync = createKitchenSync({
+		storage: confirmedStorage,
+		getUser: () => user,
+		getState: () => liveConfirmed,
+		setState: (next) => {
+			liveConfirmed = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: () => {
+			throw new Error('Unused transport');
+		}
+	});
+	confirmedSync.initialize(user, confirmedKitchen, 'etag-confirmed-1');
+
+	const offlineConfirmedBackup = await exportKitchenArchive({
+		user,
+		state: createUnhydratedState(),
+		online: false,
+		confirmed: false,
+		hasPendingSync: false,
+		storage: confirmedStorage,
+		now: fixedNow
+	});
+	assert.equal(offlineConfirmedBackup.envelope.source, 'offline');
+	assert.equal(offlineConfirmedBackup.envelope.state.pantry[0]?.id, 'cached-rice');
+
+	// 4. Offline new-account registration with staged guest items permits offline backup.
+	const signupStorage = memoryStorage();
+	let signupState = createNewUserState();
+	const signupSync = createKitchenSync({
+		storage: signupStorage,
+		getUser: () => user,
+		getState: () => signupState,
+		setState: (next) => {
+			signupState = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: () => {
+			throw new Error('Unused transport');
+		}
+	});
+	signupSync.prepare(user, { newAccountBaseline: createNewUserState() });
+	signupState = structuredClone(signupState);
+	signupState.pantry.push({
+		id: 'signup-chickpeas',
+		name: 'Chickpeas',
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	signupSync.stage(signupState);
+
+	const signupBackup = await exportKitchenArchive({
+		user,
+		state: signupState,
+		online: false,
+		confirmed: false,
+		pendingSnapshot: signupSync.snapshot(),
+		hasPendingSync: true,
+		storage: signupStorage,
+		now: fixedNow
+	});
+	assert.equal(signupBackup.envelope.source, 'offline');
+	assert.equal(signupBackup.envelope.hasPendingChanges, true);
+	assert.equal(signupBackup.envelope.state.pantry[0]?.id, 'signup-chickpeas');
 });
