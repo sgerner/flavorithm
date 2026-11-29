@@ -6,6 +6,7 @@ import {
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
+import { isValidNutrition } from '#lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -533,19 +534,39 @@ export function applyScopedNutritionResult(options: {
 	recipes: Recipe[];
 	selected: Recipe | null;
 	targetRecipeId: string;
-	nutrition: Recipe['nutrition'];
-}): { applied: boolean; recipes: Recipe[]; selected: Recipe | null } {
+	nutrition: unknown;
+}): { applied: boolean; invalid: boolean; recipes: Recipe[]; selected: Recipe | null } {
+	const raw =
+		options.nutrition &&
+		typeof options.nutrition === 'object' &&
+		'nutrition' in options.nutrition &&
+		(options.nutrition as { nutrition?: unknown }).nutrition !== undefined
+			? (options.nutrition as { nutrition: unknown }).nutrition
+			: options.nutrition;
+	const candidate =
+		raw && typeof raw === 'object'
+			? (raw as Recipe['nutrition'])
+			: (null as Recipe['nutrition'] | null);
+	if (!candidate || !isValidNutrition(candidate)) {
+		return {
+			applied: false,
+			invalid: true,
+			recipes: options.recipes,
+			selected: options.selected
+		};
+	}
 	const index = options.recipes.findIndex((recipe) => recipe.id === options.targetRecipeId);
 	if (index === -1) {
 		return {
 			applied: false,
+			invalid: false,
 			recipes: options.recipes,
 			selected: options.selected
 		};
 	}
 	const updatedRecipe: Recipe = {
 		...options.recipes[index]!,
-		nutrition: options.nutrition,
+		nutrition: { ...candidate },
 		nutritionStale: false
 	};
 	const nextRecipes = options.recipes.slice();
@@ -554,6 +575,7 @@ export function applyScopedNutritionResult(options: {
 		options.selected?.id === options.targetRecipeId ? updatedRecipe : options.selected;
 	return {
 		applied: true,
+		invalid: false,
 		recipes: nextRecipes,
 		selected: nextSelected
 	};

@@ -51,7 +51,8 @@
 		remove,
 		toggleHidden,
 		busy,
-		cancelNutrition = () => {},
+		cancelNutrition,
+		oncancel,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -68,6 +69,7 @@
 		toggleHidden: () => void;
 		busy: boolean;
 		cancelNutrition?: () => void;
+		oncancel?: () => void;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
@@ -398,7 +400,7 @@
 						{#if busy}<button
 								type="button"
 								class="secondary nutrition-cancel-button"
-								onclick={cancelNutrition}>Cancel</button
+								onclick={() => (cancelNutrition ?? oncancel)?.()}>Cancel</button
 							>{/if}
 					</div>
 				</div>{/if}

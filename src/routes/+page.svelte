@@ -4457,8 +4457,11 @@
 				recipes: kitchen.recipes,
 				selected,
 				targetRecipeId: targetId,
-				nutrition: result.nutrition
+				nutrition: result
 			});
+			if (updated.invalid) {
+				throw new Error('The AI provider returned invalid nutrition values.');
+			}
 			if (!updated.applied) return;
 			kitchen.recipes = updated.recipes;
 			selected = updated.selected;

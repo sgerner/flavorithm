@@ -1081,6 +1081,28 @@ test('applyScopedNutritionResult updates only the target recipe without null cra
 		nutrition: refreshedNutrition
 	});
 	assert.equal(whenDeleted.applied, false);
+	assert.equal(whenDeleted.invalid, false);
 	assert.equal(whenDeleted.recipes.length, 1);
 	assert.equal(whenDeleted.recipes[0]?.nutrition.calories, 550);
+
+	// 5. Wrapped { nutrition } envelope and invalid payload rejection.
+	const wrappedEnvelope = applyScopedNutritionResult({
+		recipes: [recipeA],
+		selected: recipeA,
+		targetRecipeId: 'recipe-a',
+		nutrition: { nutrition: refreshedNutrition }
+	});
+	assert.equal(wrappedEnvelope.applied, true);
+	assert.equal(wrappedEnvelope.invalid, false);
+	assert.deepEqual(wrappedEnvelope.selected?.nutrition, refreshedNutrition);
+
+	const invalidPayload = applyScopedNutritionResult({
+		recipes: [recipeA],
+		selected: recipeA,
+		targetRecipeId: 'recipe-a',
+		nutrition: { calories: -10 }
+	});
+	assert.equal(invalidPayload.applied, false);
+	assert.equal(invalidPayload.invalid, true);
+	assert.equal(invalidPayload.recipes[0]?.nutrition.calories, 300);
 });
