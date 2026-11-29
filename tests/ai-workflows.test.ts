@@ -1117,7 +1117,7 @@ test('+page.svelte isolates useFirstIngredients one-shot prompt from generatePro
 			observedPayloads.push(body);
 			// Validate every client payload directly through server runAIRequest!
 			const serverResult = await runAIRequest(body, async (upstreamUrl) => {
-				if (String(upstreamUrl).includes('brave.com')) {
+				if (new URL(String(upstreamUrl)).origin === 'https://api.search.brave.com') {
 					return jsonResponse({
 						web: {
 							results: [
