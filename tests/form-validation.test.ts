@@ -1464,24 +1464,31 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	}
 });
 
-test('validatePantryDraft enforces quantity and expiry bounds while keeping explicit 0 valid and wiring .pantry-edit-form ARIA errors', () => {
+test('validatePantryDraft enforces name, quantity, and expiry bounds while keeping explicit 0 valid and wiring .pantry-edit-form ARIA errors', () => {
 	// Explicit 0 and blank expires are valid (marks item depleted or undated)
 	assert.deepEqual(
 		validatePantryDraft({ quantity: 0, unit: 'cup', category: 'Oils', expires: '' }),
-		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
-	);
-	assert.deepEqual(
-		validatePantryDraft({ quantity: '0', unit: 'tbsp', category: 'Pantry', expires: '   ' }),
-		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+		{ name: '', quantity: '', unit: '', category: '', expires: '', hasErrors: false }
 	);
 	assert.deepEqual(
 		validatePantryDraft({
+			name: 'Olive oil',
+			quantity: '0',
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '   '
+		}),
+		{ name: '', quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+	);
+	assert.deepEqual(
+		validatePantryDraft({
+			name: 'n'.repeat(200),
 			quantity: 1_000_000,
 			unit: 'u'.repeat(40),
 			category: 'c'.repeat(100),
 			expires: '2026-12-15'
 		}),
-		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+		{ name: '', quantity: '', unit: '', category: '', expires: '', hasErrors: false }
 	);
 	assert.equal(
 		validatePantryDraft({
@@ -1491,6 +1498,29 @@ test('validatePantryDraft enforces quantity and expiry bounds while keeping expl
 			expires: '2026-12-15T00:00:00.000Z'
 		}).hasErrors,
 		false
+	);
+
+	// Blank or >200-char editable names are rejected when name is provided
+	for (const blankName of [null, '', '   ']) {
+		const res = validatePantryDraft({
+			name: blankName,
+			quantity: 1,
+			unit: 'cup',
+			category: 'Pantry',
+			expires: ''
+		});
+		assert.equal(res.hasErrors, true);
+		assert.equal(res.name, 'Enter an ingredient name.');
+	}
+	assert.equal(
+		validatePantryDraft({
+			name: 'n'.repeat(201),
+			quantity: 1,
+			unit: 'cup',
+			category: 'Pantry',
+			expires: ''
+		}).name,
+		'Keep the ingredient name under 200 characters.'
 	);
 
 	// Blank, null, undefined, NaN, negative, and > 1,000,000 quantities are rejected
@@ -1551,6 +1581,7 @@ test('validatePantryDraft enforces quantity and expiry bounds while keeping expl
 		ssr.page = 'pantry';
 		ssr.pantryDraft = {
 			id: 'pantry-olive-oil',
+			name: '   ',
 			quantity: '',
 			unit: 'cup',
 			category: 'Oils & condiments',
@@ -1561,6 +1592,13 @@ test('validatePantryDraft enforces quantity and expiry bounds while keeping expl
 	const pantryTags = assertValidRenderedAccessibility(
 		invalidPantryHtml,
 		'pantry inline edit invalid'
+	);
+	const nameInput = getTagById(pantryTags, 'pantry-name-pantry-olive-oil');
+	assert.equal(nameInput?.attrs['aria-invalid'], 'true');
+	assert.equal(nameInput?.attrs['aria-describedby'], 'pantry-name-pantry-olive-oil-error');
+	assert.equal(
+		findElementTextById(invalidPantryHtml, 'pantry-name-pantry-olive-oil-error'),
+		'Enter an ingredient name.'
 	);
 	const amountInput = getTagById(pantryTags, 'pantry-amount-pantry-olive-oil');
 	assert.equal(amountInput?.attrs['aria-invalid'], 'true');

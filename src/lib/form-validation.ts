@@ -85,7 +85,7 @@ export function fieldAria(baseId: string, options: FieldAriaOptions = {}) {
 }
 
 export function focusFirstInvalid(container: ParentNode | null | undefined): HTMLElement | null {
-	if (!container) return null;
+	if (!container || typeof container.querySelector !== 'function') return null;
 	const target = container.querySelector<HTMLElement>(
 		'input[aria-invalid="true"]:not([disabled]),select[aria-invalid="true"]:not([disabled]),textarea[aria-invalid="true"]:not([disabled]),[aria-invalid="true"][tabindex]:not([disabled])'
 	);
@@ -96,7 +96,7 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 		details = details.parentElement?.closest?.('details') ?? null;
 	}
 	const row = target.closest?.(
-		'.field, .draft-ingredient, .draft-step, .pantry-field'
+		'.field, .draft-ingredient, .draft-step, .pantry-field, .pantry-edit-header'
 	) as HTMLElement | null;
 	(row ?? target).scrollIntoView?.({ block: 'nearest' });
 	target.focus({ preventScroll: true });
@@ -202,6 +202,7 @@ export function validatePantryInput(value: string): string {
 }
 
 export type PantryDraftValidation = {
+	name: string;
 	quantity: string;
 	unit: string;
 	category: string;
@@ -229,11 +230,21 @@ function isValidPantryExpiry(value: string): boolean {
 }
 
 export function validatePantryDraft(draft: {
+	name?: string | null;
 	quantity: number | string | null | undefined;
 	unit?: string | null;
 	category?: string | null;
 	expires?: string | null;
 }): PantryDraftValidation {
+	const name =
+		draft.name === undefined
+			? ''
+			: draft.name === null || !draft.name.trim()
+				? 'Enter an ingredient name.'
+				: draft.name.trim().length > 200
+					? 'Keep the ingredient name under 200 characters.'
+					: '';
+
 	const rawQuantity = draft.quantity;
 	const isBlankQuantity =
 		rawQuantity === null ||
@@ -262,11 +273,12 @@ export function validatePantryDraft(draft: {
 			: '';
 
 	return {
+		name,
 		quantity,
 		unit,
 		category,
 		expires,
-		hasErrors: Boolean(quantity || unit || category || expires)
+		hasErrors: Boolean(name || quantity || unit || category || expires)
 	};
 }
 
