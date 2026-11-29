@@ -35,6 +35,7 @@
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
 	import {
+		classifyAuthServerError,
 		focusFirstInvalid,
 		validateEmail,
 		validateInviteCode,
@@ -43,7 +44,8 @@
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
-		validateRegistrationName
+		validateRegistrationName,
+		validateThinkingBudget
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import {
@@ -388,15 +390,25 @@
 	let quizCuisines = $state<string[]>([]);
 	let quizDiet = $state('none');
 	let quizAllergies = $state('');
+	let dialogEl = $state<HTMLDivElement>();
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
+	let settingsSubmitted = $state(false);
+	let aiBudgetInvalid = $state(false);
+	let authErrorStatus = $state<number | null>(null);
 	let lastModal = '';
 	$effect(() => {
 		if (modal !== lastModal) {
 			lastModal = modal;
 			formSubmitted = false;
+			settingsSubmitted = false;
+			authErrorStatus = null;
 		}
 	});
+	function clearDialogError() {
+		if (error) error = '';
+		authErrorStatus = null;
+	}
 	const cuisineChoices = [
 		'Mediterranean',
 		'Italian',
@@ -631,6 +643,20 @@
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
+	let selectedProviderEntry = $derived(
+		providers.find((entry) => entry.id === kitchen.preferences.provider)
+	);
+	let activePersonalModels = $derived(
+		kitchen.preferences.provider === 'chatgpt'
+			? accountModels
+			: (selectedProviderEntry?.models ?? [])
+	);
+	let activeSelectedModel = $derived(
+		activePersonalModels.find((entry) => entry.id === kitchen.preferences.model)
+	);
+	let activeModelReasoning = $derived(
+		activeSelectedModel ? (activeSelectedModel.reasoning ?? null) : undefined
+	);
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
@@ -708,6 +734,11 @@
 		authNameError || authEmailError || authPasswordError
 			? 'Fix the highlighted account fields before continuing.'
 			: ''
+	);
+	let authServerTargets = $derived(
+		modal === 'auth' && error
+			? classifyAuthServerError(authMode, error, authErrorStatus)
+			: { name: false, email: false, password: false }
 	);
 	let deletePasswordError = $derived(
 		formSubmitted && modal === 'delete' ? validatePassword(deletePassword, 'delete') : ''
@@ -1759,6 +1790,7 @@
 			return;
 		}
 		error = '';
+		authErrorStatus = null;
 		const nameErr = authMode === 'register' ? validateRegistrationName(name) : '';
 		const emailErr = validateEmail(email, authMode === 'register' ? 'register' : 'login');
 		const passErr = validatePassword(password, authMode === 'register' ? 'register' : 'login');
@@ -1849,8 +1881,13 @@
 			);
 		} catch (e) {
 			error = (e as Error).message;
+			authErrorStatus = (e as { status?: number }).status ?? null;
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (!focusFirstInvalid(dialogFormEl)) {
+				dialogFormEl
+					?.querySelector<HTMLElement>('#auth-form-error')
+					?.focus({ preventScroll: true });
+			}
 		} finally {
 			busy = false;
 			syncing = false;
@@ -2015,6 +2052,7 @@
 			pendingAIContinuation = null;
 		}
 		modal = 'settings';
+		settingsSubmitted = false;
 		error = '';
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
@@ -2363,12 +2401,15 @@
 		}
 	}
 	function hasPersonalAIReady() {
-		const isPlan = kitchen.preferences.provider === 'chatgpt';
-		return (
-			(isPlan
-				? Boolean(activeChatGPTAccount?.connected && activeChatGPTAccount.planEnabled)
-				: Boolean(apiKey)) && Boolean(kitchen.preferences.model)
-		);
+		return hasAIConnection({
+			user: user ?? ({ id: 'personal-check', name: '', email: '', householdId: '' } as User),
+			preferences: kitchen.preferences,
+			apiKey,
+			activeChatGPTAccount,
+			usingHostAI: false,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
+		});
 	}
 	function isAIReady() {
 		return hasAIConnection({
@@ -2376,8 +2417,65 @@
 			preferences: kitchen.preferences,
 			apiKey,
 			activeChatGPTAccount,
-			usingHostAI
+			usingHostAI,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
 		});
+	}
+	function hasInvalidSettingsFields(): boolean {
+		if (
+			!usingHostAI &&
+			kitchen.preferences.reasoning?.enabled !== false &&
+			(aiBudgetInvalid ||
+				Boolean(
+					kitchen.preferences.reasoning?.budgetTokens !== undefined &&
+					validateThinkingBudget(kitchen.preferences.reasoning.budgetTokens, activeModelReasoning, {
+						enabled: kitchen.preferences.reasoning.enabled
+					})
+				))
+		) {
+			return true;
+		}
+		if (!user) return false;
+		const voiceSpec = voiceProviders.find((item) => item.id === voiceProvider);
+		if (voiceSpec && 'models' in voiceSpec) {
+			if (!(voiceSpec.models as readonly string[]).includes(voiceModel) || !voiceApiKey.trim()) {
+				return true;
+			}
+		}
+		if (usingHostAI) return false;
+		const subscription = kitchen.preferences.provider === 'chatgpt';
+		if (!subscription && selectedProviderEntry && !selectedProviderEntry.supported) {
+			return true;
+		}
+		if (!subscription && selectedProviderEntry?.supported) {
+			if (!apiKey.trim()) return true;
+			if (activePersonalModels.length > 0 && !activeSelectedModel) return true;
+		}
+		if (
+			subscription &&
+			activeChatGPTAccount?.connected &&
+			activeChatGPTAccount.planEnabled &&
+			activePersonalModels.length > 0 &&
+			!activeSelectedModel
+		) {
+			return true;
+		}
+		if (pendingAIContinuation && !isAIReady()) {
+			return true;
+		}
+		return false;
+	}
+	async function confirmSettings() {
+		if (hasInvalidSettingsFields()) {
+			settingsSubmitted = true;
+			await tick();
+			focusFirstInvalid(dialogEl);
+			return;
+		}
+		settingsSubmitted = false;
+		closeDialog();
+		notify('Preferences saved.');
 	}
 	function recordAIContinuation(continuation: PendingAIContinuation) {
 		if (modal === 'auth' || modal === 'settings') {
@@ -3959,6 +4057,8 @@
 			modal = next.modal;
 		}
 		formSubmitted = false;
+		settingsSubmitted = false;
+		authErrorStatus = null;
 		error = '';
 	}
 	function openImport(text?: string) {
@@ -5570,6 +5670,7 @@
 {#if modal}<div class="modal-backdrop" transition:backdropMotion|global>
 		{#key modal}
 			<div
+				bind:this={dialogEl}
 				class="flavor-dialog"
 				class:onboarding-dialog={modal === 'onboarding'}
 				use:focusTrap
@@ -5755,26 +5856,45 @@
 				{:else if modal === 'auth'}<span class="dialog-spark">✳</span>
 					<h2>{authMode === 'register' ? 'Create an account' : 'Sign in'}</h2>
 					<p class="muted">Sync your pantry, recipes, and household.</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={authenticate}>
+					<form
+						novalidate
+						bind:this={dialogFormEl}
+						onsubmit={authenticate}
+						oninput={clearDialogError}
+					>
 						{#if authMode === 'register'}<FormField
 								id="auth-name"
 								label="Your name"
 								help="Use 2 to 80 characters."
 								error={authNameError}
+								errorId={authServerTargets.name ? 'auth-form-error' : undefined}
+								invalid={Boolean(authNameError || authServerTargets.name)}
 							>
 								{#snippet children(field)}
-									<input maxlength="80" autocomplete="name" bind:value={name} {...field} />
+									<input
+										maxlength="80"
+										autocomplete="name"
+										bind:value={name}
+										oninput={clearDialogError}
+										{...field}
+									/>
 								{/snippet}
 							</FormField>{/if}
 						<FormField
 							id="auth-email"
 							label="Email address"
 							error={authEmailError}
-							errorId={error ? 'auth-form-error' : undefined}
-							invalid={Boolean(authEmailError || error)}
+							errorId={authServerTargets.email ? 'auth-form-error' : undefined}
+							invalid={Boolean(authEmailError || authServerTargets.email)}
 						>
 							{#snippet children(field)}
-								<input type="email" autocomplete="email" bind:value={email} {...field} />
+								<input
+									type="email"
+									autocomplete="email"
+									bind:value={email}
+									oninput={clearDialogError}
+									{...field}
+								/>
 							{/snippet}
 						</FormField>
 						<FormField
@@ -5784,8 +5904,8 @@
 								? 'Use 10 to 128 characters.'
 								: 'Enter your account password.'}
 							error={authPasswordError}
-							errorId={error && authMode === 'login' ? 'auth-form-error' : undefined}
-							invalid={Boolean(authPasswordError || (error && authMode === 'login'))}
+							errorId={authServerTargets.password ? 'auth-form-error' : undefined}
+							invalid={Boolean(authPasswordError || authServerTargets.password)}
 						>
 							{#snippet children(field)}
 								<input
@@ -5793,6 +5913,7 @@
 									maxlength="128"
 									autocomplete={authMode === 'register' ? 'new-password' : 'current-password'}
 									bind:value={password}
+									oninput={clearDialogError}
 									{...field}
 								/>
 							{/snippet}
@@ -5803,12 +5924,14 @@
 								onclick={() => {
 									modal = 'recover';
 									formSubmitted = false;
+									authErrorStatus = null;
 									error = '';
 								}}>Forgot your password?</button
 							>{/if}{#if error || authValidationSummary}<p
 								class="error"
 								id="auth-form-error"
 								role="alert"
+								tabindex="-1"
 							>
 								{error || authValidationSummary}
 							</p>{/if}<button type="submit" class="primary full" disabled={busy}
@@ -5824,6 +5947,7 @@
 						onclick={() => {
 							authMode = authMode === 'register' ? 'login' : 'register';
 							formSubmitted = false;
+							authErrorStatus = null;
 							error = '';
 						}}
 						>{authMode === 'register'
@@ -5835,7 +5959,13 @@
 					<p class="muted">
 						Uses your pantry and preferences. Recipes may include additional ingredients.
 					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
+					<form
+						novalidate
+						bind:this={dialogFormEl}
+						onsubmit={generate}
+						oninput={clearDialogError}
+						onchange={clearDialogError}
+					>
 						<FormField
 							id="generate-prompt"
 							label="What are you in the mood for?"
@@ -5846,6 +5976,7 @@
 								<textarea
 									rows="3"
 									bind:value={prompt}
+									oninput={clearDialogError}
 									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 									{...field}></textarea>
 							{/snippet}
@@ -5853,7 +5984,10 @@
 						<div class="two-fields">
 							<FormField id="generate-time" label="Time to cook">
 								{#snippet children(field)}
-									<select bind:value={kitchen.preferences.maxTime} {...field}
+									<select
+										bind:value={kitchen.preferences.maxTime}
+										onchange={clearDialogError}
+										{...field}
 										><option value={15}>15 minutes</option><option value={30}>30 minutes</option
 										><option value={45}>45 minutes</option><option value={60}>An hour</option
 										><option value={120}>A slow afternoon</option></select
@@ -5862,7 +5996,10 @@
 							</FormField>
 							<FormField id="generate-diet" label="Dietary style">
 								{#snippet children(field)}
-									<select bind:value={kitchen.preferences.diet} {...field}
+									<select
+										bind:value={kitchen.preferences.diet}
+										onchange={clearDialogError}
+										{...field}
 										><option value="none">A bit of everything</option><option>Vegetarian</option
 										><option>Vegan</option><option>Pescatarian</option><option>Gluten-free</option
 										><option>Low-carb</option></select
@@ -5878,6 +6015,7 @@
 							{#snippet children(field)}
 								<input
 									bind:value={kitchen.preferences.allergies}
+									oninput={clearDialogError}
 									maxlength="2000"
 									placeholder="e.g. peanuts, shellfish"
 									{...field}
@@ -5961,12 +6099,14 @@
 							bind:apiKey={voiceApiKey}
 							localAvailable={localVoiceAvailable}
 							userId={user?.id}
+							submitted={settingsSubmitted}
 						/>
 					</div>
 					<div class="settings-section intelligence-settings">
 						<AIConnection
 							bind:preferences={kitchen.preferences}
 							bind:apiKey
+							bind:budgetInvalid={aiBudgetInvalid}
 							{providers}
 							{accountModels}
 							{chatGPT}
@@ -5978,6 +6118,8 @@
 							{catalogError}
 							authorizationUrl={chatGPTAuthorizationUrl}
 							device={chatGPTDevice}
+							submitted={settingsSubmitted}
+							pendingContinuation={Boolean(pendingAIContinuation)}
 							oncancel={cancelChatGPTDevice}
 							oncopycode={copyChatGPTDeviceCode}
 							onselect={(id) => changeConnection(id)}
@@ -6040,12 +6182,8 @@
 							>{/if}{#if deferredInstall}<button
 								class="secondary"
 								onclick={() => deferredInstall.prompt()}>Install app</button
-							>{/if}<button
-							class="primary"
-							onclick={() => {
-								closeDialog();
-								notify('Preferences saved.');
-							}}>Done <Check size={17} /></button
+							>{/if}<button class="primary" onclick={confirmSettings}
+							>Done <Check size={17} /></button
 						>
 					</div>
 				{:else if modal === 'household'}
@@ -6115,7 +6253,7 @@
 						</p>{/if}
 					<hr />
 					<h3>Have an invitation?</h3>
-					<form novalidate bind:this={dialogFormEl} onsubmit={join}>
+					<form novalidate bind:this={dialogFormEl} onsubmit={join} oninput={clearDialogError}>
 						<FormField
 							id="household-join-code"
 							label="Invite code"
@@ -6129,6 +6267,7 @@
 							{#snippet children(field)}
 								<input
 									bind:value={joinCode}
+									oninput={clearDialogError}
 									placeholder="Paste invitation code"
 									autocomplete="off"
 									{...field}
@@ -6240,7 +6379,12 @@
 						remains for other members; a household with no members is deleted. This cannot be
 						undone.
 					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={deleteAccount}>
+					<form
+						novalidate
+						bind:this={dialogFormEl}
+						onsubmit={deleteAccount}
+						oninput={clearDialogError}
+					>
 						<FormField
 							id="delete-password"
 							label="Confirm with your password"
@@ -6256,6 +6400,7 @@
 									maxlength="128"
 									autocomplete="current-password"
 									bind:value={deletePassword}
+									oninput={clearDialogError}
 									{...field}
 								/>
 							{/snippet}
@@ -6274,7 +6419,7 @@
 							? 'Choose a new password to open your kitchen again.'
 							: 'We’ll email a link to reset your password.'}
 					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={recover}>
+					<form novalidate bind:this={dialogFormEl} onsubmit={recover} oninput={clearDialogError}>
 						{#if modal === 'reset'}<FormField
 								id="reset-password"
 								label="New password"
@@ -6290,6 +6435,7 @@
 										maxlength="128"
 										autocomplete="new-password"
 										bind:value={password}
+										oninput={clearDialogError}
 										{...field}
 									/>
 								{/snippet}
@@ -6303,7 +6449,13 @@
 								alert={!error}
 							>
 								{#snippet children(field)}
-									<input type="email" autocomplete="email" bind:value={email} {...field} />
+									<input
+										type="email"
+										autocomplete="email"
+										bind:value={email}
+										oninput={clearDialogError}
+										{...field}
+									/>
 								{/snippet}
 							</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
 								{error}
@@ -6489,7 +6641,12 @@
 					<p class="muted">
 						Search real recipes across the web, with links to the original creators.
 					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={internetSearch}>
+					<form
+						novalidate
+						bind:this={dialogFormEl}
+						onsubmit={internetSearch}
+						oninput={clearDialogError}
+					>
 						{#if !capabilities.recipeSearch}<p class="field-help" id="search-unavailable-help">
 								Web search is unavailable. Ask the server operator to enable online recipe search.
 							</p>{/if}
@@ -6502,7 +6659,12 @@
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
-								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+								<input
+									bind:value={prompt}
+									oninput={clearDialogError}
+									placeholder="Lemony weeknight pasta…"
+									{...field}
+								/>
 							{/snippet}
 						</FormField>
 						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}

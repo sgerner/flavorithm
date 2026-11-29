@@ -16,6 +16,7 @@
 	} from '#lib/search-picker.ts';
 	export type { PickerOption } from '#lib/search-picker.ts';
 	let {
+		id: propId,
 		label,
 		placeholder,
 		options,
@@ -23,8 +24,11 @@
 		fallback = '',
 		disabled = false,
 		describedBy,
+		error = '',
+		alert = false,
 		onselect
 	}: {
+		id?: string;
 		label: string;
 		placeholder: string;
 		options: PickerOption[];
@@ -32,9 +36,17 @@
 		fallback?: string;
 		disabled?: boolean;
 		describedBy?: string;
+		error?: string;
+		alert?: boolean;
 		onselect: (id: string) => void;
 	} = $props();
-	const id = $props.id();
+	const fallbackId = $props.id();
+	let id = $derived(propId || fallbackId);
+	let hasError = $derived(Boolean(error.trim()));
+	let errorId = $derived(`${id}-error`);
+	let combinedDescribedBy = $derived(
+		[describedBy, hasError ? errorId : undefined].filter(Boolean).join(' ') || undefined
+	);
 	let list = $state<HTMLDivElement>();
 	let open = $state(false);
 	let filtering = $state(false);
@@ -80,7 +92,7 @@
 
 <div class="search-picker">
 	<label for={id}>{label}</label>
-	<div class="search-control" class:open>
+	<div class="search-control" class:open class:invalid={hasError}>
 		<Search size={18} aria-hidden="true" />
 		<input
 			{id}
@@ -89,8 +101,8 @@
 			aria-expanded={open && !disabled}
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
-			aria-describedby={describedBy}
-			aria-invalid="false"
+			aria-describedby={combinedDescribedBy}
+			aria-invalid={hasError ? 'true' : 'false'}
 			value={resolvePickerValue({ options, value, fallback, query, filtering })}
 			{placeholder}
 			{disabled}
@@ -160,6 +172,9 @@
 				</p>{/if}
 		</div>
 	{/if}
+	{#if hasError}
+		<p class="error field-error" id={errorId} role={alert ? 'alert' : undefined}>{error}</p>
+	{/if}
 </div>
 
 <style>
@@ -181,6 +196,12 @@
 		background: var(--wash);
 		padding: 0 12px;
 		color: var(--icon-subtle);
+	}
+	.search-control.invalid {
+		border-color: #b55439;
+	}
+	:global(.dark) .search-control.invalid {
+		border-color: #ffb4a2;
 	}
 	.search-control:focus-within {
 		outline: 2px solid var(--focus-outer);
@@ -270,7 +291,7 @@
 		margin-top: 3px;
 		overflow-wrap: anywhere;
 	}
-	p {
+	.picker-menu p {
 		padding: 12px;
 		margin: 0;
 		font-size: 14px;

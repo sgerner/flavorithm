@@ -85,6 +85,19 @@ function injectPlannerHook(svelteSource: string): string {
 		openCookDialog,
 		markMealCooked,
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get mealDate() { return mealDate; },
+		set mealDate(value: string) { mealDate = value; },
+		get mealDateError() { return mealDateError; },
+		set dialogFormEl(value: HTMLFormElement) { dialogFormEl = value; },
+		openPlanDialog: (recipe: Recipe) => {
+			selected = recipe;
+			formSubmitted = false;
+			plannedServings = recipe.servings;
+			modal = 'plan';
+		},
+		addMeal,
 		editPlannedMeal,
 		saveMealChanges,
 		setPlannedDraft: (date: string, slot: string, servings: number) => {
@@ -187,8 +200,14 @@ type PlannerHarnessApi = {
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
 	showMoreHistory: () => void;
+	modal: string;
+	mealDate: string;
+	readonly mealDateError: string;
+	dialogFormEl: HTMLFormElement;
+	openPlanDialog: (recipe: Recipe) => void;
+	addMeal: () => Promise<void>;
 	editPlannedMeal: (meal: Meal) => void;
-	saveMealChanges: () => void;
+	saveMealChanges: () => Promise<void>;
 	setPlannedDraft: (date: string, slot: string, servings: number) => void;
 	useLeftovers: (meal: Meal) => void;
 	rateRecipe: (recipe: Recipe, rating: number) => void;
@@ -916,6 +935,61 @@ test('editing a planned meal updates mealsByDateSlot reactively', () => {
 		const moved = api.mealsByDateSlot.get(api.mealSlotKey(wednesday, 'Dinner'));
 		assert.equal(moved?.length, 1);
 		assert.equal(moved?.[0].servings, 4);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('addMeal and saveMealChanges reject nonexistent rollover calendar dates inline before mutating meals', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogFormEl = {
+			querySelector: () => ({
+				closest: () => null,
+				scrollIntoView: () => {},
+				focus: () => {
+					focusedCount += 1;
+				}
+			})
+		} as unknown as HTMLFormElement;
+
+		const recipe = makeRecipe('r-calendar', 'Calendar Soup');
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: []
+		};
+
+		// 1. Scheduling with nonexistent rollover dates fails inline and keeps meals empty
+		api.openPlanDialog(recipe);
+		await svelte.tick();
+		for (const rolloverDate of ['2026-02-29', '2026-04-31', '2026-11-31']) {
+			api.mealDate = rolloverDate;
+			await api.addMeal();
+			assert.equal(api.modal, 'plan');
+			assert.equal(api.kitchen.meals.length, 0);
+			assert.match(api.mealDateError, /valid calendar date/);
+		}
+		assert.equal(focusedCount, 3);
+
+		// Valid leap-year date 2024-02-29 schedules cleanly
+		api.mealDate = '2024-02-29';
+		await api.addMeal();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0].date, '2024-02-29');
+
+		// 2. Updating a scheduled meal with a rollover date fails inline without mutating the meal
+		api.editPlannedMeal(api.kitchen.meals[0]);
+		await svelte.tick();
+		api.setPlannedDraft('2026-02-29', 'Dinner', 4);
+		await api.saveMealChanges();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.kitchen.meals[0].date, '2024-02-29');
+		assert.match(api.mealDateError, /valid calendar date/);
+		assert.equal(focusedCount, 4);
 	} finally {
 		harness.dispose();
 	}

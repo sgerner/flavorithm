@@ -130,6 +130,93 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 		}),
 		false
 	);
+
+	// Thinking budget readiness checks
+	const budgetReasoning = {
+		supportsReasoning: true,
+		kind: 'budget' as const,
+		budgetMin: 1024,
+		budgetMax: 16384
+	};
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 512 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 1024.5 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: false, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning,
+			hasInvalidSettings: true
+		}),
+		false
+	);
 });
 
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
@@ -413,10 +500,25 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
+		get settingsSubmitted() { return settingsSubmitted; },
+		set settingsSubmitted(value: boolean) { settingsSubmitted = value; },
+		get aiBudgetInvalid() { return aiBudgetInvalid; },
+		set aiBudgetInvalid(value: boolean) { aiBudgetInvalid = value; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: 'auto' | 'local' | 'groq' | 'deepgram') { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get providers() { return providers; },
+		set providers(value: any[]) { providers = value; },
+		get dialogEl() { return dialogEl; },
+		set dialogEl(value: HTMLDivElement) { dialogEl = value; },
 		get toastMessage() { return toast; },
 		isAIReady,
 		restoreAIContinuation,
 		dismissAIContinuation,
+		confirmSettings,
 		closeDialog,
 		generate,
 		askButler,
@@ -485,10 +587,18 @@ type PageContinuationApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	settingsSubmitted: boolean;
+	aiBudgetInvalid: boolean;
+	voiceProvider: 'auto' | 'local' | 'groq' | 'deepgram';
+	voiceModel: string;
+	voiceApiKey: string;
+	providers: any[];
+	dialogEl: HTMLDivElement;
 	readonly toastMessage: string;
 	isAIReady: () => boolean;
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
+	confirmSettings: () => Promise<void>;
 	closeDialog: () => void;
 	generate: () => Promise<void>;
 	askButler: (
@@ -1335,6 +1445,137 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('confirmSettings blocks Done when AI or Voice settings are invalid, preserves pendingAIContinuation and live theme previews, and allows clean close via X or Escape', async () => {
+	let aiRequestCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				aiRequestCalls += 1;
+				return new Response(JSON.stringify({ recipes: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		api.user = { ...userA };
+		api.providers = [
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				auth: 'api-key',
+				apiFormat: 'anthropic',
+				models: [
+					{
+						id: 'claude-sonnet-4-5',
+						name: 'Claude Sonnet 4.5',
+						reasoning: {
+							supportsReasoning: true,
+							kind: 'budget',
+							budgetMin: 1024,
+							budgetMax: 16384
+						}
+					}
+				]
+			}
+		];
+		api.kitchen.preferences.provider = 'anthropic';
+		api.kitchen.preferences.model = 'claude-sonnet-4-5';
+		api.kitchen.preferences.reasoning = { enabled: true, budgetTokens: 2048 };
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Herb roasted salmon' };
+		api.modal = 'settings';
+		await svelte.tick();
+
+		// 1. Missing API key blocks Done, focuses first invalid control, keeps Settings open & continuation intact, suppresses toast
+		api.apiKey = '';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		assert.deepEqual(api.pendingAIContinuation, {
+			kind: 'generate',
+			prompt: 'Herb roasted salmon'
+		});
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 2. Live theme and dark-mode previews still apply while invalid thinking budget draft blocks Done
+		api.apiKey = 'sk-ant-valid';
+		api.aiBudgetInvalid = true;
+		api.kitchen.preferences.theme = 'terracotta';
+		api.kitchen.preferences.dark = true;
+		assert.equal(api.isAIReady(), false);
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 2);
+		assert.equal(api.kitchen.preferences.theme, 'terracotta');
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.kitchen.preferences.reasoning?.budgetTokens, 2048);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 3. Cloud voice provider (groq / deepgram) without voice API key blocks Done
+		api.aiBudgetInvalid = false;
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = '   ';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 4. Closing via X (closeDialog) with invalid budget closes cleanly without "Preferences saved." and dismisses unready continuation
+		api.voiceProvider = 'auto';
+		api.aiBudgetInvalid = true;
+		api.closeDialog();
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 5. Escape also closes Settings cleanly without "Preferences saved."
+		api.modal = 'settings';
+		await svelte.tick();
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 6. Valid settings allow Done to save and show "Preferences saved." when no continuation is pending
+		api.aiBudgetInvalid = false;
+		api.modal = 'settings';
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.toastMessage, 'Preferences saved.');
 	} finally {
 		harness.dispose();
 	}

@@ -7,16 +7,30 @@
 		model = $bindable(''),
 		apiKey = $bindable(''),
 		localAvailable,
-		userId
+		userId,
+		submitted = false
 	}: {
 		provider: VoiceProvider;
 		model: string;
 		apiKey: string;
 		localAvailable: boolean;
 		userId?: string;
+		submitted?: boolean;
 	} = $props();
 	let selected = $derived(voiceProviders.find((item) => item.id === provider)!);
 	let showLocalMissing = $derived(provider === 'local' && !localAvailable);
+	let cloudSelected = $derived(Boolean(userId) && 'models' in selected);
+	let modelError = $derived(
+		submitted &&
+			cloudSelected &&
+			'models' in selected &&
+			!(selected.models as readonly string[]).includes(model)
+			? 'Choose a voice model.'
+			: ''
+	);
+	let apiKeyError = $derived(
+		submitted && cloudSelected && !apiKey.trim() ? `Enter your ${selected.name} API key.` : ''
+	);
 	function save() {
 		if (userId) {
 			try {
@@ -65,7 +79,7 @@
 		>
 	</p>{/if}
 {#if 'models' in selected}<div in:revealMotion>
-		<FormField id="voice-model" label="Voice model">
+		<FormField id="voice-model" label="Voice model" error={modelError} alert>
 			{#snippet children(field)}
 				<select bind:value={model} onchange={save} {...field}
 					>{#each selected.models as item}<option value={item}>{item}</option>{/each}</select
@@ -76,6 +90,8 @@
 			id="voice-api-key"
 			label="Voice API key"
 			help={`Key stays in this tab until you reload or sign out. Recordings are sent to ${selected.name} for transcription.`}
+			error={apiKeyError}
+			alert={!modelError}
 		>
 			{#snippet children(field)}
 				<input

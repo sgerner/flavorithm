@@ -1,3 +1,4 @@
+import { validateThinkingBudget } from './form-validation.ts';
 import type { Preferences, User } from './types.ts';
 
 export const SCAN_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
@@ -23,21 +24,34 @@ export type ChatGPTConnectionStatus = {
 
 export function hasAIConnection(args: {
 	user: User | null;
-	preferences: Pick<Preferences, 'provider' | 'model'>;
+	preferences: Pick<Preferences, 'provider' | 'model' | 'reasoning'>;
 	apiKey: string;
 	activeChatGPTAccount?: ChatGPTConnectionStatus;
 	usingHostAI?: boolean;
+	modelReasoning?: { budgetMin?: number; budgetMax?: number } | null;
+	hasInvalidSettings?: boolean;
 }): boolean {
 	if (!args.user) return false;
 	if (args.usingHostAI) return true;
+	if (args.hasInvalidSettings) return false;
 	const isPlan = args.preferences.provider === 'chatgpt';
 	if (
 		(isPlan
 			? !args.activeChatGPTAccount?.connected || !args.activeChatGPTAccount.planEnabled
-			: !args.apiKey) ||
-		!args.preferences.model
+			: !args.apiKey.trim()) ||
+		!args.preferences.model.trim()
 	) {
 		return false;
+	}
+	const reasoning = args.preferences.reasoning;
+	if (reasoning?.enabled !== false && reasoning?.budgetTokens !== undefined) {
+		if (
+			validateThinkingBudget(reasoning.budgetTokens, args.modelReasoning, {
+				enabled: reasoning.enabled
+			})
+		) {
+			return false;
+		}
 	}
 	return true;
 }
