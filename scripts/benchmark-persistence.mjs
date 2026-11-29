@@ -346,20 +346,11 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			RESEND_API_KEY: '',
 			BRAVE_SEARCH_API_KEY: ''
 		},
+		detached: true,
 		stdio: 'ignore'
 	});
-	const chrome = spawn(
-		chromeBin,
-		[
-			'--headless=new',
-			'--no-sandbox',
-			'--disable-gpu',
-			`--user-data-dir=${userDataDir}`,
-			`--remote-debugging-port=${cdpPort}`,
-			'about:blank'
-		],
-		{ stdio: 'ignore' }
-	);
+	/** @type {import('node:child_process').ChildProcess | undefined} */
+	let chrome;
 
 	try {
 		for (let i = 0; i < 100; i += 1) {
@@ -371,12 +362,61 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			await pause(100);
 		}
 
+		// Seed the account and 297 KB kitchen fixture directly over HTTP in Node.
+		const regRes = await fetch(`${baseUrl}/api/auth`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', origin: baseUrl },
+			body: JSON.stringify({
+				action: 'register',
+				name: 'Chef Ada',
+				email: 'ada@example.com',
+				password: 'correct-horse-battery'
+			})
+		});
+		if (!regRes.ok) throw new Error(`register failed: ${regRes.status}`);
+		const rawSetCookie = regRes.headers.get('set-cookie') || '';
+		const sessionMatch = rawSetCookie.match(/flavorithm_session=([^;]+)/);
+		if (!sessionMatch) throw new Error('Missing flavorithm_session cookie from /api/auth');
+		const sessionCookieValue = sessionMatch[1];
+		const cookieHeader = `flavorithm_session=${sessionCookieValue}`;
+
+		const getRes = await fetch(`${baseUrl}/api/state`, {
+			headers: { cookie: cookieHeader }
+		});
+		const seedEtag = getRes.headers.get('etag');
+		const putRes = await fetch(`${baseUrl}/api/state`, {
+			method: 'PUT',
+			headers: {
+				'content-type': 'application/json',
+				origin: baseUrl,
+				cookie: cookieHeader,
+				...(seedEtag ? { 'if-match': seedEtag } : { 'if-none-match': '*' })
+			},
+			body: JSON.stringify({ state: fixture })
+		});
+		assert.equal(putRes.status, 200);
+
+		chrome = spawn(
+			chromeBin,
+			[
+				'--headless=new',
+				'--no-sandbox',
+				'--disable-gpu',
+				'--disable-dev-shm-usage',
+				'--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1,EXCLUDE localhost',
+				`--user-data-dir=${userDataDir}`,
+				`--remote-debugging-port=${cdpPort}`,
+				'about:blank'
+			],
+			{ detached: true, stdio: 'ignore' }
+		);
+
 		let pageWsUrl = '';
 		for (let i = 0; i < 100; i += 1) {
 			try {
 				const res = await fetch(`http://127.0.0.1:${cdpPort}/json`);
 				if (res.ok) {
-					/** @type {Array<{ type?: string; webSocketDebuggerUrl?: string }>} */
+					/** @type {Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>} */
 					const targets = await res.json();
 					const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
 					if (pageTarget?.webSocketDebuggerUrl) {
@@ -390,6 +430,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		}
 
 		const cdp = await connectCdp(pageWsUrl);
+		await cdp.send('Network.enable');
 		await cdp.send('Page.enable');
 		await cdp.send('Runtime.enable');
 		await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -398,8 +439,18 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			deviceScaleFactor: 1,
 			mobile: false
 		});
+		await cdp.send('Network.setCookie', {
+			name: 'flavorithm_session',
+			value: sessionCookieValue,
+			url: baseUrl,
+			httpOnly: true,
+			sameSite: 'Lax'
+		});
 		await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
 			source: `(() => {
+				try {
+					localStorage.setItem('flavorithm-started', 'yes');
+				} catch {}
 				const origSetItem = Storage.prototype.setItem;
 				window.__perfMetrics = {
 					setItems: [],
@@ -455,47 +506,16 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		};
 
 		await cdp.send('Page.navigate', { url: baseUrl });
-		await pause(1200);
-
-		const seedStatus = await evaluate(`(async () => {
-			const fixture = ${JSON.stringify(fixture)};
-			const reg = await fetch('/api/auth', {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({
-					action: 'register',
-					name: 'Chef Ada',
-					email: 'ada@example.com',
-					password: 'correct-horse-battery'
-				})
-			});
-			if (!reg.ok) throw new Error('register failed: ' + reg.status);
-			const getRes = await fetch('/api/state');
-			const etag = getRes.headers.get('etag');
-			const putRes = await fetch('/api/state', {
-				method: 'PUT',
-				headers: {
-					'content-type': 'application/json',
-					...(etag ? { 'if-match': etag } : { 'if-none-match': '*' })
-				},
-				body: JSON.stringify({ state: fixture })
-			});
-			if (!putRes.ok) throw new Error('seed put failed: ' + putRes.status);
-			localStorage.setItem('flavorithm-started', 'yes');
-			return putRes.status;
-		})()`);
-		assert.equal(seedStatus, 200);
-
-		await evaluate(`window.__beforeReload = true`);
-		await cdp.send('Page.reload', { ignoreCache: false });
 		for (let i = 0; i < 80; i += 1) {
 			try {
 				const ready = await evaluate(
-					`!window.__beforeReload && Boolean(document.querySelector('[aria-label="Open household and account"]') && document.documentElement.dataset.theme)`
+					`Boolean(document.querySelector('[aria-label="Open household and account"]') && document.documentElement.dataset.theme)`
 				);
 				if (ready) break;
-			} catch {}
-			if (i === 79) throw new Error('Hydrated signed-in kitchen did not become ready after reload');
+			} catch (err) {
+				if (String(err).includes('CDP timeout')) throw err;
+			}
+			if (i === 79) throw new Error('Hydrated signed-in kitchen did not become ready after load');
 			await pause(100);
 		}
 		await pause(300);
@@ -713,8 +733,18 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			immediateDurability: { ...immediateDurability, restoredAllergy }
 		};
 	} finally {
-		chrome.kill('SIGKILL');
-		server.kill('SIGKILL');
+		if (chrome?.pid) {
+			try {
+				process.kill(-chrome.pid, 'SIGKILL');
+			} catch {}
+			chrome.kill('SIGKILL');
+		}
+		if (server.pid) {
+			try {
+				process.kill(-server.pid, 'SIGKILL');
+			} catch {}
+			server.kill('SIGKILL');
+		}
 		rmSync(userDataDir, { recursive: true, force: true });
 	}
 }
