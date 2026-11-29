@@ -30,7 +30,7 @@
 
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
@@ -112,6 +112,7 @@
 	} from '#lib/ai-continuation.ts';
 	import {
 		buildShoppingList,
+		formatRecipeQuantity,
 		normalizeName,
 		parseIngredientLines,
 		preferenceSummary
@@ -191,7 +192,11 @@
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,
 		HOST_CONNECTION_ID,
+		buildAIPayload,
+		formatRetryWait,
+		parseRetryAfter,
 		reconcileModelPreferences,
+		resolveConnectionModel,
 		startConnectionPoll,
 		type ConnectionModel,
 		type ConnectionPollHandle,
@@ -345,6 +350,8 @@
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
 	let toastVersion = 0;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -365,7 +372,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -456,6 +464,8 @@
 		editingShoppingDraft = null;
 		shoppingFilter = 'all';
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+		pendingSyncEchoJson = null;
+		unmodifiedSyncEchoJson = null;
 	}
 	function saveLastAccount(account: User) {
 		if (managedAuth) return;
@@ -474,6 +484,7 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
+		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		kitchenLoaded = false;
@@ -558,6 +569,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -568,6 +585,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -583,18 +601,101 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
 	let verificationBusy = $state(false);
+	let profileName = $state('');
+	let profileEmail = $state('');
+	let profileCurrentPassword = $state('');
+	let profileBusy = $state(false);
+	let profileError = $state('');
+	let profileSubmitted = $state(false);
+	let profileFormEl = $state<HTMLFormElement | undefined>();
+	let currentPassword = $state('');
+	let newPassword = $state('');
+	let confirmNewPassword = $state('');
+	let passwordBusy = $state(false);
+	let passwordError = $state('');
+	let passwordSubmitted = $state(false);
+	let passwordFormEl = $state<HTMLFormElement | undefined>();
+	let profileEmailChanged = $derived(
+		Boolean(user && profileEmail.trim().toLowerCase() !== user.email.toLowerCase())
+	);
+	let profileDirty = $derived(
+		Boolean(user && (profileName.trim() !== user.name || profileEmailChanged))
+	);
+	let profileNameError = $derived(profileSubmitted ? validateRegistrationName(profileName) : '');
+	let profileEmailError = $derived(profileSubmitted ? validateEmail(profileEmail, 'register') : '');
+	let profilePasswordError = $derived(
+		profileSubmitted && profileEmailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: ''
+	);
+	let currentPasswordError = $derived(
+		passwordSubmitted ? validatePassword(currentPassword, 'login') : ''
+	);
+	let newPasswordError = $derived(
+		passwordSubmitted ? validatePassword(newPassword, 'register') : ''
+	);
+	let confirmPasswordError = $derived(
+		passwordSubmitted
+			? confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register')
+			: ''
+	);
+	let lastProfileUserKey = '';
+	$effect(() => {
+		const nextKey = user ? `${user.id}:${user.name}:${user.email}` : '';
+		if (nextKey !== lastProfileUserKey) {
+			lastProfileUserKey = nextKey;
+			profileName = user?.name ?? '';
+			profileEmail = user?.email ?? '';
+			profileCurrentPassword = '';
+			profileError = '';
+			profileSubmitted = false;
+		}
+	});
+	function resetAccountForms(account: User | null = user) {
+		profileName = account?.name ?? '';
+		profileEmail = account?.email ?? '';
+		profileCurrentPassword = '';
+		profileError = '';
+		profileSubmitted = false;
+		currentPassword = '';
+		newPassword = '';
+		confirmNewPassword = '';
+		passwordError = '';
+		passwordSubmitted = false;
+	}
 	type ChatGPTAccount = {
 		id: string;
 		label: string;
@@ -643,6 +744,11 @@
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
+	let catalogPromise: Promise<void> | null = null;
+	let connectionModel = $derived(
+		resolveConnectionModel(kitchen.preferences, providers, accountModels)
+	);
+	let aiController: AbortController | undefined;
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
@@ -743,6 +849,16 @@
 	let recoverEmailError = $derived(
 		formSubmitted && modal === 'recover' ? validateEmail(email, 'recover') : ''
 	);
+	let cliRecoverEmailError = $derived(
+		modal === 'recover' && !capabilities.emailDelivery && email.trim()
+			? validateEmail(email, 'recover')
+			: ''
+	);
+	let cliRecoverCommandEmail = $derived(
+		email.trim() && !validateEmail(email, 'recover')
+			? email.trim().toLowerCase()
+			: 'you@example.com'
+	);
 	let resetPasswordError = $derived(
 		formSubmitted && modal === 'reset' ? validatePassword(password, 'reset') : ''
 	);
@@ -761,7 +877,6 @@
 			emailDelivery: Boolean(data.capabilities?.emailDelivery),
 			recipeSearch: Boolean(data.capabilities?.recipeSearch)
 		};
-		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
 		const changedIdentity =
@@ -930,31 +1045,114 @@
 				all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
 		)
 	);
+	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
+	let pantryCategoryOverflow = $state({ left: false, right: false });
+	function syncPantryCategoryOverflow() {
+		if (!pantryCategoryTabs) {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		pantryCategoryOverflow = filterTabsOverflow({
+			scrollLeft: pantryCategoryTabs.scrollLeft,
+			clientWidth: pantryCategoryTabs.clientWidth,
+			scrollWidth: pantryCategoryTabs.scrollWidth
+		});
+	}
+	$effect(() => {
+		const currentPage = page;
+		const currentCategory = pantryCategory;
+		const _categories = pantryCategories;
+		const container = pantryCategoryTabs;
+		if (currentPage !== 'pantry' || !container) return;
+		void _categories;
+		let cancelled = false;
+		void tick().then(() => {
+			if (cancelled || pantryCategoryTabs !== container) return;
+			const targetKey = currentCategory.trim().toLowerCase() || 'all';
+			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+			const pill = buttons.find((button) => button.dataset.category === targetKey);
+			if (pill) {
+				const containerRect = container.getBoundingClientRect();
+				const pillRect = pill.getBoundingClientRect();
+				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
+				const left = filterTabScrollTarget({
+					clientWidth: container.clientWidth,
+					scrollWidth: container.scrollWidth,
+					pillLeft,
+					pillWidth: pillRect.width
+				});
+				if (Math.abs(container.scrollLeft - left) > 1) {
+					container.scrollTo({
+						left,
+						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
+					});
+				}
+			}
+			syncPantryCategoryOverflow();
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+	$effect(() => {
+		const container = pantryCategoryTabs;
+		if (!container || typeof window === 'undefined') {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		syncPantryCategoryOverflow();
+		const observer =
+			typeof ResizeObserver !== 'undefined'
+				? new ResizeObserver(() => syncPantryCategoryOverflow())
+				: null;
+		observer?.observe(container);
+		window.addEventListener('resize', syncPantryCategoryOverflow);
+		void document.fonts?.ready?.then(() => {
+			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
+		});
+		return () => {
+			observer?.disconnect();
+			window.removeEventListener('resize', syncPantryCategoryOverflow);
+		};
+	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
 			pantryDraft = null;
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			await savePantryEdit(false);
+		}
+		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
 		pantryDraft = {
-			id: item.id,
-			quantity: item.quantity,
-			unit: item.unit,
-			category: item.category.trim() || 'Pantry',
-			expires: item.expires ?? ''
+			id: target.id,
+			name: target.name,
+			fallbackQuantity: target.quantity,
+			quantity: target.quantity,
+			unit: target.unit,
+			category: target.category.trim() || 'Pantry',
+			expires: target.expires ?? ''
 		};
 		await tick();
-		document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
+		(
+			document.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-input') ??
+			document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')
+		)?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
+			const normalized = normalizePantryDraft(draft, {
+				name: item.name,
+				quantity: item.quantity
+			});
 			const currentCategory = item.category.trim() || 'Pantry';
 			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 			const changed =
+				item.name !== normalized.name ||
 				item.quantity !== normalized.quantity ||
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
@@ -962,7 +1160,7 @@
 			const updated: AppState['pantry'][number] = {
 				...(changed ? promoteSampleIngredient(item) : item),
 				id: item.id,
-				name: item.name,
+				name: normalized.name,
 				quantity: normalized.quantity,
 				unit: normalized.unit,
 				category: normalized.category
@@ -1086,25 +1284,130 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideToast(active);
+	}
+	function rememberToastReturnFocus(candidate: unknown) {
+		if (!candidate || typeof candidate !== 'object') return;
+		if (typeof document !== 'undefined') {
+			if (candidate === document.body || candidate === document.documentElement) return;
+		}
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		const shouldRestoreFocus =
+			Boolean(toast) &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					typeof document !== 'undefined' &&
+					(active === document.body || active === document.documentElement)));
+		const returnTarget = toastReturnFocus;
+		toast = '';
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		toastReturnFocus = null;
+		toastVersion++;
+		if (!activeToastNode && typeof document !== 'undefined') {
+			document.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
+	}
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			if (activeToastNode !== node || typeof document === 'undefined') return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const computedBottom =
+				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+					? Number.parseFloat(window.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			document.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const observer =
+			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					if (typeof document !== 'undefined') {
+						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+					}
+				}
+			}
+		};
+	}
 	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
+		if (typeof document !== 'undefined') {
+			rememberToastReturnFocus(document.activeElement);
+		}
 		toast = message;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
 			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
+					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+					dismissToast();
 					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
+					if (!toast && canRestoreFocus(restoreTarget)) {
+						restoreTarget.focus({ preventScroll: true });
+					}
 				}
 			: null;
 		const version = ++toastVersion;
 		setTimeout(
 			() => {
 				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
+					dismissToast();
 				}
 			},
 			undo ? 10000 : 4200
@@ -1253,9 +1556,19 @@
 				void reconnectKitchen();
 				notify('Your household changed in another tab. Checking for updates.');
 			}
-			throw Object.assign(new Error(data.error || 'Something went wrong. Please try again.'), {
+			const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
+			let message = data.error || 'Something went wrong. Please try again.';
+			if (
+				response.status === 429 &&
+				retryAfter &&
+				!/\b\d+\s+(?:second|minute|hour)/i.test(message)
+			) {
+				message = `${message.replace(/\s*$/, '')} Try again in ${formatRetryWait(retryAfter)}.`;
+			}
+			throw Object.assign(new Error(message), {
 				status: response.status,
-				...(typeof data?.code === 'string' ? { code: data.code } : {})
+				...(typeof data?.code === 'string' ? { code: data.code } : {}),
+				...(retryAfter !== undefined ? { retryAfter } : {})
 			});
 		}
 		if (url === '/api/state') stateEtag = data.state ? response.headers.get('etag') : null;
@@ -1290,6 +1603,8 @@
 		}
 	});
 	let stateEtag: string | null = null;
+	let pendingSyncEchoJson: string | null = null;
+	let unmodifiedSyncEchoJson: string | null = null;
 	let writeChain = Promise.resolve();
 	let saveTimer: ReturnType<typeof setTimeout>;
 	$effect(() => {
@@ -1299,6 +1614,10 @@
 		document.documentElement.classList.toggle('dark', kitchen.preferences.dark);
 		if (managedAuth && (!user || !kitchenLoaded)) return;
 		const sanitized = sanitizeKitchenState(JSON.parse(rawSnapshot));
+		const sanitizedJson = JSON.stringify(sanitized);
+		const isSyncEcho = pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson;
+		pendingSyncEchoJson = null;
+		if (!isSyncEcho) unmodifiedSyncEchoJson = null;
 		if (!managedAuth && !user && guestPersistenceReady) {
 			try {
 				localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitized));
@@ -1312,7 +1631,7 @@
 				);
 			}
 		}
-		if (user) kitchenSync?.stage(sanitized);
+		if (user) kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 		clearTimeout(saveTimer);
 		if (user && pendingSync && !syncing && !syncErrors && online)
 			saveTimer = setTimeout(() => {
@@ -1346,7 +1665,11 @@
 			getUser: () => user,
 			getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
 			setState: (state) => {
-				kitchen = sanitizeKitchenState(state);
+				const sanitized = sanitizeKitchenState(state);
+				const serialized = JSON.stringify(sanitized);
+				pendingSyncEchoJson = serialized;
+				unmodifiedSyncEchoJson = serialized;
+				kitchen = sanitized;
 			},
 			onStatus: (status) => {
 				syncReady = status.ready;
@@ -1498,6 +1821,9 @@
 						if (!returnFromChatGPT && online && kitchenSync?.snapshot()) {
 							await retrySync();
 						}
+						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
+							void loadModelCatalog();
+						}
 					} catch (stateError) {
 						syncing = false;
 						kitchenSync?.failLoad((stateError as Error).message);
@@ -1566,23 +1892,46 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
 		calendarMediaChanged();
 		calendarMedia?.addEventListener('change', calendarMediaChanged);
+		const releaseSyncLease = () => {
+			kitchenSync?.releaseLease();
+		};
+		const refreshSyncLease = () => {
+			if (document.visibilityState === 'visible') kitchenSync?.refreshLease();
+		};
+		const restoreSyncLease = () => {
+			kitchenSync?.refreshLease();
+		};
+		const leaseRefreshTimer = window.setInterval(() => {
+			kitchenSync?.refreshLease();
+		}, 30_000);
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
 		window.addEventListener('beforeinstallprompt', install);
+		window.addEventListener('pagehide', releaseSyncLease);
+		window.addEventListener('pageshow', restoreSyncLease);
+		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
 			calendarMedia?.removeEventListener('change', calendarMediaChanged);
 			window.removeEventListener('beforeinstallprompt', install);
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
+			window.removeEventListener('pagehide', releaseSyncLease);
+			window.removeEventListener('pageshow', restoreSyncLease);
+			document.removeEventListener('visibilitychange', refreshSyncLease);
+			clearInterval(leaseRefreshTimer);
+			kitchenSync?.releaseLease();
 			clearTimeout(saveTimer);
 			connectionPoll?.stop();
 			connectionPopup?.close();
+			aiController?.abort();
 			cancelScan(true);
 			voiceCapture?.cancel();
 		};
@@ -1649,7 +1998,14 @@
 		clearTimeout(saveTimer);
 		await writeChain;
 		if (user && kitchenSync) {
-			kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+			const sanitized = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
+			const sanitizedJson = JSON.stringify(sanitized);
+			const isSyncEcho =
+				(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
+				(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
+			pendingSyncEchoJson = null;
+			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
+			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 			await kitchenSync.sync();
 			if (kitchenSync.snapshot())
 				throw new Error(
@@ -1865,6 +2221,7 @@
 				await refreshConnections().catch(() =>
 					notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
 				);
+				void loadModelCatalog();
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			if (nextStep === 'settings') {
@@ -1918,6 +2275,7 @@
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			resetAccountForms(null);
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -1951,11 +2309,14 @@
 	}
 	function clearAIConnectionState() {
 		connectionAttempt++;
+		aiController?.abort();
+		aiController = undefined;
 		connectionActive = false;
 		apiKey = '';
 		providers = [];
 		accountModels = [];
 		catalogVersion++;
+		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
 		connectionPoll?.stop();
@@ -1973,7 +2334,7 @@
 		const owner = user.id;
 		catalogLoading = true;
 		catalogError = '';
-		await runConcurrentModelCatalog({
+		const run = runConcurrentModelCatalog({
 			connectionsTask,
 			isCurrent: () => version === catalogVersion && user?.id === owner,
 			getEntitledAccountId: () =>
@@ -1983,9 +2344,11 @@
 				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
 				if (catalog.status === 'fulfilled') providers = catalog.value.providers;
-				else
+				else {
+					providers = [];
 					catalogError =
 						(catalog.reason as Error)?.message || 'The provider catalog could not be loaded.';
+				}
 				if (account.status === 'fulfilled')
 					accountModels = account.value?.providers[0]?.models || [];
 				else {
@@ -2030,6 +2393,22 @@
 				catalogLoading = false;
 			}
 		});
+		catalogPromise = run;
+		try {
+			await run;
+		} finally {
+			if (catalogPromise === run) catalogPromise = null;
+		}
+	}
+	async function ensureModelCatalog() {
+		if (!user) return;
+		if (catalogPromise) {
+			await catalogPromise.catch(() => {});
+			return;
+		}
+		if (!connectionModel.catalogLoaded && !catalogError) {
+			await loadModelCatalog();
+		}
 	}
 	async function refreshConnections() {
 		if (!user) return;
@@ -2056,6 +2435,7 @@
 		}
 		modal = 'settings';
 		error = '';
+		resetAccountForms(user);
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
 				? 'ai-connection-heading'
@@ -2065,7 +2445,11 @@
 		await runOpenSettingsWorkflow({
 			initialUserId: user?.id ?? null,
 			getCurrentUserId: () => user?.id ?? null,
-			refreshAuth,
+			refreshAuth: async () => {
+				const result = await refreshAuth();
+				resetAccountForms(user);
+				return result;
+			},
 			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
 			onReadyToFocus: headingId
 				? async () => {
@@ -2506,6 +2890,7 @@
 	}
 	async function needAI() {
 		if (!user) {
+			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
 			openAuthentication();
 			notify(
 				managedAuth
@@ -2521,6 +2906,7 @@
 		}
 		const isPlan = kitchen.preferences.provider === 'chatgpt';
 		if (!hasPersonalAIReady()) {
+			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
 			void openSettings(true);
 			notify(
 				isPlan
@@ -2529,43 +2915,47 @@
 			);
 			return false;
 		}
+		if (connectionModel.modelOmitted) {
+			notify(
+				`Model “${kitchen.preferences.model}” is not in the loaded catalog. Choose an available model in Settings if requests fail.`
+			);
+		} else if (!connectionModel.catalogLoaded && !catalogLoading) {
+			void loadModelCatalog();
+		}
 		return true;
+	}
+	function startAIRequest() {
+		aiController?.abort();
+		const current = new AbortController();
+		aiController = current;
+		return current;
+	}
+	function cancelAIRequest(message = 'Request cancelled.') {
+		if (!aiController) return;
+		aiController.abort();
+		aiController = undefined;
+		busy = false;
+		if (modal === 'generate' || modal === 'search') error = message;
+		notify(message);
 	}
 	async function ai(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) {
 		const isSearch = action === 'search';
 		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-		const buildPayload = (hostMode: boolean) => ({
-			action,
-			...(isSearch
-				? {}
-				: hostMode && chatGPT.host
-					? {
-							usePersonalAI: false,
-							provider: 'chatgpt',
-							model: chatGPT.host.model,
-							connectionId: HOST_CONNECTION_ID
-						}
-					: {
-							usePersonalAI: true,
-							...(kitchen.preferences.provider === 'chatgpt'
-								? { connectionId: kitchen.preferences.chatgptAccountId }
-								: { apiKey }),
-							provider: kitchen.preferences.provider,
-							model: kitchen.preferences.model,
-							reasoning: kitchen.preferences.reasoning
-						}),
-			...(action === 'capture' || action === 'chat' || isSearch
-				? {}
-				: {
-						pantry: kitchen.pantry.filter(
-							(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-						),
-						preferences: kitchen.preferences,
-						recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
-						prompt
-					}),
-			...extra
-		});
+		const activePantry = kitchen.pantry.filter(
+			(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
+		);
+		const buildPayload = (hostMode: boolean) =>
+			buildAIPayload(action, {
+				preferences: kitchen.preferences,
+				apiKey,
+				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
+				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
+				usePersonalAI: !hostMode,
+				pantry: activePantry,
+				recipes: kitchen.recipes,
+				prompt,
+				extra
+			});
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
@@ -2649,7 +3039,6 @@
 		const result = await ai(
 			'chat',
 			{
-				prompt: message,
 				messages: [
 					...pairButlerHistory(
 						history,
@@ -2764,7 +3153,7 @@
 				void openLeaveHousehold();
 				break;
 			case 'scan':
-				if (!scanBusy && !busy && !voiceBusy) imageInput?.click();
+				void openPantryPhotoScan();
 				break;
 			case 'dictate':
 				dictateRecipe();
@@ -2796,23 +3185,50 @@
 			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
 			return;
 		}
+		const current = startAIRequest();
 		busy = true;
 		error = '';
 		try {
-			const result = await ai('generate');
+			const result = await ai('generate', {}, current.signal);
+			if (current.signal.aborted) return;
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
+			prompt = '';
 			modal = '';
 			page = 'discover';
+			priorityPantryIds = [];
 			filter = 'For you';
 			notify('Recipes generated.');
 		} catch (e) {
+			if (current.signal.aborted) {
+				if (!error) error = 'Request cancelled.';
+				return;
+			}
 			error = (e as Error).message;
 			notify(error);
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			if (aiController === current) {
+				aiController = undefined;
+				busy = false;
+			}
 		}
+	}
+	async function openPantryPhotoScan() {
+		if (scanBusy || busy || voiceBusy) return;
+		if (isAIReady() && !usingHostAI) {
+			await ensureModelCatalog();
+			if (scanBusy || busy || voiceBusy) return;
+			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
+				if (modal === 'pantry') resumeDialog = 'pantry';
+				void openSettings(true);
+				notify(
+					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
+				);
+				return;
+			}
+		}
+		imageInput?.click();
 	}
 	async function scan(event: Event) {
 		const input = (event.currentTarget ?? event.target) as HTMLInputElement | null;
@@ -2844,6 +3260,21 @@
 				modal = 'pantry';
 			}
 			return;
+		}
+		if (!usingHostAI) {
+			await ensureModelCatalog();
+			if (scanBusy || busy || voiceBusy) return;
+			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
+				await openSettings(true);
+				recordAIContinuation({
+					kind: 'scan',
+					returnToPantryModal: startedInPantryModal || fromContinuation
+				});
+				notify(
+					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
+				);
+				return;
+			}
 		}
 		const generation = ++scanGeneration;
 		const currentController = new AbortController();
@@ -3310,6 +3741,8 @@
 		}
 		plannerScrollByWeek.set(weekOffset, calendarGrid.scrollLeft);
 	}
+	const HORIZONTAL_CALENDAR_MEDIA =
+		'(max-width: 900px), (max-height: 500px) and (orientation: landscape)';
 	async function restoreCalendarScroll(targetOffset: number) {
 		const token = ++calendarScrollToken;
 		calendarScrollPendingToken = token;
@@ -3322,7 +3755,7 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -3345,7 +3778,7 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -3397,7 +3830,7 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return undefined;
@@ -3809,7 +4242,10 @@
 		);
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
-		prompt = `Use these ingredients first, prioritizing them because they are expiring: ${names.join(', ')}. Build a practical recipe that uses as much of them as possible while following my preferences.`;
+		const prefix = 'Use these ingredients first, prioritizing them because they are expiring: ';
+		const suffix =
+			'. Build a practical recipe that uses as much of them as possible while following my preferences.';
+		prompt = `${prefix}${names.join(', ').slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		lastActivePill = 'filter';
@@ -3828,9 +4264,16 @@
 					item.name.trim()
 			)
 			.map((item) => item.name.trim());
-		prompt = stockedNames.length
-			? `Build practical recipes around what is currently in my pantry: ${stockedNames.slice(0, 12).join(', ')}.`
-			: '';
+		if (stockedNames.length) {
+			const prefix = 'Build practical recipes around what is currently in my pantry: ';
+			const suffix = '.';
+			prompt = `${prefix}${stockedNames
+				.slice(0, 12)
+				.join(', ')
+				.slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
+		} else {
+			prompt = '';
+		}
 		priorityPantryIds = [];
 		query = '';
 		lastActivePill = 'filter';
@@ -4089,20 +4532,30 @@
 			});
 			return;
 		}
+		const current = startAIRequest();
 		busy = true;
 		try {
-			const result = await ai('nutrition', { recipe: selected });
+			const result = await ai('nutrition', { recipe: selected }, current.signal);
+			if (current.signal.aborted || !selected) return;
 			selected.nutrition = result.nutrition;
 			selected.nutritionStale = false;
 			kitchen.recipes = [...kitchen.recipes];
 			notify('Nutrition estimate refreshed, per serving.');
 		} catch (e) {
+			if (current.signal.aborted) return;
 			notify((e as Error).message);
 		} finally {
-			busy = false;
+			if (aiController === current) {
+				aiController = undefined;
+				busy = false;
+			}
 		}
 	}
 	function closeDialog() {
+		if (modal === 'generate' || modal === 'search') {
+			if (aiController) cancelAIRequest();
+			prompt = '';
+		}
 		if (
 			modal === 'settings' &&
 			(connectionActive ||
@@ -4132,6 +4585,7 @@
 			inviteCode = '';
 			currentInviteId = '';
 		}
+		if (modal === 'settings') resetAccountForms(user);
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
 			clearVoiceSession();
 		}
@@ -4159,6 +4613,8 @@
 			if (voiceTarget === 'import') clearVoiceSession();
 			importSession = { ...emptyImportSession(), text };
 		}
+		if (user && !usingHostAI && !connectionModel.catalogLoaded && !catalogLoading)
+			void loadModelCatalog();
 		error = '';
 		mobileNav = false;
 		modal = 'import';
@@ -4237,6 +4693,17 @@
 			recordAIContinuation({ kind: 'import' });
 			return null;
 		}
+		if (input.image && !usingHostAI) {
+			await ensureModelCatalog();
+			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
+				resumeDialog = 'import';
+				void openSettings(true);
+				notify(
+					'Your selected model accepts text only and cannot read photos. Choose a model with image input in Settings.'
+				);
+				return null;
+			}
+		}
 		return ai('capture', input, signal);
 	}
 	function saveImportedRecipe(recipe: Recipe) {
@@ -4297,7 +4764,16 @@
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
 			if (ready && currentUser && (!managedAuth || kitchenLoaded)) {
-				kitchenSync?.stage(sanitizeKitchenState(currentState));
+				const sanitized = sanitizeKitchenState(currentState);
+				const sanitizedJson = JSON.stringify(sanitized);
+				const isSyncEcho =
+					(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
+					(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
+				if (!isSyncEcho) {
+					pendingSyncEchoJson = null;
+					unmodifiedSyncEchoJson = null;
+				}
+				kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 			}
 			const result = await exportKitchenArchive({
 				user: currentUser,
@@ -4382,6 +4858,7 @@
 			clearAIConnectionState();
 			resetPantryFilters();
 			deletePassword = '';
+			resetAccountForms(null);
 			stateEtag = null;
 			kitchen = createInitialState();
 			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -4413,6 +4890,92 @@
 			verificationBusy = false;
 		}
 	}
+	async function saveAccountProfile(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		const nextName = profileName.trim();
+		const nextEmail = profileEmail.trim();
+		const emailChanged = nextEmail.toLowerCase() !== user.email.toLowerCase();
+		profileError = '';
+		error = '';
+		const nameErr = validateRegistrationName(profileName);
+		const emailErr = validateEmail(profileEmail, 'register');
+		const passErr = emailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: '';
+		if (nameErr || emailErr || passErr) {
+			profileSubmitted = true;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+			return;
+		}
+		profileSubmitted = false;
+		profileBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'updateAccountProfile',
+				name: nextName,
+				email: nextEmail,
+				...(emailChanged ? { currentPassword: profileCurrentPassword } : {})
+			});
+			user = result.user;
+			try {
+				localStorage.setItem('flavorithm-last-account', JSON.stringify(result.user));
+			} catch {}
+			resetAccountForms(result.user);
+			notify(
+				emailChanged
+					? 'Account email updated. Other sessions have been signed out and verification has been reset.'
+					: 'Display name updated.'
+			);
+		} catch (e) {
+			profileError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+		} finally {
+			profileBusy = false;
+		}
+	}
+	async function submitPasswordChange(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		passwordError = '';
+		error = '';
+		const curErr = validatePassword(currentPassword, 'login');
+		const nextErr = validatePassword(newPassword, 'register');
+		const confirmErr =
+			confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register');
+		if (curErr || nextErr || confirmErr) {
+			passwordSubmitted = true;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+			return;
+		}
+		passwordSubmitted = false;
+		passwordBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'changePassword',
+				currentPassword,
+				newPassword
+			});
+			user = result.user;
+			currentPassword = '';
+			newPassword = '';
+			confirmNewPassword = '';
+			notify('Password updated. Other sessions have been signed out.');
+		} catch (e) {
+			passwordError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+		} finally {
+			passwordBusy = false;
+		}
+	}
 	async function recover(event: SubmitEvent) {
 		event.preventDefault();
 		if (managedAuth) {
@@ -4421,7 +4984,7 @@
 		}
 		if (modal !== 'reset' && !capabilities.emailDelivery) {
 			error =
-				'Password recovery is unavailable. Ask the server operator to configure email delivery.';
+				'Email recovery is unavailable on this server. Reset the password with npm run auth:reset-password.';
 			return;
 		}
 		error = '';
@@ -4503,7 +5066,9 @@
 	async function exportList() {
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+			.map(
+				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -4540,24 +5105,59 @@
 			openAuthentication();
 			return;
 		}
+		const current = startAIRequest();
 		busy = true;
 		error = '';
 		try {
-			searchResults = (await ai('search', { prompt: prompt || 'seasonal weeknight recipes' }))
-				.results;
+			const result = await ai(
+				'search',
+				{ prompt: (prompt.trim() || 'seasonal weeknight recipes').slice(0, 2000) },
+				current.signal
+			);
+			if (current.signal.aborted) return;
+			searchResults = result.results;
 		} catch (e) {
+			if (current.signal.aborted) {
+				if (!error) error = 'Request cancelled.';
+				return;
+			}
 			error = (e as Error).message;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			if (aiController === current) {
+				aiController = undefined;
+				busy = false;
+			}
 		}
 	}
+	function handleWindowFocusIn(e: FocusEvent) {
+		if (toast) rememberToastReturnFocus(e.target);
+	}
 	function handleWindowKeydown(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
+		if (e.key !== 'Escape' || e.defaultPrevented) return;
+		if (toast && isFocusInToast(e.target)) {
+			e.preventDefault?.();
+			dismissToast(true);
+			return;
+		}
 		const overlayOpen = Boolean(modal || selected || editingRecipe || butlerOpen || mobileNav);
-		if (!overlayOpen && pantryDraft) {
-			void cancelPantryEdit();
+		if (!overlayOpen) {
+			if (pantryDraft) {
+				e.preventDefault?.();
+				void cancelPantryEdit();
+				return;
+			}
+			if (page === 'shopping' && editingShoppingId) {
+				e.preventDefault?.();
+				void cancelEditingShoppingItem();
+				return;
+			}
+			if (toast) {
+				e.preventDefault?.();
+				dismissToast(false, true);
+			}
+			return;
 		}
 		mobileNav = false;
 		if (modal) closeDialog();
@@ -4565,13 +5165,13 @@
 			editingRecipe = null;
 			editingRecipeMode = 'edit';
 		} else if (selected) {
+			if (busy) cancelAIRequest();
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
-		}
-		if (!overlayOpen && !e.defaultPrevented && page === 'shopping' && editingShoppingId) {
-			e.preventDefault();
-			void cancelEditingShoppingItem();
+		} else if (butlerOpen) {
+			if (butlerChat?.close) void butlerChat.close();
+			else butlerOpen = false;
 		}
 	}
 </script>
@@ -4646,7 +5246,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <input
 	class="visually-hidden"
 	tabindex="-1"
@@ -4805,7 +5405,7 @@
 							aria-label="Scan ingredients from a photo"
 							aria-busy={scanBusy}
 							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}><Camera size={19} /></button
+							onclick={openPantryPhotoScan}><Camera size={19} /></button
 						>
 						<button
 							class="secondary"
@@ -4831,7 +5431,7 @@
 									aria-label="Scan ingredients from a photo"
 									aria-busy={scanBusy}
 									disabled={scanBusy || busy || voiceBusy}
-									onclick={() => imageInput.click()}><Camera size={20} /></button
+									onclick={openPantryPhotoScan}><Camera size={20} /></button
 								><button
 									class="banner-icon"
 									type="button"
@@ -4841,7 +5441,7 @@
 								>
 							</div>
 						</div>
-						<div class="banner-visual">
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
 							<img
 								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 								alt="A colorful bowl of fresh vegetables and greens"
@@ -4967,6 +5567,7 @@
 								<div class="recipe-image">
 									<button
 										class="image-open"
+										use:recipeCover={recipe}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -4975,7 +5576,6 @@
 										aria-label={`Open ${recipe.title}`}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt={recipe.title}
 											loading={i > 2 ? 'lazy' : 'eager'}
 										/></button
@@ -5093,7 +5693,7 @@
 							type="button"
 							aria-busy={scanBusy}
 							disabled={scanBusy || busy || voiceBusy}
-							onclick={() => imageInput.click()}
+							onclick={openPantryPhotoScan}
 							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
 						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
 							><Mic size={17} /> Tell us what you have</button
@@ -5106,11 +5706,19 @@
 					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
-						<label class="search-box pantry-search">
-							<Search size={17} aria-hidden="true" /><span class="visually-hidden"
-								>Search pantry</span
-							><input type="search" placeholder="Search pantry" bind:value={pantryQuery} />
-						</label>
+						<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
+							<Search size={17} aria-hidden="true" /><input
+								type="search"
+								aria-label="Search pantry"
+								placeholder="Search pantry"
+								bind:value={pantryQuery}
+							/>{#if pantryQuery}<button
+									type="button"
+									class="search-clear"
+									aria-label="Clear search"
+									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+								>{/if}
+						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
@@ -5126,22 +5734,37 @@
 						</div>
 					</div>
 					{#if pantryCategories.length}<div
-							class="filter-tabs pantry-categories"
-							role="group"
-							aria-label="Filter pantry by category"
+							class="filter-tabs-scroll"
+							class:can-scroll-left={pantryCategoryOverflow.left}
+							class:can-scroll-right={pantryCategoryOverflow.right}
 						>
-							<ToggleButton
-								class={{ active: pantryCategory === 'all' }}
-								pressed={pantryCategory === 'all'}
-								onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
-							>{#each pantryCategories as category (category.key)}<ToggleButton
-									class={{ active: pantryCategory.toLowerCase() === category.key }}
-									pressed={pantryCategory.toLowerCase() === category.key}
-									onclick={() =>
-										(pantryCategory =
-											pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-									>{category.label}</ToggleButton
-								>{/each}
+							<div
+								class="filter-tabs pantry-categories"
+								role="group"
+								aria-label="Filter pantry by category"
+								bind:this={pantryCategoryTabs}
+								onscroll={syncPantryCategoryOverflow}
+							>
+								<ToggleButton
+									data-category="all"
+									class={{ active: pantryCategory === 'all' }}
+									pressed={pantryCategory === 'all'}
+									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+								>{#each pantryCategories as category (category.key)}<ToggleButton
+										data-category={category.key}
+										class={{ active: pantryCategory.toLowerCase() === category.key }}
+										pressed={pantryCategory.toLowerCase() === category.key}
+										onclick={() =>
+											(pantryCategory =
+												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+											class="category-count"
+											>{category.count}<span class="visually-hidden"
+												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+											></span
+										></ToggleButton
+									>{/each}
+							</div>
 						</div>{/if}
 				</div>
 				<div class="pantry-table">
@@ -5176,10 +5799,20 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(item.name)}</span
+														>{ingredientEmoji(pantryDraft.name || item.name)}</span
 													><span class="ingredient-title-line"
-														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
+															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
+																>{item.name}</span
+															></label
+														><input
+															id={`pantry-name-${itemDomId}`}
+															class="pantry-name-input"
+															type="text"
+															maxlength="200"
+															bind:value={pantryDraft.name}
+															onkeydown={handlePantryInputKeydown}
+														/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 													>
 												</span>
 												<div class="pantry-edit-actions">
@@ -5400,6 +6033,7 @@
 												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
 													<button
 														class="meal-open"
+														use:recipeCover={recipe}
 														onclick={() => {
 															selectedMealServings = meal.servings;
 															selectedDetailTab = 'recipe';
@@ -5407,7 +6041,6 @@
 														}}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
-																onerror={(event) => recipeImageError(event, recipe)}
 																alt=""
 																width="180"
 																height="65"
@@ -5453,10 +6086,9 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row">
+								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt=""
 											width="54"
 											height="48"
@@ -5628,9 +6260,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -5656,7 +6288,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
+										>{formatRecipeQuantity(item.quantity)}
 										{item.unit}<button
 											type="button"
 											class="text-button"
@@ -5702,16 +6334,15 @@
 <div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
-{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+{#if toast}<div
+		class="toast"
+		use:trackToastClearance={toast}
+		transition:revealMotion|global={{ y: 25, duration: 250 }}
+	>
 		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
 				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
+			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
+			><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
@@ -5725,6 +6356,7 @@
 			}
 		}
 		close={() => {
+			if (busy) cancelAIRequest();
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
@@ -5738,6 +6370,7 @@
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
+		oncancel={() => cancelAIRequest()}
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
@@ -5794,6 +6427,11 @@
 				>
 				{#if modal === 'import'}<RecipeImport
 						bind:session={importSession}
+						visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+						opensettings={() => {
+							resumeDialog = 'import';
+							void openSettings(true);
+						}}
 						capture={captureImport}
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
@@ -5931,7 +6569,7 @@
 								type="button"
 								class="secondary"
 								aria-busy={scanBusy}
-								onclick={() => imageInput.click()}
+								onclick={openPantryPhotoScan}
 								disabled={scanBusy || busy || voiceBusy}
 								><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
 							><button type="submit" class="primary" disabled={voiceBusy || busy}
@@ -5994,14 +6632,17 @@
 								/>
 							{/snippet}
 						</FormField>
-						{#if authMode === 'login' && capabilities.emailDelivery}<button
+						{#if authMode === 'login'}<button
 								type="button"
 								class="text-button"
 								onclick={() => {
 									modal = 'recover';
 									formSubmitted = false;
 									error = '';
-								}}>Forgot your password?</button
+								}}
+								>{capabilities.emailDelivery
+									? 'Forgot your password?'
+									: 'Forgot your password? CLI recovery'}</button
 							>{/if}{#if error || authValidationSummary}<p
 								class="error"
 								id="auth-form-error"
@@ -6036,12 +6677,18 @@
 						<FormField
 							id="generate-prompt"
 							label="What are you in the mood for?"
+							helpIds={[
+								!usingHostAI && connectionModel.modelOmitted
+									? 'generate-omitted-model-help'
+									: undefined
+							]}
 							errorId={error ? 'generate-form-error' : undefined}
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
 								<textarea
 									rows="3"
+									maxlength="2000"
 									bind:value={prompt}
 									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 									{...field}></textarea>
@@ -6081,11 +6728,28 @@
 								/>
 							{/snippet}
 						</FormField>
+						{#if !usingHostAI && connectionModel.modelOmitted}<p
+								class="field-help"
+								id="generate-omitted-model-help"
+								role="status"
+							>
+								Model “{kitchen.preferences.model}” is not in the loaded catalog. Choose an
+								available model in Settings if generation fails.
+							</p>{/if}
 						{#if error}<p class="error" id="generate-form-error" role="alert">
 								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
-						>
+							</p>{/if}
+						<div class="dialog-actions">
+							{#if busy}<button
+									class="secondary"
+									type="button"
+									onclick={() => cancelAIRequest('Request cancelled. Your prompt is still here.')}
+									>Cancel</button
+								>{/if}
+							<button type="submit" class="primary full" disabled={busy}
+								><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
+							>
+						</div>
 					</form>
 				{:else if modal === 'settings'}
 					<h2>Settings</h2>
@@ -6124,17 +6788,18 @@
 							>Edit my taste preferences <SlidersHorizontal size={16} /></button
 						>
 					</div>
-					{#if user}<div class="settings-section">
-							<h3>{managedAuth ? 'Organization account' : 'Account email'}</h3>
-							<p class="muted">
-								{user.email}{managedAuth
-									? ' · Managed by your identity provider'
-									: ` · ${user.emailVerified ? 'Verified' : 'Not verified'}`}
-							</p>
-							{#if !managedAuth}
-								{#if user.emailVerified}<p class="muted">
+					{#if user}{#if managedAuth}<div class="settings-section">
+								<h3>Organization account</h3>
+								<p class="muted">{user.email} · Managed by your identity provider</p>
+							</div>{:else}<div class="settings-section account-controls">
+								<h3>Account profile</h3>
+								<p class="muted">
+									{user.email} · {user.emailVerified ? 'Verified' : 'Not verified'}
+								</p>
+								{#if user.emailVerified}<p class="field-help">
 										Email verification is optional for using your kitchen.
 									</p>{:else}<button
+										type="button"
 										class="secondary"
 										aria-describedby={!capabilities.emailDelivery
 											? 'settings-email-delivery-help'
@@ -6149,8 +6814,150 @@
 											Email delivery is unavailable. Ask the server operator to configure email
 											delivery.
 										</p>{/if}{/if}
-							{/if}
-						</div>{/if}
+								<form
+									novalidate
+									class="account-form"
+									bind:this={profileFormEl}
+									onsubmit={saveAccountProfile}
+								>
+									<FormField
+										id="profile-name"
+										label="Display name"
+										error={profileNameError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profileNameError || profileError)}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												maxlength="80"
+												autocomplete="name"
+												bind:value={profileName}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="profile-email"
+										label="Email address"
+										error={profileEmailError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profileEmailError || profileError)}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												type="email"
+												maxlength="254"
+												autocomplete="email"
+												bind:value={profileEmail}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="profile-current-password"
+										label="Current password"
+										help={profileEmailChanged
+											? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
+											: 'Required only when changing your email address.'}
+										error={profilePasswordError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profilePasswordError || (profileError && profileEmailChanged))}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="current-password"
+												bind:value={profileCurrentPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									{#if profileError}<p class="error" id="profile-form-error" role="alert">
+											{profileError}
+										</p>{/if}
+									<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+										>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
+									>
+								</form>
+							</div>
+							<div class="settings-section account-controls">
+								<h3>Change password</h3>
+								<p class="muted">
+									Keeps this browser signed in and signs out sessions on other devices.
+								</p>
+								<form
+									novalidate
+									class="account-form"
+									bind:this={passwordFormEl}
+									onsubmit={submitPasswordChange}
+								>
+									<FormField
+										id="change-current-password"
+										label="Current password"
+										error={currentPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(currentPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="current-password"
+												bind:value={currentPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="change-new-password"
+										label="New password"
+										help="Use between 10 and 128 characters."
+										error={newPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(newPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="new-password"
+												bind:value={newPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="change-confirm-password"
+										label="Confirm new password"
+										error={confirmPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(confirmPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="new-password"
+												bind:value={confirmNewPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									{#if passwordError}<p class="error" id="password-form-error" role="alert">
+											{passwordError}
+										</p>{/if}
+									<button type="submit" class="secondary" disabled={passwordBusy}
+										>{passwordBusy ? 'Updating password…' : 'Update password'}</button
+									>
+								</form>
+							</div>{/if}{/if}
 					<div class="settings-section">
 						<VoiceSettings
 							bind:provider={voiceProvider}
@@ -6462,56 +7269,121 @@
 							>Permanently delete my account</button
 						>
 					</form>
-				{:else if (modal === 'reset' || (modal === 'recover' && capabilities.emailDelivery)) && !managedAuth}<span
+				{:else if (modal === 'recover' || modal === 'reset') && !managedAuth}<span
 						class="dialog-spark">✳</span
 					>
 					<h2>{modal === 'reset' ? 'Reset password' : 'Forgot your password?'}</h2>
-					<p class="muted">
-						{modal === 'reset'
-							? 'Choose a new password to open your kitchen again.'
-							: 'We’ll email a link to reset your password.'}
-					</p>
-					<form novalidate bind:this={dialogFormEl} onsubmit={recover}>
-						{#if modal === 'reset'}<FormField
-								id="reset-password"
-								label="New password"
-								help="Use 10 to 128 characters."
-								error={resetPasswordError}
-								errorId={error ? 'recover-form-error' : undefined}
-								invalid={Boolean(resetPasswordError || error)}
-								alert={!error}
+					{#if modal === 'reset' || capabilities.emailDelivery}
+						<p class="muted">
+							{modal === 'reset'
+								? 'Choose a new password to open your kitchen again.'
+								: 'We’ll email a link to reset your password.'}
+						</p>
+						<form novalidate bind:this={dialogFormEl} onsubmit={recover}>
+							{#if modal === 'reset'}<FormField
+									id="reset-password"
+									label="New password"
+									help="Use 10 to 128 characters."
+									error={resetPasswordError}
+									errorId={error ? 'recover-form-error' : undefined}
+									invalid={Boolean(resetPasswordError || error)}
+									alert={!error}
+								>
+									{#snippet children(field)}
+										<input
+											type="password"
+											maxlength="128"
+											autocomplete="new-password"
+											bind:value={password}
+											{...field}
+										/>
+									{/snippet}
+								</FormField>{:else}<FormField
+									id="recover-email"
+									label="Email address"
+									help="We’ll send a reset link if an account matches this email."
+									error={recoverEmailError}
+									errorId={error ? 'recover-form-error' : undefined}
+									invalid={Boolean(recoverEmailError || error)}
+									alert={!error}
+								>
+									{#snippet children(field)}
+										<input type="email" autocomplete="email" bind:value={email} {...field} />
+									{/snippet}
+								</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
+									{error}
+								</p>{/if}<button type="submit" class="primary full" disabled={busy}
+								>{busy
+									? 'One moment…'
+									: modal === 'reset'
+										? 'Reset password'
+										: 'Send reset link'}<ArrowRight size={17} /></button
 							>
-								{#snippet children(field)}
-									<input
-										type="password"
-										maxlength="128"
-										autocomplete="new-password"
-										bind:value={password}
-										{...field}
-									/>
-								{/snippet}
-							</FormField>{:else}<FormField
-								id="recover-email"
-								label="Email address"
-								help="We’ll send a reset link if an account matches this email."
-								error={recoverEmailError}
-								errorId={error ? 'recover-form-error' : undefined}
-								invalid={Boolean(recoverEmailError || error)}
-								alert={!error}
+						</form>
+						{#if modal === 'recover'}
+							<button
+								type="button"
+								class="text-button full"
+								onclick={() => {
+									modal = 'auth';
+									authMode = 'login';
+									formSubmitted = false;
+									error = '';
+								}}>Back to sign in</button
 							>
-								{#snippet children(field)}
-									<input type="email" autocomplete="email" bind:value={email} {...field} />
-								{/snippet}
-							</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
-								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							>{busy
-								? 'One moment…'
-								: modal === 'reset'
-									? 'Reset password'
-									: 'Send reset link'}<ArrowRight size={17} /></button
+						{/if}
+					{:else}
+						<p class="muted">
+							Email delivery is not configured on this server, so reset links cannot be sent by
+							email.
+						</p>
+						<FormField
+							id="cli-recover-email"
+							label="Email address"
+							help="Optional: enter your email to prefill the operator reset command."
+							error={cliRecoverEmailError}
+							errorId={error ? 'recover-form-error' : undefined}
+							invalid={Boolean(cliRecoverEmailError || error)}
+							alert={!error}
 						>
-					</form>
+							{#snippet children(field)}
+								<input
+									type="email"
+									maxlength="254"
+									autocomplete="email"
+									bind:value={email}
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						<div class="cli-recovery-box">
+							<p class="field-help">
+								A server operator can reset a local account password and revoke active sessions from
+								the host or container terminal:
+							</p>
+							<div class="invite-code">
+								<code
+									>npm run auth:reset-password -- --email {cliRecoverCommandEmail} --password-stdin</code
+								>
+							</div>
+							<p class="field-help">
+								Pipe a replacement password via standard input (10–128 characters) to keep it out of
+								shell history and scrollback, or ask the server operator to configure email
+								delivery.
+							</p>
+						</div>
+						{#if error}<p class="error" id="recover-form-error" role="alert">{error}</p>{/if}
+						<button
+							type="button"
+							class="secondary full"
+							onclick={() => {
+								modal = 'auth';
+								authMode = 'login';
+								formSubmitted = false;
+								error = '';
+							}}>Back to sign in</button
+						>
+					{/if}
 				{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
 					<h2>Delete saved recipe?</h2>
 					<p class="muted">
@@ -6667,10 +7539,10 @@
 					<div class="pick-list">
 						{#each kitchen.recipes as recipe}<button
 								type="button"
+								use:recipeCover={recipe}
 								onclick={() => choosePickedRecipe(recipe)}
 								><img
 									src={recipe.image || recipePlaceholder(recipe)}
-									onerror={(event) => recipeImageError(event, recipe)}
 									alt=""
 									width="75"
 									height="60"
@@ -6709,12 +7581,31 @@
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
-								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+								<input
+									bind:value={prompt}
+									maxlength="2000"
+									placeholder="Lemony weeknight pasta…"
+									{...field}
+								/>
 							{/snippet}
 						</FormField>
-						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}
-							><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
-						>{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
+						<div class="dialog-actions">
+							{#if busy}<button
+									class="secondary"
+									type="button"
+									onclick={() => cancelAIRequest('Search cancelled. Your query is still here.')}
+									>Cancel</button
+								>{/if}
+							<button
+								type="submit"
+								class="primary full"
+								disabled={busy || !capabilities.recipeSearch}
+								><Search size={17} />{busy
+									? 'Looking for something good…'
+									: 'Search recipes'}</button
+							>
+						</div>
+						{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 					</form>
 					<button type="button" class="secondary full" onclick={() => openImport()}
 						><Plus size={17} />Import text, a link, or a photo</button
@@ -6807,6 +7698,7 @@
 		flex-direction: column;
 		gap: 10px;
 		margin: 18px 0 10px;
+		min-width: 0;
 	}
 	.pantry-filter-bar {
 		display: flex;
@@ -6821,13 +7713,26 @@
 		min-height: 44px;
 	}
 	.pantry-search input {
+		flex: 1 1 auto;
 		width: 100%;
 		min-width: 0;
 		font-size: 14px;
 		padding: 9px 10px;
 	}
 	.pantry-categories {
+		position: relative;
 		padding-bottom: 4px;
+	}
+	.pantry-categories :global(button) {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.pantry-categories .category-count,
+	.expiry-filters .expiry-count {
+		min-width: 22px;
+		padding: 2px 5px;
+		background: color-mix(in srgb, currentColor 12%, transparent);
+		text-align: center;
 	}
 	.expiry-filters {
 		display: flex;
@@ -6851,12 +7756,6 @@
 		color: var(--ink);
 		border: 2px solid var(--chip-active-border);
 		font-weight: 700;
-	}
-	.expiry-filters .expiry-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -6997,6 +7896,25 @@
 		justify-content: space-between;
 		gap: 10px;
 		flex-wrap: wrap;
+	}
+	.pantry-edit-header > .pantry-ingredient {
+		flex: 1 1 220px;
+		min-width: 0;
+	}
+	.pantry-edit-header .ingredient-title-line {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.pantry-name-input {
+		flex: 1 1 160px;
+		min-width: 0;
+		min-height: 40px;
+		padding: 7px 9px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.pantry-edit-actions {
 		display: flex;
@@ -7297,6 +8215,14 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-edit-header > .pantry-ingredient {
+			flex: 1 1 100%;
+		}
+		.pantry-name-input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
 		.pantry-edit-fields {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
@@ -7330,6 +8256,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -7351,7 +8317,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -7376,7 +8343,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {
