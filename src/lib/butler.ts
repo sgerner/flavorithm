@@ -329,7 +329,22 @@ export function applyButlerCommands(
 				const promotedBase = promoteSampleIngredient(command.item);
 				let restockQuantity = promotedBase.restockQuantity;
 				if (promotedBase.quantity > 0) {
-					restockQuantity = Math.min(1000000, promotedBase.quantity);
+					if (restockQuantity !== undefined && restockQuantity > 0) {
+						restockQuantity = Math.min(1000000, Math.max(restockQuantity, promotedBase.quantity));
+					} else if (
+						previous &&
+						previous.quantity === promotedBase.quantity &&
+						previous.unit === promotedBase.unit &&
+						previous.restockQuantity !== undefined &&
+						previous.restockQuantity > 0
+					) {
+						restockQuantity = Math.min(
+							1000000,
+							Math.max(previous.restockQuantity, promotedBase.quantity)
+						);
+					} else {
+						restockQuantity = Math.min(1000000, promotedBase.quantity);
+					}
 				} else if (restockQuantity === undefined && previous) {
 					const priorPositive =
 						previous.restockQuantity !== undefined && previous.restockQuantity > 0
@@ -344,7 +359,7 @@ export function applyButlerCommands(
 							promotedBase.unit
 						);
 						if (converted !== undefined && converted > 0) {
-							restockQuantity = Math.min(1000000, Math.round(converted * 100) / 100);
+							restockQuantity = Math.min(1000000, Math.round(converted * 1000000) / 1000000);
 						}
 					}
 				}

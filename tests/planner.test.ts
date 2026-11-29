@@ -1384,40 +1384,76 @@ test('+page.svelte savePantryEdit records restockQuantity and restockPantryItems
 		api.page = 'pantry';
 		api.kitchen = {
 			...workflowsMod.clearSampleData(dataMod.createInitialState()),
-			pantry: [{ id: 'pasta-1', name: 'pasta', quantity: 200, unit: 'g', category: 'Grains' }],
+			pantry: [
+				{
+					id: 'pasta-1',
+					name: 'pasta',
+					quantity: 120,
+					restockQuantity: 200,
+					unit: 'g',
+					category: 'Grains'
+				},
+				{
+					id: 'saffron-1',
+					name: 'saffron',
+					quantity: 0.005,
+					unit: 'tsp',
+					category: 'Spices'
+				}
+			],
 			shopping: []
 		};
 
+		// Editing metadata without changing quantity/unit keeps the prior 200 g lot baseline
 		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0], category: 'Pantry' };
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry[0].category, 'Grains');
+		assert.equal(api.kitchen.pantry[0].restockQuantity, 200);
+
+		// Depleting both lots preserves 200 g pasta and sub-0.01 (0.005 tsp) saffron (#160)
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('0');
+		await api.savePantryEdit(false);
+
+		await api.startPantryEdit(api.kitchen.pantry[1]);
 		api.setPantryDraftQuantity('0');
 		await api.savePantryEdit(false);
 
 		assert.equal(api.kitchen.pantry[0].quantity, 0);
 		assert.equal(api.kitchen.pantry[0].restockQuantity, 200);
+		assert.equal(api.kitchen.pantry[1].quantity, 0);
+		assert.equal(api.kitchen.pantry[1].restockQuantity, 0.005);
 
-		api.restockPantryItems(['pasta-1']);
+		api.restockPantryItems(['pasta-1', 'saffron-1']);
 		assert.equal(api.page, 'pantry');
 		assert.equal(api.toastActionLabel, 'Undo');
 		assert.equal(api.toastSecondaryLabel, 'View list');
-		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping.length, 2);
 		assert.equal(api.kitchen.shopping[0].quantity, 200);
 		assert.equal(api.kitchen.shopping[0].unit, 'g');
 		assert.equal(api.kitchen.shopping[0].category, 'Grains');
+		assert.equal(api.kitchen.shopping[1].quantity, 0.005);
+		assert.equal(api.kitchen.shopping[1].unit, 'tsp');
+		assert.equal(api.kitchen.shopping[1].category, 'Spices');
 
-		// Tapping View list navigates to shopping while keeping the restocked row
+		// Tapping View list navigates to shopping while keeping the restocked rows
 		api.triggerToastSecondary();
 		assert.equal(api.page, 'shopping');
 		assert.equal(api.toast, '');
 
-		// Purchasing and transferring back restores 200 g pasta in Grains
+		// Purchasing and transferring back restores 200 g pasta in Grains and 0.005 tsp saffron in Spices
 		api.kitchen = workflowsMod.movePurchasesToPantry({
 			...api.kitchen,
 			shopping: api.kitchen.shopping.map((item) => ({ ...item, checked: true }))
 		});
-		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry.length, 2);
 		assert.equal(api.kitchen.pantry[0].quantity, 200);
 		assert.equal(api.kitchen.pantry[0].unit, 'g');
 		assert.equal(api.kitchen.pantry[0].category, 'Grains');
+		assert.equal(api.kitchen.pantry[1].quantity, 0.005);
+		assert.equal(api.kitchen.pantry[1].unit, 'tsp');
+		assert.equal(api.kitchen.pantry[1].category, 'Spices');
 	} finally {
 		harness.dispose();
 	}

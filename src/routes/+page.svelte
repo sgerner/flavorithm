@@ -1152,10 +1152,23 @@
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
 				currentExpires !== normalized.expires;
-			if (!changed && item.sample) return item;
+			if (!changed) return item;
 			let restockQuantity: number | undefined;
 			if (normalized.quantity > 0) {
-				restockQuantity = normalized.quantity;
+				if (
+					normalized.quantity === item.quantity &&
+					normalized.unit === item.unit &&
+					item.restockQuantity !== undefined &&
+					Number.isFinite(item.restockQuantity) &&
+					item.restockQuantity > 0
+				) {
+					restockQuantity = Math.min(
+						1_000_000,
+						Math.max(item.restockQuantity, normalized.quantity)
+					);
+				} else {
+					restockQuantity = normalized.quantity;
+				}
 			} else {
 				const priorPositive =
 					item.restockQuantity !== undefined &&

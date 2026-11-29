@@ -2322,6 +2322,128 @@ test('defaultRestockQuantity applies culinary defaults to trace units while keep
 	assert.equal(domainUnitInfo('jar').factor, 1);
 });
 
+test('restock baselines preserve #160 sub-0.01 precision, culinary shopping units, explicit deductPantry opt-in, and multi-meal baselines', () => {
+	const now = new Date('2026-10-22T18:00:00Z');
+	const pastaRecipe = recipe({
+		id: 'pasta-dish',
+		servings: 2,
+		ingredients: [
+			{ name: 'pasta', quantity: 300, unit: 'g' },
+			{ name: 'saffron', quantity: 0.005, unit: 'tsp' }
+		]
+	});
+	const milkSauce = recipe({
+		id: 'milk-sauce',
+		servings: 2,
+		ingredients: [{ name: 'milk', quantity: 2, unit: 'tbsp' }]
+	});
+
+	const initial = state({
+		pantry: [
+			{ id: 'pasta-500', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' },
+			{ id: 'saffron-tiny', name: 'saffron', quantity: 0.005, unit: 'tsp', category: 'Spices' },
+			{
+				id: 'milk-gal',
+				name: 'milk',
+				quantity: 0,
+				restockQuantity: 1,
+				unit: 'gal',
+				category: 'Dairy & eggs'
+			}
+		],
+		recipes: [pastaRecipe, milkSauce],
+		meals: [
+			{ id: 'm1', date: '2026-10-20', slot: 'Dinner', recipeId: 'pasta-dish', servings: 2 },
+			{ id: 'm2', date: '2026-10-21', slot: 'Dinner', recipeId: 'pasta-dish', servings: 2 },
+			{ id: 'm3', date: '2026-10-22', slot: 'Dinner', recipeId: 'pasta-dish', servings: 2 },
+			{ id: 'm4', date: '2026-10-24', slot: 'Dinner', recipeId: 'milk-sauce', servings: 2 }
+		],
+		shopping: [shopping('week-seed', 'milk', 2, 'tbsp', false, 'week:2026-10-19')]
+	});
+
+	// Explicit deductPantry: false leaves pantry quantities and restockQuantity untouched
+	const afterOptOut = completeMeal(
+		initial,
+		'm1',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.equal(afterOptOut.pantry[0].quantity, 500);
+	assert.equal(afterOptOut.pantry[0].restockQuantity, undefined);
+	assert.equal(afterOptOut.pantry[1].quantity, 0.005);
+
+	// First explicit deductPantry: true consumes 300 g -> 200 g pasta (baseline 500 g) and 0.005 tsp -> 0 tsp saffron (baseline 0.005 tsp)
+	const afterFirstDeduct = completeMeal(
+		afterOptOut,
+		'm2',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(afterFirstDeduct.pantry[0].quantity, 200);
+	assert.equal(afterFirstDeduct.pantry[0].restockQuantity, 500);
+	assert.equal(afterFirstDeduct.pantry[1].quantity, 0);
+	assert.equal(afterFirstDeduct.pantry[1].restockQuantity, 0.005);
+
+	// Butler metadata update on partially-consumed lot keeps restockQuantity: 500, and 6-decimal unit conversion keeps 0.005 kg
+	const afterButlerMetadata = applyButlerCommands(
+		afterFirstDeduct,
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pasta-500',
+					name: 'pasta',
+					quantity: 200,
+					unit: 'g',
+					category: 'Grains',
+					expires: '2026-12-01'
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(afterButlerMetadata.pantry[0].restockQuantity, 500);
+
+	// Second explicit deductPantry: true depletes remaining 200 g -> 0 g while preserving 500 g baseline
+	const afterSecondDeduct = completeMeal(
+		afterButlerMetadata,
+		'm3',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(afterSecondDeduct.pantry[0].quantity, 0);
+	assert.equal(afterSecondDeduct.pantry[0].restockQuantity, 500);
+
+	// Weekly milk shortage stays in culinary 2 tbsp (#160), while restocking adds 500 g pasta, 0.005 tsp saffron, and 1 gal milk
+	const weekMilk = afterSecondDeduct.shopping.find(
+		(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'milk'
+	);
+	assert.ok(weekMilk);
+	assert.equal(weekMilk.quantity, 2);
+	assert.equal(weekMilk.unit, 'tbsp');
+
+	let restockSeq = 0;
+	const restocked = restockDepletedPantryItems(
+		afterSecondDeduct.pantry,
+		afterSecondDeduct.shopping,
+		undefined,
+		() => `restock-sub-${++restockSeq}`
+	);
+	assert.equal(restocked.restockedCount, 3);
+	assert.equal(restocked.addedCount, 3);
+	assert.equal(restocked.shopping.find((item) => item.id === 'restock-sub-1')?.quantity, 500);
+	assert.equal(restocked.shopping.find((item) => item.id === 'restock-sub-2')?.quantity, 0.005);
+	assert.equal(restocked.shopping.find((item) => item.id === 'restock-sub-2')?.unit, 'tsp');
+	assert.equal(restocked.shopping.find((item) => item.id === 'restock-sub-3')?.quantity, 1);
+	assert.equal(restocked.shopping.find((item) => item.id === 'restock-sub-3')?.unit, 'gal');
+	// Scoped weekly row still retains 2 tbsp culinary unit (#160)
+	const weekMilkAfterRestock = restocked.shopping.find(
+		(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'milk'
+	);
+	assert.equal(weekMilkAfterRestock?.quantity, 2);
+	assert.equal(weekMilkAfterRestock?.unit, 'tbsp');
+});
+
 test('rankPantryRecipes filters to positive pantry matches and supports targeted expiring ingredients', () => {
 	const now = new Date(2026, 9, 22);
 	const chickpeaOrzo = recipe({

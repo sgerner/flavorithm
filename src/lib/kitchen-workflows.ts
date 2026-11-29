@@ -865,7 +865,10 @@ function resolveRestockQuantity(item: Ingredient, unit: string): number {
 		Number.isFinite(item.restockQuantity) &&
 		item.restockQuantity > 0
 	) {
-		return Math.min(1_000_000, Math.max(0.01, roundPantryQuantity(item.restockQuantity)));
+		return Math.min(
+			MAX_SHOPPING_QUANTITY,
+			Math.max(MIN_SHOPPING_QUANTITY, roundShoppingQuantity(item.restockQuantity))
+		);
 	}
 	return defaultRestockQuantity(unit);
 }
