@@ -158,18 +158,33 @@ function firstActivePending(records: PendingJournalRecord[]): PendingKitchen | u
 	return unfolded.length ? orderPendingJournalRecords(unfolded)[0].pending : undefined;
 }
 
-const MAX_PARSED_CONFIRMED_CACHE = 32;
-const parsedConfirmedCache = new Map<string, ConfirmedKitchen>();
+const MAX_PARSED_CONFIRMED_USERS = 16;
+const MAX_PARSED_CONFIRMED_PER_USER = 4;
+const parsedConfirmedCache = new Map<string, Map<string, ConfirmedKitchen>>();
+
+function getConfirmedUserCache(userKey: string): Map<string, ConfirmedKitchen> {
+	let bucket = parsedConfirmedCache.get(userKey);
+	if (!bucket) {
+		if (parsedConfirmedCache.size >= MAX_PARSED_CONFIRMED_USERS) {
+			const oldestUser = parsedConfirmedCache.keys().next().value;
+			if (oldestUser !== undefined) parsedConfirmedCache.delete(oldestUser);
+		}
+		bucket = new Map();
+		parsedConfirmedCache.set(userKey, bucket);
+	}
+	return bucket;
+}
 
 function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitchen | null {
 	try {
 		const raw = storage.getItem(confirmedKey(identity));
 		if (!raw) return null;
-		const cacheKey = `${identity.userId}\u0000${identity.householdId}\u0000${raw}`;
-		const cached = parsedConfirmedCache.get(cacheKey);
-		if (cached) {
-			parsedConfirmedCache.delete(cacheKey);
-			parsedConfirmedCache.set(cacheKey, cached);
+		const userKey = `${identity.userId}\u0000${identity.householdId}`;
+		const bucket = parsedConfirmedCache.get(userKey);
+		const cached = bucket?.get(raw);
+		if (cached && bucket) {
+			bucket.delete(raw);
+			bucket.set(raw, cached);
 			return {
 				...cached,
 				state: clone(cached.state),
@@ -195,11 +210,12 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 			etag: value.etag,
 			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
 		};
-		if (parsedConfirmedCache.size >= MAX_PARSED_CONFIRMED_CACHE) {
-			const oldest = parsedConfirmedCache.keys().next().value;
-			if (oldest !== undefined) parsedConfirmedCache.delete(oldest);
+		const targetBucket = getConfirmedUserCache(userKey);
+		if (targetBucket.size >= MAX_PARSED_CONFIRMED_PER_USER) {
+			const oldest = targetBucket.keys().next().value;
+			if (oldest !== undefined) targetBucket.delete(oldest);
 		}
-		parsedConfirmedCache.set(cacheKey, {
+		targetBucket.set(raw, {
 			...confirmed,
 			state: clone(confirmed.state),
 			...(confirmed.rawState ? { rawState: clone(confirmed.rawState) } : {})
@@ -692,14 +708,14 @@ export function createKitchenSync(options: {
 			});
 			options.storage.setItem(confirmedKey(context.identity), serialized);
 			if (!baseline.rawState && isKitchenState(baseline.state)) {
-				const cacheKey = `${baseline.userId}\u0000${baseline.householdId}\u0000${serialized}`;
-				if (parsedConfirmedCache.has(cacheKey)) {
-					parsedConfirmedCache.delete(cacheKey);
-				} else if (parsedConfirmedCache.size >= MAX_PARSED_CONFIRMED_CACHE) {
-					const oldest = parsedConfirmedCache.keys().next().value;
-					if (oldest !== undefined) parsedConfirmedCache.delete(oldest);
+				const bucket = getConfirmedUserCache(`${baseline.userId}\u0000${baseline.householdId}`);
+				if (bucket.has(serialized)) {
+					bucket.delete(serialized);
+				} else if (bucket.size >= MAX_PARSED_CONFIRMED_PER_USER) {
+					const oldest = bucket.keys().next().value;
+					if (oldest !== undefined) bucket.delete(oldest);
 				}
-				parsedConfirmedCache.set(cacheKey, {
+				bucket.set(serialized, {
 					...baseline,
 					state: clone(baseline.state)
 				});

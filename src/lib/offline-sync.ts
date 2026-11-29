@@ -228,8 +228,9 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 	};
 }
 
-const MAX_PARSED_PENDING_CACHE = 64;
-const parsedPendingCache = new Map<string, PendingKitchen>();
+const MAX_PARSED_PENDING_USERS = 16;
+const MAX_PARSED_PENDING_PER_USER = 16;
+const parsedPendingCache = new Map<string, Map<string, PendingKitchen>>();
 
 export function cloneValue<T>(value: T): T {
 	if (value === null || typeof value !== 'object') return value;
@@ -242,7 +243,15 @@ export function cloneValue<T>(value: T): T {
 		return out as T;
 	}
 	const proto = Object.getPrototypeOf(value);
-	if (proto === Object.prototype || proto === null) {
+	if (proto === Object.prototype) {
+		const src = value as Record<string, unknown>;
+		const out: Record<string, unknown> = {};
+		for (const k in src) {
+			out[k] = cloneValue(src[k]);
+		}
+		return out as T;
+	}
+	if (proto === null) {
 		const src = value as Record<string, unknown>;
 		const out: Record<string, unknown> = {};
 		const keys = Object.keys(src);
@@ -272,6 +281,15 @@ function cloneJsonSnapshot<T>(value: T): T {
 	}
 	const src = value as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
+	if (Object.getPrototypeOf(src) === Object.prototype) {
+		for (const k in src) {
+			const prop = src[k];
+			if (prop !== undefined) {
+				out[k] = cloneJsonSnapshot(prop);
+			}
+		}
+		return out as T;
+	}
 	const keys = Object.keys(src);
 	for (let i = 0; i < keys.length; i += 1) {
 		const k = keys[i];
@@ -283,32 +301,47 @@ function cloneJsonSnapshot<T>(value: T): T {
 	return out as T;
 }
 
-export function primeParsedPendingCache(raw: string, pending: PendingKitchen): void {
-	const cacheKey = `${pending.userId}\u0000${pending.householdId}\u0000${raw}`;
-	if (parsedPendingCache.has(cacheKey)) {
-		parsedPendingCache.delete(cacheKey);
-	} else if (parsedPendingCache.size >= MAX_PARSED_PENDING_CACHE) {
-		const oldest = parsedPendingCache.keys().next().value;
-		if (oldest !== undefined) parsedPendingCache.delete(oldest);
+function getPendingUserCache(userKey: string): Map<string, PendingKitchen> {
+	let bucket = parsedPendingCache.get(userKey);
+	if (!bucket) {
+		if (parsedPendingCache.size >= MAX_PARSED_PENDING_USERS) {
+			const oldestUser = parsedPendingCache.keys().next().value;
+			if (oldestUser !== undefined) parsedPendingCache.delete(oldestUser);
+		}
+		bucket = new Map();
+		parsedPendingCache.set(userKey, bucket);
 	}
-	parsedPendingCache.set(cacheKey, cloneJsonSnapshot(pending));
+	return bucket;
+}
+
+export function primeParsedPendingCache(raw: string, pending: PendingKitchen): void {
+	const bucket = getPendingUserCache(`${pending.userId}\u0000${pending.householdId}`);
+	if (bucket.has(raw)) {
+		bucket.delete(raw);
+	} else if (bucket.size >= MAX_PARSED_PENDING_PER_USER) {
+		const oldest = bucket.keys().next().value;
+		if (oldest !== undefined) bucket.delete(oldest);
+	}
+	bucket.set(raw, cloneJsonSnapshot(pending));
 }
 
 function parseRawPending(raw: string, user: User): PendingKitchen | null {
-	const cacheKey = `${user.id}\u0000${user.householdId}\u0000${raw}`;
-	const cached = parsedPendingCache.get(cacheKey);
-	if (cached) {
-		parsedPendingCache.delete(cacheKey);
-		parsedPendingCache.set(cacheKey, cached);
+	const userKey = `${user.id}\u0000${user.householdId}`;
+	const bucket = parsedPendingCache.get(userKey);
+	const cached = bucket?.get(raw);
+	if (cached && bucket) {
+		bucket.delete(raw);
+		bucket.set(raw, cached);
 		return cloneValue(cached);
 	}
 	const parsed = parsePending(JSON.parse(raw), user);
 	if (parsed) {
-		if (parsedPendingCache.size >= MAX_PARSED_PENDING_CACHE) {
-			const oldest = parsedPendingCache.keys().next().value;
-			if (oldest !== undefined) parsedPendingCache.delete(oldest);
+		const targetBucket = getPendingUserCache(userKey);
+		if (targetBucket.size >= MAX_PARSED_PENDING_PER_USER) {
+			const oldest = targetBucket.keys().next().value;
+			if (oldest !== undefined) targetBucket.delete(oldest);
 		}
-		parsedPendingCache.set(cacheKey, cloneValue(parsed));
+		targetBucket.set(raw, cloneValue(parsed));
 	}
 	return parsed;
 }
@@ -497,6 +530,25 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	}
 	const aObj = a as Record<string, unknown>;
 	const bObj = b as Record<string, unknown>;
+	if (
+		Object.getPrototypeOf(aObj) === Object.prototype &&
+		Object.getPrototypeOf(bObj) === Object.prototype
+	) {
+		let aDefined = 0;
+		for (const k in aObj) {
+			const av = aObj[k];
+			if (av === undefined) continue;
+			aDefined += 1;
+			if (!Object.hasOwn(bObj, k)) return false;
+			const bv = bObj[k];
+			if (bv === undefined || !jsonEqual(av, bv)) return false;
+		}
+		let bDefined = 0;
+		for (const k in bObj) {
+			if (bObj[k] !== undefined) bDefined += 1;
+		}
+		return aDefined === bDefined;
+	}
 	const aKeys = Object.keys(aObj);
 	const bKeys = Object.keys(bObj);
 	let aDefined = 0;
