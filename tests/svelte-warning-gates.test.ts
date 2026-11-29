@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Warning } from 'svelte/compiler';
 import { resolveConfig, type Plugin } from 'vite';
+import { DEFAULT_TEST_GLOB } from '../scripts/run-tests.mjs';
 
 const currentFile = fileURLToPath(import.meta.url);
 const repoRoot = resolve(dirname(currentFile), '..');
@@ -70,14 +71,14 @@ test('package.json fails svelte-check on warnings and runs svelte-warning-gates 
 		checkScript,
 		/\bsvelte-check\s+--tsconfig\s+\.\/tsconfig\.json\s+--fail-on-warnings\b/
 	);
-	assert.equal(testScript, 'node --test tests/*.test.ts');
+	assert.equal(testScript, 'node scripts/run-tests.mjs');
 
-	const matchedTests = globSync('tests/*.test.ts', { cwd: repoRoot }).map((entry) =>
+	const matchedTests = globSync(DEFAULT_TEST_GLOB, { cwd: repoRoot }).map((entry) =>
 		entry.replaceAll('\\', '/')
 	);
 	assert.ok(
 		matchedTests.includes('tests/svelte-warning-gates.test.ts'),
-		'Expected tests/*.test.ts to include tests/svelte-warning-gates.test.ts'
+		`Expected ${DEFAULT_TEST_GLOB} to include tests/svelte-warning-gates.test.ts`
 	);
 });
 
