@@ -44,7 +44,31 @@ registerHooks({
 	load(url, context, nextLoad) {
 		if (url.endsWith('.svelte')) {
 			const filename = fileURLToPath(url);
-			const source = readFileSync(filename, 'utf8');
+			let source = readFileSync(filename, 'utf8');
+			if (filename.endsWith('src/routes/+page.svelte')) {
+				const instanceStart = source.indexOf('<script lang="ts">');
+				const instanceEnd = source.indexOf('</script>', instanceStart);
+				const ssrHook = `
+	const __ssrOverride = (globalThis as any).__ssrSessionPageOverride;
+	if (__ssrOverride) {
+		if ('ready' in __ssrOverride) ready = __ssrOverride.ready;
+		if ('user' in __ssrOverride) user = __ssrOverride.user;
+		if ('kitchen' in __ssrOverride) kitchen = __ssrOverride.kitchen;
+		if ('showStarter' in __ssrOverride) showStarter = __ssrOverride.showStarter;
+		if ('sessionExpired' in __ssrOverride) sessionExpired = __ssrOverride.sessionExpired;
+		if ('pendingSync' in __ssrOverride) pendingSync = __ssrOverride.pendingSync;
+		if ('sendingSync' in __ssrOverride) sendingSync = __ssrOverride.sendingSync;
+		if ('conflicts' in __ssrOverride) conflicts = __ssrOverride.conflicts;
+		if ('online' in __ssrOverride) online = __ssrOverride.online;
+		if ('page' in __ssrOverride) page = __ssrOverride.page;
+		if ('modal' in __ssrOverride) modal = __ssrOverride.modal;
+		if ('selected' in __ssrOverride) selected = __ssrOverride.selected;
+		if ('editingRecipe' in __ssrOverride) editingRecipe = __ssrOverride.editingRecipe;
+		if ('butlerOpen' in __ssrOverride) butlerOpen = __ssrOverride.butlerOpen;
+	}
+`;
+				source = source.slice(0, instanceEnd) + ssrHook + source.slice(instanceEnd);
+			}
 			const { js } = compile(source, { filename, generate: 'server' });
 			return { format: 'module', shortCircuit: true, source: js.code };
 		}
@@ -65,6 +89,8 @@ const exportRoute = await import('../src/routes/api/export/+server.ts');
 const voiceRoute = await import('../src/routes/api/voice/+server.ts');
 const syncStatusPath: string = '../src/lib/components/SyncStatus.svelte';
 const { default: SyncStatus } = await import(syncStatusPath);
+const pageSsrPath: string = '../src/routes/+page.svelte';
+const { default: PageSsr } = await import(pageSsrPath);
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -90,12 +116,21 @@ function injectPageHook(svelteSource: string): string {
 		set kitchen(value: AppState) { kitchen = value; },
 		get showStarter() { return showStarter; },
 		get sessionExpired() { return sessionExpired; },
+		get householdLocked() { return householdLocked; },
 		get pendingSync() { return pendingSync; },
 		get syncReady() { return syncReady; },
 		get syncErrors() { return syncErrors; },
 		get toast() { return toast; },
 		get toastVersion() { return toastVersion; },
 		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
+		get editingRecipe() { return editingRecipe; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(value: boolean) { butlerOpen = value; },
+		set pantryInput(value: string) { pantryInput = value; },
+		set shoppingText(value: string) { shoppingText = value; },
 		set authMode(value: 'login' | 'register') { authMode = value; },
 		set name(value: string) { name = value; },
 		set email(value: string) { email = value; },
@@ -123,7 +158,21 @@ function injectPageHook(svelteSource: string): string {
 		deleteAccount,
 		saveAccountProfile,
 		submitPasswordChange,
-		exportKitchen
+		addIngredients,
+		removePantryItem,
+		freshKitchen,
+		saveRecipe,
+		openNewRecipe,
+		openRecipeEditor,
+		openImport,
+		openPantryPhotoScan,
+		openButlerControl,
+		planRecipe,
+		addShoppingQuickItem,
+		removeShoppingItem,
+		exportKitchen,
+		exportPendingChanges,
+		exportList
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -146,12 +195,18 @@ type SessionPageApi = {
 	kitchen: AppState;
 	readonly showStarter: boolean;
 	readonly sessionExpired: boolean;
+	readonly householdLocked: boolean;
 	readonly pendingSync: boolean;
 	readonly syncReady: boolean;
 	readonly syncErrors: string;
 	readonly toast: string;
 	readonly toastVersion: number;
-	readonly modal: string;
+	modal: string;
+	selected: AppState['recipes'][number] | null;
+	readonly editingRecipe: AppState['recipes'][number] | null;
+	butlerOpen: boolean;
+	pantryInput: string;
+	shoppingText: string;
 	authMode: 'login' | 'register';
 	name: string;
 	email: string;
@@ -177,7 +232,21 @@ type SessionPageApi = {
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	saveAccountProfile: (event: SubmitEvent) => Promise<void>;
 	submitPasswordChange: (event: SubmitEvent) => Promise<void>;
+	addIngredients: () => void;
+	removePantryItem: (id: string) => void;
+	freshKitchen: () => void;
+	saveRecipe: (id: string) => void;
+	openNewRecipe: () => void;
+	openRecipeEditor: (recipe: AppState['recipes'][number]) => void;
+	openImport: () => void;
+	openPantryPhotoScan: () => void;
+	openButlerControl: () => void;
+	planRecipe: (recipe: AppState['recipes'][number]) => void;
+	addShoppingQuickItem: () => void;
+	removeShoppingItem: (id: string) => void;
 	exportKitchen: () => Promise<void>;
+	exportPendingChanges: () => Promise<void>;
+	exportList: () => void;
 };
 
 const noopComponent = () => {};
@@ -335,6 +404,12 @@ function createServerClient() {
 		setInterceptor(interceptor: ((url: URL, request: Request) => Response | null) | null) {
 			customRouteInterceptor = interceptor;
 		},
+		getSessionToken() {
+			return sessionToken;
+		},
+		setSessionToken(token: string | undefined) {
+			sessionToken = token;
+		},
 		expireSession() {
 			if (sessionToken) backend.deleteSession(sessionToken);
 		},
@@ -474,6 +549,8 @@ function createPageInstance(
 		}
 	};
 
+	const documentDataset: Record<string, string> = {};
+	const documentDarkClasses = new Set<string>();
 	const exports: { default?: any } = {};
 	const sandbox: Record<string, unknown> = {
 		exports,
@@ -539,9 +616,20 @@ function createPageInstance(
 			addEventListener: () => {},
 			removeEventListener: () => {},
 			documentElement: {
-				dataset: {} as Record<string, string>,
+				dataset: documentDataset,
 				style: { setProperty: () => {}, removeProperty: () => {} },
-				classList: { toggle: () => {} }
+				classList: {
+					toggle: (cls: string, force?: boolean) => {
+						if (force === undefined) {
+							if (documentDarkClasses.has(cls)) documentDarkClasses.delete(cls);
+							else documentDarkClasses.add(cls);
+						} else if (force) {
+							documentDarkClasses.add(cls);
+						} else {
+							documentDarkClasses.delete(cls);
+						}
+					}
+				}
 			},
 			createElement: (tag: string) => ({
 				tag,
@@ -608,6 +696,9 @@ function createPageInstance(
 		get sessionExpired() {
 			return api.sessionExpired;
 		},
+		get householdLocked() {
+			return api.householdLocked;
+		},
 		get pendingSync() {
 			return api.pendingSync;
 		},
@@ -622,6 +713,33 @@ function createPageInstance(
 		},
 		get modal() {
 			return api.modal;
+		},
+		set modal(value: string) {
+			api.modal = value;
+			svelteClient.flush();
+		},
+		get selected() {
+			return api.selected;
+		},
+		set selected(value: AppState['recipes'][number] | null) {
+			api.selected = value;
+			svelteClient.flush();
+		},
+		get editingRecipe() {
+			return api.editingRecipe;
+		},
+		get butlerOpen() {
+			return api.butlerOpen;
+		},
+		set butlerOpen(value: boolean) {
+			api.butlerOpen = value;
+			svelteClient.flush();
+		},
+		get documentTheme() {
+			return documentDataset.theme;
+		},
+		get documentDark() {
+			return documentDarkClasses.has('dark');
 		},
 		get profileName() {
 			return api.profileName;
@@ -714,9 +832,103 @@ function createPageInstance(
 		get downloads() {
 			return downloads;
 		},
+		addIngredients(input: string) {
+			api.pantryInput = input;
+			api.addIngredients();
+			svelteClient.flush();
+		},
+		removePantryItem(id: string) {
+			api.removePantryItem(id);
+			svelteClient.flush();
+		},
+		freshKitchen() {
+			api.freshKitchen();
+			svelteClient.flush();
+		},
+		saveRecipe(id: string) {
+			api.saveRecipe(id);
+			svelteClient.flush();
+		},
+		openNewRecipe() {
+			api.openNewRecipe();
+			svelteClient.flush();
+		},
+		openRecipeEditor(recipe: AppState['recipes'][number]) {
+			api.openRecipeEditor(recipe);
+			svelteClient.flush();
+		},
+		openImport() {
+			api.openImport();
+			svelteClient.flush();
+		},
+		openPantryPhotoScan() {
+			api.openPantryPhotoScan();
+			svelteClient.flush();
+		},
+		openButlerControl() {
+			api.openButlerControl();
+			svelteClient.flush();
+		},
+		planRecipe(recipe: AppState['recipes'][number]) {
+			api.planRecipe(recipe);
+			svelteClient.flush();
+		},
+		addShoppingQuickItem(input: string) {
+			api.shoppingText = input;
+			api.addShoppingQuickItem();
+			svelteClient.flush();
+		},
+		removeShoppingItem(id: string) {
+			api.removeShoppingItem(id);
+			svelteClient.flush();
+		},
+		exportList() {
+			api.exportList();
+			svelteClient.flush();
+		},
 		async exportKitchen() {
 			await api.exportKitchen();
 			await settleAsyncWork();
+		},
+		async exportPendingChanges() {
+			await api.exportPendingChanges();
+			await settleAsyncWork();
+		},
+		renderHtml(
+			overrides: {
+				page?: 'discover' | 'saved' | 'pantry' | 'planner' | 'shopping';
+				modal?: string;
+				online?: boolean;
+				conflicts?: Array<Record<string, unknown>>;
+				selected?: AppState['recipes'][number] | null;
+				editingRecipe?: AppState['recipes'][number] | null;
+				butlerOpen?: boolean;
+			} = {}
+		) {
+			(globalThis as any).__ssrSessionPageOverride = {
+				ready: true,
+				user: api.user,
+				kitchen: api.kitchen,
+				showStarter: api.showStarter,
+				sessionExpired: api.sessionExpired,
+				pendingSync: api.pendingSync,
+				sendingSync: false,
+				conflicts: [],
+				online: onlineFlag,
+				page: 'pantry',
+				modal: api.modal,
+				selected: api.selected,
+				editingRecipe: api.editingRecipe,
+				butlerOpen: api.butlerOpen,
+				...overrides
+			};
+			try {
+				return render(PageSsr, {
+					props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+				}).body;
+			} finally {
+				delete (globalThis as any).__ssrSessionPageOverride;
+			}
 		},
 		async saveAccountProfile(args: { name: string; email: string; currentPassword?: string }) {
 			api.profileName = args.name;
@@ -869,7 +1081,7 @@ test('real +page.svelte tearing down without a valid guest snapshot restores cre
 	}
 });
 
-test('real +page.svelte local session expiry pauses auto-sync, keeps last-account, notifies once, restores offline/online without guest replacement, and merges edits after re-login', async () => {
+test('real +page.svelte local session expiry locks household view, pauses auto-sync, restores offline/online in locked state without guest replacement, and unlocks + merges pending edits on same-account recovery', async () => {
 	const customGuest = createInitialState();
 	customGuest.pantry = [
 		{ id: 'guest-only', name: 'maple syrup', quantity: 1, unit: 'bottle', category: 'Pantry' }
@@ -883,6 +1095,7 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 	let offlineReload: ReturnType<typeof createPageInstance> | undefined;
 	let offlineNoBaselineReload: ReturnType<typeof createPageInstance> | undefined;
 	let onlineExpiredReload: ReturnType<typeof createPageInstance> | undefined;
+	let onlineNoPendingReload: ReturnType<typeof createPageInstance> | undefined;
 	try {
 		await app.mount();
 
@@ -901,25 +1114,18 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 			draft.pantry = [
 				{ id: 'p-flour', name: 'bread flour', quantity: 4, unit: 'cups', category: 'Baking' }
 			];
+			draft.preferences.theme = 'terracotta';
+			draft.preferences.dark = true;
+			draft.preferences.allergies = 'Secret cashew allergy';
 		});
 		await app.retrySync();
+		assert.equal(app.householdLocked, false);
+		assert.equal(app.documentTheme, 'terracotta');
+		assert.equal(app.documentDark, true);
 		const accountUser = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
 
-		const toastVersionBeforeExpiry = app.toastVersion;
-		server.expireSession();
-		await app.openSettings();
-		assert.equal(app.sessionExpired, true);
-		assert.deepEqual(JSON.parse(JSON.stringify(app.user)), accountUser);
-		assert.equal(app.kitchen.pantry[0].quantity, 4);
-		assert.ok(storage.getItem('flavorithm-last-account'));
-		assert.equal(app.toastVersion, toastVersionBeforeExpiry + 1);
-		assert.equal(app.toast, guestMod.SESSION_EXPIRED_MESSAGE);
-
-		await app.reconnectKitchen();
-		assert.equal(app.toastVersion, toastVersionBeforeExpiry + 1);
-		assert.equal(app.sessionExpired, true);
-
-		const syncCountBefore = app.autoSyncCount;
+		// Stage offline household edits BEFORE session expiry so pending edits exist under accountUser.
+		app.online = false;
 		app.mutateKitchen((draft) => {
 			draft.pantry[0].quantity = 9;
 			draft.meals.push({
@@ -931,28 +1137,89 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 			});
 			draft.shopping.push({
 				id: 'expired-shop-1',
-				name: 'lemons',
+				name: 'meyer lemons',
 				quantity: 4,
 				unit: 'whole',
 				checked: false
 			});
 		});
-		assert.equal(app.autoSyncCount, syncCountBefore);
 		assert.equal(app.pendingSync, true);
-		const journalRecords = readPendingJournal(storage, accountUser).records;
-		assert.equal(journalRecords.length, 1);
-		assert.equal(
-			JSON.parse(storage.getItem('flavorithm-guest-kitchen')!).pantry[0].id,
-			'guest-only'
-		);
+		const journalRecordsBeforeExpiry = readPendingJournal(storage, accountUser).records;
+		assert.equal(journalRecordsBeforeExpiry.length, 1);
 
-		const rendered = render(SyncStatus, {
+		// Open household UI surfaces before expiry to verify markSessionExpired closes them.
+		app.selected = app.kitchen.recipes[0];
+		app.butlerOpen = true;
+		app.openNewRecipe();
+		assert.ok(app.editingRecipe);
+
+		// Reconnect with an expired server session: household view locks, open household panels close, and theme resets.
+		app.online = true;
+		const toastVersionBeforeExpiry = app.toastVersion;
+		server.expireSession();
+		await app.openSettings();
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+		assert.equal(app.selected, null);
+		assert.equal(app.editingRecipe, null);
+		assert.equal(app.butlerOpen, false);
+		assert.equal(app.documentTheme, 'nosh');
+		assert.equal(app.documentDark, false);
+		assert.deepEqual(JSON.parse(JSON.stringify(app.user)), accountUser);
+		assert.ok(storage.getItem('flavorithm-last-account'));
+		assert.equal(app.toastVersion, toastVersionBeforeExpiry + 1);
+		assert.equal(app.toast, guestMod.SESSION_EXPIRED_MESSAGE);
+
+		await app.reconnectKitchen();
+		assert.equal(app.toastVersion, toastVersionBeforeExpiry + 1);
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+
+		// Verify rendered HTML hides household contents across every tab and Settings while showing the locked household recovery card.
+		for (const page of ['discover', 'saved', 'pantry', 'planner', 'shopping'] as const) {
+			const html = app.renderHtml({
+				page,
+				modal: 'settings',
+				selected: app.kitchen.recipes[0],
+				editingRecipe: app.kitchen.recipes[0],
+				butlerOpen: true,
+				conflicts: [
+					{
+						id: 'c-1',
+						kind: 'pantry',
+						label: 'bread flour',
+						localSummary: '9 cups',
+						remoteSummary: '4 cups'
+					}
+				]
+			});
+			assert.match(html, /Household kitchen locked/);
+			assert.match(html, /Sign in to unlock/);
+			assert.match(html, /Sign out to guest kitchen/);
+			assert.doesNotMatch(html, /bread flour/i);
+			assert.doesNotMatch(html, /meyer lemons/i);
+			assert.doesNotMatch(html, /Secret cashew allergy/);
+			assert.doesNotMatch(html, /Back up my changes/);
+			assert.doesNotMatch(html, /Review conflict/);
+			assert.doesNotMatch(html, /aria-label="Cooking assistant"/);
+		}
+
+		// SyncStatus hides export backup and conflict review when sessionExpired is true.
+		const renderedSyncStatus = render(SyncStatus, {
 			props: {
 				kitchen: app.kitchen,
 				online: true,
 				pending: app.pendingSync,
 				syncing: false,
-				conflicts: [],
+				conflicts: [
+					{
+						id: 'c-1',
+						kind: 'pantry',
+						label: 'bread flour',
+						localSummary: '9 cups',
+						remoteSummary: '4 cups'
+					}
+				],
 				sessionExpired: app.sessionExpired,
 				signIn: () => {},
 				retry: () => {},
@@ -960,8 +1227,74 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 				exportPending: () => {}
 			}
 		});
-		assert.match(rendered.body, /Session expired/);
-		assert.match(rendered.body, /<button class="primary">Sign in<\/button>/);
+		assert.match(renderedSyncStatus.body, /Session expired/);
+		assert.match(
+			renderedSyncStatus.body,
+			/<button class="primary" type="button">Sign in<\/button>/
+		);
+		assert.doesNotMatch(renderedSyncStatus.body, /Back up my changes/);
+		assert.doesNotMatch(renderedSyncStatus.body, /bread flour/);
+
+		// Household editing and export entrypoints are gated while locked and never stage post-expiry edits or download household data.
+		const syncCountBefore = app.autoSyncCount;
+		app.modal = '';
+		app.addIngredients('2 bottles truffle oil');
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+		assert.equal(
+			app.kitchen.pantry.some((item) => /truffle/i.test(item.name)),
+			false
+		);
+
+		app.modal = '';
+		app.addShoppingQuickItem('champagne');
+		assert.equal(app.modal, 'auth');
+		assert.equal(
+			app.kitchen.shopping.some((item) => /champagne/i.test(item.name)),
+			false
+		);
+
+		app.modal = '';
+		app.openNewRecipe();
+		assert.equal(app.editingRecipe, null);
+		assert.equal(app.modal, 'auth');
+
+		app.modal = '';
+		app.openImport();
+		assert.equal(app.modal, 'auth');
+
+		app.modal = '';
+		app.freshKitchen();
+		assert.equal(app.kitchen.pantry[0].quantity, 9);
+		assert.equal(app.modal, 'auth');
+
+		app.modal = '';
+		app.exportList();
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, 'Sign in again to share your shopping list.');
+
+		app.modal = '';
+		await app.exportKitchen();
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+
+		app.modal = '';
+		await app.exportPendingChanges();
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+
+		assert.equal(app.autoSyncCount, syncCountBefore);
+		const journalRecordsAfterGatedAttempts = readPendingJournal(storage, accountUser).records;
+		assert.equal(journalRecordsAfterGatedAttempts.length, 1);
+		assert.equal(journalRecordsAfterGatedAttempts[0].pending.local.pantry.length, 1);
+		assert.equal(journalRecordsAfterGatedAttempts[0].pending.local.pantry[0].quantity, 9);
+		assert.equal(
+			JSON.parse(storage.getItem('flavorithm-guest-kitchen')!).pantry[0].id,
+			'guest-only'
+		);
 
 		// Offline reload restores journal even when confirmed baseline key is evicted.
 		const journalOnlyStorage = createStorage(
@@ -974,7 +1307,7 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 		assert.equal(offlineReload.kitchen.meals.length, 1);
 		assert.equal(offlineReload.kitchen.shopping.length, 1);
 
-		// Even when restore() returns false (cached account with no baseline and no journal), +page.svelte keeps cached user and never loads guest snapshot.
+		// Even when restore() returns false (cached account with no baseline and no journal), offline +page.svelte keeps cached user and never loads guest snapshot.
 		const noBaselineNoJournalStorage = createStorage([
 			['flavorithm-guest-kitchen', JSON.stringify(customGuest)],
 			['flavorithm-started', 'yes'],
@@ -989,18 +1322,37 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 		);
 		assert.deepEqual(offlineNoBaselineReload.kitchen.pantry, createNewUserState().pantry);
 
-		// Online reload while still expired restores flavorithm-last-account in sessionExpired = true mode.
+		// Online reload without pending journal edits restores the saved guest kitchen unlocked.
+		onlineNoPendingReload = createPageInstance(
+			server,
+			createStorage(noBaselineNoJournalStorage.values)
+		);
+		await onlineNoPendingReload.mount();
+		assert.equal(onlineNoPendingReload.user, null);
+		assert.equal(onlineNoPendingReload.sessionExpired, false);
+		assert.equal(onlineNoPendingReload.householdLocked, false);
+		assert.equal(onlineNoPendingReload.kitchen.pantry[0].id, 'guest-only');
+		assert.equal(onlineNoPendingReload.showStarter, false);
+
+		// Online reload while still expired WITH pending edits restores flavorithm-last-account in locked sessionExpired mode.
 		onlineExpiredReload = createPageInstance(server, storage);
 		await onlineExpiredReload.mount();
 		assert.equal(onlineExpiredReload.sessionExpired, true);
+		assert.equal(onlineExpiredReload.householdLocked, true);
 		assert.deepEqual(JSON.parse(JSON.stringify(onlineExpiredReload.user)), accountUser);
-		assert.equal(onlineExpiredReload.kitchen.pantry[0].quantity, 9);
+		const reloadedLockedHtml = onlineExpiredReload.renderHtml({ page: 'pantry' });
+		assert.match(reloadedLockedHtml, /Household kitchen locked/);
+		assert.doesNotMatch(reloadedLockedHtml, /bread flour/i);
+		onlineExpiredReload.addIngredients('1 cup polenta');
+		assert.equal(onlineExpiredReload.modal, 'auth');
+		await onlineExpiredReload.exportKitchen();
+		assert.equal(onlineExpiredReload.downloads.length, 0);
 		assert.equal(
 			JSON.parse(storage.getItem('flavorithm-guest-kitchen')!).pantry[0].id,
 			'guest-only'
 		);
 
-		// Re-login clears sessionExpired, merges offline edits, and syncs them to /api/state.
+		// Same-account recovery unlocks household view, merges pending edits, syncs them to /api/state, and re-enables editing + export.
 		await onlineExpiredReload.authenticate({
 			action: 'login',
 			email: 'ada@example.test',
@@ -1008,22 +1360,57 @@ test('real +page.svelte local session expiry pauses auto-sync, keeps last-accoun
 			ip: '10.0.0.3'
 		});
 		assert.equal(onlineExpiredReload.sessionExpired, false);
+		assert.equal(onlineExpiredReload.householdLocked, false);
 		assert.equal(onlineExpiredReload.pendingSync, false);
 		assert.equal(readPendingJournal(storage, accountUser).records.length, 0);
+		const unlockedHtml = onlineExpiredReload.renderHtml({ page: 'pantry' });
+		assert.doesNotMatch(unlockedHtml, /Household kitchen locked/);
+		assert.match(unlockedHtml, /bread flour/i);
+
 		const serverState = await server.getState();
 		assert.equal(serverState.status, 200);
 		assert.equal(serverState.data.state.pantry[0].quantity, 9);
 		assert.equal(serverState.data.state.meals[0].id, 'expired-meal-1');
 		assert.equal(serverState.data.state.shopping[0].id, 'expired-shop-1');
+
+		onlineExpiredReload.addIngredients('2 cups arborio rice');
+		await onlineExpiredReload.retrySync();
+		assert.equal(
+			onlineExpiredReload.kitchen.pantry.some((item) => /arborio rice/i.test(item.name)),
+			true
+		);
+		await onlineExpiredReload.exportKitchen();
+		assert.equal(onlineExpiredReload.downloads.length, 1);
+		assert.equal(JSON.parse(onlineExpiredReload.downloads[0].content).source, 'account');
+
+		// Cross-tab same-account re-authentication via refreshAuth also unlocks household view and syncs pending edits.
+		onlineExpiredReload.online = false;
+		onlineExpiredReload.mutateKitchen((draft) => {
+			draft.pantry[0].quantity = 14;
+		});
+		onlineExpiredReload.online = true;
+		server.expireSession();
+		await onlineExpiredReload.refreshAuth();
+		assert.equal(onlineExpiredReload.sessionExpired, true);
+		assert.equal(onlineExpiredReload.householdLocked, true);
+
+		// Simulate signing back in from another browser tab (setting a fresh valid session cookie) and focusing this tab.
+		await server.postAuth({ action: 'login', email: 'ada@example.test', password }, '10.0.0.3');
+		await onlineExpiredReload.refreshAuth();
+		assert.equal(onlineExpiredReload.sessionExpired, false);
+		assert.equal(onlineExpiredReload.householdLocked, false);
+		assert.equal(onlineExpiredReload.pendingSync, false);
+		assert.equal((await server.getState()).data.state.pantry[0].quantity, 14);
 	} finally {
 		offlineReload?.dispose();
 		offlineNoBaselineReload?.dispose();
+		onlineNoPendingReload?.dispose();
 		onlineExpiredReload?.dispose();
 		app.dispose();
 	}
 });
 
-test('real +page.svelte signing out or registering during sessionExpired isolates prior journals and never leaks household data into guest storage', async () => {
+test('real +page.svelte switching accounts, household reassignment, registering, and explicit sign-out during sessionExpired isolate identity-scoped journals and restore saved guest kitchen', async () => {
 	const customGuest = createInitialState();
 	customGuest.pantry = [
 		{ id: 'guest-tea', name: 'earl grey tea', quantity: 1, unit: 'tin', category: 'Beverages' }
@@ -1039,25 +1426,190 @@ test('real +page.svelte signing out or registering during sessionExpired isolate
 
 		const password = 'A very strong test password 123!';
 		await server.postAuth(
-			{ action: 'register', name: 'Old Owner', email: 'old-owner@example.test', password },
+			{ action: 'register', name: 'Alice Chef', email: 'alice-switch@example.test', password },
 			'10.0.0.4'
 		);
+		await server.postAuth({ action: 'logout' }, '10.0.0.4');
+		await server.postAuth(
+			{ action: 'register', name: 'Bob Baker', email: 'bob-switch@example.test', password },
+			'10.0.0.4'
+		);
+		await server.postAuth({ action: 'logout' }, '10.0.0.4');
+
+		// 1. Alice signs in, stages offline pending edits, and then hits session expiry.
 		await app.authenticate({
 			action: 'login',
-			email: 'old-owner@example.test',
+			email: 'alice-switch@example.test',
 			password,
 			ip: '10.0.0.4'
 		});
-		const oldOwner = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
+		const alice = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
+		app.online = false;
+		app.mutateKitchen((draft) => {
+			draft.pantry = [
+				{
+					id: 'alice-caviar',
+					name: 'osetra caviar',
+					quantity: 2,
+					unit: 'tins',
+					category: 'Seafood'
+				}
+			];
+		});
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 
+		app.online = true;
 		server.expireSession();
 		await app.refreshAuth();
 		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+		assert.doesNotMatch(app.renderHtml({ page: 'pantry' }), /osetra caviar/i);
+
+		// 2. Explicit sign-out from locked expired state restores the saved guest kitchen and keeps Alice's pending journal scoped to Alice.
+		await app.logout();
+		assert.equal(app.user, null);
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
+		assert.equal(app.showStarter, false);
+		assert.equal(app.kitchen.pantry[0].id, 'guest-tea');
+		assert.equal(
+			app.kitchen.pantry.some((item) => item.id === 'alice-caviar'),
+			false
+		);
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		assert.equal(storage.values.has('flavorithm-last-account'), false);
+		// Guest editing and guest export work normally after explicit sign-out.
+		await app.exportKitchen();
+		assert.equal(app.downloads.length, 1);
+		assert.equal(JSON.parse(app.downloads[0].content).source, 'guest');
+
+		// 3. Reload into Alice's pending edits by logging in as Alice, expiring again, then switching directly to Bob!
+		await app.authenticate({
+			action: 'login',
+			email: 'alice-switch@example.test',
+			password,
+			ip: '10.0.0.4'
+		});
+		assert.equal(app.kitchen.pantry[0].id, 'alice-caviar');
+		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+
+		// Stage a second offline edit for Alice before expiring and switching directly to Bob.
+		app.online = false;
 		app.mutateKitchen((draft) => {
 			draft.pantry = [
-				{ id: 'private-caviar', name: 'caviar', quantity: 2, unit: 'tins', category: 'Seafood' }
+				{
+					id: 'alice-truffle',
+					name: 'white alba truffle',
+					quantity: 3,
+					unit: 'oz',
+					category: 'Produce'
+				}
 			];
 		});
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		app.online = true;
+		server.expireSession();
+		await app.refreshAuth();
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+
+		await app.authenticate({
+			action: 'login',
+			email: 'bob-switch@example.test',
+			password,
+			ip: '10.0.0.4'
+		});
+		const bob = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
+		assert.notEqual(bob.id, alice.id);
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
+		assert.equal(
+			app.kitchen.pantry.some(
+				(item) =>
+					item.id === 'alice-truffle' || item.id === 'alice-caviar' || item.id === 'guest-tea'
+			),
+			false
+		);
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		assert.equal(readPendingJournal(storage, bob).records.length, 0);
+		assert.equal((await server.getState()).data.state.pantry.length, 0);
+
+		// 4. Same user ID with a different householdId on login (e.g. Alice joined Bob's household on another device while a roommate remained in Alice's original household) does NOT merge the old household's pending journal.
+		await server.postAuth(
+			{ action: 'register', name: 'Roommate', email: 'roommate-switch@example.test', password },
+			'10.0.0.4'
+		);
+		const roommateAuth = await server.postAuth(
+			{ action: 'login', email: 'roommate-switch@example.test', password },
+			'10.0.0.4'
+		);
+		await server.postAuth({ action: 'logout' }, '10.0.0.4');
+		const aliceHomeInvite = backend.createHouseholdInvite(alice);
+		const roommateInAliceHome = backend.joinHousehold(
+			roommateAuth.data.user as User,
+			aliceHomeInvite.inviteCode,
+			true
+		);
+
+		const bobHomeInvite = backend.createHouseholdInvite(bob);
+		const aliceInBobHome = backend.joinHousehold(alice, bobHomeInvite.inviteCode, true);
+		assert.equal(aliceInBobHome.householdId, bob.householdId);
+
+		await app.logout();
+		await app.authenticate({
+			action: 'login',
+			email: 'alice-switch@example.test',
+			password,
+			ip: '10.0.0.4'
+		});
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
+		const reassignedUser = app.user as User | null;
+		assert.equal(reassignedUser?.id, alice.id);
+		assert.equal(reassignedUser?.householdId, bob.householdId);
+		assert.equal(
+			app.kitchen.pantry.some((item) => item.id === 'alice-truffle'),
+			false
+		);
+		// Original { alice.id, alice.householdId } pending edits remain untouched and never leak into Bob's household!
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		assert.equal((await server.getState()).data.state.pantry.length, 0);
+
+		// 5. When Alice rejoins her original { id, householdId } and signs back in, her pending truffle edit recovers and syncs!
+		const returnToAliceHomeInvite = backend.createHouseholdInvite(roommateInAliceHome);
+		const aliceRestored = backend.joinHousehold(
+			aliceInBobHome,
+			returnToAliceHomeInvite.inviteCode,
+			true
+		);
+		assert.equal(aliceRestored.householdId, alice.householdId);
+
+		await app.logout();
+		await app.authenticate({
+			action: 'login',
+			email: 'alice-switch@example.test',
+			password,
+			ip: '10.0.0.4'
+		});
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
+		assert.equal(app.kitchen.pantry[0].id, 'alice-truffle');
+		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+		assert.equal((await server.getState()).data.state.pantry[0].id, 'alice-truffle');
+
+		// 6. Registering a new account while Alice is locked in sessionExpired seeds from flavorithm-guest-kitchen without leaking Alice's household data.
+		app.online = false;
+		app.mutateKitchen((draft) => {
+			draft.shopping = [
+				{ id: 'alice-shop', name: 'saffron threads', quantity: 1, unit: 'jar', checked: false }
+			];
+		});
+		app.online = true;
+		server.expireSession();
+		await app.refreshAuth();
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 
 		await app.authenticate({
 			action: 'register',
@@ -1067,36 +1619,45 @@ test('real +page.svelte signing out or registering during sessionExpired isolate
 			ip: '10.0.0.4'
 		});
 		assert.equal(app.sessionExpired, false);
-		assert.equal(app.user?.email, 'new-owner@example.test');
+		assert.equal(app.householdLocked, false);
+		const registeredUser = app.user as User | null;
+		assert.equal(registeredUser?.email, 'new-owner@example.test');
 		assert.equal(app.kitchen.pantry[0].id, 'guest-tea');
 		assert.equal(
-			app.kitchen.pantry.some((item) => item.id === 'private-caviar'),
+			app.kitchen.pantry.some((item) => item.id === 'alice-truffle'),
 			false
 		);
-		assert.equal(readPendingJournal(storage, oldOwner).records.length, 1);
+		assert.deepEqual(app.kitchen.shopping, []);
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 		assert.equal(storage.values.has('flavorithm-guest-kitchen'), false);
 		assert.equal(storage.values.has('flavorithm-started'), false);
 
+		// Explicit sign-out when no guest snapshot remains restores createInitialState with showStarter = true.
 		const newOwner = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
-		server.expireSession();
-		await app.reconnectKitchen();
-		assert.equal(app.sessionExpired, true);
+		app.online = false;
 		app.mutateKitchen((draft) => {
 			draft.shopping = [
 				{ id: 'new-owner-shop', name: 'coffee beans', quantity: 1, unit: 'bag', checked: false }
 			];
 		});
+		app.online = true;
+		server.expireSession();
+		await app.reconnectKitchen();
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+
 		await app.logout();
 		assert.equal(app.user, null);
 		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
 		assert.equal(app.showStarter, true);
 		assert.equal(app.kitchen.pantry.length, createInitialState().pantry.length);
 		assert.equal(
-			app.kitchen.pantry.some((item) => item.id === 'guest-tea' || item.id === 'private-caviar'),
+			app.kitchen.pantry.some((item) => item.id === 'guest-tea' || item.id === 'alice-truffle'),
 			false
 		);
 		assert.deepEqual(app.kitchen.shopping, []);
-		assert.equal(readPendingJournal(storage, oldOwner).records.length, 1);
+		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 		assert.equal(readPendingJournal(storage, newOwner).records.length, 1);
 	} finally {
 		app.dispose();
@@ -1413,7 +1974,25 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 		assert.equal(persisted.status, 200);
 		assert.equal(persisted.data.state.pantry[0].id, 'synced-olive-oil');
 
-		// 5. Genuine Flavorithm session expiry returns 401 with code: 'session_expired' via hooks.server.ts, setting sessionExpired = true and pausing auto-sync.
+		// 5. Genuine Flavorithm session expiry on GET /api/export (when session expires right before export) locks household view and suppresses download.
+		server.expireSession();
+		await app.exportKitchen();
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+
+		// Re-login and verify /api/ai session_expired 401 also locks household view, pauses auto-sync, and gates export + staging.
+		await app.authenticate({
+			action: 'login',
+			email: 'provider-auth@example.test',
+			password,
+			ip: '10.0.0.5'
+		});
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
+
 		const toastsBeforeExpiry = app.toastVersion;
 		server.expireSession();
 		await assert.rejects(
@@ -1433,26 +2012,24 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 			}
 		);
 		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
 		assert.equal(app.activeAutoSyncTimers, 0);
 		assert.equal(app.toastVersion, toastsBeforeExpiry + 1);
 		assert.equal(app.toast, guestMod.SESSION_EXPIRED_MESSAGE);
 
 		const syncCountDuringExpired = app.autoSyncCount;
-		app.mutateKitchen((draft) => {
-			draft.pantry[0].quantity = 3;
-		});
+		app.addIngredients('3 bottles olive oil');
 		assert.equal(app.autoSyncCount, syncCountDuringExpired);
 		assert.equal(app.activeAutoSyncTimers, 0);
-		assert.equal(app.pendingSync, true);
+		assert.equal(app.pendingSync, false);
+		assert.equal(app.kitchen.pantry[0].quantity, 1);
 
-		// Exporting while sessionExpired downloads a local backup with pending edits and the session-expired notice.
+		// Exporting while sessionExpired is gated until re-authenticated.
+		app.modal = '';
 		await app.exportKitchen();
-		assert.equal(app.downloads.length, 1);
-		const exported = JSON.parse(app.downloads[0].content);
-		assert.equal(exported.source, 'offline');
-		assert.equal(exported.hasPendingChanges, true);
-		assert.equal(exported.state.pantry[0].quantity, 3);
-		assert.match(app.toast, /session expired/i);
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
 	} finally {
 		app.dispose();
 	}
@@ -1497,6 +2074,7 @@ test('real +page.svelte account profile and password controls keep sync active o
 			email: 'avery-account-controls@example.com'
 		});
 		assert.equal(app.sessionExpired, true);
+		assert.equal(app.householdLocked, true);
 		assert.equal(app.profileError, 'Authentication required');
 
 		// 3. While sessionExpired is true, saveAccountProfile and submitPasswordChange redirect to sign-in.
@@ -1515,6 +2093,7 @@ test('real +page.svelte account profile and password controls keep sync active o
 			ip: '10.0.0.15'
 		});
 		assert.equal(app.sessionExpired, false);
+		assert.equal(app.householdLocked, false);
 		await app.saveAccountProfile({
 			name: 'Chef Avery Renamed',
 			email: 'avery-renamed@example.com',

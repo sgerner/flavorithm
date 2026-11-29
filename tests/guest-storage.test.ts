@@ -8,6 +8,9 @@ import {
 	clearAccountStorage,
 	clearGuestData,
 	clearGuestKitchen,
+	HOUSEHOLD_LOCKED_EDIT_MESSAGE,
+	HOUSEHOLD_LOCKED_EXPORT_MESSAGE,
+	isHouseholdViewLocked,
 	isLocalSessionExpiredResponse,
 	migrateGuestKitchenOnSignup,
 	quarantineLegacyKitchen,
@@ -20,6 +23,7 @@ import {
 	SESSION_EXPIRED_CODE,
 	shouldPersistGuestKitchen,
 	shouldScheduleAutoSync,
+	shouldStageHouseholdKitchen,
 	teardownToGuestKitchen
 } from '../src/lib/guest-storage.ts';
 import {
@@ -253,6 +257,34 @@ test('resolveLocalAuthTransition and resolveRegistrationGuestSeed isolate expire
 			nextMode: 'local',
 			previousUser: alice,
 			nextUser: bob
+		}),
+		{
+			managedAuth: false,
+			modeChanged: false,
+			localSessionExpired: false,
+			changedIdentity: true
+		}
+	);
+	assert.deepEqual(
+		resolveLocalAuthTransition({
+			previousMode: 'local',
+			nextMode: 'local',
+			previousUser: alice,
+			nextUser: { ...alice }
+		}),
+		{
+			managedAuth: false,
+			modeChanged: false,
+			localSessionExpired: false,
+			changedIdentity: false
+		}
+	);
+	assert.deepEqual(
+		resolveLocalAuthTransition({
+			previousMode: 'local',
+			nextMode: 'local',
+			previousUser: alice,
+			nextUser: { ...alice, householdId: 'home-reassigned' }
 		}),
 		{
 			managedAuth: false,
@@ -824,6 +856,18 @@ test('extracted session-expiry decision helpers distinguish session_expired 401s
 		}),
 		false
 	);
+
+	assert.equal(isHouseholdViewLocked({ user: null, sessionExpired: false }), false);
+	assert.equal(isHouseholdViewLocked({ user: null, sessionExpired: true }), false);
+	assert.equal(isHouseholdViewLocked({ user, sessionExpired: false }), false);
+	assert.equal(isHouseholdViewLocked({ user, sessionExpired: true }), true);
+
+	assert.equal(shouldStageHouseholdKitchen({ user: null, sessionExpired: false }), false);
+	assert.equal(shouldStageHouseholdKitchen({ user, sessionExpired: false }), true);
+	assert.equal(shouldStageHouseholdKitchen({ user, sessionExpired: true }), false);
+
+	assert.match(HOUSEHOLD_LOCKED_EDIT_MESSAGE, /Sign in again/i);
+	assert.match(HOUSEHOLD_LOCKED_EXPORT_MESSAGE, /Sign in again/i);
 });
 
 test('kitchenSync.restore always returns true when pending journal records exist even without a confirmed baseline', () => {

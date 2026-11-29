@@ -125,6 +125,10 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -223,6 +227,8 @@ type PlannerHarnessApi = {
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	sessionExpired: boolean;
+	modal: string;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -1200,7 +1206,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, distinct session-expired toast.
+		// 3. Expired session (401) while online via exportPendingChanges: no retry, locks household view, and gates export until re-authenticated.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -1213,11 +1219,15 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 3);
-		const expiredEnvelope = JSON.parse(downloads[2].content);
-		assert.equal(expiredEnvelope.source, 'offline');
-		assert.match(api.toast, /session expired/i);
+		assert.equal(downloads.length, 2);
+		assert.equal(api.sessionExpired, true);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
 		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
+
+		// Restore active session state for active-session timeout and offline export checks.
+		api.sessionExpired = false;
+		api.modal = '';
 
 		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
 		let timeoutAttempts = 0;
@@ -1229,8 +1239,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(timeoutAttempts, 2);
-		assert.equal(downloads.length, 4);
-		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
+		assert.equal(downloads.length, 3);
+		assert.equal(JSON.parse(downloads[2].content).source, 'offline');
 		assert.match(api.toast, /took too long/i);
 
 		// 5. Offline mode skips network calls and shows offline backup toast.
@@ -1243,8 +1253,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(offlineCalls, 0);
-		assert.equal(downloads.length, 5);
-		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
+		assert.equal(downloads.length, 4);
+		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();

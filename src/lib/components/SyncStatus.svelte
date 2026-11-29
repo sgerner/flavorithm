@@ -33,7 +33,7 @@
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
-	let reviewOpen = $derived(review && conflicts.length > 0);
+	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -158,7 +158,7 @@
 				{error}
 			</p>{/if}
 		{#if sessionExpired && signIn}
-			<button class="primary" onclick={signIn}>Sign in</button>
+			<button class="primary" type="button" onclick={signIn}>Sign in</button>
 		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
@@ -169,7 +169,7 @@
 		{:else if online && !syncing}<button class="secondary" type="button" onclick={retry}
 				>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>

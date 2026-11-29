@@ -79,6 +79,7 @@
 		Check,
 		ChevronLeft,
 		ChevronRight,
+		Lock,
 		LogOut,
 		Copy,
 		Download,
@@ -209,6 +210,9 @@
 		clearAccountStorage,
 		clearGuestData,
 		clearGuestKitchen,
+		HOUSEHOLD_LOCKED_EDIT_MESSAGE,
+		HOUSEHOLD_LOCKED_EXPORT_MESSAGE,
+		isHouseholdViewLocked,
 		isLocalSessionExpiredResponse,
 		quarantineLegacyKitchen,
 		readCachedAccount,
@@ -219,6 +223,7 @@
 		SESSION_EXPIRED_MESSAGE,
 		shouldPersistGuestKitchen,
 		shouldScheduleAutoSync,
+		shouldStageHouseholdKitchen,
 		teardownToGuestKitchen
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
@@ -249,6 +254,7 @@
 	let authMetadataLoaded = $state(false);
 	let guestPersistenceReady = $state(false);
 	let sessionExpired = $state(false);
+	let householdLocked = $derived(isHouseholdViewLocked({ user, sessionExpired }));
 	let sessionExpiryNotified = false;
 	let runtimeLoginUrl = $state<string | null>(null);
 	let runtimeLogoutUrl = $state<string | null>(null);
@@ -426,7 +432,14 @@
 		'Middle Eastern',
 		'American'
 	];
+	function requireActiveHouseholdSession(message = HOUSEHOLD_LOCKED_EDIT_MESSAGE): boolean {
+		if (!householdLocked) return true;
+		openAuthentication();
+		notify(message);
+		return false;
+	}
 	function openOnboarding() {
+		if (!requireActiveHouseholdSession()) return;
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -533,11 +546,13 @@
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
 	function dismissOnboarding() {
+		if (!requireActiveHouseholdSession()) return;
 		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
 		completePostSetupSurface();
 	}
 	function finishOnboarding(event: SubmitEvent) {
 		event.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		Object.assign(kitchen.preferences, {
 			maxTime: quizTime,
 			complexity: quizComplexity,
@@ -869,6 +884,13 @@
 	function markSessionExpired(announce = false) {
 		if (managedAuth || !user) return;
 		clearTimeout(saveTimer);
+		aiController?.abort();
+		aiController = undefined;
+		busy = false;
+		householdBusy = false;
+		profileBusy = false;
+		passwordBusy = false;
+		verificationBusy = false;
 		connectionActive = false;
 		connectionPoll?.stop();
 		connectionPoll = undefined;
@@ -877,8 +899,30 @@
 		connectionBusy = false;
 		chatGPTAuthorizationUrl = '';
 		chatGPTDevice = null;
-		if (voiceBusy) clearVoiceSession();
+		clearVoiceSession(false);
 		cancelScan(true);
+		clearPendingAIState();
+		pantryInput = '';
+		shoppingText = '';
+		shoppingVoiceInput = false;
+		prompt = '';
+		importSession = emptyImportSession();
+		resumeDialog = '';
+		butlerOpen = false;
+		void butlerChat?.close?.();
+		clearHouseholdViewState();
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		if (
+			modal &&
+			modal !== 'auth' &&
+			modal !== 'recover' &&
+			modal !== 'reset' &&
+			modal !== 'settings'
+		) {
+			modal = '';
+			error = '';
+		}
 		sessionExpired = true;
 		if (announce && !sessionExpiryNotified) {
 			sessionExpiryNotified = true;
@@ -935,6 +979,7 @@
 		const data = await request('/api/auth');
 		const previousMode = installationAuthMode;
 		const previousUser = user;
+		const wasSessionExpired = sessionExpired;
 		updateAuthMetadata(data);
 		const nextUser: User | null = (data.user as User | null | undefined) ?? null;
 		const transition = resolveLocalAuthTransition({
@@ -999,7 +1044,7 @@
 			} else {
 				restoreGuestSession();
 			}
-		} else if (user && !syncReady) {
+		} else if (user && (!syncReady || wasSessionExpired)) {
 			const snapshotUser = $state.snapshot(user);
 			showStarter = false;
 			kitchenSync?.prepare(snapshotUser);
@@ -1188,6 +1233,7 @@
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (!requireActiveHouseholdSession()) return;
 		if (pantryDraft && pantryDraft.id !== item.id) {
 			await savePantryEdit(false);
 		}
@@ -1208,6 +1254,10 @@
 		)?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
+		if (!requireActiveHouseholdSession()) {
+			pantryDraft = null;
+			return;
+		}
 		const draft = pantryDraft;
 		if (!draft) return;
 		kitchen.pantry = kitchen.pantry.map((item) => {
@@ -1265,6 +1315,7 @@
 		}
 	}
 	function removePantryItem(item: AppState['pantry'][number]) {
+		if (!requireActiveHouseholdSession()) return;
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
 	}
@@ -1493,6 +1544,7 @@
 			clearEditingShoppingState();
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
 		if (editingShoppingId && editingShoppingId !== item.id) {
 			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 			if (active) applyShoppingEdit(active);
@@ -1511,6 +1563,10 @@
 			?.focus();
 	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) {
+			clearEditingShoppingState();
+			return;
+		}
 		const id = item.id;
 		applyShoppingEdit(item);
 		clearEditingShoppingState();
@@ -1527,6 +1583,7 @@
 		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
 		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
@@ -1540,6 +1597,7 @@
 		});
 	}
 	function consumeLeftoverServing(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -1557,6 +1615,7 @@
 		);
 	}
 	function clearMealLeftovers(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -1568,6 +1627,7 @@
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		const removed = structuredClone($state.snapshot(meal));
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
@@ -1677,8 +1737,9 @@
 	$effect(() => {
 		const rawSnapshot = JSON.stringify(kitchen);
 		if (!ready) return;
-		document.documentElement.dataset.theme = kitchen.preferences.theme;
-		document.documentElement.classList.toggle('dark', kitchen.preferences.dark);
+		const activePreferences = householdLocked ? defaultPreferences : kitchen.preferences;
+		document.documentElement.dataset.theme = activePreferences.theme;
+		document.documentElement.classList.toggle('dark', activePreferences.dark);
 		if (managedAuth && (!user || !kitchenLoaded)) return;
 		const sanitized = sanitizeKitchenState(JSON.parse(rawSnapshot));
 		const sanitizedJson = JSON.stringify(sanitized);
@@ -1700,7 +1761,8 @@
 				);
 			}
 		}
-		if (user) kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
+		if (shouldStageHouseholdKitchen({ user, sessionExpired }))
+			kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 		clearTimeout(saveTimer);
 		if (shouldScheduleAutoSync({ user, sessionExpired, pendingSync, syncing, syncErrors, online }))
 			saveTimer = setTimeout(() => {
@@ -2134,6 +2196,7 @@
 	}
 
 	function freshKitchen() {
+		if (!requireActiveHouseholdSession()) return;
 		runSampleCleanupWorkflow({
 			commitInlineEdits: () => {
 				commitInlineEdits();
@@ -2165,12 +2228,13 @@
 		});
 	}
 	function navigate(id: string) {
-		commitInlineEdits();
+		if (!householdLocked) commitInlineEdits();
 		page = id;
 		mobileNav = false;
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		if (voiceBusy || busy) return;
 		if (validatePantryInput(pantryInput)) {
 			formSubmitted = true;
@@ -2284,20 +2348,10 @@
 		busy = true;
 		try {
 			syncing = true;
-			commitInlineEdits();
-			clearTimeout(saveTimer);
 			const previousUser = user;
 			const wasSessionExpired = sessionExpired;
-			if (previousUser && wasSessionExpired) {
-				const sanitized = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
-				const sanitizedJson = JSON.stringify(sanitized);
-				const isSyncEcho =
-					(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
-					(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
-				pendingSyncEchoJson = null;
-				if (!isSyncEcho) unmodifiedSyncEchoJson = null;
-				kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
-			}
+			if (!wasSessionExpired) commitInlineEdits();
+			clearTimeout(saveTimer);
 			const isRegister = authMode === 'register';
 			const {
 				user: authenticatedUser,
@@ -2421,18 +2475,10 @@
 			clearTimeout(saveTimer);
 			let preservedPending = false;
 			if (sessionExpired) {
-				commitInlineEdits();
-				if (user) {
-					const sanitized = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
-					const sanitizedJson = JSON.stringify(sanitized);
-					const isSyncEcho =
-						(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
-						(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
-					pendingSyncEchoJson = null;
-					if (!isSyncEcho) unmodifiedSyncEchoJson = null;
-					kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
-					preservedPending = Boolean(kitchenSync?.snapshot());
-				}
+				const store = safeBrowserStorage('localStorage');
+				preservedPending =
+					Boolean(kitchenSync?.snapshot()) ||
+					Boolean(user && store && restoreExpiredSessionAccount(store)?.id === user.id);
 				await request('/api/auth', { action: 'logout' }).catch(() => {});
 			} else {
 				await flushKitchen();
@@ -2627,6 +2673,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
+		if (!requireActiveHouseholdSession()) return;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		connectionAttempt++;
@@ -3226,6 +3273,9 @@
 		return result as ButlerChatResult;
 	}
 	function applyButler(commands: unknown[], expectedSnapshot: string) {
+		if (!requireActiveHouseholdSession()) {
+			throw new Error(HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+		}
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
@@ -3290,7 +3340,7 @@
 				openImport();
 				break;
 			case 'pantry-add':
-				modal = 'pantry';
+				if (requireActiveHouseholdSession()) modal = 'pantry';
 				break;
 			case 'onboarding':
 				openOnboarding();
@@ -3332,9 +3382,10 @@
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				if (requireActiveHouseholdSession()) modal = 'generate';
 				break;
 			case 'search':
+				if (!requireActiveHouseholdSession()) break;
 				if (capabilities.recipeSearch) {
 					modal = 'search';
 					error = '';
@@ -3350,6 +3401,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -3388,6 +3440,7 @@
 		}
 	}
 	async function openPantryPhotoScan() {
+		if (!requireActiveHouseholdSession()) return;
 		if (scanBusy || busy || voiceBusy) return;
 		if (isAIReady() && !usingHostAI) {
 			await ensureModelCatalog();
@@ -3408,6 +3461,7 @@
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
+		if (!requireActiveHouseholdSession()) return;
 		if (!file || scanBusy || busy || voiceBusy) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
@@ -3420,6 +3474,7 @@
 		await scanPantryPhoto(file);
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
+		if (!requireActiveHouseholdSession()) return;
 		if (scanBusy || busy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
 		stagedScanFile = file;
@@ -3636,6 +3691,7 @@
 		void startDictation('shopping');
 	}
 	async function startDictation(target: VoiceTarget) {
+		if (!requireActiveHouseholdSession()) return;
 		if (voiceBusy) return;
 		const plan = planVoiceStart({
 			target,
@@ -3805,12 +3861,14 @@
 	}
 
 	function saveRecipe(r: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		r.saved = !r.saved;
 		delete r.sampleSaved;
 		kitchen.recipes = [...kitchen.recipes];
 		notify(r.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		const hidden = !recipe.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
 			item.id === recipe.id ? { ...item, hidden } : item
@@ -3823,6 +3881,7 @@
 		);
 	}
 	function openNewRecipe() {
+		if (!requireActiveHouseholdSession()) return;
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -3835,6 +3894,7 @@
 		editingRecipe = createBlankRecipe();
 	}
 	function openRecipeEditor(recipe: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
 		selected = null;
@@ -3843,6 +3903,7 @@
 		editingRecipe = draft;
 	}
 	function saveEditedRecipe(updated: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		if (editingRecipeMode === 'create') {
 			const saved = finalizeManualRecipe(updated);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
@@ -3882,6 +3943,7 @@
 		);
 	}
 	function askDeleteRecipe(recipe: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		if (!recipe.saved) return;
 		recipeToDelete = recipe;
 		selected = null;
@@ -3951,6 +4013,7 @@
 		leftoverServings = 0;
 	}
 	function confirmDeleteRecipe() {
+		if (!requireActiveHouseholdSession()) return;
 		const recipe = recipeToDelete;
 		if (!recipe) return;
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
@@ -3968,6 +4031,11 @@
 		return 'Added by you';
 	}
 	function commitInlineEdits() {
+		if (householdLocked) {
+			pantryDraft = null;
+			clearEditingShoppingState();
+			return;
+		}
 		if (pantryDraft) void savePantryEdit(false);
 		if (editingShoppingId) {
 			const item = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
@@ -3976,6 +4044,7 @@
 		}
 	}
 	function addShoppingQuickItem() {
+		if (!requireActiveHouseholdSession()) return;
 		const raw = shoppingText.trim();
 		if (!raw) return;
 		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
@@ -4004,6 +4073,7 @@
 		}
 	}
 	function movePurchasedToPantry() {
+		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
 		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
@@ -4074,6 +4144,7 @@
 		);
 	}
 	function shoppingFor(items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) {
+		if (!requireActiveHouseholdSession()) return;
 		if (meals?.some((meal) => !Number.isFinite(meal.servings) || meal.servings <= 0)) {
 			notify('Enter a valid serving count before making a shopping list.');
 			return;
@@ -4093,6 +4164,7 @@
 		);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
+		if (!requireActiveHouseholdSession()) return;
 		resetMealDialogState();
 		selected = null;
 		selectedMealServings = undefined;
@@ -4108,6 +4180,7 @@
 		modal = 'pickRecipe';
 	}
 	function choosePickedRecipe(recipe: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
@@ -4145,6 +4218,7 @@
 		planRecipe(recipe, recipe.servings);
 	}
 	function planRecipe(r: Recipe, servings = r.servings) {
+		if (!requireActiveHouseholdSession()) return;
 		resetMealDialogState();
 		plannedServings = servings;
 		selected = r;
@@ -4154,6 +4228,7 @@
 		modal = 'plan';
 	}
 	function editPlannedMeal(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		if (meal.completedAt) return;
 		resetMealDialogState();
 		editingMealId = meal.id;
@@ -4165,6 +4240,7 @@
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
 		if (!meal || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
 		if (
@@ -4193,6 +4269,7 @@
 		notify('Meal plan updated.');
 	}
 	function openCookDialog(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		if (meal.completedAt) return;
 		resetMealDialogState();
 		cookingMealId = meal.id;
@@ -4203,6 +4280,7 @@
 	}
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		const meal = kitchen.meals.find((item) => item.id === cookingMealId);
 		if (!meal) return;
 		if (
@@ -4231,6 +4309,7 @@
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
@@ -4266,6 +4345,7 @@
 		});
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
+		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
 		const targetIds = new Set(items.map((item) => item.id));
 		const targets = kitchen.pantry.filter(
@@ -4289,6 +4369,7 @@
 		navigate('discover');
 	}
 	function cookFromPantry() {
+		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
 		const stockedNames = kitchen.pantry
 			.filter(
@@ -4318,6 +4399,7 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
 		if (!selected || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
 		if (
 			validateMealDate(mealDate) ||
@@ -4563,6 +4645,7 @@
 		}
 	}
 	async function refreshNutrition() {
+		if (!requireActiveHouseholdSession()) return;
 		if (!selected) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
@@ -4650,6 +4733,7 @@
 		error = '';
 	}
 	function openImport(text?: string) {
+		if (!requireActiveHouseholdSession()) return;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
 		if (text !== undefined) {
@@ -4669,6 +4753,7 @@
 		modal = 'import';
 	}
 	function importRecipe(url: string) {
+		if (!requireActiveHouseholdSession()) return;
 		if (voiceTarget === 'import') clearVoiceSession();
 		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
 		importSession = session;
@@ -4758,6 +4843,7 @@
 		return ai('capture', input, signal);
 	}
 	function saveImportedRecipe(recipe: Recipe) {
+		if (!requireActiveHouseholdSession()) return;
 		const previousPage = page;
 		const previousQuery = query;
 		const previousFilter = filter;
@@ -4809,12 +4895,13 @@
 	}
 	async function exportKitchen() {
 		if (exporting) return;
+		if (!requireActiveHouseholdSession(HOUSEHOLD_LOCKED_EXPORT_MESSAGE)) return;
 		exporting = true;
 		try {
 			commitInlineEdits();
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
-			if (ready && currentUser && (!managedAuth || kitchenLoaded)) {
+			if (ready && currentUser && !sessionExpired && (!managedAuth || kitchenLoaded)) {
 				const sanitized = sanitizeKitchenState(currentState);
 				const sanitizedJson = JSON.stringify(sanitized);
 				const isSyncEcho =
@@ -4838,26 +4925,24 @@
 					? async (input, init) => {
 							const response = await fetch(input, init);
 							if (response.status === 401 && !managedAuth && user) {
-								const data = await response
-									.clone()
-									.json()
-									.catch(() => null);
-								if (
-									isLocalSessionExpiredResponse({
-										status: response.status,
-										managedAuth,
-										user,
-										data
-									})
-								) {
-									sessionExpiryNotified = true;
-									markSessionExpired(false);
-								}
+								sessionExpiryNotified = true;
+								markSessionExpired(false);
 							}
 							return response;
 						}
 					: undefined
 			});
+			if (
+				currentUser &&
+				!managedAuth &&
+				(sessionExpired || result.fallbackReason === 'session-expired')
+			) {
+				sessionExpiryNotified = true;
+				markSessionExpired(false);
+				openAuthentication();
+				notify(HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+				return;
+			}
 			download(result.json, result.filename, 'application/json');
 			notify(result.notice);
 		} catch (e) {
@@ -5123,6 +5208,7 @@
 	}
 
 	async function exportList() {
+		if (!requireActiveHouseholdSession('Sign in again to share your shopping list.')) return;
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
 			.map(
@@ -5286,7 +5372,7 @@
 		</div>{/if}
 {/snippet}
 
-{#if ready}
+{#if ready && !householdLocked}
 	<div inert={!!modal || !!selected || !!editingRecipe}>
 		<ButlerChat
 			bind:this={butlerChat}
@@ -5345,7 +5431,7 @@
 					aria-current={page === item.id ? 'page' : undefined}
 					onclick={() => navigate(item.id)}
 					><item.icon size={19} strokeWidth={1.65} /><span>{item.name}</span
-					>{#if item.id === 'shopping' && kitchen.shopping.filter((i) => !i.checked).length}<small
+					>{#if !householdLocked && item.id === 'shopping' && kitchen.shopping.filter((i) => !i.checked).length}<small
 							>{kitchen.shopping.filter((i) => !i.checked).length}</small
 						>{/if}</button
 				>{/each}
@@ -5354,16 +5440,17 @@
 			<button onclick={household}><Users size={18} /> My household <Plus size={15} /></button
 			><button onclick={() => openSettings()}><Settings size={18} /> Settings & themes</button
 			><ToggleButton
-				pressed={kitchen.preferences.dark}
+				pressed={householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}
 				onclick={() => {
+					if (!requireActiveHouseholdSession()) return;
 					kitchen.preferences.dark = !kitchen.preferences.dark;
 				}}
-				>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
+				>{#if householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}<Sun
 						size={18}
 						aria-hidden="true"
-					/>{/if}Dark mode<span
+					/>{:else}<Moon size={18} aria-hidden="true" />{/if}Dark mode<span
 					class="mode-toggle"
-					class:on={kitchen.preferences.dark}
+					class:on={householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}
 					aria-hidden="true"
 				></span></ToggleButton
 			>
@@ -5396,12 +5483,15 @@
 				<ToggleButton
 					class="icon-button"
 					label="Dark color mode"
-					pressed={kitchen.preferences.dark}
-					onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
-					>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
+					pressed={householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}
+					onclick={() => {
+						if (!requireActiveHouseholdSession()) return;
+						kitchen.preferences.dark = !kitchen.preferences.dark;
+					}}
+					>{#if householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}<Sun
 							size={18}
 							aria-hidden="true"
-						/>{/if}</ToggleButton
+						/>{:else}<Moon size={18} aria-hidden="true" />{/if}</ToggleButton
 				><button
 					class="top-avatar"
 					aria-label={user ? 'Open household and account' : 'Sign in or create an account'}
@@ -5429,963 +5519,994 @@
 					}}
 					exportPending={exportPendingChanges}
 				/>{/if}
-			{#if showStarter && hasSampleRecords}<div class="starter-note">
-					<span><Sparkles size={14} /> Sample kitchen</span><button onclick={freshKitchen}
-						>Clear sample data</button
-					><button
-						aria-label="Dismiss sample kitchen notice"
-						onclick={() => {
-							showStarter = false;
-							localStorage.setItem('flavorithm-started', 'yes');
-						}}><X size={13} /></button
-					>
-				</div>{/if}
-			{#if page === 'discover' || page === 'saved'}
-				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
-					<div>
-						<h1>
-							<span class="desktop-title"
-								>{page === 'saved' ? 'Your recipe collection' : 'Discover recipes'}</span
-							><span class="mobile-title">{page === 'saved' ? 'Saved recipes' : 'Recipes'}</span
-							><span class="heading-spark" aria-hidden="true">✴</span>
-						</h1>
+			{#if householdLocked}
+				<section
+					class="empty-state locked-household"
+					aria-labelledby="locked-household-heading"
+					in:revealMotion|global={{ y: 12, duration: 300 }}
+				>
+					<Lock size={38} aria-hidden="true" />
+					<h1 id="locked-household-heading">Household kitchen locked</h1>
+					<p>
+						Your session for <b>{user?.email}</b> expired.{pendingSync
+							? ' Pending edits stay saved on this device for your account and household.'
+							: ''} Sign in again to view, edit, or export this household, or sign out to return to your
+						guest kitchen.
+					</p>
+					<div class="locked-household-actions">
+						<button type="button" class="primary" onclick={openAuthentication}
+							>Sign in to unlock <ArrowRight size={17} aria-hidden="true" /></button
+						><button type="button" class="secondary" onclick={logout}
+							><LogOut size={16} aria-hidden="true" /> Sign out to guest kitchen</button
+						>
 					</div>
-					<button
-						class="text-button taste-note"
-						aria-label="Recipe preferences"
-						onclick={openOnboarding}
-						><span class="preference-label">Preferences</span><SlidersHorizontal
-							size={18}
-						/></button
-					>
 				</section>
-				{#if page === 'discover'}<div class="mobile-pantry-actions">
-						<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
-							><Plus size={18} />Ingredients</button
-						>
-						<button
-							class="secondary"
-							type="button"
-							aria-label="Scan ingredients from a photo"
-							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={openPantryPhotoScan}><Camera size={19} /></button
-						>
-						<button
-							class="secondary"
-							type="button"
-							aria-label="Dictate ingredients"
-							disabled={busy || voiceBusy}
-							onclick={dictate}><Mic size={19} /></button
+			{:else}{#if showStarter && hasSampleRecords}<div class="starter-note">
+						<span><Sparkles size={14} /> Sample kitchen</span><button onclick={freshKitchen}
+							>Clear sample data</button
+						><button
+							aria-label="Dismiss sample kitchen notice"
+							onclick={() => {
+								showStarter = false;
+								localStorage.setItem('flavorithm-started', 'yes');
+							}}><X size={13} /></button
 						>
 					</div>{/if}
-				{#if page === 'discover'}<section
-						class="inspiration-banner"
-						in:revealMotion|global={{ y: 20, delay: 100, duration: 500 }}
-					>
-						<div class="banner-copy">
-							<h2>What’s in your kitchen?</h2>
-							<p>Add ingredients to inspire your recipes.</p>
-							<div class="banner-actions">
-								<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
-									><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
-								><button
-									class="banner-icon"
-									type="button"
-									aria-label="Scan ingredients from a photo"
-									aria-busy={scanBusy}
-									disabled={scanBusy || busy || voiceBusy}
-									onclick={openPantryPhotoScan}><Camera size={20} /></button
-								><button
-									class="banner-icon"
-									type="button"
-									aria-label="Dictate ingredients"
-									disabled={busy || voiceBusy}
-									onclick={dictate}><Mic size={20} /></button
-								>
-							</div>
-						</div>
-						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
-							<img
-								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
-								alt="A colorful bowl of fresh vegetables and greens"
-							/><span class="visual-spark">✳</span>
-						</div>
-					</section>
-					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-						</div>{/if}{/if}
-				<section class="recipe-section">
-					<div class="section-heading">
+				{#if page === 'discover' || page === 'saved'}
+					<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
 						<div>
-							<h2>
-								{page === 'saved' ? 'Saved recipes' : 'Recipe ideas'}<span
-									class="small-spark"
-									aria-hidden="true">✷</span
-								>
-							</h2>
+							<h1>
+								<span class="desktop-title"
+									>{page === 'saved' ? 'Your recipe collection' : 'Discover recipes'}</span
+								><span class="mobile-title">{page === 'saved' ? 'Saved recipes' : 'Recipes'}</span
+								><span class="heading-spark" aria-hidden="true">✴</span>
+							</h1>
 						</div>
-						<div class="recipe-actions">
-							<button class="secondary" onclick={openNewRecipe}><Plus size={17} />New recipe</button
-							>
-							<button class="secondary" onclick={() => openImport()}
-								><Plus size={17} />Import</button
+						<button
+							class="text-button taste-note"
+							aria-label="Recipe preferences"
+							onclick={openOnboarding}
+							><span class="preference-label">Preferences</span><SlidersHorizontal
+								size={18}
+							/></button
+						>
+					</section>
+					{#if page === 'discover'}<div class="mobile-pantry-actions">
+							<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
+								><Plus size={18} />Ingredients</button
 							>
 							<button
-								class="primary"
-								onclick={() => {
-									modal = 'generate';
-									error = '';
-								}}><Sparkles size={17} /> Generate</button
+								class="secondary"
+								type="button"
+								aria-label="Scan ingredients from a photo"
+								aria-busy={scanBusy}
+								disabled={scanBusy || busy || voiceBusy}
+								onclick={openPantryPhotoScan}><Camera size={19} /></button
 							>
-						</div>
-					</div>
-					<div class="recipe-toolbar">
-						<div
-							class="filter-tabs-scroll"
-							class:can-scroll-left={filterOverflow.left}
-							class:can-scroll-right={filterOverflow.right}
+							<button
+								class="secondary"
+								type="button"
+								aria-label="Dictate ingredients"
+								disabled={busy || voiceBusy}
+								onclick={dictate}><Mic size={19} /></button
+							>
+						</div>{/if}
+					{#if page === 'discover'}<section
+							class="inspiration-banner"
+							in:revealMotion|global={{ y: 20, delay: 100, duration: 500 }}
 						>
-							<div
-								class="filter-tabs"
-								role="group"
-								aria-label="Filter recipes"
-								bind:this={filterTabs}
-								onscroll={syncFilterOverflow}
-							>
-								{#each ['For you', PANTRY_FILTER, 'Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
-										data-filter={item}
-										class={{ active: filter === item }}
-										pressed={filter === item}
-										onclick={() => {
-											lastActivePill = 'filter';
-											priorityPantryIds = [];
-											filter = item;
-										}}
-										>{#if item === 'For you'}<Sparkles
-												size={14}
-												aria-hidden="true"
-											/>{:else if item === PANTRY_FILTER}<Carrot
-												size={14}
-												aria-hidden="true"
-											/>{/if}{item}</ToggleButton
-									>{/each}
-								<ToggleButton
-									data-filter="hidden"
-									class={{ active: showHiddenRecipes }}
-									pressed={showHiddenRecipes}
-									onclick={() => {
-										lastActivePill = 'hidden';
-										showHiddenRecipes = !showHiddenRecipes;
-									}}>Hidden recipes</ToggleButton
-								>
-							</div>
-						</div>
-						<div class="search-box" class:has-clear={query.length > 0}>
-							<Search size={17} aria-hidden="true" /><input
-								type="search"
-								aria-label="Search recipes"
-								placeholder="Search recipes"
-								bind:value={query}
-							/>{#if query}<button
-									type="button"
-									class="search-clear"
-									aria-label="Clear search"
-									onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
-								>{/if}
-						</div>
-					</div>
-					{#if filter === PANTRY_FILTER}
-						<div class="discover-pantry-bar">
-							<span>
-								{#if activePriorityPantry.length}
-									Prioritizing expiring ingredients: <b
-										>{activePriorityPantry.map((item) => item.name).join(', ')}</b
+							<div class="banner-copy">
+								<h2>What’s in your kitchen?</h2>
+								<p>Add ingredients to inspire your recipes.</p>
+								<div class="banner-actions">
+									<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
+										><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
+									><button
+										class="banner-icon"
+										type="button"
+										aria-label="Scan ingredients from a photo"
+										aria-busy={scanBusy}
+										disabled={scanBusy || busy || voiceBusy}
+										onclick={openPantryPhotoScan}><Camera size={20} /></button
+									><button
+										class="banner-icon"
+										type="button"
+										aria-label="Dictate ingredients"
+										disabled={busy || voiceBusy}
+										onclick={dictate}><Mic size={20} /></button
 									>
-								{:else}
-									Showing local recipes matching your stocked pantry ingredients.
-								{/if}
-							</span>
-							<div class="discover-pantry-actions">
-								{#if activePriorityPantry.length}<button
-										class="text-button"
-										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
-									>{/if}
+								</div>
+							</div>
+							<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
+								<img
+									src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
+									alt="A colorful bowl of fresh vegetables and greens"
+								/><span class="visual-spark">✳</span>
+							</div>
+						</section>
+						{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+								<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span
+								>
+								<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+							</div>{/if}{/if}
+					<section class="recipe-section">
+						<div class="section-heading">
+							<div>
+								<h2>
+									{page === 'saved' ? 'Saved recipes' : 'Recipe ideas'}<span
+										class="small-spark"
+										aria-hidden="true">✷</span
+									>
+								</h2>
+							</div>
+							<div class="recipe-actions">
+								<button class="secondary" onclick={openNewRecipe}
+									><Plus size={17} />New recipe</button
+								>
+								<button class="secondary" onclick={() => openImport()}
+									><Plus size={17} />Import</button
+								>
 								<button
-									class="secondary"
+									class="primary"
 									onclick={() => {
 										modal = 'generate';
 										error = '';
-									}}><Sparkles size={16} /> Generate with AI</button
+									}}><Sparkles size={17} /> Generate</button
 								>
 							</div>
 						</div>
-					{/if}
-					<div class="recipe-grid">
-						{#each recipes as recipe, i (recipe.id)}<article
-								class="recipe-card"
-								animate:flip={{ duration: motionDuration(250) }}
-								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
-							>
-								<div class="recipe-image">
-									<button
-										class="image-open"
-										use:recipeCover={recipe}
-										onclick={() => {
-											selectedMealServings = undefined;
-											selectedDetailTab = 'recipe';
-											selected = recipe;
-										}}
-										aria-label={`Open ${recipe.title}`}
-										><img
-											src={recipe.image || recipePlaceholder(recipe)}
-											alt={recipe.title}
-											loading={i > 2 ? 'lazy' : 'eager'}
-										/></button
-									><button
-										class:saved={recipe.saved}
-										class="save-recipe"
-										onclick={() => saveRecipe(recipe)}
-										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
-										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
-									>
-								</div>
-								<div class="recipe-info">
-									<div class="recipe-kicker">
-										{recipe.cuisine}<span>
-											{recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span
-										>
-									</div>
-									<button
-										class="recipe-title"
-										onclick={() => {
-											selectedMealServings = undefined;
-											selectedDetailTab = 'recipe';
-											selected = recipe;
-										}}>{recipe.title}<ArrowUpRight size={18} /></button
-									>
-									<p>{recipe.description}</p>
-									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
-											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-											{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
-										</ul>{/if}
-									<div class="recipe-meta">
-										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
-												><ChefHat size={14} />{recipe.difficulty}</span
-											>{/if}<span class="pantry-match"
-											><Leaf size={13} />{recipe.ingredients.filter((i) =>
-												availablePantryNames.has(normalizeName(i.name))
-											).length} in your pantry</span
-										>
-									</div>
-								</div>
-							</article>{/each}
-					</div>
-					{#if !recipes.length}{#if page === 'saved' && !kitchen.recipes.some((r) => r.saved && !r.hidden)}<div
-								class="empty-state"
-							>
-								<Heart size={36} />
-								<h2>No saved recipes yet</h2>
-								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
-								>
-							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
-								<Heart size={36} />
-								<h2>
-									{page === 'saved' ? 'No matching saved recipes' : 'No matching recipes'}
-								</h2>
-								<p>
-									{page === 'saved'
-										? 'Your current search or filters hid your saved recipes.'
-										: filter === PANTRY_FILTER
-											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
-											: 'No recipes match your current search or filters.'}
-								</p>
-								<button type="button" class="secondary" onclick={resetRecipeFilters}
-									>Reset filters</button
-								>
-							</div>{:else}<div class="empty-state">
-								<Heart size={36} />
-								<h2>No recipes found</h2>
-								<p>Add a new recipe, import a link, or generate ideas to get started.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
-								>
-							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
-							class="browse-link"
-							onclick={() => {
-								modal = 'search';
-								error = '';
-							}}>Find recipes online <ArrowUpRight size={16} /></button
-						>{/if}
-				</section>
-			{:else if page === 'pantry'}
-				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-					<div>
-						<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
-						<p>Track ingredients and quantities you have on hand.</p>
-					</div>
-					<button class="primary" onclick={() => (modal = 'pantry')}
-						><Plus size={18} /> Add ingredients</button
-					>
-				</section>
-				<div class="pantry-summary">
-					<span class="pantry-summary-meta"
-						><span><b>{kitchen.pantry.length}</b> ingredients</span
-						>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
-								class="depleted-actions"
-								><button class="text-button restock-depleted" onclick={() => restockPantryItems()}
-									><ShoppingBasket size={16} />Restock depleted items</button
-								><button
-									class="text-button"
-									onclick={() => {
-										commitInlineEdits();
-										kitchen.pantry = kitchen.pantry.filter(
-											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
-										);
-									}}>Clear depleted items</button
-								></span
-							>{/if}{#if hasSampleRecords}<button class="text-button" onclick={freshKitchen}
-								>Clear sample data</button
-							>{/if}</span
-					>
-					<div>
-						<button
-							class="secondary"
-							type="button"
-							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
-							onclick={openPantryPhotoScan}
-							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
-						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
-							><Mic size={17} /> Tell us what you have</button
-						>
-					</div>
-				</div>
-				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-						<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-					</div>{/if}
-				<div class="pantry-controls">
-					<div class="pantry-filter-bar">
-						<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
-							<Search size={17} aria-hidden="true" /><input
-								type="search"
-								aria-label="Search pantry"
-								placeholder="Search pantry"
-								bind:value={pantryQuery}
-							/>{#if pantryQuery}<button
-									type="button"
-									class="search-clear"
-									aria-label="Clear search"
-									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
-								>{/if}
-						</div>
-						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
-							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
-									class={{ active: pantryFilter === option.id }}
-									pressed={pantryFilter === option.id}
-									onclick={() => (pantryFilter = option.id)}
-									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-										class="expiry-count"
-										>{option.count}<span class="visually-hidden"
-											>{` ${option.count === 1 ? 'item' : 'items'}`}</span
-										></span
-									></ToggleButton
-								>{/each}
-						</div>
-					</div>
-					{#if pantryCategories.length}<div
-							class="filter-tabs-scroll"
-							class:can-scroll-left={pantryCategoryOverflow.left}
-							class:can-scroll-right={pantryCategoryOverflow.right}
-						>
+						<div class="recipe-toolbar">
 							<div
-								class="filter-tabs pantry-categories"
-								role="group"
-								aria-label="Filter pantry by category"
-								bind:this={pantryCategoryTabs}
-								onscroll={syncPantryCategoryOverflow}
+								class="filter-tabs-scroll"
+								class:can-scroll-left={filterOverflow.left}
+								class:can-scroll-right={filterOverflow.right}
 							>
-								<ToggleButton
-									data-category="all"
-									class={{ active: pantryCategory === 'all' }}
-									pressed={pantryCategory === 'all'}
-									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
-								>{#each pantryCategories as category (category.key)}<ToggleButton
-										data-category={category.key}
-										class={{ active: pantryCategory.toLowerCase() === category.key }}
-										pressed={pantryCategory.toLowerCase() === category.key}
-										onclick={() =>
-											(pantryCategory =
-												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-											class="category-count"
-											>{category.count}<span class="visually-hidden"
-												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+								<div
+									class="filter-tabs"
+									role="group"
+									aria-label="Filter recipes"
+									bind:this={filterTabs}
+									onscroll={syncFilterOverflow}
+								>
+									{#each ['For you', PANTRY_FILTER, 'Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
+											data-filter={item}
+											class={{ active: filter === item }}
+											pressed={filter === item}
+											onclick={() => {
+												lastActivePill = 'filter';
+												priorityPantryIds = [];
+												filter = item;
+											}}
+											>{#if item === 'For you'}<Sparkles
+													size={14}
+													aria-hidden="true"
+												/>{:else if item === PANTRY_FILTER}<Carrot
+													size={14}
+													aria-hidden="true"
+												/>{/if}{item}</ToggleButton
+										>{/each}
+									<ToggleButton
+										data-filter="hidden"
+										class={{ active: showHiddenRecipes }}
+										pressed={showHiddenRecipes}
+										onclick={() => {
+											lastActivePill = 'hidden';
+											showHiddenRecipes = !showHiddenRecipes;
+										}}>Hidden recipes</ToggleButton
+									>
+								</div>
+							</div>
+							<div class="search-box" class:has-clear={query.length > 0}>
+								<Search size={17} aria-hidden="true" /><input
+									type="search"
+									aria-label="Search recipes"
+									placeholder="Search recipes"
+									bind:value={query}
+								/>{#if query}<button
+										type="button"
+										class="search-clear"
+										aria-label="Clear search"
+										onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
+									>{/if}
+							</div>
+						</div>
+						{#if filter === PANTRY_FILTER}
+							<div class="discover-pantry-bar">
+								<span>
+									{#if activePriorityPantry.length}
+										Prioritizing expiring ingredients: <b
+											>{activePriorityPantry.map((item) => item.name).join(', ')}</b
+										>
+									{:else}
+										Showing local recipes matching your stocked pantry ingredients.
+									{/if}
+								</span>
+								<div class="discover-pantry-actions">
+									{#if activePriorityPantry.length}<button
+											class="text-button"
+											onclick={() => (priorityPantryIds = [])}>All pantry matches</button
+										>{/if}
+									<button
+										class="secondary"
+										onclick={() => {
+											modal = 'generate';
+											error = '';
+										}}><Sparkles size={16} /> Generate with AI</button
+									>
+								</div>
+							</div>
+						{/if}
+						<div class="recipe-grid">
+							{#each recipes as recipe, i (recipe.id)}<article
+									class="recipe-card"
+									animate:flip={{ duration: motionDuration(250) }}
+									in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
+								>
+									<div class="recipe-image">
+										<button
+											class="image-open"
+											use:recipeCover={recipe}
+											onclick={() => {
+												selectedMealServings = undefined;
+												selectedDetailTab = 'recipe';
+												selected = recipe;
+											}}
+											aria-label={`Open ${recipe.title}`}
+											><img
+												src={recipe.image || recipePlaceholder(recipe)}
+												alt={recipe.title}
+												loading={i > 2 ? 'lazy' : 'eager'}
+											/></button
+										><button
+											class:saved={recipe.saved}
+											class="save-recipe"
+											onclick={() => saveRecipe(recipe)}
+											aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
+											><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
+										>
+									</div>
+									<div class="recipe-info">
+										<div class="recipe-kicker">
+											{recipe.cuisine}<span>
+												{recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span
+											>
+										</div>
+										<button
+											class="recipe-title"
+											onclick={() => {
+												selectedMealServings = undefined;
+												selectedDetailTab = 'recipe';
+												selected = recipe;
+											}}>{recipe.title}<ArrowUpRight size={18} /></button
+										>
+										<p>{recipe.description}</p>
+										{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
+												{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
+												{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+											</ul>{/if}
+										<div class="recipe-meta">
+											<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
+													><ChefHat size={14} />{recipe.difficulty}</span
+												>{/if}<span class="pantry-match"
+												><Leaf size={13} />{recipe.ingredients.filter((i) =>
+													availablePantryNames.has(normalizeName(i.name))
+												).length} in your pantry</span
+											>
+										</div>
+									</div>
+								</article>{/each}
+						</div>
+						{#if !recipes.length}{#if page === 'saved' && !kitchen.recipes.some((r) => r.saved && !r.hidden)}<div
+									class="empty-state"
+								>
+									<Heart size={36} />
+									<h2>No saved recipes yet</h2>
+									<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
+									<button type="button" class="secondary" onclick={openNewRecipe}
+										><Plus size={17} />New recipe</button
+									>
+								</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
+									<Heart size={36} />
+									<h2>
+										{page === 'saved' ? 'No matching saved recipes' : 'No matching recipes'}
+									</h2>
+									<p>
+										{page === 'saved'
+											? 'Your current search or filters hid your saved recipes.'
+											: filter === PANTRY_FILTER
+												? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
+												: 'No recipes match your current search or filters.'}
+									</p>
+									<button type="button" class="secondary" onclick={resetRecipeFilters}
+										>Reset filters</button
+									>
+								</div>{:else}<div class="empty-state">
+									<Heart size={36} />
+									<h2>No recipes found</h2>
+									<p>Add a new recipe, import a link, or generate ideas to get started.</p>
+									<button type="button" class="secondary" onclick={openNewRecipe}
+										><Plus size={17} />New recipe</button
+									>
+								</div>{/if}{/if}{#if capabilities.recipeSearch}<button
+								class="browse-link"
+								onclick={() => {
+									modal = 'search';
+									error = '';
+								}}>Find recipes online <ArrowUpRight size={16} /></button
+							>{/if}
+					</section>
+				{:else if page === 'pantry'}
+					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
+						<div>
+							<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
+							<p>Track ingredients and quantities you have on hand.</p>
+						</div>
+						<button class="primary" onclick={() => (modal = 'pantry')}
+							><Plus size={18} /> Add ingredients</button
+						>
+					</section>
+					<div class="pantry-summary">
+						<span class="pantry-summary-meta"
+							><span><b>{kitchen.pantry.length}</b> ingredients</span
+							>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
+									class="depleted-actions"
+									><button class="text-button restock-depleted" onclick={() => restockPantryItems()}
+										><ShoppingBasket size={16} />Restock depleted items</button
+									><button
+										class="text-button"
+										onclick={() => {
+											commitInlineEdits();
+											kitchen.pantry = kitchen.pantry.filter(
+												(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
+											);
+										}}>Clear depleted items</button
+									></span
+								>{/if}{#if hasSampleRecords}<button class="text-button" onclick={freshKitchen}
+									>Clear sample data</button
+								>{/if}</span
+						>
+						<div>
+							<button
+								class="secondary"
+								type="button"
+								aria-busy={scanBusy}
+								disabled={scanBusy || busy || voiceBusy}
+								onclick={openPantryPhotoScan}
+								><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
+							><button
+								class="secondary"
+								type="button"
+								disabled={busy || voiceBusy}
+								onclick={dictate}><Mic size={17} /> Tell us what you have</button
+							>
+						</div>
+					</div>
+					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
+							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+						</div>{/if}
+					<div class="pantry-controls">
+						<div class="pantry-filter-bar">
+							<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
+								<Search size={17} aria-hidden="true" /><input
+									type="search"
+									aria-label="Search pantry"
+									placeholder="Search pantry"
+									bind:value={pantryQuery}
+								/>{#if pantryQuery}<button
+										type="button"
+										class="search-clear"
+										aria-label="Clear search"
+										onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+									>{/if}
+							</div>
+							<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
+								{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
+										class={{ active: pantryFilter === option.id }}
+										pressed={pantryFilter === option.id}
+										onclick={() => (pantryFilter = option.id)}
+										><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
+											class="expiry-count"
+											>{option.count}<span class="visually-hidden"
+												>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 											></span
 										></ToggleButton
 									>{/each}
 							</div>
-						</div>{/if}
-				</div>
-				<div class="pantry-table">
-					{#if pantryDraft}<datalist id="pantry-category-suggestions">
-							{#each pantryCategorySuggestions as suggestion}<option value={suggestion}
-								></option>{/each}
-						</datalist>{/if}
-					{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
-							<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
 						</div>
-						<div class="pantry-list" role="list" aria-label="Pantry ingredients">
-							{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
-									item.expires
-								)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-									Number.isFinite(item.quantity) && item.quantity <= 0}
+						{#if pantryCategories.length}<div
+								class="filter-tabs-scroll"
+								class:can-scroll-left={pantryCategoryOverflow.left}
+								class:can-scroll-right={pantryCategoryOverflow.right}
+							>
 								<div
-									class="pantry-row"
-									class:editing={pantryDraft?.id === item.id}
-									role="listitem"
+									class="filter-tabs pantry-categories"
+									role="group"
+									aria-label="Filter pantry by category"
+									bind:this={pantryCategoryTabs}
+									onscroll={syncPantryCategoryOverflow}
+								>
+									<ToggleButton
+										data-category="all"
+										class={{ active: pantryCategory === 'all' }}
+										pressed={pantryCategory === 'all'}
+										onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+									>{#each pantryCategories as category (category.key)}<ToggleButton
+											data-category={category.key}
+											class={{ active: pantryCategory.toLowerCase() === category.key }}
+											pressed={pantryCategory.toLowerCase() === category.key}
+											onclick={() =>
+												(pantryCategory =
+													pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+											><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+												class="category-count"
+												>{category.count}<span class="visually-hidden"
+													>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+												></span
+											></ToggleButton
+										>{/each}
+								</div>
+							</div>{/if}
+					</div>
+					<div class="pantry-table">
+						{#if pantryDraft}<datalist id="pantry-category-suggestions">
+								{#each pantryCategorySuggestions as suggestion}<option value={suggestion}
+									></option>{/each}
+							</datalist>{/if}
+						{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
+								<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
+							</div>
+							<div class="pantry-list" role="list" aria-label="Pantry ingredients">
+								{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
+										item.expires
+									)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
+										Number.isFinite(item.quantity) && item.quantity <= 0}
+									<div
+										class="pantry-row"
+										class:editing={pantryDraft?.id === item.id}
+										role="listitem"
+										animate:flip={{ duration: motionDuration(200) }}
+										in:revealMotion|global={{ y: 8, duration: 200 }}
+										out:fadeMotion={{ duration: 120 }}
+									>
+										{#if pantryDraft?.id === item.id}<form
+												class="pantry-edit-form"
+												novalidate
+												onsubmit={(event) => {
+													event.preventDefault();
+													void savePantryEdit();
+												}}
+											>
+												<div class="pantry-edit-header">
+													<span class="pantry-ingredient">
+														<span class="ingredient-symbol" aria-hidden="true"
+															>{ingredientEmoji(pantryDraft.name || item.name)}</span
+														><span class="ingredient-title-line"
+															><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
+																>Ingredient name for <span id={`pantry-item-${itemDomId}`}
+																	>{item.name}</span
+																></label
+															><input
+																id={`pantry-name-${itemDomId}`}
+																class="pantry-name-input"
+																type="text"
+																maxlength="200"
+																bind:value={pantryDraft.name}
+																onkeydown={handlePantryInputKeydown}
+															/>{#if item.sample}<small class="sample-badge">Sample</small
+																>{/if}</span
+														>
+													</span>
+													<div class="pantry-edit-actions">
+														<button type="submit" class="primary pantry-done-button">Done</button
+														><button
+															type="button"
+															class="secondary pantry-cancel-button"
+															onclick={() => cancelPantryEdit()}>Cancel</button
+														><button
+															type="button"
+															class="icon-button pantry-remove-button"
+															aria-label={`Remove ${item.name}`}
+															onclick={() => removePantryItem(item)}
+															><X size={16} aria-hidden="true" /></button
+														>
+													</div>
+												</div>
+												<div
+													class="pantry-edit-fields"
+													role="group"
+													aria-labelledby={`pantry-item-${itemDomId}`}
+												>
+													<div class="pantry-field">
+														<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
+															><span>Amount</span><span class="visually-hidden"
+																>{` of ${item.name}`}</span
+															></label
+														><input
+															id={`pantry-amount-${itemDomId}`}
+															type="number"
+															min="0"
+															max="1000000"
+															step="any"
+															bind:value={pantryDraft.quantity}
+															onkeydown={handlePantryInputKeydown}
+														/>
+													</div>
+													<div class="pantry-field">
+														<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
+															><span>Unit</span><span class="visually-hidden"
+																>{` for ${item.name}`}</span
+															></label
+														><input
+															id={`pantry-unit-${itemDomId}`}
+															type="text"
+															maxlength="40"
+															bind:value={pantryDraft.unit}
+															onkeydown={handlePantryInputKeydown}
+														/>
+													</div>
+													<div class="pantry-field">
+														<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
+															><span>Category</span><span class="visually-hidden"
+																>{` for ${item.name}`}</span
+															></label
+														><input
+															id={`pantry-category-${itemDomId}`}
+															type="text"
+															maxlength="100"
+															list="pantry-category-suggestions"
+															bind:value={pantryDraft.category}
+															onkeydown={handlePantryInputKeydown}
+														/>
+													</div>
+													<div class="pantry-field">
+														<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
+															><span>Best before</span><span class="visually-hidden"
+																>{` for ${item.name}`}</span
+															></label
+														><input
+															id={`pantry-expiry-${itemDomId}`}
+															type="date"
+															bind:value={pantryDraft.expires}
+															onkeydown={handlePantryInputKeydown}
+														/>
+													</div>
+												</div>
+											</form>{:else}<span class="pantry-ingredient">
+												<span class="ingredient-symbol" aria-hidden="true"
+													>{ingredientEmoji(item.name)}</span
+												><span class="ingredient-meta"
+													><span class="ingredient-title-line"
+														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
+														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+													><span class="ingredient-tags"
+														><span class="category-badge">{item.category.trim() || 'Pantry'}</span
+														>{#if depleted}<button
+																type="button"
+																class="text-button restock-item"
+																aria-label={`Restock ${item.name}`}
+																onclick={() => restockPantryItems([item.id])}
+																><ShoppingBasket size={14} />Restock</button
+															>{:else if expiry === 'soon' && item.quantity > 0}<button
+																type="button"
+																class="text-button use-first"
+																onclick={() => useFirstIngredients([item])}
+																><Sparkles size={14} aria-hidden="true" />Use first</button
+															>{/if}</span
+													></span
+												>
+											</span><span class="pantry-amount"
+												>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+											><span class="pantry-expiry"
+												><small
+													class="expiry-badge"
+													class:depleted
+													class:expired={!depleted && expiry === 'expired'}
+													class:soon={!depleted && expiry === 'soon'}
+													>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
+												>{#if item.expires}<small class="pantry-date">{item.expires}</small
+													>{/if}</span
+											>
+											<div
+												class="pantry-row-actions"
+												role="group"
+												aria-labelledby={`pantry-item-${itemDomId}`}
+											>
+												<button
+													type="button"
+													class="text-button pantry-edit-button"
+													data-pantry-edit={item.id}
+													aria-label={`Edit ${item.name}`}
+													onclick={() => startPantryEdit(item)}>Edit</button
+												><button
+													type="button"
+													class="icon-button pantry-remove-button"
+													aria-label={`Remove ${item.name}`}
+													onclick={() => removePantryItem(item)}
+													><X size={16} aria-hidden="true" /></button
+												>
+											</div>{/if}
+									</div>{/each}
+							</div>{/if}
+					</div>
+					{#if !kitchen.pantry.length}<div class="empty-state">
+							<Carrot size={40} />
+							<h2>No ingredients yet</h2>
+							<p>Add a few things from your fridge to get started.</p>
+						</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
+							<Carrot size={34} />
+							<h2>No matching ingredients</h2>
+							<p>Try another search, category, or expiry filter.</p>
+							<button type="button" class="secondary" onclick={resetPantryFilters}
+								>Reset filters</button
+							>
+						</div>{/if}
+					<div class="pantry-footer">
+						<button class="primary" onclick={cookFromPantry}
+							><Sparkles size={17} /> Cook from my pantry</button
+						>
+					</div>
+				{:else if page === 'planner'}
+					{@const todayKey = dateKey(new Date())}
+					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
+						<div>
+							<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
+							<p>Schedule meals and build your weekly shopping list.</p>
+						</div>
+						<button class="primary" onclick={() => openRecipePicker()}
+							><Plus size={17} /> Plan a meal</button
+						>
+					</section>
+					<div class="calendar-toolbar">
+						<div>
+							<button class="icon-button" onclick={() => weekOffset--} aria-label="Previous week"
+								><ChevronLeft size={20} /></button
+							>
+							<h2>
+								{week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – {week[6].toLocaleDateString(
+									'en',
+									{
+										month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
+										day: 'numeric'
+									}
+								)}
+							</h2>
+							<button class="icon-button" onclick={() => weekOffset++} aria-label="Next week"
+								><ChevronRight size={20} /></button
+							><button class="text-button" onclick={showCurrentWeek}>This week</button>
+						</div>
+						<button
+							class="secondary"
+							onclick={() => {
+								const meals = kitchen.meals.filter(
+									(m) => !m.completedAt && week.some((d) => dateKey(d) === m.date)
+								);
+								if (!meals.length) {
+									notify('Plan a meal first to build your weekly shopping list.');
+									return;
+								}
+								shoppingFor(
+									kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
+									meals,
+									`week:${dateKey(week[0])}`
+								);
+							}}><ShoppingBasket size={17} /> Shop this week</button
+						>
+					</div>
+					{#key weekOffset}<div
+							bind:this={calendarGrid}
+							class="calendar-grid"
+							in:revealMotion|global={{ y: 8, duration: 220 }}
+						>
+							{#each week as day}{@const dayKey = dateKey(day)}
+								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
+									<div class="day-heading">
+										<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+									</div>
+									{#each MEAL_SLOTS as slot}<div class="meal-slot">
+											<span class="meal-label">{slot}</span
+											>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
+													recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
+														<button
+															class="meal-open"
+															use:recipeCover={recipe}
+															onclick={() => {
+																selectedMealServings = meal.servings;
+																selectedDetailTab = 'recipe';
+																selected = recipe;
+															}}
+															>{#if !mobileCalendar}<img
+																	src={recipe.image || recipePlaceholder(recipe)}
+																	alt=""
+																	width="180"
+																	height="65"
+																	loading="lazy"
+																	decoding="async"
+																/>{/if}<b>{recipe.title}</b><small
+																>{recipe.time} min · {meal.servings} servings</small
+															></button
+														>
+														<div class="calendar-meal-actions">
+															{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
+																	meal.completedAt,
+																	cookedBadgeFormatter,
+																	''
+																)}<small class="cooked-badge"
+																	>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
+																>{:else}<button
+																	class="text-button"
+																	onclick={() => editPlannedMeal(meal)}>Edit</button
+																><button class="text-button" onclick={() => openCookDialog(meal)}
+																	>Cooked</button
+																>{/if}
+															<button
+																class="remove-meal"
+																aria-label="Remove planned meal"
+																onclick={() => removePlannedMeal(meal)}><X size={13} /></button
+															>
+														</div>
+													</div>{/if}{/each}<button
+												class="add-meal"
+												onclick={() => openRecipePicker({ date: dayKey, slot })}
+												aria-label={`Plan ${slot} for ${day.toDateString()}`}
+												><Plus size={17} /></button
+											>
+										</div>{/each}
+								</div>{/each}
+						</div>{/key}
+					<section class="cooked-history">
+						<div class="section-line">
+							<h2>Cooked history</h2>
+							<span class="muted">{completedMeals.length} meals</span>
+						</div>
+						{#if renderableCompletedMeals.length}<div class="cooked-history-list">
+								{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
+										meal.recipeId
+									)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+											<img
+												src={recipe.image || recipePlaceholder(recipe)}
+												alt=""
+												width="54"
+												height="48"
+												loading="lazy"
+												decoding="async"
+											/>
+											<div>
+												<b>{recipe.title}</b><span
+													>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+													servings{meal.leftoverServings
+														? ` · ${meal.leftoverServings} leftover`
+														: ''}</span
+												>
+											</div>
+											<div class="cooked-history-actions">
+												{#if meal.leftoverServings}<button
+														class="text-button"
+														aria-label={`Use 1 leftover of ${recipe.title}`}
+														onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
+													><button
+														class="text-button"
+														aria-label={`Clear leftovers for ${recipe.title}`}
+														onclick={() => clearMealLeftovers(meal)}
+														>Clear leftovers <Check size={15} /></button
+													>{/if}<button
+													class="text-button"
+													onclick={() => {
+														selectedMealServings = undefined;
+														selectedDetailTab = 'recipe';
+														selected = recipe;
+													}}
+													>{recipe.rating ? 'View rating' : 'Rate recipe'}
+													<Star size={15} /></button
+												>
+											</div>
+										</article>{/if}{/each}
+							</div>
+							{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
+									type="button"
+									class="secondary history-more"
+									onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
+								>{/if}{:else}<p class="muted history-empty">
+								Meals marked cooked will appear here. You can add leftovers and update pantry stock
+								when you finish a meal.
+							</p>{/if}
+					</section>
+				{:else if page === 'shopping'}
+					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
+						<div>
+							<h1>Shopping list<span class="heading-spark" aria-hidden="true">✴</span></h1>
+							<p>
+								Generated rows show their recipe or meal-plan source. Editing a row keeps your
+								changes visible until that source is refreshed.
+							</p>
+						</div>
+						<button class="secondary" disabled={!kitchen.shopping.length} onclick={exportList}
+							><Share2 size={17} /> Share list</button
+						>
+					</section>
+					<div class="shopping-layout">
+						<div>
+							<div class="section-line">
+								<h2>Items to buy</h2>
+								<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
+							</div>
+							<div
+								class="shopping-progress"
+								role="progressbar"
+								aria-label="Shopping progress"
+								aria-valuemin={0}
+								aria-valuemax={kitchen.shopping.length}
+								aria-valuenow={checkedCount}
+							>
+								<span
+									style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
+								></span>
+							</div>
+							<div class="shopping-filters" role="group" aria-label="Filter shopping list">
+								{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
+										type="button"
+										class:active={shoppingFilter === option.id}
+										aria-pressed={shoppingFilter === option.id}
+										onclick={() => {
+											if (option.id === 'unpurchased' && editingShoppingId) {
+												const active = kitchen.shopping.find(
+													(entry) => entry.id === editingShoppingId
+												);
+												if (active?.checked) {
+													applyShoppingEdit(active);
+													clearEditingShoppingState();
+												}
+											}
+											shoppingFilter = option.id;
+										}}>{option.label}<span>{option.count}</span></button
+									>{/each}
+							</div>
+							{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
+							<form
+								class="inline-add"
+								onsubmit={(e) => {
+									e.preventDefault();
+									addShoppingQuickItem();
+								}}
+							>
+								<Plus size={18} /><input
+									aria-label="Add shopping item"
+									placeholder="Anything else for the basket?"
+									maxlength="2000"
+									bind:value={shoppingText}
+									oninput={() => {
+										if (!shoppingText.trim()) shoppingVoiceInput = false;
+									}}
+								/><button
+									bind:this={shoppingMicButton}
+									type="button"
+									class="icon-button"
+									aria-label="Dictate shopping items"
+									aria-disabled={voiceBusy || undefined}
+									onclick={dictateShopping}><Mic size={18} /></button
+								><button type="submit" class="text-button">Add</button>
+							</form>
+							{#each visibleShopping as item (item.id)}<div
+									class:checked={item.checked}
+									class="shopping-row"
 									animate:flip={{ duration: motionDuration(200) }}
 									in:revealMotion|global={{ y: 8, duration: 200 }}
 									out:fadeMotion={{ duration: 120 }}
 								>
-									{#if pantryDraft?.id === item.id}<form
-											class="pantry-edit-form"
-											novalidate
-											onsubmit={(event) => {
-												event.preventDefault();
-												void savePantryEdit();
-											}}
-										>
-											<div class="pantry-edit-header">
-												<span class="pantry-ingredient">
-													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(pantryDraft.name || item.name)}</span
-													><span class="ingredient-title-line"
-														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
-															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
-																>{item.name}</span
-															></label
-														><input
-															id={`pantry-name-${itemDomId}`}
-															class="pantry-name-input"
-															type="text"
-															maxlength="200"
-															bind:value={pantryDraft.name}
-															onkeydown={handlePantryInputKeydown}
-														/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
-													>
-												</span>
-												<div class="pantry-edit-actions">
-													<button type="submit" class="primary pantry-done-button">Done</button
-													><button
-														type="button"
-														class="secondary pantry-cancel-button"
-														onclick={() => cancelPantryEdit()}>Cancel</button
-													><button
-														type="button"
-														class="icon-button pantry-remove-button"
-														aria-label={`Remove ${item.name}`}
-														onclick={() => removePantryItem(item)}
-														><X size={16} aria-hidden="true" /></button
-													>
-												</div>
-											</div>
-											<div
-												class="pantry-edit-fields"
-												role="group"
-												aria-labelledby={`pantry-item-${itemDomId}`}
-											>
-												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
-														><span>Amount</span><span class="visually-hidden"
-															>{` of ${item.name}`}</span
-														></label
-													><input
-														id={`pantry-amount-${itemDomId}`}
-														type="number"
-														min="0"
-														max="1000000"
-														step="any"
-														bind:value={pantryDraft.quantity}
-														onkeydown={handlePantryInputKeydown}
-													/>
-												</div>
-												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
-														><span>Unit</span><span class="visually-hidden"
-															>{` for ${item.name}`}</span
-														></label
-													><input
-														id={`pantry-unit-${itemDomId}`}
-														type="text"
-														maxlength="40"
-														bind:value={pantryDraft.unit}
-														onkeydown={handlePantryInputKeydown}
-													/>
-												</div>
-												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
-														><span>Category</span><span class="visually-hidden"
-															>{` for ${item.name}`}</span
-														></label
-													><input
-														id={`pantry-category-${itemDomId}`}
-														type="text"
-														maxlength="100"
-														list="pantry-category-suggestions"
-														bind:value={pantryDraft.category}
-														onkeydown={handlePantryInputKeydown}
-													/>
-												</div>
-												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
-														><span>Best before</span><span class="visually-hidden"
-															>{` for ${item.name}`}</span
-														></label
-													><input
-														id={`pantry-expiry-${itemDomId}`}
-														type="date"
-														bind:value={pantryDraft.expires}
-														onkeydown={handlePantryInputKeydown}
-													/>
-												</div>
-											</div>
-										</form>{:else}<span class="pantry-ingredient">
-											<span class="ingredient-symbol" aria-hidden="true"
-												>{ingredientEmoji(item.name)}</span
-											><span class="ingredient-meta"
-												><span class="ingredient-title-line"
-													><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-													>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
-												><span class="ingredient-tags"
-													><span class="category-badge">{item.category.trim() || 'Pantry'}</span
-													>{#if depleted}<button
-															type="button"
-															class="text-button restock-item"
-															aria-label={`Restock ${item.name}`}
-															onclick={() => restockPantryItems([item.id])}
-															><ShoppingBasket size={14} />Restock</button
-														>{:else if expiry === 'soon' && item.quantity > 0}<button
-															type="button"
-															class="text-button use-first"
-															onclick={() => useFirstIngredients([item])}
-															><Sparkles size={14} aria-hidden="true" />Use first</button
-														>{/if}</span
-												></span
-											>
-										</span><span class="pantry-amount"
-											>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
-										><span class="pantry-expiry"
-											><small
-												class="expiry-badge"
-												class:depleted
-												class:expired={!depleted && expiry === 'expired'}
-												class:soon={!depleted && expiry === 'soon'}
-												>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
-											>{#if item.expires}<small class="pantry-date">{item.expires}</small
-												>{/if}</span
-										>
-										<div
-											class="pantry-row-actions"
-											role="group"
-											aria-labelledby={`pantry-item-${itemDomId}`}
-										>
-											<button
-												type="button"
-												class="text-button pantry-edit-button"
-												data-pantry-edit={item.id}
-												aria-label={`Edit ${item.name}`}
-												onclick={() => startPantryEdit(item)}>Edit</button
-											><button
-												type="button"
-												class="icon-button pantry-remove-button"
-												aria-label={`Remove ${item.name}`}
-												onclick={() => removePantryItem(item)}
-												><X size={16} aria-hidden="true" /></button
-											>
-										</div>{/if}
-								</div>{/each}
-						</div>{/if}
-				</div>
-				{#if !kitchen.pantry.length}<div class="empty-state">
-						<Carrot size={40} />
-						<h2>No ingredients yet</h2>
-						<p>Add a few things from your fridge to get started.</p>
-					</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
-						<Carrot size={34} />
-						<h2>No matching ingredients</h2>
-						<p>Try another search, category, or expiry filter.</p>
-						<button type="button" class="secondary" onclick={resetPantryFilters}
-							>Reset filters</button
-						>
-					</div>{/if}
-				<div class="pantry-footer">
-					<button class="primary" onclick={cookFromPantry}
-						><Sparkles size={17} /> Cook from my pantry</button
-					>
-				</div>
-			{:else if page === 'planner'}
-				{@const todayKey = dateKey(new Date())}
-				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-					<div>
-						<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
-						<p>Schedule meals and build your weekly shopping list.</p>
-					</div>
-					<button class="primary" onclick={() => openRecipePicker()}
-						><Plus size={17} /> Plan a meal</button
-					>
-				</section>
-				<div class="calendar-toolbar">
-					<div>
-						<button class="icon-button" onclick={() => weekOffset--} aria-label="Previous week"
-							><ChevronLeft size={20} /></button
-						>
-						<h2>
-							{week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – {week[6].toLocaleDateString(
-								'en',
-								{
-									month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
-									day: 'numeric'
-								}
-							)}
-						</h2>
-						<button class="icon-button" onclick={() => weekOffset++} aria-label="Next week"
-							><ChevronRight size={20} /></button
-						><button class="text-button" onclick={showCurrentWeek}>This week</button>
-					</div>
-					<button
-						class="secondary"
-						onclick={() => {
-							const meals = kitchen.meals.filter(
-								(m) => !m.completedAt && week.some((d) => dateKey(d) === m.date)
-							);
-							if (!meals.length) {
-								notify('Plan a meal first to build your weekly shopping list.');
-								return;
-							}
-							shoppingFor(
-								kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
-								meals,
-								`week:${dateKey(week[0])}`
-							);
-						}}><ShoppingBasket size={17} /> Shop this week</button
-					>
-				</div>
-				{#key weekOffset}<div
-						bind:this={calendarGrid}
-						class="calendar-grid"
-						in:revealMotion|global={{ y: 8, duration: 220 }}
-					>
-						{#each week as day}{@const dayKey = dateKey(day)}
-							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
-								<div class="day-heading">
-									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
-								</div>
-								{#each MEAL_SLOTS as slot}<div class="meal-slot">
-										<span class="meal-label">{slot}</span
-										>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
-												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
-													<button
-														class="meal-open"
-														use:recipeCover={recipe}
-														onclick={() => {
-															selectedMealServings = meal.servings;
-															selectedDetailTab = 'recipe';
-															selected = recipe;
-														}}
-														>{#if !mobileCalendar}<img
-																src={recipe.image || recipePlaceholder(recipe)}
-																alt=""
-																width="180"
-																height="65"
-																loading="lazy"
-																decoding="async"
-															/>{/if}<b>{recipe.title}</b><small
-															>{recipe.time} min · {meal.servings} servings</small
-														></button
-													>
-													<div class="calendar-meal-actions">
-														{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
-																meal.completedAt,
-																cookedBadgeFormatter,
-																''
-															)}<small class="cooked-badge"
-																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-															>{:else}<button
-																class="text-button"
-																onclick={() => editPlannedMeal(meal)}>Edit</button
-															><button class="text-button" onclick={() => openCookDialog(meal)}
-																>Cooked</button
-															>{/if}
-														<button
-															class="remove-meal"
-															aria-label="Remove planned meal"
-															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
-														>
-													</div>
-												</div>{/if}{/each}<button
-											class="add-meal"
-											onclick={() => openRecipePicker({ date: dayKey, slot })}
-											aria-label={`Plan ${slot} for ${day.toDateString()}`}
-											><Plus size={17} /></button
-										>
-									</div>{/each}
-							</div>{/each}
-					</div>{/key}
-				<section class="cooked-history">
-					<div class="section-line">
-						<h2>Cooked history</h2>
-						<span class="muted">{completedMeals.length} meals</span>
-					</div>
-					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
-							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
-									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
-										<img
-											src={recipe.image || recipePlaceholder(recipe)}
-											alt=""
-											width="54"
-											height="48"
-											loading="lazy"
-											decoding="async"
-										/>
-										<div>
-											<b>{recipe.title}</b><span
-												>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
-												servings{meal.leftoverServings
-													? ` · ${meal.leftoverServings} leftover`
-													: ''}</span
-											>
-										</div>
-										<div class="cooked-history-actions">
-											{#if meal.leftoverServings}<button
-													class="text-button"
-													aria-label={`Use 1 leftover of ${recipe.title}`}
-													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
-												><button
-													class="text-button"
-													aria-label={`Clear leftovers for ${recipe.title}`}
-													onclick={() => clearMealLeftovers(meal)}
-													>Clear leftovers <Check size={15} /></button
-												>{/if}<button
-												class="text-button"
-												onclick={() => {
-													selectedMealServings = undefined;
-													selectedDetailTab = 'recipe';
-													selected = recipe;
-												}}
-												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
-											>
-										</div>
-									</article>{/if}{/each}
-						</div>
-						{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
-								type="button"
-								class="secondary history-more"
-								onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
-							>{/if}{:else}<p class="muted history-empty">
-							Meals marked cooked will appear here. You can add leftovers and update pantry stock
-							when you finish a meal.
-						</p>{/if}
-				</section>
-			{:else if page === 'shopping'}
-				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-					<div>
-						<h1>Shopping list<span class="heading-spark" aria-hidden="true">✴</span></h1>
-						<p>
-							Generated rows show their recipe or meal-plan source. Editing a row keeps your changes
-							visible until that source is refreshed.
-						</p>
-					</div>
-					<button class="secondary" disabled={!kitchen.shopping.length} onclick={exportList}
-						><Share2 size={17} /> Share list</button
-					>
-				</section>
-				<div class="shopping-layout">
-					<div>
-						<div class="section-line">
-							<h2>Items to buy</h2>
-							<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
-						</div>
-						<div
-							class="shopping-progress"
-							role="progressbar"
-							aria-label="Shopping progress"
-							aria-valuemin={0}
-							aria-valuemax={kitchen.shopping.length}
-							aria-valuenow={checkedCount}
-						>
-							<span
-								style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
-							></span>
-						</div>
-						<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-							{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
-									type="button"
-									class:active={shoppingFilter === option.id}
-									aria-pressed={shoppingFilter === option.id}
-									onclick={() => {
-										if (option.id === 'unpurchased' && editingShoppingId) {
-											const active = kitchen.shopping.find(
-												(entry) => entry.id === editingShoppingId
-											);
-											if (active?.checked) {
-												applyShoppingEdit(active);
+									<button
+										type="button"
+										role="checkbox"
+										aria-checked={item.checked}
+										class="check-box"
+										class:checked={item.checked}
+										aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+										onclick={() => {
+											item.checked = !item.checked;
+											if (
+												shoppingFilter === 'unpurchased' &&
+												item.checked &&
+												editingShoppingId === item.id
+											) {
+												applyShoppingEdit(item);
 												clearEditingShoppingState();
 											}
-										}
-										shoppingFilter = option.id;
-									}}>{option.label}<span>{option.count}</span></button
-								>{/each}
-						</div>
-						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
-						<form
-							class="inline-add"
-							onsubmit={(e) => {
-								e.preventDefault();
-								addShoppingQuickItem();
-							}}
-						>
-							<Plus size={18} /><input
-								aria-label="Add shopping item"
-								placeholder="Anything else for the basket?"
-								maxlength="2000"
-								bind:value={shoppingText}
-								oninput={() => {
-									if (!shoppingText.trim()) shoppingVoiceInput = false;
-								}}
-							/><button
-								bind:this={shoppingMicButton}
-								type="button"
-								class="icon-button"
-								aria-label="Dictate shopping items"
-								aria-disabled={voiceBusy || undefined}
-								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
-						</form>
-						{#each visibleShopping as item (item.id)}<div
-								class:checked={item.checked}
-								class="shopping-row"
-								animate:flip={{ duration: motionDuration(200) }}
-								in:revealMotion|global={{ y: 8, duration: 200 }}
-								out:fadeMotion={{ duration: 120 }}
-							>
-								<button
-									type="button"
-									role="checkbox"
-									aria-checked={item.checked}
-									class="check-box"
-									class:checked={item.checked}
-									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
-									onclick={() => {
-										item.checked = !item.checked;
-										if (
-											shoppingFilter === 'unpurchased' &&
-											item.checked &&
-											editingShoppingId === item.id
-										) {
-											applyShoppingEdit(item);
-											clearEditingShoppingState();
-										}
-									}}
-									>{#if item.checked}<Check size={16} />{/if}</button
-								>
-								{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
-										class="shopping-edit-form"
-										novalidate
-										onsubmit={(e) => {
-											e.preventDefault();
-											void finishEditingShoppingItem(item);
 										}}
+										>{#if item.checked}<Check size={16} />{/if}</button
 									>
+									{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
+											class="shopping-edit-form"
+											novalidate
+											onsubmit={(e) => {
+												e.preventDefault();
+												void finishEditingShoppingItem(item);
+											}}
+										>
+											<div class="shopping-item-edit">
+												<input
+													class="shopping-name"
+													data-shopping-name={item.id}
+													aria-label="Shopping item name"
+													bind:value={editingShoppingDraft.name}
+													maxlength="200"
+													onblur={() => {
+														if (editingShoppingId === item.id) applyShoppingEdit(item);
+													}}
+												/><small class="shopping-source"
+													>{shoppingSourceLabel(item.sourceKey)}</small
+												>
+											</div>
+											<span class="shopping-quantity"
+												><input
+													aria-label={`Quantity of ${item.name}`}
+													type="number"
+													min="0.000001"
+													max="1000000"
+													step="any"
+													bind:value={editingShoppingDraft.quantity}
+													onblur={() => {
+														if (editingShoppingId === item.id) applyShoppingEdit(item);
+													}}
+												/><input
+													aria-label={`Unit for ${item.name}`}
+													bind:value={editingShoppingDraft.unit}
+													maxlength="40"
+													onblur={() => {
+														if (editingShoppingId === item.id) applyShoppingEdit(item);
+													}}
+												/></span
+											>
+											<button type="submit" class="text-button">Done</button>
+										</form>
+									{:else}
 										<div class="shopping-item-edit">
-											<input
+											<button
+												type="button"
+												tabindex="-1"
 												class="shopping-name"
-												data-shopping-name={item.id}
-												aria-label="Shopping item name"
-												bind:value={editingShoppingDraft.name}
-												maxlength="200"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
+												onclick={() => (item.checked = !item.checked)}>{item.name}</button
+											><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 										</div>
 										<span class="shopping-quantity"
-											><input
-												aria-label={`Quantity of ${item.name}`}
-												type="number"
-												min="0.000001"
-												max="1000000"
-												step="any"
-												bind:value={editingShoppingDraft.quantity}
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><input
-												aria-label={`Unit for ${item.name}`}
-												bind:value={editingShoppingDraft.unit}
-												maxlength="40"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/></span
+											>{formatRecipeQuantity(item.quantity)}
+											{item.unit}<button
+												type="button"
+												class="text-button"
+												data-shopping-edit={item.id}
+												aria-label={`Edit ${item.name}`}
+												onclick={() => void startEditingShoppingItem(item)}>Edit</button
+											></span
 										>
-										<button type="submit" class="text-button">Done</button>
-									</form>
-								{:else}
-									<div class="shopping-item-edit">
-										<button
-											type="button"
-											tabindex="-1"
-											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
-										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
-									</div>
-									<span class="shopping-quantity"
-										>{formatRecipeQuantity(item.quantity)}
-										{item.unit}<button
-											type="button"
-											class="text-button"
-											data-shopping-edit={item.id}
-											aria-label={`Edit ${item.name}`}
-											onclick={() => void startEditingShoppingItem(item)}>Edit</button
-										></span
+									{/if}
+									<button
+										type="button"
+										class="icon-button"
+										aria-label={`Remove ${item.name}`}
+										onclick={() => removeShoppingItem(item)}><X size={15} /></button
 									>
-								{/if}
-								<button
-									type="button"
-									class="icon-button"
-									aria-label={`Remove ${item.name}`}
-									onclick={() => removeShoppingItem(item)}><X size={15} /></button
-								>
-							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
-								<ShoppingBasket size={40} />
-								<h3>Your shopping list is empty</h3>
-								<p>Add a recipe or shop your meal plan to make a list.</p>
-								<button class="secondary" onclick={() => navigate('discover')}
-									>Browse recipes <ArrowRight size={16} /></button
-								>
-							</div>{:else if !visibleShopping.length}<div class="shopping-complete">
-								<p>
-									<Check size={16} />All {checkedCount}
-									{checkedCount === 1 ? 'item' : 'items'} purchased.
-								</p>
-								<button class="text-button" onclick={movePurchasedToPantry}
+								</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
+									<ShoppingBasket size={40} />
+									<h3>Your shopping list is empty</h3>
+									<p>Add a recipe or shop your meal plan to make a list.</p>
+									<button class="secondary" onclick={() => navigate('discover')}
+										>Browse recipes <ArrowRight size={16} /></button
+									>
+								</div>{:else if !visibleShopping.length}<div class="shopping-complete">
+									<p>
+										<Check size={16} />All {checkedCount}
+										{checkedCount === 1 ? 'item' : 'items'} purchased.
+									</p>
+									<button class="text-button" onclick={movePurchasedToPantry}
+										>Put purchased items in my pantry <ArrowRight size={16} /></button
+									>
+								</div>{/if}
+							{#if !kitchen.shopping.length || visibleShopping.length}<button
+									class="text-button shopping-transfer"
+									onclick={movePurchasedToPantry}
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
-								>
-							</div>{/if}
-						{#if !kitchen.shopping.length || visibleShopping.length}<button
-								class="text-button shopping-transfer"
-								onclick={movePurchasedToPantry}
-								>Put purchased items in my pantry <ArrowRight size={16} /></button
-							>{/if}
+								>{/if}
+						</div>
 					</div>
-				</div>
-			{/if}
+				{/if}{/if}
 		</div>
 	</main>
 </div>
@@ -6403,7 +6524,7 @@
 			><X size={16} /></button
 		>
 	</div>{/if}
-{#if selected && !modal}<RecipeDetail
+{#if selected && !modal && !householdLocked}<RecipeDetail
 		recipe={selected}
 		initialServings={selectedMealServings ?? selected.servings}
 		bind:tab={selectedDetailTab}
@@ -6445,7 +6566,7 @@
 			);
 		}}
 	/>{/if}
-{#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
+{#if editingRecipe && !householdLocked}{#key editingRecipe.id}<RecipeEditor
 			recipe={editingRecipe}
 			mode={editingRecipeMode}
 			canUploadCover={Boolean(user) && !sessionExpired && online}
@@ -6811,268 +6932,281 @@
 					</form>
 				{:else if modal === 'settings'}
 					<h2>Settings</h2>
-					<div class="settings-section">
-						<h3>Appearance</h3>
-						<div class="theme-grid" role="group" aria-label="Color theme">
-							{#each themes as theme}<ToggleButton
-									class={{ active: kitchen.preferences.theme === theme }}
-									pressed={kitchen.preferences.theme === theme}
-									onclick={() => (kitchen.preferences.theme = theme)}
-									>{theme}{#if kitchen.preferences.theme === theme}<Check
-											size={13}
-											aria-hidden="true"
-										/>{/if}</ToggleButton
-								>{/each}
-						</div>
-						<ToggleButton
-							class={{ secondary: true, active: kitchen.preferences.dark }}
-							pressed={kitchen.preferences.dark}
-							onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
-							>{#if kitchen.preferences.dark}<Sun size={16} aria-hidden="true" />{:else}<Moon
-									size={16}
-									aria-hidden="true"
-								/>{/if}Dark appearance</ToggleButton
-						>
-					</div>
-
-					<div class="settings-section">
-						<h3>Recipe preferences</h3>
-						<p class="muted">
-							{kitchen.preferences.maxTime} minutes · {kitchen.preferences.complexity} · {kitchen.preferences.cuisines?.join(
-								', '
-							) || 'Open to every cuisine'}
-						</p>
-						<button class="secondary" onclick={openOnboarding}
-							>Edit my taste preferences <SlidersHorizontal size={16} /></button
-						>
-					</div>
-					{#if user}{#if managedAuth}<div class="settings-section">
-								<h3>Organization account</h3>
-								<p class="muted">{user.email} · Managed by your identity provider</p>
-							</div>{:else}<div class="settings-section account-controls">
-								<h3>Account profile</h3>
-								<p class="muted">
-									{user.email} · {sessionExpired
-										? 'Session expired'
-										: user.emailVerified
-											? 'Verified'
-											: 'Not verified'}
-								</p>
-								{#if user.emailVerified}<p class="field-help">
-										Email verification is optional for using your kitchen.
-									</p>{:else}<button
-										type="button"
-										class="secondary"
-										aria-describedby={!capabilities.emailDelivery
-											? 'settings-email-delivery-help'
-											: undefined}
-										disabled={!capabilities.emailDelivery || verificationBusy}
-										onclick={sendEmailVerification}
-										>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
-									>{#if !capabilities.emailDelivery}<p
-											class="field-help"
-											id="settings-email-delivery-help"
-										>
-											Email delivery is unavailable. Ask the server operator to configure email
-											delivery.
-										</p>{/if}{/if}
-								<form
-									novalidate
-									class="account-form"
-									bind:this={profileFormEl}
-									onsubmit={saveAccountProfile}
-								>
-									<FormField
-										id="profile-name"
-										label="Display name"
-										error={profileNameError}
-										errorId={profileError ? 'profile-form-error' : undefined}
-										invalid={Boolean(profileNameError || profileError)}
-										alert={!profileError}
-									>
-										{#snippet children(field)}
-											<input
-												maxlength="80"
-												autocomplete="name"
-												bind:value={profileName}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									<FormField
-										id="profile-email"
-										label="Email address"
-										error={profileEmailError}
-										errorId={profileError ? 'profile-form-error' : undefined}
-										invalid={Boolean(profileEmailError || profileError)}
-										alert={!profileError}
-									>
-										{#snippet children(field)}
-											<input
-												type="email"
-												maxlength="254"
-												autocomplete="email"
-												bind:value={profileEmail}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									<FormField
-										id="profile-current-password"
-										label="Current password"
-										help={profileEmailChanged
-											? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
-											: 'Required only when changing your email address.'}
-										error={profilePasswordError}
-										errorId={profileError ? 'profile-form-error' : undefined}
-										invalid={Boolean(profilePasswordError || (profileError && profileEmailChanged))}
-										alert={!profileError}
-									>
-										{#snippet children(field)}
-											<input
-												type="password"
-												maxlength="128"
-												autocomplete="current-password"
-												bind:value={profileCurrentPassword}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									{#if profileError}<p class="error" id="profile-form-error" role="alert">
-											{profileError}
-										</p>{/if}
-									<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
-										>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
-									>
-								</form>
-							</div>
-							<div class="settings-section account-controls">
-								<h3>Change password</h3>
-								<p class="muted">
-									Keeps this browser signed in and signs out sessions on other devices.
-								</p>
-								<form
-									novalidate
-									class="account-form"
-									bind:this={passwordFormEl}
-									onsubmit={submitPasswordChange}
-								>
-									<FormField
-										id="change-current-password"
-										label="Current password"
-										error={currentPasswordError}
-										errorId={passwordError ? 'password-form-error' : undefined}
-										invalid={Boolean(currentPasswordError || passwordError)}
-										alert={!passwordError}
-									>
-										{#snippet children(field)}
-											<input
-												type="password"
-												maxlength="128"
-												autocomplete="current-password"
-												bind:value={currentPassword}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									<FormField
-										id="change-new-password"
-										label="New password"
-										help="Use between 10 and 128 characters."
-										error={newPasswordError}
-										errorId={passwordError ? 'password-form-error' : undefined}
-										invalid={Boolean(newPasswordError || passwordError)}
-										alert={!passwordError}
-									>
-										{#snippet children(field)}
-											<input
-												type="password"
-												maxlength="128"
-												autocomplete="new-password"
-												bind:value={newPassword}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									<FormField
-										id="change-confirm-password"
-										label="Confirm new password"
-										error={confirmPasswordError}
-										errorId={passwordError ? 'password-form-error' : undefined}
-										invalid={Boolean(confirmPasswordError || passwordError)}
-										alert={!passwordError}
-									>
-										{#snippet children(field)}
-											<input
-												type="password"
-												maxlength="128"
-												autocomplete="new-password"
-												bind:value={confirmNewPassword}
-												{...field}
-											/>
-										{/snippet}
-									</FormField>
-									{#if passwordError}<p class="error" id="password-form-error" role="alert">
-											{passwordError}
-										</p>{/if}
-									<button type="submit" class="secondary" disabled={passwordBusy}
-										>{passwordBusy ? 'Updating password…' : 'Update password'}</button
-									>
-								</form>
-							</div>{/if}{/if}
-					<div class="settings-section">
-						<VoiceSettings
-							bind:provider={voiceProvider}
-							bind:model={voiceModel}
-							bind:apiKey={voiceApiKey}
-							localAvailable={localVoiceAvailable}
-							userId={user?.id}
-						/>
-					</div>
-					<div class="settings-section intelligence-settings">
-						<AIConnection
-							bind:preferences={kitchen.preferences}
-							bind:apiKey
-							{providers}
-							{accountModels}
-							{chatGPT}
-							activeAccount={activeChatGPTAccount}
-							signedIn={Boolean(user) && !sessionExpired}
-							{managedAuth}
-							busy={connectionBusy}
-							loading={catalogLoading}
-							{catalogError}
-							authorizationUrl={chatGPTAuthorizationUrl}
-							device={chatGPTDevice}
-							oncancel={cancelChatGPTDevice}
-							oncopycode={copyChatGPTDeviceCode}
-							onselect={(id) => changeConnection(id)}
-							onaccount={() => changeConnection()}
-							onconnect={connectChatGPT}
-							ondisconnect={disconnectChatGPT}
-							onrefresh={refreshAISettings}
-							onsignin={openAuthentication}
-							onoverride={() => {
-								void loadModelCatalog();
-							}}
-						/>
-					</div>
-
-					{#if hasSampleRecords}<div class="settings-section">
-							<h3>Sample data</h3>
-							<p class="muted">
-								Remove untouched starter ingredients, planned meals, and saved recipe bookmarks
-								while keeping everything you added or edited.
+					{#if householdLocked}
+						<div class="settings-section account-controls">
+							<h3>Account session</h3>
+							<p class="muted">{user?.email} · Session expired</p>
+							<p class="field-help">
+								Household contents, preferences, editing, and export stay locked until you sign back
+								in to this account and household.{pendingSync
+									? ' Pending edits remain saved on this device for recovery.'
+									: ''}
 							</p>
-							<div class="dialog-actions">
-								<button class="secondary" onclick={freshKitchen}>Clear sample data</button>
+						</div>
+					{:else}
+						<div class="settings-section">
+							<h3>Appearance</h3>
+							<div class="theme-grid" role="group" aria-label="Color theme">
+								{#each themes as theme}<ToggleButton
+										class={{ active: kitchen.preferences.theme === theme }}
+										pressed={kitchen.preferences.theme === theme}
+										onclick={() => (kitchen.preferences.theme = theme)}
+										>{theme}{#if kitchen.preferences.theme === theme}<Check
+												size={13}
+												aria-hidden="true"
+											/>{/if}</ToggleButton
+									>{/each}
 							</div>
-						</div>{/if}
+							<ToggleButton
+								class={{ secondary: true, active: kitchen.preferences.dark }}
+								pressed={kitchen.preferences.dark}
+								onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
+								>{#if kitchen.preferences.dark}<Sun size={16} aria-hidden="true" />{:else}<Moon
+										size={16}
+										aria-hidden="true"
+									/>{/if}Dark appearance</ToggleButton
+							>
+						</div>
+
+						<div class="settings-section">
+							<h3>Recipe preferences</h3>
+							<p class="muted">
+								{kitchen.preferences.maxTime} minutes · {kitchen.preferences.complexity} · {kitchen.preferences.cuisines?.join(
+									', '
+								) || 'Open to every cuisine'}
+							</p>
+							<button class="secondary" onclick={openOnboarding}
+								>Edit my taste preferences <SlidersHorizontal size={16} /></button
+							>
+						</div>
+						{#if user}{#if managedAuth}<div class="settings-section">
+									<h3>Organization account</h3>
+									<p class="muted">{user.email} · Managed by your identity provider</p>
+								</div>{:else}<div class="settings-section account-controls">
+									<h3>Account profile</h3>
+									<p class="muted">
+										{user.email} · {user.emailVerified ? 'Verified' : 'Not verified'}
+									</p>
+									{#if user.emailVerified}<p class="field-help">
+											Email verification is optional for using your kitchen.
+										</p>{:else}<button
+											type="button"
+											class="secondary"
+											aria-describedby={!capabilities.emailDelivery
+												? 'settings-email-delivery-help'
+												: undefined}
+											disabled={!capabilities.emailDelivery || verificationBusy}
+											onclick={sendEmailVerification}
+											>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
+										>{#if !capabilities.emailDelivery}<p
+												class="field-help"
+												id="settings-email-delivery-help"
+											>
+												Email delivery is unavailable. Ask the server operator to configure email
+												delivery.
+											</p>{/if}{/if}
+									<form
+										novalidate
+										class="account-form"
+										bind:this={profileFormEl}
+										onsubmit={saveAccountProfile}
+									>
+										<FormField
+											id="profile-name"
+											label="Display name"
+											error={profileNameError}
+											errorId={profileError ? 'profile-form-error' : undefined}
+											invalid={Boolean(profileNameError || profileError)}
+											alert={!profileError}
+										>
+											{#snippet children(field)}
+												<input
+													maxlength="80"
+													autocomplete="name"
+													bind:value={profileName}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										<FormField
+											id="profile-email"
+											label="Email address"
+											error={profileEmailError}
+											errorId={profileError ? 'profile-form-error' : undefined}
+											invalid={Boolean(profileEmailError || profileError)}
+											alert={!profileError}
+										>
+											{#snippet children(field)}
+												<input
+													type="email"
+													maxlength="254"
+													autocomplete="email"
+													bind:value={profileEmail}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										<FormField
+											id="profile-current-password"
+											label="Current password"
+											help={profileEmailChanged
+												? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
+												: 'Required only when changing your email address.'}
+											error={profilePasswordError}
+											errorId={profileError ? 'profile-form-error' : undefined}
+											invalid={Boolean(
+												profilePasswordError || (profileError && profileEmailChanged)
+											)}
+											alert={!profileError}
+										>
+											{#snippet children(field)}
+												<input
+													type="password"
+													maxlength="128"
+													autocomplete="current-password"
+													bind:value={profileCurrentPassword}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										{#if profileError}<p class="error" id="profile-form-error" role="alert">
+												{profileError}
+											</p>{/if}
+										<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+											>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
+										>
+									</form>
+								</div>
+								<div class="settings-section account-controls">
+									<h3>Change password</h3>
+									<p class="muted">
+										Keeps this browser signed in and signs out sessions on other devices.
+									</p>
+									<form
+										novalidate
+										class="account-form"
+										bind:this={passwordFormEl}
+										onsubmit={submitPasswordChange}
+									>
+										<FormField
+											id="change-current-password"
+											label="Current password"
+											error={currentPasswordError}
+											errorId={passwordError ? 'password-form-error' : undefined}
+											invalid={Boolean(currentPasswordError || passwordError)}
+											alert={!passwordError}
+										>
+											{#snippet children(field)}
+												<input
+													type="password"
+													maxlength="128"
+													autocomplete="current-password"
+													bind:value={currentPassword}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										<FormField
+											id="change-new-password"
+											label="New password"
+											help="Use between 10 and 128 characters."
+											error={newPasswordError}
+											errorId={passwordError ? 'password-form-error' : undefined}
+											invalid={Boolean(newPasswordError || passwordError)}
+											alert={!passwordError}
+										>
+											{#snippet children(field)}
+												<input
+													type="password"
+													maxlength="128"
+													autocomplete="new-password"
+													bind:value={newPassword}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										<FormField
+											id="change-confirm-password"
+											label="Confirm new password"
+											error={confirmPasswordError}
+											errorId={passwordError ? 'password-form-error' : undefined}
+											invalid={Boolean(confirmPasswordError || passwordError)}
+											alert={!passwordError}
+										>
+											{#snippet children(field)}
+												<input
+													type="password"
+													maxlength="128"
+													autocomplete="new-password"
+													bind:value={confirmNewPassword}
+													{...field}
+												/>
+											{/snippet}
+										</FormField>
+										{#if passwordError}<p class="error" id="password-form-error" role="alert">
+												{passwordError}
+											</p>{/if}
+										<button type="submit" class="secondary" disabled={passwordBusy}
+											>{passwordBusy ? 'Updating password…' : 'Update password'}</button
+										>
+									</form>
+								</div>{/if}{/if}
+						<div class="settings-section">
+							<VoiceSettings
+								bind:provider={voiceProvider}
+								bind:model={voiceModel}
+								bind:apiKey={voiceApiKey}
+								localAvailable={localVoiceAvailable}
+								userId={user?.id}
+							/>
+						</div>
+						<div class="settings-section intelligence-settings">
+							<AIConnection
+								bind:preferences={kitchen.preferences}
+								bind:apiKey
+								{providers}
+								{accountModels}
+								{chatGPT}
+								activeAccount={activeChatGPTAccount}
+								signedIn={Boolean(user) && !sessionExpired}
+								{managedAuth}
+								busy={connectionBusy}
+								loading={catalogLoading}
+								{catalogError}
+								authorizationUrl={chatGPTAuthorizationUrl}
+								device={chatGPTDevice}
+								oncancel={cancelChatGPTDevice}
+								oncopycode={copyChatGPTDeviceCode}
+								onselect={(id) => changeConnection(id)}
+								onaccount={() => changeConnection()}
+								onconnect={connectChatGPT}
+								ondisconnect={disconnectChatGPT}
+								onrefresh={refreshAISettings}
+								onsignin={openAuthentication}
+								onoverride={() => {
+									void loadModelCatalog();
+								}}
+							/>
+						</div>
+
+						{#if hasSampleRecords}<div class="settings-section">
+								<h3>Sample data</h3>
+								<p class="muted">
+									Remove untouched starter ingredients, planned meals, and saved recipe bookmarks
+									while keeping everything you added or edited.
+								</p>
+								<div class="dialog-actions">
+									<button class="secondary" onclick={freshKitchen}>Clear sample data</button>
+								</div>
+							</div>{/if}
+					{/if}
 					<div class="settings-section">
 						<h3>Your data</h3>
 						<p class="muted">
 							{#if !user}
 								Export the kitchen saved in this browser as JSON.
+							{:else if householdLocked}
+								Sign in again before exporting your household kitchen or deleting your account.
 							{:else if managedAuth}
 								Export your account and shared kitchen.
 							{:else}
@@ -7080,9 +7214,10 @@
 							{/if}
 						</p>
 						<div class="dialog-actions">
-							<button class="secondary" onclick={exportKitchen}
+							<button type="button" class="secondary" onclick={exportKitchen}
 								><Download size={16} /> Export my data</button
 							>{#if user && !managedAuth}<button
+									type="button"
 									class="text-button danger"
 									onclick={() => {
 										if (sessionExpired) {
@@ -7099,27 +7234,37 @@
 					{#if error}<p class="error" role="alert">{error}</p>{/if}
 					<div class="dialog-actions">
 						{#if user && sessionExpired && !managedAuth}<button
-								class="secondary"
+								type="button"
+								class="primary"
 								onclick={openAuthentication}>Sign in</button
 							>{/if}{#if user && (!managedAuth || providerLogoutUrl)}<button
+								type="button"
 								class="text-button"
 								onclick={logout}><LogOut size={16} /> Sign out</button
 							>{:else if user && managedAuth}<span class="muted"
 								>Sign-out is managed by your access proxy.</span
 							>{:else if !user && !managedAuth}<button
+								type="button"
 								class="text-button"
 								onclick={openAuthentication}>Create an account</button
-							>{:else if !user}<button class="text-button" onclick={openAuthentication}
-								>Organization sign-in</button
+							>{:else if !user}<button
+								type="button"
+								class="text-button"
+								onclick={openAuthentication}>Organization sign-in</button
 							>{/if}{#if deferredInstall}<button
+								type="button"
 								class="secondary"
 								onclick={() => deferredInstall.prompt()}>Install app</button
 							>{/if}<button
-							class="primary"
+							type="button"
+							class={householdLocked ? 'secondary' : 'primary'}
 							onclick={() => {
+								const wasLocked = householdLocked;
 								closeDialog();
-								notify('Preferences saved.');
-							}}>Done <Check size={17} /></button
+								if (!wasLocked) notify('Preferences saved.');
+							}}
+							>{householdLocked ? 'Close' : 'Done'}
+							{#if !householdLocked}<Check size={17} />{/if}</button
 						>
 					</div>
 				{:else if modal === 'household'}
@@ -8423,6 +8568,35 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+	}
+	.locked-household {
+		max-width: 560px;
+		margin: 36px auto;
+		padding: 40px 28px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.locked-household h1 {
+		font-size: 24px;
+		color: var(--ink);
+		margin: 0;
+	}
+	.locked-household p {
+		max-width: 46ch;
+		line-height: 1.55;
+		margin: 0;
+	}
+	.locked-household-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: center;
+		gap: 12px;
+		margin-top: 8px;
+	}
+	.locked-household-actions button {
+		min-width: 44px;
+		min-height: 44px;
 	}
 	@media (forced-colors: active) {
 		.expiry-filters :global(button.active) {

@@ -213,6 +213,23 @@ export function clearAccountStorage(storage: StorageLike, userId: string): void 
 export const SESSION_EXPIRED_CODE = 'session_expired';
 export const SESSION_EXPIRED_MESSAGE =
 	'Your session expired. Sign in again to sync edits saved on this device.';
+export const HOUSEHOLD_LOCKED_EDIT_MESSAGE =
+	'Your session expired. Sign in again to view or edit your household kitchen.';
+export const HOUSEHOLD_LOCKED_EXPORT_MESSAGE = 'Sign in again to export your kitchen.';
+
+export function isHouseholdViewLocked(options: {
+	user: User | null;
+	sessionExpired: boolean;
+}): boolean {
+	return Boolean(options.user) && options.sessionExpired;
+}
+
+export function shouldStageHouseholdKitchen(options: {
+	user: User | null;
+	sessionExpired: boolean;
+}): boolean {
+	return Boolean(options.user) && !options.sessionExpired;
+}
 
 export function isLocalSessionExpiredResponse(options: {
 	status: number;
