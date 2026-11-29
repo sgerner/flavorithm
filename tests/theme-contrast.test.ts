@@ -583,9 +583,20 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 	assert.deepEqual(failures, []);
 
 	// Verify #122 active-chip and dual-ring focus rules remain intact in app.css
-	for (const chipSelector of ['.filter-tabs button.active', '.shopping-filters button.active']) {
-		const chipRule = appRules.find((rule) => !rule.media && rule.selector === chipSelector);
-		assert.ok(chipRule, `Expected standalone ${chipSelector} rule in src/app.css`);
+	for (const chipSelector of [
+		'.filter-tabs button.active',
+		'.shopping-filters button.active',
+		'.expiry-filters button.active'
+	]) {
+		const chipRule = appRules.find(
+			(rule) =>
+				!rule.media &&
+				rule.selector
+					.split(',')
+					.map((s) => s.trim())
+					.includes(chipSelector)
+		);
+		assert.ok(chipRule, `Expected ${chipSelector} rule in src/app.css`);
 		assert.ok(chipRule.body.includes('var(--chip-active-bg)'));
 		assert.ok(chipRule.body.includes('var(--chip-active-border)'));
 		assert.ok(!chipRule.body.includes('var(--green)'));
@@ -831,7 +842,7 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		'.primary',
 		'.filter-tabs button.active',
 		'.shopping-filters button.active',
-		'.expiry-filters :global(button.active)',
+		'.expiry-filters button.active',
 		'.theme-grid button.active',
 		'.steps-list li button.done',
 		'.check-box.checked',
@@ -846,24 +857,6 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		if (!allForcedSelectors.has(req)) {
 			issues.push(`Missing @media (forced-colors: active) coverage for ${req}`);
 		}
-	}
-
-	const pageSvelte = fs.readFileSync(PAGE_SVELTE_PATH, 'utf8');
-	const pageRules = extractStyles(PAGE_SVELTE_PATH, pageSvelte).flatMap((css) =>
-		extractTopLevelRuleBlocks(css)
-	);
-	const hasScopedExpiryForced = pageRules.some(
-		(rule) =>
-			Boolean(rule.media && rule.media.includes('forced-colors: active')) &&
-			rule.selector
-				.split(',')
-				.map((s) => s.trim())
-				.includes('.expiry-filters :global(button.active)')
-	);
-	if (!hasScopedExpiryForced) {
-		issues.push(
-			'src/routes/+page.svelte must define a global @media (forced-colors: active) override for .expiry-filters button.active'
-		);
 	}
 
 	assert.deepEqual(issues, []);

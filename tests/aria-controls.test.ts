@@ -9,6 +9,7 @@ import { compile, parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as aiWorkflowsMod from '../src/lib/ai-workflows.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -379,8 +380,11 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
+const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
+const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
 
-const baseModMap: Record<string, unknown> = {
+const coreModMap: Record<string, unknown> = {
 	svelte,
 	'svelte/animate': svelteAnimate,
 	'svelte/internal/client': svelteClient,
@@ -400,12 +404,31 @@ const baseModMap: Record<string, unknown> = {
 
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(toggleSource, 'ToggleButton.svelte'),
-	baseModMap
+	coreModMap
 );
 const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
-	baseModMap
+	coreModMap
 );
+const ModalDialogServer = loadServerComponent(
+	compileServerComponent(modalDialogSource, 'ModalDialog.svelte'),
+	coreModMap
+);
+const MobileDrawerServer = loadServerComponent(
+	compileServerComponent(mobileDrawerSource, 'MobileDrawer.svelte'),
+	coreModMap
+);
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(formFieldSource, 'FormField.svelte'),
+	coreModMap
+);
+
+const baseModMap: Record<string, unknown> = {
+	...coreModMap,
+	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+};
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -764,6 +787,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
 				'#lib/ai-connections.ts': aiConnectionsMod,
+				'#lib/ai-workflows.ts': aiWorkflowsMod,
 				'#lib/client-workflows.ts': clientWorkflowsMod,
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,

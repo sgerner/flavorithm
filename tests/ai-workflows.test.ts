@@ -526,6 +526,7 @@ const svelteClient = nodeRequire('svelte/internal/client') as {
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
 const rawFormFieldSource = readFileSync('src/lib/components/FormField.svelte', 'utf8');
+const rawModalDialogSource = readFileSync('src/lib/components/ModalDialog.svelte', 'utf8');
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 
 function injectPageWorkflowHook(svelteSource: string): string {
@@ -672,6 +673,7 @@ function compileSsrModule(
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
@@ -730,8 +732,13 @@ function compileSsrModule(
 }
 
 const formFieldSsr = compileSsrModule('src/lib/components/FormField.svelte', rawFormFieldSource);
+const modalDialogSsr = compileSsrModule(
+	'src/lib/components/ModalDialog.svelte',
+	rawModalDialogSource
+);
 const pageSsr = compileSsrModule('src/routes/+page.svelte', hookedPageSource, {
-	'#lib/components/FormField.svelte': formFieldSsr.exports
+	'#lib/components/FormField.svelte': formFieldSsr.exports,
+	'#lib/components/ModalDialog.svelte': modalDialogSsr.exports
 });
 
 type PageWorkflowApi = {
@@ -857,6 +864,8 @@ function createReactiveWorkflowPage(
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
