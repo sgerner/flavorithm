@@ -1,6 +1,7 @@
 import {
 	formatQuantityText,
 	isSectionHeaderLine,
+	isStepsSectionHeading,
 	normalizeSteps,
 	parseQuantityText,
 	parseRecipeIngredientLine,
@@ -123,31 +124,11 @@ export function applyPastedIngredients(
 	};
 }
 
-function isStepSectionHeadingLine(line: string): boolean {
-	const cleaned = line
-		.trim()
-		.replace(/^#{1,6}\s+/, '')
-		.replace(/^\*{1,2}|\*{1,2}$/g, '')
-		.replace(/:$/, '')
-		.trim()
-		.toLowerCase();
-	return (
-		cleaned === 'direction' ||
-		cleaned === 'directions' ||
-		cleaned === 'instruction' ||
-		cleaned === 'instructions' ||
-		cleaned === 'step' ||
-		cleaned === 'steps' ||
-		cleaned === 'method' ||
-		cleaned === 'preparation'
-	);
-}
-
 export function parsePastedSteps(rawText: string): string[] {
 	const lines = rawText
 		.slice(0, 20_000)
 		.split(/\r?\n/)
-		.filter((line) => !isSectionHeaderLine(line) && !isStepSectionHeadingLine(line));
+		.filter((line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line));
 	return normalizeSteps(lines);
 }
 

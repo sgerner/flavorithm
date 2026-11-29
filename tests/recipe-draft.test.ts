@@ -595,4 +595,85 @@ test('applyPastedIngredients and applyPastedSteps parse multi-line lists, skip h
 	assert.equal(cappedSteps.items.length, MAX_DRAFT_STEPS);
 	assert.equal(cappedSteps.firstInsertedIndex, MAX_DRAFT_STEPS - 1);
 	assert.equal(applyPastedSteps(cappedSteps.items, '1. Overflow step.'), null);
+
+	const extendedHeadingSteps = applyPastedSteps(
+		blank.steps,
+		'Cooking directions:\n1. Toast spices.\n### Step-by-step instructions\n2. Simmer sauce.'
+	);
+	assert.ok(extendedHeadingSteps);
+	assert.deepEqual(extendedHeadingSteps.items, ['Toast spices.', 'Simmer sauce.']);
+});
+
+test('formatQuantityText preserves exact 6-decimal quantities without snapping to nearby fractions or dirtying drafts', () => {
+	const exactDecimals: readonly [number, string][] = [
+		[0.333, '0.333'],
+		[0.1254, '0.1254'],
+		[0.577325, '0.577325'],
+		[0.005, '0.005'],
+		[0.000001, '0.000001'],
+		[1.667, '1.667'],
+		[0.8754, '0.8754']
+	];
+	for (const [quantity, expectedText] of exactDecimals) {
+		assert.equal(formatQuantityText(quantity), expectedText);
+		assert.equal(formatIngredientQuantity(quantity), expectedText);
+		assert.equal(parseIngredientQuantity(expectedText), quantity);
+	}
+
+	const standardFractions: readonly [number, string][] = [
+		[0.125, '1/8'],
+		[0.166667, '1/6'],
+		[0.25, '1/4'],
+		[0.333333, '1/3'],
+		[0.375, '3/8'],
+		[0.5, '1/2'],
+		[0.625, '5/8'],
+		[0.666667, '2/3'],
+		[0.75, '3/4'],
+		[0.833333, '5/6'],
+		[0.875, '7/8']
+	];
+	for (const [quantity, expectedFraction] of standardFractions) {
+		assert.equal(formatIngredientQuantity(quantity), expectedFraction);
+		assert.equal(parseIngredientQuantity(expectedFraction), quantity);
+	}
+
+	const preciseRecipe = sampleDraft({
+		ingredients: [
+			{ name: 'Yeast', quantity: 0.333, unit: 'tsp' },
+			{ name: 'Saffron', quantity: 0.1254, unit: 'g' },
+			{ name: 'Cream', quantity: 0.333333, unit: 'cup' }
+		],
+		nutritionStale: false
+	});
+	const baseline = createDraftBaseline(preciseRecipe);
+	const initialInputs = preciseRecipe.ingredients.map((item) =>
+		formatIngredientQuantity(item.quantity)
+	);
+	assert.deepEqual(initialInputs, ['0.333', '0.1254', '1/3']);
+
+	const blurredDraft = structuredClone(preciseRecipe);
+	blurredDraft.ingredients.forEach((item, idx) => {
+		item.quantity = parseIngredientQuantity(initialInputs[idx])!;
+	});
+
+	assert.equal(
+		hasRecipeEditorChanges(
+			{
+				draft: structuredClone(preciseRecipe),
+				tagsText: preciseRecipe.tags.join(', '),
+				quantityInputs: initialInputs
+			},
+			{
+				draft: blurredDraft,
+				tagsText: preciseRecipe.tags.join(', '),
+				quantityInputs: blurredDraft.ingredients.map((item) =>
+					formatIngredientQuantity(item.quantity)
+				)
+			}
+		),
+		false
+	);
+	assert.equal(isDraftNutritionStale(blurredDraft, baseline), false);
+	assert.equal(recipeNeedsNutritionRefresh(preciseRecipe, blurredDraft), false);
 });

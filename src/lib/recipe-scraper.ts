@@ -335,7 +335,7 @@ export function formatQuantityText(value: number): string {
 		return String(whole);
 	}
 	for (const [target, label] of DISPLAY_FRACTIONS) {
-		if (Math.abs(frac - target) <= 5e-4) {
+		if (Math.abs(frac - target) <= 5e-7) {
 			return whole > 0 ? `${whole} ${label}` : label;
 		}
 	}
@@ -660,8 +660,12 @@ export function isSectionHeaderLine(line: string): boolean {
 	if (!trimmed) return true;
 	if (/^[-–—*=_\s]+$/.test(trimmed)) return true;
 	if (/^#{1,6}\s+\S/.test(trimmed)) return true;
-	if (/^(?:[-–—]{2,}|={2,})\s*[a-zA-Z][a-zA-Z\s'’&-]{1,48}\s*(?:[-–—]{2,}|={2,})$/.test(trimmed)) {
-		return true;
+	const ruleWrapped = /^(?:[-–—]{2,}|={2,})(.+?)(?:[-–—]{2,}|={2,})$/.exec(trimmed);
+	if (ruleWrapped) {
+		const inner = ruleWrapped[1].trim();
+		if (inner.length >= 2 && inner.length <= 50 && !/\d/.test(inner) && /^[a-zA-Z]/.test(inner)) {
+			return /^[a-zA-Z\s'’&-]+$/.test(inner);
+		}
 	}
 	const unwrapped = unwrapHeadingText(trimmed);
 	if (/^(?:recipe\s+)?ingredients?$/i.test(unwrapped)) return true;
@@ -863,7 +867,7 @@ function isIngredientsSectionHeading(line: string): boolean {
 	return heading === 'ingredient' || heading === 'ingredients' || heading === 'recipe ingredients';
 }
 
-function isStepsSectionHeading(line: string): boolean {
+export function isStepsSectionHeading(line: string): boolean {
 	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
 	return (
 		heading === 'direction' ||

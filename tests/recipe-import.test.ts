@@ -2,7 +2,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import {
+	completeMeal,
+	refreshRecipeShopping,
+	saveEditedRecipe,
+	upsertMeal
+} from '../src/lib/kitchen-workflows.ts';
+import {
+	applyPastedIngredients,
+	parseIngredientQuantity,
+	validateRecipeDraft
+} from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -16,6 +26,7 @@ import {
 	importRecipeFromUrl,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
+import type { AppState } from '../src/lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.ORIGIN = 'https://kitchen.example.test';
@@ -1260,4 +1271,190 @@ Yield: 2 servings | Total Time: 20 min
 		parseStructuredRecipeText('Quick dinner idea:\nSomething warm with lentils and curry.'),
 		null
 	);
+});
+
+test('pasted fractional recipes preserve #160 culinary shopping units and deduct scaled pantry stock cleanly across #97 workflows', () => {
+	const now = new Date('2026-11-16T12:00:00Z');
+	const rawPaste = `Creamy Pan Chicken
+Serves: 4
+Total time: 30 minutes
+
+Ingredients:
+2 tbsp extra-virgin olive oil
+6 oz boneless chicken breast
+1 1/2 cups whole milk
+
+Directions:
+1. Sear chicken breast in olive oil until golden.
+2. Simmer gently with milk and cream until tender.`;
+
+	const parsed = parseStructuredRecipeText(rawPaste);
+	assert.ok(parsed);
+
+	const expanded = applyPastedIngredients(
+		parsed.recipe.ingredients,
+		'1/3 cup heavy cream\n¾ tsp kosher salt'
+	);
+	assert.ok(expanded);
+	parsed.recipe.ingredients = expanded.items;
+	parsed.recipe.ingredients[3].quantity = parseIngredientQuantity('1/3')!;
+
+	const validated = validateRecipeDraft(parsed.recipe, { assumptions: parsed.assumptions });
+	assert.equal(validated.ok, true);
+	if (!validated.ok) return;
+
+	let state: AppState = {
+		...createNewUserState(),
+		recipes: [],
+		meals: [],
+		shopping: [
+			{
+				id: 'seed-week-placeholder',
+				name: 'garlic',
+				quantity: 1,
+				unit: 'clove',
+				checked: true,
+				sourceKey: 'week:2026-11-16'
+			}
+		],
+		pantry: [
+			{
+				id: 'pantry-oil',
+				name: 'Olive oil',
+				quantity: 0.005,
+				unit: 'gal',
+				category: 'Pantry'
+			},
+			{
+				id: 'pantry-chicken',
+				name: 'Chicken breast',
+				quantity: 0.125,
+				unit: 'lb',
+				category: 'Protein'
+			},
+			{
+				id: 'pantry-milk',
+				name: 'Whole milk',
+				quantity: 1.375,
+				unit: 'cup',
+				category: 'Dairy'
+			},
+			{
+				id: 'pantry-cream',
+				name: 'Heavy cream',
+				quantity: 0.5,
+				unit: 'cup',
+				category: 'Dairy'
+			},
+			{
+				id: 'pantry-salt',
+				name: 'Kosher salt',
+				quantity: 2,
+				unit: 'tsp',
+				category: 'Spices'
+			}
+		]
+	};
+
+	state = saveEditedRecipe(state, validated.recipe, now);
+	state = upsertMeal(
+		state,
+		{
+			id: 'meal-wed',
+			date: '2026-11-18',
+			slot: 'Dinner',
+			recipeId: validated.recipe.id,
+			servings: 4
+		},
+		now
+	);
+	state = refreshRecipeShopping(state, validated.recipe.id, now, { force: true });
+
+	for (const scopeKey of ['week:2026-11-16', `recipe:${validated.recipe.id}`]) {
+		const unchecked = state.shopping.filter((item) => item.sourceKey === scopeKey && !item.checked);
+		const byName = new Map(unchecked.map((item) => [item.name.toLowerCase(), item]));
+
+		const oilItem = byName.get('extra-virgin olive oil');
+		assert.ok(oilItem, `expected olive oil shortage in ${scopeKey}`);
+		assert.equal(oilItem.unit, 'tbsp');
+		assert.ok(oilItem.quantity > 0.71 && oilItem.quantity < 0.73);
+
+		const chickenItem = byName.get('boneless chicken breast');
+		assert.ok(chickenItem, `expected chicken shortage in ${scopeKey}`);
+		assert.equal(chickenItem.unit, 'oz');
+		assert.equal(chickenItem.quantity, 4);
+
+		const milkItem = byName.get('whole milk');
+		assert.ok(milkItem, `expected milk remainder in ${scopeKey}`);
+		assert.equal(milkItem.unit, 'tbsp');
+		assert.equal(milkItem.quantity, 2);
+
+		assert.equal(byName.has('heavy cream'), false);
+		assert.equal(byName.has('kosher salt'), false);
+	}
+
+	// Mark the 4 oz weekly chicken purchase checked and add a second half-batch meal.
+	state = {
+		...state,
+		shopping: state.shopping.map((item) =>
+			item.sourceKey === 'week:2026-11-16' && item.name.toLowerCase() === 'boneless chicken breast'
+				? { ...item, checked: true }
+				: item
+		)
+	};
+	state = upsertMeal(
+		state,
+		{
+			id: 'meal-fri',
+			date: '2026-11-20',
+			slot: 'Lunch',
+			recipeId: validated.recipe.id,
+			servings: 2
+		},
+		now
+	);
+
+	// Completing Wednesday dinner with deductPantry: false leaves pantry and checked weekly rows untouched.
+	const pantryBeforeTakeout = structuredClone(state.pantry);
+	const afterSkipDeduct = completeMeal(
+		state,
+		'meal-wed',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.deepEqual(afterSkipDeduct.pantry, pantryBeforeTakeout);
+	const checkedChickenAfterSkip = afterSkipDeduct.shopping.find(
+		(item) =>
+			item.sourceKey === 'week:2026-11-16' &&
+			item.checked &&
+			item.name.toLowerCase() === 'boneless chicken breast'
+	);
+	assert.ok(checkedChickenAfterSkip);
+	assert.equal(checkedChickenAfterSkip.quantity, 4);
+	assert.equal(checkedChickenAfterSkip.unit, 'oz');
+
+	// Completing Friday half-batch (2 of 4 servings -> 0.5x) with deductPantry: true deducts fractional stock
+	// and retires only the 1 oz uncovered chicken demand from the checked weekly purchase.
+	const afterCooked = completeMeal(
+		afterSkipDeduct,
+		'meal-fri',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	const pantryById = new Map(afterCooked.pantry.map((item) => [item.id, item]));
+	assert.equal(pantryById.get('pantry-chicken')?.quantity, 0);
+	assert.equal(pantryById.get('pantry-cream')?.quantity, 0.333334);
+	assert.equal(pantryById.get('pantry-salt')?.quantity, 1.625);
+	assert.equal(pantryById.get('pantry-milk')?.quantity, 0.625);
+
+	const checkedChickenAfterCook = afterCooked.shopping.find(
+		(item) =>
+			item.sourceKey === 'week:2026-11-16' &&
+			item.checked &&
+			item.name.toLowerCase() === 'boneless chicken breast'
+	);
+	assert.ok(checkedChickenAfterCook);
+	assert.equal(checkedChickenAfterCook.quantity, 3);
+	assert.equal(checkedChickenAfterCook.unit, 'oz');
+	assert.ok(backend.validateAppState(afterCooked));
 });
