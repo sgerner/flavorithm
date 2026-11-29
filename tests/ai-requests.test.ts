@@ -377,7 +377,10 @@ test('discriminated-union AIRequestSchema and POST /api/ai succeed with HTTP 200
 						provider: 'openai',
 						model: 'gpt-4.1-mini',
 						apiKey: 'test-openai-key',
-						preferences: oversizedKitchen.preferences
+						preferences: {
+							...oversizedKitchen.preferences,
+							allergies: 'a'.repeat(2_001)
+						}
 					},
 					mockFetch
 				),
