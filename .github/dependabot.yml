@@ -6,7 +6,12 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      formatters:
+        patterns: ['prettier*']
+        update-types: [minor, patch]
       compatible-updates:
+        patterns: ['*']
+        exclude-patterns: ['prettier*']
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
