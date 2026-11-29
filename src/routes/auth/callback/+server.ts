@@ -5,22 +5,27 @@ import {
 	getAuthMode,
 	getConfiguredPublicOrigin,
 	requestOriginIsSecure,
-	setOidcSessionCookie
+	setOidcSessionCookie,
+	ssoErrorHtmlResponse
 } from '#lib/server/sso.ts';
 
 function failure(error: unknown): Response {
 	const status = error instanceof ApiError ? error.status : 401;
-	return new Response('Sign-in could not be completed. Please return to the app and try again.', {
+	return ssoErrorHtmlResponse({
 		status,
-		headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
+		title: 'Sign-in failed · Flavorithm',
+		heading: 'Sign-in failed',
+		message: 'Sign-in could not be completed. Please return to the app and try again.'
 	});
 }
 
 export const GET: RequestHandler = async ({ url, cookies, request, locals }) => {
 	if (locals.authMode !== 'oidc' || getAuthMode() !== 'oidc') {
-		return new Response('Organization sign-in is not enabled.', {
+		return ssoErrorHtmlResponse({
 			status: 404,
-			headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
+			title: 'Sign-in unavailable · Flavorithm',
+			heading: 'Sign-in unavailable',
+			message: 'Organization sign-in is not enabled.'
 		});
 	}
 	try {
