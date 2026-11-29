@@ -2597,7 +2597,7 @@
 			!user ||
 			!consumeHostAIDefaultNotice({
 				userId: user.id,
-				storage: typeof localStorage === 'undefined' ? null : localStorage,
+				storage: safeBrowserStorage('localStorage'),
 				preferences: kitchen.preferences,
 				chatGPT
 			})

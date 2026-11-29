@@ -2384,6 +2384,32 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
+	const loadShoppingServerPrimitive = (filename: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const primitiveExports: { default?: any } = {};
+		runInNewContext(code, {
+			exports: primitiveExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected primitive SSR dependency ${id}`);
+			},
+			Object,
+			String,
+			Boolean
+		});
+		return { __esModule: true, default: primitiveExports.default };
+	};
+	const ssrDialogPrimitives: Record<string, unknown> = {
+		'#lib/components/MobileDrawer.svelte': loadShoppingServerPrimitive(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': loadShoppingServerPrimitive(
+			'src/lib/components/ModalDialog.svelte'
+		)
+	};
 
 	const makeStorage = () => {
 		const store = new Map<string, string>();
@@ -2401,6 +2427,7 @@ function createShoppingPageHarness() {
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
+				if (id in ssrDialogPrimitives) return ssrDialogPrimitives[id];
 				if (id in modMap) return modMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
