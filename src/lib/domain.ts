@@ -443,6 +443,21 @@ export function coerceRecipeIngredient(input: {
 
 const MIN_READABLE_SHOPPING_QUANTITY = 0.05;
 const BASE_REMAINDER_EPSILON = 0.00001;
+const MIN_READABLE_BY_DISPLAY: Record<string, number> = {
+	gal: 0.25,
+	lb: 0.25,
+	cup: 0.25,
+	kg: 0.25,
+	l: 0.25,
+	qt: 0.5,
+	pt: 0.5,
+	tbsp: 0.5
+};
+const SKIPPED_DOWNSCALE_UNITS = new Set(['pt', 'fl oz']);
+
+function minReadableShoppingQuantity(unit: UnitInfo): number {
+	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
+}
 
 function roundParsedQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
@@ -571,15 +586,29 @@ export function roundShoppingQuantity(value: number): number {
 
 function selectShoppingUnit(
 	remainingBase: number,
-	seenUnits: Iterable<UnitInfo>
+	demandUnits: Iterable<UnitInfo>,
+	offsetUnits: Iterable<UnitInfo> = []
 ): UnitInfo | undefined {
 	const seenByDisplay = new Map<string, UnitInfo>();
-	for (const unit of seenUnits) seenByDisplay.set(unit.display, unit);
+	let maxDemandFactor = -Infinity;
+	let hasCountDemand = false;
+	for (const unit of demandUnits) {
+		seenByDisplay.set(unit.display, unit);
+		if (unit.factor > maxDemandFactor) maxDemandFactor = unit.factor;
+		if (unit.system === 'count') hasCountDemand = true;
+	}
+	if (seenByDisplay.size === 0) return undefined;
+
+	for (const unit of offsetUnits) {
+		if (unit.factor <= maxDemandFactor && (unit.system !== 'count' || hasCountDemand)) {
+			seenByDisplay.set(unit.display, unit);
+		}
+	}
 	const sortedSeen = [...seenByDisplay.values()].sort((a, b) => b.factor - a.factor);
-	if (sortedSeen.length === 0) return undefined;
 
 	const readableSeen = sortedSeen.find(
-		(unit) => roundShoppingQuantity(remainingBase / unit.factor) >= MIN_READABLE_SHOPPING_QUANTITY
+		(unit) =>
+			roundShoppingQuantity(remainingBase / unit.factor) >= minReadableShoppingQuantity(unit)
 	);
 	if (readableSeen) return readableSeen;
 
@@ -589,12 +618,14 @@ function selectShoppingUnit(
 			(unit) =>
 				unit.dimension === anchor.dimension &&
 				unit.system === anchor.system &&
-				unit.factor < anchor.factor
+				unit.factor < anchor.factor &&
+				!SKIPPED_DOWNSCALE_UNITS.has(unit.display)
 		)
 		.sort((a, b) => b.factor - a.factor);
 	return (
 		smallerUnits.find(
-			(unit) => roundShoppingQuantity(remainingBase / unit.factor) >= MIN_READABLE_SHOPPING_QUANTITY
+			(unit) =>
+				roundShoppingQuantity(remainingBase / unit.factor) >= minReadableShoppingQuantity(unit)
 		) ??
 		smallerUnits[smallerUnits.length - 1] ??
 		anchor
@@ -603,15 +634,16 @@ function selectShoppingUnit(
 
 /**
  * Clamp negligible base remainders up to 0.00001 to zero, pick a readable unit
- * from the seen units or downscale within its unit system, and round to 0.000001.
+ * from demand/bounded offset units or downscale within its unit system, and round to 0.000001.
  */
 export function resolveShoppingQuantity(
 	rawRemainingBase: number,
-	seenUnits: Iterable<UnitInfo>
+	demandUnits: Iterable<UnitInfo>,
+	offsetUnits: Iterable<UnitInfo> = []
 ): { quantity: number; unit: UnitInfo } | undefined {
 	if (!Number.isFinite(rawRemainingBase) || rawRemainingBase <= BASE_REMAINDER_EPSILON)
 		return undefined;
-	const unit = selectShoppingUnit(rawRemainingBase, seenUnits);
+	const unit = selectShoppingUnit(rawRemainingBase, demandUnits, offsetUnits);
 	if (!unit) return undefined;
 	const quantity = roundShoppingQuantity(rawRemainingBase / unit.factor);
 	if (quantity <= 0) return undefined;
@@ -721,6 +753,7 @@ export function buildShoppingList(
 			normalizedName: string;
 			dimension: string;
 			units: UnitInfo[];
+			offsetUnits: UnitInfo[];
 			quantityBase: number;
 			pantryBase: number;
 			requirements: ShoppingRequirement[];
@@ -745,6 +778,7 @@ export function buildShoppingList(
 				normalizedName,
 				dimension: unit.dimension,
 				units: [],
+				offsetUnits: [],
 				quantityBase: 0,
 				pantryBase: 0,
 				requirements: []
@@ -764,7 +798,7 @@ export function buildShoppingList(
 
 	const pantryByBucket = new Map<
 		string,
-		Array<{ quantityBase: number; expiryOrdinal?: number; index: number }>
+		Array<{ quantityBase: number; unit: UnitInfo; expiryOrdinal?: number; index: number }>
 	>();
 	for (const item of pantry) {
 		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
@@ -780,10 +814,10 @@ export function buildShoppingList(
 		const key = `${normalizedName}\u0000${unit.dimension}`;
 		const bucket = buckets.get(key);
 		if (!bucket) continue;
-		bucket.units.push(unit);
 		const lots = pantryByBucket.get(key) ?? [];
 		lots.push({
 			quantityBase: item.quantity * unit.factor,
+			unit,
 			expiryOrdinal,
 			index: lots.length
 		});
@@ -812,9 +846,12 @@ export function buildShoppingList(
 				)
 					continue;
 				const used = Math.min(need, lot.quantityBase);
-				lot.quantityBase -= used;
-				need -= used;
-				bucket.pantryBase += used;
+				if (used > 0) {
+					lot.quantityBase -= used;
+					need -= used;
+					bucket.pantryBase += used;
+					bucket.offsetUnits.push(lot.unit);
+				}
 			}
 		}
 	}
@@ -823,7 +860,8 @@ export function buildShoppingList(
 		.flatMap((bucket) => {
 			const resolved = resolveShoppingQuantity(
 				bucket.quantityBase - bucket.pantryBase,
-				bucket.units
+				bucket.units,
+				bucket.offsetUnits
 			);
 			if (!resolved) return [];
 			return [

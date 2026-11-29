@@ -12,6 +12,7 @@ import {
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
+	resolveShoppingQuantity,
 	stripIngredientQualifiers,
 	unitInfo
 } from '../src/lib/domain.ts';
@@ -281,6 +282,115 @@ test('clamps sub-0.00001 base floating-point drift while preserving 1 mg deficit
 	assert.equal(milligramDeficit.length, 1);
 	assert.equal(milligramDeficit[0].quantity, 1);
 	assert.equal(milligramDeficit[0].unit, 'mg');
+});
+
+test('keeps tbsp and oz shortages in culinary units across active or expired bulk lots and downscales cup remainders cleanly', () => {
+	const now = new Date(2026, 9, 22, 12);
+
+	// Active bulk container lots (gal, lb) never upscale smaller recipe demand units (tbsp, oz)
+	const tbspWithGallonPantry = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'broth', quantity: 20, unit: 'tbsp' }] })],
+		[pantry('broth', 0.015625, 'gal')],
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		tbspWithGallonPantry.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'broth', quantity: 16, unit: 'tbsp' }]
+	);
+
+	const ozWithPoundPantry = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'cheddar', quantity: 6, unit: 'oz' }] })],
+		[pantry('cheddar', 0.125, 'lb')],
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		ozWithPoundPantry.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'cheddar', quantity: 4, unit: 'oz' }]
+	);
+
+	// Expired bulk or cross-system lots contribute zero stock and never enter offsetUnits
+	const tbspWithExpiredGallon = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'olive oil', quantity: 4, unit: 'tbsp' }] })],
+		[pantry('olive oil', 1, 'gal', '2026-10-01')],
+		undefined,
+		now
+	);
+	assert.equal(tbspWithExpiredGallon[0]?.unit, 'tbsp');
+	assert.equal(tbspWithExpiredGallon[0]?.quantity, 4);
+
+	const ozWithExpiredPound = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'butter', quantity: 4, unit: 'oz' }] })],
+		[pantry('butter', 5, 'lb', '2026-10-01')],
+		undefined,
+		now
+	);
+	assert.equal(ozWithExpiredPound[0]?.unit, 'oz');
+	assert.equal(ozWithExpiredPound[0]?.quantity, 4);
+
+	const cupWithExpiredMetric = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'milk', quantity: 0.2, unit: 'cup' }] })],
+		[pantry('milk', 100, 'ml', '2026-10-01')],
+		undefined,
+		now
+	);
+	assert.equal(cupWithExpiredMetric[0]?.unit, 'tbsp');
+	assert.equal(cupWithExpiredMetric[0]?.quantity, 3.2);
+
+	// Per-unit readable thresholds (0.25 for gal/lb/cup/kg/l, 0.5 for qt/pt/tbsp) and skipping pt/fl oz
+	const cupToTbsp = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'cream', quantity: 1, unit: 'cup' }] })],
+		[pantry('cream', 0.875, 'cup')]
+	);
+	assert.equal(cupToTbsp[0]?.unit, 'tbsp');
+	assert.equal(cupToTbsp[0]?.quantity, 2);
+
+	const cupToTsp = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'vanilla', quantity: 1, unit: 'cup' }] })],
+		[pantry('vanilla', 0.98, 'cup')]
+	);
+	assert.equal(cupToTsp[0]?.unit, 'tsp');
+	assert.equal(cupToTsp[0]?.quantity, 0.96);
+
+	const galToCupSkippingPint = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'stock', quantity: 1, unit: 'gal' }] })],
+		[pantry('stock', 0.9375, 'gal')]
+	);
+	assert.equal(galToCupSkippingPint[0]?.unit, 'cup');
+	assert.equal(galToCupSkippingPint[0]?.quantity, 1);
+
+	const lbToOzBelowQuarter = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'butter', quantity: 1, unit: 'lb' }] })],
+		[pantry('butter', 0.875, 'lb')]
+	);
+	assert.equal(lbToOzBelowQuarter[0]?.unit, 'oz');
+	assert.equal(lbToOzBelowQuarter[0]?.quantity, 2);
+
+	const explicitPint = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'berries', quantity: 1, unit: 'pt' }] })],
+		[pantry('berries', 0.5, 'pt')]
+	);
+	assert.equal(explicitPint[0]?.unit, 'pt');
+	assert.equal(explicitPint[0]?.quantity, 0.5);
+
+	// Cross-system 100 ml against 1 cup retains 0.577325 cup in state and formats as 0.58
+	const crossSystemCup = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'milk', quantity: 1, unit: 'cup' }] })],
+		[pantry('milk', 100, 'ml')]
+	);
+	assert.equal(crossSystemCup[0]?.unit, 'cup');
+	assert.equal(crossSystemCup[0]?.quantity, 0.577325);
+	assert.equal(formatRecipeQuantity(crossSystemCup[0]!.quantity), '0.58');
+
+	// Floor units preserve positive remainders down to 0.000001
+	const tinyTsp = resolveShoppingQuantity(unitInfo('tsp').factor * 0.005, [unitInfo('tsp')]);
+	assert.equal(tinyTsp?.unit.display, 'tsp');
+	assert.equal(tinyTsp?.quantity, 0.005);
+
+	const tinyCustom = resolveShoppingQuantity(0.00002, [unitInfo('jar')]);
+	assert.equal(tinyCustom?.unit.display, 'jar');
+	assert.equal(tinyCustom?.quantity, 0.00002);
 });
 
 test('formats scaled recipe quantities cleanly including sub-0.1 values like scaled 0.01 kg', () => {
@@ -722,7 +832,7 @@ test('pinch and dash convert as 1/16 and 1/8 tsp volume without downscaling tsp 
 	assert.equal(afterCooking.pantry.find((i) => i.name === 'salt')?.quantity, 0.875);
 	assert.equal(afterCooking.pantry.find((i) => i.name === 'cayenne')?.quantity, 0.375);
 
-	// Small customary volume deficits keep tsp instead of downscaling into pinches or dashes.
+	// Small customary volume deficits keep tsp instead of downscaling into pinches or dashes, even when offset by pinch lots.
 	const tinyTspDeficit = buildShoppingList(
 		[recipe({ ingredients: [{ name: 'vanilla extract', quantity: 1, unit: 'tsp' }] })],
 		[pantry('vanilla extract', 0.98, 'tsp')]
@@ -730,6 +840,14 @@ test('pinch and dash convert as 1/16 and 1/8 tsp volume without downscaling tsp 
 	assert.equal(tinyTspDeficit.length, 1);
 	assert.equal(tinyTspDeficit[0].unit, 'tsp');
 	assert.equal(tinyTspDeficit[0].quantity, 0.02);
+
+	const tspOffsetByPinches = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'cayenne', quantity: 0.1, unit: 'tsp' }] })],
+		[pantry('cayenne', 1, 'pinch')]
+	);
+	assert.equal(tspOffsetByPinches.length, 1);
+	assert.equal(tspOffsetByPinches[0].unit, 'tsp');
+	assert.equal(tspOffsetByPinches[0].quantity, 0.0375);
 });
 
 test('coerceRecipeIngredient strips qualifiers, maps staple categories and 0 g defaults, and matches stocked staples', () => {
