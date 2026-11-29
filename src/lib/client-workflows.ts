@@ -1,7 +1,7 @@
 import {
 	HOST_CONNECTION_ID,
-	type ConnectionModel,
-	type ConnectionProvider
+	type CatalogProvider,
+	type ConnectionModel
 } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
@@ -104,20 +104,24 @@ export async function runSignedInHydration<TState, TConnections>(options: {
  */
 export async function runConcurrentModelCatalog(options: {
 	connectionsTask?: Promise<void>;
+	skipPublicCatalog?: boolean;
 	isCurrent: () => boolean;
 	getEntitledAccountId: () => string | null;
-	fetchPublicCatalog: () => Promise<{ providers: ConnectionProvider[] }>;
+	fetchPublicCatalog: () => Promise<{ providers: CatalogProvider[] }>;
 	fetchAccountCatalog: (
 		accountId: string
 	) => Promise<{ providers: Array<{ models: ConnectionModel[] }> }>;
 	onResult: (result: {
-		catalog: SettledValue<{ providers: ConnectionProvider[] }>;
+		catalog: SettledValue<{ providers: CatalogProvider[] } | null>;
 		account: SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>;
 		queriedAccountId: string | null;
 	}) => void | Promise<void>;
 }): Promise<void> {
 	let queriedAccountId = options.getEntitledAccountId();
-	const catalogTask = settle(options.fetchPublicCatalog());
+	const catalogTask: Promise<SettledValue<{ providers: CatalogProvider[] } | null>> =
+		options.skipPublicCatalog
+			? Promise.resolve({ status: 'fulfilled' as const, value: null })
+			: settle(options.fetchPublicCatalog());
 	let accountTask: Promise<
 		SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>
 	> | null = queriedAccountId ? settle(options.fetchAccountCatalog(queriedAccountId)) : null;

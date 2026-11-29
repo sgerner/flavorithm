@@ -4,7 +4,7 @@ import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { listChatGPTModels } from '#lib/server/chatgpt-inference.ts';
 import { ApiError } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
-import { getPublicModelCatalog } from '#lib/server/ai.ts';
+import { getCompactPublicModelCatalogJson, getPublicModelCatalog } from '#lib/server/ai.ts';
 
 export const GET: RequestHandler = async ({ locals, fetch, url }) => {
 	if (!locals.user) return sessionExpiredResponse();
@@ -53,8 +53,11 @@ export const GET: RequestHandler = async ({ locals, fetch, url }) => {
 				headers: { 'cache-control': 'no-store' }
 			});
 		}
-		return Response.json(await getPublicModelCatalog(fetch), {
-			headers: { 'cache-control': 'private, max-age=3600' }
+		return new Response(await getCompactPublicModelCatalogJson(fetch), {
+			headers: {
+				'content-type': 'application/json',
+				'cache-control': 'private, max-age=3600'
+			}
 		});
 	} catch (error) {
 		return mapSignedInAIRouteError(error, {

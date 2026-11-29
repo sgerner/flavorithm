@@ -7,9 +7,9 @@
 	import type { Preferences } from '#lib/types.ts';
 	import {
 		HOST_CONNECTION_ID,
-		searchConnections,
-		type ConnectionModel,
-		type ConnectionProvider
+		buildConnectionOptions,
+		type CatalogProvider,
+		type ConnectionModel
 	} from '#lib/ai-connections.ts';
 	type Account = { id: string; label: string; connected: boolean; planEnabled: boolean };
 	let {
@@ -38,7 +38,7 @@
 	}: {
 		preferences: Preferences;
 		apiKey: string;
-		providers: ConnectionProvider[];
+		providers: CatalogProvider[];
 		accountModels: ConnectionModel[];
 		chatGPT: {
 			configured: boolean;
@@ -95,21 +95,7 @@
 		preferences.usePersonalAI = enabled ? true : undefined;
 		onoverride?.(enabled);
 	}
-	let options = $derived([
-		{
-			id: 'chatgpt',
-			label: 'ChatGPT subscription',
-			detail: 'Authorize your ChatGPT plan · no API key'
-		},
-		...searchConnections(providers, '').map((p) => ({
-			id: p.id,
-			label: p.name,
-			detail: p.supported ? `${p.models.length} models · API key` : 'Integration not yet supported',
-			searchText: `${p.id} ${p.models.map((m) => `${m.name} ${m.id}`).join(' ')}`,
-			disabled: !p.supported,
-			searchOnly: !p.supported
-		}))
-	]);
+	let options = $derived(buildConnectionOptions(providers));
 	function selectModel(id: string) {
 		preferences.model = id;
 		preferences.reasoning = undefined;

@@ -3,12 +3,19 @@ import { test } from 'node:test';
 import {
 	CHATGPT_OAUTH_POLL_INTERVAL_MS,
 	CHATGPT_OAUTH_TTL_MS,
+	buildConnectionOptions,
 	reconcileModelPreferences,
 	searchConnections,
 	searchModels,
 	startConnectionPoll
 } from '../src/lib/ai-connections.ts';
-import { transformModelCatalog, runAIRequest, AIRequestError } from '../src/lib/server/ai.ts';
+import { filterPickerOptions } from '../src/lib/search-picker.ts';
+import {
+	compactModelCatalog,
+	transformModelCatalog,
+	runAIRequest,
+	AIRequestError
+} from '../src/lib/server/ai.ts';
 
 const model = {
 	name: 'Test model',
@@ -532,4 +539,42 @@ test('reconcileModelPreferences drops missing models and prunes unsupported reas
 			reasoning: { effort: 'high' }
 		}
 	);
+});
+
+test('compactModelCatalog and buildConnectionOptions preserve search matches and memoize options per catalog load', () => {
+	const full = transformModelCatalog(catalog);
+	const compact = compactModelCatalog(full);
+
+	const azureCompact = compact.providers.find((p) => p.id === 'azure');
+	assert.ok(azureCompact);
+	assert.equal(azureCompact.supported, false);
+	assert.equal('models' in azureCompact, false);
+	assert.equal(azureCompact.searchText, 'azure Test model test');
+
+	const builtOnce = buildConnectionOptions(compact.providers);
+	const builtTwice = buildConnectionOptions(compact.providers);
+	assert.equal(builtOnce, builtTwice, 'expected memoized PickerOption[] for same providers array');
+	assert.equal(
+		buildConnectionOptions([]),
+		buildConnectionOptions([]),
+		'expected shared static empty connection options'
+	);
+
+	const fullOptions = buildConnectionOptions(full.providers);
+	for (const query of ['', 'deep seek', 'azure', 'test model', 'test', 'openai', 'missing']) {
+		assert.deepEqual(
+			searchConnections(compact.providers, query).map((p) => ({
+				id: p.id,
+				supported: p.supported
+			})),
+			searchConnections(full.providers, query).map((p) => ({
+				id: p.id,
+				supported: p.supported
+			}))
+		);
+		assert.deepEqual(
+			filterPickerOptions(builtOnce, query, Boolean(query)),
+			filterPickerOptions(fullOptions, query, Boolean(query))
+		);
+	}
 });

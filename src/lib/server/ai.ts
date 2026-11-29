@@ -13,7 +13,9 @@ import {
 import type { Ingredient, Preferences, Recipe } from '#lib/types.ts';
 import { PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
 import {
+	formatProviderSearchText,
 	modelMetadata,
+	type CatalogProvider,
 	type ConnectionProvider,
 	type ConnectionModel,
 	type ReasoningSettings
@@ -3163,8 +3165,10 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 }
 
 const PUBLIC_MODEL_CATALOG_TTL_MS = 60 * 60 * 1000;
+export type CompactModelResponse = { providers: CatalogProvider[] };
 type PublicCatalogCacheEntry = {
 	pending: Promise<SupportedModelResponse>;
+	compactJson?: Promise<string>;
 	expiresAt: number;
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
@@ -3172,6 +3176,22 @@ let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
 function publicCatalogKey(fetcher: Fetcher): Fetcher {
 	const baseFetcher = underlyingFetchers.get(fetcher) ?? fetcher;
 	return baseFetcher.name === 'server_fetch' ? globalThis.fetch : baseFetcher;
+}
+
+export function compactModelCatalog(catalog: SupportedModelResponse): CompactModelResponse {
+	return {
+		providers: catalog.providers.map((provider) => {
+			if (Object.hasOwn(PROVIDER_ENDPOINTS, provider.id)) {
+				return { ...provider, supported: true };
+			}
+			const { models: _models, ...rest } = provider;
+			return {
+				...rest,
+				supported: false,
+				searchText: formatProviderSearchText(provider)
+			};
+		})
+	};
 }
 
 export async function getSupportedModels(
@@ -3193,12 +3213,12 @@ export async function getSupportedModels(
 	return transformModelCatalog(body);
 }
 
-export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
+function getPublicModelCatalogEntry(fetcher: Fetcher = fetch): PublicCatalogCacheEntry {
 	const cache = publicCatalogCache;
 	const key = publicCatalogKey(fetcher);
 	const cached = cache.get(key);
 	const now = Date.now();
-	if (cached && now < cached.expiresAt) return cached.pending;
+	if (cached && now < cached.expiresAt) return cached;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
 	const pending = getSupportedModels(fetcher).catch((error) => {
@@ -3207,8 +3227,21 @@ export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<Support
 		}
 		throw error;
 	});
-	cache.set(key, { pending, expiresAt });
-	return pending;
+	const entry: PublicCatalogCacheEntry = { pending, expiresAt };
+	cache.set(key, entry);
+	return entry;
+}
+
+export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
+	return getPublicModelCatalogEntry(fetcher).pending;
+}
+
+export function getCompactPublicModelCatalogJson(fetcher: Fetcher = fetch): Promise<string> {
+	const entry = getPublicModelCatalogEntry(fetcher);
+	entry.compactJson ??= entry.pending.then((catalog) =>
+		JSON.stringify(compactModelCatalog(catalog))
+	);
+	return entry.compactJson;
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */

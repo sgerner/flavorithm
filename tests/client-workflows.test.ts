@@ -919,3 +919,404 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		['acct-salt']
 	);
 });
+
+test('runConcurrentModelCatalog skips fetchPublicCatalog when skipPublicCatalog is true', async () => {
+	let publicCalls = 0;
+	let accountCalls = 0;
+	let observedCatalog: unknown = 'unset';
+	let observedAccountModels: string[] = [];
+
+	await runConcurrentModelCatalog({
+		skipPublicCatalog: true,
+		isCurrent: () => true,
+		getEntitledAccountId: () => 'acct-entitled',
+		fetchPublicCatalog: async () => {
+			publicCalls += 1;
+			return { providers: [] };
+		},
+		fetchAccountCatalog: async (accountId) => {
+			accountCalls += 1;
+			return {
+				providers: [{ models: [{ id: `${accountId}-gpt`, name: 'Account GPT', vision: true }] }]
+			};
+		},
+		onResult: ({ catalog, account }) => {
+			observedCatalog = catalog;
+			if (account.status === 'fulfilled') {
+				observedAccountModels = (account.value?.providers[0]?.models || []).map((m) => m.id);
+			}
+		}
+	});
+
+	assert.equal(publicCalls, 0);
+	assert.equal(accountCalls, 1);
+	assert.deepEqual(observedCatalog, { status: 'fulfilled', value: null });
+	assert.deepEqual(observedAccountModels, ['acct-entitled-gpt']);
+});
+
+test('Settings sequence openSettings, changeConnection(openai), changeConnection(anthropic), openSettings parses /api/models once, builds options once, and calls /api/connections/chatgpt once', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const ts = (await import('typescript')).default;
+	const { compile } = await import('svelte/compiler');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
+	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
+	const butlerMod = await import('../src/lib/butler.ts');
+	const butlerChatMod = await import('../src/lib/butler-chat.ts');
+	const syncMod = await import('../src/lib/client-sync.ts');
+	const clientWorkflowsMod = await import('../src/lib/client-workflows.ts');
+	const coverUploadMod = await import('../src/lib/cover-upload.ts');
+	const dataMod = await import('../src/lib/data.ts');
+	const discoveryMod = await import('../src/lib/discovery.ts');
+	const domainMod = await import('../src/lib/domain.ts');
+	const formValidationMod = await import('../src/lib/form-validation.ts');
+	const guestMod = await import('../src/lib/guest-storage.ts');
+	const importSessionMod = await import('../src/lib/import-session.ts');
+	const kitchenExportMod = await import('../src/lib/kitchen-export.ts');
+	const workflowsMod = await import('../src/lib/kitchen-workflows.ts');
+	const plannerMod = await import('../src/lib/planner.ts');
+	const recipeCollectionMod = await import('../src/lib/recipe-collection.ts');
+	const coverMod = await import('../src/lib/recipe-cover.ts');
+	const recipeDetailMod = await import('../src/lib/recipe-detail.ts');
+	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
+	const scraperMod = await import('../src/lib/recipe-scraper.ts');
+	const stateSchemaMod = await import('../src/lib/state-schema.ts');
+	const voiceCaptureMod = await import('../src/lib/voice-capture.ts');
+	const voiceConfigMod = await import('../src/lib/voice-config.ts');
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+
+	let optionBuilds = 0;
+	const wrappedBuildConnectionOptions: typeof aiConnectionsMod.buildConnectionOptions = (
+		providers
+	) => {
+		if (providers.length > 0) optionBuilds += 1;
+		return aiConnectionsMod.buildConnectionOptions(providers);
+	};
+
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedPageSource =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+		(globalThis as any).__onSettingsWorkflowInit?.({
+			get user() { return user; },
+			set user(v: User | null) { user = v; },
+			get kitchen() { return kitchen; },
+			set kitchen(v: AppState) { kitchen = v; },
+			get providers() { return providers; },
+			get accountModels() { return accountModels; },
+			get modal() { return modal; },
+			set syncReady(v: boolean) { syncReady = v; },
+			openSettings,
+			changeConnection,
+			refreshAISettings,
+			clearAIConnectionState,
+			closeDialog
+		});
+		` +
+		rawPageSource.slice(instanceEnd);
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	let catalogParses = 0;
+	let chatgptStatusRequests = 0;
+	const accountCatalogRequests: string[] = [];
+	const observedCaches: Array<string | undefined> = [];
+
+	const compactCatalogPayload = JSON.stringify({
+		providers: [
+			{
+				id: 'openai',
+				name: 'OpenAI',
+				supported: true,
+				models: [{ id: 'gpt-4.1', name: 'GPT-4.1', vision: true }]
+			},
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				models: [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4', vision: true }]
+			},
+			{
+				id: 'azure',
+				name: 'Azure',
+				supported: false,
+				searchText: 'azure Azure GPT-4o gpt-4o'
+			}
+		]
+	});
+
+	type HarnessApi = {
+		user: User | null;
+		kitchen: AppState;
+		readonly providers: import('../src/lib/ai-connections.ts').CatalogProvider[];
+		readonly accountModels: import('../src/lib/ai-connections.ts').ConnectionModel[];
+		readonly modal: string;
+		syncReady: boolean;
+		openSettings: () => Promise<void>;
+		changeConnection: (providerId?: string) => Promise<void>;
+		refreshAISettings: () => Promise<void>;
+		clearAIConnectionState: () => void;
+		closeDialog: () => void;
+	};
+
+	let api!: HarnessApi;
+	const storage = memoryStorage();
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': {
+			...aiConnectionsMod,
+			buildConnectionOptions: wrappedBuildConnectionOptions
+		},
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+
+	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url === '/api/auth') {
+			return Response.json({
+				user: api.user,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url === '/api/connections/chatgpt') {
+			chatgptStatusRequests += 1;
+			return Response.json({
+				configured: true,
+				mode: 'local',
+				host: null,
+				accounts: [
+					{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
+					{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
+				]
+			});
+		}
+		if (url === '/api/models') {
+			observedCaches.push(init?.cache);
+			return {
+				ok: true,
+				status: 200,
+				redirected: false,
+				headers: new Headers({ 'content-type': 'application/json' }),
+				json: async () => {
+					catalogParses += 1;
+					return JSON.parse(compactCatalogPayload);
+				}
+			} as Response;
+		}
+		if (url.startsWith('/api/models?connection=chatgpt&accountId=')) {
+			const accountId = new URL(url, 'https://flavorithm.example').searchParams.get('accountId')!;
+			accountCatalogRequests.push(accountId);
+			return Response.json({
+				providers: [
+					{
+						id: 'chatgpt',
+						name: 'ChatGPT plan',
+						models: [{ id: `codex-${accountId}`, name: `Codex ${accountId}`, vision: true }]
+					}
+				]
+			});
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	const exportsObj: { default?: (anchor: unknown, props: unknown) => void } = {};
+	const sandbox = {
+		module: { exports: exportsObj },
+		exports: exportsObj,
+		require: (spec: string) => {
+			if (spec in modMap) return modMap[spec];
+			throw new Error(`Unmapped module in Settings harness: ${spec}`);
+		},
+		globalThis: null as unknown,
+		window: null as unknown,
+		localStorage: storage,
+		navigator: { onLine: true },
+		document: {
+			hidden: false,
+			documentElement: { dataset: {}, style: {} },
+			addEventListener: () => {},
+			removeEventListener: () => {},
+			getElementById: () => null
+		},
+		fetch: mockFetch,
+		Headers,
+		Response,
+		URL,
+		URLSearchParams,
+		AbortController,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		structuredClone,
+		__onSettingsWorkflowInit: (initialized: HarnessApi) => {
+			api = initialized;
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.window = {
+		location: { href: 'https://flavorithm.example/', search: '', pathname: '/' },
+		history: { replaceState: () => {} },
+		matchMedia: () => ({
+			matches: false,
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		}),
+		addEventListener: () => {},
+		removeEventListener: () => {},
+		scrollTo: () => {}
+	};
+	runInNewContext(clientScriptJs, sandbox);
+
+	let renderedOptions = aiConnectionsMod.buildConnectionOptions([]);
+	const cleanup = svelteClient.effect_root(() => {
+		exportsObj.default?.(null, {
+			data: { authMode: 'local', loginUrl: null, logoutUrl: null }
+		});
+	});
+
+	try {
+		api.user = {
+			id: 'user-settings-1',
+			householdId: 'home-settings-1',
+			name: 'Ada Lovelace',
+			email: 'ada@example.test'
+		};
+		api.kitchen = createNewUserState();
+		api.kitchen.preferences.provider = 'chatgpt';
+		api.syncReady = true;
+
+		// Step 1: openSettings()
+		await api.openSettings();
+		renderedOptions = wrappedBuildConnectionOptions(api.providers);
+		assert.equal(renderedOptions.length, 4);
+
+		// Step 2: changeConnection('openai')
+		await api.changeConnection('openai');
+		if (api.modal === 'settings') {
+			// Simulate AIConnection reactive read with unchanged providers reference; WeakMap cache must hit.
+			assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
+		}
+
+		// Step 3: changeConnection('anthropic')
+		await api.changeConnection('anthropic');
+		assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
+
+		// Step 4: close and reopen openSettings() on an API-key provider
+		api.closeDialog();
+		await api.openSettings();
+		assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
+
+		assert.equal(catalogParses, 1, 'expected exactly 1 /api/models JSON parse across 4 steps');
+		assert.equal(optionBuilds, 1, 'expected options to be built once for the loaded catalog');
+		assert.equal(
+			chatgptStatusRequests,
+			1,
+			'expected exactly 1 /api/connections/chatgpt request across 4 steps'
+		);
+		assert.deepEqual(accountCatalogRequests, ['acct-1']);
+
+		// Switching back to chatgpt refreshes connections once without re-parsing /api/models;
+		// then switching subscription accounts via onaccount (changeConnection()) fetches only that account's models.
+		await api.changeConnection('chatgpt');
+		assert.equal(catalogParses, 1);
+		assert.equal(chatgptStatusRequests, 2);
+		assert.deepEqual(accountCatalogRequests, ['acct-1', 'acct-1']);
+
+		api.kitchen.preferences.chatgptAccountId = 'acct-2';
+		await api.changeConnection();
+		assert.equal(catalogParses, 1);
+		assert.equal(chatgptStatusRequests, 2, 'onaccount must skip /api/connections/chatgpt');
+		assert.deepEqual(accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-2']
+		);
+
+		// Manual refreshAISettings forces fresh /api/connections/chatgpt and /api/models reads.
+		await api.refreshAISettings();
+		assert.equal(catalogParses, 2);
+		assert.equal(chatgptStatusRequests, 3);
+		assert.equal(observedCaches.at(-1), 'no-cache');
+
+		// clearAIConnectionState resets providers and cached connection flags so next openSettings reloads both.
+		api.kitchen.preferences.provider = 'openai';
+		api.clearAIConnectionState();
+		assert.equal(api.providers.length, 0);
+		await api.openSettings();
+		assert.equal(catalogParses, 3);
+		assert.equal(chatgptStatusRequests, 4);
+	} finally {
+		cleanup();
+	}
+});

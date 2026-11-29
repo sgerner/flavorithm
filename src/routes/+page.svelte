@@ -186,9 +186,9 @@
 		HOST_CONNECTION_ID,
 		reconcileModelPreferences,
 		startConnectionPoll,
+		type CatalogProvider,
 		type ConnectionModel,
-		type ConnectionPollHandle,
-		type ConnectionProvider
+		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
 		entitledChatGPTAccountId,
@@ -626,11 +626,13 @@
 		}
 	});
 
-	let providers = $state<ConnectionProvider[]>([]);
+	let providers = $state<CatalogProvider[]>([]);
 	let accountModels = $state<ConnectionModel[]>([]);
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
+	let chatGPTLoaded = false;
+	let publicCatalogPromise: Promise<{ providers: CatalogProvider[] }> | null = null;
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
@@ -1183,7 +1185,13 @@
 			}
 		});
 	}
-	async function request(url: string, body?: unknown, method = 'POST', signal?: AbortSignal) {
+	async function request(
+		url: string,
+		body?: unknown,
+		method = 'POST',
+		signal?: AbortSignal,
+		cache?: RequestCache
+	) {
 		const headers: Record<string, string> =
 			body === undefined ? {} : { 'Content-Type': 'application/json' };
 		if (url === '/api/state' && method === 'PUT') {
@@ -1194,7 +1202,8 @@
 			signal,
 			method: body === undefined ? 'GET' : method,
 			headers,
-			body: body === undefined ? undefined : JSON.stringify(body)
+			body: body === undefined ? undefined : JSON.stringify(body),
+			...(cache ? { cache } : {})
 		});
 		if (managedAuth && response.redirected) {
 			clearManagedIdentity();
@@ -1918,6 +1927,7 @@
 		catalogVersion++;
 		catalogLoading = false;
 		catalogError = '';
+		publicCatalogPromise = null;
 		connectionPoll?.stop();
 		connectionPoll = undefined;
 		connectionPopup?.close();
@@ -1925,25 +1935,41 @@
 		connectionBusy = false;
 		chatGPTAuthorizationUrl = '';
 		chatGPTDevice = null;
+		chatGPTLoaded = false;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
-	async function loadModelCatalog(connectionsTask?: Promise<void>) {
+	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
 		if (!user) return;
+		if (force) publicCatalogPromise = null;
+		const skipPublicCatalog = !force && providers.length > 0;
+		const initialAccountId = entitledChatGPTAccountId(
+			kitchen.preferences,
+			chatGPT.accounts,
+			chatGPT.host
+		);
 		const version = ++catalogVersion;
 		const owner = user.id;
-		catalogLoading = true;
+		catalogLoading = !skipPublicCatalog || Boolean(connectionsTask) || Boolean(initialAccountId);
 		catalogError = '';
 		await runConcurrentModelCatalog({
 			connectionsTask,
+			skipPublicCatalog,
 			isCurrent: () => version === catalogVersion && user?.id === owner,
 			getEntitledAccountId: () =>
 				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
-			fetchPublicCatalog: () => request('/api/models'),
+			fetchPublicCatalog: () => {
+				if (force) return request('/api/models', undefined, 'GET', undefined, 'no-cache');
+				publicCatalogPromise ??= request('/api/models').finally(() => {
+					publicCatalogPromise = null;
+				});
+				return publicCatalogPromise;
+			},
 			fetchAccountCatalog: (accountId) =>
 				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
-				if (catalog.status === 'fulfilled') providers = catalog.value.providers;
-				else
+				if (catalog.status === 'fulfilled') {
+					if (catalog.value) providers = catalog.value.providers;
+				} else
 					catalogError =
 						(catalog.reason as Error)?.message || 'The provider catalog could not be loaded.';
 				if (account.status === 'fulfilled')
@@ -1998,12 +2024,13 @@
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
 		chatGPT = result;
+		chatGPTLoaded = true;
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 	}
 	async function refreshAISettings() {
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(refreshConnections(), true);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -2026,7 +2053,12 @@
 			initialUserId: user?.id ?? null,
 			getCurrentUserId: () => user?.id ?? null,
 			refreshAuth,
-			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
+			loadConnectionsAndCatalog: () =>
+				loadModelCatalog(
+					!chatGPTLoaded || kitchen.preferences.provider === 'chatgpt'
+						? refreshConnections()
+						: undefined
+				),
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;
@@ -2069,7 +2101,7 @@
 		accountModels = [];
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(providerId === 'chatgpt' ? refreshConnections() : undefined);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -5986,8 +6018,8 @@
 							ondisconnect={disconnectChatGPT}
 							onrefresh={refreshAISettings}
 							onsignin={openAuthentication}
-							onoverride={() => {
-								void loadModelCatalog();
+							onoverride={(enabled) => {
+								if (enabled) void loadModelCatalog();
 							}}
 						/>
 					</div>
