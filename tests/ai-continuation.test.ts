@@ -1307,15 +1307,26 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 		api.modal = '';
 		const snapshot = JSON.stringify(api.kitchen);
 		api.applyButler([{ type: 'ui', action: 'scan' }], snapshot);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(api.modal, 'pantry');
 		assert.equal(imageInputStub.clickCalls, 2);
 	} finally {
 		harness.dispose();
 	}
 
-	// 5. Text-only model (vision === false) opens Settings instead of file picker and does not trap on closeDialog
+	// 5. Text-only model (vision === false) blocks file picker on the very first uncached openPhotoScan call (#127), warns on omitted models, and does not trap on closeDialog
 	let currentVisionUser: User | null = { ...userA };
+	let hostSummary: {
+		configured: boolean;
+		mode: 'local' | 'unavailable';
+		host?: { model: string } | null;
+		accounts: Array<{ id: string; label: string; connected: boolean; planEnabled: boolean }>;
+	} = {
+		configured: false,
+		mode: 'unavailable',
+		host: null,
+		accounts: []
+	};
 	const visionGuardHarness = createReactivePage({
 		fetchImpl: async (input) => {
 			const url = String(input);
@@ -1333,6 +1344,12 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 			}
 			if (url.endsWith('/api/state')) {
 				return new Response(JSON.stringify({ state: visionGuardHarness?.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(JSON.stringify(hostSummary), {
 					status: 200,
 					headers: { 'content-type': 'application/json' }
 				});
@@ -1373,6 +1390,14 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'o3-mini';
 		api.apiKey = 'sk-ready';
+
+		// First-ever uncached openPhotoScan call awaits ensureModelCatalog and redirects to Settings without clicking file input
+		api.modal = '';
+		await api.openPhotoScan();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(imageInputStub.clickCalls, 0);
+
 		const photo = new File([new Uint8Array([1, 2, 3])], 'shelf.jpg', { type: 'image/jpeg' });
 		api.modal = 'pantry';
 		await api.scanPantryPhoto(photo);
@@ -1388,14 +1413,45 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, photo);
 		assert.equal(api.pendingAIContinuation, null);
+		api.clearStagedScan();
 
-		// Once catalog is loaded with vision: false, openPhotoScan also redirects to Settings without clicking file input
+		// Omitted catalog model (#127) surfaces warning via needAI() while allowing photo selection
+		api.kitchen.preferences.model = 'gpt-4.5-preview-unlisted';
 		api.modal = '';
 		await api.openPhotoScan();
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, 'pantry');
+		assert.equal(imageInputStub.clickCalls, 1);
+		assert.match(api.toastMessage, /not in the loaded catalog/);
+
+		// Host AI (#100) acts as overridable default even without personal API key or with text-only personal model
+		api.apiKey = '';
+		api.kitchen.preferences.model = 'o3-mini';
+		api.kitchen.preferences.usePersonalAI = false;
+		hostSummary = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: [
+				{
+					id: 'host-chatgpt',
+					label: 'Host ChatGPT connection',
+					connected: true,
+					planEnabled: true
+				}
+			]
+		};
+		api.modal = '';
+		await api.openPhotoScan();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(imageInputStub.clickCalls, 2);
+
+		// Enabling usePersonalAI override (#100) enforces personal AI readiness guard
+		api.kitchen.preferences.usePersonalAI = true;
+		api.modal = '';
+		await api.openPhotoScan();
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.resumeDialog, 'pantry');
-		assert.equal(imageInputStub.clickCalls, 0);
+		assert.equal(imageInputStub.clickCalls, 2);
 	} finally {
 		visionGuardHarness.dispose();
 	}

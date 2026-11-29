@@ -2303,7 +2303,7 @@
 
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
-		clearStagedScan();
+		cancelScan(true);
 	}
 	function clearAIConnectionState() {
 		connectionAttempt++;
@@ -3219,13 +3219,15 @@
 	}
 	async function openPhotoScan() {
 		if (scanBusy || scanReading || busy || voiceBusy) return;
-		if (!isAIReady() && !(await needAI())) {
+		if (!(await needAI())) {
 			pendingAIContinuation = null;
-			resumeDialog = 'pantry';
+			if (modal === 'auth' || modal === 'settings') resumeDialog = 'pantry';
 			return;
 		}
 		if (!usingHostAI) {
-			if (connectionModel.selectedModel?.vision === false) {
+			await ensureModelCatalog();
+			if (scanBusy || scanReading || busy || voiceBusy || !isAIReady()) return;
+			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				pendingAIContinuation = null;
 				resumeDialog = 'pantry';
 				void openSettings(true);
@@ -3234,10 +3236,8 @@
 				);
 				return;
 			}
-			if (!connectionModel.catalogLoaded && !catalogLoading && !catalogError) {
-				void loadModelCatalog();
-			}
 		}
+		if (scanBusy || scanReading || busy || voiceBusy || !isAIReady()) return;
 		pendingAIContinuation = null;
 		resumeDialog = '';
 		mobileNav = false;
