@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
-import { buildShoppingList } from '../src/lib/domain.ts';
-import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import { buildShoppingList, formatRecipeQuantity } from '../src/lib/domain.ts';
+import { completeMeal, reconcileShoppingList } from '../src/lib/kitchen-workflows.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -1604,4 +1604,72 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-broth')!.quantity < 15);
 	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-tofu')!.quantity < 5);
 	assert.equal(afterCooking.pantry.find((i) => i.id === 'p-thyme')!.quantity, 2);
+
+	// Preserves #160 culinary shopping units on partial bulk/cross-system pantry and checked offsets.
+	const partialShopping = buildShoppingList(
+		[recipe],
+		[
+			{ id: 'p-tofu-lb', name: 'firm tofu', quantity: 0.5, unit: 'lb', category: 'Protein' },
+			{
+				id: 'p-broth-gal',
+				name: 'vegetable broth',
+				quantity: 0.0546875,
+				unit: 'gal',
+				category: 'Pantry'
+			},
+			{ id: 'p-marinara-1', name: 'marinara', quantity: 1, unit: 'jars', category: 'Pantry' }
+		],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	);
+	const tofuShortage = partialShopping.find((item) => item.name === 'firm tofu');
+	assert.deepEqual(tofuShortage && { unit: tofuShortage.unit, quantity: tofuShortage.quantity }, {
+		unit: 'oz',
+		quantity: 6
+	});
+	const brothShortage = partialShopping.find((item) => item.name === 'vegetable broth');
+	assert.deepEqual(
+		brothShortage && { unit: brothShortage.unit, quantity: brothShortage.quantity },
+		{
+			unit: 'tbsp',
+			quantity: 2
+		}
+	);
+	const marinaraShortage = partialShopping.find((item) => item.name === 'marinara');
+	assert.deepEqual(
+		marinaraShortage && { unit: marinaraShortage.unit, quantity: marinaraShortage.quantity },
+		{ unit: 'jar', quantity: 1 }
+	);
+
+	const crossSystemBroth = buildShoppingList(
+		[recipe],
+		[{ id: 'p-broth-ml', name: 'vegetable broth', quantity: 100, unit: 'ml', category: 'Pantry' }],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	).find((item) => item.name === 'vegetable broth');
+	assert.equal(crossSystemBroth?.unit, 'cup');
+	assert.equal(crossSystemBroth?.quantity, 0.577325);
+	assert.equal(formatRecipeQuantity(crossSystemBroth!.quantity), '0.58');
+
+	const reconciledWithCheckedLb = reconcileShoppingList(
+		[
+			{
+				id: 'checked-tomatoes-lb',
+				name: 'crushed tomatoes',
+				quantity: 1,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-11-23'
+			}
+		],
+		partialShopping,
+		'week:2026-11-23'
+	);
+	const remainingTomatoes = reconciledWithCheckedLb.find(
+		(item) => !item.checked && item.name === 'crushed tomatoes'
+	);
+	assert.deepEqual(
+		remainingTomatoes && { unit: remainingTomatoes.unit, quantity: remainingTomatoes.quantity },
+		{ unit: 'oz', quantity: 12 }
+	);
 });
