@@ -445,7 +445,11 @@ function injectContinuationHook(svelteSource: string): string {
 				getUser: () => user,
 				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					pendingSyncEchoJson = serialized;
+					unmodifiedSyncEchoJson = serialized;
+					kitchen = sanitized;
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -710,13 +714,14 @@ function createReactivePage(options?: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
@@ -789,6 +794,7 @@ function createReactivePage(options?: {
 		RangeError,
 		DOMException,
 		AbortController,
+		AbortSignal,
 		CSS: { escape: (value: string) => value },
 		File,
 		Blob,
@@ -1579,11 +1585,16 @@ test('derived selected tracks synced state across bookmark toggles, editor opens
 test('refreshNutrition safely handles closing or switching recipes, ingredient edits, and household changes mid-flight', async () => {
 	const pendingNutritionResolvers: Array<(nutrition: Recipe['nutrition']) => void> = [];
 	const harness = createReactivePage({
-		fetchImpl: async (input) => {
+		fetchImpl: async (input, init) => {
 			const url = String(input);
 			if (url.endsWith('/api/ai')) {
-				const nutrition = await new Promise<Recipe['nutrition']>((resolve) => {
+				const nutrition = await new Promise<Recipe['nutrition']>((resolve, reject) => {
 					pendingNutritionResolvers.push(resolve);
+					init?.signal?.addEventListener(
+						'abort',
+						() => reject(new DOMException('Aborted', 'AbortError')),
+						{ once: true }
+					);
 				});
 				return new Response(JSON.stringify({ nutrition }), {
 					status: 200,
@@ -1694,6 +1705,17 @@ test('refreshNutrition safely handles closing or switching recipes, ingredient e
 			protein: 45
 		});
 		await fourthRefresh;
+		assert.equal(api.kitchen.recipes[0].nutrition.calories, 400);
+
+		// 5. Pressing Escape while RecipeDetail refreshNutrition is busy cancels the AI request and clears selection.
+		api.openRecipeDetail('recipe-b');
+		const fifthRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.toastMessage, 'Request cancelled.');
+		await fifthRefresh;
 		assert.equal(api.kitchen.recipes[0].nutrition.calories, 400);
 	} finally {
 		harness.dispose();
