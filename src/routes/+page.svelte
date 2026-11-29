@@ -6554,14 +6554,16 @@
 								role="status"
 								in:revealMotion
 							>
-								<div class="staged-scan-preview">
+								<span class="staged-scan-preview">
 									{#if stagedScanPreview}<img
 											src={stagedScanPreview}
 											alt="Attached pantry ingredients"
 										/>{/if}<span
-										>{stagedScanName || stagedScanFile?.name || 'pantry-photo.jpg'}</span
+										>Photo staged: <b
+											>{stagedScanName || stagedScanFile?.name || 'pantry-photo.jpg'}</b
+										></span
 									>
-								</div>
+								</span>
 								<div class="staged-scan-actions">
 									<button
 										class="secondary"
@@ -8267,7 +8269,8 @@
 		align-items: center;
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 12px;
+		gap: 10px;
+		min-width: 0;
 		margin: 12px 0;
 		padding: 10px 12px;
 		background: var(--surface);
@@ -8290,7 +8293,9 @@
 		background: var(--wash);
 		border: 1px solid var(--line);
 	}
-	.staged-scan-preview span {
+	.staged-scan > span,
+	.staged-scan-preview > span,
+	.staged-scan b {
 		min-width: 0;
 		overflow-wrap: anywhere;
 	}
@@ -8299,6 +8304,7 @@
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 8px;
+		min-width: 0;
 	}
 	.scan-error {
 		margin: 8px 0 4px;
