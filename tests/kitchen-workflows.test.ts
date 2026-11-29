@@ -11,6 +11,7 @@ import {
 } from '../src/lib/domain.ts';
 import {
 	addPantryItems,
+	applyRefreshedNutrition,
 	backfillSampleData,
 	clearSampleData,
 	completeMeal,
@@ -40,11 +41,13 @@ import {
 	saveEditedRecipe,
 	shopForScope,
 	snapshotShoppingItem,
+	toggleRecipeBookmark,
 	transferPurchasedItemsToPantry,
 	upsertMeal,
 	upsertRecipe,
 	weekStartForDate
 } from '../src/lib/kitchen-workflows.ts';
+import { buildStructuredRecipeDraft } from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
 import type { AppState, Ingredient, Preferences, Recipe, ShoppingItem } from '../src/lib/types.ts';
 
@@ -1068,6 +1071,164 @@ test('unsaved recipes open for manual editing and save cleanly to the collection
 	assert.equal(savedState.recipes[0].title, 'Herbed mushroom risotto');
 	assert.equal(savedState.recipes[0].nutritionStale, true);
 	assert.equal(recipeForEdit(initial, 'missing'), null);
+});
+
+test('toggleRecipeBookmark updates saved status by ID, clears sampleSaved, and leaves unknown IDs untouched', () => {
+	const starter = recipe({
+		id: 'starter-bowl',
+		saved: true,
+		sampleSaved: true,
+		ingredients: [{ name: 'rice', quantity: 1, unit: 'cup' }]
+	});
+	const neighbor = recipe({ id: 'neighbor-soup', saved: false });
+	const initial = state({ recipes: [starter, neighbor] });
+
+	const unsaved = toggleRecipeBookmark(initial, 'starter-bowl');
+	assert.equal(unsaved.recipes[0].saved, false);
+	assert.equal('sampleSaved' in unsaved.recipes[0], false);
+	assert.equal(unsaved.recipes[1], neighbor);
+	assert.equal(initial.recipes[0].saved, true);
+	assert.equal(initial.recipes[0].sampleSaved, true);
+
+	const resaved = toggleRecipeBookmark(unsaved, 'starter-bowl');
+	assert.equal(resaved.recipes[0].saved, true);
+	assert.equal('sampleSaved' in resaved.recipes[0], false);
+	assert.equal(toggleRecipeBookmark(resaved, 'missing-recipe'), resaved);
+});
+
+test('applyRefreshedNutrition updates only matching target IDs including scraped imports and skips stale snapshots', () => {
+	const scrapedDraft = buildStructuredRecipeDraft(
+		{
+			title: 'Chickpea Skillet',
+			description: 'Crispy spiced chickpeas.',
+			image: '',
+			yield: '4 servings',
+			time: 25,
+			ingredients: ['2 cans chickpeas', '2 tbsp olive oil'],
+			steps: ['Warm olive oil and crisp chickpeas.']
+		},
+		'https://recipes.example.test/chickpea-skillet'
+	);
+	assert.equal(scrapedDraft.recipe.nutritionStale, true);
+
+	const scrapedSaved: Recipe = { ...scrapedDraft.recipe, id: 'scraped-skillet', saved: true };
+	const bystander = recipe({
+		id: 'bystander',
+		servings: 2,
+		ingredients: [{ name: 'oats', quantity: 1, unit: 'cup' }],
+		nutrition: {
+			calories: 310,
+			fat: 6,
+			saturatedFat: 1,
+			sodium: 90,
+			carbs: 54,
+			fiber: 8,
+			sugar: 2,
+			protein: 11
+		},
+		nutritionStale: false
+	});
+	const initial = state({ recipes: [scrapedSaved, bystander] });
+	const snapshot = {
+		servings: scrapedSaved.servings,
+		ingredients: scrapedSaved.ingredients.map((item) => ({ ...item }))
+	};
+	const refreshedNutrition: Recipe['nutrition'] = {
+		calories: 420,
+		fat: 15,
+		saturatedFat: 2,
+		sodium: 380,
+		carbs: 48,
+		fiber: 12,
+		sugar: 6,
+		protein: 28
+	};
+
+	const refreshed = applyRefreshedNutrition(
+		initial,
+		'scraped-skillet',
+		snapshot,
+		refreshedNutrition
+	);
+	assert.deepEqual(refreshed.recipes[0].nutrition, refreshedNutrition);
+	assert.equal(refreshed.recipes[0].nutritionStale, false);
+	assert.equal(refreshed.recipes[1], bystander);
+
+	// Guard against ingredients or servings changing while inference is in flight.
+	const editedMidFlight = saveEditedRecipe(initial, {
+		...scrapedSaved,
+		servings: scrapedSaved.servings + 2
+	});
+	assert.equal(
+		applyRefreshedNutrition(editedMidFlight, 'scraped-skillet', snapshot, refreshedNutrition),
+		editedMidFlight
+	);
+	assert.equal(
+		applyRefreshedNutrition(initial, 'deleted-recipe', snapshot, refreshedNutrition),
+		initial
+	);
+});
+
+test('upsertRecipe clears nutritionStale when non-zero nutrition changes alongside servings or ingredients', () => {
+	const now = new Date('2026-10-22T12:00:00Z');
+	const base = recipe({
+		id: 'protein-pasta',
+		servings: 2,
+		saved: true,
+		provenance: 'manual',
+		nutritionStale: true,
+		ingredients: [{ name: 'lentil pasta', quantity: 200, unit: 'g' }],
+		nutrition: {
+			calories: 360,
+			fat: 4,
+			saturatedFat: 1,
+			sodium: 140,
+			carbs: 56,
+			fiber: 11,
+			sugar: 3,
+			protein: 22
+		}
+	});
+	const initial = state({ recipes: [base] });
+
+	const withManualNutrition = saveEditedRecipe(
+		initial,
+		{
+			...base,
+			servings: 4,
+			ingredients: [
+				{ name: 'lentil pasta', quantity: 400, unit: 'g' },
+				{ name: 'edamame', quantity: 1, unit: 'cup' }
+			],
+			nutrition: {
+				...base.nutrition,
+				calories: 490,
+				protein: 31
+			}
+		},
+		now
+	);
+	assert.equal(withManualNutrition.recipes[0].nutritionStale, false);
+	assert.equal(withManualNutrition.recipes[0].nutrition.protein, 31);
+
+	const clearedToZero = saveEditedRecipe(
+		withManualNutrition,
+		{
+			...withManualNutrition.recipes[0],
+			nutrition: {
+				calories: 0,
+				fat: 0,
+				saturatedFat: 0,
+				sodium: 0,
+				carbs: 0,
+				fiber: 0,
+				sugar: 0,
+				protein: 0
+			}
+		},
+		now
+	);
+	assert.equal(clearedToZero.recipes[0].nutritionStale, true);
 });
 
 test('UI workflows and Basil commands produce identical shopping and kitchen state across recipe and meal lifecycles', () => {

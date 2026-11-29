@@ -393,8 +393,13 @@ function injectContinuationHook(svelteSource: string): string {
 		set importSession(value: any) { importSession = value; },
 		get resumeDialog() { return resumeDialog; },
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
+		get selectedRecipeId() { return selectedRecipeId; },
+		set selectedRecipeId(value: string | null) { selectedRecipeId = value; },
 		get selected() { return selected; },
-		set selected(value: Recipe | null) { selected = value; },
+		set selected(value: Recipe | null) { selectedRecipeId = value?.id ?? null; },
+		get recipes() { return recipes; },
+		get filter() { return filter; },
+		set filter(value: string) { filter = value; },
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(value: number | undefined) { selectedMealServings = value; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -414,7 +419,75 @@ function injectContinuationHook(svelteSource: string): string {
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
 		get toastMessage() { return toast; },
+		get toastUndo() { return toastUndo; },
 		isAIReady,
+		openRecipeDetail,
+		clearSelectedRecipe,
+		saveRecipe,
+		openRecipeEditor,
+		saveEditedRecipe,
+		saveImportedRecipe,
+		shoppingFor,
+		toggleRecipeHidden,
+		rateSelected(n: number | undefined) {
+			if (!selected) return;
+			kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
+			kitchen.recipes = [...kitchen.recipes];
+		},
+		initKitchenSyncForTest(initialUser: User, baseline: AppState, etag = 'etag-1') {
+			user = initialUser;
+			stateEtag = etag;
+			kitchen = sanitizeKitchenState(baseline);
+			kitchenLoaded = true;
+			ready = true;
+			kitchenSync = createKitchenSync({
+				storage: localStorage,
+				getUser: () => user,
+				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+				setState: (state) => {
+					kitchen = sanitizeKitchenState(state);
+				},
+				onStatus: (status) => {
+					syncReady = status.ready;
+					pendingSync = status.pending;
+					sendingSync = status.syncing;
+					conflicts = status.conflicts;
+					reviewedEtag = status.reviewedEtag;
+					syncErrors = status.error;
+				},
+				transport: (owner) => ({
+					identity: { userId: owner.id, householdId: owner.householdId },
+					get: async () => {
+						const response = await fetch('/api/state');
+						const data = await response.json();
+						return {
+							state: data.state || createNewUserState(),
+							etag: response.headers.get('etag') || '',
+							userId: data.userId,
+							householdId: data.householdId
+						};
+					},
+					put: async (state, currentEtag) => {
+						const response = await fetch('/api/state', {
+							method: 'PUT',
+							headers: {
+								'Content-Type': 'application/json',
+								...(currentEtag ? { 'If-Match': currentEtag } : { 'If-None-Match': '*' })
+							},
+							body: JSON.stringify({
+								state,
+								expectedUserId: owner.id,
+								expectedHouseholdId: owner.householdId
+							})
+						});
+						const data = await response.json();
+						return { state: data.state, etag: response.headers.get('etag') || '' };
+					}
+				})
+			});
+			kitchenSync.initialize($state.snapshot(initialUser), sanitizeKitchenState(baseline), etag);
+		},
+		retrySync,
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
@@ -471,7 +544,10 @@ type PageContinuationApi = {
 		assumptions: string[];
 	};
 	resumeDialog: ResumeDialog;
+	selectedRecipeId: string | null;
 	selected: Recipe | null;
+	readonly recipes: Recipe[];
+	filter: string;
 	selectedMealServings: number | undefined;
 	selectedDetailTab: 'recipe' | 'nutrition';
 	editingRecipe: Recipe | null;
@@ -486,7 +562,22 @@ type PageContinuationApi = {
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
 	readonly toastMessage: string;
+	readonly toastUndo: (() => void) | null;
 	isAIReady: () => boolean;
+	openRecipeDetail: (
+		recipeId: string | null | undefined,
+		options?: { servings?: number; tab?: 'recipe' | 'nutrition' }
+	) => void;
+	clearSelectedRecipe: () => void;
+	saveRecipe: (recipe: Recipe) => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe) => void;
+	saveImportedRecipe: (recipe: Recipe) => void;
+	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
+	toggleRecipeHidden: (recipe: Recipe) => void;
+	rateSelected: (n: number | undefined) => void;
+	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
+	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
@@ -706,6 +797,7 @@ function createReactivePage(options?: {
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -714,6 +806,10 @@ function createReactivePage(options?: {
 		localStorage: storage,
 		navigator: { onLine: true },
 		document: {
+			documentElement: {
+				dataset: {},
+				classList: { toggle: () => {} }
+			},
 			getElementById: () => null,
 			querySelector: () => null
 		},
@@ -1335,6 +1431,325 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('derived selected tracks synced state across bookmark toggles, editor opens, ratings, and scraped nutrition refreshes', async () => {
+	let etagCounter = 1;
+	let serverState: AppState = dataMod.createNewUserState();
+	let serverEtag = `etag-${etagCounter}`;
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body ?? '{}')) as { state: AppState };
+				serverState = JSON.parse(JSON.stringify(body.state));
+				serverEtag = `etag-${++etagCounter}`;
+				return new Response(JSON.stringify({ state: JSON.parse(JSON.stringify(serverState)) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(
+					JSON.stringify({
+						state: JSON.parse(JSON.stringify(serverState)),
+						userId: userA.id,
+						householdId: userA.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				return new Response(
+					JSON.stringify({
+						nutrition: {
+							calories: 510,
+							fat: 18,
+							saturatedFat: 3,
+							sodium: 410,
+							carbs: 44,
+							fiber: 9,
+							sugar: 5,
+							protein: 34
+						}
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const baseline = dataMod.createNewUserState();
+		baseline.preferences.provider = 'openai';
+		baseline.preferences.model = 'gpt-4o-mini';
+		serverState = JSON.parse(JSON.stringify(baseline));
+		api.apiKey = 'sk-sync-key';
+		api.initKitchenSyncForTest({ ...userA }, baseline, serverEtag);
+
+		// Import a scraped recipe missing nutrition (nutritionStale: true) after setting a non-default serving override.
+		api.selectedMealServings = 7;
+		const scraped = scraperMod.buildStructuredRecipeDraft(
+			{
+				title: 'White Bean Bake',
+				description: 'Creamy baked beans.',
+				image: '',
+				yield: '4 servings',
+				time: 30,
+				ingredients: ['2 cans cannellini beans', '3 cloves garlic'],
+				steps: ['Bake until bubbling.']
+			},
+			'https://recipes.example.test/white-bean-bake'
+		);
+		api.saveImportedRecipe({ ...scraped.recipe, id: 'white-bean-bake' });
+		assert.equal(api.selectedRecipeId, 'white-bean-bake');
+		assert.equal(api.selected?.nutritionStale, true);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+
+		const preSyncSelectedRef = api.selected!;
+		await new Promise((resolve) => setTimeout(resolve, 550));
+		assert.equal(serverState.recipes.find((r) => r.id === 'white-bean-bake')?.saved, true);
+		const postSyncStored = api.kitchen.recipes.find((r) => r.id === 'white-bean-bake')!;
+		assert.notEqual(postSyncStored, preSyncSelectedRef);
+		assert.equal(api.selected, postSyncStored);
+
+		// Bookmark toggle and rating on synced detail persist in kitchen, editor draft, and SQLite/server state.
+		api.saveRecipe(preSyncSelectedRef);
+		assert.equal(api.selected?.saved, false);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'white-bean-bake')?.saved, false);
+		api.rateSelected(5);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'white-bean-bake')?.rating, 5);
+		assert.equal(api.kitchen.preferences.ratings?.['white-bean-bake'], 5);
+
+		await api.refreshNutrition();
+		assert.equal(api.selected?.nutrition.protein, 34);
+		assert.equal(api.selected?.nutritionStale, false);
+
+		await new Promise((resolve) => setTimeout(resolve, 550));
+		const syncedRecipe = serverState.recipes.find((r) => r.id === 'white-bean-bake');
+		assert.ok(syncedRecipe);
+		assert.equal(syncedRecipe.saved, false);
+		assert.equal(syncedRecipe.rating, 5);
+		assert.equal(syncedRecipe.nutrition.protein, 34);
+		assert.equal(syncedRecipe.nutritionStale, false);
+
+		// Opening editor reads latest unbookmarked + refreshed state and resets detail tab/servings.
+		api.selectedMealServings = 6;
+		api.openRecipeEditor(api.selected!);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.editingRecipe?.saved, false);
+		assert.equal(api.editingRecipe?.nutrition.protein, 34);
+		api.editingRecipe = null;
+
+		// Import undo rollback cleans up selected, selectedMealServings, and selectedDetailTab.
+		api.saveImportedRecipe({ ...scraped.recipe, id: 'rollback-bake' });
+		api.selectedMealServings = 5;
+		api.selectedDetailTab = 'nutrition';
+		assert.equal((api.selected as Recipe | null)?.id, 'rollback-bake');
+		api.toastUndo?.();
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('refreshNutrition safely handles closing or switching recipes, ingredient edits, and household changes mid-flight', async () => {
+	const pendingNutritionResolvers: Array<(nutrition: Recipe['nutrition']) => void> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const nutrition = await new Promise<Recipe['nutrition']>((resolve) => {
+					pendingNutritionResolvers.push(resolve);
+				});
+				return new Response(JSON.stringify({ nutrition }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const recipeA: Recipe = { ...makeRecipe('recipe-a', 'Lentil Stew'), nutritionStale: true };
+		const recipeB: Recipe = { ...makeRecipe('recipe-b', 'Citrus Salad'), nutritionStale: false };
+		api.kitchen.recipes = [recipeA, recipeB];
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-flight-key';
+
+		// 1. Closing RecipeDetail while refreshNutrition awaits AI produces no TypeError toast and updates recipe-a.
+		api.openRecipeDetail('recipe-a');
+		const firstRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.clearSelectedRecipe();
+		assert.equal(api.selected, null);
+		pendingNutritionResolvers.shift()!({
+			calories: 460,
+			fat: 12,
+			saturatedFat: 2,
+			sodium: 340,
+			carbs: 58,
+			fiber: 14,
+			sugar: 6,
+			protein: 27
+		});
+		await firstRefresh;
+		assert.equal(api.toastMessage, 'Nutrition estimate refreshed, per serving.');
+		assert.equal(api.selected, null);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.protein, 27);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, false);
+
+		// 2. Switching to recipe-b mid-flight updates only recipe-a without overwriting recipe-b.
+		api.openRecipeDetail('recipe-a');
+		const secondRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.openRecipeDetail('recipe-b');
+		assert.equal((api.selected as Recipe | null)?.id, 'recipe-b');
+		pendingNutritionResolvers.shift()!({
+			calories: 520,
+			fat: 16,
+			saturatedFat: 3,
+			sodium: 390,
+			carbs: 60,
+			fiber: 15,
+			sugar: 7,
+			protein: 31
+		});
+		await secondRefresh;
+		assert.equal((api.selected as Recipe | null)?.id, 'recipe-b');
+		assert.equal((api.selected as Recipe | null)?.nutrition.protein, 18);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.protein, 31);
+
+		// 3. Editing recipe-a's servings before inference completes skips applying stale nutrition.
+		api.openRecipeDetail('recipe-a');
+		const thirdRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.openRecipeEditor((api.selected as Recipe | null)!);
+		api.saveEditedRecipe({ ...api.editingRecipe!, servings: 8 });
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, true);
+		pendingNutritionResolvers.shift()!({
+			calories: 999,
+			fat: 40,
+			saturatedFat: 10,
+			sodium: 900,
+			carbs: 90,
+			fiber: 5,
+			sugar: 20,
+			protein: 50
+		});
+		await thirdRefresh;
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.calories, 520);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, true);
+
+		// 4. Household switch mid-flight discards stale household response cleanly.
+		api.openRecipeDetail('recipe-b');
+		const fourthRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.user = { ...userB };
+		api.kitchen.recipes = [{ ...makeRecipe('recipe-b', 'Grace Citrus Salad') }];
+		pendingNutritionResolvers.shift()!({
+			calories: 888,
+			fat: 30,
+			saturatedFat: 8,
+			sodium: 700,
+			carbs: 80,
+			fiber: 4,
+			sugar: 15,
+			protein: 45
+		});
+		await fourthRefresh;
+		assert.equal(api.kitchen.recipes[0].nutrition.calories, 400);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('saveEditedRecipe keeps manual non-zero nutrition fresh, skips refresh prompts, and matches High protein filter', () => {
+	const harness = createReactivePage();
+	try {
+		const { api } = harness;
+		const base = makeRecipe('tempeh-bowl', 'Tempeh Grain Bowl');
+		base.nutrition.protein = 18;
+		base.nutritionStale = true;
+		api.kitchen.recipes = [base];
+
+		api.openRecipeDetail('tempeh-bowl', { servings: 6, tab: 'nutrition' });
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		api.openRecipeEditor(api.selected!);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+
+		api.saveEditedRecipe({
+			...api.editingRecipe!,
+			servings: 6,
+			ingredients: [
+				{ name: 'tempeh', quantity: 300, unit: 'g' },
+				{ name: 'quinoa', quantity: 2, unit: 'cup' }
+			],
+			nutrition: {
+				...api.editingRecipe!.nutrition,
+				calories: 540,
+				protein: 32
+			}
+		});
+		assert.equal(api.toastMessage, 'Recipe updated.');
+		assert.equal(api.kitchen.recipes[0].nutritionStale, false);
+		assert.equal(api.kitchen.recipes[0].nutrition.protein, 32);
+
+		api.filter = 'High protein';
+		assert.deepEqual(
+			api.recipes.map((item) => item.id),
+			['tempeh-bowl']
+		);
+
+		// Editing ingredients without updating nutrition marks stale and prompts for refresh.
+		api.openRecipeEditor(api.kitchen.recipes[0]);
+		api.saveEditedRecipe({
+			...api.editingRecipe!,
+			servings: 8
+		});
+		assert.equal(api.toastMessage, 'Recipe updated. Refresh its nutrition estimate.');
+		assert.equal(api.kitchen.recipes[0].nutritionStale, true);
+		assert.deepEqual(api.recipes, []);
 	} finally {
 		harness.dispose();
 	}

@@ -395,15 +395,34 @@ test('weekly shopping enforces a today floor for overdue uncompleted meals in th
 	);
 	assert.equal(result.state.shopping[0].quantity, 6);
 });
-test('recipe edits preserve nutrition staleness and synchronize ratings', () => {
+test('recipe edits preserve nutrition staleness, clear staleness on explicit non-zero nutrition updates, and synchronize ratings', () => {
 	const current = createInitialState();
 	const recipe = structuredClone(current.recipes[0]);
 	recipe.servings += 1;
 	recipe.rating = 4;
 	recipe.nutritionStale = false;
 	const result = applyButlerCommands(current, [{ type: 'recipe.upsert', recipe }]);
-	assert.equal(result.state.recipes.find((item) => item.id === recipe.id)?.nutritionStale, true);
+	const staleUpdated = result.state.recipes.find((item) => item.id === recipe.id);
+	assert.equal(staleUpdated?.nutritionStale, true);
 	assert.equal(result.state.preferences.ratings?.[recipe.id], 4);
+
+	const withExplicitNutrition = structuredClone(staleUpdated!);
+	withExplicitNutrition.servings += 1;
+	withExplicitNutrition.ingredients = [
+		...withExplicitNutrition.ingredients,
+		{ name: 'tofu', quantity: 200, unit: 'g' }
+	];
+	withExplicitNutrition.nutrition = {
+		...withExplicitNutrition.nutrition,
+		calories: withExplicitNutrition.nutrition.calories + 140,
+		protein: Math.max(28, withExplicitNutrition.nutrition.protein + 12)
+	};
+	const explicitResult = applyButlerCommands(result.state, [
+		{ type: 'recipe.upsert', recipe: withExplicitNutrition }
+	]);
+	const freshUpdated = explicitResult.state.recipes.find((item) => item.id === recipe.id);
+	assert.equal(freshUpdated?.nutritionStale, false);
+	assert.equal(freshUpdated?.nutrition.protein, withExplicitNutrition.nutrition.protein);
 });
 test('storage overflow and fractional serving proposals fail atomically', () => {
 	const current = createInitialState();

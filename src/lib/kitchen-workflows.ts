@@ -958,12 +958,10 @@ function cloneRecipe(recipe: Recipe): Recipe {
 	};
 }
 
-/** Return true when servings or ingredient entries changed compared to the previous recipe. */
-export function recipeNeedsNutritionRefresh(
-	previous: Recipe | undefined,
-	updated: Recipe
+function servingsOrIngredientsChanged(
+	previous: Pick<Recipe, 'servings' | 'ingredients'>,
+	updated: Pick<Recipe, 'servings' | 'ingredients'>
 ): boolean {
-	if (!previous) return false;
 	if (previous.servings !== updated.servings) return true;
 	if (previous.ingredients.length !== updated.ingredients.length) return true;
 	return previous.ingredients.some((item, index) => {
@@ -972,10 +970,53 @@ export function recipeNeedsNutritionRefresh(
 	});
 }
 
+/** Return true when servings or ingredient entries changed compared to the previous recipe. */
+export function recipeNeedsNutritionRefresh(
+	previous: Recipe | undefined,
+	updated: Recipe
+): boolean {
+	if (!previous) return false;
+	return servingsOrIngredientsChanged(previous, updated);
+}
+
 /** Clone a saved or unsaved recipe from state for manual editing. */
 export function recipeForEdit(state: AppState, recipeId: string): Recipe | null {
 	const target = state.recipes.find((recipe) => recipe.id === recipeId);
 	return target ? cloneRecipe(target) : null;
+}
+
+/** Toggle a recipe's saved bookmark by ID and promote any sample bookmark to user-owned status. */
+export function toggleRecipeBookmark(state: AppState, recipeId: string): AppState {
+	const target = state.recipes.find((recipe) => recipe.id === recipeId);
+	if (!target) return state;
+	const updated = promoteSampleBookmark({ ...cloneRecipe(target), saved: !target.saved });
+	return {
+		...state,
+		recipes: state.recipes.map((recipe) => (recipe.id === recipeId ? updated : recipe))
+	};
+}
+
+/**
+ * Update a recipe's per-serving nutrition by ID and clear its stale flag when the recipe still
+ * exists and its servings and ingredients match the snapshot used for estimation.
+ */
+export function applyRefreshedNutrition(
+	state: AppState,
+	recipeId: string,
+	snapshot: Pick<Recipe, 'servings' | 'ingredients'>,
+	nutrition: Recipe['nutrition']
+): AppState {
+	const target = state.recipes.find((recipe) => recipe.id === recipeId);
+	if (!target || servingsOrIngredientsChanged(target, snapshot)) return state;
+	const updated: Recipe = {
+		...cloneRecipe(target),
+		nutrition: { ...nutrition },
+		nutritionStale: false
+	};
+	return {
+		...state,
+		recipes: state.recipes.map((recipe) => (recipe.id === recipeId ? updated : recipe))
+	};
 }
 
 const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
@@ -1006,12 +1047,14 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 		previous && NUTRITION_KEYS.some((key) => previous.nutrition[key] !== updated.nutrition[key])
 	);
 	const zeroNutrition = hasZeroNutrition(updated.nutrition);
-	if (nutritionNeedsRefresh) {
-		updated.nutritionStale = true;
-	} else if (updated.provenance === 'manual' && zeroNutrition) {
-		updated.nutritionStale = true;
-	} else if (nutritionChanged && !zeroNutrition) {
+	if (nutritionChanged && !zeroNutrition) {
 		updated.nutritionStale = false;
+	} else if (
+		nutritionNeedsRefresh ||
+		(updated.provenance === 'manual' && zeroNutrition) ||
+		(nutritionChanged && zeroNutrition)
+	) {
+		updated.nutritionStale = true;
 	} else if (previous?.nutritionStale) {
 		updated.nutritionStale = true;
 	}
