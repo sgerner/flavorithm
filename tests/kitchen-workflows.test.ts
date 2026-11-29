@@ -34,6 +34,7 @@ import {
 	reconcileShoppingList,
 	refreshWeekShopping,
 	restockDepletedPantryItems,
+	restoreDeletedMeal,
 	restoreShoppingItem,
 	retireCheckedShoppingItems,
 	revertShoppingItem,
@@ -255,6 +256,146 @@ test('deleting checked week rows refreshes deficits, skips unchecked dismissals,
 		afterUndoChecked.find((item) => item.name === 'carrot'),
 		checkedCarrot
 	);
+});
+
+test('deleteMeal and restoreDeletedMeal preserve cooked history, leftovers, and weekly shopping without re-adding groceries', () => {
+	const now = new Date('2026-10-22T19:00:00.000Z');
+	const weekKey = 'week:2026-10-19';
+	const chili = recipe({
+		id: 'chili',
+		servings: 2,
+		ingredients: [
+			{ name: 'beans', quantity: 2, unit: 'can' },
+			{ name: 'onion', quantity: 2, unit: 'each' }
+		]
+	});
+	const pasta = recipe({
+		id: 'pasta',
+		servings: 2,
+		ingredients: [
+			{ name: 'garlic', quantity: 4, unit: 'clove' },
+			{ name: 'tomato', quantity: 2, unit: 'cup' }
+		]
+	});
+	const cookedChili = {
+		id: 'wed-cooked',
+		date: '2026-10-21',
+		slot: 'Dinner',
+		recipeId: 'chili',
+		servings: 4,
+		completedAt: '2026-10-21T18:30:00.000Z',
+		leftoverServings: 3
+	};
+	const plannedPasta = {
+		id: 'fri-planned',
+		date: '2026-10-23',
+		slot: 'Dinner',
+		recipeId: 'pasta',
+		servings: 2,
+		sample: true
+	};
+	// Suppose the user generated weekly shopping for Friday's pasta and dismissed tomato, leaving only garlic.
+	const garlicOnly = reconcileShoppingList(
+		[],
+		[shopping('req-garlic', 'garlic', 4, 'clove', false)],
+		weekKey
+	);
+	const initial = state({
+		pantry: [pantry('beans', 1, 'can')],
+		recipes: [chili, pasta],
+		meals: [cookedChili, plannedPasta],
+		shopping: garlicOnly
+	});
+
+	// Removing a cooked meal leaves weekly shopping (including dismissed deficits) and pantry untouched.
+	const afterDeleteCooked = deleteMeal(initial, cookedChili.id, now);
+	assert.equal(afterDeleteCooked.meals.length, 1);
+	assert.deepEqual(afterDeleteCooked.shopping, garlicOnly);
+	assert.deepEqual(afterDeleteCooked.pantry, initial.pantry);
+
+	// Undoing cooked meal removal preserves completedAt and leftoverServings without re-adding chili ingredients or regenerating dismissed rows.
+	const afterRestoreCooked = restoreDeletedMeal(afterDeleteCooked, cookedChili, now);
+	assert.equal(afterRestoreCooked.meals.length, 2);
+	const restoredCooked = afterRestoreCooked.meals.find((meal) => meal.id === cookedChili.id);
+	assert.deepEqual(restoredCooked, cookedChili);
+	assert.deepEqual(afterRestoreCooked.shopping, garlicOnly);
+	assert.deepEqual(afterRestoreCooked.pantry, initial.pantry);
+
+	// Duplicate IDs and deleted recipes are safely ignored.
+	assert.equal(restoreDeletedMeal(afterRestoreCooked, cookedChili, now), afterRestoreCooked);
+	const withoutChili = { ...afterDeleteCooked, recipes: [pasta] };
+	assert.equal(restoreDeletedMeal(withoutChili, cookedChili, now), withoutChili);
+	assert.equal(restoreDeletedMeal(withoutChili, cookedChili, now).meals.length, 1);
+
+	// Removing and restoring a planned sample meal refreshes weekly shopping and preserves sample status.
+	const afterDeletePlanned = deleteMeal(initial, plannedPasta.id, now);
+	assert.equal(afterDeletePlanned.shopping.filter((item) => item.sourceKey === weekKey).length, 0);
+	const afterRestorePlanned = restoreDeletedMeal(afterDeletePlanned, plannedPasta, now);
+	const restoredPlanned = afterRestorePlanned.meals.find((meal) => meal.id === plannedPasta.id);
+	assert.deepEqual(restoredPlanned, plannedPasta);
+	assert.equal(afterRestorePlanned.shopping.filter((item) => item.sourceKey === weekKey).length, 2);
+});
+
+test('completeMeal scales stock deduction and leftover bounds to optional cooked servings and validates bounds', () => {
+	const now = new Date('2026-10-22T18:30:00.000Z');
+	const weekKey = 'week:2026-10-19';
+	const soup = recipe({
+		id: 'soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'broth', quantity: 2, unit: 'cup' },
+			{ name: 'carrot', quantity: 2, unit: 'each' }
+		]
+	});
+	const base = state({
+		pantry: [pantry('broth', 5, 'cup'), pantry('carrot', 1, 'each')],
+		recipes: [soup],
+		meals: [{ id: 'thu-soup', date: '2026-10-22', slot: 'Dinner', recipeId: 'soup', servings: 2 }],
+		shopping: [shopping('bought-carrots', 'carrot', 4, 'each', true, weekKey)]
+	});
+
+	// Invalid cooked servings leave state untouched.
+	assert.equal(
+		completeMeal(base, 'thu-soup', { deductPantry: true, leftoverServings: 0, servings: 0 }, now),
+		base
+	);
+	assert.equal(
+		completeMeal(base, 'thu-soup', { deductPantry: true, leftoverServings: 0, servings: 2.5 }, now),
+		base
+	);
+	assert.equal(
+		completeMeal(
+			base,
+			'thu-soup',
+			{ deductPantry: true, leftoverServings: 0, servings: 10_001 },
+			now
+		),
+		base
+	);
+
+	// Cooking 4 servings of a 2-serving recipe (2x scale) consumes 4 cups broth + 1 pantry carrot + 3 checked carrots, and keeps 3 leftovers.
+	const scaled = completeMeal(
+		base,
+		'thu-soup',
+		{ deductPantry: true, leftoverServings: 3, servings: 4 },
+		now
+	);
+	assert.equal(scaled.meals[0].servings, 4);
+	assert.equal(scaled.meals[0].leftoverServings, 3);
+	assert.equal(scaled.meals[0].completedAt, now.toISOString());
+	assert.equal(scaled.pantry.find((item) => item.name === 'broth')?.quantity, 1);
+	assert.equal(scaled.pantry.find((item) => item.name === 'carrot')?.quantity, 0);
+	assert.equal(scaled.shopping.find((item) => item.id === 'bought-carrots')?.quantity, 1);
+
+	// Leftovers above cooked servings are clamped to cooked servings.
+	const clamped = completeMeal(
+		base,
+		'thu-soup',
+		{ deductPantry: false, leftoverServings: 6, servings: 4 },
+		now
+	);
+	assert.equal(clamped.meals[0].servings, 4);
+	assert.equal(clamped.meals[0].leftoverServings, 4);
 });
 
 test('undoing a checked split purchase reconciles -2 week rows and deducts or re-keys recipe collisions', () => {

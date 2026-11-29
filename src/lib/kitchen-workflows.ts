@@ -10,6 +10,7 @@ import {
 	type UnitInfo
 } from './domain.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
+import { validatePlannedServings } from './form-validation.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
@@ -1113,18 +1114,50 @@ export function upsertMeal(
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
 }
 
-/** Remove a planned or completed meal and refresh its weekly shopping scope. */
+/** Remove a planned or completed meal and refresh its weekly shopping scope when planned. */
 export function deleteMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const removed = state.meals.find((meal) => meal.id === mealId);
 	if (!removed) return state;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
+	if (removed.completedAt) return { ...state, meals };
 	const weeksToRefresh = affectedWeekStarts(state.shopping, [removed.date]);
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
 }
 
 /**
- * Mark a planned meal complete and refresh affected weekly shopping scopes. When
+ * Restore a previously removed planned or completed meal when its recipe still exists and its ID
+ * is unused, preserving completion history and leftovers on cooked meals without refreshing weekly
+ * shopping scopes.
+ */
+export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	if (meal.completedAt) {
+		const { sample: _sample, leftoverServings: rawLeftovers, ...baseMeal } = meal;
+		const servingsLimit = Number.isFinite(baseMeal.servings) ? Math.max(0, baseMeal.servings) : 0;
+		const leftoverServings =
+			rawLeftovers === undefined || !Number.isFinite(rawLeftovers)
+				? undefined
+				: roundQuantity(Math.min(servingsLimit, Math.max(0, rawLeftovers)));
+		const restoredMeal: Meal = {
+			...baseMeal,
+			completedAt: meal.completedAt,
+			...(leftoverServings !== undefined ? { leftoverServings } : {})
+		};
+		return { ...state, meals: [...state.meals, restoredMeal] };
+	}
+	return upsertMeal(state, meal, safeNow, { preserveSample: true });
+}
+
+/**
+ * Mark a planned meal complete and refresh affected weekly shopping scopes. Accepts an optional
+ * validated `options.servings` count to scale pantry consumption and leftover bounds. When
  * `options.deductPantry` is opted in (`true`), consumes non-expired pantry stock first
  * (soonest-expiry order) and retires only any uncovered demand in place from the meal's
  * `week:<startDate>` checked rows, refreshing active weekly scopes for updated pantry stock.
@@ -1135,22 +1168,29 @@ export function deleteMeal(state: AppState, mealId: string, now: Date = new Date
 export function completeMeal(
 	state: AppState,
 	mealId: string,
-	options: { deductPantry: boolean; leftoverServings: number },
+	options: { deductPantry: boolean; leftoverServings: number; servings?: number },
 	now: Date = new Date()
 ): AppState {
 	const target = state.meals.find((meal) => meal.id === mealId);
 	if (!target || target.completedAt) return state;
+	if (options.servings !== undefined && validatePlannedServings(options.servings)) return state;
 
+	const cookedServings = options.servings ?? target.servings;
 	const recipe = recipeForMeal(state, target);
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const servingsLimit = Number.isFinite(target.servings) ? Math.max(0, target.servings) : 0;
+	const servingsLimit = Number.isFinite(cookedServings) ? Math.max(0, cookedServings) : 0;
 	const leftoverServings = Number.isFinite(options.leftoverServings)
 		? roundQuantity(Math.min(servingsLimit, Math.max(0, options.leftoverServings)))
 		: 0;
 	const meals = state.meals.map((meal) => {
 		if (meal.id !== mealId) return meal;
 		const { sample: _sample, ...userMeal } = meal;
-		return { ...userMeal, completedAt: safeNow.toISOString(), leftoverServings };
+		return {
+			...userMeal,
+			servings: cookedServings,
+			completedAt: safeNow.toISOString(),
+			leftoverServings
+		};
 	});
 
 	const weekStart = parseCalendarKey(target.date) ? weekStartForDate(target.date) : '';
@@ -1168,7 +1208,7 @@ export function completeMeal(
 	// defined after deducting pantry stock. When deductPantry is false, neither pantry
 	// stock nor checked groceries were consumed by this meal.
 	if (options.deductPantry && recipe) {
-		const consumed = consumePantry(state.pantry, recipe, target.servings, safeNow);
+		const consumed = consumePantry(state.pantry, recipe, cookedServings, safeNow);
 		pantry = consumed.pantry;
 		if (weekSourceKey && consumed.uncoveredByBucket.size > 0) {
 			const weekBudget = new Map(consumed.uncoveredByBucket);

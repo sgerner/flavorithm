@@ -68,8 +68,22 @@ function injectPlannerHook(svelteSource: string): string {
 		get week() { return week; },
 		get weekOffset() { return weekOffset; },
 		set weekOffset(value: number) { weekOffset = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
+		get mealDate() { return mealDate; },
+		set mealDate(value: string) { mealDate = value; },
+		get mealSlot() { return mealSlot; },
+		set mealSlot(value: string) { mealSlot = value; },
+		get plannedServings() { return plannedServings; },
+		set plannedServings(value: number | null) { plannedServings = value; },
+		get cookedServings() { return cookedServings; },
+		set cookedServings(value: number | null) { cookedServings = value; },
 		get deductPantry() { return deductPantry; },
 		set deductPantry(value: boolean) { deductPantry = value; },
+		get leftoverServings() { return leftoverServings; },
+		set leftoverServings(value: number | null) { leftoverServings = value; },
 		get cookedHistoryLimit() { return cookedHistoryLimit; },
 		set cookedHistoryLimit(value: number) { cookedHistoryLimit = value; },
 		get recipesById() { return recipesById; },
@@ -82,8 +96,12 @@ function injectPlannerHook(svelteSource: string): string {
 		formatCompletedDate,
 		openRecipePicker,
 		choosePickedRecipe,
+		planRecipe,
+		addMeal,
+		removePlannedMeal,
 		openCookDialog,
 		markMealCooked,
+		undoToast: () => { toastUndo?.(); },
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
 		editPlannedMeal,
 		saveMealChanges,
@@ -168,7 +186,14 @@ type PlannerHarnessApi = {
 	authMetadataLoaded: boolean;
 	readonly week: Date[];
 	weekOffset: number;
+	modal: string;
+	selected: Recipe | null;
+	mealDate: string;
+	mealSlot: string;
+	plannedServings: number | null;
+	cookedServings: number | null;
 	deductPantry: boolean;
+	leftoverServings: number | null;
 	cookedHistoryLimit: number;
 	readonly recipesById: Map<string, Recipe>;
 	readonly mealsByDateSlot: Map<string, Meal[]>;
@@ -184,8 +209,16 @@ type PlannerHarnessApi = {
 	) => string;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
+	planRecipe: (
+		recipe: Recipe,
+		servings?: number,
+		slotTarget?: { date?: string; slot?: string }
+	) => void;
+	addMeal: (event?: SubmitEvent) => Promise<void>;
+	removePlannedMeal: (meal: Meal) => void;
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	undoToast: () => void;
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
 	saveMealChanges: () => void;
@@ -347,6 +380,7 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -455,6 +489,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
 		clearTimeout,
@@ -921,33 +956,75 @@ test('editing a planned meal updates mealsByDateSlot reactively', () => {
 	}
 });
 
-test('choosing a recipe for a planner slot keeps valid servings above 24', () => {
+test('both planner scheduling entry points route through modal === plan, preserve active weekOffset and servings above 24, and support Undo', async () => {
 	const harness = createReactivePlanner();
 	try {
 		const { api } = harness;
 		const recipe = makeRecipe('r-large-pot', 'Large Pot Pasta');
 		recipe.servings = 250;
-		const scheduledDate = '2026-11-23';
+		api.page = 'planner';
 		api.kitchen = { ...dataMod.createNewUserState(), recipes: [recipe], meals: [] };
 
+		// 1. Slot '+' entry point opens recipe picker, then transitions to modal === 'plan' for confirmation.
+		const scheduledDate = api.dateKey(api.week[1]);
 		api.openRecipePicker({ date: scheduledDate, slot: 'Lunch' });
+		assert.equal(api.modal, 'pickRecipe');
 		api.choosePickedRecipe(recipe);
 
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.mealDate, scheduledDate);
+		assert.equal(api.mealSlot, 'Lunch');
+		assert.equal(api.plannedServings, 250);
+
+		await api.addMeal();
+		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.meals.length, 1);
 		assert.equal(api.kitchen.meals[0].date, scheduledDate);
 		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
 		assert.equal(api.kitchen.meals[0].recipeId, recipe.id);
 		assert.equal(api.kitchen.meals[0].servings, 250);
+		assert.match(api.toast, /scheduled/i);
+
+		// Undo removes the newly scheduled meal and clears its generated weekly shopping items.
+		api.undoToast();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// 2. Header 'Plan a meal' while viewing next week (weekOffset === 1) defaults #plan-date to dateKey(week[0]) without resetting weekOffset.
+		api.weekOffset = 1;
+		const nextWeekMonday = api.dateKey(api.week[0]);
+		api.openRecipePicker();
+		assert.equal(api.weekOffset, 1);
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.mealDate, nextWeekMonday);
+		assert.equal(api.mealSlot, 'Dinner');
+
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.weekOffset, 1);
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.mealDate, nextWeekMonday);
+		assert.equal(api.mealSlot, 'Dinner');
+		assert.equal(api.plannedServings, 250);
+
+		api.plannedServings = 6;
+		await api.addMeal();
+		assert.equal(api.weekOffset, 1);
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0].date, nextWeekMonday);
+		assert.equal(api.kitchen.meals[0].slot, 'Dinner');
+		assert.equal(api.kitchen.meals[0].servings, 6);
 	} finally {
 		harness.dispose();
 	}
 });
 
-test('marking a meal cooked keeps pantry deduction opt-in', async () => {
+test('marking a meal cooked enables pantry deduction by default, scales servings and leftover caps, and guards Undo with snapshots', async () => {
 	const harness = createReactivePlanner();
 	try {
 		const { api } = harness;
 		const recipe = makeRecipe('r-cook', 'Weeknight Pasta');
+		recipe.servings = 2;
 		recipe.ingredients = [
 			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
 			{ name: 'garlic', quantity: 2, unit: 'clove' }
@@ -957,14 +1034,14 @@ test('marking a meal cooked keeps pantry deduction opt-in', async () => {
 			date: '2026-11-23',
 			slot: 'Dinner',
 			recipeId: recipe.id,
-			servings: recipe.servings
+			servings: 2
 		};
 		const secondMeal: Meal = {
 			id: 'meal-cook-2',
 			date: '2026-11-24',
 			slot: 'Dinner',
 			recipeId: recipe.id,
-			servings: recipe.servings
+			servings: 2
 		};
 		api.kitchen = {
 			...dataMod.createNewUserState(),
@@ -975,7 +1052,7 @@ test('marking a meal cooked keeps pantry deduction opt-in', async () => {
 				{
 					id: 'checked-garlic',
 					name: 'garlic',
-					quantity: 2,
+					quantity: 4,
 					unit: 'clove',
 					checked: true,
 					sourceKey: 'week:2026-11-23'
@@ -983,32 +1060,159 @@ test('marking a meal cooked keeps pantry deduction opt-in', async () => {
 			]
 		};
 
+		// Deduction defaults to true on open, and users can still opt out for takeout/external meals.
 		api.openCookDialog(firstMeal);
-		assert.equal(api.deductPantry, false);
+		assert.equal(api.deductPantry, true);
+		assert.equal(api.cookedServings, 2);
 
+		api.deductPantry = false;
 		await api.markMealCooked();
 		assert.ok(api.kitchen.meals.find((item) => item.id === firstMeal.id)?.completedAt);
 		assert.equal(api.kitchen.pantry[0].quantity, 4);
-		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 2);
-		assert.equal(api.deductPantry, false);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 4);
 
+		// Reopening cook dialog resets deductPantry back to true and validates cookedServings / leftoverServings bounds.
 		api.openCookDialog(secondMeal);
-		assert.equal(api.deductPantry, false);
-		api.deductPantry = true;
 		assert.equal(api.deductPantry, true);
+		assert.equal(api.cookedServings, 2);
 
-		api.openCookDialog(secondMeal);
-		assert.equal(api.deductPantry, false);
-
-		api.deductPantry = true;
+		api.cookedServings = 0;
 		await api.markMealCooked();
-		assert.ok(api.kitchen.meals.find((item) => item.id === secondMeal.id)?.completedAt);
-		assert.equal(api.kitchen.pantry[0].quantity, 3);
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(
+			api.kitchen.meals.find((item) => item.id === secondMeal.id)?.completedAt,
+			undefined
+		);
+
+		api.cookedServings = 4;
+		api.leftoverServings = 5;
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(
+			api.kitchen.meals.find((item) => item.id === secondMeal.id)?.completedAt,
+			undefined
+		);
+
+		// Cooking 4 servings of the 2-serving recipe (2x) with 3 leftovers deducts 2 tbsp oil and retires 4 cloves garlic.
+		api.leftoverServings = 3;
+		await api.markMealCooked();
+		const completedSecond = api.kitchen.meals.find((item) => item.id === secondMeal.id);
+		assert.ok(completedSecond?.completedAt);
+		assert.equal(completedSecond?.servings, 4);
+		assert.equal(completedSecond?.leftoverServings, 3);
+		assert.equal(api.kitchen.pantry[0].quantity, 2);
 		assert.equal(
 			api.kitchen.shopping.some((item) => item.id === 'checked-garlic'),
 			false
 		);
-		assert.equal(api.deductPantry, false);
+
+		// Snapshot-guarded Undo reverses completion, pantry deduction, retired shopping, and opened recipe sheet.
+		api.undoToast();
+		const revertedSecond = api.kitchen.meals.find((item) => item.id === secondMeal.id);
+		assert.equal(revertedSecond?.completedAt, undefined);
+		assert.equal(revertedSecond?.servings, 2);
+		assert.equal(revertedSecond?.leftoverServings, undefined);
+		assert.equal(api.kitchen.pantry[0].quantity, 4);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 4);
+		assert.equal(api.selected, null);
+
+		// If the kitchen changes after completion, Undo refuses to overwrite intervening edits.
+		api.openCookDialog(secondMeal);
+		await api.markMealCooked();
+		api.kitchen.pantry[0].quantity = 1;
+		api.undoToast();
+		assert.ok(api.kitchen.meals.find((item) => item.id === secondMeal.id)?.completedAt);
+		assert.equal(api.kitchen.pantry[0].quantity, 1);
+		assert.match(api.toast, /kitchen changed again/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('removing cooked vs planned meals distinguishes labels and toasts and restores cooked meals without altering weekly shopping', () => {
+	const { html } = renderPlannerHtml((planner) => {
+		const monday = planner.dateKey(planner.week[0]);
+		const recipe = makeRecipe('r-chili', 'Smoky Bean Chili');
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: [
+				{
+					id: 'm-planned',
+					date: monday,
+					slot: 'Lunch',
+					recipeId: recipe.id,
+					servings: 2
+				},
+				{
+					id: 'm-cooked',
+					date: monday,
+					slot: 'Dinner',
+					recipeId: recipe.id,
+					servings: 4,
+					completedAt: '2026-11-23T18:30:00.000Z',
+					leftoverServings: 2
+				}
+			]
+		};
+	});
+	assert.match(html, /aria-label="Remove planned meal"/);
+	assert.match(html, /aria-label="Remove cooked meal"/);
+
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const monday = api.dateKey(api.week[0]);
+		const chili = makeRecipe('r-chili', 'Smoky Bean Chili');
+		chili.ingredients = [{ name: 'black beans', quantity: 2, unit: 'can' }];
+		const salad = makeRecipe('r-salad', 'Citrus Salad');
+		salad.ingredients = [{ name: 'orange', quantity: 2, unit: 'each' }];
+		const cookedMeal: Meal = {
+			id: 'cooked-1',
+			date: monday,
+			slot: 'Dinner',
+			recipeId: chili.id,
+			servings: 4,
+			completedAt: '2026-11-23T18:30:00.000Z',
+			leftoverServings: 3
+		};
+		const plannedMeal: Meal = {
+			id: 'planned-1',
+			date: monday,
+			slot: 'Lunch',
+			recipeId: salad.id,
+			servings: 2
+		};
+		const weekKey = `week:${monday}`;
+		api.page = 'planner';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [chili, salad],
+			meals: [cookedMeal, plannedMeal],
+			shopping: [
+				{
+					id: 'week-orange',
+					name: 'orange',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					sourceKey: weekKey
+				}
+			]
+		};
+
+		assert.equal(api.completedMeals.length, 1);
+		api.removePlannedMeal(cookedMeal);
+		assert.equal(api.toast, 'Cooked meal removed.');
+		assert.equal(api.completedMeals.length, 0);
+		assert.equal(api.kitchen.shopping.length, 1);
+
+		api.undoToast();
+		assert.equal(api.completedMeals.length, 1);
+		assert.equal(api.completedMeals[0].completedAt, '2026-11-23T18:30:00.000Z');
+		assert.equal(api.completedMeals[0].leftoverServings, 3);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0].name, 'orange');
 	} finally {
 		harness.dispose();
 	}

@@ -947,6 +947,8 @@ const pageHookCode = `
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get cookingMealId() { return cookingMealId; },
 		set cookingMealId(value: string) { cookingMealId = value; },
+		get cookedServings() { return cookedServings; },
+		set cookedServings(value: number | null) { cookedServings = value; },
 		get leftoverServings() { return leftoverServings; },
 		set leftoverServings(value: number | null) { leftoverServings = value; },
 		get capabilities() { return capabilities; },
@@ -998,6 +1000,7 @@ type PageFormApi = {
 	mealDate: string;
 	plannedServings: number | null;
 	cookingMealId: string;
+	cookedServings: number | null;
 	leftoverServings: number | null;
 	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	dialogFormEl: HTMLFormElement;
@@ -1091,14 +1094,33 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	const cookInvalidHtml = renderPageModal((api) => {
 		const meal = api.kitchen.meals[0];
 		api.cookingMealId = meal.id;
-		api.leftoverServings = meal.servings + 2;
+		api.cookedServings = 4;
+		api.leftoverServings = 5;
 		api.modal = 'cookMeal';
 		api.formSubmitted = true;
 	});
 	const cookTags = assertValidRenderedAccessibility(cookInvalidHtml, '+page cookMeal invalid');
+	assert.equal(getTagById(cookTags, 'cook-servings')?.attrs['aria-invalid'], 'false');
 	assert.equal(
 		getTagById(cookTags, 'cook-leftovers')?.attrs['aria-describedby'],
 		'cook-leftovers-help cook-leftovers-error'
+	);
+
+	const cookServingsInvalidHtml = renderPageModal((api) => {
+		const meal = api.kitchen.meals[0];
+		api.cookingMealId = meal.id;
+		api.cookedServings = 0;
+		api.leftoverServings = 3;
+		api.modal = 'cookMeal';
+		api.formSubmitted = true;
+	});
+	const cookServingsTags = assertValidRenderedAccessibility(
+		cookServingsInvalidHtml,
+		'+page cookMeal servings invalid'
+	);
+	assert.equal(
+		getTagById(cookServingsTags, 'cook-servings')?.attrs['aria-describedby'],
+		'cook-servings-help cook-servings-error'
 	);
 
 	const householdHtml = renderPageModal((api) => {

@@ -876,6 +876,34 @@ test('meal.upsert strips completedAt and leftoverServings on uncompleted meals a
 	]).state;
 	assert.equal(clamped.meals.find((meal) => meal.id === plannedId)?.leftoverServings, 3);
 	assert.equal(clamped.meals.find((meal) => meal.id === plannedId)?.completedAt, completedAt);
+
+	// Deleting a cooked meal leaves existing weekly shopping untouched, and re-upserting it cannot forge completion
+	const afterDeleteCooked = applyButlerCommands(clamped, [
+		{ type: 'meal.delete', id: plannedId }
+	]).state;
+	assert.equal(
+		afterDeleteCooked.meals.some((meal) => meal.id === plannedId),
+		false
+	);
+	assert.deepEqual(afterDeleteCooked.shopping, clamped.shopping);
+	const reupsertedAfterDelete = applyButlerCommands(afterDeleteCooked, [
+		{
+			type: 'meal.upsert',
+			meal: {
+				...preservedMeal,
+				completedAt,
+				leftoverServings: 2
+			}
+		}
+	]).state;
+	assert.equal(
+		reupsertedAfterDelete.meals.find((meal) => meal.id === plannedId)?.completedAt,
+		undefined
+	);
+	assert.equal(
+		reupsertedAfterDelete.meals.find((meal) => meal.id === plannedId)?.leftoverServings,
+		undefined
+	);
 });
 
 test('applyButlerCommands rejects duplicate pantry reductions alongside meal.complete with deductPantry true', () => {
