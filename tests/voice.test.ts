@@ -1525,10 +1525,27 @@ const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 type VoicePageHarnessApi = {
 	user: User | null;
 	modal: string;
+	page: string;
+	resumeDialog: string;
+	pendingAIContinuation: unknown;
 	voiceProvider: VoiceProvider;
 	voiceModel: string;
 	voiceApiKey: string;
+	voiceTarget: string;
+	voiceError: string;
+	voiceRetained: boolean;
+	importReviewingDraft: boolean;
 	readonly localVoiceAvailable: boolean;
+	readonly toastText: string;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	retryVoiceTranscription: () => Promise<void>;
+	openVoiceSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openButlerControl: (target: string) => void;
+	closeDialog: () => void;
+	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
 };
 
 function injectVoicePageHook(svelteSource: string): string {
@@ -1542,13 +1559,41 @@ function injectVoicePageHook(svelteSource: string): string {
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get page() { return page; },
+		set page(value: string) { page = value as typeof page; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
 		get voiceProvider() { return voiceProvider; },
 		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
 		get voiceModel() { return voiceModel; },
 		set voiceModel(value: string) { voiceModel = value; },
 		get voiceApiKey() { return voiceApiKey; },
 		set voiceApiKey(value: string) { voiceApiKey = value; },
-		get localVoiceAvailable() { return localVoiceAvailable; }
+		get voiceTarget() { return voiceTarget; },
+		set voiceTarget(value: string) { voiceTarget = value as typeof voiceTarget; },
+		get voiceError() { return voiceError; },
+		set voiceError(value: string) { voiceError = value; },
+		get voiceRetained() { return voiceRetained; },
+		set voiceRetained(value: boolean) { voiceRetained = value; },
+		get importReviewingDraft() { return importSession.reviewingDraft; },
+		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; },
+		get toastText() { return toast; },
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		retryVoiceTranscription,
+		openVoiceSettings,
+		openSettings,
+		openButlerControl,
+		closeDialog,
+		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
+			voiceCapture = capture as VoiceCapture;
+			voiceTarget = target;
+			voiceRetained = true;
+		}
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -1580,6 +1625,7 @@ function createVoicePageHarness(options: {
 	fetchImpl: typeof fetch;
 	includeAbortController?: boolean;
 	initialStorage?: Record<string, string>;
+	VoiceCaptureImpl?: unknown;
 }) {
 	const noopComponent = () => {};
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
@@ -1615,7 +1661,10 @@ function createVoicePageHarness(options: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-capture.ts': {
+			...voiceCaptureMod,
+			VoiceCapture: options.VoiceCaptureImpl ?? class {}
+		},
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -1661,6 +1710,7 @@ function createVoicePageHarness(options: {
 		TypeError,
 		RangeError,
 		DOMException,
+		HTMLElement: class {},
 		AbortSignal,
 		...(options.includeAbortController !== false ? { AbortController } : {}),
 		CSS: { escape: (value: string) => value },
@@ -1849,5 +1899,200 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 		assert.equal(noAbortHarness.api.localVoiceAvailable, true);
 	} finally {
 		noAbortHarness.dispose();
+	}
+});
+
+test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, and dialog/auth/AI guards', async () => {
+	const startedProviders: string[] = [];
+	const retriedProviders: string[] = [];
+	let cancelledCount = 0;
+
+	class StubVoiceCapture {
+		hasRetainedAudio = false;
+		async start(opts: { provider: string }) {
+			startedProviders.push(opts.provider);
+		}
+		async retry(opts: { provider: string }) {
+			retriedProviders.push(opts.provider);
+		}
+		cancel() {
+			cancelledCount++;
+		}
+		discard() {}
+	}
+
+	let authUser: User | null = null;
+	const harness = createVoicePageHarness({
+		VoiceCaptureImpl: StubVoiceCapture,
+		fetchImpl: async (input) => {
+			if (String(input) === '/api/auth') {
+				return Response.json({
+					user: authUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+
+		// 1. Signed-out recipe dictation redirects to auth with resumeDialog='import', clears
+		// pendingAIContinuation, and leaves #117's reviewed recipe draft untouched.
+		svelteClient.flush(() => {
+			authUser = null;
+			api.user = null;
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.importReviewingDraft = true;
+			api.pendingAIContinuation = { kind: 'butler' };
+			api.dictateRecipe();
+		});
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importReviewingDraft, true);
+		assert.equal(api.toastText, 'Sign in to use voice transcription.');
+
+		// Closing auth restores 'import', and closing 'import' clears resumeDialog.
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, 'import');
+		assert.equal(api.resumeDialog, '');
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, '');
+
+		// 2. Signed-in shopping dictation without API key redirects to voice settings with
+		// resumeDialog='' so closing Settings returns directly to the Shopping page (#117).
+		authUser = {
+			id: 'user-guards',
+			householdId: 'hh-guards',
+			name: 'Chef',
+			email: 'chef@example.com',
+			emailVerified: true
+		};
+		svelteClient.flush(() => {
+			api.user = authUser;
+		});
+		svelteClient.flush(() => {
+			api.page = 'shopping';
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = '';
+			api.pendingAIContinuation = { kind: 'butler' };
+			api.dictateShopping();
+		});
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.toastText, 'Add a voice API key in Voice input settings.');
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'shopping');
+
+		// 3. Ready recipe dictation opens 'import' and flips reviewingDraft=false so recording starts
+		// on the source form (#117), and closing 'import' cancels the active voice session.
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = 'gsk_ready';
+			api.importReviewingDraft = true;
+			api.dictateRecipe();
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importReviewingDraft, false);
+		assert.deepEqual(startedProviders, ['groq']);
+
+		const settleAsync = async () => {
+			for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
+			svelteClient.flush();
+		};
+
+		// 4. openButlerControl('settings' / 'voice-settings') preserves voice dialogs in resumeDialog,
+		// while plain openSettings() from non-voice modals clears resumeDialog & pendingAIContinuation.
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.openButlerControl('voice-settings');
+		});
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		await settleAsync();
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, 'pantry');
+
+		svelteClient.flush(() => {
+			api.modal = 'plan';
+			api.resumeDialog = 'pantry';
+			api.pendingAIContinuation = { kind: 'butler' };
+		});
+		await api.openSettings();
+		svelteClient.flush();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// 5. openVoiceSettings falls back to voiceTarget for 'pantry'/'import' and '' for 'shopping'.
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceTarget = 'import';
+			api.openVoiceSettings();
+		});
+		assert.equal(api.resumeDialog, 'import');
+		await settleAsync();
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceTarget = 'shopping';
+			api.openVoiceSettings();
+		});
+		assert.equal(api.resumeDialog, '');
+		await settleAsync();
+
+		// 6. retryVoiceTranscription routes auth/settings redirects through redirectVoicePlan, surfaces
+		// the 142-char browser retry error, and retries cloud transcription when ready.
+		const retained = new StubVoiceCapture();
+		retained.hasRetainedAudio = true;
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.voiceProvider = 'browser';
+			api.seedRetainedVoiceCapture(retained, 'pantry');
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.equal(api.voiceError.length, 142);
+		assert.equal(api.voiceRetained, true);
+
+		svelteClient.flush(() => {
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = '';
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+
+		svelteClient.flush(() => {
+			api.closeDialog();
+			api.voiceApiKey = 'gsk_ready';
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.deepEqual(retriedProviders, ['groq']);
+
+		const beforeCancel = cancelledCount;
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.seedRetainedVoiceCapture(retained, 'pantry');
+			api.closeDialog();
+		});
+		assert.equal(cancelledCount, beforeCancel + 1);
+		assert.equal(api.voiceTarget, '');
+		await settleAsync();
+	} finally {
+		harness.dispose();
 	}
 });
