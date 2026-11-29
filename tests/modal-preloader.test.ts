@@ -279,13 +279,29 @@ test('focusTrap preserves trigger focus and body overflow across synchronous fal
 		}
 	};
 	const docElement = {};
+	const doc: any = {
+		get activeElement() {
+			return activeElement;
+		},
+		body,
+		documentElement: docElement
+	};
 	const makeNode = (name: string, controls: any[] = []) => {
 		const listeners = new Map<string, (e: any) => void>();
 		const node: any = {
 			name,
+			tagName: 'BUTTON',
 			isConnected: true,
+			hidden: false,
+			inert: false,
 			offsetParent: {},
+			parentElement: null,
+			children: controls,
+			ownerDocument: doc,
 			preventScrollCalls: 0,
+			hasAttribute: () => false,
+			removeAttribute: () => {},
+			contains: (other: any) => other === node || controls.includes(other),
 			closest: () => null,
 			querySelectorAll: () => controls,
 			addEventListener: (type: string, fn: (e: any) => void) => listeners.set(type, fn),
@@ -305,13 +321,7 @@ test('focusTrap preserves trigger focus and body overflow across synchronous fal
 	const detailDialog = makeNode('detailDialog', [detailClose]);
 
 	Object.defineProperty(globalThis, 'document', {
-		value: {
-			get activeElement() {
-				return activeElement;
-			},
-			body,
-			documentElement: docElement
-		},
+		value: doc,
 		configurable: true
 	});
 	t.after(() => {
