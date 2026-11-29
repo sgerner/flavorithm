@@ -265,6 +265,8 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 				assert.match(system, /always set deductPantry explicitly/);
 				assert.match(system, /Never pair meal\.complete \(with deductPantry set to true\)/);
 				assert.match(system, /leftoverServings/);
+				assert.match(system, /whole-number integer servings/);
+				assert.match(system, /preferences\.update ratings/);
 				assert.match(system, /"required":\["type","id","deductPantry"\]/);
 			}
 		)
@@ -280,6 +282,42 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 	assert.deepEqual(missingDeductFlag, {
 		reply: 'Missing deduction flag.',
 		commands: [],
+		droppedCommands: 1
+	});
+
+	const droppedRecipeWithRatings = await runAIRequest(
+		request,
+		provider({
+			reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: {
+						id: 'insecure-stew',
+						title: 'Stew',
+						image: 'http://example.com/stew.jpg',
+						servings: 4
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						diet: 'mediterranean',
+						ratings: { 'insecure-stew': 5 }
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						ratings: { 'insecure-stew': 4 }
+					}
+				}
+			]
+		})
+	);
+	assert.deepEqual(droppedRecipeWithRatings, {
+		reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+		commands: [{ type: 'preferences.update', preferences: { diet: 'mediterranean' } }],
 		droppedCommands: 1
 	});
 });

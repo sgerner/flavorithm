@@ -751,3 +751,227 @@ test('multi-card Basil proposals and Undo stay active across /api/state sync whi
 	assert.equal(messages.length, 0);
 	assert.equal(recipeDrafts.length, 0);
 });
+
+test('meal.complete explicit deductPantry (true and false) preserves canonical snapshots across /api/state sync and cleanly reverts on Undo', async () => {
+	const account = await backend.registerUser(
+		'basil-meal-complete-chef',
+		'basil-meal-complete-chef@example.com',
+		'correct horse battery'
+	);
+	const activeUser = account.user;
+	let kitchen = sanitizeKitchenState(createInitialState());
+	const targetRecipe = kitchen.recipes.find((recipe) => recipe.id === 'tomato-butter-beans')!;
+	kitchen = sanitizeKitchenState({
+		...kitchen,
+		meals: [
+			{
+				id: 'friday-dinner',
+				date: '2026-10-23',
+				slot: 'Dinner',
+				recipeId: targetRecipe.id,
+				servings: 2
+			},
+			{
+				id: 'saturday-lunch',
+				date: '2026-10-24',
+				slot: 'Lunch',
+				recipeId: targetRecipe.id,
+				servings: 2
+			}
+		],
+		shopping: [
+			{
+				id: 'checked-beans',
+				name: 'cannellini beans',
+				quantity: 2,
+				unit: 'cans',
+				checked: true,
+				sourceKey: 'week:2026-10-19'
+			}
+		]
+	});
+	backend.saveState(activeUser, backend.validateAppState(kitchen)!, {
+		ifMatch: backend.getStateEtag(activeUser),
+		ifNoneMatch: null
+	});
+	let etag = backend.getStateEtag(activeUser);
+	const toastBox: { undo: (() => void) | null } = { undo: null };
+
+	const kitchenSync = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => activeUser,
+		getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+		setState: (next) => {
+			kitchen = sanitizeKitchenState(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: backend.getState(owner) ?? createNewUserState(),
+				etag: backend.getStateEtag(owner),
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, ifMatch) => {
+				const validated = backend.validateAppState(state);
+				assert.ok(validated, 'synced meal.complete state must pass validateAppState');
+				const saved = backend.saveState(owner, validated, {
+					ifMatch: ifMatch || null,
+					ifNoneMatch: ifMatch ? null : '*'
+				});
+				etag = backend.getStateEtag(owner);
+				return { state: saved, etag };
+			}
+		})
+	});
+	kitchenSync.initialize(activeUser, kitchen, etag);
+
+	const fixedNow = new Date('2026-10-23T19:00:00Z');
+	const applyButler = (commands: unknown[], expectedSnapshot: string, onUndo?: () => void) => {
+		if (snapshotButlerKitchen(kitchen) !== expectedSnapshot) {
+			throw new Error(
+				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
+			);
+		}
+		const previousKitchen = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
+		const result = applyButlerCommands(structuredClone(previousKitchen), commands, fixedNow);
+		kitchen = sanitizeKitchenState(result.state);
+		const appliedSnapshot = snapshotButlerKitchen(kitchen);
+		toastBox.undo = () => {
+			toastBox.undo = null;
+			if (snapshotButlerKitchen(kitchen) === appliedSnapshot) {
+				kitchen = previousKitchen;
+				onUndo?.();
+			}
+		};
+		return appliedSnapshot;
+	};
+
+	let draft = '';
+	let messages: ButlerChatMessage[] = [];
+	let recipeDrafts: Recipe[] = [];
+	let busy = false;
+	let applying = '';
+	let error = '';
+	let failedPrompt = '';
+	let nextCommands: unknown[] = [];
+
+	const chat = createButlerChat({
+		getKitchen: () => kitchen,
+		getOwner: () => `${activeUser.id}:${activeUser.householdId}`,
+		isWorking: () => busy || !!applying,
+		getDraft: () => draft,
+		setDraft: (value) => {
+			draft = value;
+		},
+		getMessages: () => messages,
+		setMessages: (value) => {
+			messages = value;
+		},
+		getRecipeDrafts: () => recipeDrafts,
+		setRecipeDrafts: (value) => {
+			recipeDrafts = value;
+		},
+		setBusy: (value) => {
+			busy = value;
+		},
+		setApplying: (value) => {
+			applying = value;
+		},
+		setError: (value) => {
+			error = value;
+		},
+		getFailedPrompt: () => failedPrompt,
+		setFailedPrompt: (value) => {
+			failedPrompt = value;
+		},
+		apply: applyButler,
+		request: async () => ({
+			reply: 'Ready to record your meal and update your rating.',
+			commands: nextCommands
+		})
+	});
+
+	// 1. deductPantry: false leaves pantry and weekly checked rows untouched across sync and cleanly undoes
+	const baselineSnapshot = snapshotButlerKitchen(kitchen);
+	const baselinePantry = structuredClone(kitchen.pantry);
+	nextCommands = [
+		{ type: 'meal.complete', id: 'friday-dinner', deductPantry: false, leftoverServings: 0 },
+		{ type: 'preferences.update', preferences: { ratings: { [targetRecipe.id]: 4 } } }
+	];
+	await chat.send('We ordered takeout instead of cooking Friday dinner');
+	const skipDeductMsg = messages.at(-1)!;
+	assert.equal(skipDeductMsg.actions?.length, 2);
+
+	await chat.applyAction(skipDeductMsg, skipDeductMsg.actions![0]!);
+	assert.equal(error, '');
+	assert.equal(skipDeductMsg.actions![0]!.status, 'applied');
+	assert.deepEqual(kitchen.pantry, baselinePantry);
+	assert.equal(
+		kitchen.shopping.find((item) => item.id === 'checked-beans')?.quantity,
+		2,
+		'weekly checked row stays intact when deductPantry is false'
+	);
+
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	assert.equal(skipDeductMsg.snapshot, snapshotButlerKitchen(kitchen));
+	assert.equal(skipDeductMsg.actions![1]!.status, 'pending');
+
+	assert.ok(toastBox.undo);
+	toastBox.undo();
+	assert.equal(snapshotButlerKitchen(kitchen), baselineSnapshot);
+	assert.equal(skipDeductMsg.actions![0]!.status, 'pending');
+	assert.equal(skipDeductMsg.snapshot, baselineSnapshot);
+	assert.doesNotMatch(formatButlerMessage(skipDeductMsg), /\[User applied:/);
+
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+
+	// 2. deductPantry: true deducts pantry, retires uncovered weekly checked rows, refreshes week shopping, survives sync, and cleanly undoes
+	const preDeductSpinach =
+		kitchen.pantry.find((item) => item.id === 'pantry-spinach')?.quantity ?? 0;
+	assert.ok(preDeductSpinach > 0);
+	nextCommands = [
+		{ type: 'meal.complete', id: 'friday-dinner', deductPantry: true, leftoverServings: 1 },
+		{ type: 'preferences.update', preferences: { ratings: { [targetRecipe.id]: 5 } } }
+	];
+	await chat.send('We cooked Friday dinner from pantry stock with 1 leftover');
+	const deductMsg = messages.at(-1)!;
+	assert.equal(deductMsg.actions?.length, 2);
+
+	await chat.applyAction(deductMsg, deductMsg.actions![0]!);
+	assert.equal(error, '');
+	assert.equal(deductMsg.actions![0]!.status, 'applied');
+	assert.equal(
+		kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.completedAt,
+		fixedNow.toISOString()
+	);
+	assert.equal(kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.leftoverServings, 1);
+	assert.ok(
+		(kitchen.pantry.find((item) => item.id === 'pantry-spinach')?.quantity ?? 0) < preDeductSpinach
+	);
+
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	assert.equal(deductMsg.snapshot, snapshotButlerKitchen(kitchen));
+	assert.equal(deductMsg.actions![1]!.status, 'pending');
+
+	// Undo after /api/state sync restores uncompleted meal, pantry stock, and checked shopping rows, while keeping sibling Card 2 actionable
+	assert.ok(toastBox.undo);
+	toastBox.undo();
+	assert.equal(snapshotButlerKitchen(kitchen), baselineSnapshot);
+	assert.equal(kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.completedAt, undefined);
+	assert.deepEqual(kitchen.pantry, baselinePantry);
+	assert.equal(kitchen.shopping.find((item) => item.id === 'checked-beans')?.quantity, 2);
+	assert.equal(deductMsg.actions![0]!.status, 'pending');
+	assert.equal(deductMsg.snapshot, baselineSnapshot);
+	assert.doesNotMatch(formatButlerMessage(deductMsg), /\[User applied:/);
+
+	// Sibling Card 2 remains enabled and applies cleanly on the restored baseline snapshot
+	await chat.applyAction(deductMsg, deductMsg.actions![1]!);
+	assert.equal(error, '');
+	assert.equal(deductMsg.actions![1]!.status, 'applied');
+	assert.equal(kitchen.recipes.find((r) => r.id === targetRecipe.id)?.rating, 5);
+});

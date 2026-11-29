@@ -1246,19 +1246,34 @@ function isolateButlerChatResult(value: unknown) {
 	for (const id of validPantryIds) droppedPantryIds.delete(id);
 	for (const id of validShoppingIds) droppedShoppingIds.delete(id);
 
-	const afterRecipeFilter = parsedCommands.filter((command) => {
+	const afterRecipeFilter = parsedCommands.flatMap((command): ButlerCommand[] => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
 			validMealIds.delete(command.meal.id);
 			droppedMealIds.add(command.meal.id);
-			return false;
+			return [];
 		}
 		if (
 			(command.type === 'recipe.open' || command.type === 'recipe.delete') &&
 			droppedRecipeIds.has(command.id)
 		) {
-			return false;
+			return [];
 		}
-		return true;
+		if (command.type === 'preferences.update' && command.preferences.ratings) {
+			const entries = Object.entries(command.preferences.ratings).filter(
+				([recipeId]) => !droppedRecipeIds.has(recipeId)
+			);
+			if (entries.length !== Object.keys(command.preferences.ratings).length) {
+				const { ratings: _ratings, ...otherPreferences } = command.preferences;
+				const nextPreferences =
+					entries.length > 0
+						? { ...otherPreferences, ratings: Object.fromEntries(entries) }
+						: otherPreferences;
+				return Object.keys(nextPreferences).length > 0
+					? [{ type: 'preferences.update', preferences: nextPreferences }]
+					: [];
+			}
+		}
+		return [command];
 	});
 	for (const command of afterRecipeFilter) {
 		if (command.type === 'meal.upsert') droppedMealIds.delete(command.meal.id);

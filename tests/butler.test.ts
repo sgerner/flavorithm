@@ -1491,4 +1491,54 @@ test('preferences.update writes and clears recipes[].rating while preserving sib
 	]).state;
 	assert.equal(batchRated.recipes.find((r) => r.id === 'new-braise')?.rating, 5);
 	assert.equal(batchRated.preferences.ratings?.['new-braise'], 5);
+
+	// Positive rating targeting a nonexistent recipe ID is rejected rather than leaving an orphan key
+	assert.throws(
+		() =>
+			applyButlerCommands(afterClear, [
+				{ type: 'preferences.update', preferences: { ratings: { 'missing-recipe': 5 } } }
+			]),
+		/no longer exists/
+	);
+});
+
+test('meal.complete with deductPantry true refreshes newly scheduled weeks regardless of command order', () => {
+	const base = createInitialState();
+	const now = new Date('2026-10-23T18:00:00Z');
+	base.meals = [
+		{
+			id: 'tonight-beans',
+			date: '2026-10-23',
+			slot: 'Dinner',
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	];
+	base.shopping = [];
+
+	const nextWeekMeal = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'monday-beans',
+			date: '2026-10-26',
+			slot: 'Dinner' as const,
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	};
+	const completeTonight = {
+		type: 'meal.complete' as const,
+		id: 'tonight-beans',
+		deductPantry: true,
+		leftoverServings: 0
+	};
+
+	const upsertThenComplete = applyButlerCommands(base, [nextWeekMeal, completeTonight], now).state;
+	const completeThenUpsert = applyButlerCommands(base, [completeTonight, nextWeekMeal], now).state;
+	assert.deepEqual(upsertThenComplete.shopping, completeThenUpsert.shopping);
+	assert.ok(
+		upsertThenComplete.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-26' && item.name === 'baby spinach'
+		)
+	);
 });

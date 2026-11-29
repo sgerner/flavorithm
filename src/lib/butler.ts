@@ -305,6 +305,7 @@ export function applyButlerCommands(
 	const deductedIngredientNames = new Set<string>();
 	const deductedPantryIds = new Set<string>();
 	const batchRatings = new Map<string, number | undefined>();
+	const deletedRecipeIds = new Set<string>();
 
 	const recordShoppingScopes = (nextState: AppState) => {
 		for (const week of activeWeeklyScopes(nextState.shopping)) touchedWeeks.add(week);
@@ -327,6 +328,7 @@ export function applyButlerCommands(
 					}
 				}
 				touchedRecipes.add(command.recipe.id);
+				deletedRecipeIds.delete(command.recipe.id);
 				state = upsertRecipe(state, command.recipe, safeNow);
 				if (command.recipe.rating === undefined && batchRatings.has(command.recipe.id)) {
 					const pendingRating = batchRatings.get(command.recipe.id);
@@ -358,6 +360,7 @@ export function applyButlerCommands(
 				}
 				touchedRecipes.delete(command.id);
 				activeRecipeScopes.delete(command.id);
+				deletedRecipeIds.add(command.id);
 				state = deleteRecipe(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -443,6 +446,7 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
+					for (const week of touchedWeeks) state = refreshWeekShopping(state, week, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
@@ -505,6 +509,11 @@ export function applyButlerCommands(
 			case 'ui':
 				effects.push(command);
 				break;
+		}
+	}
+	for (const [recipeId, score] of batchRatings) {
+		if (score !== undefined && !deletedRecipeIds.has(recipeId)) {
+			requireId(state.recipes, recipeId);
 		}
 	}
 	if (deductedIngredientNames.size > 0) {

@@ -3028,7 +3028,34 @@
 		if (selected) {
 			selected = kitchen.recipes.find((entry) => entry.id === selected!.id) ?? null;
 		}
-		pruneEditingShoppingState();
+		if (pantryDraft) {
+			const prevPantryItem = previousKitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			const nextPantryItem = kitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			if (!nextPantryItem || JSON.stringify(prevPantryItem) !== JSON.stringify(nextPantryItem)) {
+				pantryDraft = null;
+			}
+		}
+		if (editingShoppingId) {
+			const prevShoppingItem = previousKitchen.shopping.find(
+				(entry) => entry.id === editingShoppingId
+			);
+			const nextShoppingItem = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (
+				!nextShoppingItem ||
+				JSON.stringify(prevShoppingItem) !== JSON.stringify(nextShoppingItem)
+			) {
+				clearEditingShoppingState();
+			}
+		} else {
+			pruneEditingShoppingState();
+		}
+		if (
+			modal === 'cookMeal' &&
+			!kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+		) {
+			resetMealDialogState();
+			modal = '';
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -3058,11 +3085,19 @@
 		const appliedSnapshot = snapshotButlerKitchen(kitchen);
 		notify('Basil’s changes applied.', () => {
 			if (snapshotButlerKitchen(kitchen) === appliedSnapshot) {
+				pantryDraft = null;
+				clearEditingShoppingState();
 				kitchen = previousKitchen;
 				if (selected) {
 					selected = kitchen.recipes.find((entry) => entry.id === selected!.id) ?? null;
 				}
-				pruneEditingShoppingState();
+				if (
+					modal === 'cookMeal' &&
+					!kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+				) {
+					resetMealDialogState();
+					modal = '';
+				}
 				onUndo?.();
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
