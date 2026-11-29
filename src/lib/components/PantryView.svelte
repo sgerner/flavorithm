@@ -284,7 +284,7 @@
 					pressed={pantryFilter === option.id}
 					onclick={() => (pantryFilter = option.id)}
 					><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-						class="expiry-count"
+						class="filter-count"
 						>{option.count}<span class="visually-hidden"
 							>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 						></span
@@ -357,7 +357,7 @@
 							<div class="pantry-edit-header">
 								<span class="pantry-ingredient">
 									<span class="ingredient-symbol" aria-hidden="true"
-										>{ingredientEmoji(pantryDraft.name || item.name)}</span
+										>{ingredientEmoji((pantryDraft?.name ?? '') || item.name)}</span
 									><span class="ingredient-title-line"
 										><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
 											>Ingredient name for <span id={`pantry-item-${itemDomId}`}>{item.name}</span
@@ -367,7 +367,12 @@
 											class="pantry-name-input"
 											type="text"
 											maxlength="200"
-											bind:value={pantryDraft.name}
+											bind:value={
+												() => pantryDraft?.name ?? '',
+												(value) => {
+													if (pantryDraft) pantryDraft.name = value;
+												}
+											}
 											onkeydown={handlePantryInputKeydown}
 										/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 									>
@@ -402,7 +407,12 @@
 										min="0"
 										max="1000000"
 										step="any"
-										bind:value={pantryDraft.quantity}
+										bind:value={
+											() => pantryDraft?.quantity ?? null,
+											(value) => {
+												if (pantryDraft) pantryDraft.quantity = value;
+											}
+										}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -414,7 +424,12 @@
 										id={`pantry-unit-${itemDomId}`}
 										type="text"
 										maxlength="40"
-										bind:value={pantryDraft.unit}
+										bind:value={
+											() => pantryDraft?.unit ?? '',
+											(value) => {
+												if (pantryDraft) pantryDraft.unit = value;
+											}
+										}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -427,7 +442,12 @@
 										type="text"
 										maxlength="100"
 										list="pantry-category-suggestions"
-										bind:value={pantryDraft.category}
+										bind:value={
+											() => pantryDraft?.category ?? '',
+											(value) => {
+												if (pantryDraft) pantryDraft.category = value;
+											}
+										}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -439,7 +459,12 @@
 									><input
 										id={`pantry-expiry-${itemDomId}`}
 										type="date"
-										bind:value={pantryDraft.expires}
+										bind:value={
+											() => pantryDraft?.expires ?? '',
+											(value) => {
+												if (pantryDraft) pantryDraft.expires = value;
+											}
+										}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -588,35 +613,11 @@
 		min-width: 44px;
 		min-height: 44px;
 	}
-	.pantry-categories .category-count,
-	.expiry-filters .expiry-count {
+	.pantry-categories .category-count {
 		min-width: 22px;
 		padding: 2px 5px;
 		background: color-mix(in srgb, currentColor 12%, transparent);
 		text-align: center;
-	}
-	.expiry-filters {
-		display: flex;
-		gap: 8px;
-		flex-wrap: wrap;
-		margin: 0;
-	}
-	.expiry-filters :global(button) {
-		min-height: 44px;
-		display: inline-flex;
-		align-items: center;
-		gap: 9px;
-		padding: 8px 12px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 14px;
-	}
-	.expiry-filters :global(button.active) {
-		padding: 7px 11px;
-		background: var(--chip-active-bg);
-		color: var(--ink);
-		border: 2px solid var(--chip-active-border);
-		font-weight: 700;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -822,20 +823,6 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
-		.expiry-filters {
-			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
-			width: 100%;
-		}
-		.expiry-filters :global(button) {
-			justify-content: center;
-			gap: 5px;
-			padding-inline: 6px;
-			font-size: 12px;
-		}
-		.expiry-filters :global(button.active) {
-			padding-inline: 5px;
-		}
 		.ingredient-meta {
 			flex-direction: row;
 			flex-wrap: wrap;
@@ -926,14 +913,6 @@
 			min-height: 44px;
 			padding: 8px;
 			font-size: 16px;
-		}
-	}
-	@media (forced-colors: active) {
-		.expiry-filters :global(button.active) {
-			background: Highlight;
-			color: HighlightText;
-			border: 1px solid Highlight;
-			forced-color-adjust: none;
 		}
 	}
 </style>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createInitialState } from '../src/lib/data.ts';
@@ -11,12 +11,31 @@ import { createInitialState } from '../src/lib/data.ts';
  * @returns {string}
  */
 function resolveChromeBinary() {
+	/** @type {string[]} */
+	const playwrightBins = [];
+	const pwRoot = join(homedir(), '.cache', 'ms-playwright');
+	if (existsSync(pwRoot)) {
+		for (const entry of readdirSync(pwRoot).sort().reverse()) {
+			if (entry.startsWith('chromium_headless_shell-')) {
+				playwrightBins.push(
+					join(pwRoot, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+					join(pwRoot, entry, 'chrome-linux', 'headless_shell')
+				);
+			} else if (entry.startsWith('chromium-')) {
+				playwrightBins.push(
+					join(pwRoot, entry, 'chrome-linux64', 'chrome'),
+					join(pwRoot, entry, 'chrome-linux', 'chrome')
+				);
+			}
+		}
+	}
 	const candidates = [
 		process.env.CHROME_BIN?.trim(),
-		'/usr/bin/google-chrome',
-		'/usr/bin/google-chrome-stable',
+		...playwrightBins,
 		'/usr/bin/chromium',
 		'/usr/bin/chromium-browser',
+		'/usr/bin/google-chrome',
+		'/usr/bin/google-chrome-stable',
 		'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 	].filter(/** @param {string | undefined} v @returns {v is string} */ (v) => Boolean(v));
 	for (const candidate of candidates) {
@@ -62,6 +81,12 @@ class CdpSession {
 				}
 			}
 		});
+		ws.addEventListener('close', () => {
+			for (const [, waiter] of this.pending) {
+				waiter.reject(new Error('CDP WebSocket closed'));
+			}
+			this.pending.clear();
+		});
 	}
 
 	/**
@@ -95,28 +120,92 @@ class CdpSession {
 	/**
 	 * @param {string} method
 	 * @param {Record<string, unknown>} [params]
+	 * @param {number} [timeoutMs]
 	 * @returns {Promise<any>}
 	 */
-	send(method, params = {}) {
+	send(method, params = {}, timeoutMs = 15000) {
 		const id = this.nextId++;
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+			const timer = setTimeout(() => {
+				if (this.pending.delete(id)) {
+					reject(new Error(`CDP ${method} timed out`));
+				}
+			}, timeoutMs);
+			timer.unref?.();
+			this.pending.set(id, {
+				resolve: (value) => {
+					clearTimeout(timer);
+					resolve(value);
+				},
+				reject: (err) => {
+					clearTimeout(timer);
+					reject(err);
+				}
+			});
 			this.ws.send(JSON.stringify({ id, method, params }));
 		});
+	}
+
+	/**
+	 * Navigate to a URL and wait for its specific loaderId 'load' lifecycle event.
+	 * @param {string} url
+	 */
+	async navigate(url) {
+		/** @type {Set<string>} */
+		const seenLoaders = new Set();
+		/** @type {string | null} */
+		let expectedLoader = null;
+		/** @type {() => void} */
+		let finish = () => {};
+		const loaded = new Promise((resolve) => {
+			/** @param {any} params */
+			const onLifecycle = (params) => {
+				if (params?.name !== 'load' || typeof params?.loaderId !== 'string') return;
+				seenLoaders.add(params.loaderId);
+				if (expectedLoader && params.loaderId === expectedLoader) {
+					cleanup();
+				}
+			};
+			const timer = setTimeout(() => cleanup(), 10000);
+			timer.unref?.();
+			const cleanup = () => {
+				clearTimeout(timer);
+				this.listeners.get('Page.lifecycleEvent')?.delete(onLifecycle);
+				resolve(undefined);
+			};
+			finish = cleanup;
+			this.on('Page.lifecycleEvent', onLifecycle);
+		});
+		const nav = await this.send('Page.navigate', { url });
+		if (nav?.errorText) {
+			finish();
+			throw new Error(`Page.navigate(${url}) failed: ${nav.errorText}`);
+		}
+		if (!nav?.loaderId || seenLoaders.has(nav.loaderId)) {
+			finish();
+		} else {
+			expectedLoader = nav.loaderId;
+		}
+		await loaded;
 	}
 
 	/**
 	 * Evaluate an expression in the page context and return its JSON-serializable value.
 	 * @template T
 	 * @param {string} expression
+	 * @param {number} [timeoutMs]
 	 * @returns {Promise<T>}
 	 */
-	async eval(expression) {
-		const res = await this.send('Runtime.evaluate', {
-			expression,
-			awaitPromise: true,
-			returnByValue: true
-		});
+	async eval(expression, timeoutMs = 10000) {
+		const res = await this.send(
+			'Runtime.evaluate',
+			{
+				expression,
+				awaitPromise: true,
+				returnByValue: true
+			},
+			timeoutMs
+		);
 		if (res.exceptionDetails) {
 			const detail =
 				res.exceptionDetails.exception?.description ||
@@ -135,20 +224,29 @@ class CdpSession {
 	 * @param {number} [timeoutMs]
 	 * @returns {Promise<T>}
 	 */
-	async waitFor(expression, label, timeoutMs = 8000) {
+	async waitFor(expression, label, timeoutMs = 10000) {
 		const deadline = Date.now() + timeoutMs;
 		let lastError = '';
 		while (Date.now() < deadline) {
 			try {
-				const value = await this.eval(expression);
+				const value = await this.eval(expression, 1500);
 				if (value) return /** @type {T} */ (value);
 			} catch (err) {
 				lastError = err instanceof Error ? err.message : String(err);
 			}
 			await pause(40);
 		}
+		let detail = '';
+		try {
+			detail = JSON.stringify(
+				await this.eval(
+					`({ path: window.location.pathname, hydrated: window.__stateHydratedCount, avatar: Boolean(document.querySelector('.top-avatar[aria-label="Open household and account"]')), butler: Boolean(document.querySelector('.butler-launcher')) })`,
+					1000
+				)
+			);
+		} catch {}
 		throw new Error(
-			`Timed out waiting for ${label}${lastError ? ` (last error: ${lastError})` : ''}`
+			`Timed out waiting for ${label}${lastError ? ` (last error: ${lastError})` : ''}${detail ? ` ${detail}` : ''}`
 		);
 	}
 
@@ -223,11 +321,41 @@ if (server) {
 	server.stderr.on('data', (chunk) => (serverOutput += chunk));
 }
 
-const profileDir = mkdtempSync(join(tmpdir(), 'flavorithm-chrome-'));
-/** @type {ReturnType<typeof spawn> | null} */
+/** @type {string[]} */
+const profileDirs = [];
+/** @type {import('node:child_process').ChildProcess | null} */
 let chrome = null;
 /** @type {CdpSession | null} */
 let cdp = null;
+
+/**
+ * Terminate a detached Chrome process group cleanly.
+ * @param {import('node:child_process').ChildProcess | null} proc
+ */
+async function killChromeProc(proc) {
+	if (!proc) return;
+	if (proc.pid) {
+		try {
+			process.kill(-proc.pid, 'SIGTERM');
+		} catch {}
+	}
+	if (proc.exitCode === null) {
+		try {
+			proc.kill('SIGTERM');
+		} catch {}
+		await pause(120);
+	}
+	if (proc.pid) {
+		try {
+			process.kill(-proc.pid, 'SIGKILL');
+		} catch {}
+	}
+	if (proc.exitCode === null) {
+		try {
+			proc.kill('SIGKILL');
+		} catch {}
+	}
+}
 
 try {
 	for (let i = 0; i < 150; i++) {
@@ -242,185 +370,261 @@ try {
 		await pause(100);
 	}
 
+	const testPassword = 'DisposableBrowserPass123!';
+	/**
+	 * @param {string} suffix
+	 */
+	const registerTestAccount = async (suffix) => {
+		const email = `browser-tester-${suffix}@example.test`;
+		const res = await fetch(`${baseUrl}/api/auth`, {
+			method: 'POST',
+			headers: { Origin: origin, 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				action: 'register',
+				name: `Tester ${suffix.toUpperCase()}`,
+				email,
+				password: testPassword
+			})
+		});
+		assert.equal(res.status, 201, `Expected registration for ${email} to succeed`);
+		const cookie = res.headers.get('set-cookie')?.split(';')[0] ?? '';
+		assert.ok(cookie.includes('='), 'Expected session cookie from /api/auth');
+		await res.arrayBuffer();
+		return { email, cookie };
+	};
+	const accounts = [await registerTestAccount('a'), await registerTestAccount('b')];
+	let resetStep = 0;
+
+	/** @type {string[]} */
+	const pageExceptions = [];
 	const chromeBin = resolveChromeBinary();
-	chrome = spawn(
-		chromeBin,
-		[
-			'--headless=new',
-			'--no-sandbox',
-			'--disable-gpu',
-			'--disable-dev-shm-usage',
-			'--no-first-run',
-			'--no-default-browser-check',
-			'--window-size=1280,900',
-			`--user-data-dir=${profileDir}`,
-			'--remote-debugging-port=0',
-			'about:blank'
-		],
-		{ stdio: ['ignore', 'pipe', 'pipe'] }
-	);
-
-	let chromeStderr = '';
-	const browserWsUrl = await new Promise((resolve, reject) => {
-		const timer = setTimeout(
-			() => reject(new Error(`Timed out waiting for Chrome DevTools endpoint: ${chromeStderr}`)),
-			10000
-		);
-		chrome?.stderr?.on('data', (chunk) => {
-			chromeStderr += String(chunk);
-			const match = chromeStderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-			if (match) {
-				clearTimeout(timer);
-				resolve(match[1]);
-			}
-		});
-		chrome?.once('exit', (code) => {
-			clearTimeout(timer);
-			reject(new Error(`Chrome exited prematurely (${code}): ${chromeStderr}`));
-		});
-	});
-
-	const debugHttpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/, 'http:');
-	const targetsRes = await fetch(`${debugHttpOrigin}/json/list`);
-	/** @type {Array<{ type: string, webSocketDebuggerUrl?: string }>} */
-	const targets = await targetsRes.json();
-	const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-	assert.ok(pageTarget?.webSocketDebuggerUrl, 'Expected an inspectable page target from Chrome');
-
-	cdp = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
-	await cdp.send('Page.enable');
-	await cdp.send('Network.enable');
-	await cdp.send('Runtime.enable');
-	await cdp.send('DOM.enable');
-	await cdp.send('Fetch.enable', {
-		patterns: [
-			{ urlPattern: '*/api/connections/chatgpt*', requestStage: 'Request' },
-			{ urlPattern: '*/api/ai*', requestStage: 'Request' }
-		]
-	});
-
-	let stateResponses = 0;
-	cdp.on('Network.responseReceived', (params) => {
-		const url = String(params.response?.url ?? '');
-		if (url.endsWith('/api/state') && params.response?.status === 200) {
-			stateResponses += 1;
-		}
-	});
-
-	/** @type {Array<Record<string, any>>} */
-	const capturedAiPayloads = [];
-	cdp.on('Fetch.requestPaused', (params) => {
-		const url = String(params.request?.url ?? '');
-		if (url.includes('/api/connections/chatgpt')) {
-			const body = Buffer.from(
-				JSON.stringify({
-					configured: true,
-					mode: 'local',
-					host: { model: 'gpt-5-codex' },
-					accounts: []
-				})
-			).toString('base64');
-			void cdp?.send('Fetch.fulfillRequest', {
-				requestId: params.requestId,
-				responseCode: 200,
-				responseHeaders: [{ name: 'content-type', value: 'application/json' }],
-				body
-			});
-			return;
-		}
-		if (url.includes('/api/ai')) {
-			const rawBody = String(params.request?.postData ?? '{}');
-			const parsed = JSON.parse(rawBody);
-			capturedAiPayloads.push(parsed);
-			const responsePayload =
-				parsed.action === 'chat'
-					? { reply: 'Mock Basil acknowledged.', proposals: [] }
-					: { recipes: [] };
-			void cdp?.send('Fetch.fulfillRequest', {
-				requestId: params.requestId,
-				responseCode: 200,
-				responseHeaders: [{ name: 'content-type', value: 'application/json' }],
-				body: Buffer.from(JSON.stringify(responsePayload)).toString('base64')
-			});
-			return;
-		}
-		void cdp?.send('Fetch.continueRequest', { requestId: params.requestId });
-	});
-
-	// Register a disposable account from Node and attach its session cookie to Chrome
-	const registerRes = await fetch(`${baseUrl}/api/auth`, {
-		method: 'POST',
-		headers: {
-			Origin: origin,
-			'Content-Type': 'application/json'
-		},
-		body: JSON.stringify({
-			action: 'register',
-			name: 'Browser Tester',
-			email: 'browser-tester@example.test',
-			password: 'DisposableBrowserPass123!'
-		})
-	});
-	assert.equal(registerRes.status, 201, 'Expected test user registration to succeed');
-	const rawCookie = registerRes.headers.get('set-cookie')?.split(';')[0] ?? '';
-	const eqIdx = rawCookie.indexOf('=');
-	assert.ok(eqIdx > 0, 'Expected session cookie from /api/auth');
-	const cookieName = rawCookie.slice(0, eqIdx);
-	const cookieValue = rawCookie.slice(eqIdx + 1);
-	await cdp.send('Network.setCookie', {
-		name: cookieName,
-		value: cookieValue,
-		url: baseUrl,
-		httpOnly: true,
-		path: '/'
-	});
+	const headlessFlag = chromeBin.includes('headless') ? '--headless' : '--headless=new';
 
 	/**
-	 * Unload any active page, write fresh state via /api/state from Node, clear origin localStorage,
-	 * and navigate Chrome to a freshly hydrated signed-in session.
+	 * Spawn a clean Chrome instance and boot the SvelteKit SPA shell once.
+	 * @returns {Promise<{ session: CdpSession, proc: import('node:child_process').ChildProcess }>}
+	 */
+	const bootBrowserSession = async () => {
+		cdp?.close();
+		await killChromeProc(chrome);
+		const dir = mkdtempSync(join(tmpdir(), 'flavorithm-chrome-'));
+		profileDirs.push(dir);
+		let chromeStderr = '';
+		const proc = spawn(
+			chromeBin,
+			[
+				headlessFlag,
+				'--no-sandbox',
+				'--disable-gpu',
+				'--disable-features=BackForwardCache,PaintHolding,Translate',
+				'--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost',
+				'--no-first-run',
+				'--no-default-browser-check',
+				'--window-size=1280,900',
+				`--user-data-dir=${dir}`,
+				'--remote-debugging-port=0',
+				'about:blank'
+			],
+			{
+				detached: true,
+				env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:' },
+				stdio: ['ignore', 'ignore', 'pipe']
+			}
+		);
+		chrome = proc;
+
+		const browserWsUrl = await new Promise((resolve, reject) => {
+			const timer = setTimeout(
+				() => reject(new Error(`Timed out waiting for Chrome DevTools endpoint: ${chromeStderr}`)),
+				10000
+			);
+			proc.stderr?.on('data', (chunk) => {
+				chromeStderr += String(chunk);
+				const match = chromeStderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+				if (match) {
+					clearTimeout(timer);
+					resolve(match[1]);
+				}
+			});
+			proc.once('exit', (code) => {
+				clearTimeout(timer);
+				reject(new Error(`Chrome exited prematurely (${code}): ${chromeStderr}`));
+			});
+		});
+
+		const debugHttpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/, 'http:');
+		const targetsRes = await fetch(`${debugHttpOrigin}/json/list`);
+		/** @type {Array<{ type: string, webSocketDebuggerUrl?: string }>} */
+		const targets = await targetsRes.json();
+		const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+		assert.ok(pageTarget?.webSocketDebuggerUrl, 'Expected an inspectable page target from Chrome');
+
+		const session = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
+		await session.send('Page.enable');
+		await session.send('Page.setLifecycleEventsEnabled', { enabled: true });
+		await session.send('Runtime.enable');
+		await session.send('Page.addScriptToEvaluateOnNewDocument', {
+			source: `(() => {
+				window.__stateHydratedCount = 0;
+				window.__suppressStateWrites = false;
+				window.__capturedAiPayloads = [];
+				if ('serviceWorker' in navigator) {
+					Object.defineProperty(navigator.serviceWorker, 'register', {
+						value: () => new Promise(() => {})
+					});
+				}
+				const origFetch = window.fetch.bind(window);
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (url.includes('/api/connections/chatgpt')) {
+						return new Response(
+							JSON.stringify({
+								configured: true,
+								mode: 'local',
+								host: { model: 'gpt-5-codex' },
+								accounts: []
+							}),
+							{ status: 200, headers: { 'Content-Type': 'application/json' } }
+						);
+					}
+					if (url.includes('/api/models')) {
+						return new Response(JSON.stringify({ providers: [] }), {
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						});
+					}
+					if (url.includes('/api/ai')) {
+						const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+						const parsed = JSON.parse(rawBody);
+						window.__capturedAiPayloads.push(parsed);
+						const responsePayload =
+							parsed.action === 'chat'
+								? { reply: 'Mock Basil acknowledged.', proposals: [] }
+								: { recipes: [] };
+						return new Response(JSON.stringify(responsePayload), {
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						});
+					}
+					const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+					if (window.__suppressStateWrites && method === 'PUT' && url.includes('/api/state')) {
+						const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+						return new Response(
+							JSON.stringify({ state: parsedBody.state ?? {} }),
+							{ status: 200, headers: { 'Content-Type': 'application/json', ETag: '"suppressed"' } }
+						);
+					}
+					const res = await origFetch(input, init);
+					if (method === 'GET' && new URL(url, window.location.origin).pathname === '/api/state' && res.status === 200) {
+						window.__stateHydratedCount = (window.__stateHydratedCount || 0) + 1;
+					}
+					return res;
+				};
+			})();`
+		});
+		await session.send('Network.enable');
+		await session.send('Network.setCacheDisabled', { cacheDisabled: true });
+		await session.send('Network.setBypassServiceWorker', { bypass: true });
+		session.on('Runtime.exceptionThrown', (p) => {
+			const desc =
+				`${p.exceptionDetails?.text} ${p.exceptionDetails?.exception?.description ?? ''}`.trim();
+			pageExceptions.push(desc);
+		});
+
+		try {
+			await session.navigate(baseUrl);
+			await session.waitFor(
+				`window.location.pathname === '/' && Boolean(document.querySelector('nav button'))`,
+				'initial SPA shell',
+				8000
+			);
+			return { session, proc };
+		} catch (bootErr) {
+			session.close();
+			await killChromeProc(proc);
+			throw bootErr;
+		}
+	};
+
+	for (let attempt = 1; attempt <= 4; attempt++) {
+		try {
+			const booted = await bootBrowserSession();
+			cdp = booted.session;
+			chrome = booted.proc;
+			break;
+		} catch (err) {
+			if (attempt === 4) throw err;
+			await pause(200);
+		}
+	}
+	if (!cdp) throw new Error('Failed to boot Chrome CDP session');
+
+	/**
+	 * Alternate between the two disposable accounts so refreshAuth()'s changedIdentity path
+	 * resets kitchenSync, filters, and view state cleanly and hydrates the mutated /api/state
+	 * without full-page browser reloads.
 	 * @param {(state: ReturnType<typeof createInitialState>) => void} mutator
 	 */
 	const resetKitchenInBrowser = async (mutator) => {
 		if (!cdp) throw new Error('Missing CDP session');
-		await cdp.send('Page.navigate', { url: 'about:blank' });
-		await pause(40);
-		await cdp
-			.send('Storage.clearDataForOrigin', {
-				origin: baseUrl,
-				storageTypes: 'local_storage'
-			})
-			.catch(() => {});
+		const account = accounts[resetStep++ % accounts.length];
+
+		await cdp.eval(`(() => {
+			window.__suppressStateWrites = true;
+			document.querySelector('.butler-launcher[aria-label="Close Basil chat"]')?.click();
+			Array.from(document.querySelectorAll('.shopping-filters button'))
+				.find((b) => b.textContent?.includes('Show all'))
+				?.click();
+			Array.from(document.querySelectorAll('nav button'))
+				.find((b) => b.textContent?.includes('Discover'))
+				?.click();
+		})()`);
 
 		const currentRes = await fetch(`${baseUrl}/api/state`, {
-			headers: { Origin: origin, Cookie: rawCookie }
+			headers: { Origin: origin, Cookie: account.cookie }
 		});
 		assert.equal(currentRes.status, 200, 'Expected GET /api/state 200');
 		const etag = currentRes.headers.get('etag') ?? '';
+		await currentRes.arrayBuffer();
 		const nextState = createInitialState();
 		mutator(nextState);
 		const putRes = await fetch(`${baseUrl}/api/state`, {
 			method: 'PUT',
 			headers: {
 				Origin: origin,
-				Cookie: rawCookie,
+				Cookie: account.cookie,
 				'Content-Type': 'application/json',
 				'If-Match': etag
 			},
 			body: JSON.stringify({ state: nextState })
 		});
 		assert.equal(putRes.status, 200, 'Expected PUT /api/state 200');
+		await putRes.arrayBuffer();
 
-		const prevResponses = stateResponses;
-		await cdp.send('Page.navigate', { url: baseUrl });
-		for (let i = 0; i < 100 && stateResponses <= prevResponses; i++) {
-			await pause(40);
-		}
-		assert.ok(stateResponses > prevResponses, 'Expected browser GET /api/state hydration');
+		const prevHydrated = await cdp.eval(`(async () => {
+			window.localStorage.clear();
+			window.sessionStorage.clear();
+			const res = await fetch('/api/auth', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					action: 'login',
+					email: ${JSON.stringify(account.email)},
+					password: ${JSON.stringify(testPassword)}
+				})
+			});
+			if (res.status !== 200) throw new Error('Browser login failed: ' + res.status);
+			window.__suppressStateWrites = false;
+			const prev = Number(window.__stateHydratedCount) || 0;
+			window.dispatchEvent(new Event('online'));
+			return prev;
+		})()`);
+
 		await cdp.waitFor(
-			`Boolean(document.querySelector('.top-avatar[aria-label="Open household and account"]') && document.querySelector('.butler-launcher'))`,
+			`Number(window.__stateHydratedCount) > ${prevHydrated} && Boolean(document.querySelector('.top-avatar[aria-label="Open household and account"]') && document.querySelector('.butler-launcher'))`,
 			'hydrated signed-in app shell'
 		);
-		await pause(80);
+		await pause(60);
 	};
 
 	// =========================================================================
@@ -560,17 +764,21 @@ try {
 		document.querySelector('.butler-launcher').click();
 	})()`);
 	await cdp.waitFor(`Boolean(document.querySelector('#butler-message'))`, 'Basil chat input');
-	capturedAiPayloads.length = 0;
 	await cdp.eval(`(() => {
+		window.__capturedAiPayloads = [];
 		const textarea = document.querySelector('#butler-message');
 		textarea.value = 'What is my spinach stock?';
 		textarea.dispatchEvent(new Event('input', { bubbles: true }));
 		textarea.closest('form').requestSubmit();
 	})()`);
-	for (let i = 0; i < 60 && capturedAiPayloads.length === 0; i++) await pause(50);
-	assert.equal(capturedAiPayloads.length, 1, 'Expected Basil /api/ai chat request');
-	assert.equal(capturedAiPayloads[0].action, 'chat');
-	const butlerContext = JSON.parse(capturedAiPayloads[0].context);
+	/** @type {Array<Record<string, any>>} */
+	const basilPayloads = await cdp.waitFor(
+		`window.__capturedAiPayloads?.length ? window.__capturedAiPayloads : null`,
+		'Basil /api/ai chat request'
+	);
+	assert.equal(basilPayloads.length, 1, 'Expected Basil /api/ai chat request');
+	assert.equal(basilPayloads[0].action, 'chat');
+	const butlerContext = JSON.parse(basilPayloads[0].context);
 	assert.equal(
 		butlerContext.pantry.find((/** @type {{ id: string }} */ i) => i.id === 'p-ai-1')?.quantity,
 		11,
@@ -596,8 +804,8 @@ try {
 		`Boolean(Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('Generate')))`,
 		'Discover Generate button'
 	);
-	capturedAiPayloads.length = 0;
 	await cdp.eval(`(() => {
+		window.__capturedAiPayloads = [];
 		const genBtn = Array.from(document.querySelectorAll('button')).find((b) =>
 			b.textContent?.includes('Generate')
 		);
@@ -607,11 +815,15 @@ try {
 	await cdp.eval(`(() => {
 		document.querySelector('[role="dialog"] form').requestSubmit();
 	})()`);
-	for (let i = 0; i < 60 && capturedAiPayloads.length === 0; i++) await pause(50);
-	assert.equal(capturedAiPayloads.length, 1, 'Expected Generate /api/ai request');
-	assert.equal(capturedAiPayloads[0].action, 'generate');
+	/** @type {Array<Record<string, any>>} */
+	const generatePayloads = await cdp.waitFor(
+		`window.__capturedAiPayloads?.length ? window.__capturedAiPayloads : null`,
+		'Generate /api/ai request'
+	);
+	assert.equal(generatePayloads.length, 1, 'Expected Generate /api/ai request');
+	assert.equal(generatePayloads[0].action, 'generate');
 	assert.equal(
-		capturedAiPayloads[0].pantry.find((/** @type {{ id: string }} */ i) => i.id === 'p-ai-1')
+		generatePayloads[0].pantry.find((/** @type {{ id: string }} */ i) => i.id === 'p-ai-1')
 			?.quantity,
 		14,
 		'Generate /api/ai payload must include committed inline pantry quantity'
@@ -962,22 +1174,26 @@ try {
 	assert.equal(focusAfterCheckLast.inInert, false);
 	assert.equal(focusAfterCheckLast.shoppingComplete, true);
 
+	assert.deepEqual(
+		pageExceptions,
+		[],
+		'Expected zero uncaught runtime exceptions during browser test'
+	);
+
 	console.log(
 		'Browser CDP test passed: pantry/shopping views, AI auto-save, precision, and focus recovery verified.'
 	);
 } finally {
 	cdp?.close();
-	if (chrome && chrome.exitCode === null) {
-		chrome.kill('SIGTERM');
-		await pause(150);
-		if (chrome.exitCode === null) chrome.kill('SIGKILL');
-	}
+	await killChromeProc(chrome);
 	if (server && server.exitCode === null) {
 		server.kill('SIGTERM');
 		await pause(150);
 		if (server.exitCode === null) server.kill('SIGKILL');
 	}
-	try {
-		rmSync(profileDir, { recursive: true, force: true });
-	} catch {}
+	for (const dir of profileDirs) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {}
+	}
 }

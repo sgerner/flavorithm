@@ -244,7 +244,7 @@
 							}
 						}
 						shoppingFilter = option.id;
-					}}>{option.label}<span>{option.count}</span></button
+					}}>{option.label}<span class="filter-count">{option.count}</span></button
 				>{/each}
 		</div>
 		{#if showVoiceBanner && voiceSession}{@render voiceSession()}{/if}
@@ -304,7 +304,12 @@
 								class="shopping-name"
 								data-shopping-name={item.id}
 								aria-label="Shopping item name"
-								bind:value={editingShoppingDraft.name}
+								bind:value={
+									() => editingShoppingDraft?.name ?? '',
+									(value) => {
+										if (editingShoppingDraft) editingShoppingDraft.name = value;
+									}
+								}
 								maxlength="200"
 								onblur={() => {
 									if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -318,13 +323,23 @@
 								min={MIN_SHOPPING_QUANTITY}
 								max={MAX_SHOPPING_QUANTITY}
 								step="any"
-								bind:value={editingShoppingDraft.quantity}
+								bind:value={
+									() => editingShoppingDraft?.quantity ?? null,
+									(value) => {
+										if (editingShoppingDraft) editingShoppingDraft.quantity = value;
+									}
+								}
 								onblur={() => {
 									if (editingShoppingId === item.id) applyShoppingEdit(item);
 								}}
 							/><input
 								aria-label={`Unit for ${item.name}`}
-								bind:value={editingShoppingDraft.unit}
+								bind:value={
+									() => editingShoppingDraft?.unit ?? '',
+									(value) => {
+										if (editingShoppingDraft) editingShoppingDraft.unit = value;
+									}
+								}
 								maxlength="40"
 								onblur={() => {
 									if (editingShoppingId === item.id) applyShoppingEdit(item);
