@@ -14,7 +14,8 @@
 		retry,
 		resolve,
 		exportPending,
-		error = ''
+		error = '',
+		review = $bindable(false)
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -26,9 +27,9 @@
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
 		error?: string;
+		review?: boolean;
 	} = $props();
 	const reviewPanelId = $props.id();
-	let review = $state(false);
 	let reviewOpen = $derived(review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();

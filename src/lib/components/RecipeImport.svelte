@@ -38,7 +38,10 @@
 		capture,
 		save,
 		dictate,
-		voiceBusy = false
+		voiceBusy = false,
+		error = $bindable(''),
+		captureSubmitted = $bindable(false),
+		draftSubmitted = $bindable(false)
 	}: {
 		session: ImportSession;
 		capture: (
@@ -48,13 +51,13 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		voiceBusy?: boolean;
+		error?: string;
+		captureSubmitted?: boolean;
+		draftSubmitted?: boolean;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
 	let retryAvailable = $state(false);
-	let error = $state('');
-	let captureSubmitted = $state(false);
-	let draftSubmitted = $state(false);
 	let moreDetailsOpen = $state(false);
 	let nutritionOpen = $state(
 		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))

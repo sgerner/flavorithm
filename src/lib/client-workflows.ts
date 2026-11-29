@@ -4,9 +4,28 @@ import {
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
+import {
+	validateLeftoverServings,
+	validateMealDate,
+	validatePlannedServings
+} from '#lib/form-validation.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
-import type { AppState, Preferences, User } from '#lib/types.ts';
+import { emptyImportSession, type ImportSession } from '#lib/import-session.ts';
+import {
+	clearSampleData,
+	completeMeal,
+	deleteMeal,
+	deleteShoppingItem,
+	hasSampleData,
+	refreshWeekShopping,
+	restoreShoppingItem,
+	upsertMeal,
+	weekStartForDate
+} from '#lib/kitchen-workflows.ts';
+import { dateKey, MEAL_SLOTS, weekOffsetFromStarts } from '#lib/planner.ts';
+import { isValidServings } from '#lib/recipe-draft.ts';
+import type { AppState, Meal, Preferences, Recipe, ShoppingItem, User } from '#lib/types.ts';
+import type { ResumeDialog, VoiceState, VoiceTarget } from '#lib/voice-capture.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -385,4 +404,519 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+export function runRemoveShoppingItemWorkflow(options: {
+	item: ShoppingItem;
+	getKitchen: () => AppState;
+	setShopping: (shopping: ShoppingItem[]) => void;
+	getEditingShoppingId: () => string;
+	clearEditingShoppingState: () => void;
+	notify: (message: string, undo?: () => void) => void;
+}): void {
+	if (options.getEditingShoppingId() === options.item.id) {
+		options.clearEditingShoppingState();
+	}
+	const removed = structuredClone(options.item);
+	const nextShopping = deleteShoppingItem(options.getKitchen(), removed.id);
+	options.setShopping(nextShopping);
+	const activeEditId = options.getEditingShoppingId();
+	if (activeEditId && !options.getKitchen().shopping.some((entry) => entry.id === activeEditId)) {
+		options.clearEditingShoppingState();
+	}
+	options.notify(`${options.item.name} removed.`, () => {
+		if (options.getEditingShoppingId() === removed.id) {
+			options.clearEditingShoppingState();
+		}
+		const restored = restoreShoppingItem(options.getKitchen(), removed);
+		options.setShopping(restored);
+		const currentEditId = options.getEditingShoppingId();
+		if (
+			currentEditId &&
+			!options.getKitchen().shopping.some((entry) => entry.id === currentEditId)
+		) {
+			options.clearEditingShoppingState();
+		}
+	});
+}
+
+export function runRemovePlannedMealWorkflow(options: {
+	meal: Meal;
+	getKitchen: () => AppState;
+	setKitchen: (next: AppState) => void;
+	pruneEditingShoppingState: () => void;
+	notify: (message: string, undo?: () => void) => void;
+}): void {
+	const removed = structuredClone(options.meal);
+	options.setKitchen(deleteMeal(options.getKitchen(), options.meal.id));
+	options.pruneEditingShoppingState();
+	options.notify('Planned meal removed.', () => {
+		const current = options.getKitchen();
+		if (
+			current.recipes.some((recipe) => recipe.id === removed.recipeId) &&
+			!current.meals.some((entry) => entry.id === removed.id)
+		) {
+			options.setKitchen(upsertMeal(current, removed, undefined, { preserveSample: true }));
+			options.pruneEditingShoppingState();
+		}
+	});
+}
+
+export function runConsumeLeftoverWorkflow(options: {
+	meal: Meal;
+	findMeal: (mealId: string) => Meal | undefined;
+	notify: (message: string, undo?: () => void) => void;
+}): boolean {
+	const previous = options.meal.leftoverServings ?? 0;
+	if (!(previous > 0)) return false;
+	const mealId = options.meal.id;
+	const next = Math.max(0, Math.round((previous - 1) * 100) / 100);
+	options.meal.leftoverServings = next;
+	options.notify(
+		next > 0
+			? `1 leftover serving used · ${next} remaining.`
+			: 'Last leftover serving marked used.',
+		() => {
+			const target = options.findMeal(mealId);
+			if (target && target.leftoverServings === next) target.leftoverServings = previous;
+			else options.notify('Leftovers changed again. Review the current count before editing.');
+		}
+	);
+	return true;
+}
+
+export function runClearMealLeftoversWorkflow(options: {
+	meal: Meal;
+	findMeal: (mealId: string) => Meal | undefined;
+	notify: (message: string, undo?: () => void) => void;
+}): boolean {
+	const previous = options.meal.leftoverServings ?? 0;
+	if (!(previous > 0)) return false;
+	const mealId = options.meal.id;
+	options.meal.leftoverServings = 0;
+	options.notify('Leftovers marked used.', () => {
+		const target = options.findMeal(mealId);
+		if (target && target.leftoverServings === 0) target.leftoverServings = previous;
+		else options.notify('Leftovers changed again. Review the current count before editing.');
+	});
+	return true;
+}
+
+export type VoiceSessionController = {
+	cancel: () => void;
+	discard?: () => void;
+};
+
+export function isFocusManagedByVoiceUi(options: {
+	doc?: Pick<Document, 'activeElement' | 'body'> | null;
+	voiceReturnFocus: HTMLElement | null;
+	shoppingMicButton?: HTMLElement | null;
+	voiceSessionEl?: Pick<HTMLElement, 'contains'> | null;
+}): boolean {
+	const doc =
+		options.doc === undefined ? (typeof document !== 'undefined' ? document : null) : options.doc;
+	if (!doc) return false;
+	const active = doc.activeElement;
+	return (
+		!active ||
+		active === doc.body ||
+		active === options.voiceReturnFocus ||
+		active === options.shoppingMicButton ||
+		Boolean(options.voiceSessionEl?.contains(active as Node))
+	);
+}
+
+export function runClearVoiceSessionWorkflow<
+	TElement extends HTMLElement | null = HTMLElement | null
+>(options: {
+	restoreFocus?: boolean;
+	readUntracked?: <T>(fn: () => T) => T;
+	getVoiceTarget: () => VoiceTarget | '';
+	getShoppingMicButton: () => TElement | undefined;
+	getVoiceReturnFocus: () => TElement;
+	isFocusManagedByVoice: () => boolean;
+	getVoiceCapture: () => VoiceSessionController | undefined;
+	clearVoiceCapture: () => void;
+	resetVoiceState: (idle: {
+		voiceStarting: false;
+		voiceState: VoiceState;
+		voiceRetained: false;
+		voiceError: '';
+		voiceTarget: '';
+		voiceReturnFocus: null;
+		activeVoiceImportSession: undefined;
+	}) => void;
+	scheduleIdleFocus?: (endedTarget: VoiceTarget | '', restoreEl: TElement) => void;
+}): void {
+	const restoreFocus = options.restoreFocus ?? true;
+	const read = options.readUntracked ?? (<T>(fn: () => T) => fn());
+	const { endedTarget, restoreEl, shouldRestore } = read(() => {
+		const target = options.getVoiceTarget();
+		const returnFocus = options.getVoiceReturnFocus();
+		const el =
+			target === 'shopping' ? (options.getShoppingMicButton() ?? returnFocus) : returnFocus;
+		return {
+			endedTarget: target,
+			restoreEl: el,
+			shouldRestore: restoreFocus && Boolean(target) && options.isFocusManagedByVoice()
+		};
+	});
+	const current = options.getVoiceCapture();
+	options.clearVoiceCapture();
+	current?.cancel();
+	options.resetVoiceState({
+		voiceStarting: false,
+		voiceState: 'idle',
+		voiceRetained: false,
+		voiceError: '',
+		voiceTarget: '',
+		voiceReturnFocus: null,
+		activeVoiceImportSession: undefined
+	});
+	if (shouldRestore) {
+		options.scheduleIdleFocus?.(endedTarget, restoreEl);
+	}
+}
+
+export function runDiscardVoiceRecordingWorkflow(options: {
+	getVoiceCapture: () => VoiceSessionController | undefined;
+	clearVoiceSession: () => void;
+}): void {
+	options.getVoiceCapture()?.discard?.();
+	options.clearVoiceSession();
+}
+
+export function weekOffsetForTargetDate(
+	value: string,
+	fallbackOffset: number,
+	today = new Date()
+): number {
+	const start = weekStartForDate(value);
+	if (start === value && Number.isNaN(new Date(`${value}T12:00:00`).getTime())) {
+		return fallbackOffset;
+	}
+	return weekOffsetFromStarts(start, weekStartForDate(dateKey(today)));
+}
+
+function isMealSlotName(slot: string): boolean {
+	return (MEAL_SLOTS as readonly string[]).includes(slot);
+}
+
+export function runChoosePickedRecipeWorkflow(options: {
+	recipe: Recipe;
+	pickingForSlot: boolean;
+	mealDate: string;
+	mealSlot: string;
+	currentWeekOffset: number;
+	currentPage: string;
+	getKitchen: () => AppState;
+	setKitchen: (next: AppState) => void;
+	pruneEditingShoppingState: () => void;
+	setWeekOffset: (offset: number) => void;
+	setPendingPlannerScrollDate: (date: string) => void;
+	clearSelection: () => void;
+	resetMealDialogState: () => void;
+	closeModal: () => void;
+	setPage: (page: string) => void;
+	scrollCalendarToDate: (date: string) => void | Promise<void>;
+	notify: (message: string, undo?: () => void) => void;
+	openPlanDialog: (recipe: Recipe, servings: number) => void;
+	createId?: () => string;
+	today?: Date;
+}): void {
+	if (options.pickingForSlot && options.mealDate && isMealSlotName(options.mealSlot)) {
+		const scheduledDate = options.mealDate;
+		const scheduledSlot = options.mealSlot;
+		const scheduledWeek = weekStartForDate(scheduledDate);
+		const servings = isValidServings(options.recipe.servings) ? options.recipe.servings : 2;
+		const createId = options.createId ?? (() => crypto.randomUUID());
+		const created: Meal = {
+			id: createId(),
+			date: scheduledDate,
+			slot: scheduledSlot,
+			recipeId: options.recipe.id,
+			servings
+		};
+		options.setKitchen(upsertMeal(options.getKitchen(), created));
+		options.pruneEditingShoppingState();
+		options.setWeekOffset(
+			weekOffsetForTargetDate(scheduledDate, options.currentWeekOffset, options.today)
+		);
+		if (options.currentPage !== 'planner') {
+			options.setPendingPlannerScrollDate(scheduledDate);
+		}
+		options.clearSelection();
+		options.resetMealDialogState();
+		options.closeModal();
+		options.setPage('planner');
+		void options.scrollCalendarToDate(scheduledDate);
+		options.notify(`${options.recipe.title} scheduled.`, () => {
+			const current = options.getKitchen();
+			const existing = current.meals.find((entry) => entry.id === created.id);
+			if (!existing) return;
+			const affectedWeek = weekStartForDate(existing.date);
+			let next = deleteMeal(current, created.id);
+			if (affectedWeek !== scheduledWeek) {
+				next = refreshWeekShopping(next, scheduledWeek);
+			}
+			options.setKitchen(next);
+			options.pruneEditingShoppingState();
+		});
+		return;
+	}
+	options.openPlanDialog(options.recipe, options.recipe.servings);
+}
+
+export async function runAddPlannedMealWorkflow(options: {
+	selectedRecipe: Recipe | null;
+	mealDate: string;
+	mealSlot: string;
+	plannedServings: number | null;
+	currentWeekOffset: number;
+	currentPage: string;
+	setFormSubmitted: (submitted: boolean) => void;
+	focusInvalidField: () => Promise<void>;
+	getKitchen: () => AppState;
+	setKitchen: (next: AppState) => void;
+	pruneEditingShoppingState: () => void;
+	setWeekOffset: (offset: number) => void;
+	setPendingPlannerScrollDate: (date: string) => void;
+	clearSelection: () => void;
+	resetMealDialogState: () => void;
+	closeModal: () => void;
+	setPage: (page: string) => void;
+	scrollCalendarToDate: (date: string) => void | Promise<void>;
+	notify: (message: string) => void;
+	createId?: () => string;
+	today?: Date;
+}): Promise<boolean> {
+	if (!options.selectedRecipe || !isMealSlotName(options.mealSlot)) return false;
+	if (
+		validateMealDate(options.mealDate) ||
+		validatePlannedServings(options.plannedServings) ||
+		typeof options.plannedServings !== 'number'
+	) {
+		options.setFormSubmitted(true);
+		await options.focusInvalidField();
+		return false;
+	}
+	options.setFormSubmitted(false);
+	const scheduledDate = options.mealDate;
+	const createId = options.createId ?? (() => crypto.randomUUID());
+	options.setKitchen(
+		upsertMeal(options.getKitchen(), {
+			id: createId(),
+			date: scheduledDate,
+			slot: options.mealSlot,
+			recipeId: options.selectedRecipe.id,
+			servings: Math.round(options.plannedServings)
+		})
+	);
+	options.pruneEditingShoppingState();
+	options.setWeekOffset(
+		weekOffsetForTargetDate(scheduledDate, options.currentWeekOffset, options.today)
+	);
+	if (options.currentPage !== 'planner') {
+		options.setPendingPlannerScrollDate(scheduledDate);
+	}
+	options.clearSelection();
+	options.resetMealDialogState();
+	options.closeModal();
+	options.setPage('planner');
+	void options.scrollCalendarToDate(scheduledDate);
+	options.notify('Meal scheduled.');
+	return true;
+}
+
+export async function runSaveMealChangesWorkflow(options: {
+	editingMealId: string;
+	mealDate: string;
+	mealSlot: string;
+	plannedServings: number | null;
+	currentWeekOffset: number;
+	setFormSubmitted: (submitted: boolean) => void;
+	focusInvalidField: () => Promise<void>;
+	getKitchen: () => AppState;
+	setKitchen: (next: AppState) => void;
+	pruneEditingShoppingState: () => void;
+	setWeekOffset: (offset: number) => void;
+	resetMealDialogState: () => void;
+	closeModal: () => void;
+	scrollCalendarToDate: (date: string) => void | Promise<void>;
+	notify: (message: string) => void;
+	today?: Date;
+}): Promise<boolean> {
+	const current = options.getKitchen();
+	const meal = current.meals.find((item) => item.id === options.editingMealId);
+	if (!meal || !isMealSlotName(options.mealSlot)) return false;
+	if (
+		validateMealDate(options.mealDate) ||
+		validatePlannedServings(options.plannedServings) ||
+		typeof options.plannedServings !== 'number'
+	) {
+		options.setFormSubmitted(true);
+		await options.focusInvalidField();
+		return false;
+	}
+	options.setFormSubmitted(false);
+	const updatedDate = options.mealDate;
+	options.setKitchen(
+		upsertMeal(current, {
+			...meal,
+			date: updatedDate,
+			slot: options.mealSlot,
+			servings: Math.round(options.plannedServings)
+		})
+	);
+	options.pruneEditingShoppingState();
+	options.setWeekOffset(
+		weekOffsetForTargetDate(updatedDate, options.currentWeekOffset, options.today)
+	);
+	options.resetMealDialogState();
+	options.closeModal();
+	void options.scrollCalendarToDate(updatedDate);
+	options.notify('Meal plan updated.');
+	return true;
+}
+
+export async function runMarkMealCookedWorkflow(options: {
+	cookingMealId: string;
+	deductPantry: boolean;
+	leftoverServings: number | null;
+	setFormSubmitted: (submitted: boolean) => void;
+	focusInvalidField: () => Promise<void>;
+	getKitchen: () => AppState;
+	setKitchen: (next: AppState) => void;
+	pruneEditingShoppingState: () => void;
+	resetMealDialogState: () => void;
+	closeModal: () => void;
+	selectCookedRecipe: (recipe: Recipe | undefined, servingsCooked: number) => void;
+	notify: (message: string) => void;
+	now?: Date;
+}): Promise<boolean> {
+	const current = options.getKitchen();
+	const meal = current.meals.find((item) => item.id === options.cookingMealId);
+	if (!meal) return false;
+	if (
+		validateLeftoverServings(options.leftoverServings, meal.servings) ||
+		typeof options.leftoverServings !== 'number'
+	) {
+		options.setFormSubmitted(true);
+		await options.focusInvalidField();
+		return false;
+	}
+	options.setFormSubmitted(false);
+	const recipeId = meal.recipeId;
+	const servingsCooked = meal.servings;
+	const updated = completeMeal(
+		current,
+		meal.id,
+		{
+			deductPantry: options.deductPantry,
+			leftoverServings: Math.round(options.leftoverServings)
+		},
+		options.now
+	);
+	options.setKitchen(updated);
+	options.pruneEditingShoppingState();
+	options.resetMealDialogState();
+	options.closeModal();
+	const recipe = updated.recipes.find((item) => item.id === recipeId);
+	options.selectCookedRecipe(recipe, servingsCooked);
+	options.notify(
+		recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.'
+	);
+	return true;
+}
+
+export function applyOnboardingPreferences(
+	preferences: Preferences,
+	draft: {
+		maxTime: number;
+		complexity: string;
+		cuisines: readonly string[];
+		diet: string;
+		allergies: string;
+	}
+): Preferences {
+	Object.assign(preferences, {
+		maxTime: draft.maxTime,
+		complexity: draft.complexity,
+		cuisines: [...draft.cuisines],
+		diet: draft.diet,
+		allergies: draft.allergies.trim(),
+		onboardingStatus: 'completed' as const
+	});
+	return preferences;
+}
+
+export function runIdentityResetWorkflow(options: {
+	cancelScan: (silent: boolean) => void;
+	clearKitchenSyncContext?: () => void;
+	clearVoiceSession: () => void;
+	resetTransientInputs: (emptySession: ImportSession) => void;
+	clearResumeDialog: () => void;
+	clearPendingAIState: () => void;
+	clearAIConnectionState: () => void;
+	clearHouseholdViewState: () => void;
+	resetPantryFilters: () => void;
+}): void {
+	options.cancelScan(true);
+	options.clearKitchenSyncContext?.();
+	options.clearVoiceSession();
+	options.resetTransientInputs(emptyImportSession());
+	options.clearResumeDialog();
+	options.clearPendingAIState();
+	options.clearAIConnectionState();
+	options.clearHouseholdViewState();
+	options.resetPantryFilters();
+}
+
+export function runEscapeKeydownWorkflow(options: {
+	key: string;
+	defaultPrevented: boolean;
+	preventDefault: () => void;
+	modal: string;
+	hasSelected: boolean;
+	hasEditingRecipe: boolean;
+	butlerOpen: boolean;
+	mobileNav: boolean;
+	hasPantryDraft: boolean;
+	page: string;
+	hasEditingShopping: boolean;
+	cancelPantryEdit: () => void | Promise<void>;
+	closeMobileNav: () => void;
+	closeDialog: () => void;
+	closeEditingRecipe: () => void;
+	closeSelectedRecipe: () => void;
+	cancelEditingShoppingItem: () => void | Promise<void>;
+}): void {
+	if (options.key !== 'Escape') return;
+	const overlayOpen = Boolean(
+		options.modal ||
+		options.hasSelected ||
+		options.hasEditingRecipe ||
+		options.butlerOpen ||
+		options.mobileNav
+	);
+	if (!overlayOpen && options.hasPantryDraft) {
+		void options.cancelPantryEdit();
+	}
+	options.closeMobileNav();
+	if (options.modal) {
+		options.closeDialog();
+	} else if (options.hasEditingRecipe) {
+		options.closeEditingRecipe();
+	} else if (options.hasSelected) {
+		options.closeSelectedRecipe();
+	}
+	if (
+		!overlayOpen &&
+		!options.defaultPrevented &&
+		options.page === 'shopping' &&
+		options.hasEditingShopping
+	) {
+		options.preventDefault();
+		void options.cancelEditingShoppingItem();
+	}
 }

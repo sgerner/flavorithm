@@ -1,0 +1,148 @@
+<script lang="ts">
+	import { ArrowRight, ArrowUpRight, Plus, Search, Sparkles } from '@lucide/svelte';
+	import FormField from '#lib/components/FormField.svelte';
+	import { preferenceSummary } from '#lib/domain.ts';
+	import type { Preferences, Recipe } from '#lib/types.ts';
+
+	interface Props {
+		modal: 'generate' | 'search' | 'taste';
+		prompt?: string;
+		preferences: Preferences;
+		recipes?: readonly Recipe[];
+		recipeSearchAvailable?: boolean;
+		searchResults?: ReadonlyArray<{ title: string; url: string; description: string }>;
+		error?: string;
+		busy?: boolean;
+		formEl?: HTMLFormElement | undefined;
+		onGenerate?: (event: SubmitEvent) => void;
+		onSearch?: (event: SubmitEvent) => void;
+		onOpenImport?: () => void;
+		onImportUrl?: (url: string) => void;
+		onOpenOnboarding?: () => void;
+	}
+
+	let {
+		modal,
+		prompt = $bindable(''),
+		preferences = $bindable(),
+		recipes = [],
+		recipeSearchAvailable = false,
+		searchResults = [],
+		error = '',
+		busy = false,
+		formEl = $bindable<HTMLFormElement | undefined>(undefined),
+		onGenerate = (event: SubmitEvent) => event.preventDefault(),
+		onSearch = (event: SubmitEvent) => event.preventDefault(),
+		onOpenImport = () => {},
+		onImportUrl = () => {},
+		onOpenOnboarding = () => {}
+	}: Props = $props();
+</script>
+
+{#if modal === 'generate'}<span class="dialog-spark">✴</span>
+	<h2>Generate recipes</h2>
+	<p class="muted">Uses your pantry and preferences. Recipes may include additional ingredients.</p>
+	<form novalidate bind:this={formEl} onsubmit={onGenerate}>
+		<FormField
+			id="generate-prompt"
+			label="What are you in the mood for?"
+			errorId={error ? 'generate-form-error' : undefined}
+			invalid={Boolean(error)}
+		>
+			{#snippet children(field)}
+				<textarea
+					rows="3"
+					bind:value={prompt}
+					placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
+					{...field}></textarea>
+			{/snippet}
+		</FormField>
+		<div class="two-fields">
+			<FormField id="generate-time" label="Time to cook">
+				{#snippet children(field)}
+					<select bind:value={preferences.maxTime} {...field}
+						><option value={15}>15 minutes</option><option value={30}>30 minutes</option><option
+							value={45}>45 minutes</option
+						><option value={60}>An hour</option><option value={120}>A slow afternoon</option
+						></select
+					>
+				{/snippet}
+			</FormField>
+			<FormField id="generate-diet" label="Dietary style">
+				{#snippet children(field)}
+					<select bind:value={preferences.diet} {...field}
+						><option value="none">A bit of everything</option><option>Vegetarian</option><option
+							>Vegan</option
+						><option>Pescatarian</option><option>Gluten-free</option><option>Low-carb</option
+						></select
+					>
+				{/snippet}
+			</FormField>
+		</div>
+		<FormField
+			id="generate-allergies"
+			label="Allergies & ingredients to avoid"
+			help="Check all ingredients and substitutions against your allergies before cooking."
+		>
+			{#snippet children(field)}
+				<input
+					bind:value={preferences.allergies}
+					maxlength="2000"
+					placeholder="e.g. peanuts, shellfish"
+					{...field}
+				/>
+			{/snippet}
+		</FormField>
+		{#if error}<p class="error" id="generate-form-error" role="alert">
+				{error}
+			</p>{/if}<button type="submit" class="primary full" disabled={busy}
+			><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
+		>
+	</form>
+{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
+	<h2>Recipe preferences</h2>
+	<p class="muted">
+		Rate recipes after cooking. Your favorite cuisines, cooking times, and complexity are included
+		in the prompt for your next AI recipe.
+	</p>
+	<div class="taste-summary">{String(preferenceSummary([...recipes]))}</div>
+	<button class="primary full" onclick={onOpenOnboarding}
+		>Edit preferences <ArrowRight size={17} /></button
+	>
+{:else if modal === 'search'}<span class="dialog-spark">✳</span>
+	<h2>Find recipes online</h2>
+	<p class="muted">Search real recipes across the web, with links to the original creators.</p>
+	<form novalidate bind:this={formEl} onsubmit={onSearch}>
+		{#if !recipeSearchAvailable}<p class="field-help" id="search-unavailable-help">
+				Web search is unavailable. Ask the server operator to enable online recipe search.
+			</p>{/if}
+		<FormField
+			id="search-query"
+			label="What are you craving?"
+			help="Search by dish, ingredient, or cuisine, or leave blank for seasonal ideas."
+			helpIds={[!recipeSearchAvailable ? 'search-unavailable-help' : undefined]}
+			errorId={error ? 'search-form-error' : undefined}
+			invalid={Boolean(error)}
+		>
+			{#snippet children(field)}
+				<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+			{/snippet}
+		</FormField>
+		<button type="submit" class="primary full" disabled={busy || !recipeSearchAvailable}
+			><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
+		>{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
+	</form>
+	<button type="button" class="secondary full" onclick={onOpenImport}
+		><Plus size={17} />Import text, a link, or a photo</button
+	>
+	<div class="web-results">
+		{#each searchResults as result}<div class="web-result">
+				<a href={result.url} target="_blank" rel="noreferrer"
+					><b>{result.title}<ArrowUpRight size={17} /></b>
+					<p>{result.description}</p></a
+				><button class="secondary" disabled={busy} onclick={() => onImportUrl(result.url)}
+					><Plus size={16} /> Import recipe</button
+				>
+			</div>{/each}
+	</div>
+{/if}

@@ -656,3 +656,86 @@ export async function exportKitchenArchive(
 		);
 	}
 }
+
+export function downloadExportFile(
+	content: string,
+	filename: string,
+	type: string,
+	env?: {
+		document?: Pick<Document, 'createElement'>;
+		url?: Pick<typeof URL, 'createObjectURL' | 'revokeObjectURL'>;
+	}
+): void {
+	const doc = env?.document ?? document;
+	const urlApi = env?.url ?? URL;
+	const objectUrl = urlApi.createObjectURL(new Blob([content], { type }));
+	const anchor = doc.createElement('a');
+	anchor.href = objectUrl;
+	anchor.download = filename;
+	anchor.click();
+	urlApi.revokeObjectURL(objectUrl);
+}
+
+export type RunExportKitchenWorkflowOptions = {
+	isExporting: () => boolean;
+	setExporting: (exporting: boolean) => void;
+	commitInlineEdits: () => void;
+	getUser: () => User | null;
+	getState: () => AppState;
+	isReady: () => boolean;
+	isManagedAuth: () => boolean;
+	isKitchenLoaded: () => boolean;
+	stageKitchen?: (sanitizedState: AppState) => void;
+	isOnline: () => boolean;
+	getPendingSnapshot?: () => PendingKitchen | null;
+	getQuarantined?: () => QuarantinedJournalEntry[] | undefined;
+	hasPendingSync?: () => boolean;
+	getStorage?: () => StorageReader | null;
+	fetcher?: typeof fetch;
+	download: (content: string, filename: string, type: string) => void;
+	notify: (message: string) => void;
+	now?: Date;
+};
+
+/**
+ * Coordinate an interactive kitchen export: guard concurrent runs, commit inline edits,
+ * stage unsaved signed-in state onto sync storage when loaded, build the export archive,
+ * download the resulting JSON file, and surface the user notice.
+ */
+export async function runExportKitchenWorkflow(
+	options: RunExportKitchenWorkflowOptions
+): Promise<KitchenExportResult | null> {
+	if (options.isExporting()) return null;
+	options.setExporting(true);
+	try {
+		options.commitInlineEdits();
+		const currentUser = options.getUser();
+		const currentState = options.getState();
+		if (
+			options.isReady() &&
+			currentUser &&
+			(!options.isManagedAuth() || options.isKitchenLoaded())
+		) {
+			options.stageKitchen?.(sanitizeKitchenState(currentState));
+		}
+		const result = await exportKitchenArchive({
+			user: currentUser,
+			state: currentState,
+			online: options.isOnline(),
+			pendingSnapshot: currentUser ? (options.getPendingSnapshot?.() ?? null) : null,
+			quarantined: currentUser ? options.getQuarantined?.() : undefined,
+			hasPendingSync: currentUser ? Boolean(options.hasPendingSync?.()) : false,
+			storage: currentUser ? (options.getStorage?.() ?? null) : null,
+			fetcher: currentUser ? options.fetcher : undefined,
+			now: options.now
+		});
+		options.download(result.json, result.filename, 'application/json');
+		options.notify(result.notice);
+		return result;
+	} catch (error) {
+		options.notify((error as Error).message || 'Could not export your kitchen.');
+		return null;
+	} finally {
+		options.setExporting(false);
+	}
+}

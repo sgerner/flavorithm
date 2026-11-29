@@ -31,3 +31,8 @@ export function recipeImageError(
 	const fallback = recipePlaceholder(recipe);
 	if (image.getAttribute('src') !== fallback) image.src = fallback;
 }
+
+/** Eager-load the first desktop grid row (indices 0..2) and lazy-load offscreen recipe cards. */
+export function recipeCardCoverLoading(index: number): 'eager' | 'lazy' {
+	return index > 2 ? 'lazy' : 'eager';
+}

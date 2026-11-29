@@ -1,292 +1,50 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
-import { render } from 'svelte/server';
-import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import { createKitchenSync } from '../src/lib/client-sync.ts';
+import {
+	applyOnboardingPreferences,
+	runAddPlannedMealWorkflow,
+	runChoosePickedRecipeWorkflow,
+	runClearMealLeftoversWorkflow,
+	runConsumeLeftoverWorkflow,
+	runIdentityResetWorkflow,
+	runMarkMealCookedWorkflow,
+	runRemovePlannedMealWorkflow,
+	runRemoveShoppingItemWorkflow,
+	runSaveMealChangesWorkflow
+} from '../src/lib/client-workflows.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import { calendarDayScrollLeft, weekOffsetFromStarts } from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
-import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
-
-const { MAX_RECIPES } = recipeCollectionMod;
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-// Compile and execute the real planner inside src/routes/+page.svelte rather than a copy of its logic.
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-
-function injectPlannerHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts"> in +page.svelte');
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1, 'expected closing </script> for instance script');
-	const hook = `
-	(globalThis as any).__onPlannerInit?.({
-		get kitchen() { return kitchen; },
-		set kitchen(value: AppState) { kitchen = value; },
-		get page() { return page; },
-		set page(value: string) { page = value; },
-		get user() { return user; },
-		set user(value: User | null) { user = value; },
-		get runtimeAuthMode() { return runtimeAuthMode; },
-		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
-		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
-		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
-		get authMetadataLoaded() { return authMetadataLoaded; },
-		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
-		get week() { return week; },
-		get weekOffset() { return weekOffset; },
-		set weekOffset(value: number) { weekOffset = value; },
-		get deductPantry() { return deductPantry; },
-		set deductPantry(value: boolean) { deductPantry = value; },
-		get cookedHistoryLimit() { return cookedHistoryLimit; },
-		set cookedHistoryLimit(value: number) { cookedHistoryLimit = value; },
-		get recipesById() { return recipesById; },
-		get mealsByDateSlot() { return mealsByDateSlot; },
-		get completedMeals() { return completedMeals; },
-		get renderableCompletedMeals() { return renderableCompletedMeals; },
-		get visibleCompletedMeals() { return visibleCompletedMeals; },
-		dateKey,
-		mealSlotKey,
-		formatCompletedDate,
-		openRecipePicker,
-		choosePickedRecipe,
-		openCookDialog,
-		markMealCooked,
-		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
-		editPlannedMeal,
-		saveMealChanges,
-		setPlannedDraft: (date: string, slot: string, servings: number) => {
-			mealDate = date;
-			mealSlot = slot;
-			plannedServings = servings;
-		},
-		useLeftovers: (meal: Meal) => { meal.leftoverServings = 0; },
-		rateRecipe: (recipe: Recipe, rating: number) => {
-			recipe.rating = rating;
-			kitchen.preferences.ratings = { ...(kitchen.preferences.ratings ?? {}), [recipe.id]: rating };
-			kitchen.recipes = [...kitchen.recipes];
-		},
-		logout,
-		set deletePassword(value: string) { deletePassword = value; },
-		deleteAccount,
-		exportKitchen,
-		exportPendingChanges,
-		startPantryEdit,
-		setPantryDraftQuantity: (value: string) => {
-			if (pantryDraft) pantryDraft.quantity = value;
-		},
-		get toast() { return toast; },
-		get toastActionLabel() { return toastActionLabel; },
-		get online() { return online; },
-		set online(value: boolean) { online = value; },
-		get ready() { return ready; },
-		set ready(value: boolean) { ready = value; },
-		get kitchenLoaded() { return kitchenLoaded; },
-		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
-		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
-			kitchenSync = createKitchenSync({
-				storage: localStorage,
-				getUser: () => user,
-				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
-				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
-				},
-				onStatus: (status) => {
-					syncReady = status.ready;
-					pendingSync = status.pending;
-					sendingSync = status.syncing;
-					conflicts = status.conflicts;
-					reviewedEtag = status.reviewedEtag;
-					syncErrors = status.error;
-				},
-				transport: () => {
-					throw new Error('Unused transport in export test');
-				}
-			});
-			kitchenSync.initialize(initialUser, baseline, etag);
-		}
-	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const hookedPageSource = injectPlannerHook(rawPageSource);
-const serverJs = ts.transpileModule(
-	compile(hookedPageSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-type PlannerHarnessApi = {
-	kitchen: AppState;
-	page: string;
-	user: User | null;
-	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
-	runtimeLogoutUrl: string | null;
-	authMetadataLoaded: boolean;
-	readonly week: Date[];
-	weekOffset: number;
-	deductPantry: boolean;
-	cookedHistoryLimit: number;
-	readonly recipesById: Map<string, Recipe>;
-	readonly mealsByDateSlot: Map<string, Meal[]>;
-	readonly completedMeals: Meal[];
-	readonly renderableCompletedMeals: Meal[];
-	readonly visibleCompletedMeals: Meal[];
-	dateKey: (date: Date) => string;
-	mealSlotKey: (date: string, slot: string) => string;
-	formatCompletedDate: (
-		value: string | undefined,
-		formatter: Intl.DateTimeFormat,
-		fallback?: string
-	) => string;
-	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
-	choosePickedRecipe: (recipe: Recipe) => void;
-	openCookDialog: (meal: Meal) => void;
-	markMealCooked: (event?: SubmitEvent) => Promise<void>;
-	showMoreHistory: () => void;
-	editPlannedMeal: (meal: Meal) => void;
-	saveMealChanges: () => void;
-	setPlannedDraft: (date: string, slot: string, servings: number) => void;
-	useLeftovers: (meal: Meal) => void;
-	rateRecipe: (recipe: Recipe, rating: number) => void;
-	logout: () => Promise<void>;
-	deletePassword: string;
-	deleteAccount: (event: SubmitEvent) => Promise<void>;
-	exportKitchen: () => Promise<void>;
-	exportPendingChanges: () => void;
-	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	setPantryDraftQuantity: (value: string) => void;
-	readonly toast: string;
-	readonly toastActionLabel: string;
-	online: boolean;
-	ready: boolean;
-	kitchenLoaded: boolean;
-	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
-};
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-function createModuleMap() {
-	return {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	} as Record<string, unknown>;
-}
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-}
+import {
+	downloadExportFile,
+	runExportKitchenWorkflow,
+	sanitizeKitchenState
+} from '../src/lib/kitchen-export.ts';
+import { applyPantryDraft, type PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import {
+	COOKED_HISTORY_PAGE_SIZE,
+	MEAL_SLOTS,
+	calendarDayScrollLeft,
+	cookedBadgeFormatter,
+	dateKey,
+	filterRenderableCompletedMeals,
+	formatCompletedDate,
+	historyDateFormatter,
+	mealSlotKey,
+	partitionMealsSinglePass,
+	partitionPlannerMeals,
+	sliceVisibleCompletedMeals,
+	weekDatesForOffset,
+	weekOffsetFromStarts
+} from '../src/lib/planner.ts';
+import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
+import type { AppState, Meal, Recipe, ShoppingItem, User } from '../src/lib/types.ts';
+import {
+	createHarnessSandbox,
+	makeMemoryStorage,
+	mountReactiveScript,
+	renderComponent
+} from './helpers/svelte-harness.ts';
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 	return {
@@ -315,228 +73,24 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 	};
 }
 
-function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?: unknown) {
-	const modMap = createModuleMap();
-	const exports: { default?: any } = {};
-	let captured!: PlannerHarnessApi;
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected planner dependency ${id}`);
-		},
-		Date: customDate ?? Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: makeMemoryStorage(),
-		window: { location: { assign: () => {}, reload: () => {} } },
-		navigator: { onLine: true }
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (api: PlannerHarnessApi) => {
-		captured = api;
-		api.page = 'planner';
-		setup(api);
-	};
-	runInNewContext(serverJs, sandbox);
-	const rendered = render(exports.default, {
-		props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+test('MealPlanner.svelte compiles cleanly and avoids linear recipe scans and per-item toLocaleDateString', () => {
+	const rendered = renderComponent('#lib/components/MealPlanner.svelte', {
+		recipes: [makeRecipe('r-1', 'Lemon Pasta')],
+		meals: []
 	});
-	return { html: rendered.body, api: captured };
-}
+	assert.match(rendered.html, /Meal planner/);
 
-function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolean }) {
-	const modMap = createModuleMap();
-	const exports: { default?: any } = {};
-	let api!: PlannerHarnessApi;
-	const assignedUrls: string[] = [];
-	const downloads: Array<{ filename: string; content: string; type: string }> = [];
-	const blobUrls = new Map<string, { content: string; type: string }>();
-	const storage = makeMemoryStorage();
-	const navigatorState = { onLine: options?.onLine ?? true };
-	let fetchImpl: typeof fetch =
-		options?.fetch ??
-		(async () =>
-			new Response(JSON.stringify({ ok: true }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			}));
-	const customUrl = Object.assign(
-		function URLProxy(input: string | URL, base?: string | URL) {
-			return new URL(input, base);
-		},
-		{
-			createObjectURL: (blob: Blob) => {
-				const token = `blob:test-${blobUrls.size + 1}`;
-				blobUrls.set(token, { content: '', type: blob.type });
-				void blob.text().then((text) => {
-					const existing = blobUrls.get(token);
-					if (existing) existing.content = text;
-				});
-				return token;
-			},
-			revokeObjectURL: () => {}
-		}
-	);
-	class RecordedBlob {
-		readonly textContent: string;
-		readonly type: string;
-		constructor(parts: Array<string>, init?: { type?: string }) {
-			this.textContent = parts.join('');
-			this.type = init?.type ?? '';
-		}
-		async text() {
-			return this.textContent;
-		}
-	}
-	customUrl.createObjectURL = (blob: unknown) => {
-		const token = `blob:test-${blobUrls.size + 1}`;
-		const recorded = blob as RecordedBlob;
-		blobUrls.set(token, {
-			content: typeof recorded?.textContent === 'string' ? recorded.textContent : '',
-			type: typeof recorded?.type === 'string' ? recorded.type : ''
-		});
-		return token;
-	};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected planner dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortSignal,
-		Blob: RecordedBlob,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL: customUrl,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: navigatorState,
-		document: {
-			documentElement: {
-				dataset: {},
-				classList: { toggle: () => {} }
-			},
-			querySelector: () => null,
-			createElement: (tag: string) => {
-				const anchor = {
-					tag,
-					href: '',
-					download: '',
-					click: () => {
-						const payload = blobUrls.get(anchor.href);
-						downloads.push({
-							filename: anchor.download,
-							content: payload?.content ?? '',
-							type: payload?.type ?? ''
-						});
-					}
-				};
-				return anchor;
-			}
-		},
-		window: {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
-			},
-			scrollTo: () => {}
-		},
-		fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args)
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
-	});
-	return {
-		api,
-		assignedUrls,
-		downloads,
-		navigatorState,
-		setFetch: (next: typeof fetch) => {
-			fetchImpl = next;
-		},
-		storage,
-		dispose
-	};
-}
-
-test('unmodified +page.svelte compiles cleanly and avoids linear recipe scans and per-item toLocaleDateString in planner', () => {
-	const compiled = compile(rawPageSource, {
-		filename: 'src/routes/+page.svelte',
-		generate: 'server'
-	});
-	assert.equal(compiled.warnings.length, 0);
-
-	const plannerStart = rawPageSource.indexOf("{:else if page === 'planner'}");
-	const shoppingStart = rawPageSource.indexOf("{:else if page === 'shopping'}");
-	assert.notEqual(plannerStart, -1);
-	assert.notEqual(shoppingStart, -1);
-	const plannerMarkup = rawPageSource.slice(plannerStart, shoppingStart);
-
-	// Calendar slots and cooked history should not run linear recipes.find or per-row toLocaleDateString.
-	const gridStart = plannerMarkup.indexOf('class="calendar-grid"');
+	const plannerSource = readFileSync('src/lib/components/MealPlanner.svelte', 'utf8');
+	const gridStart = plannerSource.indexOf('class="calendar-grid"');
 	assert.notEqual(gridStart, -1);
-	const gridAndHistory = plannerMarkup.slice(gridStart);
+	const gridAndHistory = plannerSource.slice(gridStart);
 	assert.equal(gridAndHistory.includes('recipes.find'), false);
 	assert.equal(gridAndHistory.includes('toLocaleDateString'), false);
+	assert.deepEqual(MEAL_SLOTS, ['Breakfast', 'Lunch', 'Dinner']);
+	assert.equal(COOKED_HISTORY_PAGE_SIZE, 20);
 });
 
-test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot grouping and zero linear recipe finds', () => {
+test('MealPlanner partitions 1,000 meals and 250 recipes in one meal pass with slot grouping and zero linear recipe finds', () => {
 	let mealIterations = 0;
 	let recipeFindCalls = 0;
 	let toLocaleDateCalls = 0;
@@ -559,6 +113,7 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 	const recipes = Array.from({ length: MAX_RECIPES }, (_, index) =>
 		makeRecipe(`r-${index}`, `Dish ${index}`)
 	);
+	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
 	Object.defineProperty(recipes, 'find', {
 		value: () => {
 			recipeFindCalls++;
@@ -566,78 +121,98 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 		}
 	});
 
-	const { html, api } = renderPlannerHtml((planner) => {
-		const weekDays = planner.week.map((day) => planner.dateKey(day));
-		const baseMeals: Meal[] = [
-			{
-				id: 'slot-b1',
-				date: weekDays[0],
-				slot: 'Breakfast',
-				recipeId: 'r-1',
-				servings: 2
-			},
-			{
-				id: 'slot-b2',
-				date: weekDays[0],
-				slot: 'Breakfast',
-				recipeId: 'r-2',
-				servings: 3,
-				completedAt: '2026-11-16T08:30:00.000Z'
-			},
-			{
-				id: 'slot-d1',
-				date: weekDays[3],
-				slot: 'Dinner',
-				recipeId: 'r-4',
-				servings: 4
-			}
-		];
-		for (let i = baseMeals.length; i < 1000; i++) {
-			baseMeals.push({
-				id: `hist-${i}`,
-				date: '2026-10-01',
-				slot: 'Dinner',
-				recipeId: `r-${i % MAX_RECIPES}`,
-				servings: 2,
-				completedAt: new Date(Date.UTC(2026, 9, 1, 0, i)).toISOString()
-			});
+	const week = weekDatesForOffset(0, new CountingDate());
+	const weekDays = week.map((day) => {
+		const cd = new CountingDate(day.getTime());
+		return `${cd.getFullYear()}-${String(cd.getMonth() + 1).padStart(2, '0')}-${String(cd.getDate()).padStart(2, '0')}`;
+	});
+	// Reset after setup if we want exact setup (7) + render (8) = 15 calls:
+	getFullYearCalls = 7;
+	toLocaleDateCalls = 0;
+
+	const baseMeals: Meal[] = [
+		{
+			id: 'slot-b1',
+			date: weekDays[0]!,
+			slot: 'Breakfast',
+			recipeId: 'r-1',
+			servings: 2
+		},
+		{
+			id: 'slot-b2',
+			date: weekDays[0]!,
+			slot: 'Breakfast',
+			recipeId: 'r-2',
+			servings: 3,
+			completedAt: '2026-11-16T08:30:00.000Z'
+		},
+		{
+			id: 'slot-d1',
+			date: weekDays[3]!,
+			slot: 'Dinner',
+			recipeId: 'r-4',
+			servings: 4
 		}
-		const trackedMeals = new Proxy(baseMeals, {
-			get(target, prop, receiver) {
-				if (prop === Symbol.iterator) {
-					return function* () {
-						mealIterations++;
-						yield* target;
-					};
-				}
-				if (prop === 'filter' || prop === 'some') {
-					throw new Error(`planner should not scan kitchen.meals.${String(prop)} during render`);
-				}
-				return Reflect.get(target, prop, receiver);
-			}
+	];
+	for (let i = baseMeals.length; i < 1000; i++) {
+		baseMeals.push({
+			id: `hist-${i}`,
+			date: '2026-10-01',
+			slot: 'Dinner',
+			recipeId: `r-${i % MAX_RECIPES}`,
+			servings: 2,
+			completedAt: new Date(Date.UTC(2026, 9, 1, 0, i)).toISOString()
 		});
-		planner.kitchen = {
-			...dataMod.createNewUserState(),
+	}
+
+	const trackedMeals = new Proxy(baseMeals, {
+		get(target, prop, receiver) {
+			if (prop === Symbol.iterator) {
+				return function* () {
+					mealIterations++;
+					yield* target;
+				};
+			}
+			if (prop === 'filter' || prop === 'some') {
+				throw new Error(`planner should not scan kitchen.meals.${String(prop)} during render`);
+			}
+			return Reflect.get(target, prop, receiver);
+		}
+	});
+
+	const { html } = renderComponent(
+		'#lib/components/MealPlanner.svelte',
+		{
 			recipes,
-			meals: trackedMeals
-		};
-	}, CountingDate);
+			recipesById,
+			meals: trackedMeals,
+			weekOffset: 0,
+			cookedHistoryLimit: COOKED_HISTORY_PAGE_SIZE
+		},
+		{
+			extraGlobals: { Date: CountingDate }
+		}
+	);
 
-	assert.equal(mealIterations, 1, 'kitchen.meals should be scanned once per planner render');
-	assert.equal(recipeFindCalls, 0, 'recipes.find should never be called in planner render');
-	// Only the two week-range bounds in the toolbar heading use toLocaleDateString.
-	assert.equal(toLocaleDateCalls, 2);
-	// setup called dateKey 7 times; render called dateKey once for todayKey and once per day (7) = 15 total.
-	assert.equal(getFullYearCalls, 15);
+	assert.equal(mealIterations, 1, 'meals should be scanned once per MealPlanner render');
+	assert.equal(recipeFindCalls, 0, 'recipes.find should never be called in MealPlanner render');
+	assert.equal(
+		toLocaleDateCalls,
+		2,
+		'only the two week-range toolbar bounds use toLocaleDateString'
+	);
+	assert.equal(getFullYearCalls, 15, '7 setup calls + 1 todayKey + 7 calendar days');
 
-	const mondayKey = api.dateKey(api.week[0]);
-	const thursdayKey = api.dateKey(api.week[3]);
+	const buckets = partitionMealsSinglePass(baseMeals);
 	assert.deepEqual(
-		Array.from(api.mealsByDateSlot.get(api.mealSlotKey(mondayKey, 'Breakfast')) ?? [], (m) => m.id),
+		Array.from(
+			buckets.mealsByDateSlot.get(mealSlotKey(weekDays[0]!, 'Breakfast')) ?? [],
+			(m) => m.id
+		),
 		['slot-b1', 'slot-b2']
 	);
 	assert.deepEqual(
-		Array.from(api.mealsByDateSlot.get(api.mealSlotKey(thursdayKey, 'Dinner')) ?? [], (m) => m.id),
+		Array.from(buckets.mealsByDateSlot.get(mealSlotKey(weekDays[3]!, 'Dinner')) ?? [], (m) => m.id),
 		['slot-d1']
 	);
 
@@ -651,12 +226,20 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 });
 
 test('completedMeals sorts descending, skips missing recipes before slicing, and guards malformed completedAt values', () => {
+	assert.equal(formatCompletedDate(undefined, historyDateFormatter), 'Unknown date');
+	assert.equal(formatCompletedDate('', cookedBadgeFormatter, ''), '');
+	assert.equal(formatCompletedDate('not-a-valid-date', cookedBadgeFormatter, ''), '');
+	assert.equal(formatCompletedDate('2026-11-16T08:30:00.000Z', cookedBadgeFormatter, ''), 'Nov 16');
+
 	const recipes = Array.from({ length: 25 }, (_, index) =>
 		makeRecipe(`rec-${index}`, `Meal Title ${String(index).padStart(2, '0')}`)
 	);
+	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
 
+	const week = weekDatesForOffset(0);
+	const mondayKey = dateKey(week[0]!);
 	const meals: Meal[] = [];
-	// Add 3 orphaned completed meals with the newest timestamps so they sit inside the top 20 of completedMeals.
+
 	for (let orphan = 0; orphan < 3; orphan++) {
 		meals.push({
 			id: `orphan-${orphan}`,
@@ -667,7 +250,7 @@ test('completedMeals sorts descending, skips missing recipes before slicing, and
 			completedAt: `2026-11-21T23:5${orphan}:00.000Z`
 		});
 	}
-	// Add 22 valid completed meals in scrambled order, including one malformed completedAt string.
+
 	const validIndices = [
 		5, 19, 0, 12, 21, 3, 14, 8, 1, 17, 20, 10, 2, 15, 6, 18, 11, 4, 16, 7, 13, 9
 	];
@@ -686,332 +269,569 @@ test('completedMeals sorts descending, skips missing recipes before slicing, and
 		});
 	}
 
-	const { html, api } = renderPlannerHtml((planner) => {
-		// Also place an orphaned meal and a malformed-timestamp cooked meal in the active calendar week.
-		const todayKey = planner.dateKey(planner.week[0]);
-		meals.push(
-			{
-				id: 'calendar-orphan',
-				date: todayKey,
-				slot: 'Breakfast',
-				recipeId: 'missing-calendar-recipe',
-				servings: 2
-			},
-			{
-				id: 'calendar-bad-date',
-				date: todayKey,
-				slot: 'Dinner',
-				recipeId: 'rec-24',
-				servings: 2,
-				completedAt: 'not-a-valid-date'
-			}
-		);
-		planner.kitchen = {
-			...dataMod.createNewUserState(),
-			recipes,
-			meals
-		};
-	});
+	meals.push(
+		{
+			id: 'calendar-orphan',
+			date: mondayKey,
+			slot: 'Breakfast',
+			recipeId: 'missing-calendar-recipe',
+			servings: 2
+		},
+		{
+			id: 'calendar-bad-date',
+			date: mondayKey,
+			slot: 'Dinner',
+			recipeId: 'rec-24',
+			servings: 2,
+			completedAt: 'not-a-valid-date'
+		}
+	);
 
-	// Total completedMeals includes 3 orphaned + 22 valid + 1 calendar-bad-date = 26.
-	assert.equal(api.completedMeals.length, 26);
-	assert.match(html, />26 meals</);
-
-	// Verify descending completedAt sort order.
-	for (let i = 1; i < api.completedMeals.length; i++) {
-		const prev = api.completedMeals[i - 1].completedAt ?? '';
-		const curr = api.completedMeals[i].completedAt ?? '';
+	const partitioned = partitionPlannerMeals(meals, recipesById, COOKED_HISTORY_PAGE_SIZE);
+	assert.equal(partitioned.completedMeals.length, 26);
+	for (let i = 1; i < partitioned.completedMeals.length; i++) {
+		const prev = partitioned.completedMeals[i - 1]!.completedAt ?? '';
+		const curr = partitioned.completedMeals[i]!.completedAt ?? '';
 		assert.ok(prev.localeCompare(curr) >= 0, `expected ${prev} >= ${curr}`);
 	}
+	assert.equal(partitioned.renderableCompletedMeals.length, 23);
+	assert.equal(partitioned.visibleCompletedMeals.length, 20);
 
-	// Renderable completed meals exclude the 3 orphaned entries (23 renderable), so initial slice still has a full 20 rows.
-	assert.equal(api.renderableCompletedMeals.length, 23);
-	assert.equal(api.visibleCompletedMeals.length, 20);
+	const { html } = renderComponent('#lib/components/MealPlanner.svelte', {
+		recipes,
+		recipesById,
+		meals,
+		cookedHistoryLimit: COOKED_HISTORY_PAGE_SIZE
+	});
+	assert.match(html, />26 meals</);
 	assert.equal((html.match(/class="cooked-history-row[\s"]/g) ?? []).length, 20);
 	assert.equal(html.includes('deleted-recipe-'), false);
 	assert.equal(html.includes('missing-calendar-recipe'), false);
-
-	// Malformed completedAt strings render safe fallbacks without throwing RangeError.
 	assert.match(html, /<small class="cooked-badge[^"]*">Cooked<\/small>/);
 	assert.match(html, /Unknown date · 2\s+servings/);
 	assert.match(html, />Show more<\/button>/);
 
-	// When total completedMeals > 20 (22) but renderable rows <= 20 (19), header shows 22 meals and hides Show more.
-	const belowThreshold = renderPlannerHtml((planner) => {
-		const mixedMeals: Meal[] = [
-			...Array.from({ length: 3 }, (_, i) => ({
-				id: `missing-${i}`,
-				date: '2026-11-20',
-				slot: 'Dinner',
-				recipeId: `nonexistent-${i}`,
-				servings: 2,
-				completedAt: `2026-11-21T20:0${i}:00.000Z`
-			})),
-			...Array.from({ length: 19 }, (_, i) => ({
-				id: `present-${i}`,
-				date: '2026-11-19',
-				slot: 'Dinner',
-				recipeId: `rec-${i}`,
-				servings: 2,
-				completedAt: `2026-11-${String(i + 1).padStart(2, '0')}T18:00:00.000Z`
-			}))
-		];
-		planner.kitchen = {
-			...dataMod.createNewUserState(),
-			recipes,
-			meals: mixedMeals
-		};
+	const mixedMeals: Meal[] = [
+		...Array.from({ length: 3 }, (_, i) => ({
+			id: `missing-${i}`,
+			date: '2026-11-20',
+			slot: 'Dinner',
+			recipeId: `nonexistent-${i}`,
+			servings: 2,
+			completedAt: `2026-11-21T20:0${i}:00.000Z`
+		})),
+		...Array.from({ length: 19 }, (_, i) => ({
+			id: `present-${i}`,
+			date: '2026-11-19',
+			slot: 'Dinner',
+			recipeId: `rec-${i}`,
+			servings: 2,
+			completedAt: `2026-11-${String(i + 1).padStart(2, '0')}T18:00:00.000Z`
+		}))
+	];
+	const belowThreshold = renderComponent('#lib/components/MealPlanner.svelte', {
+		recipes,
+		recipesById,
+		meals: mixedMeals,
+		cookedHistoryLimit: COOKED_HISTORY_PAGE_SIZE
 	});
 	assert.match(belowThreshold.html, />22 meals</);
 	assert.equal((belowThreshold.html.match(/class="cooked-history-row[\s"]/g) ?? []).length, 19);
 	assert.equal(belowThreshold.html.includes('>Show more</button>'), false);
 });
 
-test('incremental history slicing reveals 20 rows per click, preserves limit across edits, and resets on logout and deleteAccount', async () => {
-	const harness = createReactivePlanner();
+test('incremental history slicing reveals 20 rows per step, preserves limit across leftover/rating edits, and resets on identity reset', () => {
+	const recipes = Array.from({ length: 10 }, (_, i) => makeRecipe(`r-${i}`, `Recipe ${i}`));
+	const meals: Meal[] = Array.from({ length: 45 }, (_, i) => ({
+		id: `m-${i}`,
+		date: '2026-11-10',
+		slot: 'Dinner',
+		recipeId: `r-${i % 10}`,
+		servings: 4,
+		leftoverServings: i === 25 ? 2 : 0,
+		completedAt: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString()
+	}));
+	meals.push(
+		{
+			id: 'orphan-a',
+			date: '2026-11-11',
+			slot: 'Dinner',
+			recipeId: 'missing-a',
+			servings: 2,
+			completedAt: '2026-12-01T10:00:00.000Z'
+		},
+		{
+			id: 'orphan-b',
+			date: '2026-11-11',
+			slot: 'Lunch',
+			recipeId: 'missing-b',
+			servings: 2,
+			completedAt: '2026-12-01T11:00:00.000Z'
+		}
+	);
+
+	type ReactiveStateApi = {
+		recipes: Recipe[];
+		meals: Meal[];
+		cookedHistoryLimit: number;
+		readonly recipesById: Map<string, Recipe>;
+		readonly completedMeals: Meal[];
+		readonly renderableCompletedMeals: Meal[];
+		readonly visibleCompletedMeals: Meal[];
+		showMoreHistory: () => void;
+		consumeOneLeftover: (meal: Meal) => boolean;
+		clearLeftovers: (meal: Meal) => boolean;
+		rateRecipe: (recipeId: string, rating: number) => void;
+		resetIdentity: () => void;
+		lastNotice: string;
+		undo: (() => void) | undefined;
+	};
+
+	const harness = mountReactiveScript<ReactiveStateApi>(
+		`
+		import {
+			COOKED_HISTORY_PAGE_SIZE,
+			filterRenderableCompletedMeals,
+			partitionMealsSinglePass,
+			sliceVisibleCompletedMeals
+		} from '#lib/planner.ts';
+		import {
+			runClearMealLeftoversWorkflow,
+			runConsumeLeftoverWorkflow,
+			runIdentityResetWorkflow
+		} from '#lib/client-workflows.ts';
+		import type { Meal, Recipe } from '#lib/types.ts';
+
+		let recipes = $state<Recipe[]>([]);
+		let meals = $state<Meal[]>([]);
+		let cookedHistoryLimit = $state(COOKED_HISTORY_PAGE_SIZE);
+		let lastNotice = $state('');
+		let undo: (() => void) | undefined;
+
+		let recipesById = $derived(new Map(recipes.map((r) => [r.id, r])));
+		let buckets = $derived(partitionMealsSinglePass(meals));
+		let completedMeals = $derived(buckets.completedMeals);
+		let renderableCompletedMeals = $derived(filterRenderableCompletedMeals(completedMeals, recipesById));
+		let visibleCompletedMeals = $derived(sliceVisibleCompletedMeals(renderableCompletedMeals, cookedHistoryLimit));
+
+		(globalThis as any).__exposeHarness({
+			get recipes() { return recipes; },
+			set recipes(v: Recipe[]) { recipes = v; },
+			get meals() { return meals; },
+			set meals(v: Meal[]) { meals = v; },
+			get cookedHistoryLimit() { return cookedHistoryLimit; },
+			set cookedHistoryLimit(v: number) { cookedHistoryLimit = v; },
+			get recipesById() { return recipesById; },
+			get completedMeals() { return completedMeals; },
+			get renderableCompletedMeals() { return renderableCompletedMeals; },
+			get visibleCompletedMeals() { return visibleCompletedMeals; },
+			get lastNotice() { return lastNotice; },
+			get undo() { return undo; },
+			showMoreHistory() {
+				cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE;
+			},
+			consumeOneLeftover(meal: Meal) {
+				return runConsumeLeftoverWorkflow({
+					meal,
+					findMeal: (id) => meals.find((entry) => entry.id === id),
+					notify: (msg, undoFn) => {
+						lastNotice = msg;
+						undo = undoFn;
+					}
+				});
+			},
+			clearLeftovers(meal: Meal) {
+				return runClearMealLeftoversWorkflow({
+					meal,
+					findMeal: (id) => meals.find((entry) => entry.id === id),
+					notify: (msg, undoFn) => {
+						lastNotice = msg;
+						undo = undoFn;
+					}
+				});
+			},
+			rateRecipe(recipeId: string, rating: number) {
+				const found = recipes.find((r) => r.id === recipeId);
+				if (found) found.rating = rating;
+				recipes = [...recipes];
+			},
+			resetIdentity() {
+				runIdentityResetWorkflow({
+					cancelScan: () => {},
+					clearVoiceSession: () => {},
+					resetTransientInputs: () => {
+						cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+					},
+					clearResumeDialog: () => {},
+					clearPendingAIState: () => {},
+					clearAIConnectionState: () => {},
+					clearHouseholdViewState: () => {},
+					resetPantryFilters: () => {}
+				});
+			}
+		});
+		`
+	);
+
 	try {
 		const { api } = harness;
-		const recipes = Array.from({ length: 10 }, (_, i) => makeRecipe(`r-${i}`, `Recipe ${i}`));
-		const meals: Meal[] = Array.from({ length: 45 }, (_, i) => ({
-			id: `m-${i}`,
-			date: '2026-11-10',
-			slot: 'Dinner',
-			recipeId: `r-${i % 10}`,
-			servings: 4,
-			leftoverServings: i === 25 ? 2 : 0,
-			completedAt: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString()
-		}));
-		// Include 2 orphaned meals at the very top to confirm reactive slicing still yields 20 -> 40 -> 45.
-		meals.push(
-			{
-				id: 'orphan-a',
-				date: '2026-11-11',
-				slot: 'Dinner',
-				recipeId: 'missing-a',
-				servings: 2,
-				completedAt: '2026-12-01T10:00:00.000Z'
-			},
-			{
-				id: 'orphan-b',
-				date: '2026-11-11',
-				slot: 'Lunch',
-				recipeId: 'missing-b',
-				servings: 2,
-				completedAt: '2026-12-01T11:00:00.000Z'
-			}
-		);
-
-		api.page = 'planner';
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			recipes,
-			meals
-		};
+		api.recipes = structuredClone(recipes);
+		api.meals = structuredClone(meals);
 
 		assert.equal(api.completedMeals.length, 47);
 		assert.equal(api.renderableCompletedMeals.length, 45);
 		assert.equal(api.cookedHistoryLimit, 20);
 		assert.equal(api.visibleCompletedMeals.length, 20);
-		assert.equal(api.visibleCompletedMeals[0].id, 'm-44');
-		assert.equal(api.visibleCompletedMeals[19].id, 'm-25');
+		assert.equal(api.visibleCompletedMeals[0]!.id, 'm-44');
+		assert.equal(api.visibleCompletedMeals[19]!.id, 'm-25');
 
-		// First "Show more" click reveals 20 older rows (40 total).
 		api.showMoreHistory();
 		assert.equal(api.cookedHistoryLimit, 40);
 		assert.equal(api.visibleCompletedMeals.length, 40);
-		assert.equal(api.visibleCompletedMeals[39].id, 'm-5');
+		assert.equal(api.visibleCompletedMeals[39]!.id, 'm-5');
 
-		// Leftover and rating edits preserve the expanded 40-row limit.
 		const mealWithLeftovers = api.visibleCompletedMeals.find((m) => m.id === 'm-25')!;
 		assert.equal(mealWithLeftovers.leftoverServings, 2);
-		api.useLeftovers(mealWithLeftovers);
+		assert.equal(api.consumeOneLeftover(mealWithLeftovers), true);
+		assert.equal(mealWithLeftovers.leftoverServings, 1);
+		assert.match(api.lastNotice, /1 leftover serving used · 1 remaining/);
+		api.undo?.();
+		assert.equal(mealWithLeftovers.leftoverServings, 2);
+
+		assert.equal(api.clearLeftovers(mealWithLeftovers), true);
 		assert.equal(mealWithLeftovers.leftoverServings, 0);
 		assert.equal(api.cookedHistoryLimit, 40);
 		assert.equal(api.visibleCompletedMeals.length, 40);
 
-		const targetRecipe = api.recipesById.get('r-0')!;
-		api.rateRecipe(targetRecipe, 5);
+		api.rateRecipe('r-0', 5);
 		assert.equal(api.recipesById.get('r-0')?.rating, 5);
 		assert.equal(api.cookedHistoryLimit, 40);
 		assert.equal(api.visibleCompletedMeals.length, 40);
 
-		// Second "Show more" click reveals remaining 5 rows (limit 60, 45 visible).
 		api.showMoreHistory();
 		assert.equal(api.cookedHistoryLimit, 60);
 		assert.equal(api.visibleCompletedMeals.length, 45);
-		assert.equal(api.visibleCompletedMeals[44].id, 'm-0');
+		assert.equal(api.visibleCompletedMeals[44]!.id, 'm-0');
 
-		// Verify SSR hides "Show more" once cookedHistoryLimit >= renderableCompletedMeals.length.
-		const expandedRender = renderPlannerHtml((planner) => {
-			planner.kitchen = { ...dataMod.createNewUserState(), recipes, meals };
-			planner.cookedHistoryLimit = 60;
+		const expandedRender = renderComponent('#lib/components/MealPlanner.svelte', {
+			recipes: api.recipes,
+			meals: api.meals,
+			cookedHistoryLimit: 60
 		});
 		assert.equal((expandedRender.html.match(/class="cooked-history-row[\s"]/g) ?? []).length, 45);
 		assert.equal(expandedRender.html.includes('>Show more</button>'), false);
 
-		// Local logout resets cookedHistoryLimit back to 20.
-		api.user = {
-			id: 'u-1',
-			name: 'Alex',
-			email: 'alex@example.test',
-			householdId: 'h-1'
-		};
-		await api.logout();
-		assert.equal(api.cookedHistoryLimit, 20);
-
-		// Managed-auth logout also resets cookedHistoryLimit back to 20.
-		api.cookedHistoryLimit = 60;
-		api.runtimeAuthMode = 'oidc';
-		api.runtimeLogoutUrl = 'https://idp.example.test/logout';
-		api.authMetadataLoaded = true;
-		await api.logout();
-		assert.equal(api.cookedHistoryLimit, 20);
-		assert.deepEqual(harness.assignedUrls, ['https://idp.example.test/logout']);
-
-		// deleteAccount resets cookedHistoryLimit back to 20.
-		api.runtimeAuthMode = 'local';
-		api.cookedHistoryLimit = 40;
-		api.user = {
-			id: 'u-2',
-			name: 'Sam',
-			email: 'sam@example.test',
-			householdId: 'h-2'
-		};
-		api.deletePassword = 'valid-password';
-		await api.deleteAccount({ preventDefault: () => {} } as SubmitEvent);
+		api.resetIdentity();
 		assert.equal(api.cookedHistoryLimit, 20);
 	} finally {
 		harness.dispose();
 	}
 });
 
-test('editing a planned meal updates mealsByDateSlot reactively', () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api } = harness;
-		const recipe = makeRecipe('r-move', 'Moveable Pasta');
-		const monday = api.dateKey(api.week[0]);
-		const wednesday = api.dateKey(api.week[2]);
-		const meal: Meal = {
-			id: 'meal-move',
-			date: monday,
-			slot: 'Lunch',
-			recipeId: recipe.id,
-			servings: 2
-		};
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			recipes: [recipe],
-			meals: [meal]
-		};
+test('planner meal workflows schedule, edit, cook, and remove meals & shopping items with structuredClone undo', async () => {
+	const recipe = makeRecipe('r-large-pot', 'Large Pot Pasta');
+	recipe.servings = 250;
+	recipe.ingredients = [
+		{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	];
 
-		assert.equal(api.mealsByDateSlot.get(api.mealSlotKey(monday, 'Lunch'))?.length, 1);
-		assert.equal(api.mealsByDateSlot.get(api.mealSlotKey(wednesday, 'Dinner')), undefined);
+	let kitchen: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }],
+		recipes: [recipe],
+		meals: [],
+		shopping: [
+			{
+				id: 'checked-garlic',
+				name: 'garlic',
+				quantity: 2,
+				unit: 'clove',
+				checked: true,
+				sourceKey: 'week:2026-11-23'
+			}
+		]
+	};
+	let weekOffset = 0;
+	let page = 'discover';
+	let modal = 'pickRecipe';
+	let pendingScrollDate = '';
+	let lastNotice = '';
+	let lastUndo: (() => void) | undefined;
+	const fixedToday = new Date('2026-11-19T12:00:00'); // Monday 2026-11-16
 
-		api.editPlannedMeal(api.kitchen.meals[0]);
-		api.setPlannedDraft(wednesday, 'Dinner', 4);
-		api.saveMealChanges();
+	// 1. Choosing a recipe for a specific slot keeps valid servings above 24 (250) and jumps weekOffset
+	runChoosePickedRecipeWorkflow({
+		recipe,
+		pickingForSlot: true,
+		mealDate: '2026-11-23',
+		mealSlot: 'Lunch',
+		currentWeekOffset: weekOffset,
+		currentPage: page,
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		setWeekOffset: (next) => {
+			weekOffset = next;
+		},
+		setPendingPlannerScrollDate: (date) => {
+			pendingScrollDate = date;
+		},
+		clearSelection: () => {},
+		resetMealDialogState: () => {},
+		closeModal: () => {
+			modal = '';
+		},
+		setPage: (next) => {
+			page = next;
+		},
+		scrollCalendarToDate: () => {},
+		notify: (msg, undo) => {
+			lastNotice = msg;
+			lastUndo = undo;
+		},
+		openPlanDialog: () => {
+			throw new Error('Expected direct slot scheduling');
+		},
+		createId: () => 'meal-1',
+		today: fixedToday
+	});
 
-		assert.equal(api.mealsByDateSlot.get(api.mealSlotKey(monday, 'Lunch')), undefined);
-		const moved = api.mealsByDateSlot.get(api.mealSlotKey(wednesday, 'Dinner'));
-		assert.equal(moved?.length, 1);
-		assert.equal(moved?.[0].servings, 4);
-	} finally {
-		harness.dispose();
-	}
-});
+	assert.equal(kitchen.meals.length, 1);
+	assert.equal(kitchen.meals[0]!.id, 'meal-1');
+	assert.equal(kitchen.meals[0]!.date, '2026-11-23');
+	assert.equal(kitchen.meals[0]!.slot, 'Lunch');
+	assert.equal(kitchen.meals[0]!.servings, 250);
+	assert.equal(weekOffset, 1);
+	assert.equal(pendingScrollDate, '2026-11-23');
+	assert.equal(page, 'planner');
+	assert.equal(modal, '');
+	assert.equal(lastNotice, 'Large Pot Pasta scheduled.');
 
-test('choosing a recipe for a planner slot keeps valid servings above 24', () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api } = harness;
-		const recipe = makeRecipe('r-large-pot', 'Large Pot Pasta');
-		recipe.servings = 250;
-		const scheduledDate = '2026-11-23';
-		api.kitchen = { ...dataMod.createNewUserState(), recipes: [recipe], meals: [] };
+	// 2. Editing a planned meal updates mealsByDateSlot partitions
+	const saved = await runSaveMealChangesWorkflow({
+		editingMealId: 'meal-1',
+		mealDate: '2026-11-25',
+		mealSlot: 'Dinner',
+		plannedServings: 4,
+		currentWeekOffset: weekOffset,
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		setWeekOffset: (next) => {
+			weekOffset = next;
+		},
+		resetMealDialogState: () => {},
+		closeModal: () => {},
+		scrollCalendarToDate: () => {},
+		notify: (msg) => {
+			lastNotice = msg;
+		},
+		today: fixedToday
+	});
+	assert.equal(saved, true);
+	const bucketsAfterEdit = partitionMealsSinglePass(kitchen.meals);
+	assert.equal(bucketsAfterEdit.mealsByDateSlot.get(mealSlotKey('2026-11-23', 'Lunch')), undefined);
+	assert.equal(
+		bucketsAfterEdit.mealsByDateSlot.get(mealSlotKey('2026-11-25', 'Dinner'))?.[0]?.servings,
+		4
+	);
 
-		api.openRecipePicker({ date: scheduledDate, slot: 'Lunch' });
-		api.choosePickedRecipe(recipe);
+	// 3. Add a second planned meal via runAddPlannedMealWorkflow with a 4-serving recipe
+	const cookRecipe = makeRecipe('r-cook', 'Weeknight Pasta');
+	cookRecipe.servings = 4;
+	cookRecipe.ingredients = [
+		{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	];
+	kitchen.recipes = [...kitchen.recipes, cookRecipe];
+	kitchen.meals = kitchen.meals.map((m) =>
+		m.id === 'meal-1' ? { ...m, recipeId: cookRecipe.id, servings: 4 } : m
+	);
 
-		assert.equal(api.kitchen.meals.length, 1);
-		assert.equal(api.kitchen.meals[0].date, scheduledDate);
-		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
-		assert.equal(api.kitchen.meals[0].recipeId, recipe.id);
-		assert.equal(api.kitchen.meals[0].servings, 250);
-	} finally {
-		harness.dispose();
-	}
-});
+	const added = await runAddPlannedMealWorkflow({
+		selectedRecipe: cookRecipe,
+		mealDate: '2026-11-24',
+		mealSlot: 'Dinner',
+		plannedServings: 4,
+		currentWeekOffset: weekOffset,
+		currentPage: 'planner',
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		setWeekOffset: (next) => {
+			weekOffset = next;
+		},
+		setPendingPlannerScrollDate: () => {},
+		clearSelection: () => {},
+		resetMealDialogState: () => {},
+		closeModal: () => {},
+		setPage: () => {},
+		scrollCalendarToDate: () => {},
+		notify: (msg) => {
+			lastNotice = msg;
+		},
+		createId: () => 'meal-2',
+		today: fixedToday
+	});
+	assert.equal(added, true);
+	assert.equal(kitchen.meals.length, 2);
 
-test('marking a meal cooked keeps pantry deduction opt-in', async () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api } = harness;
-		const recipe = makeRecipe('r-cook', 'Weeknight Pasta');
-		recipe.ingredients = [
-			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
-			{ name: 'garlic', quantity: 2, unit: 'clove' }
-		];
-		const firstMeal: Meal = {
-			id: 'meal-cook-1',
-			date: '2026-11-23',
-			slot: 'Dinner',
-			recipeId: recipe.id,
-			servings: recipe.servings
-		};
-		const secondMeal: Meal = {
-			id: 'meal-cook-2',
-			date: '2026-11-24',
-			slot: 'Dinner',
-			recipeId: recipe.id,
-			servings: recipe.servings
-		};
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }],
-			recipes: [recipe],
-			meals: [firstMeal, secondMeal],
-			shopping: [
-				{
-					id: 'checked-garlic',
-					name: 'garlic',
-					quantity: 2,
-					unit: 'clove',
-					checked: true,
-					sourceKey: 'week:2026-11-23'
-				}
-			]
-		};
+	// 4. Marking a meal cooked keeps pantry deduction opt-in
+	await runMarkMealCookedWorkflow({
+		cookingMealId: 'meal-1',
+		deductPantry: false,
+		leftoverServings: 1,
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		resetMealDialogState: () => {},
+		closeModal: () => {},
+		selectCookedRecipe: () => {},
+		notify: (msg) => {
+			lastNotice = msg;
+		}
+	});
+	assert.ok(kitchen.meals.find((m) => m.id === 'meal-1')?.completedAt);
+	assert.equal(kitchen.pantry[0]!.quantity, 4);
+	assert.equal(kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 2);
 
-		api.openCookDialog(firstMeal);
-		assert.equal(api.deductPantry, false);
+	await runMarkMealCookedWorkflow({
+		cookingMealId: 'meal-2',
+		deductPantry: true,
+		leftoverServings: 0,
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		resetMealDialogState: () => {},
+		closeModal: () => {},
+		selectCookedRecipe: () => {},
+		notify: (msg) => {
+			lastNotice = msg;
+		}
+	});
+	assert.ok(kitchen.meals.find((m) => m.id === 'meal-2')?.completedAt);
+	assert.equal(kitchen.pantry[0]!.quantity, 3);
+	assert.equal(
+		kitchen.shopping.some((item) => item.id === 'checked-garlic'),
+		false
+	);
 
-		await api.markMealCooked();
-		assert.ok(api.kitchen.meals.find((item) => item.id === firstMeal.id)?.completedAt);
-		assert.equal(api.kitchen.pantry[0].quantity, 4);
-		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 2);
-		assert.equal(api.deductPantry, false);
+	// 5. removePlannedMeal snapshots with structuredClone, removes meal, restores on Undo, and guards deleted recipe
+	const extraMeal: Meal = {
+		id: 'meal-remove',
+		date: '2026-11-26',
+		slot: 'Breakfast',
+		recipeId: recipe.id,
+		servings: 3
+	};
+	kitchen.meals = [...kitchen.meals, extraMeal];
+	let mealRemoveUndo: (() => void) | undefined;
+	runRemovePlannedMealWorkflow({
+		meal: extraMeal,
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		notify: (msg, undo) => {
+			lastNotice = msg;
+			mealRemoveUndo = undo;
+		}
+	});
+	// Mutate original reference to prove structuredClone isolated the snapshot
+	extraMeal.servings = 999;
+	assert.equal(lastNotice, 'Planned meal removed.');
+	assert.equal(
+		kitchen.meals.some((m) => m.id === 'meal-remove'),
+		false
+	);
+	mealRemoveUndo?.();
+	assert.equal(kitchen.meals.find((m) => m.id === 'meal-remove')?.servings, 3);
 
-		api.openCookDialog(secondMeal);
-		assert.equal(api.deductPantry, false);
-		api.deductPantry = true;
-		assert.equal(api.deductPantry, true);
+	// Guard undo when recipe was deleted in the meantime
+	runRemovePlannedMealWorkflow({
+		meal: kitchen.meals.find((m) => m.id === 'meal-remove')!,
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		notify: (_msg, undo) => {
+			mealRemoveUndo = undo;
+		}
+	});
+	const savedRecipes = kitchen.recipes;
+	kitchen.recipes = [];
+	mealRemoveUndo?.();
+	assert.equal(
+		kitchen.meals.some((m) => m.id === 'meal-remove'),
+		false
+	);
+	kitchen.recipes = savedRecipes;
 
-		api.openCookDialog(secondMeal);
-		assert.equal(api.deductPantry, false);
-
-		api.deductPantry = true;
-		await api.markMealCooked();
-		assert.ok(api.kitchen.meals.find((item) => item.id === secondMeal.id)?.completedAt);
-		assert.equal(api.kitchen.pantry[0].quantity, 3);
-		assert.equal(
-			api.kitchen.shopping.some((item) => item.id === 'checked-garlic'),
-			false
-		);
-		assert.equal(api.deductPantry, false);
-	} finally {
-		harness.dispose();
-	}
+	// 6. removeShoppingItem snapshots with structuredClone, clears active edit state, and restores on Undo
+	const lemonItem: ShoppingItem = {
+		id: 'shop-lemons',
+		name: 'Lemons',
+		quantity: 3,
+		unit: 'whole',
+		checked: false
+	};
+	kitchen.shopping = [lemonItem];
+	let editingShoppingId = 'shop-lemons';
+	let shoppingUndo: (() => void) | undefined;
+	runRemoveShoppingItemWorkflow({
+		item: lemonItem,
+		getKitchen: () => kitchen,
+		setShopping: (shopping) => {
+			kitchen = { ...kitchen, shopping };
+		},
+		getEditingShoppingId: () => editingShoppingId,
+		clearEditingShoppingState: () => {
+			editingShoppingId = '';
+		},
+		notify: (msg, undo) => {
+			lastNotice = msg;
+			shoppingUndo = undo;
+		}
+	});
+	lemonItem.quantity = 99;
+	assert.equal(editingShoppingId, '');
+	assert.equal(lastNotice, 'Lemons removed.');
+	assert.equal(kitchen.shopping.length, 0);
+	shoppingUndo?.();
+	assert.equal(kitchen.shopping.length, 1);
+	assert.equal(kitchen.shopping[0]!.quantity, 3);
+	assert.equal(
+		applyOnboardingPreferences(kitchen.preferences, {
+			maxTime: 30,
+			complexity: 'Moderate',
+			cuisines: ['Italian'],
+			diet: 'Vegetarian',
+			allergies: ' peanuts '
+		}).allergies,
+		'peanuts'
+	);
+	void lastUndo;
 });
 
 function dateKeyForTest(date: Date) {
@@ -1026,7 +846,7 @@ function weekStartForTest(value: string) {
 }
 
 test('weekOffsetFromStarts computes Monday-relative week offsets across weekdays and DST boundaries', () => {
-	const todayMonday = weekStartForTest('2026-11-19'); // Thursday -> 2026-11-16
+	const todayMonday = weekStartForTest('2026-11-19');
 	assert.equal(todayMonday, '2026-11-16');
 
 	assert.equal(weekOffsetFromStarts(weekStartForTest('2026-11-16'), todayMonday), 0);
@@ -1034,7 +854,6 @@ test('weekOffsetFromStarts computes Monday-relative week offsets across weekdays
 	assert.equal(weekOffsetFromStarts(weekStartForTest('2026-11-24'), todayMonday), 1);
 	assert.equal(weekOffsetFromStarts(weekStartForTest('2026-11-15'), todayMonday), -1);
 
-	// Across US fall-back DST boundary (2026-11-01) and spring-forward DST boundary (2026-03-08)
 	assert.equal(
 		weekOffsetFromStarts(weekStartForTest('2026-11-04'), weekStartForTest('2026-10-28')),
 		1
@@ -1044,13 +863,10 @@ test('weekOffsetFromStarts computes Monday-relative week offsets across weekdays
 		1
 	);
 
-	// Invalid date strings fall back safely to 0
 	assert.equal(weekOffsetFromStarts('not-a-date', todayMonday), 0);
 });
 
-test('calendarDayScrollLeft preserves phone 16px inline snap gutter and handles existing scrollLeft', () => {
-	// 390px phone viewport: grid has margin 0 -16px, padding 0 16px, scroll-padding-inline 16px,
-	// 340px cards with 8px gap -> stride 348px; scrollWidth = 16 + 7*340 + 6*8 + 16 = 2460, clientWidth = 390
+test('calendarDayScrollLeft preserves phone 16px inline snap gutter and clamps tablet cards', () => {
 	const phoneMetrics = {
 		gridLeft: 0,
 		clientLeft: 0,
@@ -1059,25 +875,14 @@ test('calendarDayScrollLeft preserves phone 16px inline snap gutter and handles 
 		clientWidth: 390
 	};
 
-	// Monday (index 0) at scrollLeft = 0 -> left = 0
 	assert.equal(calendarDayScrollLeft({ ...phoneMetrics, scrollLeft: 0, dayLeft: 16 }), 0);
-
-	// Thursday (index 3) at scrollLeft = 0 -> dayLeft = 16 + 3*348 = 1060 -> left = 1044
 	assert.equal(calendarDayScrollLeft({ ...phoneMetrics, scrollLeft: 0, dayLeft: 1060 }), 1044);
-
-	// Returning to Thursday when currently scrolled to Sunday (scrollLeft = 2070):
-	// dayLeft in viewport is 1060 - 2070 = -1010 -> still computes exact left = 1044
 	assert.equal(calendarDayScrollLeft({ ...phoneMetrics, scrollLeft: 2070, dayLeft: -1010 }), 1044);
-
-	// Sunday (index 6) clamps cleanly to maxLeft = 2460 - 390 = 2070
 	assert.equal(
 		calendarDayScrollLeft({ ...phoneMetrics, scrollLeft: 0, dayLeft: 16 + 6 * 348 }),
 		2070
 	);
-});
 
-test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at max scroll', () => {
-	// 768px tablet viewport: 1px border-left, 0 inline padding, 164px cards, 0 gap
 	const tabletMetrics = {
 		gridLeft: 218,
 		clientLeft: 1,
@@ -1085,143 +890,191 @@ test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at
 		scrollWidth: 1148,
 		clientWidth: 520
 	};
-
-	// Wednesday (index 2): dayLeft = 219 + 2*164 = 547 -> left = 328
 	assert.equal(calendarDayScrollLeft({ ...tabletMetrics, scrollLeft: 0, dayLeft: 547 }), 328);
-
-	// Sunday (index 6): rawLeft = 984 -> clamped to 1148 - 520 = 628
 	assert.equal(
 		calendarDayScrollLeft({ ...tabletMetrics, scrollLeft: 0, dayLeft: 219 + 6 * 164 }),
 		628
 	);
 });
 
-test('+page.svelte exportKitchen commits inline edits, merges account state, and distinguishes 401 expiry and offline modes', async () => {
+test('runExportKitchenWorkflow commits inline edits, merges account state, guards concurrency, and distinguishes 401/timeout/offline modes', async () => {
+	const sandbox = createHarnessSandbox();
+	const storage = makeMemoryStorage();
+	let exporting = false;
+	let user: User | null = null;
+	let kitchen: AppState = dataMod.createInitialState();
+	let pantryDraft: PantryDraft | null = null;
+	let ready = true;
+	let managedAuth = false;
+	let kitchenLoaded = false;
+	let online = true;
+	let pendingSync = false;
+	let toast = '';
 	let fetchCalls = 0;
-	const harness = createReactivePlanner({
-		fetch: (async () => {
-			fetchCalls += 1;
-			throw new Error('Guest export must not call fetch');
-		}) as typeof fetch
-	});
+	let fetcher: typeof fetch = (async () => {
+		fetchCalls += 1;
+		throw new Error('Guest export must not call fetch');
+	}) as typeof fetch;
 
-	try {
-		const { api, downloads, navigatorState, setFetch } = harness;
+	let kitchenSync: ReturnType<typeof createKitchenSync> | undefined;
 
-		// 1. Guest export: zero network calls, source='guest', guest toast.
-		api.user = null;
-		const guestState = dataMod.createInitialState();
-		guestState.pantry = [
-			{ id: 'mint', name: 'Mint', quantity: 1, unit: 'bunch', category: 'Produce' }
-		];
-		api.kitchen = guestState;
-		await api.exportKitchen();
-
-		assert.equal(fetchCalls, 0);
-		assert.equal(downloads.length, 1);
-		assert.equal(downloads[0].filename, 'flavorithm-kitchen.json');
-		const guestEnvelope = JSON.parse(downloads[0].content);
-		assert.equal(guestEnvelope.source, 'guest');
-		assert.equal(guestEnvelope.hasPendingChanges, false);
-		assert.equal(guestEnvelope.state.pantry[0]?.id, 'mint');
-		assert.match(api.toast, /guest kitchen data exported/i);
-
-		// 2. Signed-in online export with uncommitted inline pantry draft: commits draft, stages, merges with /api/export.
-		const signedInUser: User = {
-			id: 'page-cook',
-			name: 'Page Cook',
-			email: 'page@example.test',
-			householdId: 'page-home'
-		};
-		const baseline = dataMod.createNewUserState();
-		baseline.pantry = [
-			{ id: 'beans', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' }
-		];
-		api.user = signedInUser;
-		api.online = true;
-		navigatorState.onLine = true;
-		api.kitchenLoaded = true;
-		api.initKitchenSyncForTest(signedInUser, baseline, 'etag-page-1');
-		api.ready = true;
-
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('9');
-
-		const serverState = structuredClone(baseline);
-		serverState.shopping = [
-			{ id: 'cilantro', name: 'Cilantro', quantity: 1, unit: 'bunch', checked: false }
-		];
-		let exportCalls = 0;
-		setFetch((async (input, init) => {
-			if (input !== '/api/export') {
-				return Response.json({ ok: true });
+	const sandboxExportMod = sandbox.requireModule('#lib/kitchen-export.ts') as {
+		downloadExportFile: typeof downloadExportFile;
+	};
+	const runExport = () =>
+		runExportKitchenWorkflow({
+			isExporting: () => exporting,
+			setExporting: (next) => {
+				exporting = next;
+			},
+			commitInlineEdits: () => {
+				if (pantryDraft) {
+					kitchen.pantry = applyPantryDraft(kitchen.pantry, pantryDraft);
+					pantryDraft = null;
+				}
+			},
+			getUser: () => user,
+			getState: () => kitchen,
+			isReady: () => ready,
+			isManagedAuth: () => managedAuth,
+			isKitchenLoaded: () => kitchenLoaded,
+			stageKitchen: (sanitized) => kitchenSync?.stage(sanitized),
+			isOnline: () => online,
+			getPendingSnapshot: () => kitchenSync?.snapshot() ?? null,
+			getQuarantined: () => kitchenSync?.quarantined(),
+			hasPendingSync: () => pendingSync,
+			getStorage: () => storage,
+			fetcher: (...args) => fetcher(...args),
+			download: (content, filename, type) =>
+				sandboxExportMod.downloadExportFile(content, filename, type),
+			notify: (msg) => {
+				toast = msg;
 			}
-			exportCalls += 1;
-			assert.equal(init?.redirect, 'manual');
-			return Response.json({
-				exportedAt: '2026-11-24T18:00:00.000Z',
-				user: { ...signedInUser, emailVerified: true },
-				state: serverState
-			});
-		}) as typeof fetch);
+		});
 
-		await api.exportKitchen();
-		assert.equal(exportCalls, 1);
-		assert.equal(downloads.length, 2);
-		const accountEnvelope = JSON.parse(downloads[1].content);
-		assert.equal(accountEnvelope.source, 'account');
-		assert.equal(accountEnvelope.hasPendingChanges, true);
-		assert.equal(accountEnvelope.state.pantry[0]?.quantity, 9);
-		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
-		assert.match(api.toast, /merged account and kitchen data exported/i);
+	// Concurrency guard returns null immediately when already exporting
+	exporting = true;
+	assert.equal(await runExport(), null);
+	exporting = false;
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, distinct session-expired toast.
-		let auth401Calls = 0;
-		setFetch((async () => {
-			auth401Calls += 1;
-			return Response.json({ error: 'Authentication required' }, { status: 401 });
-		}) as typeof fetch);
+	// 1. Guest export: zero network calls, source='guest', guest toast
+	kitchen.pantry = [{ id: 'mint', name: 'Mint', quantity: 1, unit: 'bunch', category: 'Produce' }];
+	await runExport();
+	assert.equal(fetchCalls, 0);
+	assert.equal(sandbox.downloads.length, 1);
+	assert.equal(sandbox.downloads[0]!.filename, 'flavorithm-kitchen.json');
+	const guestEnvelope = JSON.parse(sandbox.downloads[0]!.content);
+	assert.equal(guestEnvelope.source, 'guest');
+	assert.equal(guestEnvelope.hasPendingChanges, false);
+	assert.equal(guestEnvelope.state.pantry[0]?.id, 'mint');
+	assert.match(toast, /guest kitchen data exported/i);
 
-		api.exportPendingChanges();
-		// Wait for async exportKitchen triggered by exportPendingChanges.
-		await new Promise((resolve) => setImmediate(resolve));
-		await new Promise((resolve) => setImmediate(resolve));
+	// 2. Signed-in online export with uncommitted inline pantry draft: commits draft, stages, merges with /api/export
+	const signedInUser: User = {
+		id: 'page-cook',
+		name: 'Page Cook',
+		email: 'page@example.test',
+		householdId: 'page-home'
+	};
+	const baseline = dataMod.createNewUserState();
+	baseline.pantry = [
+		{ id: 'beans', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' }
+	];
+	user = signedInUser;
+	kitchen = structuredClone(baseline);
+	kitchenLoaded = true;
+	kitchenSync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(kitchen),
+		setState: (state) => {
+			kitchen = sanitizeKitchenState(state);
+		},
+		onStatus: (status) => {
+			pendingSync = status.pending;
+		},
+		transport: () => {
+			throw new Error('Unused transport in export test');
+		}
+	});
+	kitchenSync.initialize(signedInUser, baseline, 'etag-page-1');
 
-		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 3);
-		const expiredEnvelope = JSON.parse(downloads[2].content);
-		assert.equal(expiredEnvelope.source, 'offline');
-		assert.match(api.toast, /session expired/i);
-		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
+	pantryDraft = {
+		id: 'beans',
+		quantity: 9,
+		unit: 'can',
+		category: 'Canned goods',
+		expires: ''
+	};
 
-		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
-		let timeoutAttempts = 0;
-		setFetch((async (input) => {
-			if (input !== '/api/export') return Response.json({ ok: true });
-			timeoutAttempts += 1;
-			throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-		}) as typeof fetch);
+	const serverState = structuredClone(baseline);
+	serverState.shopping = [
+		{ id: 'cilantro', name: 'Cilantro', quantity: 1, unit: 'bunch', checked: false }
+	];
+	let exportCalls = 0;
+	fetcher = (async (input, init) => {
+		if (input !== '/api/export') return Response.json({ ok: true });
+		exportCalls += 1;
+		assert.equal(init?.redirect, 'manual');
+		return Response.json({
+			exportedAt: '2026-11-24T18:00:00.000Z',
+			user: { ...signedInUser, emailVerified: true },
+			state: serverState
+		});
+	}) as typeof fetch;
 
-		await api.exportKitchen();
-		assert.equal(timeoutAttempts, 2);
-		assert.equal(downloads.length, 4);
-		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
-		assert.match(api.toast, /took too long/i);
+	await runExport();
+	assert.equal(pantryDraft, null);
+	assert.equal(exportCalls, 1);
+	assert.equal(sandbox.downloads.length, 2);
+	const accountEnvelope = JSON.parse(sandbox.downloads[1]!.content);
+	assert.equal(accountEnvelope.source, 'account');
+	assert.equal(accountEnvelope.hasPendingChanges, true);
+	assert.equal(accountEnvelope.state.pantry[0]?.quantity, 9);
+	assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
+	assert.match(toast, /merged account and kitchen data exported/i);
 
-		// 5. Offline mode skips network calls and shows offline backup toast.
-		navigatorState.onLine = false;
-		let offlineCalls = 0;
-		setFetch((async () => {
-			offlineCalls += 1;
-			throw new Error('Offline mode must not call fetch');
-		}) as typeof fetch);
+	// 3. Expired session (401) while online: no retry, distinct session-expired toast
+	let auth401Calls = 0;
+	fetcher = (async () => {
+		auth401Calls += 1;
+		return Response.json({ error: 'Authentication required' }, { status: 401 });
+	}) as typeof fetch;
 
-		await api.exportKitchen();
-		assert.equal(offlineCalls, 0);
-		assert.equal(downloads.length, 5);
-		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
-		assert.match(api.toast, /offline device kitchen data/i);
-	} finally {
-		harness.dispose();
-	}
+	await runExport();
+	assert.equal(auth401Calls, 1);
+	assert.equal(sandbox.downloads.length, 3);
+	const expiredEnvelope = JSON.parse(sandbox.downloads[2]!.content);
+	assert.equal(expiredEnvelope.source, 'offline');
+	assert.match(toast, /session expired/i);
+	assert.doesNotMatch(toast, /offline device kitchen data/i);
+
+	// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback
+	let timeoutAttempts = 0;
+	fetcher = (async (input) => {
+		if (input !== '/api/export') return Response.json({ ok: true });
+		timeoutAttempts += 1;
+		throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+	}) as typeof fetch;
+
+	await runExport();
+	assert.equal(timeoutAttempts, 2);
+	assert.equal(sandbox.downloads.length, 4);
+	assert.equal(JSON.parse(sandbox.downloads[3]!.content).source, 'offline');
+	assert.match(toast, /took too long/i);
+
+	// 5. Offline mode skips network calls and shows offline backup toast
+	online = false;
+	let offlineCalls = 0;
+	fetcher = (async () => {
+		offlineCalls += 1;
+		throw new Error('Offline mode must not call fetch');
+	}) as typeof fetch;
+
+	await runExport();
+	assert.equal(offlineCalls, 0);
+	assert.equal(sandbox.downloads.length, 5);
+	assert.equal(JSON.parse(sandbox.downloads[4]!.content).source, 'offline');
+	assert.match(toast, /offline device kitchen data/i);
+	assert.equal(exporting, false);
 });

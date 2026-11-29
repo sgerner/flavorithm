@@ -105,6 +105,31 @@ export function normalizePantryDraft(
 	return expires ? { quantity, unit, category, expires } : { quantity, unit, category };
 }
 
+export function applyPantryDraft(pantry: Ingredient[], draft: PantryDraft): Ingredient[] {
+	const normalized = normalizePantryDraft(draft);
+	return pantry.map((item) => {
+		if (item.id !== draft.id) return item;
+		const currentCategory = item.category.trim() || 'Pantry';
+		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
+		const changed =
+			item.quantity !== normalized.quantity ||
+			item.unit !== normalized.unit ||
+			currentCategory !== normalized.category ||
+			currentExpires !== normalized.expires;
+		const updated: Ingredient = {
+			...(changed ? promoteSampleIngredient(item) : item),
+			id: item.id,
+			name: item.name,
+			quantity: normalized.quantity,
+			unit: normalized.unit,
+			category: normalized.category
+		};
+		if (normalized.expires) updated.expires = normalized.expires;
+		else delete updated.expires;
+		return updated;
+	});
+}
+
 export function listPantryCategories(
 	pantry: Ingredient[],
 	activeCategory = 'all'

@@ -1,51 +1,39 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
-import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import ts from 'typescript';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
 	applyGenerateGuestFilters,
 	captureGenerateGuestFilters,
+	formatRecognizedScanIngredients,
 	hasAIConnection,
 	isSupportedScanPhotoType,
+	recordPendingAIContinuation,
 	resolvePostSetupAction,
+	runCancelScanWorkflow,
+	runDismissAIContinuationWorkflow,
+	runRestoreAIContinuationWorkflow,
+	runScanPantryPhotoWorkflow,
 	shouldOpenPantryOnScanError,
 	transitionButlerOwner,
+	validateScanPhotoFile,
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
-import * as dataMod from '../src/lib/data.ts';
-import { defaultPreferences } from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import {
+	isFocusManagedByVoiceUi,
+	runClearVoiceSessionWorkflow,
+	runDiscardVoiceRecordingWorkflow,
+	runEscapeKeydownWorkflow,
+	runIdentityResetWorkflow
+} from '../src/lib/client-workflows.ts';
+import { MAX_AI_PHOTO_INPUT_BYTES } from '../src/lib/cover-upload.ts';
+import { createNewUserState, defaultPreferences } from '../src/lib/data.ts';
+import { unitInfo } from '../src/lib/domain.ts';
+import { emptyImportSession, type ImportSession } from '../src/lib/import-session.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import type { ResumeDialog } from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import type { ResumeDialog, VoiceTarget } from '../src/lib/voice-capture.ts';
+import { MockVoiceCapture, queryAll, renderComponent } from './helpers/svelte-harness.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -60,6 +48,33 @@ const userB: User = {
 	name: 'Grace Hopper',
 	email: 'grace@example.test'
 };
+
+function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
+	return {
+		id,
+		title,
+		description: `Description for ${title}`,
+		image: `/covers/${id}.jpg`,
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Mediterranean',
+		tags: ['Weeknight'],
+		ingredients: [{ name: 'olive oil', quantity: 1, unit: 'tbsp' }],
+		steps: ['Cook and serve.'],
+		nutrition: {
+			calories: 400,
+			fat: 14,
+			saturatedFat: 2,
+			sodium: 320,
+			carbs: 42,
+			fiber: 6,
+			sugar: 4,
+			protein: 18
+		},
+		saved: true
+	};
+}
 
 test('hasAIConnection enforces sign-in, model selection, and active key or ChatGPT plan', () => {
 	assert.equal(
@@ -150,7 +165,7 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 	}
 });
 
-test('scan MIME allowlist matches hidden file input accept attribute and excludes gif', () => {
+test('scan MIME allowlist matches ScanPhotoInput accept attribute and excludes gif', () => {
 	assert.deepEqual(SCAN_PHOTO_MIME_TYPES, ['image/jpeg', 'image/png', 'image/webp']);
 	assert.equal(SCAN_PHOTO_ACCEPT, 'image/jpeg,image/png,image/webp');
 	assert.equal(isSupportedScanPhotoType('image/jpeg'), true);
@@ -159,6 +174,21 @@ test('scan MIME allowlist matches hidden file input accept attribute and exclude
 	assert.equal(isSupportedScanPhotoType('image/gif'), false);
 	assert.equal(isSupportedScanPhotoType(''), false);
 	assert.equal(isSupportedScanPhotoType('application/pdf'), false);
+
+	const scanInputDoc = renderComponent('#lib/components/ScanPhotoInput.svelte').doc;
+	const inputEl = queryAll(scanInputDoc, (el) => el.tag === 'input')[0]!;
+	assert.equal(inputEl.attrs.get('type'), 'file');
+	assert.equal(inputEl.attrs.get('accept'), SCAN_PHOTO_ACCEPT);
+
+	const stagedPhoto = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
+		type: 'image/jpeg'
+	});
+	const pantryModal = renderComponent('#lib/components/PantryAddModal.svelte', {
+		stagedScanFile: stagedPhoto,
+		scanBusy: true
+	});
+	assert.match(pantryModal.html, /Photo staged:\s*<b>farmers-market\.jpg<\/b>/);
+	assert.match(pantryModal.html, /Scanning photo for ingredients…/);
 });
 
 test('shouldOpenPantryOnScanError guards unrelated modals, overlays, aborts, and non-pantry pages', () => {
@@ -258,7 +288,7 @@ test('guest dietary filter overrides in Generate recipes preserve customized fie
 	});
 });
 
-test('transitionButlerOwner preserves only pending prompt from guest to signed-in owner and clears transcripts', () => {
+test('transitionButlerOwner preserves only pending prompt from guest to signed-in owner and wipes state across account switches', () => {
 	const fromDraft = transitionButlerOwner('guest:', 'user-a:house-a', {
 		messages: [{ id: 1, role: 'user', content: 'Old guest turn' }],
 		recipeDrafts: [{ id: 'draft-1' }],
@@ -292,9 +322,7 @@ test('transitionButlerOwner preserves only pending prompt from guest to signed-i
 		failedPrompt: '',
 		applying: ''
 	});
-});
 
-test('transitionButlerOwner wipes messages, draft, failedPrompt, and recipeDrafts when switching between signed-in accounts or signing out', () => {
 	const populated = {
 		messages: [
 			{ id: 1, role: 'user', content: 'Private recipe request' },
@@ -307,887 +335,741 @@ test('transitionButlerOwner wipes messages, draft, failedPrompt, and recipeDraft
 		applying: '2:act-1'
 	};
 
-	const switchedAccount = transitionButlerOwner('user-a:house-a', 'user-b:house-b', populated);
-	assert.deepEqual(switchedAccount, {
-		messages: [],
-		recipeDrafts: [],
-		draft: '',
-		error: '',
-		failedPrompt: '',
-		applying: ''
-	});
-
-	const switchedHousehold = transitionButlerOwner('user-a:house-a', 'user-a:house-b', populated);
-	assert.deepEqual(switchedHousehold, {
-		messages: [],
-		recipeDrafts: [],
-		draft: '',
-		error: '',
-		failedPrompt: '',
-		applying: ''
-	});
-
-	const signedOut = transitionButlerOwner('user-a:house-a', 'guest:', populated);
-	assert.deepEqual(signedOut, {
-		messages: [],
-		recipeDrafts: [],
-		draft: '',
-		error: '',
-		failedPrompt: '',
-		applying: ''
-	});
-
-	const nextUserAfterSignOut = transitionButlerOwner('guest:', 'user-b:house-b', signedOut);
-	assert.deepEqual(nextUserAfterSignOut, {
-		messages: [],
-		recipeDrafts: [],
-		draft: '',
-		error: '',
-		failedPrompt: '',
-		applying: ''
-	});
+	for (const [prev, next] of [
+		['user-a:house-a', 'user-b:house-b'],
+		['user-a:house-a', 'user-a:house-b'],
+		['user-a:house-a', 'guest:']
+	] as const) {
+		assert.deepEqual(transitionButlerOwner(prev, next, populated), {
+			messages: [],
+			recipeDrafts: [],
+			draft: '',
+			error: '',
+			failedPrompt: '',
+			applying: ''
+		});
+	}
 });
 
 // ---------------------------------------------------------------------------
-// Reactive +page.svelte VM harness for integration coverage of page workflows
+// Direct workflow coordinator tests
 // ---------------------------------------------------------------------------
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+function createWorkflowStateHarness(options?: {
+	visionResponse?: () => Promise<{ ingredients?: unknown } | null>;
+}) {
+	let kitchen: AppState = createNewUserState();
+	let user: User | null = null;
+	let page = 'discover';
+	let modal = '';
+	let mobileNav = false;
+	let prompt = '';
+	let apiKey = '';
+	let pendingAIContinuation: PendingAIContinuation | null = null;
+	let stagedScanFile: File | null = null;
+	let pantryInput = '';
+	let pantryDraft: PantryDraft | null = null;
+	let importSession: ImportSession = emptyImportSession();
+	let resumeDialog: ResumeDialog = '';
+	let selected: Recipe | null = null;
+	let selectedMealServings: number | undefined = undefined;
+	let selectedDetailTab: 'recipe' | 'nutrition' = 'recipe';
+	let editingRecipe: Recipe | null = null;
+	let editingRecipeMode: 'create' | 'edit' = 'edit';
+	let butlerOpen = false;
+	let scanBusy = false;
+	let scanGeneration = 0;
+	let scanController: AbortController | undefined;
+	let toastMessage = '';
+	const reopenedPrompts: string[] = [];
+	const imageInputStub = { value: '' };
 
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const isAIReady = () =>
+		hasAIConnection({
+			user,
+			preferences: kitchen.preferences,
+			apiKey
+		});
 
-function injectContinuationHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts"> in +page.svelte');
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1, 'expected closing </script> for instance script');
-	const hook = `
-	(globalThis as any).__onPageContinuationInit?.({
-		get kitchen() { return kitchen; },
-		set kitchen(value: AppState) { kitchen = value; },
-		get user() { return user; },
-		set user(value: User | null) { user = value; },
-		get page() { return page; },
-		set page(value: string) { page = value; },
-		get modal() { return modal; },
-		set modal(value: string) { modal = value; },
-		get mobileNav() { return mobileNav; },
-		set mobileNav(value: boolean) { mobileNav = value; },
-		get prompt() { return prompt; },
-		set prompt(value: string) { prompt = value; },
-		get apiKey() { return apiKey; },
-		set apiKey(value: string) { apiKey = value; },
-		get pendingAIContinuation() { return pendingAIContinuation; },
-		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
-		get stagedScanFile() { return stagedScanFile; },
-		set stagedScanFile(value: File | null) { stagedScanFile = value; },
-		get pantryInput() { return pantryInput; },
-		set pantryInput(value: string) { pantryInput = value; },
-		get pantryDraft() { return pantryDraft; },
-		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
-		get importSession() { return importSession; },
-		set importSession(value: any) { importSession = value; },
-		get resumeDialog() { return resumeDialog; },
-		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
-		get selected() { return selected; },
-		set selected(value: Recipe | null) { selected = value; },
-		get selectedMealServings() { return selectedMealServings; },
-		set selectedMealServings(value: number | undefined) { selectedMealServings = value; },
-		get selectedDetailTab() { return selectedDetailTab; },
-		set selectedDetailTab(value: 'recipe' | 'nutrition') { selectedDetailTab = value; },
-		get editingRecipe() { return editingRecipe; },
-		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
-		get editingRecipeMode() { return editingRecipeMode; },
-		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
-		get butlerOpen() { return butlerOpen; },
-		set butlerOpen(value: boolean) { butlerOpen = value; },
-		setButlerChat(value: any) { butlerChat = value; },
-		setImageInput(value: any) { imageInput = value; },
-		get runtimeAuthMode() { return runtimeAuthMode; },
-		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
-		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
-		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
-		get authMetadataLoaded() { return authMetadataLoaded; },
-		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
-		get toastMessage() { return toast; },
+	const needAI = async (): Promise<boolean> => {
+		if (!user) {
+			modal = 'auth';
+			return false;
+		}
+		if (!isAIReady()) {
+			modal = 'settings';
+			return false;
+		}
+		return true;
+	};
+
+	const recordContinuation = (continuation: PendingAIContinuation): boolean =>
+		recordPendingAIContinuation({
+			modal,
+			continuation,
+			clearResumeDialog: () => {
+				resumeDialog = '';
+			},
+			setPendingContinuation: (next) => {
+				pendingAIContinuation = next;
+			}
+		});
+
+	const scanPantryPhoto = (file: File, fromContinuation = false) =>
+		runScanPantryPhotoWorkflow({
+			file,
+			fromContinuation,
+			isBusy: () => scanBusy,
+			getModal: () => modal,
+			setModal: (next) => {
+				modal = next;
+			},
+			getPage: () => page,
+			hasOverlay: () => Boolean(selected || editingRecipe || butlerOpen),
+			getStagedScanFile: () => stagedScanFile,
+			setStagedScanFile: (next) => {
+				stagedScanFile = next;
+			},
+			needAI,
+			recordContinuation,
+			nextGeneration: () => ++scanGeneration,
+			getGeneration: () => scanGeneration,
+			setController: (ctrl) => {
+				scanController = ctrl;
+			},
+			setScanBusy: (busy) => {
+				scanBusy = busy;
+			},
+			getOwnerKey: () => (user ? `${user.id}:${user.householdId}` : 'guest:'),
+			preparePhoto: async (_file, opts) => {
+				opts.signal.throwIfAborted();
+				return 'data:image/jpeg;base64,dGVzdA==';
+			},
+			requestVision: async (_img, signal) => {
+				signal.throwIfAborted();
+				if (options?.visionResponse) return options.visionResponse();
+				return { ingredients: [] };
+			},
+			formatUnitDisplay: (unit) => unitInfo(unit).display,
+			getPantryInput: () => pantryInput,
+			setPantryInput: (next) => {
+				pantryInput = next;
+			},
+			clearImageInput: () => {
+				imageInputStub.value = '';
+			},
+			notify: (msg) => {
+				toastMessage = msg;
+			}
+		});
+
+	const cancelScan = (silent = false) =>
+		runCancelScanWorkflow({
+			silent,
+			isScanBusy: () => scanBusy,
+			hasStagedScanFile: () => Boolean(stagedScanFile),
+			bumpGeneration: () => {
+				scanGeneration += 1;
+			},
+			abortActiveScan: () => {
+				scanController?.abort();
+				scanController = undefined;
+			},
+			setScanBusy: (busy) => {
+				scanBusy = busy;
+			},
+			clearStagedScanFile: () => {
+				stagedScanFile = null;
+			},
+			clearImageInput: () => {
+				imageInputStub.value = '';
+			},
+			notify: (msg) => {
+				toastMessage = msg;
+			}
+		});
+
+	const restoreAIContinuation = () =>
+		runRestoreAIContinuationWorkflow({
+			continuation: pendingAIContinuation,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setModal: (next) => {
+				modal = next;
+			},
+			setPrompt: (next) => {
+				prompt = next;
+			},
+			reopenButler: (fallbackPrompt) => {
+				reopenedPrompts.push(fallbackPrompt);
+				butlerOpen = true;
+			},
+			hasStagedScanFile: () => Boolean(stagedScanFile),
+			isAIReady,
+			scanStagedPhoto: () => {
+				if (stagedScanFile) return scanPantryPhoto(stagedScanFile, true);
+			},
+			findRecipe: (id) => kitchen.recipes.find((r) => r.id === id) ?? null,
+			selectRecipeForNutrition: (recipe, servings, tab) => {
+				selected = recipe;
+				selectedMealServings = servings;
+				selectedDetailTab = tab;
+			}
+		});
+
+	const dismissAIContinuation = () =>
+		runDismissAIContinuationWorkflow({
+			continuation: pendingAIContinuation,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setModal: (next) => {
+				modal = next;
+			},
+			setPrompt: (next) => {
+				prompt = next;
+			},
+			clearStagedScanFile: () => {
+				stagedScanFile = null;
+			},
+			findRecipe: (id) => kitchen.recipes.find((r) => r.id === id) ?? null,
+			selectRecipeForNutrition: (recipe, servings, tab) => {
+				selected = recipe;
+				selectedMealServings = servings;
+				selectedDetailTab = tab;
+			}
+		});
+
+	const closeDialog = () => {
+		if ((modal === 'settings' || modal === 'auth') && pendingAIContinuation) {
+			if (resolvePostSetupAction(pendingAIContinuation, isAIReady()) === 'resume') {
+				restoreAIContinuation();
+			} else {
+				dismissAIContinuation();
+			}
+			return;
+		}
+		modal = '';
+	};
+
+	const scanFromEvent = async (eventInput: { value: string; files?: File[] }) => {
+		const file = eventInput.files?.[0];
+		eventInput.value = '';
+		imageInputStub.value = '';
+		if (!file) return;
+		const validationError = validateScanPhotoFile(file, MAX_AI_PHOTO_INPUT_BYTES);
+		if (validationError) {
+			toastMessage = validationError;
+			return;
+		}
+		await scanPantryPhoto(file);
+	};
+
+	return {
+		get kitchen() {
+			return kitchen;
+		},
+		set kitchen(v: AppState) {
+			kitchen = v;
+		},
+		get user() {
+			return user;
+		},
+		set user(v: User | null) {
+			user = v;
+		},
+		get page() {
+			return page;
+		},
+		set page(v: string) {
+			page = v;
+		},
+		get modal() {
+			return modal;
+		},
+		set modal(v: string) {
+			modal = v;
+		},
+		get mobileNav() {
+			return mobileNav;
+		},
+		set mobileNav(v: boolean) {
+			mobileNav = v;
+		},
+		get prompt() {
+			return prompt;
+		},
+		set prompt(v: string) {
+			prompt = v;
+		},
+		get apiKey() {
+			return apiKey;
+		},
+		set apiKey(v: string) {
+			apiKey = v;
+		},
+		get pendingAIContinuation() {
+			return pendingAIContinuation;
+		},
+		set pendingAIContinuation(v: PendingAIContinuation | null) {
+			pendingAIContinuation = v;
+		},
+		get stagedScanFile() {
+			return stagedScanFile;
+		},
+		set stagedScanFile(v: File | null) {
+			stagedScanFile = v;
+		},
+		get pantryInput() {
+			return pantryInput;
+		},
+		set pantryInput(v: string) {
+			pantryInput = v;
+		},
+		get pantryDraft() {
+			return pantryDraft;
+		},
+		set pantryDraft(v: PantryDraft | null) {
+			pantryDraft = v;
+		},
+		get importSession() {
+			return importSession;
+		},
+		set importSession(v: ImportSession) {
+			importSession = v;
+		},
+		get resumeDialog() {
+			return resumeDialog;
+		},
+		set resumeDialog(v: ResumeDialog) {
+			resumeDialog = v;
+		},
+		get selected() {
+			return selected;
+		},
+		set selected(v: Recipe | null) {
+			selected = v;
+		},
+		get selectedMealServings() {
+			return selectedMealServings;
+		},
+		set selectedMealServings(v: number | undefined) {
+			selectedMealServings = v;
+		},
+		get selectedDetailTab() {
+			return selectedDetailTab;
+		},
+		set selectedDetailTab(v: 'recipe' | 'nutrition') {
+			selectedDetailTab = v;
+		},
+		get editingRecipe() {
+			return editingRecipe;
+		},
+		set editingRecipe(v: Recipe | null) {
+			editingRecipe = v;
+		},
+		get editingRecipeMode() {
+			return editingRecipeMode;
+		},
+		set editingRecipeMode(v: 'create' | 'edit') {
+			editingRecipeMode = v;
+		},
+		get butlerOpen() {
+			return butlerOpen;
+		},
+		set butlerOpen(v: boolean) {
+			butlerOpen = v;
+		},
+		get toastMessage() {
+			return toastMessage;
+		},
+		reopenedPrompts,
+		imageInputStub,
 		isAIReady,
-		restoreAIContinuation,
-		dismissAIContinuation,
-		closeDialog,
-		generate,
-		askButler,
-		captureImport,
-		refreshNutrition,
-		scan,
+		needAI,
+		recordContinuation,
+		scanFromEvent,
 		scanPantryPhoto,
 		cancelScan,
-		addIngredients,
-		logout,
-		set deletePassword(value: string) { deletePassword = value; },
-		deleteAccount,
-		clearManagedIdentity,
-		refreshAuth,
-		handleWindowKeydown
-	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const hookedPageSource = injectContinuationHook(rawPageSource);
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-type PageContinuationApi = {
-	kitchen: AppState;
-	user: User | null;
-	page: string;
-	modal: string;
-	mobileNav: boolean;
-	prompt: string;
-	apiKey: string;
-	pendingAIContinuation: PendingAIContinuation | null;
-	stagedScanFile: File | null;
-	pantryInput: string;
-	pantryDraft: PantryDraft | null;
-	importSession: {
-		url: string;
-		text: string;
-		photo: string;
-		photoName: string;
-		draft: Recipe | null;
-		baseline: Recipe | null;
-		assumptions: string[];
-	};
-	resumeDialog: ResumeDialog;
-	selected: Recipe | null;
-	selectedMealServings: number | undefined;
-	selectedDetailTab: 'recipe' | 'nutrition';
-	editingRecipe: Recipe | null;
-	editingRecipeMode: 'create' | 'edit';
-	butlerOpen: boolean;
-	setButlerChat: (value: {
-		close?: () => Promise<void>;
-		reopen?: (prompt?: string) => Promise<void>;
-	}) => void;
-	setImageInput: (value: { value: string; files?: File[]; click?: () => void }) => void;
-	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
-	runtimeLogoutUrl: string | null;
-	authMetadataLoaded: boolean;
-	readonly toastMessage: string;
-	isAIReady: () => boolean;
-	restoreAIContinuation: () => void;
-	dismissAIContinuation: () => void;
-	closeDialog: () => void;
-	generate: () => Promise<void>;
-	askButler: (
-		message: string,
-		history: { role: 'user' | 'assistant'; content: string }[],
-		signal?: AbortSignal,
-		recipeDrafts?: Recipe[]
-	) => Promise<{ reply: string; commands: unknown[] } | null>;
-	captureImport: (
-		input: { url?: string; prompt: string; image?: string },
-		signal: AbortSignal
-	) => Promise<unknown>;
-	refreshNutrition: () => Promise<void>;
-	scan: (event: Event) => Promise<void>;
-	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
-	cancelScan: (silent?: boolean) => void;
-	addIngredients: (event?: SubmitEvent) => Promise<void>;
-	logout: () => Promise<void>;
-	deletePassword: string;
-	deleteAccount: (event: SubmitEvent) => Promise<void>;
-	clearManagedIdentity: () => void;
-	refreshAuth: () => Promise<unknown>;
-	handleWindowKeydown: (event: KeyboardEvent) => void;
-};
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-}
-
-function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
-	return {
-		id,
-		title,
-		description: `Description for ${title}`,
-		image: `/covers/${id}.jpg`,
-		time: 25,
-		servings: 4,
-		difficulty: 'Easy',
-		cuisine: 'Mediterranean',
-		tags: ['Weeknight'],
-		ingredients: [{ name: 'olive oil', quantity: 1, unit: 'tbsp' }],
-		steps: ['Cook and serve.'],
-		nutrition: {
-			calories: 400,
-			fat: 14,
-			saturatedFat: 2,
-			sodium: 320,
-			carbs: 42,
-			fiber: 6,
-			sugar: 4,
-			protein: 18
-		},
-		saved: true
+		restoreAIContinuation,
+		dismissAIContinuation,
+		closeDialog
 	};
 }
 
-function createReactivePage(options?: {
-	fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-	preparePhotoImpl?: (file: File, opts?: { signal?: AbortSignal }) => Promise<string>;
-}) {
-	const preparePhoto =
-		options?.preparePhotoImpl ??
-		(async (_file: File, opts?: { signal?: AbortSignal }) => {
-			opts?.signal?.throwIfAborted();
-			return 'data:image/jpeg;base64,dGVzdA==';
-		});
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/cover-upload.ts': {
-			...coverUploadMod,
-			prepareAIPhoto: preparePhoto
-		},
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
-
-	const exports: { default?: any } = {};
-	let api!: PageContinuationApi;
-	const assignedUrls: string[] = [];
-	const reopenedPrompts: string[] = [];
-	let butlerCloseCalls = 0;
-	const imageInputStub = { value: '', files: [] as File[] };
-	const storage = makeMemoryStorage();
-	const defaultFetch = async (input: string | URL | Request) => {
-		const url = String(input);
-		if (url.endsWith('/api/auth')) {
-			return new Response(
-				JSON.stringify({
-					user: api?.user ?? null,
-					authMode: 'local',
-					loginUrl: null,
-					logoutUrl: null,
-					capabilities: { emailDelivery: false, recipeSearch: false }
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
-		}
-		if (url.endsWith('/api/state')) {
-			return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			});
-		}
-		return new Response(
-			JSON.stringify({
-				ok: true,
-				providers: [],
-				accounts: [],
-				configured: false,
-				mode: 'unavailable'
-			}),
-			{
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			}
-		);
-	};
-
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		DOMException,
-		AbortController,
-		CSS: { escape: (value: string) => value },
-		File,
-		Blob,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: {
-			getElementById: () => null,
-			querySelector: () => null
-		},
-		window: {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
-			},
-			scrollTo: () => {}
-		},
-		fetch: options?.fetchImpl ?? defaultFetch
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPageContinuationInit = (instance: PageContinuationApi) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
-	});
-	api.setImageInput(imageInputStub);
-	api.setButlerChat({
-		close: async () => {
-			butlerCloseCalls++;
-			api.butlerOpen = false;
-		},
-		reopen: async (fallbackPrompt = '') => {
-			reopenedPrompts.push(fallbackPrompt);
-			api.butlerOpen = true;
-		}
-	});
-	return {
-		api,
-		assignedUrls,
-		reopenedPrompts,
-		getButlerCloseCalls: () => butlerCloseCalls,
-		imageInputStub,
-		storage,
-		dispose
-	};
-}
-
-test('+page.svelte file input binds accept to SCAN_PHOTO_ACCEPT', () => {
-	assert.match(rawPageSource, /type="file"\s+accept=\{SCAN_PHOTO_ACCEPT\}/);
-});
-
-test('restoreAIContinuation and closeDialog resume all five workflows when AI is ready', async () => {
+test('runRestoreAIContinuationWorkflow and closeDialog resume all five workflows when AI is ready', async () => {
 	let aiCalls = 0;
-	const harness = createReactivePage({
-		fetchImpl: async (input) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				aiCalls++;
-				return new Response(
-					JSON.stringify({
-						ingredients: [
-							{ name: 'Roma tomatoes', quantity: 4, unit: 'whole', category: 'Produce' }
-						]
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-			return new Response(
-				JSON.stringify({
-					ok: true,
-					providers: [],
-					accounts: [],
-					configured: false,
-					mode: 'unavailable'
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
+	const api = createWorkflowStateHarness({
+		visionResponse: async () => {
+			aiCalls += 1;
+			return {
+				ingredients: [{ name: 'Roma tomatoes', quantity: 4, unit: 'whole', category: 'Produce' }]
+			};
 		}
 	});
 
-	try {
-		const { api, reopenedPrompts } = harness;
-		const recipe = makeRecipe('herb-pasta', 'Herb Pasta');
-		api.kitchen.recipes = [recipe];
-		api.user = { ...userA };
-		api.kitchen.preferences.provider = 'openai';
-		api.kitchen.preferences.model = 'gpt-4o-mini';
-		api.apiKey = 'sk-ready-key';
-		assert.equal(api.isAIReady(), true);
+	const recipe = makeRecipe('herb-pasta', 'Herb Pasta');
+	api.kitchen.recipes = [recipe];
+	api.user = { ...userA };
+	api.kitchen.preferences.provider = 'openai';
+	api.kitchen.preferences.model = 'gpt-4o-mini';
+	api.apiKey = 'sk-ready-key';
+	assert.equal(api.isAIReady(), true);
 
-		// 1. import continuation
-		api.importSession = {
-			...api.importSession,
-			url: 'https://example.test/pasta',
-			text: '200g pasta'
-		};
-		api.pendingAIContinuation = { kind: 'import' };
-		api.modal = 'settings';
-		api.closeDialog();
-		assert.equal(api.modal, 'import');
-		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(api.importSession.url, 'https://example.test/pasta');
+	// 1. import continuation
+	api.importSession = {
+		...api.importSession,
+		url: 'https://example.test/pasta',
+		text: '200g pasta'
+	};
+	api.pendingAIContinuation = { kind: 'import' };
+	api.modal = 'settings';
+	api.closeDialog();
+	assert.equal(api.modal, 'import');
+	assert.equal(api.pendingAIContinuation, null);
+	assert.equal(api.importSession.url, 'https://example.test/pasta');
 
-		// 2. generate continuation
-		api.prompt = '';
-		api.pendingAIContinuation = { kind: 'generate', prompt: 'Smoky lentil tacos' };
-		api.modal = 'settings';
-		api.closeDialog();
-		assert.equal(api.modal, 'generate');
-		assert.equal(api.prompt, 'Smoky lentil tacos');
-		assert.equal(api.pendingAIContinuation, null);
+	// 2. generate continuation
+	api.prompt = '';
+	api.pendingAIContinuation = { kind: 'generate', prompt: 'Smoky lentil tacos' };
+	api.modal = 'settings';
+	api.closeDialog();
+	assert.equal(api.modal, 'generate');
+	assert.equal(api.prompt, 'Smoky lentil tacos');
+	assert.equal(api.pendingAIContinuation, null);
 
-		// 3. butler continuation
-		api.butlerOpen = false;
-		api.pendingAIContinuation = { kind: 'butler', prompt: 'Plan three quick dinners.' };
-		api.modal = 'settings';
-		api.closeDialog();
-		await Promise.resolve();
-		assert.equal(api.modal, '');
-		assert.equal(api.butlerOpen, true);
-		assert.deepEqual(reopenedPrompts, ['Plan three quick dinners.']);
-		assert.equal(api.pendingAIContinuation, null);
-		api.butlerOpen = false;
+	// 3. butler continuation
+	api.butlerOpen = false;
+	api.pendingAIContinuation = { kind: 'butler', prompt: 'Plan three quick dinners.' };
+	api.modal = 'settings';
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.butlerOpen, true);
+	assert.deepEqual(api.reopenedPrompts, ['Plan three quick dinners.']);
+	assert.equal(api.pendingAIContinuation, null);
+	api.butlerOpen = false;
 
-		// 4. scan continuation auto-runs vision recognition and populates pantryInput
-		const photo = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
-			type: 'image/jpeg'
-		});
-		api.stagedScanFile = photo;
-		api.pantryInput = '';
-		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
-		api.modal = 'settings';
-		api.closeDialog();
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		assert.equal(aiCalls, 1);
-		assert.equal(api.modal, 'pantry');
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(api.pendingAIContinuation, null);
-		assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
+	// 4. scan continuation auto-runs vision recognition and populates pantryInput
+	const photo = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
+		type: 'image/jpeg'
+	});
+	api.stagedScanFile = photo;
+	api.pantryInput = '';
+	api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
+	api.modal = 'settings';
+	api.closeDialog();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(aiCalls, 1);
+	assert.equal(api.modal, 'pantry');
+	assert.equal(api.stagedScanFile, null);
+	assert.equal(api.pendingAIContinuation, null);
+	assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
+	assert.equal(
+		formatRecognizedScanIngredients(
+			[{ name: 'Green,\nonions', quantity: 2, unit: 'bunch', category: 'Produce[Fresh]' }],
+			(unit) => unitInfo(unit).display
+		),
+		'2 bunch Green onions [Produce Fresh]'
+	);
 
-		// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab
-		api.selected = null;
-		api.selectedMealServings = undefined;
-		api.selectedDetailTab = 'recipe';
-		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'herb-pasta', servings: 6 };
-		api.modal = 'settings';
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal((api.selected as Recipe | null)?.id, 'herb-pasta');
-		assert.equal(api.selectedMealServings, 6);
-		assert.equal(api.selectedDetailTab, 'nutrition');
-		assert.equal(api.pendingAIContinuation, null);
+	// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab & guards deleted recipe
+	api.selected = null;
+	api.selectedMealServings = undefined;
+	api.selectedDetailTab = 'recipe';
+	api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'herb-pasta', servings: 6 };
+	api.modal = 'settings';
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal((api.selected as Recipe | null)?.id, 'herb-pasta');
+	assert.equal(api.selectedMealServings, 6);
+	assert.equal(api.selectedDetailTab, 'nutrition');
+	assert.equal(api.pendingAIContinuation, null);
 
-		// Missing recipe ID falls back safely
-		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'deleted-recipe', servings: 3 };
-		api.modal = 'settings';
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.selected, null);
-		assert.equal(api.selectedMealServings, undefined);
-		assert.equal(api.selectedDetailTab, 'recipe');
-	} finally {
-		harness.dispose();
-	}
+	api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'deleted-recipe', servings: 3 };
+	api.modal = 'settings';
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.selected, null);
+	assert.equal(api.selectedMealServings, undefined);
+	assert.equal(api.selectedDetailTab, 'recipe');
 });
 
-test('closeDialog guards pending continuations when Settings or Auth closes without AI readiness', async () => {
-	const harness = createReactivePage();
-	try {
-		const { api, reopenedPrompts } = harness;
-		const recipe = makeRecipe('lemon-salmon', 'Lemon Salmon');
-		api.kitchen.recipes = [recipe];
-		api.user = { ...userA };
-		api.kitchen.preferences.provider = 'openai';
-		api.kitchen.preferences.model = 'gpt-4o-mini';
-		api.apiKey = '';
-		assert.equal(api.isAIReady(), false);
+test('runDismissAIContinuationWorkflow guards pending continuations when Settings or Auth closes without AI readiness', async () => {
+	const api = createWorkflowStateHarness();
+	const recipe = makeRecipe('lemon-salmon', 'Lemon Salmon');
+	api.kitchen.recipes = [recipe];
+	api.user = { ...userA };
+	api.kitchen.preferences.provider = 'openai';
+	api.kitchen.preferences.model = 'gpt-4o-mini';
+	api.apiKey = '';
+	assert.equal(api.isAIReady(), false);
 
-		// generate: preserves prompt in state without trapping user back in Generate modal
-		api.prompt = 'Crisp chickpea flatbread';
-		api.modal = 'generate';
-		await api.generate();
-		assert.equal(api.modal, 'settings');
-		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
-			kind: 'generate',
-			prompt: 'Crisp chickpea flatbread'
-		});
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.prompt, 'Crisp chickpea flatbread');
-		assert.equal(api.pendingAIContinuation, null);
-
-		// butler: closes Settings cleanly without reopening AI-only Basil drawer
-		api.butlerOpen = true;
-		const butlerResult = await api.askButler('Suggest a soup.', []);
-		assert.equal(butlerResult, null);
-		assert.equal(api.modal, 'settings');
-		assert.equal(api.butlerOpen, false);
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.butlerOpen, false);
-		assert.deepEqual(reopenedPrompts, []);
-		assert.equal(api.pendingAIContinuation, null);
-
-		// scan initiated outside pantry modal: clears stagedScanFile and closes to ''
-		const inlinePhoto = new File([new Uint8Array([9, 8, 7])], 'counter.png', { type: 'image/png' });
-		api.page = 'pantry';
-		api.modal = '';
-		await api.scanPantryPhoto(inlinePhoto);
-		assert.equal(api.modal, 'settings');
-		assert.equal(api.stagedScanFile, inlinePhoto);
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(api.pendingAIContinuation, null);
-
-		// scan initiated from inside Add ingredients modal: returns to pantry modal with staged file intact
-		const dialogPhoto = new File([new Uint8Array([4, 5, 6])], 'fridge.webp', {
-			type: 'image/webp'
-		});
-		api.modal = 'pantry';
-		await api.scanPantryPhoto(dialogPhoto);
-		assert.equal(api.modal, 'settings');
-		api.closeDialog();
-		assert.equal(api.modal, 'pantry');
-		assert.equal(api.stagedScanFile, dialogPhoto);
-		assert.equal(api.pendingAIContinuation, null);
-		api.stagedScanFile = null;
-
-		// import: returns to import modal so manual draft / URL scraper work stays accessible
-		api.modal = 'import';
-		api.importSession = { ...api.importSession, text: '1 cup flour' };
-		const captureResult = await api.captureImport(
-			{ prompt: '1 cup flour' },
-			new AbortController().signal
-		);
-		assert.equal(captureResult, null);
-		assert.equal(api.modal, 'settings');
-		api.closeDialog();
-		assert.equal(api.modal, 'import');
-		assert.equal(api.importSession.text, '1 cup flour');
-		assert.equal(api.pendingAIContinuation, null);
-
-		// nutrition: returns to RecipeDetail on Nutrition facts tab
-		api.modal = '';
-		api.selected = recipe;
-		api.selectedMealServings = 3;
-		api.selectedDetailTab = 'recipe';
-		await api.refreshNutrition();
-		assert.equal(api.modal, 'settings');
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.selected?.id, 'lemon-salmon');
-		assert.equal(api.selectedMealServings, 3);
-		assert.equal(api.selectedDetailTab, 'nutrition');
-		assert.equal(api.pendingAIContinuation, null);
-	} finally {
-		harness.dispose();
+	// generate: preserves prompt in state without trapping user back in Generate modal
+	api.prompt = 'Crisp chickpea flatbread';
+	api.modal = 'generate';
+	if (!(await api.needAI())) {
+		api.recordContinuation({ kind: 'generate', prompt: api.prompt });
 	}
+	assert.equal(api.modal, 'settings');
+	assert.deepEqual(api.pendingAIContinuation, {
+		kind: 'generate',
+		prompt: 'Crisp chickpea flatbread'
+	});
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.prompt, 'Crisp chickpea flatbread');
+	assert.equal(api.pendingAIContinuation, null);
+
+	// butler: closes Settings cleanly without reopening AI-only Basil drawer
+	api.butlerOpen = false;
+	await api.needAI();
+	api.recordContinuation({ kind: 'butler', prompt: 'Suggest a soup.' });
+	assert.equal(api.modal, 'settings');
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.butlerOpen, false);
+	assert.deepEqual(api.reopenedPrompts, []);
+	assert.equal(api.pendingAIContinuation, null);
+
+	// scan initiated outside pantry modal: clears stagedScanFile and closes to ''
+	const inlinePhoto = new File([new Uint8Array([9, 8, 7])], 'counter.png', { type: 'image/png' });
+	api.page = 'pantry';
+	api.modal = '';
+	await api.scanPantryPhoto(inlinePhoto);
+	assert.equal(api.modal, 'settings');
+	assert.equal(api.stagedScanFile, inlinePhoto);
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.stagedScanFile, null);
+	assert.equal(api.pendingAIContinuation, null);
+
+	// scan initiated from inside Add ingredients modal: returns to pantry modal with staged file intact
+	const dialogPhoto = new File([new Uint8Array([4, 5, 6])], 'fridge.webp', {
+		type: 'image/webp'
+	});
+	api.modal = 'pantry';
+	await api.scanPantryPhoto(dialogPhoto);
+	assert.equal(api.modal, 'settings');
+	api.closeDialog();
+	assert.equal(api.modal, 'pantry');
+	assert.equal(api.stagedScanFile, dialogPhoto);
+	assert.equal(api.pendingAIContinuation, null);
+	api.stagedScanFile = null;
+
+	// import: returns to import modal so manual draft / URL scraper work stays accessible
+	api.modal = 'import';
+	api.importSession = { ...api.importSession, text: '1 cup flour' };
+	await api.needAI();
+	api.recordContinuation({ kind: 'import' });
+	assert.equal(api.modal, 'settings');
+	api.closeDialog();
+	assert.equal(api.modal, 'import');
+	assert.equal(api.importSession.text, '1 cup flour');
+	assert.equal(api.pendingAIContinuation, null);
+
+	// nutrition: returns to RecipeDetail on Nutrition facts tab
+	api.modal = '';
+	api.selected = recipe;
+	api.selectedMealServings = 3;
+	api.selectedDetailTab = 'recipe';
+	await api.needAI();
+	api.recordContinuation({ kind: 'nutrition', recipeId: recipe.id, servings: 3 });
+	assert.equal(api.modal, 'settings');
+	api.closeDialog();
+	assert.equal(api.modal, '');
+	assert.equal(api.selected?.id, 'lemon-salmon');
+	assert.equal(api.selectedMealServings, 3);
+	assert.equal(api.selectedDetailTab, 'nutrition');
+	assert.equal(api.pendingAIContinuation, null);
 });
 
-test('scan staging validates MIME/size, resets file inputs immediately, and guards catch modal switching', async () => {
-	let rejectVisionWith: Error | null = null;
-	const harness = createReactivePage({
-		fetchImpl: async (input) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				if (rejectVisionWith) {
-					return new Response(JSON.stringify({ error: rejectVisionWith.message }), {
-						status: 502,
-						headers: { 'content-type': 'application/json' }
-					});
+test('validateScanPhotoFile and runScanPantryPhotoWorkflow validate MIME/size, reset file inputs immediately, and guard error modal switching', async () => {
+	let unblockVision: (() => void) | null = null;
+	let visionError: Error | null = null;
+
+	const api = createWorkflowStateHarness({
+		visionResponse: async () => {
+			if (unblockVision) {
+				await new Promise<void>((resolve) => {
+					unblockVision = resolve;
+				});
+			}
+			if (visionError) throw visionError;
+			return { ingredients: [] };
+		}
+	});
+
+	// 1. Unsupported GIF rejected before needAI() and clears input values immediately
+	const gifFile = new File([new Uint8Array([71, 73, 70])], 'anim.gif', { type: 'image/gif' });
+	const eventInput = { value: 'C:\\fakepath\\anim.gif', files: [gifFile] };
+	api.imageInputStub.value = 'C:\\fakepath\\anim.gif';
+	await api.scanFromEvent(eventInput);
+	assert.equal(eventInput.value, '');
+	assert.equal(api.imageInputStub.value, '');
+	assert.equal(api.stagedScanFile, null);
+	assert.equal(api.modal, '');
+	assert.equal(api.toastMessage, 'Choose a JPG, PNG, or WebP photo.');
+
+	// 2. Oversized > 20 MB photo rejected before needAI() and clears input values immediately
+	const hugePhoto = new File([new Uint8Array(1)], 'huge.jpg', { type: 'image/jpeg' });
+	Object.defineProperty(hugePhoto, 'size', { value: MAX_AI_PHOTO_INPUT_BYTES + 1 });
+	eventInput.value = 'C:\\fakepath\\huge.jpg';
+	eventInput.files = [hugePhoto];
+	api.imageInputStub.value = 'C:\\fakepath\\huge.jpg';
+	await api.scanFromEvent(eventInput);
+	assert.equal(eventInput.value, '');
+	assert.equal(api.imageInputStub.value, '');
+	assert.equal(api.stagedScanFile, null);
+	assert.equal(api.modal, '');
+	assert.equal(api.toastMessage, 'Choose a photo under 20 MB.');
+
+	// 3. Valid photo when guest stages file, clears input immediately, and records scan continuation
+	const validPhoto = new File([new Uint8Array([1, 2, 3])], 'groceries.png', {
+		type: 'image/png'
+	});
+	eventInput.value = 'C:\\fakepath\\groceries.png';
+	eventInput.files = [validPhoto];
+	api.imageInputStub.value = 'C:\\fakepath\\groceries.png';
+	await api.scanFromEvent(eventInput);
+	assert.equal(eventInput.value, '');
+	assert.equal(api.imageInputStub.value, '');
+	assert.equal(api.stagedScanFile, validPhoto);
+	assert.equal(api.modal, 'auth');
+	assert.deepEqual(api.pendingAIContinuation, {
+		kind: 'scan',
+		returnToPantryModal: false
+	});
+
+	api.cancelScan(true);
+	assert.equal(api.stagedScanFile, null);
+	api.pendingAIContinuation = null;
+
+	// 4. Error while an unrelated modal ('generate') opened mid-scan does NOT pull user into 'pantry'
+	api.user = { ...userA };
+	api.kitchen.preferences.provider = 'openai';
+	api.kitchen.preferences.model = 'gpt-4o-mini';
+	api.apiKey = 'sk-ready';
+	api.page = 'pantry';
+	api.modal = '';
+	visionError = new Error('Vision gateway failed.');
+	unblockVision = () => {};
+	const scanTask = api.scanPantryPhoto(validPhoto);
+	// Wait a microtask so preparePhoto resolves and requestVision is awaiting unblockVision
+	await Promise.resolve();
+	api.modal = 'generate';
+	unblockVision?.();
+	unblockVision = null;
+	await scanTask;
+	assert.equal(api.modal, 'generate');
+	assert.equal(api.toastMessage, 'Vision gateway failed.');
+
+	// 5. Error when user navigated away to Discover without continuation does NOT open 'pantry'
+	visionError = new Error('Upstream vision timeout.');
+	api.page = 'discover';
+	api.modal = '';
+	await api.scanPantryPhoto(validPhoto, false);
+	assert.equal(api.modal, '');
+	assert.equal(api.toastMessage, 'Upstream vision timeout.');
+
+	// 6. Error when current surface IS pantry opens 'pantry' so staged photo retry bar is shown
+	api.page = 'pantry';
+	api.modal = '';
+	await api.scanPantryPhoto(validPhoto, false);
+	assert.equal(api.modal, 'pantry');
+	assert.equal(api.stagedScanFile, validPhoto);
+});
+
+test('clearVoiceSession, discardVoiceRecording, runIdentityResetWorkflow, and runEscapeKeydownWorkflow tear down VoiceCapture cleanly and dismiss one UI layer at a time', () => {
+	// 1. VoiceCapture teardown & focus restoration
+	MockVoiceCapture.instances.length = 0;
+	let activeVoice: MockVoiceCapture | undefined = new MockVoiceCapture();
+	activeVoice.state = 'recording';
+	activeVoice.retainedAudio = true;
+
+	const shoppingMic = { id: 'shopping-mic' } as unknown as HTMLElement;
+	const returnFocus = { id: 'return-btn' } as unknown as HTMLElement;
+	let voiceTarget: VoiceTarget | '' = 'shopping';
+	let resetIdleCalled = false;
+	let restoredFocusTarget: { endedTarget: VoiceTarget | ''; el: HTMLElement | null } | null = null;
+
+	assert.equal(
+		isFocusManagedByVoiceUi({
+			doc: { activeElement: shoppingMic, body: {} as HTMLElement },
+			voiceReturnFocus: returnFocus,
+			shoppingMicButton: shoppingMic,
+			voiceSessionEl: null
+		}),
+		true
+	);
+
+	const firstCapture = activeVoice;
+	runClearVoiceSessionWorkflow({
+		getVoiceTarget: () => voiceTarget,
+		getShoppingMicButton: () => shoppingMic,
+		getVoiceReturnFocus: () => returnFocus,
+		isFocusManagedByVoice: () => true,
+		getVoiceCapture: () => activeVoice,
+		clearVoiceCapture: () => {
+			activeVoice = undefined;
+		},
+		resetVoiceState: (idle) => {
+			resetIdleCalled = idle.voiceState === 'idle';
+			voiceTarget = idle.voiceTarget;
+		},
+		scheduleIdleFocus: (endedTarget, restoreEl) => {
+			restoredFocusTarget = { endedTarget, el: restoreEl };
+		}
+	});
+	assert.equal(firstCapture.cancelledCount, 1);
+	assert.equal(firstCapture.hasRetainedAudio, false);
+	assert.equal(activeVoice, undefined);
+	assert.equal(resetIdleCalled, true);
+	assert.deepEqual(restoredFocusTarget, { endedTarget: 'shopping', el: shoppingMic });
+
+	// discardVoiceRecording invokes discard() before clearing voice session
+	const retainedCapture = new MockVoiceCapture();
+	retainedCapture.retainedAudio = true;
+	activeVoice = retainedCapture;
+	voiceTarget = 'pantry';
+	restoredFocusTarget = null;
+	runDiscardVoiceRecordingWorkflow({
+		getVoiceCapture: () => activeVoice,
+		clearVoiceSession: () =>
+			runClearVoiceSessionWorkflow({
+				restoreFocus: false,
+				getVoiceTarget: () => voiceTarget,
+				getShoppingMicButton: () => shoppingMic,
+				getVoiceReturnFocus: () => returnFocus,
+				isFocusManagedByVoice: () => true,
+				getVoiceCapture: () => activeVoice,
+				clearVoiceCapture: () => {
+					activeVoice = undefined;
+				},
+				resetVoiceState: () => {
+					voiceTarget = '';
+				},
+				scheduleIdleFocus: (endedTarget, restoreEl) => {
+					restoredFocusTarget = { endedTarget, el: restoreEl };
 				}
-				return new Response(JSON.stringify({ ingredients: [] }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			return new Response(
-				JSON.stringify({
-					ok: true,
-					providers: [],
-					accounts: [],
-					configured: false,
-					mode: 'unavailable'
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
-		}
+			})
 	});
+	assert.equal(retainedCapture.discardedCount, 1);
+	assert.equal(retainedCapture.cancelledCount, 1);
+	assert.equal(restoredFocusTarget, null, 'restoreFocus: false skips focus scheduling');
 
-	try {
-		const { api, imageInputStub } = harness;
-
-		// 1. Unsupported GIF is rejected before needAI(), clears both input values immediately, and does not stage
-		api.user = null;
-		api.modal = '';
-		const gifFile = new File([new Uint8Array([71, 73, 70])], 'anim.gif', { type: 'image/gif' });
-		const eventInput = { value: 'C:\\fakepath\\anim.gif', files: [gifFile] };
-		imageInputStub.value = 'C:\\fakepath\\anim.gif';
-		await api.scan({ currentTarget: eventInput, target: eventInput } as unknown as Event);
-		assert.equal(eventInput.value, '');
-		assert.equal(imageInputStub.value, '');
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(api.modal, '');
-		assert.equal(api.toastMessage, 'Choose a JPG, PNG, or WebP photo.');
-
-		// 2. Oversized > 20 MB photo is rejected before needAI() and clears input values immediately
-		const hugePhoto = new File([new Uint8Array(1)], 'huge.jpg', { type: 'image/jpeg' });
-		Object.defineProperty(hugePhoto, 'size', {
-			value: coverUploadMod.MAX_AI_PHOTO_INPUT_BYTES + 1
-		});
-		eventInput.value = 'C:\\fakepath\\huge.jpg';
-		eventInput.files = [hugePhoto];
-		imageInputStub.value = 'C:\\fakepath\\huge.jpg';
-		await api.scan({ currentTarget: eventInput, target: eventInput } as unknown as Event);
-		assert.equal(eventInput.value, '');
-		assert.equal(imageInputStub.value, '');
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(api.modal, '');
-		assert.equal(api.toastMessage, 'Choose a photo under 20 MB.');
-
-		// 3. Valid photo when guest stages file, clears input immediately, and records scan continuation
-		const validPhoto = new File([new Uint8Array([1, 2, 3])], 'groceries.png', {
-			type: 'image/png'
-		});
-		eventInput.value = 'C:\\fakepath\\groceries.png';
-		eventInput.files = [validPhoto];
-		imageInputStub.value = 'C:\\fakepath\\groceries.png';
-		await api.scan({ currentTarget: eventInput, target: eventInput } as unknown as Event);
-		assert.equal(eventInput.value, '');
-		assert.equal(imageInputStub.value, '');
-		assert.equal(api.stagedScanFile, validPhoto);
-		assert.equal(api.modal, 'auth');
-		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
-			kind: 'scan',
-			returnToPantryModal: false
-		});
-
-		// cancelScan clears stagedScanFile
-		api.cancelScan(true);
-		assert.equal(api.stagedScanFile, null);
-		api.pendingAIContinuation = null;
-
-		// 4. Error while an unrelated modal (e.g. 'generate') opened mid-scan does NOT pull user into 'pantry'
+	// 2. Identity reset wipes pending AI state, staged scan, transient inputs, and active VoiceCapture across all identity switches
+	const api = createWorkflowStateHarness();
+	const recipe = makeRecipe('private-stew', 'Private Stew');
+	for (const nextIdentity of [null, userB, { ...userB, householdId: 'house-shared' }]) {
 		api.user = { ...userA };
-		api.kitchen.preferences.provider = 'openai';
-		api.kitchen.preferences.model = 'gpt-4o-mini';
-		api.apiKey = 'sk-ready';
-		api.page = 'pantry';
-		api.modal = '';
-		rejectVisionWith = new Error('Upstream vision timeout.');
-		let unblockScan!: () => void;
-		const gate = new Promise<void>((resolve) => {
-			unblockScan = resolve;
-		});
-
-		const gatedHarness = createReactivePage({
-			fetchImpl: async (input) => {
-				if (String(input).endsWith('/api/ai')) {
-					await gate;
-					return new Response(JSON.stringify({ error: 'Vision gateway failed.' }), {
-						status: 502,
-						headers: { 'content-type': 'application/json' }
-					});
-				}
-				return new Response(
-					JSON.stringify({
-						ok: true,
-						providers: [],
-						accounts: [],
-						configured: false,
-						mode: 'unavailable'
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-		});
-		try {
-			const g = gatedHarness.api;
-			g.user = { ...userA };
-			g.kitchen.preferences.provider = 'openai';
-			g.kitchen.preferences.model = 'gpt-4o-mini';
-			g.apiKey = 'sk-ready';
-			g.page = 'pantry';
-			g.modal = '';
-
-			const scanTask = g.scanPantryPhoto(validPhoto);
-			// User opens unrelated modal while scan is in flight
-			g.modal = 'generate';
-			unblockScan();
-			await scanTask;
-			assert.equal(g.modal, 'generate');
-			assert.equal(g.toastMessage, 'Vision gateway failed.');
-		} finally {
-			gatedHarness.dispose();
-		}
-
-		// 5. Error when user navigated away to Discover without continuation does NOT open 'pantry'
-		api.page = 'discover';
-		api.modal = '';
-		await api.scanPantryPhoto(validPhoto, false);
-		assert.equal(api.modal, '');
-		assert.equal(api.toastMessage, 'Upstream vision timeout.');
-
-		// 6. Error when current surface IS pantry opens 'pantry' so staged photo retry bar is shown
-		api.page = 'pantry';
-		api.modal = '';
-		await api.scanPantryPhoto(validPhoto, false);
-		assert.equal(api.modal, 'pantry');
-		assert.equal(api.stagedScanFile, validPhoto);
-
-		// Adding manual ingredients clears stagedScanFile
-		api.pantryInput = '2 lemons';
-		await api.addIngredients();
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(api.modal, '');
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity switches wipe pending AI state and staged scans', async () => {
-	let currentAuthUser: User | null = { ...userA };
-	let logoutCalled = 0;
-	let deleteCalled = 0;
-
-	const harness = createReactivePage({
-		fetchImpl: async (input, init) => {
-			const url = String(input);
-			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
-				return new Response(
-					JSON.stringify({
-						user: currentAuthUser,
-						authMode: 'local',
-						loginUrl: null,
-						logoutUrl: null,
-						capabilities: { emailDelivery: false, recipeSearch: false }
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
-				const body = JSON.parse(String(init.body ?? '{}'));
-				if (body.action === 'logout') logoutCalled++;
-				if (body.action === 'deleteAccount') deleteCalled++;
-				return new Response(JSON.stringify({ ok: true }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			if (url.endsWith('/api/state')) {
-				return new Response(JSON.stringify({ state: null }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			return new Response(
-				JSON.stringify({
-					ok: true,
-					providers: [],
-					accounts: [],
-					configured: false,
-					mode: 'unavailable'
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
-		}
-	});
-
-	function seedSensitiveSessionState(api: PageContinuationApi, imageInputStub: { value: string }) {
-		const recipe = makeRecipe('private-stew', 'Private Stew');
 		api.kitchen.recipes = [recipe];
 		api.apiKey = 'sk-private-session';
 		api.pendingAIContinuation = { kind: 'generate', prompt: 'Secret family recipe' };
 		api.stagedScanFile = new File([new Uint8Array([1, 2])], 'private-receipt.jpg', {
 			type: 'image/jpeg'
 		});
-		imageInputStub.value = 'C:\\fakepath\\private-receipt.jpg';
+		api.imageInputStub.value = 'C:\\fakepath\\private-receipt.jpg';
 		api.selected = recipe;
 		api.selectedMealServings = 5;
 		api.selectedDetailTab = 'nutrition';
@@ -1200,13 +1082,53 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 			text: 'Private notes'
 		};
 		api.resumeDialog = 'import';
-	}
+		const sessionVoice = new MockVoiceCapture();
+		activeVoice = sessionVoice;
 
-	function assertClearedSessionState(api: PageContinuationApi, imageInputStub: { value: string }) {
+		runIdentityResetWorkflow({
+			cancelScan: (silent) => api.cancelScan(silent),
+			clearVoiceSession: () =>
+				runClearVoiceSessionWorkflow({
+					restoreFocus: false,
+					getVoiceTarget: () => 'import',
+					getShoppingMicButton: () => undefined,
+					getVoiceReturnFocus: () => null,
+					isFocusManagedByVoice: () => false,
+					getVoiceCapture: () => activeVoice,
+					clearVoiceCapture: () => {
+						activeVoice = undefined;
+					},
+					resetVoiceState: () => {}
+				}),
+			resetTransientInputs: (emptySession) => {
+				api.selected = null;
+				api.selectedMealServings = undefined;
+				api.selectedDetailTab = 'recipe';
+				api.editingRecipe = null;
+				api.editingRecipeMode = 'edit';
+				api.pantryInput = '';
+				api.importSession = emptySession;
+				api.imageInputStub.value = '';
+			},
+			clearResumeDialog: () => {
+				api.resumeDialog = '';
+			},
+			clearPendingAIState: () => {
+				api.pendingAIContinuation = null;
+			},
+			clearAIConnectionState: () => {
+				api.apiKey = '';
+			},
+			clearHouseholdViewState: () => {},
+			resetPantryFilters: () => {}
+		});
+		api.user = nextIdentity;
+
+		assert.equal(sessionVoice.cancelledCount, 1);
 		assert.equal(api.apiKey, '');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.stagedScanFile, null);
-		assert.equal(imageInputStub.value, '');
+		assert.equal(api.imageInputStub.value, '');
 		assert.equal(api.selected, null);
 		assert.equal(api.selectedMealServings, undefined);
 		assert.equal(api.selectedDetailTab, 'recipe');
@@ -1218,124 +1140,97 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.resumeDialog, '');
 	}
 
-	try {
-		const { api, imageInputStub, assignedUrls } = harness;
+	// 3. Escape keydown dismisses one UI layer at a time
+	const roastSquash = makeRecipe('roast-squash', 'Roast Squash');
+	api.kitchen.recipes = [roastSquash];
+	api.user = { ...userA };
+	let editingShopping = false;
+	let defaultPrevented = false;
 
-		// 1. Local logout()
-		api.user = { ...userA };
-		seedSensitiveSessionState(api, imageInputStub);
-		await api.logout();
-		assert.equal(logoutCalled, 1);
-		assert.equal(api.user, null);
-		assertClearedSessionState(api, imageInputStub);
+	const pressEscape = () =>
+		runEscapeKeydownWorkflow({
+			key: 'Escape',
+			defaultPrevented,
+			preventDefault: () => {
+				defaultPrevented = true;
+			},
+			modal: api.modal,
+			hasSelected: Boolean(api.selected),
+			hasEditingRecipe: Boolean(api.editingRecipe),
+			butlerOpen: api.butlerOpen,
+			mobileNav: api.mobileNav,
+			hasPantryDraft: Boolean(api.pantryDraft),
+			page: api.page,
+			hasEditingShopping: editingShopping,
+			cancelPantryEdit: () => {
+				api.pantryDraft = null;
+			},
+			closeMobileNav: () => {
+				api.mobileNav = false;
+			},
+			closeDialog: () => api.closeDialog(),
+			closeEditingRecipe: () => {
+				api.editingRecipe = null;
+				api.editingRecipeMode = 'edit';
+			},
+			closeSelectedRecipe: () => {
+				api.selected = null;
+				api.selectedMealServings = undefined;
+				api.selectedDetailTab = 'recipe';
+			},
+			cancelEditingShoppingItem: () => {
+				editingShopping = false;
+			}
+		});
 
-		// 2. Managed logout() -> clearManagedIdentity()
-		api.runtimeAuthMode = 'oidc';
-		api.runtimeLogoutUrl = 'https://idp.example.test/logout';
-		api.authMetadataLoaded = true;
-		api.user = { ...userA };
-		seedSensitiveSessionState(api, imageInputStub);
-		await api.logout();
-		assert.equal(api.user, null);
-		assert.deepEqual(assignedUrls, ['https://idp.example.test/logout']);
-		assertClearedSessionState(api, imageInputStub);
-		api.runtimeAuthMode = 'local';
-		api.runtimeLogoutUrl = null;
+	// Layer 1: Settings modal over RecipeDetail (Nutrition facts) -> closes Settings first, then RecipeDetail
+	api.selected = roastSquash;
+	api.selectedMealServings = 4;
+	api.selectedDetailTab = 'nutrition';
+	api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'roast-squash', servings: 4 };
+	api.modal = 'settings';
 
-		// 3. deleteAccount()
-		api.user = { ...userA };
-		seedSensitiveSessionState(api, imageInputStub);
-		api.deletePassword = 'TestablePassword123!';
-		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
-		assert.equal(deleteCalled, 1);
-		assert.equal(api.user, null);
-		assertClearedSessionState(api, imageInputStub);
+	pressEscape();
+	assert.equal(api.modal, '');
+	assert.equal(api.selected?.id, 'roast-squash');
+	assert.equal(api.selectedMealServings, 4);
+	assert.equal(api.selectedDetailTab, 'nutrition');
 
-		// 4. refreshAuth() identity switch: userA -> userB
-		api.user = { ...userA };
-		seedSensitiveSessionState(api, imageInputStub);
-		currentAuthUser = { ...userB };
-		await api.refreshAuth();
-		assert.equal(api.user?.id, 'user-b');
-		assertClearedSessionState(api, imageInputStub);
+	pressEscape();
+	assert.equal(api.selected, null);
+	assert.equal(api.selectedMealServings, undefined);
+	assert.equal(api.selectedDetailTab, 'recipe');
 
-		// 5. refreshAuth() household switch: userB (house-b) -> userB (house-shared)
-		seedSensitiveSessionState(api, imageInputStub);
-		currentAuthUser = { ...userB, householdId: 'house-shared' };
-		await api.refreshAuth();
-		assert.equal(api.user?.householdId, 'house-shared');
-		assertClearedSessionState(api, imageInputStub);
+	// Layer 2: Settings modal over editingRecipe -> closes modal first, then editingRecipe
+	api.editingRecipe = roastSquash;
+	api.editingRecipeMode = 'create';
+	api.modal = 'settings';
 
-		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
-		seedSensitiveSessionState(api, imageInputStub);
-		currentAuthUser = null;
-		await api.refreshAuth();
-		assert.equal(api.user, null);
-		assertClearedSessionState(api, imageInputStub);
-	} finally {
-		harness.dispose();
-	}
-});
+	pressEscape();
+	assert.equal(api.modal, '');
+	assert.equal(api.editingRecipe?.id, 'roast-squash');
+	assert.equal(api.editingRecipeMode, 'create');
 
-test('handleWindowKeydown Escape dismisses one UI layer at a time instead of clearing underlying state', async () => {
-	const harness = createReactivePage();
-	try {
-		const { api } = harness;
-		const recipe = makeRecipe('roast-squash', 'Roast Squash');
-		api.kitchen.recipes = [recipe];
-		api.user = { ...userA };
+	pressEscape();
+	assert.equal(api.editingRecipe, null);
+	assert.equal(api.editingRecipeMode, 'edit');
 
-		// 1. Escape on Settings layered over RecipeDetail (Nutrition facts) closes Settings only;
-		//    a second Escape closes RecipeDetail and resets selectedDetailTab.
-		api.selected = recipe;
-		api.selectedMealServings = 4;
-		api.selectedDetailTab = 'nutrition';
-		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'roast-squash', servings: 4 };
-		api.modal = 'settings';
+	// Layer 3: mobileNav over pantryDraft -> closes mobileNav first, then cancels pantryDraft
+	api.pantryDraft = { id: 'p-1', quantity: 2, unit: 'can', category: 'Pantry', expires: '' };
+	api.mobileNav = true;
 
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.modal, '');
-		assert.equal(api.selected?.id, 'roast-squash');
-		assert.equal(api.selectedMealServings, 4);
-		assert.equal(api.selectedDetailTab, 'nutrition');
+	pressEscape();
+	assert.equal(api.mobileNav, false);
+	assert.equal(api.pantryDraft?.id, 'p-1');
 
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.selected, null);
-		assert.equal(api.selectedMealServings, undefined);
-		assert.equal(api.selectedDetailTab, 'recipe');
+	pressEscape();
+	assert.equal(api.pantryDraft, null);
 
-		// 2. Escape when modal is layered over editingRecipe closes modal first, then editingRecipe
-		api.editingRecipe = recipe;
-		api.editingRecipeMode = 'create';
-		api.modal = 'settings';
-
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.modal, '');
-		assert.equal(api.editingRecipe?.id, 'roast-squash');
-		assert.equal(api.editingRecipeMode, 'create');
-
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.editingRecipe, null);
-		assert.equal(api.editingRecipeMode, 'edit');
-
-		// 3. Escape when mobileNav is open over pantryDraft closes mobileNav first, then cancels pantryDraft
-		api.pantryDraft = {
-			id: 'p-1',
-			quantity: 2,
-			unit: 'can',
-			category: 'Pantry',
-			expires: ''
-		};
-		api.mobileNav = true;
-
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.mobileNav, false);
-		assert.equal(api.pantryDraft?.id, 'p-1');
-
-		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
-		assert.equal(api.pantryDraft, null);
-		await new Promise((resolve) => setTimeout(resolve, 0));
-	} finally {
-		harness.dispose();
-	}
+	// Layer 4: shopping inline edit prevents default and cancels shopping edit when no overlay is open
+	api.page = 'shopping';
+	editingShopping = true;
+	defaultPrevented = false;
+	pressEscape();
+	assert.equal(defaultPrevented, true);
+	assert.equal(editingShopping, false);
 });

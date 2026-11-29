@@ -1,411 +1,26 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import { compile, parse, type AST } from 'svelte/compiler';
-import { render } from 'svelte/server';
-import ts from 'typescript';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import { parse, type AST } from 'svelte/compiler';
+import { SCAN_PHOTO_ACCEPT } from '../src/lib/ai-continuation.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+import {
+	accessibleName,
+	accessibleText,
+	assertUniqueIds,
+	hasClass,
+	parseHtml,
+	queryAll,
+	renderComponent,
+	visibleText,
+	type HtmlElement
+} from './helpers/svelte-harness.ts';
 
 function readRepoFile(relativePath: string): string {
 	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
 }
-
-type HtmlElement = {
-	tag: string;
-	attrs: Map<string, string>;
-	children: Array<HtmlElement | string>;
-	parent: HtmlElement | null;
-};
-
-const VOID_TAGS = new Set([
-	'area',
-	'base',
-	'br',
-	'col',
-	'embed',
-	'hr',
-	'img',
-	'input',
-	'link',
-	'meta',
-	'param',
-	'source',
-	'track',
-	'wbr'
-]);
-
-const HTML_ENTITIES: Record<string, string> = {
-	'&quot;': '"',
-	'&#39;': "'",
-	'&#x27;': "'",
-	'&lt;': '<',
-	'&gt;': '>',
-	'&amp;': '&'
-};
-
-function decodeEntities(text: string): string {
-	return text.replace(/&(?:quot|#39|#x27|lt|gt|amp);/gi, (entity) => {
-		return HTML_ENTITIES[entity.toLowerCase()] ?? entity;
-	});
-}
-
-function isAsciiWhitespace(ch: string): boolean {
-	return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
-}
-
-function isAsciiAlpha(ch: string): boolean {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-}
-
-function isTagNameChar(ch: string): boolean {
-	return isAsciiAlpha(ch) || (ch >= '0' && ch <= '9') || ch === '-' || ch === '_' || ch === ':';
-}
-
-function parseHtml(html: string): HtmlElement {
-	const root: HtmlElement = { tag: '#document', attrs: new Map(), children: [], parent: null };
-	const stack: HtmlElement[] = [root];
-	let pos = 0;
-
-	while (pos < html.length) {
-		const lt = html.indexOf('<', pos);
-		if (lt === -1) {
-			const tail = decodeEntities(html.slice(pos));
-			if (tail) stack[stack.length - 1]!.children.push(tail);
-			break;
-		}
-
-		if (lt > pos) {
-			const text = decodeEntities(html.slice(pos, lt));
-			if (text) stack[stack.length - 1]!.children.push(text);
-		}
-
-		if (html.startsWith('<!--', lt)) {
-			const commentEnd = html.indexOf('-->', lt + 4);
-			pos = commentEnd === -1 ? html.length : commentEnd + 3;
-			continue;
-		}
-
-		if (html[lt + 1] === '/') {
-			const gt = html.indexOf('>', lt + 2);
-			if (gt === -1) break;
-			const closeTag = html
-				.slice(lt + 2, gt)
-				.trim()
-				.toLowerCase();
-			for (let idx = stack.length - 1; idx > 0; idx -= 1) {
-				if (stack[idx]!.tag === closeTag) {
-					stack.length = idx;
-					break;
-				}
-			}
-			pos = gt + 1;
-			continue;
-		}
-
-		const firstTagChar = html[lt + 1] ?? '';
-		if (!isAsciiAlpha(firstTagChar)) {
-			stack[stack.length - 1]!.children.push('<');
-			pos = lt + 1;
-			continue;
-		}
-
-		let cursor = lt + 2;
-		while (cursor < html.length && isTagNameChar(html[cursor]!)) {
-			cursor += 1;
-		}
-		const tag = html.slice(lt + 1, cursor).toLowerCase();
-		const attrs = new Map<string, string>();
-		let selfClosing = VOID_TAGS.has(tag);
-
-		while (cursor < html.length) {
-			while (cursor < html.length && isAsciiWhitespace(html[cursor]!)) {
-				cursor += 1;
-			}
-			if (cursor >= html.length) break;
-
-			const ch = html[cursor]!;
-			if (ch === '>') {
-				cursor += 1;
-				break;
-			}
-			if (ch === '/' && html[cursor + 1] === '>') {
-				selfClosing = true;
-				cursor += 2;
-				break;
-			}
-			if (ch === '/') {
-				cursor += 1;
-				continue;
-			}
-
-			const nameStart = cursor;
-			while (cursor < html.length) {
-				const c = html[cursor]!;
-				if (isAsciiWhitespace(c) || c === '=' || c === '>' || c === '/') break;
-				cursor += 1;
-			}
-			const attrName = html.slice(nameStart, cursor).toLowerCase();
-			while (cursor < html.length && isAsciiWhitespace(html[cursor]!)) {
-				cursor += 1;
-			}
-
-			let attrValue = '';
-			if (html[cursor] === '=') {
-				cursor += 1;
-				while (cursor < html.length && isAsciiWhitespace(html[cursor]!)) {
-					cursor += 1;
-				}
-				const quote = html[cursor];
-				if (quote === '"' || quote === "'") {
-					cursor += 1;
-					const valStart = cursor;
-					const closeQuote = html.indexOf(quote, cursor);
-					if (closeQuote === -1) {
-						attrValue = html.slice(valStart);
-						cursor = html.length;
-					} else {
-						attrValue = html.slice(valStart, closeQuote);
-						cursor = closeQuote + 1;
-					}
-				} else {
-					const valStart = cursor;
-					while (cursor < html.length) {
-						const c = html[cursor]!;
-						if (isAsciiWhitespace(c) || c === '>' || (c === '/' && html[cursor + 1] === '>')) {
-							break;
-						}
-						cursor += 1;
-					}
-					attrValue = html.slice(valStart, cursor);
-				}
-			}
-
-			if (attrName) {
-				attrs.set(attrName, decodeEntities(attrValue));
-			}
-		}
-
-		const parent = stack[stack.length - 1]!;
-		const element: HtmlElement = {
-			tag,
-			attrs,
-			children: [],
-			parent
-		};
-		parent.children.push(element);
-		if (!selfClosing) stack.push(element);
-		pos = cursor;
-	}
-
-	return root;
-}
-
-function hasClass(el: HtmlElement, className: string): boolean {
-	return (el.attrs.get('class') ?? '').split(/\s+/).includes(className);
-}
-
-function queryAll(
-	node: HtmlElement,
-	predicate: (el: HtmlElement) => boolean,
-	results: HtmlElement[] = []
-): HtmlElement[] {
-	for (const child of node.children) {
-		if (typeof child === 'string') continue;
-		if (predicate(child)) results.push(child);
-		queryAll(child, predicate, results);
-	}
-	return results;
-}
-
-function collectText(
-	node: HtmlElement,
-	options: { skipAriaHidden: boolean; skipVisuallyHidden: boolean }
-): string {
-	if (options.skipAriaHidden && node.attrs.get('aria-hidden') === 'true') return '';
-	if (options.skipVisuallyHidden && hasClass(node, 'visually-hidden')) return '';
-	let out = '';
-	for (const child of node.children) {
-		out += typeof child === 'string' ? child : collectText(child, options);
-	}
-	return out;
-}
-
-function accessibleText(el: HtmlElement): string {
-	return collectText(el, { skipAriaHidden: true, skipVisuallyHidden: false })
-		.replace(/\s+/g, ' ')
-		.trim();
-}
-
-function visibleText(el: HtmlElement): string {
-	return collectText(el, { skipAriaHidden: false, skipVisuallyHidden: true })
-		.replace(/\s+/g, ' ')
-		.trim();
-}
-
-function assertUniqueIds(doc: HtmlElement): Map<string, HtmlElement> {
-	const idMap = new Map<string, HtmlElement>();
-	for (const el of queryAll(doc, (candidate) => candidate.attrs.has('id'))) {
-		const id = el.attrs.get('id')!;
-		assert.notEqual(id.trim(), '', `expected non-empty id on <${el.tag}>`);
-		assert.equal(idMap.has(id), false, `duplicate DOM id "${id}" rendered`);
-		idMap.set(id, el);
-	}
-	return idMap;
-}
-
-function accessibleName(el: HtmlElement, idMap: Map<string, HtmlElement>): string {
-	const labelledBy = el.attrs.get('aria-labelledby');
-	if (labelledBy !== undefined) {
-		const parts = labelledBy
-			.split(/\s+/)
-			.filter(Boolean)
-			.map((id) => {
-				const target = idMap.get(id);
-				assert.ok(target, `aria-labelledby target "${id}" must exist in rendered DOM`);
-				return accessibleText(target);
-			});
-		return parts.join(' ').replace(/\s+/g, ' ').trim();
-	}
-	const ariaLabel = el.attrs.get('aria-label');
-	if (ariaLabel !== undefined && ariaLabel.trim() !== '') {
-		return ariaLabel.trim();
-	}
-	return accessibleText(el);
-}
-
-function compileServerComponent(source: string, filename: string): string {
-	const compiled = compile(source, { filename, generate: 'server' });
-	assert.equal(
-		compiled.warnings.length,
-		0,
-		`expected 0 Svelte compiler warnings for ${filename}, got: ${JSON.stringify(compiled.warnings)}`
-	);
-	return ts.transpileModule(compiled.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
-}
-
-function loadServerComponent(
-	serverJs: string,
-	modMap: Record<string, unknown>,
-	extraGlobals: Record<string, unknown> = {}
-): any {
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected SSR dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: {
-			getItem: () => null,
-			setItem: () => {},
-			removeItem: () => {},
-			clear: () => {}
-		},
-		window: { location: { assign: () => {}, reload: () => {} } },
-		navigator: { onLine: true },
-		...extraGlobals
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(serverJs, sandbox);
-	return exports.default;
-}
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
-const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
-
-const baseModMap: Record<string, unknown> = {
-	svelte,
-	'svelte/animate': svelteAnimate,
-	'svelte/internal/client': svelteClient,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({}),
-		revealMotion: () => ({}),
-		fadeMotion: () => ({}),
-		motionDuration: () => 0,
-		prefersReducedMotion: () => true
-	}
-};
-
-const ToggleButtonServer = loadServerComponent(
-	compileServerComponent(toggleSource, 'ToggleButton.svelte'),
-	baseModMap
-);
-const DisclosureButtonServer = loadServerComponent(
-	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
-	baseModMap
-);
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -421,49 +36,40 @@ function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 }
 
 test('ToggleButton and DisclosureButton compile without warnings and render ARIA state attributes via svelte/server', () => {
-	assert.equal(
-		compile(toggleSource, { filename: 'ToggleButton.svelte', generate: 'client' }).warnings.length,
-		0
-	);
-	assert.equal(
-		compile(disclosureSource, { filename: 'DisclosureButton.svelte', generate: 'client' }).warnings
-			.length,
-		0
-	);
-
-	const unpressedDoc = parseHtml(
-		render(ToggleButtonServer, { props: { pressed: false, class: 'pill' } }).body
-	);
+	const unpressedDoc = renderComponent('#lib/components/ToggleButton.svelte', {
+		pressed: false,
+		class: 'pill'
+	}).doc;
 	const unpressedBtn = queryAll(unpressedDoc, (el) => el.tag === 'button')[0]!;
 	assert.equal(unpressedBtn.attrs.get('type'), 'button');
 	assert.equal(unpressedBtn.attrs.get('aria-pressed'), 'false');
 	assert.equal(unpressedBtn.attrs.has('aria-label'), false);
 	assert.equal(unpressedBtn.attrs.get('class'), 'pill');
 
-	const pressedDoc = parseHtml(
-		render(ToggleButtonServer, {
-			props: { pressed: true, label: 'Dark color mode', type: 'submit' }
-		}).body
-	);
+	const pressedDoc = renderComponent('#lib/components/ToggleButton.svelte', {
+		pressed: true,
+		label: 'Dark color mode',
+		type: 'submit'
+	}).doc;
 	const pressedBtn = queryAll(pressedDoc, (el) => el.tag === 'button')[0]!;
 	assert.equal(pressedBtn.attrs.get('type'), 'submit');
 	assert.equal(pressedBtn.attrs.get('aria-pressed'), 'true');
 	assert.equal(pressedBtn.attrs.get('aria-label'), 'Dark color mode');
 
-	const collapsedDoc = parseHtml(
-		render(DisclosureButtonServer, { props: { expanded: false } }).body
-	);
+	const collapsedDoc = renderComponent('#lib/components/DisclosureButton.svelte', {
+		expanded: false
+	}).doc;
 	const collapsedBtn = queryAll(collapsedDoc, (el) => el.tag === 'button')[0]!;
 	assert.equal(collapsedBtn.attrs.get('type'), 'button');
 	assert.equal(collapsedBtn.attrs.get('aria-expanded'), 'false');
 	assert.equal(collapsedBtn.attrs.has('aria-controls'), false);
 	assert.equal(collapsedBtn.attrs.has('aria-label'), false);
 
-	const expandedDoc = parseHtml(
-		render(DisclosureButtonServer, {
-			props: { expanded: true, controls: 'conflict-panel', label: 'Review changes' }
-		}).body
-	);
+	const expandedDoc = renderComponent('#lib/components/DisclosureButton.svelte', {
+		expanded: true,
+		controls: 'conflict-panel',
+		label: 'Review changes'
+	}).doc;
 	const expandedBtn = queryAll(expandedDoc, (el) => el.tag === 'button')[0]!;
 	assert.equal(expandedBtn.attrs.get('aria-expanded'), 'true');
 	assert.equal(expandedBtn.attrs.get('aria-controls'), 'conflict-panel');
@@ -474,7 +80,6 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 	const detailSource = readRepoFile('src/lib/components/RecipeDetail.svelte');
 	const detailAst: AST.Root = parse(detailSource, { modern: true });
 
-	// Verify both #if and :else visual spans inside .steps-list retain fadeMotion transitions
 	let stepsListNode: Record<string, any> | null = null;
 	walkAst(detailAst.fragment, (node) => {
 		if (
@@ -509,17 +114,6 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 	};
 	assert.equal(hasFadeMotion((stepIfNode as Record<string, any>).consequent), true);
 	assert.equal(hasFadeMotion((stepIfNode as Record<string, any>).alternate), true);
-
-	const RecipeDetailServer = loadServerComponent(
-		compileServerComponent(detailSource, 'RecipeDetail.svelte'),
-		{
-			...baseModMap,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-detail.ts': recipeDetailMod,
-			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
-		}
-	);
 
 	const recipe: Recipe = {
 		id: 'focaccia',
@@ -559,9 +153,10 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		busy: false
 	};
 
-	const unpressedDoc = parseHtml(
-		render(RecipeDetailServer, { props: { ...baseProps, completedSteps: [] } }).body
-	);
+	const unpressedDoc = renderComponent('#lib/components/RecipeDetail.svelte', {
+		...baseProps,
+		completedSteps: []
+	}).doc;
 	const unpressedIds = assertUniqueIds(unpressedDoc);
 	const unpressedList = queryAll(
 		unpressedDoc,
@@ -590,9 +185,10 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		}))
 	);
 
-	const pressedDoc = parseHtml(
-		render(RecipeDetailServer, { props: { ...baseProps, completedSteps: [0, 9] } }).body
-	);
+	const pressedDoc = renderComponent('#lib/components/RecipeDetail.svelte', {
+		...baseProps,
+		completedSteps: [0, 9]
+	}).doc;
 	const pressedIds = assertUniqueIds(pressedDoc);
 	const pressedList = queryAll(
 		pressedDoc,
@@ -614,7 +210,6 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	const syncSource = readRepoFile('src/lib/components/SyncStatus.svelte');
 	const syncAst: AST.Root = parse(syncSource, { modern: true });
 
-	// Confirm SyncStatus does not duplicate reviewOpen gating with an $effect
 	let effectCalls = 0;
 	if (syncAst.instance) {
 		walkAst(syncAst.instance, (node) => {
@@ -629,13 +224,6 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	}
 	assert.equal(effectCalls, 0, 'SyncStatus should gate reviewOpen via $derived alone');
 
-	const scriptEnd = syncSource.indexOf('</script>', syncSource.indexOf('<script lang="ts">'));
-	const hookedSyncSource =
-		syncSource.slice(0, scriptEnd) +
-		`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
-		syncSource.slice(scriptEnd);
-
-	const syncServerJs = compileServerComponent(hookedSyncSource, 'SyncStatus.svelte');
 	const sampleConflict: SyncConflict = {
 		path: 'kitchen.preferences.diet',
 		local: 'Vegetarian',
@@ -643,41 +231,22 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	};
 	const emptyKitchen = dataMod.createInitialState();
 
-	const renderSync = (opts: { conflicts: SyncConflict[]; initialReview: boolean }) => {
-		const SyncStatusServer = loadServerComponent(
-			syncServerJs,
-			{
-				...baseModMap,
-				'#lib/components/DisclosureButton.svelte': {
-					__esModule: true,
-					default: DisclosureButtonServer
-				}
-			},
-			{
-				__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
-					api.setReview(opts.initialReview);
-				}
-			}
-		);
-		return parseHtml(
-			render(SyncStatusServer, {
-				props: {
-					kitchen: emptyKitchen,
-					online: true,
-					ready: true,
-					pending: true,
-					syncing: false,
-					conflicts: opts.conflicts,
-					retry: () => {},
-					resolve: () => {},
-					exportPending: () => {}
-				}
-			}).body
-		);
-	};
+	const renderSync = (opts: { conflicts: SyncConflict[]; review: boolean }) =>
+		renderComponent('#lib/components/SyncStatus.svelte', {
+			kitchen: emptyKitchen,
+			online: true,
+			ready: true,
+			pending: true,
+			syncing: false,
+			conflicts: opts.conflicts,
+			review: opts.review,
+			retry: () => {},
+			resolve: () => {},
+			exportPending: () => {}
+		}).doc;
 
 	// Collapsed state: aria-expanded="false", no aria-controls, no .sync-review
-	const collapsedDoc = renderSync({ conflicts: [sampleConflict], initialReview: false });
+	const collapsedDoc = renderSync({ conflicts: [sampleConflict], review: false });
 	const collapsedIds = assertUniqueIds(collapsedDoc);
 	const collapsedBtn = queryAll(collapsedDoc, (el) => el.tag === 'button')[0];
 	assert.ok(collapsedBtn);
@@ -688,10 +257,9 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	assert.equal(queryAll(collapsedDoc, (el) => hasClass(el, 'sync-review')).length, 0);
 
 	// Expanded state: aria-expanded="true", aria-controls resolves to .sync-review id, invariant label
-	const expandedDoc = renderSync({ conflicts: [sampleConflict], initialReview: true });
+	const expandedDoc = renderSync({ conflicts: [sampleConflict], review: true });
 	const expandedIds = assertUniqueIds(expandedDoc);
-	const expandedBtns = queryAll(expandedDoc, (el) => el.tag === 'button');
-	const disclosureBtn = expandedBtns[0]!;
+	const disclosureBtn = queryAll(expandedDoc, (el) => el.tag === 'button')[0]!;
 	assert.equal(disclosureBtn.attrs.get('aria-expanded'), 'true');
 	assert.equal(accessibleName(disclosureBtn, expandedIds), 'Review changes');
 	const controlsId = disclosureBtn.attrs.get('aria-controls');
@@ -701,112 +269,49 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	assert.equal(hasClass(reviewPanel, 'sync-review'), true);
 
 	// Empty conflicts with review=true: single reviewOpen $derived keeps .sync-review closed
-	const resolvedDoc = renderSync({ conflicts: [], initialReview: true });
+	const resolvedDoc = renderSync({ conflicts: [], review: true });
 	assertUniqueIds(resolvedDoc);
 	assert.equal(queryAll(resolvedDoc, (el) => hasClass(el, 'sync-review')).length, 0);
 });
 
-test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pantry labels, and distinct dark-mode toggle names', () => {
-	const rawPageSource = readRepoFile('src/routes/+page.svelte');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
-		`
-	(globalThis as any).__onAriaPageInit?.({
-		get kitchen() { return kitchen; },
-		set kitchen(v: AppState) { kitchen = v; },
-		set page(v: string) { page = v; },
-		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
-		set modal(v: string) { modal = v; },
-		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
-	});
-` +
-		rawPageSource.slice(instanceEnd);
+test('extracted shell, filter toolbar, settings modal, and pantry components render unique ids, valid aria-labelledby groups, explicit pantry labels, and distinct dark-mode toggle names', () => {
+	const themes = ['cerberus', 'nosh', 'rose', 'mint'];
+	const noopIcon = (() => {}) as any;
+	const navItems = [
+		{ id: 'discover', name: 'Discover', icon: noopIcon },
+		{ id: 'shopping', name: 'Shopping list', icon: noopIcon }
+	];
 
-	const pageServerJs = compileServerComponent(hookedPageSource, 'src/routes/+page.svelte');
-
-	type PageHarness = {
-		kitchen: AppState;
-		page: string;
-		showHiddenRecipes: boolean;
-		modal: string;
-		pantryDraft: {
-			id: string;
-			quantity: number;
-			unit: string;
-			category: string;
-			expires: string;
-		} | null;
-	};
-
-	const renderPage = (setup: (api: PageHarness) => void) => {
-		const PageServer = loadServerComponent(
-			pageServerJs,
-			{
-				...baseModMap,
-				'#lib/cover-upload.ts': coverUploadMod,
-				'#lib/recipe-cover.ts': coverMod,
-				'#lib/planner.ts': plannerMod,
-				'#lib/data.ts': dataMod,
-				'#lib/domain.ts': domainMod,
-				'#lib/import-session.ts': importSessionMod,
-				'#lib/kitchen-workflows.ts': workflowsMod,
-				'#lib/discovery.ts': discoveryMod,
-				'#lib/recipe-collection.ts': recipeCollectionMod,
-				'#lib/recipe-detail.ts': recipeDetailMod,
-				'#lib/recipe-draft.ts': recipeDraftMod,
-				'#lib/recipe-scraper.ts': scraperMod,
-				'#lib/butler.ts': butlerMod,
-				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-				'#lib/voice-config.ts': voiceConfigMod,
-				'#lib/ai-connections.ts': aiConnectionsMod,
-				'#lib/client-workflows.ts': clientWorkflowsMod,
-				'#lib/guest-storage.ts': guestMod,
-				'#lib/client-sync.ts': syncMod,
-				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
-				'#lib/components/DisclosureButton.svelte': {
-					__esModule: true,
-					default: DisclosureButtonServer
-				},
-				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/RecipeImport.svelte': {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				}
-			},
-			{
-				__onAriaPageInit: (api: PageHarness) => {
-					setup(api);
-				}
-			}
-		);
-		return parseHtml(
-			render(PageServer, {
-				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
-			}).body
-		);
-	};
-
-	// 1. Discover + Settings modal in light & dark mode: filter group, theme grid, and 3 distinct dark-mode controls
+	// 1. Shell + RecipeFilterToolbar + SettingsModal in light & dark mode
 	for (const dark of [false, true]) {
-		const settingsDoc = renderPage((api) => {
-			api.page = 'discover';
-			api.modal = 'settings';
-			api.showHiddenRecipes = dark;
-			api.kitchen.preferences.dark = dark;
-			api.kitchen.preferences.theme = 'nosh';
-		});
-		const settingsIds = assertUniqueIds(settingsDoc);
+		const preferences = {
+			...structuredClone(dataMod.createInitialState().preferences),
+			dark,
+			theme: 'nosh'
+		};
+		const sidebarHtml = renderComponent('#lib/components/KitchenSidebar.svelte', {
+			nav: navItems,
+			page: 'discover',
+			dark
+		}).html;
+		const topbarHtml = renderComponent('#lib/components/KitchenTopbar.svelte', {
+			pageName: 'Discover',
+			dark
+		}).html;
+		const toolbarHtml = renderComponent('#lib/components/RecipeFilterToolbar.svelte', {
+			page: 'discover',
+			showHiddenRecipes: dark
+		}).html;
+		const settingsHtml = renderComponent('#lib/components/SettingsModal.svelte', {
+			themes,
+			preferences
+		}).html;
+
+		const combinedDoc = parseHtml(`${sidebarHtml}${topbarHtml}${toolbarHtml}${settingsHtml}`);
+		const settingsIds = assertUniqueIds(combinedDoc, `discover+settings dark=${dark}`);
 
 		const filterGroup = queryAll(
-			settingsDoc,
+			combinedDoc,
 			(el) => el.attrs.get('role') === 'group' && el.attrs.get('aria-label') === 'Filter recipes'
 		)[0];
 		assert.ok(filterGroup, 'expected Filter recipes role="group"');
@@ -817,19 +322,19 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		assert.equal(hiddenBtn.attrs.get('aria-pressed'), String(dark));
 
 		const themeGroup = queryAll(
-			settingsDoc,
+			combinedDoc,
 			(el) => el.attrs.get('role') === 'group' && el.attrs.get('aria-label') === 'Color theme'
 		)[0];
 		assert.ok(themeGroup, 'expected Color theme role="group"');
 		const themeButtons = queryAll(themeGroup, (el) => el.tag === 'button');
-		assert.ok(themeButtons.length >= 4);
+		assert.equal(themeButtons.length, 4);
 		const noshBtn = themeButtons.find((btn) => accessibleName(btn, settingsIds) === 'nosh');
 		assert.ok(noshBtn);
 		assert.equal(noshBtn.attrs.get('aria-pressed'), 'true');
 
-		const bottomNav = queryAll(settingsDoc, (el) => hasClass(el, 'bottom-nav'))[0]!;
-		const topbarActions = queryAll(settingsDoc, (el) => hasClass(el, 'topbar-actions'))[0]!;
-		const settingsSection = queryAll(settingsDoc, (el) => hasClass(el, 'settings-section'))[0]!;
+		const bottomNav = queryAll(combinedDoc, (el) => hasClass(el, 'bottom-nav'))[0]!;
+		const topbarActions = queryAll(combinedDoc, (el) => hasClass(el, 'topbar-actions'))[0]!;
+		const settingsSection = queryAll(combinedDoc, (el) => hasClass(el, 'settings-section'))[0]!;
 
 		const sidebarDarkBtn = queryAll(
 			bottomNav,
@@ -854,7 +359,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		}
 	}
 
-	// 2. Pantry view (read-only & inline editing): unique ids, expiry/category groups, aria-labelledby targets, explicit <label for> bindings
+	// 2. PantryView (read-only & inline editing) + ScanPhotoInput + ScanStatusBanner
 	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
 	const freshDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
 	const samplePantry: AppState['pantry'] = [
@@ -876,11 +381,21 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		}
 	];
 
-	const pantryReadOnlyDoc = renderPage((api) => {
-		api.page = 'pantry';
-		api.kitchen.pantry = structuredClone(samplePantry);
-	});
-	const readOnlyIds = assertUniqueIds(pantryReadOnlyDoc);
+	const scanInputDoc = renderComponent('#lib/components/ScanPhotoInput.svelte').doc;
+	const fileInput = queryAll(scanInputDoc, (el) => el.tag === 'input')[0]!;
+	assert.equal(fileInput.attrs.get('type'), 'file');
+	assert.equal(fileInput.attrs.get('accept'), SCAN_PHOTO_ACCEPT);
+
+	const pantryReadOnlyDoc = renderComponent('#lib/components/PantryView.svelte', {
+		pantry: structuredClone(samplePantry),
+		scanBusy: true
+	}).doc;
+	const readOnlyIds = assertUniqueIds(pantryReadOnlyDoc, 'PantryView read-only');
+	assert.equal(
+		queryAll(pantryReadOnlyDoc, (el) => hasClass(el, 'scan-status')).length,
+		1,
+		'expected ScanStatusBanner when scanBusy=true'
+	);
 
 	const expiryGroup = queryAll(
 		pantryReadOnlyDoc,
@@ -935,18 +450,17 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	]);
 
 	// Inline edit open on Olive oil while Greek yogurt remains in read-only mode
-	const pantryEditDoc = renderPage((api) => {
-		api.page = 'pantry';
-		api.kitchen.pantry = structuredClone(samplePantry);
-		api.pantryDraft = {
+	const pantryEditDoc = renderComponent('#lib/components/PantryView.svelte', {
+		pantry: structuredClone(samplePantry),
+		pantryDraft: {
 			id: 'olive oil#1',
 			quantity: 2,
 			unit: 'tbsp',
 			category: 'Oils',
 			expires: soonDate
-		};
-	});
-	const editIds = assertUniqueIds(pantryEditDoc);
+		}
+	}).doc;
+	const editIds = assertUniqueIds(pantryEditDoc, 'PantryView inline edit');
 
 	const editFieldsGroup = queryAll(
 		pantryEditDoc,

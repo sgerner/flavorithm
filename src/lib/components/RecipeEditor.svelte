@@ -27,13 +27,15 @@
 		mode = 'edit',
 		canUploadCover = false,
 		cancel,
-		save
+		save,
+		submitted = $bindable(false)
 	}: {
 		recipe: Recipe;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
 		cancel: () => void;
 		save: (recipe: Recipe) => void;
+		submitted?: boolean;
 	} = $props();
 	const initialDraft = untrack(() => ({
 		...recipe,
@@ -51,7 +53,6 @@
 		nutrition: { ...initialDraft.nutrition }
 	});
 	let tagsText = $state(initialTagsText);
-	let submitted = $state(false);
 	let uploadError = $state('');
 	let uploading = $state(false);
 	let confirmingDiscard = $state(false);
