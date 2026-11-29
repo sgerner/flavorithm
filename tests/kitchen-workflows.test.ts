@@ -2,7 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ButlerCommandSchema } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
-import { rankPantryRecipes, rankRecipes } from '../src/lib/discovery.ts';
+import {
+	evaluateRecipeConflicts,
+	parseAllergies,
+	rankPantryRecipes,
+	rankRecipes
+} from '../src/lib/discovery.ts';
+import {
+	createGenerateDraft,
+	mergeGeneratePreferences,
+	normalizeAllergies
+} from '../src/lib/preferences.ts';
 import { applyButlerCommands } from '../src/lib/butler.ts';
 import {
 	buildShoppingList,
@@ -2307,4 +2317,651 @@ test('rankRecipes matches -inspired and South Asian-inspired cuisines to Indian 
 		preferences({ cuisines: ['Japanese'], complexity: 'Balanced', maxTime: 120 })
 	);
 	assert.equal(japaneseMatch[0].id, 'japanese-inspired');
+});
+
+test('allergen scoring preserves full 2,000-character allergy inputs without truncation across discovery and pantry ranking', () => {
+	const now = new Date('2026-11-22T12:00:00Z');
+	const fillerEntries = Array.from({ length: 140 }, (_, index) => `customitem${index}`);
+	const longAllergies = `${fillerEntries.join(', ')}, peanuts`;
+	assert.ok(longAllergies.length > 1_800 && longAllergies.length <= 2_000);
+
+	const hugeFillerEntries = Array.from({ length: 300 }, (_, index) => `customitem${index}`);
+	const unboundedAllergies = `${hugeFillerEntries.join(', ')}, peanuts`;
+	assert.ok(unboundedAllergies.length > 4_000);
+
+	const tailMarker = ', cr\u00e8me fra\u00eeche & peanuts';
+	const emojiPrefix = '🥝 lupin, ';
+	const paddedMiddle = 'x'.repeat(2_000 - emojiPrefix.length - tailMarker.length);
+	const exact2000Allergies = `${emojiPrefix}${paddedMiddle}${tailMarker}`;
+	assert.equal(exact2000Allergies.length, 2_000);
+
+	// normalizeAllergies, createGenerateDraft, and mergeGeneratePreferences never silently slice long strings
+	assert.equal(normalizeAllergies(exact2000Allergies), exact2000Allergies);
+	assert.equal(
+		createGenerateDraft(preferences({ allergies: exact2000Allergies })).allergies,
+		exact2000Allergies
+	);
+	assert.equal(
+		mergeGeneratePreferences(preferences(), {
+			maxTime: 30,
+			diet: 'none',
+			allergies: exact2000Allergies
+		}).allergies,
+		exact2000Allergies
+	);
+	const overLimit = `${exact2000Allergies}, sesame`;
+	assert.equal(normalizeAllergies(overLimit), overLimit);
+
+	const parsedLong = parseAllergies(longAllergies);
+	assert.ok(parsedLong.includes('peanut'));
+	assert.equal(parsedLong.length, 141);
+
+	const parsedUnbounded = parseAllergies(unboundedAllergies);
+	assert.ok(parsedUnbounded.includes('peanut'));
+	assert.equal(parsedUnbounded.length, 301);
+
+	const parsedExact2000 = parseAllergies(exact2000Allergies);
+	assert.ok(parsedExact2000.includes('peanut'));
+	assert.ok(parsedExact2000.includes('creme fraiche'));
+
+	const peanutNoodles = recipe({
+		id: 'peanut-noodles',
+		title: 'Spicy noodle bowl',
+		cuisine: 'Thai',
+		time: 15,
+		difficulty: 'Easy',
+		rating: 5,
+		ingredients: [{ name: 'peanut butter', quantity: 2, unit: 'tbsp' }]
+	});
+	const cremeFraicheSoup = recipe({
+		id: 'creme-soup',
+		title: 'Potato potage',
+		cuisine: 'French',
+		time: 15,
+		difficulty: 'Easy',
+		rating: 5,
+		ingredients: [{ name: 'cr\u00e8me fra\u00eeche', quantity: 0.25, unit: 'cup' }]
+	});
+	const safeRiceBowl = recipe({
+		id: 'safe-rice',
+		title: 'Steamed jasmine rice with scallions',
+		cuisine: 'Japanese',
+		time: 40,
+		difficulty: 'Hard',
+		ingredients: [
+			{ name: 'jasmine rice', quantity: 1, unit: 'cup' },
+			{ name: 'scallions', quantity: 2, unit: 'stalks' }
+		]
+	});
+
+	for (const allergies of [longAllergies, exact2000Allergies, unboundedAllergies]) {
+		const safeOnlyPrefs = preferences({
+			allergies: allergies
+				.replace(/customitem\d+,\s*/g, '')
+				.replace(/x+,?\s*/g, '')
+				.replace('🥝 lupin, ', ''),
+			cuisines: ['Thai', 'French'],
+			maxTime: 20,
+			complexity: 'Easy'
+		});
+		// Direct conflict check on the untruncated 2,000-char string catches the tail allergens
+		const peanutEval = evaluateRecipeConflicts(peanutNoodles, preferences({ allergies }));
+		assert.equal(peanutEval.hasConflict, true);
+		assert.ok(peanutEval.allergenMatches.includes('peanut'));
+
+		if (allergies === exact2000Allergies) {
+			const dairyEval = evaluateRecipeConflicts(cremeFraicheSoup, preferences({ allergies }));
+			assert.equal(dairyEval.hasConflict, true);
+			assert.ok(dairyEval.allergenMatches.includes('creme fraiche'));
+		}
+
+		const expiringStock: Ingredient[] = [
+			pantry('peanut butter', 4, 'tbsp', '2026-11-23'),
+			pantry('jasmine rice', 2, 'cup', '2026-12-20')
+		];
+
+		// Even alongside 300 unrecognized filler tokens, the tail peanut match adds an allergen penalty
+		// that strictly demotes peanutNoodles below safeRiceBowl in both rankRecipes and rankPantryRecipes.
+		const ranked = rankRecipes(
+			[peanutNoodles, safeRiceBowl],
+			expiringStock,
+			preferences({
+				allergies,
+				cuisines: ['Thai'],
+				maxTime: 20,
+				complexity: 'Easy'
+			}),
+			now
+		);
+		assert.deepEqual(
+			ranked.map((item) => item.id),
+			['safe-rice', 'peanut-noodles']
+		);
+
+		const pantryRanked = rankPantryRecipes(
+			[peanutNoodles, safeRiceBowl],
+			expiringStock,
+			preferences({
+				allergies,
+				cuisines: ['Thai'],
+				maxTime: 20,
+				complexity: 'Easy'
+			}),
+			undefined,
+			now
+		);
+		assert.deepEqual(
+			pantryRanked.map((item) => item.id),
+			['safe-rice', 'peanut-noodles']
+		);
+
+		const rankedTailOnly = rankRecipes(
+			[peanutNoodles, safeRiceBowl],
+			expiringStock,
+			safeOnlyPrefs,
+			now
+		);
+		assert.equal(rankedTailOnly[0].id, 'safe-rice');
+	}
+});
+
+test('evaluateRecipeConflicts handles conversational phrasing, synonyms, diacritics, hidden allergens, and scoped negations', () => {
+	const peanutDish = recipe({
+		id: 'satay-bowl',
+		title: 'Tofu rice bowl',
+		ingredients: [{ name: 'peanut butter', quantity: 2, unit: 'tbsp' }]
+	});
+	for (const phrasing of [
+		'I am allergic to peanuts',
+		"I'm allergic to peanuts",
+		'severe peanut allergy',
+		'peanuts (severe)',
+		'no nuts or sesame'
+	]) {
+		const report = evaluateRecipeConflicts(peanutDish, preferences({ allergies: phrasing }));
+		assert.equal(report.hasConflict, true, `Expected peanut conflict for "${phrasing}"`);
+		assert.ok(
+			report.allergenMatches.length > 0,
+			`Expected allergen match for "${phrasing}", got ${JSON.stringify(report)}`
+		);
+		assert.deepEqual(report.unrecognizedAllergens, []);
+	}
+
+	// Medical/dietary synonyms and diacritics
+	const wheatBread = recipe({
+		id: 'bread',
+		ingredients: [{ name: 'wheat flour', quantity: 2, unit: 'cups' }]
+	});
+	assert.ok(
+		evaluateRecipeConflicts(
+			wheatBread,
+			preferences({ allergies: 'celiac' })
+		).allergenMatches.includes('gluten')
+	);
+	assert.ok(
+		evaluateRecipeConflicts(wheatBread, preferences({ allergies: 'coeliac disease' }))
+			.allergenMatches.length > 0
+	);
+
+	const cremeFraicheTart = recipe({
+		id: 'tart',
+		ingredients: [{ name: 'cr\u00e8me fra\u00eeche', quantity: 0.5, unit: 'cup' }]
+	});
+	assert.ok(
+		evaluateRecipeConflicts(cremeFraicheTart, preferences({ allergies: 'lactose intolerant' }))
+			.allergenMatches.length > 0
+	);
+	assert.ok(
+		evaluateRecipeConflicts(cremeFraicheTart, preferences({ allergies: "cow's milk allergy" }))
+			.allergenMatches.length > 0
+	);
+	assert.ok(
+		evaluateRecipeConflicts(
+			cremeFraicheTart,
+			preferences({ diet: 'dairy-free' })
+		).dietCategories.includes('dairy')
+	);
+
+	// Nuts vs tree nuts vs botanical false friends
+	for (const nutIngredient of [
+		'peanut butter',
+		'mixed nuts',
+		'nut butter',
+		'nut milk',
+		'basil pesto'
+	]) {
+		const item = recipe({ ingredients: [{ name: nutIngredient, quantity: 1, unit: 'tbsp' }] });
+		assert.equal(
+			evaluateRecipeConflicts(item, preferences({ allergies: 'nuts' })).allergenMatches.includes(
+				'nut'
+			),
+			true,
+			`Expected "nuts" allergy to flag "${nutIngredient}"`
+		);
+	}
+	const coconutAlmondGranola = recipe({
+		tags: ['gluten-free'],
+		ingredients: [{ name: 'gluten-free coconut almond granola', quantity: 1, unit: 'cup' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(
+			coconutAlmondGranola,
+			preferences({ allergies: 'tree nuts' })
+		).allergenMatches.includes('tree nut'),
+		true
+	);
+	const coconutButternutCurry = recipe({
+		ingredients: [
+			{ name: 'light coconut milk', quantity: 1, unit: 'can' },
+			{ name: 'butternut squash', quantity: 2, unit: 'cups' },
+			{ name: 'fresh nutmeg', quantity: 0.25, unit: 'tsp' }
+		]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(coconutButternutCurry, preferences({ allergies: 'nuts, tree nuts' }))
+			.hasConflict,
+		false
+	);
+
+	// Seafood, crustaceans, molluscs, and finfish coverage
+	for (const fishName of [
+		'grouper',
+		'grilled eel',
+		'sea bass',
+		'perch',
+		'pike',
+		'carp',
+		'monkfish',
+		'mahi-mahi',
+		'shrimp'
+	]) {
+		const seafoodItem = recipe({ ingredients: [{ name: fishName, quantity: 6, unit: 'oz' }] });
+		assert.equal(
+			evaluateRecipeConflicts(
+				seafoodItem,
+				preferences({ allergies: 'seafood' })
+			).allergenMatches.includes('seafood'),
+			true,
+			`Expected seafood allergy to flag "${fishName}"`
+		);
+	}
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'prawns', quantity: 6, unit: 'oz' }] }),
+			preferences({ allergies: 'crustaceans' })
+		).allergenMatches.length > 0,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'steamed mussels', quantity: 1, unit: 'lb' }] }),
+			preferences({ allergies: 'molluscs' })
+		).allergenMatches.length > 0,
+		true
+	);
+
+	// Baked goods, prepared sauces, egg/dairy/gluten/sesame/meat items
+	const challah = recipe({ ingredients: [{ name: 'challah', quantity: 2, unit: 'slices' }] });
+	assert.equal(
+		evaluateRecipeConflicts(challah, preferences({ allergies: 'egg' })).allergenMatches.includes(
+			'egg'
+		),
+		true
+	);
+	const brioche = recipe({ ingredients: [{ name: 'brioche bun', quantity: 1, unit: 'each' }] });
+	assert.equal(
+		evaluateRecipeConflicts(brioche, preferences({ allergies: 'dairy, egg, gluten' }))
+			.allergenMatches.length,
+		3
+	);
+	for (const bakedItem of [
+		'pizza dough',
+		'soft pretzel',
+		'puff pastry',
+		'sponge cake',
+		'shortbread cookie',
+		'saltine cracker',
+		'pie crust',
+		'pork dumpling',
+		'buttermilk pancake',
+		'belgian waffle',
+		'breakfast cereal'
+	]) {
+		const item = recipe({ ingredients: [{ name: bakedItem, quantity: 1, unit: 'serving' }] });
+		assert.equal(
+			evaluateRecipeConflicts(item, preferences({ diet: 'gluten-free' })).dietCategories.includes(
+				'gluten'
+			),
+			true,
+			`Expected gluten-free diet to flag "${bakedItem}"`
+		);
+	}
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'satay sauce', quantity: 2, unit: 'tbsp' }] }),
+			preferences({ allergies: 'peanuts' })
+		).allergenMatches.includes('peanut'),
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'pad thai sauce', quantity: 2, unit: 'tbsp' }] }),
+			preferences({ allergies: 'peanuts, fish' })
+		).allergenMatches.length,
+		2
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'hummus', quantity: 0.5, unit: 'cup' }] }),
+			preferences({ allergies: 'sesame' })
+		).allergenMatches.includes('sesame'),
+		true
+	);
+	for (const meatItem of [
+		'braised short ribs',
+		'chicken liver',
+		'braised oxtail',
+		'roasted rabbit',
+		'beef hotdog',
+		'beef jerky',
+		'lamb mince'
+	]) {
+		const item = recipe({ ingredients: [{ name: meatItem, quantity: 6, unit: 'oz' }] });
+		assert.equal(
+			evaluateRecipeConflicts(item, preferences({ diet: 'vegetarian' })).dietCategories.length > 0,
+			true,
+			`Expected vegetarian diet to flag "${meatItem}"`
+		);
+	}
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: '2 ribs of celery', quantity: 2, unit: 'stalks' }] }),
+			preferences({ diet: 'vegan' })
+		).hasConflict,
+		false
+	);
+
+	// Scoped negations: never short-circuit an entire tag, ingredient line, or recipe
+	const freeRangeChicken = recipe({
+		title: 'Herb skillet',
+		tags: ['free-range chicken'],
+		ingredients: [{ name: 'olive oil', quantity: 1, unit: 'tbsp' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(
+			freeRangeChicken,
+			preferences({ diet: 'vegetarian' })
+		).dietCategories.includes('poultry'),
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			freeRangeChicken,
+			preferences({ allergies: 'chicken' })
+		).allergenMatches.includes('chicken'),
+		true
+	);
+
+	const veganSauceWithShrimp = recipe({
+		ingredients: [{ name: 'vegan fish sauce with shrimp', quantity: 2, unit: 'tbsp' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(
+			veganSauceWithShrimp,
+			preferences({ diet: 'vegan' })
+		).dietCategories.includes('seafood'),
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(veganSauceWithShrimp, preferences({ allergies: 'seafood, shrimp' }))
+			.allergenMatches.length,
+		2
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'vegan fish sauce', quantity: 1, unit: 'tbsp' }] }),
+			preferences({ diet: 'vegan', allergies: 'fish' })
+		).hasConflict,
+		false
+	);
+
+	const coconutMilkAndButter = recipe({
+		ingredients: [{ name: 'coconut milk and butter', quantity: 0.5, unit: 'cup' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(
+			coconutMilkAndButter,
+			preferences({ diet: 'dairy-free' })
+		).dietCategories.includes('dairy'),
+		true
+	);
+
+	const mislabeledGlutenFree = recipe({
+		tags: ['gluten-free'],
+		ingredients: [{ name: 'wheat flour', quantity: 1, unit: 'cup' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(
+			mislabeledGlutenFree,
+			preferences({ diet: 'gluten-free' })
+		).dietCategories.includes('gluten'),
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			mislabeledGlutenFree,
+			preferences({ allergies: 'gluten' })
+		).allergenMatches.includes('gluten'),
+		true
+	);
+});
+
+test('uncertain matches and unrecognized allergy text fail conservatively and demote below verified-safe recipes', () => {
+	const now = new Date('2026-11-22T12:00:00Z');
+
+	// Oats, buckwheat, and soba are uncertain under gluten-free / gluten / celiac unless explicitly labeled gluten-free
+	const plainOats = recipe({
+		id: 'plain-oats',
+		title: 'Morning porridge',
+		cuisine: 'American',
+		time: 10,
+		difficulty: 'Easy',
+		rating: 5,
+		ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }]
+	});
+	const certifiedGfOats = recipe({
+		id: 'certified-gf-oats',
+		title: 'Certified GF porridge',
+		cuisine: 'French',
+		time: 40,
+		difficulty: 'Hard',
+		ingredients: [{ name: 'certified gluten-free rolled oats', quantity: 1, unit: 'cup' }]
+	});
+	const wheatPancakes = recipe({
+		id: 'wheat-pancakes',
+		title: 'Buttermilk pancakes',
+		cuisine: 'American',
+		time: 10,
+		difficulty: 'Easy',
+		rating: 5,
+		ingredients: [{ name: 'wheat flour', quantity: 1, unit: 'cup' }]
+	});
+
+	for (const gfPrefs of [
+		preferences({ diet: 'gluten-free', cuisines: ['American'], maxTime: 15, complexity: 'Easy' }),
+		preferences({ allergies: 'gluten', cuisines: ['American'], maxTime: 15, complexity: 'Easy' }),
+		preferences({ allergies: 'celiac', cuisines: ['American'], maxTime: 15, complexity: 'Easy' })
+	]) {
+		const plainEval = evaluateRecipeConflicts(plainOats, gfPrefs);
+		assert.equal(plainEval.hasConflict, true);
+		assert.ok(plainEval.uncertainMatches.length > 0);
+
+		const certifiedEval = evaluateRecipeConflicts(certifiedGfOats, gfPrefs);
+		assert.equal(certifiedEval.hasConflict, false);
+
+		const sobaEval = evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'soba noodles', quantity: 4, unit: 'oz' }] }),
+			gfPrefs
+		);
+		assert.equal(sobaEval.hasConflict, true);
+		assert.ok(sobaEval.uncertainMatches.length > 0);
+
+		const oatsPantry: Ingredient[] = [
+			pantry('rolled oats', 2, 'cups', '2026-11-23'),
+			pantry('wheat flour', 2, 'cups', '2026-11-23'),
+			pantry('certified gluten-free rolled oats', 1, 'cup', '2026-12-20')
+		];
+		const rankedGf = rankRecipes(
+			[wheatPancakes, plainOats, certifiedGfOats],
+			oatsPantry,
+			gfPrefs,
+			now
+		);
+		assert.deepEqual(
+			rankedGf.map((item) => item.id),
+			['certified-gf-oats', 'plain-oats', 'wheat-pancakes']
+		);
+
+		const pantryRankedGf = rankPantryRecipes(
+			[wheatPancakes, plainOats, certifiedGfOats],
+			oatsPantry,
+			gfPrefs,
+			undefined,
+			now
+		);
+		assert.deepEqual(
+			pantryRankedGf.map((item) => item.id),
+			['certified-gf-oats', 'plain-oats', 'wheat-pancakes']
+		);
+	}
+
+	// Ambiguous broth/stock, chocolate, kimchi/curry paste, natural flavors, optional/precautionary notes, and empty ingredients
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'rich stock', quantity: 2, unit: 'cups' }] }),
+			preferences({ diet: 'vegetarian' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'vegetable stock', quantity: 2, unit: 'cups' }] }),
+			preferences({ diet: 'vegan' })
+		).hasConflict,
+		false
+	);
+
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'dark chocolate chips', quantity: 0.5, unit: 'cup' }] }),
+			preferences({ allergies: 'dairy' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({
+				ingredients: [
+					{ name: 'unsweetened cocoa powder', quantity: 2, unit: 'tbsp' },
+					{ name: 'dairy-free dark chocolate', quantity: 2, unit: 'oz' }
+				]
+			}),
+			preferences({ diet: 'vegan', allergies: 'dairy' })
+		).hasConflict,
+		false
+	);
+
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'red curry paste', quantity: 2, unit: 'tbsp' }] }),
+			preferences({ allergies: 'shellfish' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'curry powder', quantity: 1, unit: 'tbsp' }] }),
+			preferences({ diet: 'vegan', allergies: 'shellfish' })
+		).hasConflict,
+		false
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'napa kimchi', quantity: 0.5, unit: 'cup' }] }),
+			preferences({ diet: 'vegetarian' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'vegan kimchi', quantity: 0.5, unit: 'cup' }] }),
+			preferences({ diet: 'vegan', allergies: 'seafood' })
+		).hasConflict,
+		false
+	);
+
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({
+				ingredients: [{ name: 'sparkling water with natural flavors', quantity: 1, unit: 'cup' }]
+			}),
+			preferences({ allergies: 'celery' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({ ingredients: [{ name: 'chopped peanuts (optional)', quantity: 1, unit: 'tbsp' }] }),
+			preferences({ allergies: 'peanuts' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({
+				ingredients: [{ name: 'oat bar (may contain traces of sesame)', quantity: 1, unit: 'each' }]
+			}),
+			preferences({ allergies: 'sesame' })
+		).hasConflict,
+		true
+	);
+	assert.equal(
+		evaluateRecipeConflicts(recipe({ ingredients: [] }), preferences({ allergies: 'peanuts' }))
+			.hasConflict,
+		true
+	);
+
+	// Unrecognized or stopword-only allergy text fails conservatively (never treated as safe)
+	const simpleRice = recipe({
+		id: 'simple-rice',
+		ingredients: [{ name: 'jasmine rice', quantity: 1, unit: 'cup' }]
+	});
+	for (const unknownInput of ['salicylates', 'histamine intolerance', 'severe anaphylaxis']) {
+		const report = evaluateRecipeConflicts(simpleRice, preferences({ allergies: unknownInput }));
+		assert.equal(
+			report.hasConflict,
+			true,
+			`Expected conservative non-safe result for unrecognized allergy "${unknownInput}"`
+		);
+		assert.ok(report.unrecognizedAllergens.length > 0);
+	}
+
+	// Combining an unrecognized allergen with a known allergen marks all recipes non-safe while still ranking direct conflicts lower
+	const peanutSatay = recipe({
+		id: 'peanut-satay',
+		rating: 5,
+		ingredients: [{ name: 'peanuts', quantity: 0.5, unit: 'cup' }]
+	});
+	const mixedUnknownPrefs = preferences({ allergies: 'salicylates, peanuts' });
+	assert.equal(evaluateRecipeConflicts(simpleRice, mixedUnknownPrefs).hasConflict, true);
+	assert.equal(evaluateRecipeConflicts(peanutSatay, mixedUnknownPrefs).hasConflict, true);
+	assert.deepEqual(
+		rankRecipes(
+			[peanutSatay, simpleRice],
+			[pantry('peanuts', 1, 'cup', '2026-11-23')],
+			mixedUnknownPrefs,
+			now
+		).map((item) => item.id),
+		['simple-rice', 'peanut-satay']
+	);
 });

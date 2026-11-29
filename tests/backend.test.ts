@@ -934,3 +934,39 @@ test('pre-deploy SHA-256 password reset token rows are rejected with invalid or 
 			/invalid or expired/i.test(String((error as { message?: string }).message))
 	);
 });
+
+test('full 2,000-character allergy text persists and exports verbatim without truncation while >2,000 is rejected', async () => {
+	const account = await backend.registerUser(
+		'Allergy Persistence User',
+		'allergy-persistence@example.com',
+		'allergy persistence password'
+	);
+	const prefix = '🥝 cr\u00e8me fra\u00eeche, ';
+	const suffix = ', lupin & peanuts (anaphylaxis)';
+	const prefixCodePoints = [...prefix].length;
+	const suffixCodePoints = [...suffix].length;
+	const middle = 'tree nuts, sesame, '
+		.repeat(120)
+		.slice(0, 2_000 - prefixCodePoints - suffixCodePoints);
+	const full2000 = `${prefix}${middle}${suffix}`;
+	assert.equal([...full2000].length, 2_000);
+
+	const initial = backend.getState(account.user)!;
+	initial.preferences.allergies = full2000;
+	backend.saveState(account.user, initial, {
+		ifMatch: backend.getStateEtag(account.user),
+		ifNoneMatch: null
+	});
+
+	const reloaded = backend.getState(account.user)!;
+	assert.equal(reloaded.preferences.allergies, full2000);
+	assert.equal(reloaded.preferences.allergies.endsWith(suffix), true);
+
+	const exportedResponse = await exportRoute.GET({ locals: { user: account.user } } as never);
+	const exported = (await exportedResponse.json()) as { state: typeof initial };
+	assert.equal(exported.state.preferences.allergies, full2000);
+
+	const overLimit = structuredClone(reloaded);
+	overLimit.preferences.allergies = `${full2000}x`;
+	assert.equal(backend.validateAppState(overLimit), null);
+});

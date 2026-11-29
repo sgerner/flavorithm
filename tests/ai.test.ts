@@ -2359,14 +2359,17 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
 
-test('runAIRequest accepts 600 to 2,000 allergy characters across generate, search, nutrition, and vision and rejects >2,000', async () => {
+test('runAIRequest accepts 600 to 2,000 allergy characters without prompt truncation across generate, chat, search, nutrition, and vision and rejects >2,000', async () => {
 	const allergies900 = 'salmon, sesame, soy, chicken, peanuts, '.repeat(24).slice(0, 900);
-	const allergies2000 = 'tree nuts, shellfish, dairy, '.repeat(75).slice(0, 2_000);
+	const tailToken = ', lupin-sentinel-tail';
+	const allergies2000 =
+		'tree nuts, shellfish, dairy, '.repeat(75).slice(0, 2_000 - tailToken.length) + tailToken;
 	assert.equal(allergies900.length, 900);
 	assert.equal(allergies2000.length, 2_000);
 
 	for (const allergies of [allergies900, allergies2000]) {
 		const prefs = { ...preferences, diet: 'dairy-free', allergies };
+		let generateBody = '';
 
 		const genResult = (await runAIRequest(
 			{
@@ -2377,12 +2380,53 @@ test('runAIRequest accepts 600 to 2,000 allergy characters across generate, sear
 				preferences: prefs,
 				prompt: 'Quick weeknight lentils'
 			},
-			async () =>
-				jsonResponse({
+			async (_input, init) => {
+				generateBody = String(init?.body ?? '');
+				return jsonResponse({
 					choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
-				})
+				});
+			}
 		)) as any;
 		assert.equal(genResult.recipes.length, 1);
+		assert.ok(
+			generateBody.includes(allergies),
+			'Expected full untruncated allergies string in outbound generate prompt'
+		);
+
+		let chatBody = '';
+		const chatResult = (await runAIRequest(
+			{
+				action: 'chat',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				preferences: prefs,
+				messages: [{ role: 'user', content: 'Suggest a safe dinner.' }],
+				context: JSON.stringify({
+					recipes: [],
+					meals: [],
+					pantry: [],
+					shopping: [],
+					preferences: prefs,
+					today: '2026-11-21'
+				})
+			},
+			async (_input, init) => {
+				chatBody = String(init?.body ?? '');
+				return jsonResponse({
+					choices: [
+						{
+							message: { content: JSON.stringify({ reply: 'Safe dinner planned.', commands: [] }) }
+						}
+					]
+				});
+			}
+		)) as any;
+		assert.equal(chatResult.reply, 'Safe dinner planned.');
+		assert.ok(
+			chatBody.includes(allergies),
+			'Expected full untruncated allergies string in outbound chat prompt'
+		);
 
 		const nutritionResult = (await runAIRequest(
 			{

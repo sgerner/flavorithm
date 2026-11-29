@@ -110,9 +110,7 @@ export function normalizeComplexityOption(
 }
 
 export function normalizeAllergies(value: unknown, fallback = ''): string {
-	return typeof value === 'string'
-		? value.slice(0, MAX_ALLERGIES_LENGTH)
-		: fallback.slice(0, MAX_ALLERGIES_LENGTH);
+	return typeof value === 'string' ? value : fallback;
 }
 
 export function hasActiveDiet(diet: unknown): boolean {

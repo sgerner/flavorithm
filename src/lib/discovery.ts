@@ -1,17 +1,48 @@
 import type { Ingredient, Preferences, Recipe } from './types';
+import { seedRecipes } from './data.ts';
 import {
 	convertCompatibleQuantity,
 	expiryStatus,
 	normalizeIngredientName
 } from './kitchen-workflows.ts';
-import { normalizeDiet } from './preferences.ts';
+import { formatDietLabel, normalizeDiet } from './preferences.ts';
 
-const DIET_CONFLICT_PENALTY = 20;
-const ALLERGEN_CONFLICT_BASE_PENALTY = 30;
-const ALLERGEN_CONFLICT_STEP_PENALTY = 5;
+const UNCERTAIN_MATCH_PENALTY = 110;
+const UNCERTAIN_MATCH_STEP_PENALTY = 15;
+const DIET_CONFLICT_PENALTY = 120;
+const ALLERGEN_CONFLICT_BASE_PENALTY = 220;
+const ALLERGEN_CONFLICT_STEP_PENALTY = 30;
+
+export type DietConflictCategory =
+	'meat' | 'poultry' | 'seafood' | 'dairy' | 'egg' | 'honey' | 'gluten' | 'carb';
+
+export type RecipeConflictReport = {
+	hasConflict: boolean;
+	diet: string;
+	dietLabel: string;
+	dietCategories: DietConflictCategory[];
+	allergenMatches: string[];
+	uncertainMatches: string[];
+	unrecognizedAllergens: string[];
+	matchingIngredientIndices: number[];
+	ingredientReasons: Record<number, string[]>;
+};
+
+function foldAscii(value: string): string {
+	return value
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
+		.replace(/\bza'atar\b/g, 'zaatar')
+		.replace(/\b([a-z]+)'s\b/g, '$1')
+		.replace(/\b([a-z]+)'(m|re|ve|ll|d|t)\b/g, '$1$2')
+		.trim()
+		.replace(/\s+/g, ' ');
+}
 
 function normalized(value: string): string {
-	return value.toLowerCase().trim().replace(/\s+/g, ' ');
+	return foldAscii(value);
 }
 
 function difficultyKey(value: string): string {
@@ -36,357 +67,3352 @@ function matchesCuisine(left: string, right: string): boolean {
 	return Boolean(a && b && a === b);
 }
 
+const NONE_ALLERGY_ALIASES = new Set([
+	'',
+	'none',
+	'any',
+	'flexible',
+	'no preference',
+	'no-preference',
+	'no dietary restriction',
+	'no dietary restrictions',
+	'a bit of everything',
+	'no',
+	'na',
+	'n a',
+	'n/a',
+	'nil',
+	'nothing',
+	'no allergy',
+	'no allergies',
+	'no known allergy',
+	'no known allergies',
+	'no food allergy',
+	'no food allergies',
+	'no restriction',
+	'no restrictions'
+]);
+
+const IRREGULAR_SINGULARS: Record<string, string> = {
+	anchovies: 'anchovy',
+	berries: 'berry',
+	cherries: 'cherry',
+	cranberries: 'cranberry',
+	strawberries: 'strawberry',
+	blueberries: 'blueberry',
+	raspberries: 'raspberry',
+	blackberries: 'blackberry',
+	pastries: 'pastry',
+	cookies: 'cookie',
+	brownies: 'brownie',
+	blondies: 'blondie',
+	pierogies: 'pierogi',
+	tomatoes: 'tomato',
+	potatoes: 'potato',
+	avocadoes: 'avocado',
+	mangoes: 'mango',
+	halves: 'half',
+	loaves: 'loaf',
+	leaves: 'leaf',
+	calves: 'calf',
+	knives: 'knife'
+};
+
+const INVARIANT_S_WORDS = new Set([
+	'couscous',
+	'asparagus',
+	'hummus',
+	'houmous',
+	'molasses',
+	'swiss',
+	'bass',
+	'citrus',
+	'lemongrass',
+	'watercress',
+	'oats',
+	'grits'
+]);
+
 function singularizeWord(word: string): string {
-	if (word.length <= 3) return word;
-	if (word.endsWith('ies') && word.length > 4) return `${word.slice(0, -3)}y`;
-	if (/(?:tomatoes|potatoes)$/.test(word)) return word.slice(0, -2);
-	if (/(?:ss|us|is)$/.test(word)) return word;
-	if (word.endsWith('s')) return word.slice(0, -1);
+	if (IRREGULAR_SINGULARS[word]) return IRREGULAR_SINGULARS[word];
+	if (INVARIANT_S_WORDS.has(word)) return word;
+	if (word.length > 4 && word.endsWith('ies')) return `${word.slice(0, -3)}y`;
+	if (
+		word.length > 3 &&
+		word.endsWith('s') &&
+		!word.endsWith('ss') &&
+		!word.endsWith('us') &&
+		!word.endsWith('is')
+	) {
+		return word.slice(0, -1);
+	}
 	return word;
 }
 
-type NormalizedPhrase = {
-	text: string;
-	words: string[];
-	tokens: Set<string>;
-};
-
-function buildPhrase(raw: string): NormalizedPhrase {
-	const text = normalizeIngredientName(raw);
-	const words = text
+function wordTokens(value: string): string[] {
+	return foldAscii(value)
 		.split(/[^a-z0-9]+/)
 		.filter(Boolean)
-		.map((word) => singularizeWord(normalizeIngredientName(word)));
-	const tokens = new Set<string>();
-	for (const rawWord of text.split(/[^a-z0-9]+/).filter(Boolean)) {
-		tokens.add(rawWord);
-		tokens.add(singularizeWord(rawWord));
-		const normWord = normalizeIngredientName(rawWord);
-		tokens.add(normWord);
-		tokens.add(singularizeWord(normWord));
+		.map(singularizeWord);
+}
+
+type ParsedPhrase = {
+	raw: string[];
+	singular: string[];
+};
+
+function phraseTokens(phrase: string): ParsedPhrase {
+	const raw = foldAscii(phrase)
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+	return { raw, singular: raw.map(singularizeWord) };
+}
+
+function buildTokenVariants(rawText: string): { canonical: string; tokenSets: string[][] } {
+	const raw = foldAscii(rawText);
+	const canonical = foldAscii(normalizeIngredientName(raw));
+	const rawWords = raw.split(/[^a-z0-9]+/).filter(Boolean);
+	const canonicalWords = canonical.split(/[^a-z0-9]+/).filter(Boolean);
+	return {
+		canonical,
+		tokenSets: [
+			rawWords,
+			rawWords.map(singularizeWord),
+			canonicalWords,
+			canonicalWords.map(singularizeWord)
+		]
+	};
+}
+
+function stripSpanFromTokens(
+	tokens: readonly string[],
+	parsedSpans: readonly ParsedPhrase[]
+): string[] {
+	if (!tokens.length || !parsedSpans.length) return [...tokens];
+	const out: string[] = [];
+	let index = 0;
+	while (index < tokens.length) {
+		let skipLength = 0;
+		for (const span of parsedSpans) {
+			const len = span.raw.length;
+			if (index + len > tokens.length) continue;
+			let rawMatch = true;
+			let singularMatch = true;
+			for (let offset = 0; offset < len; offset++) {
+				const tok = tokens[index + offset];
+				if (tok !== span.raw[offset]) rawMatch = false;
+				if (singularizeWord(tok) !== span.singular[offset]) singularMatch = false;
+				if (!rawMatch && !singularMatch) break;
+			}
+			if (rawMatch || singularMatch) {
+				skipLength = len;
+				break;
+			}
+		}
+		if (skipLength > 0) {
+			index += skipLength;
+		} else {
+			out.push(tokens[index]);
+			index += 1;
+		}
 	}
-	return { text, words, tokens };
+	return out;
 }
 
-function isPlantDairySubstitute(text: string): boolean {
-	return (
-		/\b(coconut|oat|almond|soy|soya|cashew|rice|hemp|pea|flax|macadamia)\s+(milk|cream|yogurt|yoghurt|butter)\b/.test(
-			text
-		) ||
-		/\b(peanut|almond|cashew|sunflower|hazelnut|pistachio|apple|pumpkin|cocoa|shea)\s+butter\b/.test(
-			text
-		) ||
-		/\bbutter\s+(bean|beans|lettuce)\b/.test(text) ||
-		/\bcream\s+of\s+(tartar|coconut)\b/.test(text)
-	);
+function stripExemptSpans(
+	tokenSets: readonly (readonly string[])[],
+	parsedSpans: readonly ParsedPhrase[]
+): string[][] {
+	return tokenSets.map((tokens) => stripSpanFromTokens(tokens, parsedSpans));
 }
 
-function isGlutenFreeGrainVariant(text: string): boolean {
-	if (/\bgluten[-\s]+free\b|\btamari\b/.test(text)) return true;
-	if (
-		/\b(almond|coconut|rice|chickpea|garbanzo|oat|corn|masa|buckwheat|tapioca|cassava|potato|sorghum)\s+flour\b/.test(
-			text
-		)
-	) {
-		return true;
-	}
-	if (/\bcorn\s+tortilla/.test(text)) return true;
-	if (/\brice\s+(noodle|noodles|paper|vermicelli)\b/.test(text)) return true;
-	return false;
-}
-
-const DAIRY_TOKENS = [
-	'dairy',
-	'milk',
-	'butter',
-	'buttermilk',
-	'cheese',
-	'cream',
-	'yogurt',
-	'yoghurt',
-	'feta',
-	'parmesan',
-	'pecorino',
-	'ricotta',
-	'mozzarella',
-	'cheddar',
-	'gouda',
-	'brie',
-	'gruyere',
-	'halloumi',
-	'paneer',
-	'mascarpone',
-	'whey',
-	'casein',
-	'ghee'
-];
-
-const MEAT_TOKENS = [
-	'chicken',
-	'beef',
-	'pork',
-	'bacon',
-	'ham',
-	'prosciutto',
-	'pancetta',
-	'sausage',
-	'chorizo',
-	'lamb',
-	'mutton',
-	'turkey',
-	'duck',
-	'steak',
-	'veal',
-	'venison',
-	'salami',
-	'pepperoni',
-	'meatball',
-	'brisket'
-];
-
-const SEAFOOD_TOKENS = [
+const FISH_TERMS = [
 	'fish',
-	'seafood',
 	'salmon',
 	'tuna',
+	'ahi',
+	'albacore',
+	'yellowfin',
+	'bluefin',
 	'cod',
-	'trout',
+	'scrod',
+	'bacalao',
+	'black cod',
+	'sablefish',
 	'halibut',
 	'tilapia',
+	'trout',
+	'steelhead',
+	'arctic char',
 	'mackerel',
 	'sardine',
+	'pilchard',
 	'anchovy',
 	'snapper',
+	'mahimahi',
+	'mahi',
+	'dorado',
 	'haddock',
+	'catfish',
 	'swordfish',
+	'sole',
+	'flounder',
+	'plaice',
+	'turbot',
+	'pollock',
+	'walleye',
+	'whiting',
+	'hake',
+	'herring',
+	'kipper',
+	'sprat',
+	'whitebait',
+	'grouper',
+	'eel',
+	'unagi',
+	'anago',
+	'bass',
+	'sea bass',
+	'branzino',
+	'striped bass',
+	'perch',
+	'pike',
+	'carp',
+	'monkfish',
+	'anglerfish',
+	'barramundi',
+	'hamachi',
+	'yellowtail',
+	'amberjack',
+	'kampachi',
+	'wahoo',
+	'ono',
+	'cobia',
+	'pompano',
+	'mullet',
+	'bream',
+	'dorade',
+	'porgy',
+	'skate',
+	'sturgeon',
+	'orange roughy',
+	'toothfish',
+	'smelt',
+	'capelin',
+	'milkfish',
+	'fish sauce',
+	'pad thai sauce',
+	'nam pla',
+	'nuoc mam',
+	'worcestershire',
+	'dashi',
+	'bonito',
+	'katsuobushi',
+	'roe',
+	'caviar',
+	'ikura',
+	'tobiko',
+	'masago',
+	'taramasalata',
+	'surimi',
+	'imitation crab',
+	'fish stock',
+	'fish broth',
+	'fumet'
+] as const;
+
+const SHELLFISH_TERMS = [
 	'shellfish',
+	'crustacean',
+	'mollusc',
+	'mollusk',
+	'bivalve',
+	'cephalopod',
 	'shrimp',
 	'prawn',
+	'scampi',
+	'langoustine',
 	'crab',
 	'lobster',
 	'crayfish',
 	'crawfish',
+	'crawdad',
+	'krill',
 	'scallop',
 	'clam',
+	'quahog',
+	'cockle',
+	'geoduck',
 	'mussel',
 	'oyster',
+	'abalone',
+	'whelk',
+	'conch',
+	'periwinkle',
+	'escargot',
+	'snail',
 	'squid',
 	'calamari',
-	'octopus'
-];
+	'cuttlefish',
+	'octopus',
+	'tako',
+	'uni',
+	'oyster sauce',
+	'shrimp paste',
+	'belacan',
+	'clam juice'
+] as const;
 
-const ANIMAL_BYPRODUCT_TOKENS = ['egg', 'mayonnaise', 'honey', 'gelatin'];
+type CategoryRule = {
+	terms: readonly string[];
+	labelExemptions: readonly string[];
+	spanExemptions: readonly string[];
+	tagTerms: readonly string[];
+	tagExemptions: readonly string[];
+};
 
-const GLUTEN_TOKENS = [
-	'gluten',
-	'wheat',
-	'flour',
-	'bread',
-	'sourdough',
-	'flatbread',
-	'pita',
-	'naan',
-	'tortilla',
-	'orzo',
-	'farro',
-	'barley',
-	'rye',
-	'couscous',
-	'bulgur',
-	'spelt',
-	'pasta',
-	'spaghetti',
-	'penne',
-	'fettuccine',
-	'linguine',
-	'macaroni',
-	'lasagna',
-	'gnocchi',
-	'ramen',
-	'udon',
-	'noodle',
-	'breadcrumb',
-	'panko',
-	'seitan'
-];
-
-const ALLERGEN_SYNONYMS: Record<
-	string,
-	{ tokens: string[]; guardDairy?: boolean; guardGluten?: boolean }
-> = {
-	soy: { tokens: ['soy', 'soya', 'soybean', 'tofu', 'tempeh', 'edamame', 'miso', 'tamari'] },
-	soya: { tokens: ['soy', 'soya', 'soybean', 'tofu', 'tempeh', 'edamame', 'miso', 'tamari'] },
-	soybean: { tokens: ['soy', 'soya', 'soybean', 'tofu', 'tempeh', 'edamame', 'miso', 'tamari'] },
-	dairy: { tokens: DAIRY_TOKENS, guardDairy: true },
-	milk: { tokens: DAIRY_TOKENS, guardDairy: true },
-	lactose: { tokens: DAIRY_TOKENS, guardDairy: true },
-	butter: { tokens: ['butter', 'buttermilk', 'ghee'], guardDairy: true },
-	cream: { tokens: ['cream', 'mascarpone'], guardDairy: true },
-	cheese: {
-		tokens: [
-			'cheese',
-			'feta',
-			'parmesan',
-			'pecorino',
-			'ricotta',
-			'mozzarella',
-			'cheddar',
-			'gouda',
-			'brie',
-			'gruyere',
-			'halloumi',
-			'paneer',
-			'mascarpone'
+const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
+	meat: {
+		terms: [
+			'meat',
+			'beef',
+			'steak',
+			'brisket',
+			'sirloin',
+			'ribeye',
+			'tenderloin',
+			'filet mignon',
+			'flank',
+			'chuck',
+			'short rib',
+			'rib',
+			'oxtail',
+			'veal',
+			'pork',
+			'bacon',
+			'pancetta',
+			'prosciutto',
+			'guanciale',
+			'ham',
+			'gammon',
+			'sausage',
+			'chorizo',
+			'pepperoni',
+			'salami',
+			'soppressata',
+			'mortadella',
+			'bologna',
+			'capicola',
+			'coppa',
+			'nduja',
+			'speck',
+			'pastrami',
+			'corned beef',
+			'roast beef',
+			'lamb',
+			'mutton',
+			'goat',
+			'cabrito',
+			'venison',
+			'deer',
+			'elk',
+			'bison',
+			'buffalo meat',
+			'boar',
+			'rabbit',
+			'hare',
+			'kangaroo',
+			'liver',
+			'pate',
+			'foie gras',
+			'kidney',
+			'tripe',
+			'sweetbread',
+			'offal',
+			'giblet',
+			'tongue',
+			'bone marrow',
+			'lard',
+			'tallow',
+			'suet',
+			'dripping',
+			'gelatin',
+			'rennet',
+			'isinglass',
+			'aspic',
+			'bone broth',
+			'beef broth',
+			'beef stock',
+			'pork broth',
+			'pork stock',
+			'veal stock',
+			'demi glace',
+			'consomme',
+			'meatball',
+			'meatloaf',
+			'bratwurst',
+			'kielbasa',
+			'andouille',
+			'merguez',
+			'lap cheong',
+			'blood sausage',
+			'black pudding',
+			'haggis',
+			'hot dog',
+			'hotdog',
+			'frankfurter',
+			'wiener',
+			'jerky',
+			'biltong',
+			'mince',
+			'minced beef',
+			'minced pork',
+			'minced lamb',
+			'carnitas',
+			'barbacoa',
+			'birria',
+			'char siu',
+			'spam',
+			'pork rind',
+			'chicharron',
+			'crackling'
 		],
-		guardDairy: true
+		labelExemptions: ['vegan', 'plant based', 'meatless', 'meat free', 'beyond', 'impossible'],
+		spanExemptions: [
+			'goat cheese',
+			'goat milk',
+			'goat yogurt',
+			'goat butter',
+			'beefsteak tomato',
+			'mushroom bacon',
+			'coconut bacon',
+			'tempeh bacon',
+			'soy chorizo',
+			'vegan mince',
+			'plant mince',
+			'soy mince',
+			'quorn mince',
+			'meatless mince',
+			'mushroom jerky',
+			'soy jerky',
+			'jackfruit',
+			'celery rib',
+			'rib of celery',
+			'chard rib',
+			'rib of chard',
+			'kale rib',
+			'rib of kale',
+			'cabbage rib',
+			'rib of cabbage',
+			'romaine heart',
+			'artichoke heart',
+			'heart of palm',
+			'hearts of palm',
+			'peach halve',
+			'agar'
+		],
+		tagTerms: ['meat', 'beef', 'pork', 'lamb', 'bacon', 'steak', 'ribs'],
+		tagExemptions: ['meat-free', 'meat free', 'meatless', 'vegan', 'vegetarian', 'plant-based']
 	},
-	gluten: { tokens: GLUTEN_TOKENS, guardGluten: true },
-	wheat: { tokens: GLUTEN_TOKENS, guardGluten: true },
-	sesame: { tokens: ['sesame', 'tahini'] },
-	peanut: { tokens: ['peanut'] },
-	nut: {
-		tokens: [
-			'almond',
-			'walnut',
-			'pecan',
-			'cashew',
-			'pistachio',
-			'hazelnut',
-			'macadamia',
-			'chestnut',
-			'praline',
-			'marzipan'
-		]
+	poultry: {
+		terms: [
+			'poultry',
+			'chicken',
+			'turkey',
+			'duck',
+			'goose',
+			'quail',
+			'pheasant',
+			'squab',
+			'cornish hen',
+			'hen',
+			'gizzard',
+			'chicken broth',
+			'chicken stock',
+			'turkey broth',
+			'turkey stock',
+			'duck fat',
+			'schmaltz'
+		],
+		labelExemptions: ['vegan', 'plant based', 'meatless', 'poultry free', 'chicken free'],
+		spanExemptions: ['chicken of the woods', 'chickpea', 'gooseberry'],
+		tagTerms: ['poultry', 'chicken', 'turkey', 'duck', 'goose', 'quail'],
+		tagExemptions: ['poultry-free', 'chicken-free', 'vegan', 'vegetarian', 'plant-based']
 	},
-	'tree nut': {
-		tokens: [
-			'almond',
-			'walnut',
-			'pecan',
-			'cashew',
-			'pistachio',
-			'hazelnut',
-			'macadamia',
-			'chestnut',
-			'praline',
-			'marzipan'
-		]
-	},
-	shellfish: {
-		tokens: [
+	seafood: {
+		terms: ['seafood', ...FISH_TERMS, ...SHELLFISH_TERMS],
+		labelExemptions: ['vegan', 'plant based', 'fish free', 'shellfish free', 'seafood free'],
+		spanExemptions: [
+			'vegan fish sauce',
+			'vegan pad thai sauce',
+			'vegan worcestershire',
+			'vegan oyster sauce',
+			'oyster mushroom',
+			'king oyster',
+			'lobster mushroom',
+			'crabapple',
+			'oyster plant',
+			'solely'
+		],
+		tagTerms: [
+			'seafood',
+			'fish',
 			'shellfish',
+			'salmon',
+			'tuna',
 			'shrimp',
 			'prawn',
 			'crab',
 			'lobster',
-			'crayfish',
-			'crawfish',
 			'scallop',
-			'clam',
+			'oyster',
 			'mussel',
-			'oyster'
+			'clam',
+			'anchovy'
+		],
+		tagExemptions: ['fish-free', 'shellfish-free', 'seafood-free', 'vegan', 'vegetarian']
+	},
+	dairy: {
+		terms: [
+			'dairy',
+			'milk',
+			'milk chocolate',
+			'white chocolate',
+			'butter',
+			'ghee',
+			'cream',
+			'creme fraiche',
+			'fraiche',
+			'sour cream',
+			'heavy cream',
+			'whipping cream',
+			'whipped cream',
+			'clotted cream',
+			'double cream',
+			'condensed milk',
+			'evaporated milk',
+			'buttermilk',
+			'half and half',
+			'yogurt',
+			'yoghurt',
+			'kefir',
+			'skyr',
+			'labneh',
+			'lassi',
+			'raita',
+			'tzatziki',
+			'cheese',
+			'feta',
+			'parmesan',
+			'parmigiano',
+			'pecorino',
+			'mozzarella',
+			'cheddar',
+			'ricotta',
+			'gouda',
+			'brie',
+			'camembert',
+			'gruyere',
+			'emmental',
+			'swiss',
+			'provolone',
+			'monterey jack',
+			'pepper jack',
+			'mascarpone',
+			'paneer',
+			'halloumi',
+			'burrata',
+			'cotija',
+			'queso',
+			'manchego',
+			'asiago',
+			'fontina',
+			'havarti',
+			'muenster',
+			'colby',
+			'gorgonzola',
+			'roquefort',
+			'stilton',
+			'blue cheese',
+			'cream cheese',
+			'cottage cheese',
+			'quark',
+			'fromage',
+			'whey',
+			'casein',
+			'lactose',
+			'custard',
+			'pastry cream',
+			'creme patissiere',
+			'creme anglaise',
+			'dulce de leche',
+			'ganache',
+			'bechamel',
+			'alfredo',
+			'ice cream',
+			'gelato',
+			'brioche'
+		],
+		labelExemptions: ['dairy free', 'non dairy', 'nondairy', 'milk free', 'vegan', 'plant based'],
+		spanExemptions: [
+			'sunflower seed butter',
+			'coconut milk',
+			'coconut cream',
+			'cream of coconut',
+			'coconut yogurt',
+			'coconut yoghurt',
+			'almond milk',
+			'almond cream',
+			'almond yogurt',
+			'oat milk',
+			'oat cream',
+			'oat yogurt',
+			'soy milk',
+			'soy cream',
+			'soy yogurt',
+			'soya milk',
+			'soya cream',
+			'soya yogurt',
+			'cashew milk',
+			'cashew cream',
+			'cashew yogurt',
+			'rice milk',
+			'hemp milk',
+			'pea milk',
+			'macadamia milk',
+			'hazelnut milk',
+			'walnut milk',
+			'pistachio milk',
+			'flax milk',
+			'sesame milk',
+			'nut milk',
+			'peanut butter',
+			'almond butter',
+			'cashew butter',
+			'walnut butter',
+			'pecan butter',
+			'pistachio butter',
+			'hazelnut butter',
+			'macadamia butter',
+			'sunflower butter',
+			'seed butter',
+			'nut butter',
+			'cocoa butter',
+			'cacao butter',
+			'shea butter',
+			'apple butter',
+			'pumpkin butter',
+			'maple butter',
+			'cookie butter',
+			'butter bean',
+			'butter lettuce',
+			'butterhead',
+			'butternut',
+			'cream of tartar',
+			'cream soda',
+			'creamed honey',
+			'creamed corn',
+			'swiss chard',
+			'milkfish'
+		],
+		tagTerms: ['dairy', 'cheese', 'creamy-dairy'],
+		tagExemptions: ['dairy-free', 'dairy free', 'non-dairy', 'vegan']
+	},
+	egg: {
+		terms: [
+			'egg',
+			'egg white',
+			'egg yolk',
+			'egg wash',
+			'egg noodle',
+			'albumen',
+			'albumin',
+			'mayonnaise',
+			'mayo',
+			'aioli',
+			'meringue',
+			'hollandaise',
+			'bearnaise',
+			'remoulade',
+			'tartar sauce',
+			'custard',
+			'lemon curd',
+			'pastry cream',
+			'creme patissiere',
+			'creme anglaise',
+			'creme brulee',
+			'quiche',
+			'frittata',
+			'omelet',
+			'omelette',
+			'souffle',
+			'zabaglione',
+			'eggnog',
+			'brioche',
+			'challah'
+		],
+		labelExemptions: ['egg free', 'vegan', 'plant based'],
+		spanExemptions: [
+			'vegan mayo',
+			'vegan mayonnaise',
+			'vegan aioli',
+			'vegan brioche',
+			'eggplant',
+			'flax egg',
+			'chia egg',
+			'just egg'
+		],
+		tagTerms: ['egg', 'eggs'],
+		tagExemptions: ['egg-free', 'egg free', 'vegan']
+	},
+	honey: {
+		terms: ['honey', 'honeycomb', 'bee pollen', 'royal jelly'],
+		labelExemptions: ['vegan', 'plant based', 'honey free'],
+		spanExemptions: ['vegan honey', 'honeydew', 'honeynut', 'honeycrisp', 'honeybush'],
+		tagTerms: ['honey'],
+		tagExemptions: ['honey-free', 'vegan']
+	},
+	gluten: {
+		terms: [
+			'gluten',
+			'wheat',
+			'flour',
+			'semolina',
+			'durum',
+			'spelt',
+			'farro',
+			'kamut',
+			'khorasan',
+			'einkorn',
+			'emmer',
+			'barley',
+			'rye',
+			'malt',
+			'triticale',
+			'bulgur',
+			'freekeh',
+			'couscous',
+			'orzo',
+			'pasta',
+			'spaghetti',
+			'penne',
+			'rigatoni',
+			'fettuccine',
+			'linguine',
+			'macaroni',
+			'lasagna',
+			'ravioli',
+			'tortellini',
+			'gnocchi',
+			'ditalini',
+			'farfalle',
+			'fusilli',
+			'rotini',
+			'orecchiette',
+			'cavatappi',
+			'bucatini',
+			'tagliatelle',
+			'pappardelle',
+			'ziti',
+			'manicotti',
+			'cannelloni',
+			'udon',
+			'ramen',
+			'lo mein',
+			'chow mein',
+			'yakisoba',
+			'somen',
+			'noodle',
+			'bread',
+			'sourdough',
+			'flatbread',
+			'pita',
+			'naan',
+			'paratha',
+			'roti',
+			'chapati',
+			'baguette',
+			'ciabatta',
+			'brioche',
+			'challah',
+			'focaccia',
+			'bagel',
+			'croissant',
+			'pretzel',
+			'bun',
+			'dinner roll',
+			'hoagie',
+			'english muffin',
+			'muffin',
+			'scone',
+			'biscuit',
+			'dough',
+			'pastry',
+			'phyllo',
+			'filo',
+			'puff pastry',
+			'shortcrust',
+			'pie crust',
+			'tart shell',
+			'cake',
+			'cupcake',
+			'brownie',
+			'blondie',
+			'cookie',
+			'biscotti',
+			'shortbread',
+			'wafer',
+			'cracker',
+			'graham cracker',
+			'saltine',
+			'matzo',
+			'matzah',
+			'dumpling',
+			'gyoza',
+			'potsticker',
+			'wonton',
+			'bao',
+			'pierogi',
+			'pelmeni',
+			'empanada',
+			'samosa',
+			'spring roll',
+			'egg roll',
+			'pancake',
+			'crepe',
+			'waffle',
+			'french toast',
+			'cereal',
+			'muesli',
+			'bran',
+			'tortilla',
+			'wrap',
+			'lavash',
+			'breadcrumb',
+			'panko',
+			'crouton',
+			'stuffing',
+			'roux',
+			'tempura',
+			'seitan',
+			'soy sauce',
+			'shoyu',
+			'teriyaki sauce',
+			'hoisin sauce',
+			'beer',
+			'ale',
+			'lager',
+			'stout'
+		],
+		labelExemptions: ['gluten free', 'gf', 'wheat free'],
+		// Cross-contact grains (oat flour, buckwheat flour, soba noodle) are omitted from safe
+		// gluten exemptions here so they fail conservatively as uncertain label-check items unless
+		// explicitly qualified as gluten-free/gf on that phrase.
+		spanExemptions: [
+			'tamari',
+			'coconut amino',
+			'liquid amino',
+			'rice flour',
+			'glutinous rice',
+			'sweet rice flour',
+			'almond flour',
+			'almond meal',
+			'coconut flour',
+			'corn flour',
+			'masa harina',
+			'cornmeal',
+			'cornstarch',
+			'potato starch',
+			'potato flour',
+			'tapioca',
+			'tapioca flour',
+			'arrowroot',
+			'arrowroot flour',
+			'chickpea flour',
+			'garbanzo flour',
+			'besan',
+			'gram flour',
+			'sorghum flour',
+			'cassava flour',
+			'teff flour',
+			'quinoa flour',
+			'amaranth flour',
+			'millet flour',
+			'chestnut flour',
+			'hazelnut flour',
+			'rice bran',
+			'corn tortilla',
+			'cassava tortilla',
+			'almond flour tortilla',
+			'rice noodle',
+			'rice vermicelli',
+			'rice paper',
+			'rice wrapper',
+			'spring roll rice paper',
+			'glass noodle',
+			'mung bean noodle',
+			'cellophane noodle',
+			'sweet potato noodle',
+			'dangmyeon',
+			'shirataki',
+			'kelp noodle',
+			'zucchini noodle',
+			'cauliflower gnocchi',
+			'rice cracker',
+			'rice cake',
+			'fish cake',
+			'crab cake',
+			'lettuce wrap',
+			'ginger beer',
+			'root beer',
+			'buckwheat',
+			'buckwheat flour',
+			'oat flour',
+			'oat bran',
+			'soba',
+			'soba noodle'
+		],
+		tagTerms: ['gluten', 'wheat', 'pasta', 'bread', 'pastry'],
+		tagExemptions: ['gluten-free', 'gluten free', 'grain-free']
+	},
+	carb: {
+		terms: [
+			'rice',
+			'quinoa',
+			'farro',
+			'barley',
+			'bulgur',
+			'couscous',
+			'oats',
+			'oat',
+			'oatmeal',
+			'granola',
+			'muesli',
+			'cereal',
+			'polenta',
+			'grits',
+			'cornmeal',
+			'cornstarch',
+			'potato',
+			'yam',
+			'taro',
+			'cassava',
+			'plantain',
+			'corn',
+			'hominy',
+			'pasta',
+			'orzo',
+			'spaghetti',
+			'penne',
+			'rigatoni',
+			'fettuccine',
+			'linguine',
+			'macaroni',
+			'lasagna',
+			'ravioli',
+			'tortellini',
+			'gnocchi',
+			'noodle',
+			'udon',
+			'ramen',
+			'soba',
+			'vermicelli',
+			'bread',
+			'sourdough',
+			'flatbread',
+			'pita',
+			'naan',
+			'baguette',
+			'ciabatta',
+			'brioche',
+			'challah',
+			'focaccia',
+			'bagel',
+			'croissant',
+			'pretzel',
+			'bun',
+			'dough',
+			'pastry',
+			'pie crust',
+			'cake',
+			'cookie',
+			'dumpling',
+			'pancake',
+			'waffle',
+			'tortilla',
+			'wrap',
+			'breadcrumb',
+			'panko',
+			'crouton',
+			'cracker',
+			'flour',
+			'bean',
+			'cannellini',
+			'chickpea',
+			'garbanzo',
+			'lentil',
+			'split pea',
+			'sugar',
+			'maple syrup',
+			'honey',
+			'agave',
+			'molasses',
+			'corn syrup',
+			'date',
+			'raisin'
+		],
+		labelExemptions: ['low carb', 'keto', 'sugar free'],
+		spanExemptions: [
+			'cauliflower rice',
+			'riced cauliflower',
+			'broccoli rice',
+			'zucchini noodle',
+			'shirataki',
+			'konjac',
+			'miracle noodle',
+			'kelp noodle',
+			'palmini',
+			'almond flour',
+			'almond meal',
+			'coconut flour',
+			'flaxseed meal',
+			'rice vinegar',
+			'rice wine vinegar',
+			'green bean',
+			'string bean',
+			'wax bean',
+			'vanilla bean',
+			'coffee bean',
+			'cocoa bean',
+			'lettuce wrap',
+			'baby corn'
+		],
+		tagTerms: ['high-carb', 'high carb', 'pasta', 'bread', 'whole-grain', 'grain'],
+		tagExemptions: ['low-carb', 'low carb', 'keto', 'grain-free']
+	}
+};
+
+const GLUTEN_LABEL_CHECK_RULES: ReadonlyArray<{ label: string; terms: readonly string[] }> = [
+	{
+		label: 'oats',
+		terms: [
+			'oat',
+			'oats',
+			'oatmeal',
+			'oat flour',
+			'oat milk',
+			'oat cream',
+			'oat yogurt',
+			'oat bran',
+			'granola'
+		]
+	},
+	{
+		label: 'buckwheat',
+		terms: ['buckwheat', 'buckwheat flour', 'kasha']
+	},
+	{
+		label: 'soba',
+		terms: ['soba', 'soba noodle']
+	}
+];
+
+const DIET_EXCLUDED_CATEGORIES: Record<string, readonly DietConflictCategory[]> = {
+	none: [],
+	vegetarian: ['meat', 'poultry', 'seafood'],
+	vegan: ['meat', 'poultry', 'seafood', 'dairy', 'egg', 'honey'],
+	pescatarian: ['meat', 'poultry'],
+	'gluten-free': ['gluten'],
+	'dairy-free': ['dairy'],
+	'low-carb': ['carb']
+};
+
+type AllergenExpansion = {
+	terms: readonly string[];
+	labelExemptions?: readonly string[];
+	spanExemptions?: readonly string[];
+	checkGlutenLabels?: boolean;
+};
+
+const TREE_NUT_TERMS = [
+	'tree nut',
+	'nut',
+	'nut butter',
+	'nut milk',
+	'pesto',
+	'almond',
+	'walnut',
+	'pecan',
+	'cashew',
+	'pistachio',
+	'hazelnut',
+	'filbert',
+	'macadamia',
+	'pine nut',
+	'pinoli',
+	'pignoli',
+	'brazil nut',
+	'chestnut',
+	'praline',
+	'marzipan',
+	'gianduja',
+	'nougat',
+	'frangipane',
+	'nutella'
+] as const;
+
+const NUT_SPAN_EXEMPTIONS = [
+	'water chestnut',
+	'tiger nut',
+	'tigernut',
+	'butternut',
+	'coconut',
+	'nutmeg',
+	'doughnut',
+	'donut',
+	'breadnut',
+	'chufa'
+] as const;
+
+const PEANUT_TERMS = [
+	'peanut',
+	'groundnut',
+	'arachis',
+	'goober',
+	'satay',
+	'sate',
+	'pad thai',
+	'pad thai sauce',
+	'kung pao',
+	'kare kare'
+] as const;
+
+const ALLERGEN_EXPANSIONS: Record<string, AllergenExpansion> = {
+	soy: {
+		terms: [
+			'soy',
+			'soya',
+			'soybean',
+			'tofu',
+			'edamame',
+			'tempeh',
+			'miso',
+			'tamari',
+			'shoyu',
+			'natto',
+			'soy sauce',
+			'teriyaki sauce',
+			'hoisin sauce',
+			'textured vegetable protein',
+			'tvp'
+		],
+		labelExemptions: ['soy free', 'soya free']
+	},
+	sesame: {
+		terms: [
+			'sesame',
+			'tahini',
+			'tahina',
+			'halva',
+			'halvah',
+			'gomashio',
+			'gomasio',
+			'hummus',
+			'houmous',
+			'baba ganoush',
+			'baba ghanoush',
+			'zaatar',
+			'za atar'
+		],
+		labelExemptions: ['sesame free']
+	},
+	peanut: {
+		terms: PEANUT_TERMS,
+		labelExemptions: ['peanut free', 'nut free']
+	},
+	nut: {
+		terms: [...TREE_NUT_TERMS, ...PEANUT_TERMS],
+		labelExemptions: ['nut free', 'peanut free', 'tree nut free'],
+		spanExemptions: NUT_SPAN_EXEMPTIONS
+	},
+	'tree nut': {
+		terms: TREE_NUT_TERMS,
+		labelExemptions: ['tree nut free', 'nut free'],
+		spanExemptions: [...NUT_SPAN_EXEMPTIONS, 'peanut butter', 'peanut oil', 'peanut']
+	},
+	seafood: {
+		terms: CATEGORY_RULES.seafood.terms,
+		labelExemptions: CATEGORY_RULES.seafood.labelExemptions,
+		spanExemptions: CATEGORY_RULES.seafood.spanExemptions
+	},
+	shellfish: {
+		terms: SHELLFISH_TERMS,
+		labelExemptions: ['vegan', 'plant based', 'shellfish free', 'seafood free'],
+		spanExemptions: [
+			'vegan oyster sauce',
+			'oyster mushroom',
+			'king oyster',
+			'lobster mushroom',
+			'crabapple',
+			'oyster plant'
 		]
 	},
 	fish: {
-		tokens: [
-			'fish',
-			'salmon',
-			'tuna',
-			'cod',
-			'trout',
-			'halibut',
-			'tilapia',
-			'mackerel',
-			'sardine',
-			'anchovy',
-			'snapper',
-			'haddock',
-			'swordfish'
-		]
+		terms: FISH_TERMS,
+		labelExemptions: ['vegan', 'plant based', 'fish free', 'seafood free'],
+		spanExemptions: ['vegan fish sauce', 'vegan pad thai sauce', 'vegan worcestershire', 'solely']
 	},
-	egg: { tokens: ['egg', 'mayonnaise', 'meringue', 'aioli'] }
+	dairy: {
+		terms: CATEGORY_RULES.dairy.terms,
+		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
+		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
+	},
+	butter: {
+		terms: ['butter', 'buttermilk', 'ghee'],
+		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
+		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
+	},
+	cream: {
+		terms: [
+			'cream',
+			'creme fraiche',
+			'sour cream',
+			'heavy cream',
+			'whipping cream',
+			'whipped cream',
+			'clotted cream',
+			'double cream',
+			'mascarpone',
+			'ice cream'
+		],
+		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
+		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
+	},
+	cheese: {
+		terms: [
+			'cheese',
+			'feta',
+			'parmesan',
+			'parmigiano',
+			'pecorino',
+			'mozzarella',
+			'cheddar',
+			'ricotta',
+			'gouda',
+			'brie',
+			'camembert',
+			'gruyere',
+			'emmental',
+			'swiss',
+			'provolone',
+			'monterey jack',
+			'pepper jack',
+			'mascarpone',
+			'paneer',
+			'halloumi',
+			'burrata',
+			'cotija',
+			'queso',
+			'manchego',
+			'asiago',
+			'fontina',
+			'havarti',
+			'muenster',
+			'colby',
+			'gorgonzola',
+			'roquefort',
+			'stilton',
+			'blue cheese',
+			'cream cheese',
+			'cottage cheese',
+			'quark',
+			'fromage'
+		],
+		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
+		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
+	},
+	egg: {
+		terms: CATEGORY_RULES.egg.terms,
+		labelExemptions: CATEGORY_RULES.egg.labelExemptions,
+		spanExemptions: CATEGORY_RULES.egg.spanExemptions
+	},
+	honey: {
+		terms: CATEGORY_RULES.honey.terms,
+		labelExemptions: CATEGORY_RULES.honey.labelExemptions,
+		spanExemptions: CATEGORY_RULES.honey.spanExemptions
+	},
+	wheat: {
+		terms: CATEGORY_RULES.gluten.terms,
+		labelExemptions: ['wheat free', 'gluten free', 'gf'],
+		spanExemptions: CATEGORY_RULES.gluten.spanExemptions,
+		checkGlutenLabels: true
+	},
+	gluten: {
+		terms: CATEGORY_RULES.gluten.terms,
+		labelExemptions: CATEGORY_RULES.gluten.labelExemptions,
+		spanExemptions: CATEGORY_RULES.gluten.spanExemptions,
+		checkGlutenLabels: true
+	},
+	corn: {
+		terms: [
+			'corn',
+			'maize',
+			'cornstarch',
+			'cornmeal',
+			'corn flour',
+			'polenta',
+			'grits',
+			'hominy',
+			'masa harina',
+			'corn tortilla',
+			'corn syrup',
+			'popcorn'
+		],
+		labelExemptions: ['corn free'],
+		spanExemptions: ['peppercorn', 'corned beef', 'cornish hen', 'acorn squash']
+	},
+	nightshade: {
+		terms: [
+			'tomato',
+			'tomatillo',
+			'potato',
+			'eggplant',
+			'aubergine',
+			'bell pepper',
+			'chili',
+			'chile',
+			'jalapeno',
+			'habanero',
+			'serrano',
+			'cayenne',
+			'paprika',
+			'chipotle',
+			'goji'
+		],
+		labelExemptions: ['nightshade free'],
+		spanExemptions: ['sweet potato', 'black pepper', 'white pepper', 'sichuan pepper', 'peppercorn']
+	},
+	allium: {
+		terms: ['onion', 'garlic', 'shallot', 'scallion', 'leek', 'chive', 'ramps'],
+		labelExemptions: ['allium free']
+	},
+	sulfite: {
+		terms: ['sulfite', 'sulphite', 'wine', 'vinegar', 'molasses'],
+		labelExemptions: ['sulfite free', 'sulphite free', 'unsulfured', 'unsulphured']
+	},
+	mustard: {
+		terms: ['mustard', 'dijon'],
+		labelExemptions: ['mustard free']
+	},
+	lupin: {
+		terms: ['lupin', 'lupine', 'lupini'],
+		labelExemptions: ['lupin free']
+	},
+	celery: {
+		terms: ['celery', 'celeriac', 'celery seed', 'celery salt'],
+		labelExemptions: ['celery free']
+	},
+	meat: {
+		terms: CATEGORY_RULES.meat.terms,
+		labelExemptions: CATEGORY_RULES.meat.labelExemptions,
+		spanExemptions: CATEGORY_RULES.meat.spanExemptions
+	},
+	poultry: {
+		terms: CATEGORY_RULES.poultry.terms,
+		labelExemptions: CATEGORY_RULES.poultry.labelExemptions,
+		spanExemptions: CATEGORY_RULES.poultry.spanExemptions
+	}
 };
 
-const IGNORED_ALLERGY_TERMS = new Set([
-	'none',
+const ALLERGEN_SYNONYMS: Record<string, string> = {
+	celiac: 'gluten',
+	coeliac: 'gluten',
+	lactose: 'dairy',
+	milk: 'dairy',
+	casein: 'dairy',
+	whey: 'dairy',
+	crustacean: 'shellfish',
+	mollusc: 'shellfish',
+	mollusk: 'shellfish',
+	bivalve: 'shellfish',
+	cephalopod: 'shellfish',
+	soya: 'soy',
+	soybean: 'soy',
+	groundnut: 'peanut',
+	arachis: 'peanut',
+	goober: 'peanut',
+	treenut: 'tree nut',
+	albumen: 'egg',
+	albumin: 'egg',
+	sulphite: 'sulfite',
+	aubergine: 'eggplant',
+	courgette: 'zucchini',
+	coriander: 'cilantro',
+	garbanzo: 'chickpea',
+	prawns: 'prawn'
+};
+
+const PHRASE_SYNONYMS: Record<string, string> = {
+	'tree nut': 'tree nut',
+	'shell fish': 'shellfish',
+	'sea food': 'seafood',
+	'alpha gal': 'meat',
+	'celiac sprue': 'gluten',
+	'wheat gluten': 'gluten',
+	'gluten grain': 'gluten',
+	'cow milk': 'dairy',
+	'cows milk': 'dairy',
+	'goat milk': 'dairy',
+	'sheep milk': 'dairy',
+	'buffalo milk': 'dairy',
+	'mustard seed': 'mustard',
+	'mustard oil': 'mustard',
+	'sesame seed': 'sesame',
+	'sesame oil': 'sesame',
+	'sesame paste': 'sesame',
+	'peanut butter': 'peanut',
+	'peanut oil': 'peanut',
+	'peanut flour': 'peanut',
+	'peanut sauce': 'peanut',
+	'almond butter': 'almond',
+	'almond milk': 'almond',
+	'almond flour': 'almond',
+	'almond extract': 'almond',
+	'cashew butter': 'cashew',
+	'cashew milk': 'cashew',
+	'cashew cream': 'cashew',
+	'walnut oil': 'walnut',
+	'hazelnut butter': 'hazelnut',
+	'egg white': 'egg',
+	'egg yolk': 'egg'
+};
+
+const KNOWN_MULTIWORD_ALLERGENS: Set<string> = (() => {
+	const set = new Set([
+		'tree nut',
+		'pine nut',
+		'brazil nut',
+		'bell pepper',
+		'black pepper',
+		'white pepper',
+		'chili pepper',
+		'cayenne pepper',
+		'hot pepper',
+		'sweet potato',
+		'green bean',
+		'string bean',
+		'fava bean',
+		'kidney bean',
+		'black bean',
+		'pinto bean',
+		'lima bean',
+		'soy sauce',
+		'fish sauce',
+		'oyster sauce',
+		'worcestershire sauce',
+		'passion fruit',
+		'dragon fruit',
+		'star fruit',
+		'star anise',
+		'brussels sprout',
+		'bok choy',
+		'spring onion',
+		'green onion',
+		'sunflower seed',
+		'pumpkin seed',
+		'poppy seed',
+		'celery seed',
+		'fennel seed',
+		'chia seed',
+		'flax seed',
+		'hemp seed',
+		'monosodium glutamate'
+	]);
+	for (const rule of Object.values(CATEGORY_RULES)) {
+		for (const term of rule.terms) {
+			const words = wordTokens(term);
+			if (words.length >= 2) set.add(words.join(' '));
+		}
+	}
+	for (const expansion of Object.values(ALLERGEN_EXPANSIONS)) {
+		for (const term of expansion.terms) {
+			const words = wordTokens(term);
+			if (words.length >= 2) set.add(words.join(' '));
+		}
+	}
+	return set;
+})();
+
+const ALLERGY_STOPWORDS = new Set([
+	'i',
+	'im',
+	'ive',
+	'id',
+	'am',
+	'is',
+	'isnt',
+	'are',
+	'arent',
+	'was',
+	'wasnt',
+	'were',
+	'werent',
+	'be',
+	'been',
+	'being',
+	'me',
+	'my',
+	'mine',
+	'myself',
+	'we',
+	'us',
+	'our',
+	'youre',
+	'theyre',
+	'it',
+	'its',
+	'that',
+	'this',
+	'these',
+	'those',
+	'what',
+	'which',
+	'who',
+	'where',
+	'when',
+	'there',
+	'here',
+	'have',
+	'havent',
+	'has',
+	'hasnt',
+	'had',
+	'hadnt',
+	'having',
+	'do',
+	'does',
+	'did',
+	'dont',
+	'doesnt',
+	'didnt',
+	'cant',
+	'cannot',
+	'can',
+	'could',
+	'couldnt',
+	'will',
+	'wont',
+	'would',
+	'wouldnt',
+	'must',
+	'mustnt',
+	'should',
+	'shouldnt',
+	'not',
 	'no',
-	'nil',
-	'na',
-	'n a',
-	'no allergy',
-	'no allergies'
+	'non',
+	'never',
+	'without',
+	'avoid',
+	'avoiding',
+	'avoids',
+	'exclude',
+	'excluding',
+	'excludes',
+	'skip',
+	'hold',
+	'omit',
+	'free',
+	'of',
+	'from',
+	'to',
+	'for',
+	'with',
+	'in',
+	'on',
+	'at',
+	'by',
+	'as',
+	'the',
+	'a',
+	'an',
+	'any',
+	'all',
+	'some',
+	'eat',
+	'eating',
+	'consume',
+	'consuming',
+	'tolerate',
+	'digest',
+	'allergic',
+	'allergy',
+	'allergies',
+	'intolerant',
+	'intolerance',
+	'intolerances',
+	'sensitive',
+	'sensitivity',
+	'sensitivities',
+	'severe',
+	'severely',
+	'mild',
+	'mildly',
+	'moderate',
+	'moderately',
+	'slight',
+	'slightly',
+	'acute',
+	'chronic',
+	'deadly',
+	'fatal',
+	'life',
+	'threatening',
+	'anaphylactic',
+	'anaphylaxis',
+	'reaction',
+	'reactions',
+	'disease',
+	'syndrome',
+	'disorder',
+	'condition',
+	'issue',
+	'issues',
+	'strict',
+	'strictly',
+	'very',
+	'extremely',
+	'highly',
+	'really',
+	'super',
+	'only',
+	'also',
+	'especially',
+	'including',
+	'like',
+	'such',
+	'please',
+	'thanks',
+	'thank',
+	'you',
+	'trace',
+	'traces',
+	'cross',
+	'contact',
+	'contamination',
+	'symptom',
+	'symptoms',
+	'if',
+	'because',
+	'since',
+	'due',
+	'about',
+	'into',
+	'over',
+	'under',
+	'after',
+	'before',
+	'contain',
+	'contains',
+	'containing',
+	'diagnosed',
+	'medical'
 ]);
 
-function parseAllergenTerms(allergies: string): NormalizedPhrase[] {
-	if (!allergies.trim()) return [];
-	const seen = new Set<string>();
-	const terms: NormalizedPhrase[] = [];
-	for (const rawPart of allergies.split(/[,;\r\n/]+/)) {
-		const cleaned = rawPart.replace(/^\s*(?:and|or)\s+/i, '').trim();
-		if (!cleaned) continue;
-		const phrase = buildPhrase(cleaned);
-		if (!phrase.words.length || IGNORED_ALLERGY_TERMS.has(phrase.text)) continue;
-		const key = phrase.words.join(' ');
-		if (seen.has(key)) continue;
-		seen.add(key);
-		terms.push(phrase);
-	}
-	return terms;
-}
+const SECONDARY_MODIFIER_WORDS = new Set([
+	'food',
+	'diet',
+	'dietary',
+	'ingredient',
+	'item',
+	'dish',
+	'meal',
+	'recipe',
+	'fresh',
+	'raw',
+	'dried',
+	'dry',
+	'roasted',
+	'toasted',
+	'cooked',
+	'fried',
+	'baked',
+	'steamed',
+	'ground',
+	'whole',
+	'crushed',
+	'chopped',
+	'minced',
+	'sliced',
+	'diced',
+	'grated',
+	'shredded',
+	'powder',
+	'powdered',
+	'extract',
+	'product',
+	'protein',
+	'derived',
+	'based',
+	'react',
+	'reacted',
+	'badly',
+	'bad',
+	'sick',
+	'ill',
+	'make',
+	'give',
+	'gave',
+	'hive',
+	'rash'
+]);
 
-function containsWordSequence(haystack: string[], needle: string[]): boolean {
-	if (!needle.length || needle.length > haystack.length) return false;
-	for (let start = 0; start <= haystack.length - needle.length; start++) {
-		let matched = true;
-		for (let offset = 0; offset < needle.length; offset++) {
-			if (haystack[start + offset] !== needle[offset]) {
-				matched = false;
-				break;
+const TRAILING_FORM_WORDS = new Set(['seed', 'oil', 'paste', 'leaf', 'flake']);
+
+const KNOWN_CULINARY_TERMS: Set<string> = (() => {
+	const set = new Set<string>([
+		...Object.keys(ALLERGEN_EXPANSIONS),
+		...Object.keys(ALLERGEN_SYNONYMS),
+		...Object.values(ALLERGEN_SYNONYMS),
+		...Object.keys(PHRASE_SYNONYMS),
+		...KNOWN_MULTIWORD_ALLERGENS,
+		'pea',
+		'carrot',
+		'onion',
+		'shallot',
+		'scallion',
+		'leek',
+		'chive',
+		'garlic',
+		'ginger',
+		'turmeric',
+		'galangal',
+		'celery',
+		'celeriac',
+		'fennel',
+		'radish',
+		'daikon',
+		'turnip',
+		'parsnip',
+		'rutabaga',
+		'beet',
+		'beetroot',
+		'asparagus',
+		'artichoke',
+		'okra',
+		'broccoli',
+		'cauliflower',
+		'cabbage',
+		'kale',
+		'spinach',
+		'chard',
+		'arugula',
+		'rocket',
+		'lettuce',
+		'romaine',
+		'endive',
+		'radicchio',
+		'watercress',
+		'cucumber',
+		'zucchini',
+		'squash',
+		'pumpkin',
+		'eggplant',
+		'tomato',
+		'tomatillo',
+		'pepper',
+		'capsicum',
+		'jalapeno',
+		'habanero',
+		'serrano',
+		'poblano',
+		'chipotle',
+		'cayenne',
+		'paprika',
+		'chili',
+		'chile',
+		'mushroom',
+		'truffle',
+		'avocado',
+		'olive',
+		'caper',
+		'pickle',
+		'apple',
+		'pear',
+		'quince',
+		'peach',
+		'nectarine',
+		'plum',
+		'apricot',
+		'cherry',
+		'berry',
+		'strawberry',
+		'blueberry',
+		'raspberry',
+		'blackberry',
+		'cranberry',
+		'gooseberry',
+		'currant',
+		'grape',
+		'raisin',
+		'fig',
+		'date',
+		'prune',
+		'citrus',
+		'lemon',
+		'lime',
+		'orange',
+		'grapefruit',
+		'tangerine',
+		'mandarin',
+		'clementine',
+		'yuzu',
+		'kumquat',
+		'banana',
+		'plantain',
+		'mango',
+		'pineapple',
+		'papaya',
+		'kiwi',
+		'guava',
+		'lychee',
+		'passionfruit',
+		'pomegranate',
+		'persimmon',
+		'melon',
+		'watermelon',
+		'cantaloupe',
+		'honeydew',
+		'rhubarb',
+		'coconut',
+		'jackfruit',
+		'durian',
+		'cilantro',
+		'coriander',
+		'parsley',
+		'basil',
+		'mint',
+		'peppermint',
+		'spearmint',
+		'dill',
+		'oregano',
+		'thyme',
+		'rosemary',
+		'sage',
+		'tarragon',
+		'marjoram',
+		'bay',
+		'lemongrass',
+		'lavender',
+		'cinnamon',
+		'nutmeg',
+		'mace',
+		'clove',
+		'allspice',
+		'cardamom',
+		'cumin',
+		'caraway',
+		'anise',
+		'fenugreek',
+		'sumac',
+		'saffron',
+		'vanilla',
+		'cocoa',
+		'cacao',
+		'chocolate',
+		'coffee',
+		'caffeine',
+		'tea',
+		'matcha',
+		'alcohol',
+		'wine',
+		'beer',
+		'vinegar',
+		'yeast',
+		'msg',
+		'salt',
+		'sugar',
+		'stevia',
+		'erythritol',
+		'xylitol',
+		'aspartame',
+		'sucralose',
+		'sunflower',
+		'pepita',
+		'poppy',
+		'chia',
+		'flax',
+		'flaxseed',
+		'linseed',
+		'hemp',
+		'buckwheat',
+		'quinoa',
+		'amaranth',
+		'millet',
+		'sorghum',
+		'teff',
+		'oat',
+		'oats',
+		'rice',
+		'corn',
+		'maize',
+		'lentil',
+		'chickpea',
+		'bean',
+		'soba',
+		'seaweed',
+		'nori',
+		'kombu',
+		'wakame'
+	]);
+	for (const rule of Object.values(CATEGORY_RULES)) {
+		for (const term of rule.terms) {
+			set.add(foldAscii(term));
+			for (const word of wordTokens(term)) {
+				if (word.length >= 3) set.add(word);
 			}
 		}
-		if (matched) return true;
+	}
+	for (const expansion of Object.values(ALLERGEN_EXPANSIONS)) {
+		for (const term of expansion.terms) {
+			set.add(foldAscii(term));
+			for (const word of wordTokens(term)) {
+				if (word.length >= 3) set.add(word);
+			}
+		}
+	}
+	for (const seed of seedRecipes) {
+		for (const item of seed.ingredients) {
+			for (const word of wordTokens(item.name)) {
+				if (word.length >= 3) set.add(word);
+			}
+		}
+	}
+	return set;
+})();
+
+const EXPLICIT_NONE_MARKERS = new Set(['no', 'none', 'nil', 'nothing', 'na', 'anything']);
+const GENERIC_NONE_WORDS = new Set([
+	...ALLERGY_STOPWORDS,
+	'none',
+	'nil',
+	'nothing',
+	'na',
+	'known',
+	'food',
+	'dietary',
+	'anything'
+]);
+
+function isExplicitNoneEntry(value: string): boolean {
+	const cleaned = foldAscii(value).replace(/^[.!?()[\]"'•\-–—:\s]+|[.!?()[\]"'•\-–—:\s]+$/g, '');
+	if (NONE_ALLERGY_ALIASES.has(cleaned)) return true;
+	const words = cleaned.split(/[^a-z0-9]+/).filter(Boolean);
+	if (NONE_ALLERGY_ALIASES.has(words.join(' '))) return true;
+	const singularWords = words.map(singularizeWord);
+	if (
+		singularWords.length > 0 &&
+		singularWords.some((word) => EXPLICIT_NONE_MARKERS.has(word)) &&
+		singularWords.every((word) => GENERIC_NONE_WORDS.has(word))
+	) {
+		return true;
 	}
 	return false;
 }
 
-function phraseMatchesAllergen(candidate: NormalizedPhrase, allergen: NormalizedPhrase): boolean {
-	const key = allergen.words.join(' ');
-	const synonymEntry = ALLERGEN_SYNONYMS[key] ?? ALLERGEN_SYNONYMS[allergen.text];
-	if (synonymEntry) {
-		if (synonymEntry.guardDairy && isPlantDairySubstitute(candidate.text)) return false;
-		if (synonymEntry.guardGluten && isGlutenFreeGrainVariant(candidate.text)) return false;
-		if (synonymEntry.guardGluten && /\bsoy\s+sauce\b/.test(candidate.text)) return true;
-		if (synonymEntry.tokens.some((token) => candidate.tokens.has(token))) return true;
-		if (key === 'tree nut' || key === 'nut') {
-			if (containsWordSequence(candidate.words, ['pine', 'nut'])) return true;
-		}
+function parseClauseTokens(clause: string): string[] {
+	const rawWords = wordTokens(clause);
+	if (!rawWords.length) return [];
+	const contentWords = rawWords.filter((word) => !ALLERGY_STOPWORDS.has(word));
+	if (!contentWords.length) return [];
+
+	const rawJoined = contentWords.join(' ');
+	if (NONE_ALLERGY_ALIASES.has(rawJoined)) return [];
+	if (PHRASE_SYNONYMS[rawJoined]) return [PHRASE_SYNONYMS[rawJoined]];
+	if (KNOWN_MULTIWORD_ALLERGENS.has(rawJoined)) return [rawJoined];
+
+	let filtered = contentWords.filter((word) => !SECONDARY_MODIFIER_WORDS.has(word));
+	if (!filtered.length) filtered = contentWords;
+
+	const filteredJoined = filtered.join(' ');
+	if (PHRASE_SYNONYMS[filteredJoined]) return [PHRASE_SYNONYMS[filteredJoined]];
+	if (KNOWN_MULTIWORD_ALLERGENS.has(filteredJoined)) return [filteredJoined];
+
+	if (
+		filtered.length === 2 &&
+		TRAILING_FORM_WORDS.has(filtered[1]) &&
+		(ALLERGEN_SYNONYMS[filtered[0]] ||
+			ALLERGEN_EXPANSIONS[filtered[0]] ||
+			KNOWN_CULINARY_TERMS.has(filtered[0]))
+	) {
+		const head = ALLERGEN_SYNONYMS[filtered[0]] ?? filtered[0];
+		return [head];
 	}
-	if (allergen.words.length === 1) {
-		const word = allergen.words[0];
-		if (
-			(word === 'milk' || word === 'butter' || word === 'cream') &&
-			isPlantDairySubstitute(candidate.text)
-		) {
-			return false;
+
+	const mapped: string[] = [];
+	let index = 0;
+	while (index < filtered.length) {
+		if (index + 1 < filtered.length) {
+			const twoWord = `${filtered[index]} ${filtered[index + 1]}`;
+			if (PHRASE_SYNONYMS[twoWord]) {
+				mapped.push(PHRASE_SYNONYMS[twoWord]);
+				index += 2;
+				continue;
+			}
+			if (KNOWN_MULTIWORD_ALLERGENS.has(twoWord)) {
+				mapped.push(twoWord);
+				index += 2;
+				continue;
+			}
+			if (
+				TRAILING_FORM_WORDS.has(filtered[index + 1]) &&
+				(ALLERGEN_SYNONYMS[filtered[index]] ||
+					ALLERGEN_EXPANSIONS[filtered[index]] ||
+					KNOWN_CULINARY_TERMS.has(filtered[index]))
+			) {
+				mapped.push(ALLERGEN_SYNONYMS[filtered[index]] ?? filtered[index]);
+				index += 2;
+				continue;
+			}
 		}
-		return candidate.tokens.has(word);
+		const word = filtered[index];
+		const canonical = ALLERGEN_SYNONYMS[word] ?? word;
+		if (!NONE_ALLERGY_ALIASES.has(canonical)) {
+			mapped.push(canonical);
+		}
+		index += 1;
 	}
-	return candidate.text === allergen.text || containsWordSequence(candidate.words, allergen.words);
+	return mapped;
 }
 
-function countAllergenConflicts(recipe: Recipe, allergens: NormalizedPhrase[]): number {
-	if (!allergens.length) return 0;
-	const candidates = [
-		...recipe.ingredients.map((ingredient) => buildPhrase(ingredient.name)),
-		buildPhrase(recipe.title)
-	];
-	let matched = 0;
-	for (const allergen of allergens) {
-		if (candidates.some((candidate) => phraseMatchesAllergen(candidate, allergen))) {
-			matched += 1;
+function parseAllergyInput(value: string | undefined | null): {
+	allergens: string[];
+	emptyStopwordSegments: string[];
+} {
+	const raw = typeof value === 'string' ? value.trim() : '';
+	if (!raw || isExplicitNoneEntry(raw)) {
+		return { allergens: [], emptyStopwordSegments: [] };
+	}
+
+	// Parse the entire stored allergy text without slicing or truncation.
+	const primarySegments = raw.split(/[,;\r\n/|•&]+/);
+	const segments: string[] = [];
+	for (const piece of primarySegments) {
+		for (const part of piece.split(/\s+\b(?:and|or|plus|nor)\b\s+/i)) {
+			const trimmed = part.trim();
+			if (trimmed) segments.push(trimmed);
 		}
 	}
-	return matched;
+
+	const seen = new Set<string>();
+	const allergens: string[] = [];
+	const emptyStopwordSegments: string[] = [];
+
+	for (const segment of segments) {
+		if (isExplicitNoneEntry(segment)) continue;
+		const subClauses = segment
+			.split(/[()[\]]+/)
+			.map((sub) => sub.trim())
+			.filter(Boolean);
+		let segmentProducedToken = false;
+		for (const clause of subClauses) {
+			if (isExplicitNoneEntry(clause)) {
+				segmentProducedToken = true;
+				continue;
+			}
+			const tokens = parseClauseTokens(clause);
+			if (tokens.length > 0) {
+				segmentProducedToken = true;
+				for (const token of tokens) {
+					if (token && !seen.has(token)) {
+						seen.add(token);
+						allergens.push(token);
+					}
+				}
+			}
+		}
+		if (!segmentProducedToken) {
+			emptyStopwordSegments.push(segment);
+		}
+	}
+
+	return { allergens, emptyStopwordSegments };
+}
+
+/** Parse full free-text allergies (never truncated) across delimiters, parentheticals, stopwords, and synonyms. */
+export function parseAllergies(value: string | undefined | null): string[] {
+	return parseAllergyInput(value).allergens;
+}
+
+type CompiledScopedModifier = {
+	label: ParsedPhrase;
+	domainPhrases: readonly ParsedPhrase[];
+};
+
+const CLAUSE_CONNECTOR_WORDS = new Set([
+	'and',
+	'or',
+	'with',
+	'plus',
+	'in',
+	'on',
+	'over',
+	'under',
+	'into',
+	'onto',
+	'contains',
+	'containing',
+	'contain',
+	'includes',
+	'including',
+	'include'
+]);
+
+const QUALIFIER_DISQUALIFIERS = new Set([
+	'optional',
+	'option',
+	'or',
+	'if',
+	'desired',
+	'needed',
+	'preferred',
+	'substitute',
+	'sub',
+	'swap',
+	'instead',
+	'contain',
+	'contains',
+	'containing',
+	'include',
+	'includes',
+	'including',
+	'may',
+	'trace',
+	'traces',
+	'shared',
+	'facility',
+	'equipment',
+	'with',
+	'not',
+	'non'
+]);
+
+const STANDALONE_QUALIFIER_IGNORE = new Set([
+	'certified',
+	'100',
+	'percent',
+	'strictly',
+	'verified',
+	'guaranteed',
+	'pure',
+	'completely',
+	'fully',
+	'and'
+]);
+
+const SINGLE_WORD_EXEMPTION_QUALIFIERS = new Set([
+	'gf',
+	'vegan',
+	'vegetarian',
+	'nondairy',
+	'meatless',
+	'unsulfured',
+	'unsulphured',
+	'keto'
+]);
+
+const COORDINATED_FREE_LABELS = new Set([
+	'gluten',
+	'wheat',
+	'grain',
+	'dairy',
+	'milk',
+	'soy',
+	'soya',
+	'egg',
+	'eggs',
+	'nut',
+	'nuts',
+	'peanut',
+	'peanuts',
+	'sesame',
+	'shellfish',
+	'fish',
+	'seafood',
+	'corn',
+	'meat',
+	'poultry',
+	'chicken',
+	'honey',
+	'sugar',
+	'sulfite',
+	'sulphite',
+	'mustard',
+	'lupin',
+	'celery',
+	'allium',
+	'nightshade'
+]);
+
+const GENERIC_PRODUCT_HEAD_WORDS = new Set([
+	'cheese',
+	'milk',
+	'cream',
+	'yogurt',
+	'yoghurt',
+	'butter',
+	'chocolate',
+	'chip',
+	'custard',
+	'curd',
+	'mayo',
+	'mayonnaise',
+	'aioli',
+	'sauce',
+	'broth',
+	'stock',
+	'paste',
+	'kimchi',
+	'oil',
+	'extract',
+	'powder',
+	'flour',
+	'meal',
+	'starch',
+	'bran',
+	'oat',
+	'oats',
+	'bread',
+	'bun',
+	'roll',
+	'loaf',
+	'dough',
+	'pastry',
+	'crust',
+	'shell',
+	'cake',
+	'cupcake',
+	'cookie',
+	'cracker',
+	'wafer',
+	'noodle',
+	'pasta',
+	'dumpling',
+	'gyoza',
+	'wonton',
+	'pancake',
+	'waffle',
+	'crepe',
+	'wrap',
+	'tortilla',
+	'flatbread',
+	'muffin',
+	'biscuit',
+	'scone',
+	'pretzel',
+	'bagel',
+	'croissant',
+	'cereal',
+	'muesli',
+	'granola',
+	'sausage',
+	'mince',
+	'jerky',
+	'meatball',
+	'meatloaf',
+	'hotdog',
+	'patty',
+	'burger',
+	'nugget',
+	'tender',
+	'strip',
+	'crumb',
+	'breadcrumb'
+]);
+
+function compilePhraseList(phrases: readonly string[]): ParsedPhrase[] {
+	const seen = new Set<string>();
+	const compiled: ParsedPhrase[] = [];
+	for (const phrase of phrases) {
+		const parsed = phraseTokens(phrase);
+		if (!parsed.raw.length) continue;
+		const key = parsed.raw.join(' ');
+		if (seen.has(key)) continue;
+		seen.add(key);
+		compiled.push(parsed);
+	}
+	compiled.sort((a, b) => b.raw.length - a.raw.length);
+	return compiled;
+}
+
+const CHICKEN_DOMAIN_TERMS = ['chicken', 'hen', 'cornish hen', 'chicken broth', 'chicken stock'];
+const SUGAR_CARB_TERMS = ['sugar', 'maple syrup', 'honey', 'agave', 'molasses', 'corn syrup'];
+const GLUTEN_ALL_TERMS = [
+	...CATEGORY_RULES.gluten.terms,
+	...GLUTEN_LABEL_CHECK_RULES.flatMap((rule) => rule.terms)
+];
+const SEAFOOD_UNCERTAIN_TERMS = [
+	'kimchi',
+	'curry paste',
+	'red curry paste',
+	'green curry paste',
+	'yellow curry paste',
+	'thai curry paste',
+	'massaman curry paste',
+	'panang curry paste'
+];
+const DAIRY_UNCERTAIN_TERMS = [
+	'chocolate',
+	'dark chocolate',
+	'chocolate chip',
+	'semisweet chocolate',
+	'bittersweet chocolate'
+];
+const MEAT_AND_POULTRY_TERMS = [
+	...CATEGORY_RULES.meat.terms,
+	...CATEGORY_RULES.poultry.terms,
+	'turkey bacon',
+	'beef bacon',
+	'broth',
+	'stock'
+];
+const MEAT_POULTRY_SEAFOOD_TERMS = [
+	...MEAT_AND_POULTRY_TERMS,
+	...CATEGORY_RULES.seafood.terms,
+	...SEAFOOD_UNCERTAIN_TERMS
+];
+const ANIMAL_PRODUCT_TERMS = [
+	...MEAT_POULTRY_SEAFOOD_TERMS,
+	...CATEGORY_RULES.dairy.terms,
+	...DAIRY_UNCERTAIN_TERMS,
+	...CATEGORY_RULES.egg.terms,
+	...CATEGORY_RULES.honey.terms
+];
+
+const ANIMAL_TERM_LOOKUP = new Set<string>(
+	ANIMAL_PRODUCT_TERMS.flatMap((term) => {
+		const { raw, singular } = phraseTokens(term);
+		return [raw.join(' '), singular.join(' ')];
+	})
+);
+
+const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => {
+	const rawDomains: Record<string, readonly string[]> = {
+		vegan: ANIMAL_PRODUCT_TERMS,
+		vegetarian: MEAT_POULTRY_SEAFOOD_TERMS,
+		'plant based': ANIMAL_PRODUCT_TERMS,
+		meatless: MEAT_AND_POULTRY_TERMS,
+		'meat free': MEAT_AND_POULTRY_TERMS,
+		beyond: MEAT_AND_POULTRY_TERMS,
+		impossible: MEAT_AND_POULTRY_TERMS,
+		'poultry free': [...CATEGORY_RULES.poultry.terms, 'broth', 'stock'],
+		'chicken free': [...CHICKEN_DOMAIN_TERMS, 'broth', 'stock'],
+		'seafood free': [...CATEGORY_RULES.seafood.terms, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
+		'fish free': [...FISH_TERMS, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
+		'shellfish free': [...SHELLFISH_TERMS, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
+		'dairy free': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
+		'non dairy': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
+		nondairy: [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
+		'milk free': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
+		'egg free': CATEGORY_RULES.egg.terms,
+		'honey free': CATEGORY_RULES.honey.terms,
+		'gluten free': GLUTEN_ALL_TERMS,
+		gf: GLUTEN_ALL_TERMS,
+		'wheat free': GLUTEN_ALL_TERMS,
+		'grain free': [...GLUTEN_ALL_TERMS, ...CATEGORY_RULES.carb.terms, 'grain', 'whole grain'],
+		'low carb': [...CATEGORY_RULES.carb.terms, 'high carb', 'whole grain', 'grain'],
+		keto: [...CATEGORY_RULES.carb.terms, 'high carb', 'whole grain', 'grain'],
+		'sugar free': SUGAR_CARB_TERMS,
+		'soy free': ALLERGEN_EXPANSIONS.soy.terms,
+		'soya free': ALLERGEN_EXPANSIONS.soy.terms,
+		'sesame free': ALLERGEN_EXPANSIONS.sesame.terms,
+		'peanut free': PEANUT_TERMS,
+		'nut free': [...TREE_NUT_TERMS, ...PEANUT_TERMS],
+		'tree nut free': TREE_NUT_TERMS,
+		'corn free': ALLERGEN_EXPANSIONS.corn.terms,
+		'nightshade free': ['nightshade', ...ALLERGEN_EXPANSIONS.nightshade.terms],
+		'allium free': ['allium', ...ALLERGEN_EXPANSIONS.allium.terms],
+		'sulfite free': ALLERGEN_EXPANSIONS.sulfite.terms,
+		'sulphite free': ALLERGEN_EXPANSIONS.sulfite.terms,
+		unsulfured: ALLERGEN_EXPANSIONS.sulfite.terms,
+		unsulphured: ALLERGEN_EXPANSIONS.sulfite.terms,
+		'mustard free': ALLERGEN_EXPANSIONS.mustard.terms,
+		'lupin free': ALLERGEN_EXPANSIONS.lupin.terms,
+		'celery free': ALLERGEN_EXPANSIONS.celery.terms
+	};
+	const compiled: Record<string, readonly ParsedPhrase[]> = {};
+	for (const [key, terms] of Object.entries(rawDomains)) {
+		compiled[key] = compilePhraseList(terms);
+	}
+	return compiled;
+})();
+
+function compileScopedModifiers(
+	labels: readonly string[],
+	fallbackDomain: readonly ParsedPhrase[]
+): CompiledScopedModifier[] {
+	const seen = new Set<string>();
+	const out: CompiledScopedModifier[] = [];
+	for (const rawLabel of labels) {
+		const label = phraseTokens(rawLabel);
+		if (!label.raw.length) continue;
+		const key = label.raw.join(' ');
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push({
+			label,
+			domainPhrases: MODIFIER_DOMAIN_PHRASES[key] ?? fallbackDomain
+		});
+	}
+	out.sort((a, b) => b.label.raw.length - a.label.raw.length);
+	return out;
+}
+
+function isPureExemptionQualifier(segment: string): boolean {
+	const words = foldAscii(segment)
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+	if (!words.length) return false;
+	let matchedLabel = false;
+	let index = 0;
+	while (index < words.length) {
+		const word = words[index];
+		if (STANDALONE_QUALIFIER_IGNORE.has(word)) {
+			index += 1;
+			continue;
+		}
+		if (word === 'non' && words[index + 1] === 'dairy') {
+			matchedLabel = true;
+			index += 2;
+			continue;
+		}
+		if (word === 'plant' && words[index + 1] === 'based') {
+			matchedLabel = true;
+			index += 2;
+			continue;
+		}
+		if (word === 'low' && words[index + 1] === 'carb') {
+			matchedLabel = true;
+			index += 2;
+			continue;
+		}
+		if (SINGLE_WORD_EXEMPTION_QUALIFIERS.has(word)) {
+			matchedLabel = true;
+			index += 1;
+			continue;
+		}
+		if (
+			index + 2 < words.length &&
+			words[index + 2] === 'free' &&
+			word === 'tree' &&
+			(words[index + 1] === 'nut' || words[index + 1] === 'nuts')
+		) {
+			matchedLabel = true;
+			index += 3;
+			continue;
+		}
+		if (
+			index + 1 < words.length &&
+			words[index + 1] === 'free' &&
+			!QUALIFIER_DISQUALIFIERS.has(word)
+		) {
+			matchedLabel = true;
+			index += 2;
+			continue;
+		}
+		return false;
+	}
+	return matchedLabel;
+}
+
+function normalizeHyphenatedConnectors(segment: string): string {
+	const rawTokens = segment.split(/\s+/).filter(Boolean);
+	const normalizedTokens: string[] = [];
+	for (const token of rawTokens) {
+		if (!token.includes('-')) {
+			normalizedTokens.push(token);
+			continue;
+		}
+		const parts = token.split('-').filter(Boolean);
+		if (!parts.some((part) => CLAUSE_CONNECTOR_WORDS.has(part.replace(/[^a-z0-9]/g, '')))) {
+			normalizedTokens.push(token);
+			continue;
+		}
+		let bucket: string[] = [];
+		for (const part of parts) {
+			const cleanPart = part.replace(/[^a-z0-9]/g, '');
+			if (CLAUSE_CONNECTOR_WORDS.has(cleanPart)) {
+				if (bucket.length) {
+					normalizedTokens.push(bucket.join('-'));
+					bucket = [];
+				}
+				normalizedTokens.push(cleanPart);
+			} else {
+				bucket.push(part);
+			}
+		}
+		if (bucket.length) normalizedTokens.push(bucket.join('-'));
+	}
+	return normalizedTokens.join(' ');
+}
+
+function readCoordinatedFreeSubject(
+	tokens: readonly string[],
+	startIndex: number
+): { label: string; length: number } | null {
+	const first = (tokens[startIndex] ?? '').replace(/[^a-z0-9-]/g, '');
+	if (!first) return null;
+	if (first === 'tree-nut' || first === 'tree-nuts') {
+		return { label: 'tree nut', length: 1 };
+	}
+	const firstPlain = first.replace(/-/g, '');
+	const secondPlain = (tokens[startIndex + 1] ?? '').replace(/[^a-z0-9]/g, '');
+	if (firstPlain === 'tree' && (secondPlain === 'nut' || secondPlain === 'nuts')) {
+		return { label: 'tree nut', length: 2 };
+	}
+	if (COORDINATED_FREE_LABELS.has(firstPlain) && !first.includes('-')) {
+		return { label: firstPlain, length: 1 };
+	}
+	return null;
+}
+
+function expandCoordinatedFreeLabels(text: string): string {
+	const tokens = text.split(/\s+/).filter(Boolean);
+	if (tokens.length < 3) return text;
+	const out: string[] = [];
+	let index = 0;
+	while (index < tokens.length) {
+		const left = readCoordinatedFreeSubject(tokens, index);
+		const connector = tokens[index + (left?.length ?? 0)];
+		if (left && (connector === 'and' || connector === 'or')) {
+			const rightStart = index + left.length + 1;
+			const rightRaw = tokens[rightStart] ?? '';
+			if (rightRaw.endsWith('-free')) {
+				const stem = rightRaw.slice(0, -5);
+				if (stem === 'tree-nut' || stem === 'tree-nuts') {
+					out.push(`${left.label} free`, 'tree nut free');
+					index = rightStart + 1;
+					continue;
+				}
+				if (COORDINATED_FREE_LABELS.has(stem)) {
+					out.push(`${left.label} free`, `${stem} free`);
+					index = rightStart + 1;
+					continue;
+				}
+			}
+			const right = readCoordinatedFreeSubject(tokens, rightStart);
+			const afterRight = (tokens[rightStart + (right?.length ?? 0)] ?? '').replace(
+				/[^a-z0-9]/g,
+				''
+			);
+			if (right && afterRight === 'free') {
+				out.push(`${left.label} free`, `${right.label} free`);
+				index = rightStart + right.length + 1;
+				continue;
+			}
+		}
+		out.push(tokens[index]);
+		index += 1;
+	}
+	return out.join(' ');
+}
+
+function splitConnectorClauses(segment: string): string[] {
+	const expanded = expandCoordinatedFreeLabels(normalizeHyphenatedConnectors(segment));
+	const rawParts = expanded.split(/\s+/).filter(Boolean);
+	if (!rawParts.length) return [];
+	const clauses: string[] = [];
+	let current: string[] = [];
+	for (const part of rawParts) {
+		const alpha = part.replace(/[^a-z0-9-]/g, '');
+		const plain = alpha.replace(/-/g, '');
+		if (!alpha.includes('-') && CLAUSE_CONNECTOR_WORDS.has(plain)) {
+			if (current.length) {
+				clauses.push(current.join(' '));
+				current = [];
+			}
+		} else {
+			current.push(part);
+		}
+	}
+	if (current.length) clauses.push(current.join(' '));
+	return clauses.map((clause) => clause.replace(/\bhalfandhalf\b/g, 'half and half'));
+}
+
+function extractParentheticalParts(part: string): {
+	mainText: string;
+	pureQualifiers: string[];
+	extraSegments: string[];
+} {
+	let mainText = '';
+	const pureQualifiers: string[] = [];
+	const extraSegments: string[] = [];
+	let index = 0;
+	while (index < part.length) {
+		const ch = part[index];
+		if (ch === '(' || ch === '[') {
+			const closeChar = ch === '(' ? ')' : ']';
+			let end = index + 1;
+			while (end < part.length && part[end] !== closeChar) end += 1;
+			const inner = part.slice(index + 1, end).trim();
+			if (inner) {
+				if (isPureExemptionQualifier(inner)) {
+					pureQualifiers.push(inner);
+				} else {
+					extraSegments.push(inner);
+				}
+			}
+			mainText += ' ';
+			index = end < part.length ? end + 1 : part.length;
+		} else {
+			mainText += ch;
+			index += 1;
+		}
+	}
+	return { mainText: mainText.trim(), pureQualifiers, extraSegments };
+}
+
+function splitIntoScopedClauses(rawText: string): string[] {
+	const protectedText = foldAscii(rawText).replace(/\bhalf[\s-]+and[\s-]+half\b/g, 'halfandhalf');
+	if (!protectedText) return [];
+	const majorBlocks = protectedText
+		.split(/[;\r\n/|•&+]+/)
+		.map((block) => block.trim())
+		.filter(Boolean);
+	const allClauses: string[] = [];
+	for (const block of majorBlocks) {
+		const commaParts = block
+			.split(',')
+			.map((piece) => piece.trim())
+			.filter(Boolean);
+		const blockClauses: string[] = [];
+		let pendingPrefixQualifier = '';
+		for (const commaPart of commaParts) {
+			if (isPureExemptionQualifier(commaPart)) {
+				if (blockClauses.length > 0) {
+					blockClauses[blockClauses.length - 1] =
+						`${commaPart} ${blockClauses[blockClauses.length - 1]}`;
+				} else {
+					pendingPrefixQualifier = pendingPrefixQualifier
+						? `${pendingPrefixQualifier} ${commaPart}`
+						: commaPart;
+				}
+				continue;
+			}
+			const { mainText, pureQualifiers, extraSegments } = extractParentheticalParts(commaPart);
+			const mainClauses = splitConnectorClauses(mainText);
+			if (pendingPrefixQualifier && mainClauses.length > 0) {
+				mainClauses[0] = `${pendingPrefixQualifier} ${mainClauses[0]}`;
+				pendingPrefixQualifier = '';
+			}
+			if (pureQualifiers.length > 0 && mainClauses.length > 0) {
+				const prefix = pureQualifiers.join(' ');
+				mainClauses[mainClauses.length - 1] = `${prefix} ${mainClauses[mainClauses.length - 1]}`;
+			}
+			blockClauses.push(...mainClauses);
+			for (const extra of extraSegments) {
+				blockClauses.push(...splitConnectorClauses(extra));
+			}
+		}
+		if (pendingPrefixQualifier) {
+			blockClauses.push(pendingPrefixQualifier);
+		}
+		allClauses.push(...blockClauses);
+	}
+	return allClauses;
+}
+
+function matchCompiledPhraseAt(
+	tokens: readonly string[],
+	startIndex: number,
+	phrases: readonly ParsedPhrase[]
+): number {
+	for (const phrase of phrases) {
+		const len = phrase.raw.length;
+		if (startIndex + len > tokens.length) continue;
+		let rawMatch = true;
+		let singularMatch = true;
+		for (let offset = 0; offset < len; offset++) {
+			const tok = tokens[startIndex + offset];
+			if (tok !== phrase.raw[offset]) rawMatch = false;
+			if (singularizeWord(tok) !== phrase.singular[offset]) singularMatch = false;
+			if (!rawMatch && !singularMatch) break;
+		}
+		if (rawMatch || singularMatch) return len;
+	}
+	return 0;
+}
+
+function consumeModifiedDomainSpan(
+	tokens: readonly string[],
+	afterLabelIndex: number,
+	domainPhrases: readonly ParsedPhrase[]
+): number {
+	let scan = afterLabelIndex;
+	let skippedDescriptors = 0;
+	while (scan < tokens.length && skippedDescriptors <= 4) {
+		if (tokens[scan] === 'not' || tokens[scan] === 'non') {
+			if (!(tokens[scan] === 'non' && tokens[scan + 1] === 'dairy')) break;
+		}
+		if (
+			scan + 2 < tokens.length &&
+			tokens[scan + 2] === 'free' &&
+			tokens[scan] === 'tree' &&
+			(tokens[scan + 1] === 'nut' || tokens[scan + 1] === 'nuts')
+		) {
+			scan += 3;
+			continue;
+		}
+		if (scan + 1 < tokens.length && tokens[scan + 1] === 'free') {
+			scan += 2;
+			continue;
+		}
+		if (tokens[scan] === 'non' && tokens[scan + 1] === 'dairy') {
+			scan += 2;
+			continue;
+		}
+		if (tokens[scan] === 'plant' && tokens[scan + 1] === 'based') {
+			scan += 2;
+			continue;
+		}
+		if (SINGLE_WORD_EXEMPTION_QUALIFIERS.has(tokens[scan])) {
+			scan += 1;
+			continue;
+		}
+		const domainLen = matchCompiledPhraseAt(tokens, scan, domainPhrases);
+		if (domainLen > 0 && tokens[scan + domainLen] !== 'free') {
+			scan += domainLen;
+			while (
+				scan < tokens.length &&
+				tokens[scan + 1] !== 'free' &&
+				GENERIC_PRODUCT_HEAD_WORDS.has(singularizeWord(tokens[scan]))
+			) {
+				scan += 1;
+			}
+			return scan;
+		}
+		scan += 1;
+		skippedDescriptors += 1;
+	}
+	return afterLabelIndex;
+}
+
+function stripScopedNegationsFromTokens(
+	tokens: readonly string[],
+	modifiers: readonly CompiledScopedModifier[],
+	targetPhrases: readonly ParsedPhrase[]
+): string[] {
+	if (!tokens.length) return [];
+	const out: string[] = [];
+	let index = 0;
+	while (index < tokens.length) {
+		const precededByNegator =
+			index > 0 && (tokens[index - 1] === 'not' || tokens[index - 1] === 'non');
+
+		if (!precededByNegator) {
+			let matchedModifier: { labelLen: number; domainPhrases: readonly ParsedPhrase[] } | null =
+				null;
+			for (const mod of modifiers) {
+				const len = mod.label.raw.length;
+				if (index + len > tokens.length) continue;
+				if (matchCompiledPhraseAt(tokens, index, [mod.label]) === len) {
+					matchedModifier = { labelLen: len, domainPhrases: mod.domainPhrases };
+					break;
+				}
+			}
+			if (matchedModifier) {
+				index = consumeModifiedDomainSpan(
+					tokens,
+					index + matchedModifier.labelLen,
+					matchedModifier.domainPhrases
+				);
+				continue;
+			}
+
+			const targetLen = matchCompiledPhraseAt(tokens, index, targetPhrases);
+			if (targetLen > 0 && tokens[index + targetLen] === 'free') {
+				const singleDomain = compilePhraseList([tokens.slice(index, index + targetLen).join(' ')]);
+				index = consumeModifiedDomainSpan(tokens, index + targetLen + 1, singleDomain);
+				continue;
+			}
+
+			if (tokens[index] === 'no' || tokens[index] === 'without') {
+				const negatedLen = matchCompiledPhraseAt(tokens, index + 1, targetPhrases);
+				if (negatedLen > 0) {
+					index += 1 + negatedLen;
+					continue;
+				}
+			}
+
+			if (
+				tokens[index] === 'free' &&
+				(tokens[index + 1] === 'of' || tokens[index + 1] === 'from')
+			) {
+				const negatedLen = matchCompiledPhraseAt(tokens, index + 2, targetPhrases);
+				if (negatedLen > 0) {
+					index += 2 + negatedLen;
+					continue;
+				}
+			}
+		}
+
+		out.push(tokens[index]);
+		index += 1;
+	}
+	return out;
+}
+
+function matchesAnyCompiledPhrase(
+	tokenSets: readonly (readonly string[])[],
+	phrases: readonly ParsedPhrase[]
+): boolean {
+	for (const tokens of tokenSets) {
+		for (let index = 0; index < tokens.length; index++) {
+			if (matchCompiledPhraseAt(tokens, index, phrases) > 0) return true;
+		}
+	}
+	return false;
+}
+
+type CompiledRuleMatcher = {
+	spanExemptions: readonly ParsedPhrase[];
+	modifiers: readonly CompiledScopedModifier[];
+	targetPhrases: readonly ParsedPhrase[];
+	tagModifiers: readonly CompiledScopedModifier[];
+	tagNegatablePhrases: readonly ParsedPhrase[];
+	tagTargetPhrases: readonly ParsedPhrase[];
+};
+
+const COMPILED_CATEGORY_MATCHERS: Record<DietConflictCategory, CompiledRuleMatcher> = (() => {
+	const result = {} as Record<DietConflictCategory, CompiledRuleMatcher>;
+	for (const [category, rule] of Object.entries(CATEGORY_RULES) as [
+		DietConflictCategory,
+		CategoryRule
+	][]) {
+		const targetPhrases = compilePhraseList(rule.terms);
+		const tagNegatablePhrases = compilePhraseList([...rule.tagTerms, ...rule.terms]);
+		result[category] = {
+			spanExemptions: compilePhraseList(rule.spanExemptions),
+			modifiers: compileScopedModifiers(rule.labelExemptions, targetPhrases),
+			targetPhrases,
+			tagModifiers: compileScopedModifiers(
+				[...rule.labelExemptions, ...rule.tagExemptions],
+				tagNegatablePhrases
+			),
+			tagNegatablePhrases,
+			tagTargetPhrases: compilePhraseList(rule.tagTerms)
+		};
+	}
+	return result;
+})();
+
+const COMPILED_ALLERGEN_MATCHERS = new Map<
+	string,
+	{
+		spanExemptions: readonly ParsedPhrase[];
+		modifiers: readonly CompiledScopedModifier[];
+		targetPhrases: readonly ParsedPhrase[];
+	}
+>();
+
+function getCompiledAllergenMatcher(allergen: string) {
+	const cached = COMPILED_ALLERGEN_MATCHERS.get(allergen);
+	if (cached) return cached;
+	const expansion = ALLERGEN_EXPANSIONS[allergen];
+	if (expansion) {
+		const targetPhrases = compilePhraseList([allergen, ...expansion.terms]);
+		const labels = [`${allergen} free`, ...(expansion.labelExemptions ?? [])];
+		const compiled = {
+			spanExemptions: compilePhraseList(expansion.spanExemptions ?? []),
+			modifiers: compileScopedModifiers(labels, targetPhrases),
+			targetPhrases
+		};
+		COMPILED_ALLERGEN_MATCHERS.set(allergen, compiled);
+		return compiled;
+	}
+	const targetPhrases = compilePhraseList([allergen]);
+	const extraAnimalLabels = ANIMAL_TERM_LOOKUP.has(allergen) ? ['vegan', 'plant based'] : [];
+	const compiled = {
+		spanExemptions: [],
+		modifiers: compileScopedModifiers([`${allergen} free`, ...extraAnimalLabels], targetPhrases),
+		targetPhrases
+	};
+	COMPILED_ALLERGEN_MATCHERS.set(allergen, compiled);
+	return compiled;
+}
+
+const COMPILED_GLUTEN_LABEL_CHECKS = GLUTEN_LABEL_CHECK_RULES.map((rule) => ({
+	label: rule.label,
+	phrases: compilePhraseList(rule.terms)
+}));
+const COMPILED_GLUTEN_CHECK_MODIFIERS = compileScopedModifiers(
+	CATEGORY_RULES.gluten.labelExemptions,
+	compilePhraseList(GLUTEN_ALL_TERMS)
+);
+const COMPILED_GLUTEN_ALL_PHRASES = compilePhraseList(GLUTEN_ALL_TERMS);
+
+const COMPILED_DAIRY_UNCERTAIN_PHRASES = compilePhraseList(DAIRY_UNCERTAIN_TERMS);
+const COMPILED_DAIRY_UNCERTAIN_SPANS = compilePhraseList([
+	'cocoa powder',
+	'cacao powder',
+	'cocoa nib',
+	'cacao nib',
+	'cocoa bean',
+	'cacao bean',
+	'cocoa butter',
+	'cacao butter',
+	'chocolate mint',
+	'chocolate pepper'
+]);
+const COMPILED_DAIRY_UNCERTAIN_MODIFIERS = compileScopedModifiers(
+	CATEGORY_RULES.dairy.labelExemptions,
+	compilePhraseList([...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS])
+);
+const COMPILED_DAIRY_ALL_PHRASES = compilePhraseList([
+	...CATEGORY_RULES.dairy.terms,
+	...DAIRY_UNCERTAIN_TERMS
+]);
+
+const COMPILED_BROTH_PHRASES = compilePhraseList(['broth', 'stock']);
+const COMPILED_SAFE_BROTH_SPANS = compilePhraseList([
+	'vegetable broth',
+	'vegetable stock',
+	'veggie broth',
+	'veggie stock',
+	'mushroom broth',
+	'mushroom stock',
+	'kombu broth',
+	'kombu stock',
+	'kelp broth',
+	'kelp stock',
+	'seaweed broth',
+	'seaweed stock',
+	'herb broth',
+	'herb stock',
+	'bean broth',
+	'bean stock',
+	'onion broth',
+	'onion stock',
+	'garlic broth',
+	'tomato broth',
+	'corn stock',
+	'corn broth',
+	'miso broth'
+]);
+const COMPILED_BROTH_MODIFIERS = compileScopedModifiers(
+	[
+		'vegan',
+		'vegetarian',
+		'plant based',
+		'meatless',
+		'meat free',
+		'poultry free',
+		'chicken free',
+		'seafood free',
+		'fish free',
+		'shellfish free'
+	],
+	compilePhraseList(MEAT_POULTRY_SEAFOOD_TERMS)
+);
+const COMPILED_BROTH_NEGATABLE = compilePhraseList(MEAT_POULTRY_SEAFOOD_TERMS);
+
+const COMPILED_SEAFOOD_UNCERTAIN_RULES = [
+	{ label: 'kimchi', phrases: compilePhraseList(['kimchi']) },
+	{
+		label: 'curry paste',
+		phrases: compilePhraseList([
+			'curry paste',
+			'red curry paste',
+			'green curry paste',
+			'yellow curry paste',
+			'thai curry paste',
+			'massaman curry paste',
+			'panang curry paste'
+		])
+	}
+];
+const COMPILED_SEAFOOD_UNCERTAIN_MODIFIERS = compileScopedModifiers(
+	['vegan', 'vegetarian', 'plant based', 'seafood free', 'fish free', 'shellfish free'],
+	compilePhraseList([...CATEGORY_RULES.seafood.terms, ...SEAFOOD_UNCERTAIN_TERMS])
+);
+const COMPILED_SEAFOOD_UNCERTAIN_NEGATABLE = compilePhraseList([
+	...CATEGORY_RULES.seafood.terms,
+	...SEAFOOD_UNCERTAIN_TERMS
+]);
+
+const COMPILED_OPAQUE_FLAVOR_PHRASES = compilePhraseList([
+	'natural flavor',
+	'natural flavoring',
+	'artificial flavor',
+	'artificial flavoring',
+	'mystery sauce',
+	'secret sauce'
+]);
+
+const BROTH_SENSITIVE_ALLERGENS = new Set([
+	'meat',
+	'poultry',
+	'chicken',
+	'turkey',
+	'duck',
+	'beef',
+	'pork',
+	'lamb',
+	'veal',
+	'seafood',
+	'fish',
+	'shellfish'
+]);
+const DAIRY_SENSITIVE_ALLERGENS = new Set(['dairy', 'milk', 'lactose', 'casein', 'whey']);
+const SEAFOOD_SENSITIVE_ALLERGENS = new Set([
+	'seafood',
+	'fish',
+	'shellfish',
+	'shrimp',
+	'prawn',
+	'anchovy'
+]);
+
+function clauseMatchesRule(
+	clause: string,
+	spanExemptions: readonly ParsedPhrase[],
+	modifiers: readonly CompiledScopedModifier[],
+	negatablePhrases: readonly ParsedPhrase[],
+	positivePhrases: readonly ParsedPhrase[]
+): boolean {
+	const variants = buildTokenVariants(clause);
+	const afterSpans = spanExemptions.length
+		? stripExemptSpans(variants.tokenSets, spanExemptions)
+		: variants.tokenSets;
+	const afterNegations = afterSpans.map((tokens) =>
+		stripScopedNegationsFromTokens(tokens, modifiers, negatablePhrases)
+	);
+	return matchesAnyCompiledPhrase(afterNegations, positivePhrases);
+}
+
+function ingredientMatchesCategory(rawText: string, category: DietConflictCategory): boolean {
+	const matcher = COMPILED_CATEGORY_MATCHERS[category];
+	const clauses = splitIntoScopedClauses(rawText);
+	return clauses.some((clause) =>
+		clauseMatchesRule(
+			clause,
+			matcher.spanExemptions,
+			matcher.modifiers,
+			matcher.targetPhrases,
+			matcher.targetPhrases
+		)
+	);
+}
+
+function tagMatchesCategory(tag: string, category: DietConflictCategory): boolean {
+	const cleaned = normalized(tag);
+	if (!cleaned) return false;
+	const matcher = COMPILED_CATEGORY_MATCHERS[category];
+	const clauses = splitIntoScopedClauses(cleaned);
+	return clauses.some((clause) =>
+		clauseMatchesRule(
+			clause,
+			matcher.spanExemptions,
+			matcher.tagModifiers,
+			matcher.tagNegatablePhrases,
+			matcher.tagTargetPhrases
+		)
+	);
+}
+
+function ingredientMatchesAllergen(rawText: string, allergen: string): boolean {
+	const matcher = getCompiledAllergenMatcher(allergen);
+	const clauses = splitIntoScopedClauses(rawText);
+	return clauses.some((clause) =>
+		clauseMatchesRule(
+			clause,
+			matcher.spanExemptions,
+			matcher.modifiers,
+			matcher.targetPhrases,
+			matcher.targetPhrases
+		)
+	);
+}
+
+function tagMatchesAllergen(tag: string, allergen: string): boolean {
+	const cleaned = normalized(tag);
+	if (!cleaned) return false;
+	return ingredientMatchesAllergen(cleaned, allergen);
+}
+
+function ingredientGlutenLabelChecks(rawText: string): string[] {
+	const clauses = splitIntoScopedClauses(rawText);
+	const found: string[] = [];
+	for (const clause of clauses) {
+		const variants = buildTokenVariants(clause);
+		const afterNegations = variants.tokenSets.map((tokens) =>
+			stripScopedNegationsFromTokens(
+				tokens,
+				COMPILED_GLUTEN_CHECK_MODIFIERS,
+				COMPILED_GLUTEN_ALL_PHRASES
+			)
+		);
+		for (const check of COMPILED_GLUTEN_LABEL_CHECKS) {
+			if (!found.includes(check.label) && matchesAnyCompiledPhrase(afterNegations, check.phrases)) {
+				found.push(check.label);
+			}
+		}
+	}
+	return found;
+}
+
+function collectRowUncertainMatches(
+	rawText: string,
+	options: {
+		checkGluten: boolean;
+		matchedHardGluten: boolean;
+		checkDairy: boolean;
+		matchedHardDairy: boolean;
+		checkBroth: boolean;
+		matchedHardAnimal: boolean;
+		checkSeafoodPaste: boolean;
+		matchedHardSeafood: boolean;
+		hasAnyRestriction: boolean;
+	}
+): string[] {
+	const found: string[] = [];
+	const pushUnique = (label: string) => {
+		if (!found.includes(label)) found.push(label);
+	};
+
+	if (options.checkGluten && !options.matchedHardGluten) {
+		for (const label of ingredientGlutenLabelChecks(rawText)) {
+			pushUnique(label);
+		}
+	}
+
+	const clauses = splitIntoScopedClauses(rawText);
+	for (const clause of clauses) {
+		if (options.checkDairy && !options.matchedHardDairy) {
+			if (
+				clauseMatchesRule(
+					clause,
+					COMPILED_DAIRY_UNCERTAIN_SPANS,
+					COMPILED_DAIRY_UNCERTAIN_MODIFIERS,
+					COMPILED_DAIRY_ALL_PHRASES,
+					COMPILED_DAIRY_UNCERTAIN_PHRASES
+				)
+			) {
+				pushUnique('chocolate');
+			}
+		}
+
+		if (options.checkBroth && !options.matchedHardAnimal) {
+			if (
+				clauseMatchesRule(
+					clause,
+					COMPILED_SAFE_BROTH_SPANS,
+					COMPILED_BROTH_MODIFIERS,
+					COMPILED_BROTH_NEGATABLE,
+					COMPILED_BROTH_PHRASES
+				)
+			) {
+				pushUnique('unspecified broth/stock');
+			}
+		}
+
+		if (options.checkSeafoodPaste && !options.matchedHardSeafood) {
+			for (const rule of COMPILED_SEAFOOD_UNCERTAIN_RULES) {
+				if (
+					clauseMatchesRule(
+						clause,
+						[],
+						COMPILED_SEAFOOD_UNCERTAIN_MODIFIERS,
+						COMPILED_SEAFOOD_UNCERTAIN_NEGATABLE,
+						rule.phrases
+					)
+				) {
+					pushUnique(rule.label);
+				}
+			}
+		}
+
+		if (options.hasAnyRestriction) {
+			const variants = buildTokenVariants(clause);
+			if (matchesAnyCompiledPhrase(variants.tokenSets, COMPILED_OPAQUE_FLAVOR_PHRASES)) {
+				pushUnique('unspecified flavorings');
+			}
+		}
+	}
+
+	return found;
+}
+
+/**
+ * Deterministically evaluate recipe ingredients, tags, and title against active diet and full
+ * stored allergy text, failing conservatively on uncertain or unrecognized matches.
+ */
+export function evaluateRecipeConflicts(
+	recipe: Recipe,
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): RecipeConflictReport {
+	const diet = normalizeDiet(preferences.diet, 'none').toLowerCase();
+	const resolvedDietLabel = formatDietLabel(diet);
+	const disallowedCategories = DIET_EXCLUDED_CATEGORIES[diet] ?? [];
+	const { allergens: parsedAllergens, emptyStopwordSegments } = parseAllergyInput(
+		preferences.allergies
+	);
+	const hasAnyRestriction =
+		disallowedCategories.length > 0 ||
+		parsedAllergens.length > 0 ||
+		emptyStopwordSegments.length > 0;
+
+	const checkGluten =
+		disallowedCategories.includes('gluten') ||
+		parsedAllergens.some((allergen) => Boolean(ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels));
+	const checkDairy =
+		disallowedCategories.includes('dairy') ||
+		parsedAllergens.some((allergen) => DAIRY_SENSITIVE_ALLERGENS.has(allergen));
+	const checkBroth =
+		disallowedCategories.includes('meat') ||
+		disallowedCategories.includes('poultry') ||
+		disallowedCategories.includes('seafood') ||
+		parsedAllergens.some((allergen) => BROTH_SENSITIVE_ALLERGENS.has(allergen));
+	const checkSeafoodPaste =
+		disallowedCategories.includes('seafood') ||
+		parsedAllergens.some((allergen) => SEAFOOD_SENSITIVE_ALLERGENS.has(allergen));
+
+	const matchedCategories = new Set<DietConflictCategory>();
+	const matchedAllergens = new Set<string>();
+	const matchedUncertain = new Set<string>();
+	const ingredientReasons: Record<number, string[]> = {};
+
+	const addIngredientReason = (index: number, reason: string) => {
+		const list = ingredientReasons[index] ?? [];
+		if (!list.includes(reason)) list.push(reason);
+		ingredientReasons[index] = list;
+	};
+
+	const inspectTextField = (text: string, ingredientIndex?: number) => {
+		let matchedHardGluten = false;
+		let matchedHardDairy = false;
+		let matchedHardAnimal = false;
+		let matchedHardSeafood = false;
+
+		for (const category of disallowedCategories) {
+			if (ingredientMatchesCategory(text, category)) {
+				matchedCategories.add(category);
+				if (ingredientIndex !== undefined) addIngredientReason(ingredientIndex, category);
+				if (category === 'gluten') matchedHardGluten = true;
+				if (category === 'dairy') matchedHardDairy = true;
+				if (category === 'meat' || category === 'poultry' || category === 'seafood') {
+					matchedHardAnimal = true;
+				}
+				if (category === 'seafood') matchedHardSeafood = true;
+			}
+		}
+
+		for (const allergen of parsedAllergens) {
+			if (ingredientMatchesAllergen(text, allergen)) {
+				matchedAllergens.add(allergen);
+				if (ingredientIndex !== undefined) {
+					addIngredientReason(ingredientIndex, `avoided: ${allergen}`);
+				}
+				if (ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels) matchedHardGluten = true;
+				if (DAIRY_SENSITIVE_ALLERGENS.has(allergen)) matchedHardDairy = true;
+				if (BROTH_SENSITIVE_ALLERGENS.has(allergen)) matchedHardAnimal = true;
+				if (SEAFOOD_SENSITIVE_ALLERGENS.has(allergen)) matchedHardSeafood = true;
+			}
+		}
+
+		const uncertain = collectRowUncertainMatches(text, {
+			checkGluten,
+			matchedHardGluten,
+			checkDairy,
+			matchedHardDairy,
+			checkBroth,
+			matchedHardAnimal,
+			checkSeafoodPaste,
+			matchedHardSeafood,
+			hasAnyRestriction
+		});
+		for (const label of uncertain) {
+			matchedUncertain.add(label);
+			if (ingredientIndex !== undefined) {
+				addIngredientReason(ingredientIndex, `uncertain: ${label}`);
+			}
+		}
+	};
+
+	recipe.ingredients.forEach((ingredient, index) => {
+		inspectTextField(ingredient.name, index);
+	});
+
+	if (recipe.title?.trim()) {
+		inspectTextField(recipe.title);
+	}
+
+	for (const category of disallowedCategories) {
+		if (recipe.tags.some((tag) => tagMatchesCategory(tag, category))) {
+			matchedCategories.add(category);
+		}
+	}
+
+	for (const allergen of parsedAllergens) {
+		if (recipe.tags.some((tag) => tagMatchesAllergen(tag, allergen))) {
+			matchedAllergens.add(allergen);
+		}
+	}
+
+	const recipeHasLowCarbTag = recipe.tags.some((tag) =>
+		/^(?:low[\s-]carb|keto)$/i.test(tag.trim())
+	);
+	if (
+		disallowedCategories.includes('carb') &&
+		!recipeHasLowCarbTag &&
+		!recipe.nutritionStale &&
+		Number.isFinite(recipe.nutrition?.carbs)
+	) {
+		const netCarbs = Math.max(0, recipe.nutrition.carbs - (recipe.nutrition.fiber || 0));
+		if (netCarbs > 30 || recipe.nutrition.carbs > 35) {
+			matchedCategories.add('carb');
+		}
+	}
+
+	if (
+		hasAnyRestriction &&
+		recipe.ingredients.length === 0 &&
+		matchedCategories.size === 0 &&
+		matchedAllergens.size === 0
+	) {
+		matchedUncertain.add('missing ingredient list');
+	}
+
+	const unrecognizedAllergens: string[] = [...emptyStopwordSegments];
+	for (const allergen of parsedAllergens) {
+		if (!matchedAllergens.has(allergen) && !KNOWN_CULINARY_TERMS.has(allergen)) {
+			unrecognizedAllergens.push(allergen);
+		}
+	}
+
+	const dietCategories = disallowedCategories.filter((category) => matchedCategories.has(category));
+	const allergenMatches = parsedAllergens.filter((allergen) => matchedAllergens.has(allergen));
+	const uncertainMatches = [...matchedUncertain];
+	const matchingIngredientIndices = Object.keys(ingredientReasons)
+		.map(Number)
+		.sort((a, b) => a - b);
+	const hasConflict =
+		dietCategories.length > 0 ||
+		allergenMatches.length > 0 ||
+		uncertainMatches.length > 0 ||
+		unrecognizedAllergens.length > 0;
+
+	return {
+		hasConflict,
+		diet,
+		dietLabel: resolvedDietLabel,
+		dietCategories,
+		allergenMatches,
+		uncertainMatches,
+		unrecognizedAllergens,
+		matchingIngredientIndices,
+		ingredientReasons
+	};
 }
 
 function recipeMatchesDietTag(recipe: Recipe, diet: string): boolean {
@@ -406,51 +3432,6 @@ function recipeMatchesDietTag(recipe: Recipe, diet: string): boolean {
 			return tags.has('low-carb') || tags.has('keto');
 		default:
 			return recipe.tags.some((tag) => normalized(tag).includes(diet));
-	}
-}
-
-function phraseHasAnyToken(phrase: NormalizedPhrase, tokens: readonly string[]): boolean {
-	return tokens.some((token) => phrase.tokens.has(token));
-}
-
-function phraseHasDairy(phrase: NormalizedPhrase): boolean {
-	return !isPlantDairySubstitute(phrase.text) && phraseHasAnyToken(phrase, DAIRY_TOKENS);
-}
-
-function phraseHasGluten(phrase: NormalizedPhrase): boolean {
-	if (isGlutenFreeGrainVariant(phrase.text)) return false;
-	if (/\bsoy\s+sauce\b/.test(phrase.text)) return true;
-	return phraseHasAnyToken(phrase, GLUTEN_TOKENS);
-}
-
-function recipeConflictsWithDiet(recipe: Recipe, diet: string): boolean {
-	const ingredients = recipe.ingredients.map((item) => buildPhrase(item.name));
-	switch (diet) {
-		case 'dairy-free':
-			return ingredients.some(phraseHasDairy);
-		case 'pescatarian':
-			return ingredients.some((phrase) => phraseHasAnyToken(phrase, MEAT_TOKENS));
-		case 'vegetarian':
-			return ingredients.some(
-				(phrase) =>
-					phraseHasAnyToken(phrase, MEAT_TOKENS) || phraseHasAnyToken(phrase, SEAFOOD_TOKENS)
-			);
-		case 'vegan':
-			return ingredients.some(
-				(phrase) =>
-					phraseHasAnyToken(phrase, MEAT_TOKENS) ||
-					phraseHasAnyToken(phrase, SEAFOOD_TOKENS) ||
-					phraseHasDairy(phrase) ||
-					phraseHasAnyToken(phrase, ANIMAL_BYPRODUCT_TOKENS)
-			);
-		case 'gluten-free':
-			if (recipeMatchesDietTag(recipe, 'gluten-free')) return false;
-			return ingredients.some(phraseHasGluten);
-		case 'low-carb':
-			if (recipeMatchesDietTag(recipe, 'low-carb')) return false;
-			return !recipe.nutritionStale && recipe.nutrition.carbs > 35;
-		default:
-			return false;
 	}
 }
 
@@ -517,8 +3498,7 @@ function scoreRecipe(
 	recipe: Recipe,
 	pantryItems: Map<string, { item: Ingredient; expiry: ReturnType<typeof expiryStatus> }[]>,
 	preferences: Preferences,
-	rated: RatedRecipe[],
-	allergens: NormalizedPhrase[]
+	rated: RatedRecipe[]
 ): number {
 	let score = 0;
 	const rating = recipeRating(recipe, preferences);
@@ -553,18 +3533,27 @@ function scoreRecipe(
 		if (preferredDifficulty === difficultyKey(recipe.difficulty)) score += 2.5;
 	}
 
-	// Diet and allergy signals rank compatible ideas higher and demote heuristic conflicts,
-	// while keeping every recipe visible because heuristics cannot guarantee allergen safety.
-	const diet = normalizeDiet(preferences.diet, 'none').toLowerCase();
-	if (diet && diet !== 'none') {
-		if (recipeMatchesDietTag(recipe, diet)) score += 2;
-		if (recipeConflictsWithDiet(recipe, diet)) score -= DIET_CONFLICT_PENALTY;
+	// Diet and allergy signals rank verified-compatible ideas first and demote confirmed or
+	// uncertain matches conservatively, while keeping every recipe visible in discovery.
+	const report = evaluateRecipeConflicts(recipe, preferences);
+	if (report.diet && report.diet !== 'none') {
+		if (!report.hasConflict && recipeMatchesDietTag(recipe, report.diet)) {
+			score += 2;
+		}
+		if (report.dietCategories.length > 0) {
+			score -= DIET_CONFLICT_PENALTY + (report.dietCategories.length - 1) * 15;
+		}
 	}
 
-	const allergenConflicts = countAllergenConflicts(recipe, allergens);
-	if (allergenConflicts > 0) {
+	if (report.allergenMatches.length > 0) {
 		score -=
-			ALLERGEN_CONFLICT_BASE_PENALTY + (allergenConflicts - 1) * ALLERGEN_CONFLICT_STEP_PENALTY;
+			ALLERGEN_CONFLICT_BASE_PENALTY +
+			(report.allergenMatches.length - 1) * ALLERGEN_CONFLICT_STEP_PENALTY;
+	}
+
+	const uncertainCount = report.uncertainMatches.length + report.unrecognizedAllergens.length;
+	if (uncertainCount > 0) {
+		score -= UNCERTAIN_MATCH_PENALTY + (uncertainCount - 1) * UNCERTAIN_MATCH_STEP_PENALTY;
 	}
 
 	const pantryMatch = pantryScores(recipe, pantryItems);
@@ -611,7 +3600,6 @@ export function rankPantryRecipes(
 		targetIngredients !== undefined ? buildPantryIndex(targetIngredients, safeNow) : pantryIndex;
 	if (!matchIndex.size) return [];
 	const rated = ratedSignals(recipes, preferences);
-	const allergens = parseAllergenTerms(preferences.allergies ?? '');
 
 	return recipes
 		.flatMap((recipe, index) => {
@@ -620,7 +3608,7 @@ export function rankPantryRecipes(
 			const score =
 				targetMatch.available * 18 +
 				targetMatch.expiring * 8 +
-				scoreRecipe(recipe, pantryIndex, preferences, rated, allergens);
+				scoreRecipe(recipe, pantryIndex, preferences, rated);
 			return [{ recipe, index, score }];
 		})
 		.sort((a, b) => b.score - a.score || a.index - b.index)
@@ -637,12 +3625,11 @@ export function rankRecipes(
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const rated = ratedSignals(recipes, preferences);
 	const pantryIndex = buildPantryIndex(pantry, safeNow);
-	const allergens = parseAllergenTerms(preferences.allergies ?? '');
 	return recipes
 		.map((recipe, index) => ({
 			recipe,
 			index,
-			score: scoreRecipe(recipe, pantryIndex, preferences, rated, allergens)
+			score: scoreRecipe(recipe, pantryIndex, preferences, rated)
 		}))
 		.sort((a, b) => b.score - a.score || a.index - b.index)
 		.map(({ recipe }) => recipe);
