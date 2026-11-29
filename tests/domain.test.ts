@@ -7,14 +7,18 @@ import {
 	formatRecipeQuantity,
 	normalizeName,
 	parseCalendarDate,
+	parseIngredientBatch,
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
+	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
 import {
 	clearSampleData,
 	completeMeal,
+	parseIngredientBatch as workflowParseIngredientBatch,
+	splitIngredientSegments as workflowSplitIngredientSegments,
 	transferPurchasedItemsToPantry
 } from '../src/lib/kitchen-workflows.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
@@ -483,6 +487,106 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 	assert.equal(parseIngredientLine('[Produce]'), undefined);
 	assert.equal(parseIngredientLine('0 eggs'), undefined);
 	assert.equal(parseIngredientLine('1/0 cup milk'), undefined);
+});
+
+test('splitIngredientSegments, parseIngredientBatch, and parseIngredientLine handle nested, unmatched, and empty brackets linearly', () => {
+	assert.equal(workflowSplitIngredientSegments, splitIngredientSegments);
+	assert.equal(workflowParseIngredientBatch, parseIngredientBatch);
+
+	// Delimiters inside brackets or before an unmatched closing bracket stay unsplit;
+	// delimiters after ] or after an unclosed [ without a later ] split normally.
+	assert.deepEqual(splitIngredientSegments(''), ['']);
+	assert.deepEqual(splitIngredientSegments('spinach, 200g pasta; 2 eggs [Dairy, eggs; fresh]'), [
+		'spinach',
+		' 200g pasta',
+		' 2 eggs [Dairy, eggs; fresh]'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs, milk ] extra, 3 apples'), [
+		'2 eggs, milk ] extra',
+		' 3 apples'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs [Dairy, 3 apples; 1 lemon'), [
+		'2 eggs [Dairy',
+		' 3 apples',
+		' 1 lemon'
+	]);
+
+	// Nested, consecutive, empty, and bracket-only category cases
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]]'), {
+		name: '[a [b]]',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]]'), {
+		name: 'spinach [a [b]]',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]'), {
+		name: '[a',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]'), {
+		name: 'spinach [a',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a] [b]'), {
+		name: '[a]',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a] [b]'), {
+		name: 'spinach [a]',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs []'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [   ]'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs, [  Dairy   &   Eggs  ].'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Dairy & Eggs'
+	});
+	assert.equal(parseIngredientLine(`2 eggs [${'c'.repeat(80)}]`)?.category.length, 60);
+	assert.equal(parseIngredientLine('[]'), undefined);
+	assert.equal(parseIngredientLine('[   ]'), undefined);
+	assert.equal(parseIngredientLine('- [Produce]'), undefined);
+	assert.equal(parseIngredientLine('[,]'), undefined);
+
+	// Batch parsing ignores whitespace-only segments and counts only rejected non-empty segments
+	const batch = parseIngredientBatch(
+		' , \r\n ;; 3 avocados [Produce] ,, 0 g flour ; [Dairy, eggs] ;\n 2 eggs [] ; 1/0 cup milk ;   '
+	);
+	assert.deepEqual(batch, {
+		items: [
+			{ name: 'avocados', quantity: 3, unit: 'each', category: 'Produce' },
+			{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' }
+		],
+		rejectedCount: 3
+	});
+	assert.deepEqual(parseIngredientBatch(' , ; \r\n '), {
+		items: [],
+		rejectedCount: 0
+	});
 });
 
 test('parseIngredientLine recognizes all 77 registered unit aliases', () => {

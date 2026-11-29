@@ -160,8 +160,28 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
+	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
+	assert.match(validatePantryInput('[,]'), /quantity above zero/);
+
+	// Worst-case 20,000-char bracketed delimiter inputs stay linear (< 50 ms)
+	const bracketedBulk = '2 cups rolled oats [Pantry, Grains]\n'.repeat(600).slice(0, 20_000);
+	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
+	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
+	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
+	const perfStart = performance.now();
+	assert.equal(validatePantryInput(bracketedBulk), '');
+	assert.equal(validatePantryInput(delimiterBeforeClose), '');
+	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	const perfElapsedMs = performance.now() - perfStart;
+	assert.ok(
+		perfElapsedMs < 50,
+		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+	);
 
 	assert.equal(validateInviteCode('INV-123'), '');
 	assert.match(validateInviteCode('   '), /invitation code/);
@@ -955,6 +975,9 @@ const pageHookCode = `
 		set dialogFormEl(value: HTMLFormElement) { dialogFormEl = value; },
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
+		get pantryFieldError() { return pantryFieldError; },
+		get toast() { return toast; },
+		addIngredients,
 		authenticate,
 		recover,
 		openOnboarding,
@@ -1003,6 +1026,9 @@ type PageFormApi = {
 	dialogFormEl: HTMLFormElement;
 	readonly authEmailError: string;
 	readonly authPasswordError: string;
+	readonly pantryFieldError: string;
+	readonly toast: string;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -1365,6 +1391,48 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.preferences.onboardingStatus, 'completed');
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
+
+		// 4. Pantry modal addIngredients derives pantryFieldError on empty/invalid submits, focuses
+		// first invalid control, clears inline error on edit, and reports skipped invalid entries once.
+		const focusCountBeforePantry = focusedInvalidCount;
+		api.modal = 'pantry';
+		await svelte.tick();
+		api.pantryInput = ' , ; \n ';
+		api.dialogFormEl = fakeForm;
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.pantryFieldError, 'Enter at least one ingredient to add to your pantry.');
+		assert.equal(focusedInvalidCount, focusCountBeforePantry + 1);
+
+		api.pantryInput = '0 g flour, [Produce]';
+		assert.equal(
+			api.pantryFieldError,
+			'Enter at least one valid ingredient with a quantity above zero.'
+		);
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, true);
+		assert.equal(focusedInvalidCount, focusCountBeforePantry + 2);
+
+		api.pantryInput = '3 avocados [Produce], 0 g flour, [Dairy], 2 eggs [Dairy, eggs]';
+		assert.equal(api.pantryFieldError, '');
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.modal, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.toast, '2 ingredients added to your pantry (2 invalid entries skipped).');
+		assert.equal(
+			api.kitchen.pantry.find(
+				(item) => !item.sample && domainMod.normalizeName(item.name) === 'avocado'
+			)?.category,
+			'Produce'
+		);
+		assert.equal(
+			api.kitchen.pantry.find(
+				(item) => !item.sample && domainMod.normalizeName(item.name) === 'egg'
+			)?.category,
+			'Dairy, eggs'
+		);
 	} finally {
 		dispose();
 	}

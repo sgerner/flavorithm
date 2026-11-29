@@ -15,10 +15,13 @@ import { seedPantry, seedRecipes } from './data.ts';
 export {
 	normalizeName,
 	normalizeName as normalizeIngredientName,
+	parseIngredientBatch,
 	parseIngredientLine,
 	parseIngredientLines,
+	splitIngredientSegments,
 	unitInfo,
-	type ParsedIngredient
+	type ParsedIngredient,
+	type ParsedIngredientBatch
 } from './domain.ts';
 
 /** Convert a quantity when both units are in the same dimension, otherwise return undefined. */

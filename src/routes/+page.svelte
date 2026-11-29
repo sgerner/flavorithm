@@ -106,7 +106,7 @@
 	import {
 		buildShoppingList,
 		normalizeName,
-		parseIngredientLines,
+		parseIngredientBatch,
 		preferenceSummary
 	} from '#lib/domain.ts';
 	import {
@@ -1660,20 +1660,15 @@
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (voiceBusy || busy) return;
-		if (validatePantryInput(pantryInput)) {
+		const boundedInput = pantryInput.slice(0, 20_000);
+		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
+		if (!parsed.length) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
-		const boundedInput = pantryInput.slice(0, 20_000);
-		const segments = boundedInput
-			.split(/[,;\r\n]+(?![^\[\]]*\])/)
-			.map((value) => value.trim())
-			.filter(Boolean);
-		const parsed = parseIngredientLines(boundedInput);
-		const rejectedInput = Math.max(0, segments.length - parsed.length);
 		commitInlineEdits();
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
