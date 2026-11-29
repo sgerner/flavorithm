@@ -480,6 +480,39 @@ test('action-scoped AI payloads omit credentials from preferences and pass runAI
 		if (previousBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
 		else process.env.BRAVE_SEARCH_API_KEY = previousBraveKey;
 	}
+
+	// 5. selectedModel.reasoning signals default reasoning: {} when preferences.reasoning is unset (and omits in hostMode)
+	const catalogReasonerPayload = buildAIRequestPayload({
+		action: 'nutrition',
+		connection: {
+			...connection,
+			selectedModel: {
+				id: 'gpt-4.1-mini',
+				name: 'GPT-4.1 mini',
+				vision: true,
+				reasoning: { efforts: ['low', 'high'], toggle: false }
+			}
+		},
+		extra: { recipe: maxState.recipes[0] }
+	});
+	assert.deepEqual(catalogReasonerPayload.reasoning, {});
+
+	const hostReasonerPayload = buildAIRequestPayload({
+		action: 'nutrition',
+		connection: {
+			...connection,
+			hostMode: true,
+			hostModel: 'gpt-5-codex',
+			selectedModel: {
+				id: 'gpt-4.1-mini',
+				name: 'GPT-4.1 mini',
+				vision: true,
+				reasoning: { efforts: ['low', 'high'], toggle: false }
+			}
+		},
+		extra: { recipe: maxState.recipes[0] }
+	});
+	assert.equal('reasoning' in hostReasonerPayload, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -666,6 +699,8 @@ function compileSsrModule(
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		encodeURIComponent,
@@ -855,6 +890,7 @@ function createReactiveWorkflowPage(
 		RangeError,
 		DOMException,
 		AbortController,
+		AbortSignal,
 		CSS: { escape: (value: string) => value },
 		File,
 		Blob,
@@ -959,6 +995,9 @@ test('+page.svelte synchronizes onboarding and generate choices, discards Escape
 		if (url.endsWith('/api/ai')) {
 			aiBodies.push(JSON.parse(String(init?.body ?? '{}')));
 			return jsonResponse({ recipes: [{ ...generatedProviderRecipe, id: 'gen-1' }] });
+		}
+		if (url.includes('/api/models')) {
+			return jsonResponse({ providers: [] });
 		}
 		return jsonResponse({ ok: true });
 	});
@@ -1157,6 +1196,9 @@ test('+page.svelte isolates useFirstIngredients one-shot prompt from generatePro
 				});
 			});
 			return jsonResponse(serverResult, 200);
+		}
+		if (url.includes('/api/models')) {
+			return jsonResponse({ providers: [] });
 		}
 		return jsonResponse({ ok: true });
 	});

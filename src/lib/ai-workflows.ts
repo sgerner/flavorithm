@@ -1,4 +1,8 @@
-import { HOST_CONNECTION_ID, type ReasoningSettings } from './ai-connections.ts';
+import {
+	HOST_CONNECTION_ID,
+	type ConnectionModel,
+	type ReasoningSettings
+} from './ai-connections.ts';
 import { dateOrdinal, parseCalendarDate } from './domain.ts';
 import { expiryStatus } from './kitchen-workflows.ts';
 import type { Ingredient, Preferences, Recipe } from './types.ts';
@@ -360,6 +364,7 @@ export type AIConnectionConfig = {
 	hostModel?: string | null;
 	preferences: Pick<Preferences, 'provider' | 'model' | 'chatgptAccountId' | 'reasoning'>;
 	apiKey: string;
+	selectedModel?: ConnectionModel;
 };
 
 function buildConnectionFields(config: AIConnectionConfig): {
@@ -378,6 +383,8 @@ function buildConnectionFields(config: AIConnectionConfig): {
 			connectionId: HOST_CONNECTION_ID
 		};
 	}
+	const reasoning =
+		config.preferences.reasoning ?? (config.selectedModel?.reasoning ? {} : undefined);
 	return {
 		usePersonalAI: true,
 		...(config.preferences.provider === 'chatgpt'
@@ -387,9 +394,7 @@ function buildConnectionFields(config: AIConnectionConfig): {
 			: { apiKey: config.apiKey }),
 		provider: config.preferences.provider,
 		model: config.preferences.model,
-		...(config.preferences.reasoning !== undefined
-			? { reasoning: config.preferences.reasoning }
-			: {})
+		...(reasoning !== undefined ? { reasoning } : {})
 	};
 }
 
