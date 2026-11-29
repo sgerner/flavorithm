@@ -1749,6 +1749,17 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 	}
 });
 
+async function waitForSync(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) {
+			throw new Error('Timed out waiting for kitchen sync');
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	await new Promise((resolve) => setImmediate(resolve));
+}
+
 test('derived selected tracks synced state across bookmark toggles, editor opens, ratings, and scraped nutrition refreshes', async () => {
 	let etagCounter = 1;
 	let serverState: AppState = dataMod.createNewUserState();
@@ -1839,13 +1850,18 @@ test('derived selected tracks synced state across bookmark toggles, editor opens
 		assert.equal(api.selectedDetailTab, 'recipe');
 
 		const preSyncSelectedRef = api.selected!;
-		await new Promise((resolve) => setTimeout(resolve, 550));
+		await waitForSync(
+			() =>
+				etagCounter >= 2 &&
+				api.kitchen.recipes.find((r) => r.id === 'white-bean-bake') !== preSyncSelectedRef
+		);
 		assert.equal(serverState.recipes.find((r) => r.id === 'white-bean-bake')?.saved, true);
 		const postSyncStored = api.kitchen.recipes.find((r) => r.id === 'white-bean-bake')!;
 		assert.notEqual(postSyncStored, preSyncSelectedRef);
 		assert.equal(api.selected, postSyncStored);
 
 		// Bookmark toggle and rating on synced detail persist in kitchen, editor draft, and SQLite/server state.
+		const etagBeforeRefreshSync = etagCounter;
 		api.saveRecipe(preSyncSelectedRef);
 		assert.equal(api.selected?.saved, false);
 		assert.equal(api.kitchen.recipes.find((r) => r.id === 'white-bean-bake')?.saved, false);
@@ -1857,7 +1873,11 @@ test('derived selected tracks synced state across bookmark toggles, editor opens
 		assert.equal(api.selected?.nutrition.protein, 34);
 		assert.equal(api.selected?.nutritionStale, false);
 
-		await new Promise((resolve) => setTimeout(resolve, 550));
+		await waitForSync(
+			() =>
+				etagCounter > etagBeforeRefreshSync &&
+				serverState.recipes.find((r) => r.id === 'white-bean-bake')?.nutritionStale === false
+		);
 		const syncedRecipe = serverState.recipes.find((r) => r.id === 'white-bean-bake');
 		assert.ok(syncedRecipe);
 		assert.equal(syncedRecipe.saved, false);
@@ -2168,7 +2188,11 @@ test('meal completion and Basil cook mode preserve existing selection invariants
 		assert.equal(api.toastMessage, 'Marked cooked. How did you like Herb Rigatoni?');
 
 		const preSyncSelected = api.selected!;
-		await new Promise((resolve) => setTimeout(resolve, 550));
+		await waitForSync(
+			() =>
+				etagCounter >= 2 &&
+				api.kitchen.recipes.find((r) => r.id === 'pasta-night') !== preSyncSelected
+		);
 		const postSyncStored = api.kitchen.recipes.find((r) => r.id === 'pasta-night')!;
 		assert.notEqual(postSyncStored, preSyncSelected);
 		assert.equal(api.selected, postSyncStored);
