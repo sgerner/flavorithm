@@ -336,6 +336,8 @@
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
 	let toastVersion = 0;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -1144,25 +1146,130 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideToast(active);
+	}
+	function rememberToastReturnFocus(candidate: unknown) {
+		if (!candidate || typeof candidate !== 'object') return;
+		if (typeof document !== 'undefined') {
+			if (candidate === document.body || candidate === document.documentElement) return;
+		}
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		const shouldRestoreFocus =
+			Boolean(toast) &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					typeof document !== 'undefined' &&
+					(active === document.body || active === document.documentElement)));
+		const returnTarget = toastReturnFocus;
+		toast = '';
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		toastReturnFocus = null;
+		toastVersion++;
+		if (!activeToastNode && typeof document !== 'undefined') {
+			document.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
+	}
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			if (activeToastNode !== node || typeof document === 'undefined') return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const computedBottom =
+				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+					? Number.parseFloat(window.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			document.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const observer =
+			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					if (typeof document !== 'undefined') {
+						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+					}
+				}
+			}
+		};
+	}
 	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
+		if (typeof document !== 'undefined') {
+			rememberToastReturnFocus(document.activeElement);
+		}
 		toast = message;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
 			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
+					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+					dismissToast();
 					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
+					if (!toast && canRestoreFocus(restoreTarget)) {
+						restoreTarget.focus({ preventScroll: true });
+					}
 				}
 			: null;
 		const version = ++toastVersion;
 		setTimeout(
 			() => {
 				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
+					dismissToast();
 				}
 			},
 			undo ? 10000 : 4200
@@ -4240,8 +4347,16 @@
 		formSubmitted = false;
 		error = '';
 	}
+	function handleWindowFocusIn(e: FocusEvent) {
+		if (toast) rememberToastReturnFocus(e.target);
+	}
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || e.defaultPrevented) return;
+		if (toast && isFocusInToast(e.target)) {
+			e.preventDefault?.();
+			dismissToast(true);
+			return;
+		}
 		if (modal) {
 			e.preventDefault?.();
 			closeDialog();
@@ -4254,7 +4369,8 @@
 			closeRecipeDetail();
 		} else if (butlerOpen) {
 			e.preventDefault?.();
-			void butlerChat?.close();
+			if (butlerChat?.close) void butlerChat.close();
+			else butlerOpen = false;
 		} else if (mobileNav) {
 			e.preventDefault?.();
 			mobileNav = false;
@@ -4267,6 +4383,9 @@
 		} else if (pantryDraft) {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (toast) {
+			e.preventDefault?.();
+			dismissToast(false, true);
 		}
 	}
 	function openImport(text?: string) {
@@ -4864,7 +4983,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <input
 	class="visually-hidden"
 	tabindex="-1"
@@ -5915,16 +6034,15 @@
 <div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
-{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+{#if toast}<div
+		class="toast"
+		use:trackToastClearance={toast}
+		transition:revealMotion|global={{ y: 25, duration: 250 }}
+	>
 		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
 				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
+			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
+			><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
