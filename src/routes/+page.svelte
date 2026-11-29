@@ -7765,15 +7765,23 @@
 		justify-content: space-between;
 		flex-wrap: wrap;
 		gap: 10px;
+		min-width: 0;
 		margin: 12px 0;
 		padding: 10px 12px;
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.staged-scan > span,
+	.staged-scan b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.staged-scan-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 8px;
+		min-width: 0;
 	}
 </style>
