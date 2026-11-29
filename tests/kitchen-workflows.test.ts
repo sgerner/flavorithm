@@ -2537,13 +2537,15 @@ function createShoppingPageHarness() {
 			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 		).outputText;
 		const childExports: Record<string, unknown> = {};
-		runInNewContext(childJs, {
+		const childSandbox: Record<string, unknown> = {
 			exports: childExports,
 			require: (id: string) => {
 				if (id in modMap) return modMap[id];
 				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
 			}
-		});
+		};
+		childSandbox.globalThis = childSandbox;
+		runInNewContext(childJs, childSandbox);
 		return childExports;
 	};
 	const ssrModMap: Record<string, unknown> = {
