@@ -321,12 +321,15 @@ const TEST_USER: User = {
 
 function createConnectionHarness(options?: {
 	initialNow?: number;
+	authMode?: 'local' | 'proxy' | 'oidc';
+	blockPopups?: boolean;
 	fetch?: (req: RecordedRequest) => Promise<Response> | Response;
 }) {
 	const pollEnv = createPollEnvironment(options?.initialNow ?? 10_000);
 	const requests: RecordedRequest[] = [];
 	const popups: MockPopup[] = [];
 	const assignedUrls: string[] = [];
+	let reloads = 0;
 
 	const CustomDate = new Proxy(Date, {
 		construct(target, args) {
@@ -471,10 +474,13 @@ function createConnectionHarness(options?: {
 		window: {
 			location: {
 				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
+				reload: () => {
+					reloads++;
+				}
 			},
 			scrollTo: () => {},
 			open: (url: string, name: string, features: string) => {
+				if (options?.blockPopups) return null;
 				const popup: MockPopup = {
 					url,
 					name,
@@ -509,7 +515,13 @@ function createConnectionHarness(options?: {
 	};
 	runInNewContext(clientScriptJs, sandbox);
 	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		exports.default(null, {
+			data: {
+				authMode: options?.authMode ?? 'local',
+				loginUrl: null,
+				logoutUrl: null
+			}
+		});
 	});
 
 	return {
@@ -518,6 +530,9 @@ function createConnectionHarness(options?: {
 		requests,
 		popups,
 		assignedUrls,
+		get reloads() {
+			return reloads;
+		},
 		setFetchHandler(next: (req: RecordedRequest) => Promise<Response> | Response) {
 			handler = next;
 		},
@@ -1096,4 +1111,223 @@ test('superseding attempts and identity changes isolate local popups and guard s
 		false,
 		'must not cancel previous user loginId under a different signed-in user'
 	);
+});
+
+test('managed-auth session vs provider errors and blocked-popup OAuth preserve #101 invariants', async (t) => {
+	let accounts: ChatGPTAccountFixture[] = [];
+	let pollStatus: 'ok' | 'reauth_409' | 'host_503' | 'session_401' = 'ok';
+
+	const blockedHarness = createConnectionHarness({
+		authMode: 'proxy',
+		blockPopups: true,
+		fetch: async (req) => {
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'start') {
+				return jsonResponse({
+					kind: 'oauth',
+					authorizationUrl: 'https://auth.openai.com/oauth/authorize?blocked=1',
+					expiresAt: blockedHarness.pollEnv.now() + CHATGPT_OAUTH_TTL_MS
+				});
+			}
+			if (req.url === '/api/connections/chatgpt' && req.method === 'GET') {
+				if (pollStatus === 'reauth_409') {
+					return jsonResponse(
+						{ error: 'Reconnect your ChatGPT account.', code: 'chatgpt_reauth_required' },
+						409
+					);
+				}
+				if (pollStatus === 'host_503') {
+					return jsonResponse(
+						{ error: 'Host AI is temporarily unavailable.', code: 'host_ai_unavailable' },
+						503
+					);
+				}
+				if (pollStatus === 'session_401') {
+					return jsonResponse({ error: 'Authentication required', code: 'session_expired' }, 401);
+				}
+				return jsonResponse({ configured: true, mode: 'oauth', accounts });
+			}
+			if (req.url === '/api/models') return jsonResponse({ providers: [] });
+			if (req.url.startsWith('/api/models?connection=chatgpt')) {
+				return jsonResponse({
+					providers: [{ models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }] }]
+				});
+			}
+			return jsonResponse({ ok: true });
+		}
+	});
+	t.after(() => blockedHarness.dispose());
+
+	blockedHarness.api.user = TEST_USER;
+	blockedHarness.api.modal = 'settings';
+	blockedHarness.api.importSession.url = 'https://recipes.example/focaccia';
+	blockedHarness.api.chatGPT = { configured: true, mode: 'oauth', accounts: [] };
+
+	// 1. Blocked popup keeps chatGPTAuthorizationUrl visible without navigating or clearing drafts
+	await blockedHarness.api.connectChatGPT();
+	assert.equal(blockedHarness.popups.length, 0);
+	assert.equal(blockedHarness.api.connectionPopup, null);
+	assert.equal(
+		blockedHarness.api.chatGPTAuthorizationUrl,
+		'https://auth.openai.com/oauth/authorize?blocked=1'
+	);
+	assert.deepEqual(blockedHarness.assignedUrls, []);
+	assert.equal(blockedHarness.reloads, 0);
+	assert.equal(blockedHarness.api.importSession.url, 'https://recipes.example/focaccia');
+
+	accounts = [
+		{ id: 'acct-blocked', label: 'Ada', planEnabled: true, connected: true, updatedAt: 42 }
+	];
+	await blockedHarness.pollEnv.tickAll();
+	assert.equal(blockedHarness.api.connectionActive, false);
+	assert.equal(blockedHarness.api.connectionBusy, false);
+	assert.equal(blockedHarness.api.chatGPTAuthorizationUrl, '');
+	assert.equal(blockedHarness.api.kitchen.preferences.chatgptAccountId, 'acct-blocked');
+	assert.equal(blockedHarness.api.importSession.url, 'https://recipes.example/focaccia');
+	assert.equal(blockedHarness.reloads, 0);
+
+	// 2. Provider 409 / 503 errors under managedAuth preserve user and drafts with zero session reloads
+	for (const nextStatus of ['reauth_409', 'host_503'] as const) {
+		pollStatus = nextStatus;
+		await blockedHarness.api.connectChatGPT('acct-blocked');
+		await blockedHarness.pollEnv.tickAll();
+		assert.equal(blockedHarness.api.user?.id, TEST_USER.id);
+		assert.equal(blockedHarness.api.importSession.url, 'https://recipes.example/focaccia');
+		assert.equal(blockedHarness.reloads, 0);
+		assert.equal(blockedHarness.api.connectionPoll?.active, false);
+	}
+
+	// 3. True 401 session_expired under managedAuth clears identity, stops poll, closes popup, and reloads once
+	const popupHarness = createConnectionHarness({
+		authMode: 'proxy',
+		fetch: async (req) => {
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'start') {
+				return jsonResponse({
+					kind: 'oauth',
+					authorizationUrl: 'https://auth.openai.com/oauth/authorize?session=1',
+					expiresAt: popupHarness.pollEnv.now() + CHATGPT_OAUTH_TTL_MS
+				});
+			}
+			if (req.url === '/api/connections/chatgpt' && req.method === 'GET') {
+				return jsonResponse({ error: 'Authentication required', code: 'session_expired' }, 401);
+			}
+			return jsonResponse({ ok: true });
+		}
+	});
+	t.after(() => popupHarness.dispose());
+
+	popupHarness.api.user = TEST_USER;
+	popupHarness.api.modal = 'settings';
+	popupHarness.api.chatGPT = { configured: true, mode: 'oauth', accounts: [] };
+
+	await popupHarness.api.connectChatGPT();
+	const sessionPopup = popupHarness.popups[0]!;
+	await popupHarness.pollEnv.tickAll();
+	assert.equal(popupHarness.api.user, null);
+	assert.equal(popupHarness.reloads, 1);
+	assert.equal(sessionPopup.closeCalls, 1);
+	assert.equal(popupHarness.api.connectionPopup, null);
+	assert.equal(popupHarness.api.connectionPoll, undefined);
+	assert.equal(popupHarness.pollEnv.intervals.size, 0);
+	assert.equal(popupHarness.pollEnv.listeners.size, 0);
+});
+
+test('connectChatGPT preserves #104 hidden-tab pause, visibility-return check, post-expiry completion, and modal-exit cleanup', async (t) => {
+	let devicePolls = 0;
+	let deviceConnected = false;
+
+	const harness = createConnectionHarness({
+		initialNow: 20_000,
+		fetch: async (req) => {
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'start') {
+				if (harness.api.chatGPT.mode === 'device') {
+					return jsonResponse({
+						kind: 'device',
+						loginId: 'dev-vis',
+						userCode: 'VISI-0104',
+						verificationUrl: 'https://auth.openai.com/codex/device',
+						expiresAt: harness.pollEnv.now() + 30_000,
+						interval: 5
+					});
+				}
+				return jsonResponse({
+					kind: 'oauth',
+					authorizationUrl: 'https://auth.openai.com/oauth/authorize?vis=1',
+					expiresAt: harness.pollEnv.now() + CHATGPT_OAUTH_TTL_MS
+				});
+			}
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'poll') {
+				devicePolls++;
+				return jsonResponse(
+					deviceConnected ? { connected: true, accountId: 'acct-vis' } : { connected: false }
+				);
+			}
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'cancel') {
+				return jsonResponse({ cancelled: true });
+			}
+			if (req.url === '/api/connections/chatgpt' && req.method === 'GET') {
+				return jsonResponse({
+					configured: true,
+					mode: harness.api.chatGPT.mode,
+					accounts: deviceConnected
+						? [{ id: 'acct-vis', label: 'Ada', planEnabled: true, connected: true, updatedAt: 99 }]
+						: []
+				});
+			}
+			if (req.url === '/api/models') return jsonResponse({ providers: [] });
+			if (req.url.startsWith('/api/models?connection=chatgpt')) {
+				return jsonResponse({
+					providers: [{ models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }] }]
+				});
+			}
+			return jsonResponse({ ok: true });
+		}
+	});
+	t.after(() => harness.dispose());
+
+	harness.api.user = TEST_USER;
+	harness.api.modal = 'settings';
+	harness.api.chatGPT = { configured: true, mode: 'device', accounts: [] };
+
+	// 1. Hidden tab skips background interval ticks; returning after expiresAt runs final check and completes login
+	await harness.api.connectChatGPT();
+	assert.equal(harness.pollEnv.intervals.size, 1);
+	assert.equal(harness.pollEnv.listeners.size, 1);
+
+	harness.pollEnv.setHidden(true);
+	await harness.pollEnv.tickAll();
+	await harness.pollEnv.tickAll();
+	assert.equal(devicePolls, 0, 'no background polls while document.hidden is true');
+
+	deviceConnected = true;
+	harness.pollEnv.advanceTime(45_000); // past 30s expiresAt while user was in the OpenAI tab
+	harness.pollEnv.setHidden(false);
+	await flushAsync(8);
+
+	assert.equal(devicePolls, 1, 'runs immediate check upon returning to tab');
+	assert.equal(harness.api.connectionActive, false);
+	assert.equal(harness.api.connectionBusy, false);
+	assert.equal(harness.api.chatGPTDevice, null);
+	assert.equal(harness.api.error, '');
+	assert.equal(harness.api.kitchen.preferences.chatgptAccountId, 'acct-vis');
+	assert.equal(harness.pollEnv.intervals.size, 0);
+	assert.equal(harness.pollEnv.listeners.size, 0);
+
+	// 2. Transitioning modal out of settings (e.g. to 'delete') closes OAuth popup and clears poll + listener
+	harness.api.chatGPT = { configured: true, mode: 'oauth', accounts: [] };
+	await harness.api.connectChatGPT();
+	const oauthPopup = harness.popups[0]!;
+	assert.equal(harness.pollEnv.intervals.size, 1);
+	assert.equal(harness.pollEnv.listeners.size, 1);
+
+	harness.api.modal = 'delete';
+	svelte.flushSync?.();
+	await flushAsync();
+
+	assert.equal(oauthPopup.closeCalls, 1);
+	assert.equal(harness.api.connectionPopup, null);
+	assert.equal(harness.api.connectionActive, false);
+	assert.equal(harness.api.connectionBusy, false);
+	assert.equal(harness.api.chatGPTAuthorizationUrl, '');
+	assert.equal(harness.pollEnv.intervals.size, 0);
+	assert.equal(harness.pollEnv.listeners.size, 0);
 });
