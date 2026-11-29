@@ -138,7 +138,11 @@ function injectPlannerHook(svelteSource: string): string {
 				getUser: () => (user ? $state.snapshot(user) : null),
 				getState: () => sanitizeKitchenState($state.snapshot(kitchen)),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					pendingSyncEchoJson = serialized;
+					unmodifiedSyncEchoJson = serialized;
+					kitchen = sanitized;
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -161,7 +165,11 @@ function injectPlannerHook(svelteSource: string): string {
 				getUser: () => (user ? $state.snapshot(user) : null),
 				getState: () => sanitizeKitchenState($state.snapshot(kitchen)),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					pendingSyncEchoJson = serialized;
+					unmodifiedSyncEchoJson = serialized;
+					kitchen = sanitized;
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
