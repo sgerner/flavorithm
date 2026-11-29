@@ -464,11 +464,12 @@ export function normalizeAnthropicJsonSchema(
 	}
 
 	if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
-		const normalizedProps: Record<string, unknown> = {};
-		for (const [key, propSchema] of Object.entries(node.properties as Record<string, unknown>)) {
-			normalizedProps[key] = normalizeAnthropicJsonSchema(propSchema, key);
-		}
-		result.properties = normalizedProps;
+		result.properties = Object.fromEntries(
+			Object.entries(node.properties as Record<string, unknown>).map(([key, propSchema]) => [
+				key,
+				normalizeAnthropicJsonSchema(propSchema, key)
+			])
+		);
 	}
 
 	if (Array.isArray(node.items)) {
@@ -492,11 +493,12 @@ export function normalizeAnthropicJsonSchema(
 	for (const defsKey of ['$defs', 'definitions'] as const) {
 		const defs = node[defsKey];
 		if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
-			const normalizedDefs: Record<string, unknown> = {};
-			for (const [key, defSchema] of Object.entries(defs as Record<string, unknown>)) {
-				normalizedDefs[key] = normalizeAnthropicJsonSchema(defSchema);
-			}
-			result[defsKey] = normalizedDefs;
+			result[defsKey] = Object.fromEntries(
+				Object.entries(defs as Record<string, unknown>).map(([key, defSchema]) => [
+					key,
+					normalizeAnthropicJsonSchema(defSchema)
+				])
+			);
 		}
 	}
 
@@ -840,19 +842,18 @@ async function validateProviderAndReasoning(
 	}
 	if (reasoning && Object.keys(reasoning).length) {
 		onBeforeCatalogFetch?.();
-		const catalogFetcher = withRequestSignal(
-			connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher),
-			requestSignal
-		);
-		const catalog =
+		const baseCatalogFetcher = connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher);
+		const catalog = await awaitWithRequestSignal(
 			provider === 'chatgpt'
-				? await resolveChatGPTModelCatalog(
+				? resolveChatGPTModelCatalog(
 						selectedApiKey,
 						requestFetcher,
-						() => getPublicModelCatalog(catalogFetcher).catch(() => null),
+						() => getPublicModelCatalog(baseCatalogFetcher).catch(() => null),
 						selectedModel
 					)
-				: await getPublicModelCatalog(requestFetcher);
+				: getPublicModelCatalog(baseCatalogFetcher),
+			requestSignal
+		);
 		assertRequestActive(requestSignal);
 		const metadata: ConnectionModel['reasoning'] = catalog.providers
 			.find((p) => p.id === (provider === 'chatgpt' ? 'chatgpt' : provider))
@@ -1041,6 +1042,27 @@ function withRequestSignal(fetcher: Fetcher, requestSignal?: AbortSignal): Fetch
 function assertRequestActive(requestSignal?: AbortSignal) {
 	if (requestSignal?.aborted) {
 		throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
+	}
+}
+
+async function awaitWithRequestSignal<T>(
+	pending: Promise<T>,
+	requestSignal?: AbortSignal
+): Promise<T> {
+	if (!requestSignal) return pending;
+	assertRequestActive(requestSignal);
+	let onAbort: (() => void) | undefined;
+	const aborted = new Promise<never>((_, reject) => {
+		onAbort = () =>
+			reject(
+				new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' })
+			);
+		requestSignal.addEventListener('abort', onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([pending, aborted]);
+	} finally {
+		if (onAbort) requestSignal.removeEventListener('abort', onAbort);
 	}
 }
 
@@ -1426,7 +1448,7 @@ function normalizeAnthropicChatResult(value: unknown): unknown {
 		if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) return command;
 		const prefsRecord = prefs as Record<string, unknown>;
 		if (!Array.isArray(prefsRecord.ratings)) return command;
-		const ratingsMap: Record<string, unknown> = {};
+		const ratingsEntries = new Map<string, unknown>();
 		for (const entry of prefsRecord.ratings) {
 			if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
 				return command;
@@ -1435,24 +1457,13 @@ function normalizeAnthropicChatResult(value: unknown): unknown {
 			if (typeof entryRecord.recipeId !== 'string' || !('rating' in entryRecord)) {
 				return command;
 			}
-			const key = entryRecord.recipeId;
-			const rating = entryRecord.rating;
-			if (key === '__proto__') {
-				Object.defineProperty(ratingsMap, key, {
-					value: rating,
-					enumerable: true,
-					configurable: true,
-					writable: true
-				});
-			} else {
-				ratingsMap[key] = rating;
-			}
+			ratingsEntries.set(entryRecord.recipeId, entryRecord.rating);
 		}
 		return {
 			...cmdRecord,
 			preferences: {
 				...prefsRecord,
-				ratings: ratingsMap
+				ratings: Object.fromEntries(ratingsEntries)
 			}
 		};
 	});
@@ -3937,9 +3948,16 @@ type PublicCatalogCacheEntry = {
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
 
+function isSvelteKitServerFetch(fetcher: Fetcher): boolean {
+	if (fetcher.name === 'server_fetch') return true;
+	if (fetcher.name !== '') return false;
+	const source = Function.prototype.toString.call(fetcher);
+	return source.includes('server_fetch(input, init)') && source.includes('.catch(noop)');
+}
+
 function publicCatalogKey(fetcher: Fetcher): Fetcher {
 	const baseFetcher = unwrapBaseFetcher(fetcher);
-	return baseFetcher.name === 'server_fetch' ? globalThis.fetch : baseFetcher;
+	return isSvelteKitServerFetch(baseFetcher) ? globalThis.fetch : baseFetcher;
 }
 
 export async function getSupportedModels(
@@ -3973,13 +3991,14 @@ export async function getSupportedModels(
 
 export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
 	const cache = publicCatalogCache;
-	const key = publicCatalogKey(fetcher);
+	const baseFetcher = unwrapBaseFetcher(fetcher);
+	const key = publicCatalogKey(baseFetcher);
 	const cached = cache.get(key);
 	const now = Date.now();
 	if (cached && now < cached.expiresAt) return cached.pending;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
-	const pending = getSupportedModels(fetcher).catch((error) => {
+	const pending = getSupportedModels(baseFetcher).catch((error) => {
 		if (cache.get(key)?.pending === pending) {
 			cache.delete(key);
 		}

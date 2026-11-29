@@ -2371,13 +2371,89 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
 		return server_fetch;
 	};
+	const makeAnonymousEventFetch = (): typeof fetch => {
+		const noop = () => {};
+		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		return ((input, init) => {
+			const response = server_fetch(input, init);
+			response.catch(noop);
+			return response;
+		}) as typeof fetch;
+	};
 	const requestOneCatalog = await getPublicModelCatalog(makeServerFetch());
-	const requestTwoCatalog = await getPublicModelCatalog(makeServerFetch());
+	const requestTwoCatalog = await getPublicModelCatalog(makeAnonymousEventFetch());
 	const directGlobalCatalog = await getPublicModelCatalog();
 	assert.equal(globalCalls, 1);
 	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+
+	// Aborting one caller during a cold reasoning catalog fetch returns 499 for that caller without poisoning concurrent callers.
+	let sharedCatalogCalls = 0;
+	let resolveSharedCatalog!: (response: Response) => void;
+	const sharedCatalogGate = new Promise<Response>((resolve) => {
+		resolveSharedCatalog = resolve;
+	});
+	const sharedFetcher: typeof fetch = async (input) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			sharedCatalogCalls += 1;
+			return sharedCatalogGate;
+		}
+		return jsonResponse({
+			choices: [{ message: { content: JSON.stringify(nutrition) } }]
+		});
+	};
+	const abortFirst = new AbortController();
+	const firstRun = runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-5',
+			apiKey: 'openai-key',
+			reasoning: { effort: 'high' },
+			recipe: generatedRecipe
+		},
+		sharedFetcher,
+		undefined,
+		undefined,
+		abortFirst.signal
+	);
+	const secondRun = runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-5',
+			apiKey: 'openai-key',
+			reasoning: { effort: 'high' },
+			recipe: generatedRecipe
+		},
+		sharedFetcher
+	);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	abortFirst.abort();
+	await assert.rejects(
+		firstRun,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	resolveSharedCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-5': {
+						name: 'GPT-5',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+	assert.deepEqual(await secondRun, nutrition);
+	assert.equal(sharedCatalogCalls, 1);
 });
 
 test('Anthropic structured output schemas emit zero unsupported keywords across all AI actions and URL recipe import while enforcing strict post-response bounds', async () => {
