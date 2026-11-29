@@ -7,10 +7,12 @@ import {
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
+	isFoldedJournalRef,
 	isKitchenState,
 	isKitchenStateShape,
 	isRecordFoldedInto,
 	jsonEqual,
+	matchesFoldedRef,
 	MAX_PENDING_JOURNAL_ENTRIES,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
@@ -59,6 +61,13 @@ type ConfirmedKitchen = {
 	rawState?: AppState;
 	etag: string;
 	updatedAt: number;
+	acknowledged?: FoldedJournalRef[];
+};
+type QueuedSyncPass = {
+	prefer?: 'local' | 'remote';
+	expectedEtag?: string | null;
+	promise: Promise<void>;
+	resolve: () => void;
 };
 type Identity = { userId: string; householdId: string };
 type MemoryRecord = { record: PendingJournalRecord; durable: boolean };
@@ -94,6 +103,7 @@ type ActiveContext = {
 	pendingDurable: boolean;
 	blockedByStorage: boolean;
 	syncing: boolean;
+	queuedSync: QueuedSyncPass | null;
 	initializedOnline: boolean;
 	conflicts: SyncConflict[];
 	storageAlert: string;
@@ -175,13 +185,17 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 		}
 		const rawState = clone(value.state);
 		const normalizedState = isKitchenState(rawState) ? rawState : sanitizeKitchenState(rawState);
+		const acknowledged = Array.isArray(value.acknowledged)
+			? value.acknowledged.filter(isFoldedJournalRef)
+			: undefined;
 		return {
 			userId: value.userId,
 			householdId: value.householdId,
 			state: normalizedState,
 			...(rawState !== normalizedState ? { rawState } : {}),
 			etag: value.etag,
-			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
+			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
+			...(acknowledged?.length ? { acknowledged } : {})
 		};
 	} catch {
 		return null;
@@ -399,12 +413,44 @@ export function createKitchenSync(options: {
 		};
 	}
 
+	function buildAcknowledgedRefs(records: PendingJournalRecord[]): FoldedJournalRef[] | undefined {
+		const refs: FoldedJournalRef[] = [];
+		const maxRefs = MAX_PENDING_JOURNAL_ENTRIES * 2;
+		const addRef = (ref: FoldedJournalRef) => {
+			const exists = refs.some((item) =>
+				item.writeId || ref.writeId
+					? item.writerId === ref.writerId && item.writeId === ref.writeId
+					: item.writerId === ref.writerId &&
+						item.updatedAt === ref.updatedAt &&
+						item.createdAt === ref.createdAt
+			);
+			if (!exists && refs.length < maxRefs) {
+				refs.push(ref);
+			}
+		};
+		for (const record of records) {
+			addRef({
+				writerId: record.writerId,
+				...(record.pending.writeId ? { writeId: record.pending.writeId } : {}),
+				updatedAt: record.pending.updatedAt,
+				...(record.pending.createdAt !== undefined ? { createdAt: record.pending.createdAt } : {})
+			});
+			for (const inherited of record.pending.foldedFrom ?? []) {
+				addRef(inherited);
+			}
+		}
+		return refs.length ? refs : undefined;
+	}
+
 	function isAcknowledgedByStoredBaseline(
 		ownDurable: OwnDurableTracker,
 		storedConfirmed: ConfirmedKitchen | null
 	): boolean {
 		if (!storedConfirmed) return false;
 		if (storedConfirmed.etag !== ownDurable.baselineEtag) return true;
+		if (storedConfirmed.acknowledged?.some((ref) => matchesFoldedRef(ownDurable.record, ref))) {
+			return true;
+		}
 		if (
 			storedConfirmed.updatedAt > ownDurable.baselineUpdatedAt &&
 			causallyIncludesDelta(
@@ -637,19 +683,28 @@ export function createKitchenSync(options: {
 		return { state: localState, conflicts: merged.conflicts };
 	}
 
-	function saveBaseline(context: ActiveContext, state: AppState, etag: string): void {
+	function saveBaseline(
+		context: ActiveContext,
+		state: AppState,
+		etag: string,
+		acknowledgedRecords?: PendingJournalRecord[]
+	): void {
 		const rawState = clone(state);
 		const normalizedState =
 			isKitchenState(rawState) || !isKitchenStateShape(rawState)
 				? rawState
 				: sanitizeKitchenState(rawState);
+		const acknowledged = acknowledgedRecords
+			? buildAcknowledgedRefs(acknowledgedRecords)
+			: undefined;
 		const baseline: ConfirmedKitchen = {
 			userId: context.identity.userId,
 			householdId: context.identity.householdId,
 			state: normalizedState,
 			...(rawState !== normalizedState ? { rawState } : {}),
 			etag,
-			updatedAt: nowOf()
+			updatedAt: nowOf(),
+			...(acknowledged ? { acknowledged } : {})
 		};
 		context.baseline = baseline;
 		if (rawState !== normalizedState) context.legacyReference = rawState;
@@ -663,7 +718,8 @@ export function createKitchenSync(options: {
 					householdId: baseline.householdId,
 					state: baseline.state,
 					etag: baseline.etag,
-					updatedAt: baseline.updatedAt
+					updatedAt: baseline.updatedAt,
+					...(baseline.acknowledged ? { acknowledged: baseline.acknowledged } : {})
 				})
 			);
 			unpersistedBaselines.delete(context.key);
@@ -676,6 +732,8 @@ export function createKitchenSync(options: {
 	function activate(user: User): ActiveContext | null {
 		const identity = { userId: user.id, householdId: user.householdId };
 		if (!isSameIdentity(options.getUser(), identity)) return null;
+		const previousQueued = active?.queuedSync;
+		if (active) active.queuedSync = null;
 		acquireOrRefreshLease();
 		generation += 1;
 		const key = identityKey(identity);
@@ -695,6 +753,7 @@ export function createKitchenSync(options: {
 			pendingDurable: false,
 			blockedByStorage: false,
 			syncing: false,
+			queuedSync: null,
 			initializedOnline: false,
 			conflicts: [],
 			storageAlert: '',
@@ -706,6 +765,7 @@ export function createKitchenSync(options: {
 			error: ''
 		};
 		active = context;
+		previousQueued?.resolve();
 		return context;
 	}
 
@@ -1549,10 +1609,29 @@ export function createKitchenSync(options: {
 	async function runSync(
 		prefer?: 'local' | 'remote',
 		expectedEtag?: string | null,
-		continuationDepth = 0
+		continuationDepth = 0,
+		isQueuedFollowUp = false
 	): Promise<void> {
 		const context = active;
-		if (!context || !isActive(context) || context.syncing) return;
+		if (!context || !isActive(context)) return;
+		if (context.syncing) {
+			if (!context.queuedSync) {
+				let resolveQueued!: () => void;
+				const promise = new Promise<void>((resolve) => {
+					resolveQueued = resolve;
+				});
+				context.queuedSync = {
+					prefer,
+					expectedEtag,
+					promise,
+					resolve: resolveQueued
+				};
+			} else if (prefer !== undefined) {
+				context.queuedSync.prefer = prefer;
+				context.queuedSync.expectedEtag = expectedEtag;
+			}
+			return context.queuedSync.promise;
+		}
 		acquireOrRefreshLease();
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
@@ -1563,6 +1642,8 @@ export function createKitchenSync(options: {
 				: '');
 		if (loaded.error) context.storageAlert ||= loaded.error;
 		if (!loaded.records.length) {
+			const preservedPostSaveError =
+				isQueuedFollowUp && context.confirmed && context.error ? context.error : '';
 			context.pending = null;
 			context.pendingDurable = false;
 			context.blockedByStorage = !!loaded.error;
@@ -1570,7 +1651,9 @@ export function createKitchenSync(options: {
 			context.reviewedEtag = null;
 			context.reviewedState = null;
 			context.error =
-				loaded.error || context.storageAlert || (!context.confirmed ? context.loadError : '');
+				loaded.error ||
+				context.storageAlert ||
+				(!context.confirmed ? context.loadError : preservedPostSaveError);
 			emitStatus(context);
 			return;
 		}
@@ -1633,13 +1716,25 @@ export function createKitchenSync(options: {
 					}
 				}
 			};
+			const unfoldedCaptured = filterUnfoldedJournalRecords(captured);
+			const activeCaptured = unfoldedCaptured.length ? unfoldedCaptured : captured;
+			const canUseConfirmedBaseline =
+				context.baseline !== null &&
+				!activeCaptured.some(
+					(record) =>
+						typeof record.pending.etag === 'string' &&
+						record.pending.etag.trim().length > 0 &&
+						record.pending.etag !== context.baseline!.etag &&
+						record.pending.updatedAt > context.baseline!.updatedAt
+				);
 			const result = await syncPendingKitchenJournal(captured, guarded, prefer, pinnedEtag, {
-				baseline: context.baseline
-					? {
-							state: clone(context.baseline.state),
-							etag: context.baseline.etag
-						}
-					: null,
+				baseline:
+					canUseConfirmedBaseline && context.baseline
+						? {
+								state: clone(context.baseline.state),
+								etag: context.baseline.etag
+							}
+						: null,
 				reviewedState:
 					prefer && pinnedEtag && pinnedEtag === context.reviewedEtag && context.reviewedState
 						? clone(context.reviewedState)
@@ -1648,17 +1743,42 @@ export function createKitchenSync(options: {
 			if (!isActive(context)) return;
 			if (!result.saved) {
 				shouldContinue = false;
-				context.conflicts = clone(result.conflicts);
-				context.reviewedEtag = result.conflicts.length ? result.etag : null;
+				const current = loadJournal(context);
+				const activeRecords = current.records.length ? current.records : captured;
+				const recomputed =
+					result.remoteState && current.records.length
+						? mergePendingKitchenJournal(current.records, result.remoteState)
+						: { state: result.state, conflicts: result.conflicts };
+				const pendingLocal =
+					recomputed.conflicts.length && result.remoteState && current.records.length
+						? mergePendingKitchenJournal(current.records, result.remoteState, 'local').state
+						: recomputed.state;
+				if (current.error) context.storageAlert ||= current.error;
+				context.pendingDurable = current.records.length ? current.durable : false;
+				context.blockedByStorage = current.records.length ? current.blocked : !!current.error;
+				context.conflicts = clone(recomputed.conflicts);
+				context.reviewedEtag = recomputed.conflicts.length ? result.etag : null;
 				context.reviewedState =
-					result.conflicts.length && result.remoteState ? clone(result.remoteState) : null;
-				context.pending = aggregatePending(context, captured, result.state);
+					recomputed.conflicts.length && result.remoteState ? clone(result.remoteState) : null;
+				context.pending = current.records.length
+					? aggregatePending(context, activeRecords, pendingLocal)
+					: null;
 				if (result.staleEtag) {
-					context.error = result.conflicts.length
+					context.error = recomputed.conflicts.length
 						? 'Your household updated while you were reviewing changes. Review the latest conflicts and choose again.'
 						: 'Your household updated before your choice could be applied. Retry sync to save your changes.';
-				} else {
+				} else if (recomputed.conflicts.length) {
 					context.error = 'Resolve the kitchen conflicts before syncing these changes.';
+				} else if (current.records.length) {
+					context.error = current.error || context.storageAlert;
+					if (continuationDepth < MAX_SYNC_CONTINUATIONS) {
+						shouldContinue = true;
+					} else {
+						context.error ||= 'Kitchen changes are updating rapidly. Retry sync to finish saving.';
+					}
+				} else {
+					context.error =
+						current.error || context.storageAlert || (!context.confirmed ? context.loadError : '');
 				}
 				return;
 			}
@@ -1678,7 +1798,7 @@ export function createKitchenSync(options: {
 			//    cannot silently revert to an older pre-save baseline.
 			let baselineSaveError = '';
 			try {
-				saveBaseline(context, result.state, result.etag);
+				saveBaseline(context, result.state, result.etag, captured);
 			} catch {
 				baselineSaveError =
 					'The server saved these changes, but the confirmed state could not be saved on this device.';
@@ -1690,7 +1810,7 @@ export function createKitchenSync(options: {
 			);
 			if (baselineSaveError) {
 				try {
-					saveBaseline(context, result.state, result.etag);
+					saveBaseline(context, result.state, result.etag, captured);
 					baselineSaveError = '';
 				} catch {
 					try {
@@ -1751,28 +1871,54 @@ export function createKitchenSync(options: {
 				context.error = error instanceof Error ? error.message : 'Could not sync offline changes.';
 			}
 		} finally {
-			if (isActive(context)) {
+			const queued = context.queuedSync;
+			context.queuedSync = null;
+			if (!isActive(context)) {
+				queued?.resolve();
+			} else {
 				if (saved) {
 					context.reviewedEtag = context.conflicts.length ? savedEtag : null;
 					context.reviewedState = context.conflicts.length && savedState ? clone(savedState) : null;
 				}
 				context.syncing = false;
 				emitStatus(context);
-				if (shouldContinue && context.pending && !context.conflicts.length) {
-					void runSync(undefined, undefined, continuationDepth + 1);
+				if (queued) {
+					const nextDepth =
+						queued.prefer !== undefined || (!saved && !shouldContinue) ? 0 : continuationDepth + 1;
+					if (
+						queued.prefer === undefined &&
+						(saved || shouldContinue) &&
+						nextDepth > MAX_SYNC_CONTINUATIONS
+					) {
+						if (context.pending && !context.conflicts.length) {
+							context.error ||=
+								'Kitchen changes are updating rapidly. Retry sync to finish saving.';
+							emitStatus(context);
+						}
+						queued.resolve();
+					} else {
+						void runSync(queued.prefer, queued.expectedEtag, nextDepth, true).finally(() => {
+							queued.resolve();
+						});
+					}
+				} else if (shouldContinue && context.pending && !context.conflicts.length) {
+					void runSync(undefined, undefined, continuationDepth + 1, false);
 				}
 			}
 		}
 	}
 
 	function sync(prefer?: 'local' | 'remote', expectedEtag?: string | null): Promise<void> {
-		return runSync(prefer, expectedEtag, 0);
+		return runSync(prefer, expectedEtag, 0, false);
 	}
 
 	function clearContext(): void {
+		const previousQueued = active?.queuedSync;
+		if (active) active.queuedSync = null;
 		generation += 1;
 		active = null;
 		releaseLease();
+		previousQueued?.resolve();
 		options.onStatus({
 			ready: false,
 			pending: false,

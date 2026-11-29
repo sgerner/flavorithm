@@ -179,7 +179,7 @@ export function readQuarantinedJournal(
 	return entries;
 }
 
-function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
+export function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
 	const ref = value as Partial<FoldedJournalRef>;
 	return (
@@ -806,7 +806,7 @@ function assertSameSyncIdentity(
 	}
 }
 
-function matchesFoldedRef(record: PendingJournalRecord, ref: FoldedJournalRef): boolean {
+export function matchesFoldedRef(record: PendingJournalRecord, ref: FoldedJournalRef): boolean {
 	if (record.writerId !== ref.writerId) return false;
 	if (ref.writeId !== undefined || record.pending.writeId !== undefined) {
 		return Boolean(ref.writeId && record.pending.writeId && ref.writeId === record.pending.writeId);

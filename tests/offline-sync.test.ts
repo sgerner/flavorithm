@@ -1629,7 +1629,7 @@ test('syncPendingKitchenJournal verifies identity around optimistic PUT', async 
 	);
 });
 
-test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 11 SQLite statements, and 1 server safeParse pass', async () => {
+test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 4 SQLite statements, and 1 server safeParse pass', async () => {
 	process.env.FLAVORITHM_DB_PATH ??= ':memory:';
 	const { DatabaseSync } = await import('node:sqlite');
 	const { appStateSchema } = await import('../src/lib/state-schema.ts');
@@ -1699,74 +1699,313 @@ test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 11 SQLi
 		return originalSafeParse(value);
 	}) as typeof appStateSchema.safeParse;
 
-	try {
-		const synced = await syncPendingKitchenJournal(
-			[record],
-			{
-				identity: { userId: user.id, householdId: user.householdId },
-				get: async () => {
-					getCalls += 1;
-					inServerRoute = true;
-					try {
-						const sessionUser = backend.getUserFromSession(sessionToken);
-						const res = await route.GET({ locals: { user: sessionUser } } as never);
-						const body = await res.json();
-						return {
-							state: body.state,
-							etag: res.headers.get('etag') || '',
-							userId: body.userId,
-							householdId: body.householdId
-						};
-					} finally {
-						inServerRoute = false;
-					}
-				},
-				put: async (state, etag) => {
-					putCalls += 1;
-					inServerRoute = true;
-					try {
-						const sessionUser = backend.getUserFromSession(sessionToken);
-						const res = await route.PUT({
-							locals: { user: sessionUser },
-							request: new Request('https://flavorithm.example/api/state', {
-								method: 'PUT',
-								headers: {
-									origin: 'https://flavorithm.example',
-									'content-type': 'application/json',
-									'if-match': etag
-								},
-								body: JSON.stringify({
-									state,
-									expectedUserId: user.id,
-									expectedHouseholdId: user.householdId
-								})
-							})
-						} as never);
-						const body = await res.json();
-						if (!res.ok) {
-							throw Object.assign(new Error(body.error || 'Save failed'), { status: res.status });
-						}
-						return { state: body.state, etag: res.headers.get('etag') || '' };
-					} finally {
-						inServerRoute = false;
-					}
+	const transport = {
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => {
+			getCalls += 1;
+			inServerRoute = true;
+			try {
+				const sessionUser = backend.getUserFromSession(sessionToken);
+				const res = await route.GET({ locals: { user: sessionUser } } as never);
+				const body = await res.json();
+				return {
+					state: body.state,
+					etag: res.headers.get('etag') || '',
+					userId: body.userId,
+					householdId: body.householdId
+				};
+			} finally {
+				inServerRoute = false;
+			}
+		},
+		put: async (state: AppState, etag: string) => {
+			putCalls += 1;
+			inServerRoute = true;
+			try {
+				const sessionUser = backend.getUserFromSession(sessionToken);
+				const res = await route.PUT({
+					locals: { user: sessionUser },
+					request: new Request('https://flavorithm.example/api/state', {
+						method: 'PUT',
+						headers: {
+							origin: 'https://flavorithm.example',
+							'content-type': 'application/json',
+							'if-match': etag
+						},
+						body: JSON.stringify({
+							state,
+							expectedUserId: user.id,
+							expectedHouseholdId: user.householdId
+						})
+					})
+				} as never);
+				const body = await res.json();
+				if (!res.ok) {
+					throw Object.assign(new Error(body.error || 'Save failed'), { status: res.status });
 				}
-			},
-			undefined,
-			undefined,
-			{ baseline: { state: initialPayload.state, etag: initialEtag } }
-		);
+				return { state: body.state, etag: res.headers.get('etag') || '' };
+			} finally {
+				inServerRoute = false;
+			}
+		}
+	};
+
+	try {
+		const synced = await syncPendingKitchenJournal([record], transport, undefined, undefined, {
+			baseline: { state: initialPayload.state, etag: initialEtag }
+		});
 
 		assert.equal(synced.saved, true);
 		assert.equal(getCalls, 0);
 		assert.equal(putCalls, 1);
-		assert.equal(sqliteStatements, 11);
+		assert.equal(sqliteStatements, 4);
 		assert.equal(serverSafeParses, 1);
 		assert.equal(synced.state.shopping[0]?.id, 'milk-1');
+
+		// Compare against a non-optimistic save without a confirmed baseline (1 GET + 1 PUT = 9 SQLite statements, 2 safeParse passes).
+		sqliteStatements = 0;
+		serverSafeParses = 0;
+		getCalls = 0;
+		putCalls = 0;
+		const secondEdited = structuredClone(synced.state);
+		secondEdited.shopping.push({
+			id: 'bread-1',
+			name: 'sourdough',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false
+		});
+		const nonOptimisticRecord: PendingJournalRecord = {
+			writerId: 'tab-perf',
+			pending: {
+				userId: user.id,
+				householdId: user.householdId,
+				base: synced.state,
+				local: secondEdited,
+				etag: synced.etag,
+				updatedAt: Date.now(),
+				writerId: 'tab-perf'
+			},
+			keys: []
+		};
+		const nonOptimistic = await syncPendingKitchenJournal([nonOptimisticRecord], transport);
+		assert.equal(nonOptimistic.saved, true);
+		assert.equal(getCalls, 1);
+		assert.equal(putCalls, 1);
+		assert.equal(sqliteStatements, 9);
+		assert.equal(serverSafeParses, 2);
 	} finally {
 		DatabaseSync.prototype.prepare = originalPrepare;
 		appStateSchema.safeParse = originalSafeParse;
 	}
+});
+
+test('optimistic /api/state saves honor #158 per-user preference vs shared household ETag versions and idempotent remote resolution', async () => {
+	process.env.FLAVORITHM_DB_PATH ??= ':memory:';
+	const backend = await import('../src/lib/server/db.ts');
+	const route = await import('../src/routes/api/state/+server.ts');
+
+	const aliceReg = await backend.registerUser(
+		'Alice Optimistic',
+		`alice-opt-${Date.now()}@example.test`,
+		'a sufficiently long password'
+	);
+	const bobReg = await backend.registerUser(
+		'Bob Optimistic',
+		`bob-opt-${Date.now()}@example.test`,
+		'a sufficiently long password'
+	);
+	const invite = backend.createHouseholdInvite(aliceReg.user);
+	const bob = backend.joinHousehold(bobReg.user, invite.inviteCode);
+	const alice = aliceReg.user;
+
+	const makeTransport = (
+		member: typeof bob,
+		token: string,
+		counters: { gets: number; puts: number }
+	) => ({
+		identity: { userId: member.id, householdId: member.householdId },
+		get: async () => {
+			counters.gets += 1;
+			const sessionUser = backend.getUserFromSession(token);
+			const res = await route.GET({ locals: { user: sessionUser } } as never);
+			const body = (await res.json()) as {
+				state: AppState;
+				userId: string;
+				householdId: string;
+			};
+			return {
+				state: body.state,
+				etag: res.headers.get('etag') || '',
+				userId: body.userId,
+				householdId: body.householdId
+			};
+		},
+		put: async (state: AppState, etag: string) => {
+			counters.puts += 1;
+			const sessionUser = backend.getUserFromSession(token);
+			const res = await route.PUT({
+				locals: { user: sessionUser },
+				request: new Request('https://flavorithm.example/api/state', {
+					method: 'PUT',
+					headers: {
+						origin: 'https://flavorithm.example',
+						'content-type': 'application/json',
+						'if-match': etag
+					},
+					body: JSON.stringify({
+						state,
+						expectedUserId: member.id,
+						expectedHouseholdId: member.householdId
+					})
+				})
+			} as never);
+			const body = (await res.json()) as { state: AppState; error?: string };
+			if (!res.ok) {
+				throw Object.assign(new Error(body.error || 'Save failed'), { status: res.status });
+			}
+			return { state: body.state, etag: res.headers.get('etag') || '' };
+		}
+	});
+
+	const aliceCounters = { gets: 0, puts: 0 };
+	const bobCounters = { gets: 0, puts: 0 };
+	const aliceTransport = makeTransport(alice, aliceReg.token, aliceCounters);
+	const bobTransport = makeTransport(bob, bobReg.token, bobCounters);
+
+	const aliceInitial = await aliceTransport.get();
+	const bobInitial = await bobTransport.get();
+	aliceCounters.gets = 0;
+	bobCounters.gets = 0;
+
+	// 1. Alice saves personal preferences only -> increments Alice's user_preferences.version, leaving Bob's ETag valid.
+	const alicePrefEdit = structuredClone(aliceInitial.state);
+	alicePrefEdit.preferences.dark = true;
+	alicePrefEdit.preferences.diet = 'Pescatarian';
+	const aliceSaved = await aliceTransport.put(alicePrefEdit, aliceInitial.etag);
+	assert.notEqual(aliceSaved.etag, aliceInitial.etag);
+	assert.equal(backend.getStateEtag(bob), bobInitial.etag);
+
+	// Bob saves a shared shopping item optimistically -> 0 GETs, 1 PUT, no 412, Alice's preferences untouched.
+	const bobShopEdit = structuredClone(bobInitial.state);
+	bobShopEdit.shopping.push({
+		id: 'oats-1',
+		name: 'rolled oats',
+		quantity: 2,
+		unit: 'cup',
+		checked: false
+	});
+	const bobRecord1: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobInitial.state,
+			local: bobShopEdit,
+			etag: bobInitial.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	const bobSynced1 = await syncPendingKitchenJournal(
+		[bobRecord1],
+		bobTransport,
+		undefined,
+		undefined,
+		{ baseline: { state: bobInitial.state, etag: bobInitial.etag } }
+	);
+	assert.equal(bobSynced1.saved, true);
+	assert.equal(bobCounters.gets, 0);
+	assert.equal(bobCounters.puts, 1);
+	assert.equal(backend.getState(alice)?.preferences.diet, 'Pescatarian');
+
+	// 2. Bob updates his own personal preferences in another tab -> increments Bob's user_preferences.version.
+	const bobPrefTab = structuredClone(bobSynced1.state);
+	bobPrefTab.preferences.allergies = 'sesame';
+	const bobAfterPref = await bobTransport.put(bobPrefTab, bobSynced1.etag);
+	assert.notEqual(bobAfterPref.etag, bobSynced1.etag);
+
+	// Bob's first tab stages a disjoint pantry edit against stale bobSynced1.etag -> 412 triggers 1 GET fallback and merges cleanly.
+	bobCounters.gets = 0;
+	bobCounters.puts = 0;
+	const bobPantryEdit = structuredClone(bobSynced1.state);
+	bobPantryEdit.pantry.push({
+		id: 'lentils-1',
+		name: 'red lentils',
+		quantity: 1,
+		unit: 'lb',
+		category: 'Pantry'
+	});
+	const bobRecord2: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobSynced1.state,
+			local: bobPantryEdit,
+			etag: bobSynced1.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	const bobSynced2 = await syncPendingKitchenJournal(
+		[bobRecord2],
+		bobTransport,
+		undefined,
+		undefined,
+		{ baseline: { state: bobSynced1.state, etag: bobSynced1.etag } }
+	);
+	assert.equal(bobSynced2.saved, true);
+	assert.equal(bobCounters.gets, 1);
+	assert.equal(bobCounters.puts, 2);
+	assert.equal(bobSynced2.state.preferences.allergies, 'sesame');
+	assert.ok(bobSynced2.state.pantry.some((item) => item.id === 'lentils-1'));
+
+	// 3. Idempotent 'remote' conflict resolution against /api/state sends 0 GETs + 1 PUT and returns an unchanged ETag.
+	const aliceLatest = await aliceTransport.get();
+	const aliceConflictState = structuredClone(aliceLatest.state);
+	aliceConflictState.pantry = aliceConflictState.pantry.map((item) =>
+		item.id === 'lentils-1' ? { ...item, quantity: 5 } : item
+	);
+	await aliceTransport.put(aliceConflictState, aliceLatest.etag);
+
+	const bobReviewed = await bobTransport.get();
+	const bobConflictingLocal = structuredClone(bobSynced2.state);
+	bobConflictingLocal.pantry = bobConflictingLocal.pantry.map((item) =>
+		item.id === 'lentils-1' ? { ...item, quantity: 3 } : item
+	);
+	const bobConflictRecord: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobSynced2.state,
+			local: bobConflictingLocal,
+			etag: bobSynced2.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	bobCounters.gets = 0;
+	bobCounters.puts = 0;
+	const resolvedRemote = await syncPendingKitchenJournal(
+		[bobConflictRecord],
+		bobTransport,
+		'remote',
+		bobReviewed.etag,
+		{
+			baseline: { state: bobSynced2.state, etag: bobSynced2.etag },
+			reviewedState: bobReviewed.state
+		}
+	);
+	assert.equal(resolvedRemote.saved, true);
+	assert.equal(bobCounters.gets, 0);
+	assert.equal(bobCounters.puts, 1);
+	assert.equal(resolvedRemote.etag, bobReviewed.etag);
+	assert.equal(resolvedRemote.state.pantry.find((item) => item.id === 'lentils-1')?.quantity, 5);
 });
 
 test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {

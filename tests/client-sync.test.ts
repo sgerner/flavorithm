@@ -3264,3 +3264,399 @@ test('property: offline reload compaction chains for meals and shopping match si
 		}
 	}
 });
+
+test('sync("remote") with an unchanged #158 ETag records acknowledged journal refs so woken peers do not resurrect rejected edits', async () => {
+	const user = makeUser('ack-u', 'ack-h');
+	const storage = memoryStorage();
+	let clock = 1_000;
+
+	const s0 = createNewUserState();
+	s0.pantry = [
+		{ id: 'olive-oil', name: 'olive oil', quantity: 2, unit: 'cup', category: 'Pantry' }
+	];
+
+	const serverState = structuredClone(s0);
+	serverState.pantry[0].unit = 'liter';
+	let serverEtag = 'etag-server-v2';
+
+	// 1. Tab A initialized at s0 ('etag-v1', unit = 'cup') and staged unit = 'quart' while offline.
+	let gets = 0;
+	let puts = 0;
+	const tabA = harness({
+		user,
+		storage,
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				gets += 1;
+				return {
+					state: structuredClone(serverState),
+					etag: serverEtag,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (state, etag) => {
+				puts += 1;
+				assert.equal(etag, serverEtag);
+				const validated = requireValidState(state);
+				// #158 behavior: idempotent PUT keeps serverEtag unchanged when state matches serverState
+				if (!jsonEqual(validated, serverState)) {
+					serverEtag = 'etag-server-v3';
+				}
+				return { state: structuredClone(validated), etag: serverEtag };
+			}
+		})
+	});
+	tabA.controller.initialize(user, s0, 'etag-v1');
+	const tabALocal = structuredClone(s0);
+	tabALocal.pantry[0].unit = 'quart';
+	tabA.state = tabALocal;
+	tabA.controller.stage(tabALocal);
+
+	// 2. Tab B opens online against serverState ('etag-server-v2', unit = 'liter'), stages unit = 'bottle'
+	// (recording ownDurable.baselineEtag === 'etag-server-v2'), and goes to sleep.
+	clock += 50;
+	const tabB = harness({ user, storage, now: () => clock });
+	tabB.controller.initialize(user, serverState, serverEtag);
+	const tabBLocal = structuredClone(serverState);
+	tabBLocal.pantry[0].unit = 'bottle';
+	tabB.state = tabBLocal;
+	tabB.controller.stage(tabBLocal);
+
+	// 3. Tab A reconnects, detects conflict against serverState ('etag-server-v2'), and resolves with 'remote'.
+	// Because uploaded state equals serverState, #158 PUT returns unchanged 'etag-server-v2'.
+	clock += 50;
+	await tabA.controller.sync();
+	assert.equal(gets, 1);
+	assert.equal(puts, 0);
+	assert.ok((tabA.statuses.at(-1)?.conflicts.length ?? 0) >= 1);
+
+	clock += 50;
+	await tabA.controller.sync('remote', 'etag-server-v2');
+	assert.equal(gets, 1);
+	assert.equal(puts, 1);
+	assert.equal(serverEtag, 'etag-server-v2');
+	assert.equal(tabA.controller.snapshot(), null);
+
+	// Tab B wakes up after its slot was retired by Tab A's 'remote' resolution even though ETag stayed 'etag-server-v2',
+	// and staging a fresh disjoint edit does not resurrect the rejected 'bottle' unit.
+	clock += 50;
+	tabB.controller.refreshLease();
+	assert.equal(tabB.controller.snapshot(), null);
+	const tabBNext = structuredClone(serverState);
+	tabBNext.shopping.push({
+		id: 'basil',
+		name: 'basil',
+		quantity: 1,
+		unit: 'bunch',
+		checked: false
+	});
+	tabB.state = tabBNext;
+	tabB.controller.stage(tabBNext);
+	assert.equal(tabB.controller.snapshot()?.local.pantry[0]?.unit, 'liter');
+});
+
+test('queued follow-up sync() during a failed in-flight PUT retries and saves pending edits (#77)', async () => {
+	const user = makeUser('q-fail-u', 'q-fail-h');
+	const base = createNewUserState();
+	const firstAttempt = deferred<{ state: AppState; etag: string }>();
+	let putCalls = 0;
+	let getCalls = 0;
+
+	const sync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCalls += 1;
+				return {
+					state: structuredClone(base),
+					etag: 'etag-1',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (state, etag) => {
+				putCalls += 1;
+				assert.equal(etag, 'etag-1');
+				if (putCalls === 1) {
+					return firstAttempt.promise;
+				}
+				const validated = requireValidState(state);
+				return { state: structuredClone(validated), etag: 'etag-2' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'etag-1');
+	const edited = structuredClone(base);
+	edited.shopping.push({
+		id: 'garlic-1',
+		name: 'garlic',
+		quantity: 3,
+		unit: 'clove',
+		checked: false
+	});
+	sync.controller.stage(edited);
+
+	const pass1 = sync.controller.sync();
+	await Promise.resolve();
+	// A reconnect/retry sync() arrives while pass1 is still in flight.
+	const pass2 = sync.controller.sync();
+
+	firstAttempt.reject(new Error('Temporary network interruption'));
+	await pass1;
+	await pass2;
+
+	assert.equal(getCalls, 0);
+	assert.equal(putCalls, 2);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '');
+});
+
+test('staging a new edit and awaiting sync() during an in-flight PUT flushes the follow-up optimistic save before resolving (#77)', async () => {
+	const user = makeUser('q-flush-u', 'q-flush-h');
+	const base = createNewUserState();
+	const put1Gate = deferred<{ state: AppState; etag: string }>();
+	let getCalls = 0;
+	const putPayloads: Array<{ etag: string; shopIds: string[] }> = [];
+
+	const sync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCalls += 1;
+				throw new Error('Unexpected GET during uncontended queued flush');
+			},
+			put: async (state, etag) => {
+				const validated = requireValidState(state);
+				putPayloads.push({ etag, shopIds: validated.shopping.map((item) => item.id) });
+				if (putPayloads.length === 1) {
+					return put1Gate.promise;
+				}
+				return { state: structuredClone(validated), etag: 'etag-3' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'etag-1');
+	const edit1 = structuredClone(base);
+	edit1.shopping.push({ id: 'item-1', name: 'Apples', quantity: 4, unit: 'piece', checked: false });
+	sync.controller.stage(edit1);
+
+	const initialSync = sync.controller.sync();
+	await Promise.resolve();
+
+	// Simulate flushKitchen(): stage a second edit while initialSync is in flight and await sync().
+	const edit2 = structuredClone(edit1);
+	edit2.shopping.push({ id: 'item-2', name: 'Pears', quantity: 2, unit: 'piece', checked: false });
+	sync.controller.stage(edit2);
+	const flushPromise = sync.controller.sync();
+
+	let flushSettled = false;
+	void flushPromise.then(() => {
+		flushSettled = true;
+	});
+	await Promise.resolve();
+	assert.equal(flushSettled, false);
+
+	put1Gate.resolve({ state: structuredClone(edit1), etag: 'etag-2' });
+	await initialSync;
+	await flushPromise;
+
+	assert.equal(flushSettled, true);
+	assert.equal(getCalls, 0);
+	assert.deepEqual(putPayloads, [
+		{ etag: 'etag-1', shopIds: ['item-1'] },
+		{ etag: 'etag-2', shopIds: ['item-1', 'item-2'] }
+	]);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+});
+
+test('explicit conflict choice queued during an in-flight sync preserves prefer and resolves cleanly', async () => {
+	const user = makeUser('q-prefer-u', 'q-prefer-h');
+	const s0 = createNewUserState();
+	s0.pantry = [{ id: 'rice', name: 'rice', quantity: 2, unit: 'cup', category: 'Pantry' }];
+	const remote = structuredClone(s0);
+	remote.pantry[0].quantity = 6;
+	const local = structuredClone(s0);
+	local.pantry[0].quantity = 1;
+
+	const getGate = deferred<{
+		state: AppState;
+		etag: string;
+		userId: string;
+		householdId: string;
+	}>();
+	let getCalls = 0;
+	let putCalls = 0;
+
+	const sync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCalls += 1;
+				return getGate.promise;
+			},
+			put: async (state, etag) => {
+				putCalls += 1;
+				if (etag !== 'etag-remote') {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
+				const validated = requireValidState(state);
+				return { state: structuredClone(validated), etag: 'etag-resolved' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, s0, 'etag-0');
+	sync.controller.stage(local);
+
+	const pass1 = sync.controller.sync();
+	await Promise.resolve();
+	await Promise.resolve();
+	// User queues an explicit 'local' resolution pinned to 'etag-remote' while pass1 is still finishing GET.
+	const queuedChoice = sync.controller.sync('local', 'etag-remote');
+
+	getGate.resolve({
+		state: structuredClone(remote),
+		etag: 'etag-remote',
+		userId: user.id,
+		householdId: user.householdId
+	});
+	await pass1;
+	await queuedChoice;
+
+	// Pass 1 ran 1 failed optimistic PUT ('etag-0') + 1 GET ('etag-remote', populating reviewedState);
+	// Pass 2 reused reviewedState ('etag-remote') for 0 additional GETs + 1 PUT ('etag-remote').
+	assert.equal(getCalls, 1);
+	assert.equal(putCalls, 2);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.state.pantry[0]?.quantity, 1);
+});
+
+test('stale cached baseline older than a peer journal record ETag falls back to GET before PUT', async () => {
+	const user = makeUser('peer-etag-u', 'peer-etag-h');
+	const storage = memoryStorage();
+	let clock = 1_000;
+
+	const s0 = createNewUserState();
+	const s1 = structuredClone(s0);
+	s1.pantry = [{ id: 'salt', name: 'kosher salt', quantity: 1, unit: 'box', category: 'Pantry' }];
+	const s2 = structuredClone(s1);
+	s2.shopping = [{ id: 'lemons', name: 'lemons', quantity: 4, unit: 'piece', checked: false }];
+
+	let gets = 0;
+	let puts = 0;
+	const tabA = harness({
+		user,
+		storage,
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				gets += 1;
+				return {
+					state: structuredClone(s1),
+					etag: 'etag-2',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (state, etag) => {
+				puts += 1;
+				assert.equal(etag, 'etag-2');
+				const validated = requireValidState(state);
+				return { state: structuredClone(validated), etag: 'etag-3' };
+			}
+		})
+	});
+
+	tabA.controller.initialize(user, s0, 'etag-1');
+
+	// Peer Tab B loads newer confirmed state ('etag-2') and stages s2, then confirmed storage entry is evicted.
+	clock = 2_000;
+	const tabB = harness({ user, storage, now: () => clock });
+	tabB.controller.initialize(user, s1, 'etag-2');
+	tabB.controller.stage(s2);
+	storage.removeItem(
+		`flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`
+	);
+
+	// Tab A still holds cached baseline at 'etag-1' (updatedAt: 1000), while Tab B's journal record has etag 'etag-2' (updatedAt: 2000).
+	clock = 2_100;
+	await tabA.controller.sync();
+
+	assert.equal(gets, 1);
+	assert.equal(puts, 1);
+	assert.equal(tabA.controller.snapshot(), null);
+	assert.equal(tabA.state.shopping[0]?.id, 'lemons');
+});
+
+test('continuous in-flight stage() and sync() bursts remain bounded by MAX_SYNC_CONTINUATIONS (#129)', async () => {
+	const user = makeUser('burst-u', 'burst-h');
+	const base = createNewUserState();
+	let putCalls = 0;
+	let getCalls = 0;
+	const pendingSyncPromises: Array<Promise<void>> = [];
+
+	const sync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCalls += 1;
+				return {
+					state: structuredClone(sync.state),
+					etag: `etag-${putCalls}`,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (state) => {
+				putCalls += 1;
+				const validated = requireValidState(state);
+				// During EVERY in-flight PUT, stage another edit AND invoke sync() explicitly.
+				const nextEdit = structuredClone(validated);
+				nextEdit.shopping.push({
+					id: `burst-${putCalls}`,
+					name: `Burst ${putCalls}`,
+					quantity: 1,
+					unit: 'piece',
+					checked: false
+				});
+				sync.state = nextEdit;
+				sync.controller.stage(nextEdit);
+				pendingSyncPromises.push(sync.controller.sync());
+				return { state: structuredClone(validated), etag: `etag-${putCalls + 1}` };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'etag-1');
+	const firstEdit = structuredClone(base);
+	firstEdit.shopping.push({
+		id: 'burst-0',
+		name: 'Burst 0',
+		quantity: 1,
+		unit: 'piece',
+		checked: false
+	});
+	sync.state = firstEdit;
+	sync.controller.stage(firstEdit);
+
+	await sync.controller.sync();
+	await Promise.all(pendingSyncPromises);
+
+	// 1 initial PUT + MAX_SYNC_CONTINUATIONS (3) follow-up PUTs = 4 PUTs total, 0 GETs, no infinite loop.
+	assert.equal(getCalls, 0);
+	assert.equal(putCalls, 4);
+	assert.equal(sync.statuses.at(-1)?.pending, true);
+	assert.match(sync.statuses.at(-1)?.error || '', /updating rapidly/i);
+});
