@@ -20,6 +20,7 @@ import * as dataMod from '../src/lib/data.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import {
 	describeBy,
@@ -41,6 +42,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -282,7 +284,7 @@ function compileServerModule(
 		'#lib/components/DisclosureButton.svelte': noopComponent,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': { ...focusMod, focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -297,6 +299,7 @@ function compileServerModule(
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -972,6 +975,8 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 	'#lib/components/SyncStatus.svelte': { default: noopComponent },
 	'#lib/components/AIConnection.svelte': aiConnectionSsrMod,
+	'#lib/components/PantryView.svelte': { default: noopComponent },
+	'#lib/components/ShoppingView.svelte': { default: noopComponent },
 	'#lib/components/VoiceSettings.svelte': voiceSettingsSsrMod,
 	'#lib/components/RecipeImport.svelte': {
 		default: noopComponent,
@@ -1161,7 +1166,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': { ...focusMod, focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
@@ -1177,6 +1182,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -1197,6 +1203,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/PantryView.svelte': { default: noopComponent },
+		'#lib/components/ShoppingView.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,

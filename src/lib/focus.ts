@@ -54,3 +54,63 @@ export function focusTrap(node: HTMLElement) {
 		}
 	};
 }
+
+export function escapeSelectorValue(value: string): string {
+	if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+		return CSS.escape(value);
+	}
+	return value.replace(/["\\#.:[\]()>+~*^$|]/g, '\\$&');
+}
+
+export function isFocusableElement(element: Element | null | undefined): element is HTMLElement {
+	if (!element || typeof (element as HTMLElement).focus !== 'function') return false;
+	const htmlEl = element as HTMLElement & { disabled?: boolean; isConnected?: boolean };
+	if (htmlEl.isConnected === false) return false;
+	if (htmlEl.disabled) return false;
+	if (typeof htmlEl.closest === 'function' && htmlEl.closest('[inert]')) return false;
+	return true;
+}
+
+/** Focus the first connected, non-inert, enabled element matching any candidate selector. */
+export function focusFirstMatching(
+	selectors: readonly string[],
+	root:
+		| (Partial<Pick<ParentNode, 'querySelector' | 'querySelectorAll'>> & object)
+		| null
+		| undefined = typeof document !== 'undefined' ? document : null
+): HTMLElement | null {
+	if (!root) return null;
+	for (const selector of selectors) {
+		if (!selector) continue;
+		if (typeof root.querySelectorAll === 'function') {
+			const matches = Array.from(root.querySelectorAll<HTMLElement>(selector));
+			for (const match of matches) {
+				if (isFocusableElement(match)) {
+					match.focus();
+					return match;
+				}
+			}
+		} else if (typeof root.querySelector === 'function') {
+			const single = root.querySelector<HTMLElement>(selector);
+			if (isFocusableElement(single)) {
+				single.focus();
+				return single;
+			}
+		}
+	}
+	return null;
+}
+
+/** Return true when activeElement is missing, disconnected, inert, or dropped to document.body. */
+export function hasLostFocus(
+	doc: Pick<Document, 'activeElement' | 'body'> | null | undefined = typeof document !== 'undefined'
+		? document
+		: null
+): boolean {
+	if (!doc) return false;
+	const active = doc.activeElement as (HTMLElement & { isConnected?: boolean }) | null;
+	if (!active || active === doc.body) return true;
+	if (active.isConnected === false) return true;
+	if (typeof active.closest === 'function' && active.closest('[inert]')) return true;
+	return false;
+}

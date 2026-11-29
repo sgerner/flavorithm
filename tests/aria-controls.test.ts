@@ -16,9 +16,11 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -379,6 +381,8 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const pantryViewSource = readRepoFile('src/lib/components/PantryView.svelte');
+const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 
 const baseModMap: Record<string, unknown> = {
 	svelte,
@@ -387,7 +391,10 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/focus.ts': { ...focusMod, focusTrap: () => ({}) },
+	'#lib/kitchen-workflows.ts': workflowsMod,
+	'#lib/list-editors.ts': listEditorsMod,
+	'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -404,6 +411,17 @@ const ToggleButtonServer = loadServerComponent(
 );
 const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
+	baseModMap
+);
+const PantryViewServer = loadServerComponent(
+	compileServerComponent(pantryViewSource, 'src/lib/components/PantryView.svelte'),
+	{
+		...baseModMap,
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+	}
+);
+const ShoppingViewServer = loadServerComponent(
+	compileServerComponent(shoppingViewSource, 'src/lib/components/ShoppingView.svelte'),
 	baseModMap
 );
 
@@ -752,6 +770,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/kitchen-workflows.ts': workflowsMod,
+				'#lib/list-editors.ts': listEditorsMod,
 				'#lib/discovery.ts': discoveryMod,
 				'#lib/recipe-collection.ts': recipeCollectionMod,
 				'#lib/recipe-detail.ts': recipeDetailMod,
@@ -774,6 +793,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/PantryView.svelte': { __esModule: true, default: PantryViewServer },
+				'#lib/components/ShoppingView.svelte': { __esModule: true, default: ShoppingViewServer },
 				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeImport.svelte': {
 					__esModule: true,

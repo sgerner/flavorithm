@@ -1714,7 +1714,22 @@ test('normalizeShoppingItem trims, bounds lengths, and clamps or defaults quanti
 	normalizeShoppingItem(tiny);
 	assert.equal(tiny.name, 'garlic');
 	assert.equal(tiny.unit, 'cloves');
-	assert.equal(tiny.quantity, 0.01);
+	assert.equal(tiny.quantity, 0.000001);
+
+	const fine = shopping('fine', 'salt', 0.005, 'tsp', false, 'recipe:soup');
+	const fineDraft = { name: 'salt', quantity: 0.005, unit: 'tsp' };
+	normalizeShoppingItem(fine, fineDraft);
+	assert.equal(fine.quantity, 0.005);
+	assert.equal(fineDraft.quantity, 0.005);
+
+	const clearedFineDraft = { name: 'salt', quantity: null, unit: 'tsp' };
+	normalizeShoppingItem(fine, clearedFineDraft);
+	assert.equal(fine.quantity, 0.005);
+	assert.equal(clearedFineDraft.quantity, 0.005);
+
+	const precise = shopping('precise', 'vanilla extract', 0.1250004, 'cup', false);
+	normalizeShoppingItem(precise);
+	assert.equal(precise.quantity, 0.125);
 
 	const nonFinite = shopping('nan', 'salt', Number.NaN, 'tsp', false);
 	normalizeShoppingItem(nonFinite);
@@ -1754,6 +1769,12 @@ test('snapshotShoppingItem and revertShoppingItem restore pre-edit fields while 
 	assert.equal(item.unit, 'tbsp');
 	assert.equal(item.checked, true);
 	assert.equal(item.sourceKey, 'week:2026-10-19');
+
+	const fractional = shopping('row-2', 'Kosher salt', 0.005, 'tsp', false, 'recipe:broth');
+	const fractionalSnapshot = snapshotShoppingItem(fractional);
+	fractional.quantity = 3;
+	revertShoppingItem(fractional, fractionalSnapshot);
+	assert.equal(fractional.quantity, 0.005);
 });
 
 test('restockDepletedPantryItems moves selected or all zero-quantity rows while keeping stored name and unit', () => {

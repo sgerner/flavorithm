@@ -8,6 +8,7 @@ type Rgb = [number, number, number];
 const ROOT = process.cwd();
 const APP_CSS_PATH = path.join(ROOT, 'src/app.css');
 const PAGE_SVELTE_PATH = path.join(ROOT, 'src/routes/+page.svelte');
+const PANTRY_VIEW_PATH = path.join(ROOT, 'src/lib/components/PantryView.svelte');
 const SKELETON_THEMES_DIR = path.join(ROOT, 'node_modules/@skeletonlabs/skeleton/src/themes');
 
 function oklchToLinearRgb(L: number, C: number, h: number): Rgb {
@@ -848,11 +849,11 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		}
 	}
 
-	const pageSvelte = fs.readFileSync(PAGE_SVELTE_PATH, 'utf8');
-	const pageRules = extractStyles(PAGE_SVELTE_PATH, pageSvelte).flatMap((css) =>
+	const pantrySvelte = fs.readFileSync(PANTRY_VIEW_PATH, 'utf8');
+	const pantryRules = extractStyles(PANTRY_VIEW_PATH, pantrySvelte).flatMap((css) =>
 		extractTopLevelRuleBlocks(css)
 	);
-	const hasScopedExpiryForced = pageRules.some(
+	const hasScopedExpiryForced = pantryRules.some(
 		(rule) =>
 			Boolean(rule.media && rule.media.includes('forced-colors: active')) &&
 			rule.selector
@@ -862,7 +863,7 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 	);
 	if (!hasScopedExpiryForced) {
 		issues.push(
-			'src/routes/+page.svelte must define a global @media (forced-colors: active) override for .expiry-filters button.active'
+			'src/lib/components/PantryView.svelte must define a global @media (forced-colors: active) override for .expiry-filters button.active'
 		);
 	}
 
