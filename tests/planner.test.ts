@@ -1044,7 +1044,7 @@ test('both planner scheduling entry points route through modal === plan, preserv
 	}
 });
 
-test('marking a meal cooked enables pantry deduction by default, scales servings and leftover caps, and guards Undo with snapshots', async () => {
+test('marking a meal cooked keeps pantry deduction opt-in, scales servings and leftover caps, and guards Undo with snapshots', async () => {
 	const harness = createReactivePlanner();
 	try {
 		const { api } = harness;
@@ -1085,20 +1085,25 @@ test('marking a meal cooked enables pantry deduction by default, scales servings
 			]
 		};
 
-		// Deduction defaults to true on open, and users can still opt out for takeout/external meals.
+		// Deduction stays opt-in (false) on open; completing without opting in leaves pantry and checked shopping untouched.
 		api.openCookDialog(firstMeal);
-		assert.equal(api.deductPantry, true);
+		assert.equal(api.deductPantry, false);
 		assert.equal(api.cookedServings, 2);
 
-		api.deductPantry = false;
 		await api.markMealCooked();
 		assert.ok(api.kitchen.meals.find((item) => item.id === firstMeal.id)?.completedAt);
 		assert.equal(api.kitchen.pantry[0].quantity, 4);
 		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 4);
+		assert.equal(api.deductPantry, false);
 
-		// Reopening cook dialog resets deductPantry back to true and validates cookedServings / leftoverServings bounds.
+		// Reopening cook dialog resets deductPantry back to false and validates cookedServings / leftoverServings bounds.
 		api.openCookDialog(secondMeal);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
 		assert.equal(api.deductPantry, true);
+
+		api.openCookDialog(secondMeal);
+		assert.equal(api.deductPantry, false);
 		assert.equal(api.cookedServings, 2);
 
 		api.cookedServings = 0;
@@ -1118,7 +1123,8 @@ test('marking a meal cooked enables pantry deduction by default, scales servings
 			undefined
 		);
 
-		// Cooking 4 servings of the 2-serving recipe (2x) with 3 leftovers deducts 2 tbsp oil and retires 4 cloves garlic.
+		// Explicitly opting in (deductPantry = true) while cooking 4 servings of the 2-serving recipe (2x) with 3 leftovers deducts 2 tbsp oil and retires 4 cloves garlic.
+		api.deductPantry = true;
 		api.leftoverServings = 3;
 		await api.markMealCooked();
 		const completedSecond = api.kitchen.meals.find((item) => item.id === secondMeal.id);
@@ -1130,6 +1136,7 @@ test('marking a meal cooked enables pantry deduction by default, scales servings
 			api.kitchen.shopping.some((item) => item.id === 'checked-garlic'),
 			false
 		);
+		assert.equal(api.deductPantry, false);
 
 		// Snapshot-guarded Undo reverses completion, pantry deduction, retired shopping, and opened recipe sheet.
 		api.undoToast();
@@ -1143,6 +1150,7 @@ test('marking a meal cooked enables pantry deduction by default, scales servings
 
 		// If the kitchen changes after completion, Undo refuses to overwrite intervening edits.
 		api.openCookDialog(secondMeal);
+		api.deductPantry = true;
 		await api.markMealCooked();
 		api.kitchen.pantry[0].quantity = 1;
 		api.undoToast();

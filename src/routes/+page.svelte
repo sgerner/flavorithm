@@ -766,7 +766,7 @@
 	let editingMealId = $state('');
 	let cookingMealId = $state('');
 	let cookedServings = $state<number | null>(2);
-	let deductPantry = $state(true);
+	let deductPantry = $state(false);
 	let leftoverServings = $state<number | null>(0);
 	let pantryFilter = $state('all');
 	let pantryQuery = $state('');
@@ -3742,7 +3742,7 @@
 		editingMealId = '';
 		cookingMealId = '';
 		cookedServings = 2;
-		deductPantry = true;
+		deductPantry = false;
 		leftoverServings = 0;
 	}
 	function confirmDeleteRecipe() {
@@ -3980,7 +3980,7 @@
 		resetMealDialogState();
 		cookingMealId = meal.id;
 		cookedServings = isValidServings(meal.servings) ? meal.servings : 2;
-		deductPantry = true;
+		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
 		modal = 'cookMeal';

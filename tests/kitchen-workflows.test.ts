@@ -387,7 +387,7 @@ test('completeMeal scales stock deduction and leftover bounds to optional cooked
 	assert.equal(scaled.pantry.find((item) => item.name === 'carrot')?.quantity, 0);
 	assert.equal(scaled.shopping.find((item) => item.id === 'bought-carrots')?.quantity, 1);
 
-	// Leftovers above cooked servings are clamped to cooked servings.
+	// Leftovers above cooked servings are clamped to cooked servings, and deductPantry: false leaves stock untouched.
 	const clamped = completeMeal(
 		base,
 		'thu-soup',
@@ -396,6 +396,8 @@ test('completeMeal scales stock deduction and leftover bounds to optional cooked
 	);
 	assert.equal(clamped.meals[0].servings, 4);
 	assert.equal(clamped.meals[0].leftoverServings, 4);
+	assert.deepEqual(clamped.pantry, base.pantry);
+	assert.deepEqual(clamped.shopping, base.shopping);
 });
 
 test('undoing a checked split purchase reconciles -2 week rows and deducts or re-keys recipe collisions', () => {
