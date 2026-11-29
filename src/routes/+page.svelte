@@ -3963,8 +3963,9 @@
 			}).map((entry) => entry.id);
 			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
 			await tick();
-			if (selectedIds?.length || hasLostFocus()) {
-				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'));
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
 			}
 		}
 	}
@@ -5404,6 +5405,9 @@
 					onCancelScan={() => cancelScan()}
 					onUseFirst={useFirstIngredients}
 					onCookFromPantry={cookFromPantry}
+					onStartEdit={startPantryEdit}
+					onSaveEdit={savePantryEdit}
+					onCancelEdit={cancelPantryEdit}
 				/>
 			{:else if page === 'planner'}
 				{@const todayKey = dateKey(new Date())}
@@ -5588,6 +5592,8 @@
 					onDictateShopping={dictateShopping}
 					onMovePurchasedToPantry={movePurchasedToPantry}
 					onBrowseRecipes={() => navigate('discover')}
+					onStartEdit={startEditingShoppingItem}
+					onFinishEdit={finishEditingShoppingItem}
 				/>
 			{/if}
 		</div>

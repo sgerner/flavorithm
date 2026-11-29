@@ -55,7 +55,10 @@
 		onDictate,
 		onCancelScan,
 		onUseFirst,
-		onCookFromPantry
+		onCookFromPantry,
+		onStartEdit,
+		onSaveEdit,
+		onCancelEdit
 	}: {
 		pantry: AppState['pantry'];
 		pantryDraft?: PantryDraft | null;
@@ -78,6 +81,9 @@
 		onCancelScan: () => void;
 		onUseFirst: (items: AppState['pantry']) => void;
 		onCookFromPantry: () => void;
+		onStartEdit?: (item: AppState['pantry'][number]) => void | Promise<void>;
+		onSaveEdit?: (restoreFocus?: boolean) => void | Promise<void>;
+		onCancelEdit?: () => void | Promise<void>;
 	} = $props();
 
 	let visiblePantry = $derived(
@@ -112,6 +118,10 @@
 	}
 
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (onStartEdit) {
+			await onStartEdit(item);
+			return;
+		}
 		const switched = switchPantryDraft(pantry, pantryDraft, item);
 		if (switched.pantry !== pantry) pantry = switched.pantry;
 		pantryDraft = switched.draft;
@@ -123,6 +133,10 @@
 	}
 
 	async function savePantryEdit(restoreFocus = true) {
+		if (onSaveEdit) {
+			await onSaveEdit(restoreFocus);
+			return;
+		}
 		const draft = pantryDraft;
 		if (!draft) return;
 		const editedId = draft.id;
@@ -142,6 +156,10 @@
 	}
 
 	async function cancelPantryEdit() {
+		if (onCancelEdit) {
+			await onCancelEdit();
+			return;
+		}
 		const editedId = pantryDraft?.id;
 		pantryDraft = null;
 		if (editedId) {

@@ -261,6 +261,14 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 	const kitchen = dataMod.createInitialState();
 	kitchen.shopping = [
 		{
+			id: 'cream-1',
+			name: 'Heavy cream',
+			quantity: 0.125,
+			unit: 'cup',
+			checked: false,
+			sourceKey: 'recipe:soup'
+		},
+		{
 			id: 'salt-1',
 			name: 'Kosher salt',
 			quantity: 0.005,
@@ -289,8 +297,127 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 		}
 	}).body;
 
+	assert.equal(html.includes('0.125'), false);
+	assert.match(html, /0\.13\s+cup/);
 	assert.match(html, /type="number"[^>]*min="0\.000001"/);
 	assert.match(html, /type="number"[^>]*step="any"/);
+});
+
+test('PantryView SSR renders inline name input, search-clear button, and scrollable category count pills', () => {
+	const toggleSource = readFileSync('src/lib/components/ToggleButton.svelte', 'utf8');
+	const toggleCjs = ts.transpileModule(
+		compile(toggleSource, {
+			filename: 'src/lib/components/ToggleButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const toggleExports: { default?: any } = {};
+	const baseModMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': focusMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/motion.ts': {
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			revealMotion: () => ({})
+		}
+	};
+	const toggleSandbox: Record<string, unknown> = {
+		exports: toggleExports,
+		require: (id: string) => {
+			if (id in baseModMap) return baseModMap[id];
+			throw new Error(`Unexpected ToggleButton SSR import ${id}`);
+		},
+		Boolean,
+		String,
+		Object
+	};
+	toggleSandbox.globalThis = toggleSandbox;
+	runInNewContext(toggleCjs, toggleSandbox);
+
+	const source = readFileSync('src/lib/components/PantryView.svelte', 'utf8');
+	const compiled = compile(source, {
+		filename: 'src/lib/components/PantryView.svelte',
+		generate: 'server'
+	});
+	assert.equal(compiled.warnings.length, 0);
+	const cjs = ts.transpileModule(compiled.js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+	const exports: { default?: any } = {};
+	const modMap: Record<string, unknown> = {
+		...baseModMap,
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: toggleExports.default }
+	};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected PantryView SSR import ${id}`);
+		},
+		Date,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		encodeURIComponent
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(cjs, sandbox);
+
+	const pantry: Ingredient[] = [
+		{ id: 'beans-1', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' },
+		{ id: 'kale-1', name: 'Lacinato kale', quantity: 1, unit: 'bunch', category: 'Produce' }
+	];
+	const html = render(exports.default, {
+		props: {
+			pantry,
+			pantryDraft: {
+				id: 'beans-1',
+				name: 'Black beans',
+				fallbackQuantity: 2,
+				quantity: 2,
+				unit: 'can',
+				category: 'Canned goods',
+				expires: ''
+			},
+			pantryQuery: 'beans',
+			pantryCategoryOverflow: { left: true, right: true },
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onCancelScan: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(html, /class="[^"]*search-clear[^"]*"[^>]*aria-label="Clear search"/);
+	assert.match(
+		html,
+		/class="[^"]*filter-tabs-scroll[^"]*can-scroll-left[^"]*can-scroll-right[^"]*"/
+	);
+	assert.match(html, /class="[^"]*category-count[^"]*"/);
+	assert.match(html, /id="pantry-name-beans-1"[^>]*class="[^"]*pantry-name-input[^"]*"/);
 });
 
 test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and before askButler and generate /api/ai calls', async () => {

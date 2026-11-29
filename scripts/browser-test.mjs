@@ -474,6 +474,7 @@ try {
 			el.value = val;
 			el.dispatchEvent(new Event('input', { bubbles: true }));
 		};
+		setInput('#pantry-name-p-sample-1', 'Heirloom cherry tomatoes');
 		setInput('#pantry-amount-p-sample-1', '6');
 		setInput('#pantry-unit-p-sample-1', 'lb');
 		setInput('#pantry-category-p-sample-1', 'Farmstand');
@@ -490,14 +491,39 @@ try {
 		return {
 			row1Text: row1?.textContent ?? '',
 			row1HasSampleBadge: Boolean(row1?.querySelector('.sample-badge')),
-			activeId: document.activeElement?.id ?? ''
+			activeId: document.activeElement?.id ?? '',
+			hasCategoryScroll: Boolean(document.querySelector('.filter-tabs-scroll .pantry-categories .category-count'))
 		};
 	})()`);
+	assert.match(rowSwitchState.row1Text, /Heirloom cherry tomatoes/);
 	assert.match(rowSwitchState.row1Text, /6 lb/);
 	assert.match(rowSwitchState.row1Text, /Farmstand/);
 	assert.match(rowSwitchState.row1Text, /2026-12-22/);
 	assert.equal(rowSwitchState.row1HasSampleBadge, false, 'Edited sample row must promote sample');
 	assert.equal(rowSwitchState.activeId, 'pantry-name-p-sample-2');
+	assert.equal(rowSwitchState.hasCategoryScroll, true, 'Expected #173 category count pills');
+
+	// Verify #173 search-clear button and blank-quantity fallback
+	await cdp.eval(`(() => {
+		const amt = document.querySelector('#pantry-amount-p-sample-2');
+		amt.value = '';
+		amt.dispatchEvent(new Event('input', { bubbles: true }));
+		document.querySelector('.pantry-done-button').click();
+		const search = document.querySelector('.pantry-search input[type="search"]');
+		search.value = 'Heirloom';
+		search.dispatchEvent(new Event('input', { bubbles: true }));
+	})()`);
+	await cdp.waitFor(
+		`Boolean(document.querySelector('.pantry-search .search-clear'))`,
+		'search clear button'
+	);
+	await cdp.eval(`document.querySelector('.pantry-search .search-clear').click()`);
+	const afterClearSearch = await cdp.eval(`(() => ({
+		query: document.querySelector('.pantry-search input[type="search"]').value,
+		row2Text: document.querySelector('#pantry-item-p-sample-2')?.closest('.pantry-row')?.textContent ?? ''
+	}))()`);
+	assert.equal(afterClearSearch.query, '');
+	assert.match(afterClearSearch.row2Text, /1 bottle/);
 
 	// =========================================================================
 	// 2. Active pantry edit commits before /api/ai in Basil chat & recipe generation
@@ -650,6 +676,12 @@ try {
 	await cdp.waitFor(
 		`Boolean(document.querySelector('[data-shopping-edit="s-cream"]'))`,
 		'Heavy cream Done'
+	);
+	assert.match(
+		await cdp.eval(
+			`document.querySelector('[data-shopping-edit="s-cream"]').closest('.shopping-row').textContent`
+		),
+		/0\.13\s+cup/
 	);
 
 	// Check 0.005 tsp input validity, blur, Done, Escape, and cleared fallback

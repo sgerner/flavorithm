@@ -44,7 +44,9 @@
 		onExportList,
 		onDictateShopping,
 		onMovePurchasedToPantry,
-		onBrowseRecipes
+		onBrowseRecipes,
+		onStartEdit,
+		onFinishEdit
 	}: {
 		kitchen: AppState;
 		shoppingFilter?: ShoppingFilter;
@@ -63,6 +65,8 @@
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: () => void;
 		onBrowseRecipes: () => void;
+		onStartEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onFinishEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
 	} = $props();
 
 	let checkedCount = $derived(countPurchasedItems(kitchen.shopping));
@@ -84,6 +88,10 @@
 	}
 
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (onStartEdit) {
+			await onStartEdit(item);
+			return;
+		}
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
 			editingShoppingId,
@@ -101,6 +109,10 @@
 	}
 
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (onFinishEdit) {
+			await onFinishEdit(item);
+			return;
+		}
 		const id = item.id;
 		applyShoppingEdit(item);
 		clearEditingShoppingState();

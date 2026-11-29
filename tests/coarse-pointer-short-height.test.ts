@@ -142,7 +142,7 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 		);
 	}
 
-	const coarsePageInputs = ['.pantry-search input', '.pantry-field input'];
+	const coarsePageInputs = ['.pantry-search input', '.pantry-name-input', '.pantry-field input'];
 	for (const selector of coarsePageInputs) {
 		const decls = mergedMediaDeclarations(
 			combinedPageAndPantryRules,
