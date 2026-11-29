@@ -4765,7 +4765,10 @@ textarea[aria-invalid='true'] {
 	}
 
 	.main-content {
-		padding: 16px max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left));
+		padding-top: 16px;
+		padding-right: max(20px, env(safe-area-inset-right));
+		padding-bottom: max(calc(6.5rem + env(safe-area-inset-bottom)), var(--toast-clearance, 0px));
+		padding-left: max(20px, env(safe-area-inset-left));
 	}
 
 	.page-heading {
