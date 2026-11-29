@@ -237,7 +237,11 @@ test('discriminated-union AIRequestSchema and POST /api/ai succeed with HTTP 200
 
 	const mockFetch: typeof fetch = async (input) => {
 		const url = String(input);
-		if (url.startsWith('https://api.search.brave.com')) {
+		const parsedUrl = new URL(url);
+		if (
+			parsedUrl.origin === 'https://api.search.brave.com' &&
+			parsedUrl.pathname === '/res/v1/web/search'
+		) {
 			return jsonResponse({
 				web: {
 					results: [
