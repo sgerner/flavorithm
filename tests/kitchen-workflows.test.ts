@@ -2587,6 +2587,34 @@ function createShoppingPageHarness() {
 		};
 	};
 
+	const compilePrimitiveServerMod = (filename: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const primitiveExports: Record<string, unknown> = {};
+		const primitiveSandbox: Record<string, unknown> = {
+			exports: primitiveExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected primitive SSR dependency ${id} in ${filename}`);
+			}
+		};
+		primitiveSandbox.globalThis = primitiveSandbox;
+		runInNewContext(code, primitiveSandbox);
+		return primitiveExports;
+	};
+
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compilePrimitiveServerMod(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compilePrimitiveServerMod(
+			'src/lib/components/ModalDialog.svelte'
+		)
+	};
+
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
