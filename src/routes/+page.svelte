@@ -191,6 +191,8 @@
 		type ConnectionProvider
 	} from '#lib/ai-connections.ts';
 	import {
+		applyScopedNutritionResult,
+		createScopedWorkflow,
 		entitledChatGPTAccountId,
 		reconcileChatGPTPreferences,
 		runConcurrentModelCatalog,
@@ -199,7 +201,8 @@
 		runOpenSettingsWorkflow,
 		runReconnectWorkflow,
 		runSampleCleanupWorkflow,
-		runSignedInHydration
+		runSignedInHydration,
+		snapshotWorkflowOwner
 	} from '#lib/client-workflows.ts';
 	import {
 		clearGuestData,
@@ -340,6 +343,28 @@
 	let toastVersion = 0;
 	let exporting = $state(false);
 	let busy = $state(false);
+	let generateBusy = $state(false);
+	let nutritionBusy = $state(false);
+	let nutritionRecipeId = $state('');
+	let searchBusy = $state(false);
+	const generateWorkflow = createScopedWorkflow<void>({
+		onBusyChange: (next) => {
+			generateBusy = next;
+		}
+	});
+	const nutritionWorkflow = createScopedWorkflow<string>({
+		onBusyChange: (next) => {
+			nutritionBusy = next;
+		},
+		onContextChange: (next) => {
+			nutritionRecipeId = next ?? '';
+		}
+	});
+	const searchWorkflow = createScopedWorkflow<void>({
+		onBusyChange: (next) => {
+			searchBusy = next;
+		}
+	});
 	let scanBusy = $state(false);
 	let scanController: AbortController | undefined;
 	let scanGeneration = 0;
@@ -353,6 +378,21 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
+	}
+	function cancelGenerate() {
+		if (generateWorkflow.cancel() && modal === 'generate') error = '';
+	}
+	function cancelNutrition() {
+		nutritionWorkflow.cancel();
+	}
+	function cancelSearch() {
+		if (searchWorkflow.cancel() && modal === 'search') error = '';
+	}
+	function cancelAllAIWorkflows() {
+		cancelScan(true);
+		generateWorkflow.cancel();
+		nutritionWorkflow.cancel();
+		searchWorkflow.cancel();
 	}
 	let mobileNav = $state(false);
 	let mobileCalendar = $state(
@@ -397,6 +437,27 @@
 			formSubmitted = false;
 		}
 	});
+	$effect(() => {
+		if (generateBusy && modal !== 'generate') {
+			generateWorkflow.cancel();
+		}
+	});
+	$effect(() => {
+		if (searchBusy && modal !== 'search') {
+			searchWorkflow.cancel();
+		}
+	});
+	$effect(() => {
+		if (
+			nutritionBusy &&
+			(!selected ||
+				selected.id !== nutritionRecipeId ||
+				Boolean(modal) ||
+				!kitchen.recipes.some((recipe) => recipe.id === nutritionRecipeId))
+		) {
+			nutritionWorkflow.cancel();
+		}
+	});
 	const cuisineChoices = [
 		'Mediterranean',
 		'Italian',
@@ -432,6 +493,7 @@
 		modal = 'auth';
 	}
 	function clearHouseholdViewState() {
+		nutritionWorkflow.cancel();
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
@@ -452,7 +514,7 @@
 		} catch {}
 	}
 	function clearManagedIdentity() {
-		cancelScan(true);
+		cancelAllAIWorkflows();
 		clearVoiceSession();
 		pantryInput = '';
 		importSession = emptyImportSession();
@@ -746,7 +808,7 @@
 			Boolean(modeChanged && managedAuth && nextUser);
 		if (modeChanged && managedAuth) clearManagedIdentity();
 		if (changedIdentity) {
-			cancelScan(true);
+			cancelAllAIWorkflows();
 			kitchenSync?.clearContext();
 			clearVoiceSession();
 			pantryInput = '';
@@ -1546,7 +1608,7 @@
 			clearTimeout(saveTimer);
 			connectionPoll?.stop();
 			connectionPopup?.close();
-			cancelScan(true);
+			cancelAllAIWorkflows();
 			voiceCapture?.cancel();
 		};
 	});
@@ -1857,7 +1919,7 @@
 		}
 	}
 	async function logout() {
-		cancelScan(true);
+		cancelAllAIWorkflows();
 		if (managedAuth) {
 			if (!providerLogoutUrl) return;
 			try {
@@ -1874,6 +1936,7 @@
 			clearTimeout(saveTimer);
 			await flushKitchen();
 			await request('/api/auth', { action: 'logout' });
+			cancelAllAIWorkflows();
 			kitchenSync?.clearContext();
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
@@ -2529,6 +2592,7 @@
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
+			if (signal?.aborted) throw err;
 			const status = (err as { status?: number })?.status;
 			const code = (err as { code?: string })?.code;
 			if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
@@ -2748,30 +2812,61 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (generateBusy) return;
+		const startedInGenerateModal = modal === 'generate';
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
 			: undefined;
+		const reservedAttempt = generateWorkflow.reserve();
 		if (!(await needAI())) {
-			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
+			if (generateWorkflow.isReserved(reservedAttempt)) {
+				generateWorkflow.cancel();
+				recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
+			}
 			return;
 		}
-		busy = true;
+		if (
+			!generateWorkflow.isReserved(reservedAttempt) ||
+			(startedInGenerateModal && modal !== 'generate')
+		) {
+			generateWorkflow.cancel();
+			return;
+		}
+		const owner = snapshotWorkflowOwner(user);
+		if (!owner) {
+			generateWorkflow.cancel();
+			return;
+		}
+		const attempt = generateWorkflow.start(owner, undefined, reservedAttempt);
+		if (!attempt) return;
 		error = '';
 		try {
-			const result = await ai('generate');
+			const result = await ai('generate', {}, attempt.signal);
+			if (
+				!generateWorkflow.isCurrent(attempt, user) ||
+				(startedInGenerateModal && modal !== 'generate')
+			) {
+				return;
+			}
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
 			modal = '';
 			page = 'discover';
 			filter = 'For you';
 			notify('Recipes generated.');
 		} catch (e) {
+			if (
+				!generateWorkflow.isCurrent(attempt, user) ||
+				(startedInGenerateModal && modal !== 'generate')
+			) {
+				return;
+			}
 			error = (e as Error).message;
 			notify(error);
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (modal === 'generate') focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			generateWorkflow.finish(attempt.id);
 		}
 	}
 	async function scan(event: Event) {
@@ -3167,6 +3262,7 @@
 		notify(r.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
+		cancelNutrition();
 		const hidden = !recipe.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
 			item.id === recipe.id ? { ...item, hidden } : item
@@ -3179,6 +3275,9 @@
 		);
 	}
 	function openNewRecipe() {
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
+		cancelNutrition();
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -3193,6 +3292,7 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		cancelNutrition();
 		selected = null;
 		selectedMealServings = undefined;
 		editingRecipeMode = 'edit';
@@ -3239,6 +3339,7 @@
 	}
 	function askDeleteRecipe(recipe: Recipe) {
 		if (!recipe.saved) return;
+		cancelNutrition();
 		recipeToDelete = recipe;
 		selected = null;
 		modal = 'deleteRecipe';
@@ -3308,6 +3409,7 @@
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
+		if (nutritionRecipeId === recipe.id) cancelNutrition();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
@@ -3449,6 +3551,7 @@
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
 		resetMealDialogState();
+		cancelNutrition();
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
@@ -3500,6 +3603,7 @@
 		planRecipe(recipe, recipe.servings);
 	}
 	function planRecipe(r: Recipe, servings = r.servings) {
+		cancelNutrition();
 		resetMealDialogState();
 		plannedServings = servings;
 		selected = r;
@@ -3848,6 +3952,7 @@
 					}),
 				onMutated: () => {
 					joinedHousehold = true;
+					cancelAllAIWorkflows();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -3886,32 +3991,73 @@
 		}
 	}
 	async function refreshNutrition() {
-		if (!selected) return;
+		if (!selected || nutritionBusy) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
+		const recipeSnapshot = $state.snapshot(selected);
 		selectedDetailTab = 'nutrition';
+		const reservedAttempt = nutritionWorkflow.reserve();
 		if (!(await needAI())) {
-			recordAIContinuation({
-				kind: 'nutrition',
-				recipeId: targetId,
-				servings: targetServings
-			});
+			if (nutritionWorkflow.isReserved(reservedAttempt)) {
+				nutritionWorkflow.cancel();
+				recordAIContinuation({
+					kind: 'nutrition',
+					recipeId: targetId,
+					servings: targetServings
+				});
+			}
 			return;
 		}
-		busy = true;
+		if (
+			!nutritionWorkflow.isReserved(reservedAttempt) ||
+			selected?.id !== targetId ||
+			Boolean(modal)
+		) {
+			nutritionWorkflow.cancel();
+			return;
+		}
+		const owner = snapshotWorkflowOwner(user);
+		if (!owner) {
+			nutritionWorkflow.cancel();
+			return;
+		}
+		const attempt = nutritionWorkflow.start(owner, targetId, reservedAttempt);
+		if (!attempt) return;
 		try {
-			const result = await ai('nutrition', { recipe: selected });
-			selected.nutrition = result.nutrition;
-			selected.nutritionStale = false;
-			kitchen.recipes = [...kitchen.recipes];
+			const result = await ai('nutrition', { recipe: recipeSnapshot }, attempt.signal);
+			if (
+				!nutritionWorkflow.isCurrent(attempt, user) ||
+				selected?.id !== targetId ||
+				Boolean(modal)
+			) {
+				return;
+			}
+			const updated = applyScopedNutritionResult({
+				recipes: kitchen.recipes,
+				selected,
+				targetRecipeId: targetId,
+				nutrition: result.nutrition
+			});
+			if (!updated.applied) return;
+			kitchen.recipes = updated.recipes;
+			selected = updated.selected;
 			notify('Nutrition estimate refreshed, per serving.');
 		} catch (e) {
+			if (
+				!nutritionWorkflow.isCurrent(attempt, user) ||
+				selected?.id !== targetId ||
+				Boolean(modal)
+			) {
+				return;
+			}
 			notify((e as Error).message);
 		} finally {
-			busy = false;
+			nutritionWorkflow.finish(attempt.id);
 		}
 	}
 	function closeDialog() {
+		if (modal === 'generate') generateWorkflow.cancel();
+		if (modal === 'search') searchWorkflow.cancel();
 		if (
 			modal === 'settings' &&
 			(connectionActive ||
@@ -3962,6 +4108,8 @@
 		error = '';
 	}
 	function openImport(text?: string) {
+		if (modal === 'generate') generateWorkflow.cancel();
+		if (modal === 'search') searchWorkflow.cancel();
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
 		if (text !== undefined) {
@@ -4149,9 +4297,10 @@
 		try {
 			syncing = true;
 			clearTimeout(saveTimer);
+			cancelAllAIWorkflows();
 			await writeChain;
 			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
-			cancelScan(true);
+			cancelAllAIWorkflows();
 			if (user) {
 				try {
 					const store = safeBrowserStorage('localStorage');
@@ -4279,6 +4428,7 @@
 				mutateHousehold: () => request('/api/household', { action: 'leave' }),
 				onMutated: () => {
 					leftHousehold = true;
+					cancelAllAIWorkflows();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -4339,6 +4489,7 @@
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (searchBusy) return;
 		if (!capabilities.recipeSearch) {
 			error = 'Web recipe search is not configured for this kitchen.';
 			await tick();
@@ -4349,17 +4500,34 @@
 			openAuthentication();
 			return;
 		}
-		busy = true;
+		const owner = snapshotWorkflowOwner(user);
+		if (!owner) return;
+		const startedInSearchModal = modal === 'search';
+		const searchQuery = prompt || 'seasonal weeknight recipes';
+		const attempt = searchWorkflow.start(owner, undefined);
+		if (!attempt) return;
 		error = '';
 		try {
-			searchResults = (await ai('search', { prompt: prompt || 'seasonal weeknight recipes' }))
-				.results;
+			const result = await ai('search', { prompt: searchQuery }, attempt.signal);
+			if (
+				!searchWorkflow.isCurrent(attempt, user) ||
+				(startedInSearchModal && modal !== 'search')
+			) {
+				return;
+			}
+			searchResults = result.results;
 		} catch (e) {
+			if (
+				!searchWorkflow.isCurrent(attempt, user) ||
+				(startedInSearchModal && modal !== 'search')
+			) {
+				return;
+			}
 			error = (e as Error).message;
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (modal === 'search') focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			searchWorkflow.finish(attempt.id);
 		}
 	}
 	function handleWindowKeydown(e: KeyboardEvent) {
@@ -5528,6 +5696,7 @@
 			}
 		}
 		close={() => {
+			cancelNutrition();
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
@@ -5541,10 +5710,11 @@
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
+		{cancelNutrition}
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
-		{busy}
+		busy={nutritionBusy}
 		rate={(n) => {
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
 			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
@@ -5886,9 +6056,23 @@
 						</FormField>
 						{#if error}<p class="error" id="generate-form-error" role="alert">
 								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
-						>
+							</p>{/if}
+						<div class="dialog-submit-actions">
+							<button
+								type="submit"
+								class="primary full"
+								disabled={generateBusy}
+								aria-busy={generateBusy}
+								><Sparkles size={18} />{generateBusy
+									? 'Generating recipes…'
+									: 'Generate recipes'}</button
+							>
+							{#if generateBusy}<button
+									type="button"
+									class="secondary cancel-workflow-button"
+									onclick={cancelGenerate}>Cancel</button
+								>{/if}
+						</div>
 					</form>
 				{:else if modal === 'settings'}
 					<h2>Settings</h2>
@@ -6505,9 +6689,23 @@
 								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
 							{/snippet}
 						</FormField>
-						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}
-							><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
-						>{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
+						<div class="dialog-submit-actions">
+							<button
+								type="submit"
+								class="primary full"
+								disabled={searchBusy || !capabilities.recipeSearch}
+								aria-busy={searchBusy}
+								><Search size={17} />{searchBusy
+									? 'Looking for something good…'
+									: 'Search recipes'}</button
+							>
+							{#if searchBusy}<button
+									type="button"
+									class="secondary cancel-workflow-button"
+									onclick={cancelSearch}>Cancel</button
+								>{/if}
+						</div>
+						{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 					</form>
 					<button type="button" class="secondary full" onclick={() => openImport()}
 						><Plus size={17} />Import text, a link, or a photo</button
@@ -6517,8 +6715,10 @@
 								<a href={result.url} target="_blank" rel="noreferrer"
 									><b>{result.title}<ArrowUpRight size={17} /></b>
 									<p>{result.description}</p></a
-								><button class="secondary" disabled={busy} onclick={() => importRecipe(result.url)}
-									><Plus size={16} /> Import recipe</button
+								><button
+									class="secondary"
+									disabled={searchBusy}
+									onclick={() => importRecipe(result.url)}><Plus size={16} /> Import recipe</button
 								>
 							</div>{/each}
 					</div>
@@ -7188,6 +7388,29 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+	}
+	.dialog-submit-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+		margin-top: 14px;
+	}
+	.dialog-submit-actions > .primary.full {
+		flex: 1 1 200px;
+		width: auto;
+		min-height: 44px;
+		margin-top: 0;
+	}
+	.cancel-workflow-button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 0 0 auto;
+	}
+	@media (max-width: 650px) {
+		.cancel-workflow-button {
+			flex: 1 1 100%;
+		}
 	}
 	@media (forced-colors: active) {
 		.expiry-filters :global(button.active) {

@@ -286,8 +286,10 @@
 				{#if activeAccount?.id !== HOST_CONNECTION_ID}
 					<div class="connection-actions">
 						<button
+							type="button"
 							class="primary"
 							disabled={busy || !signedIn || !chatGPT.configured}
+							aria-busy={busy && !device}
 							onclick={() => onconnect(activeAccount?.id)}
 						>
 							{busy
@@ -296,12 +298,19 @@
 									? 'Reconnect with ChatGPT'
 									: 'Continue with ChatGPT'}<ArrowUpRight size={17} />
 						</button>
+						{#if busy && !device}<button
+								type="button"
+								class="secondary cancel-action"
+								onclick={oncancel}>Cancel</button
+							>{/if}
 						{#if activeAccount}<button
+								type="button"
 								class="secondary"
 								disabled={busy || !signedIn || !chatGPT.configured}
 								onclick={() => onconnect()}>Add account</button
 							>{/if}
 						{#if activeAccount?.connected && !activeAccount.planEnabled}<button
+								type="button"
 								class="secondary"
 								disabled={busy || !chatGPT.configured}
 								onclick={() => onconnect(activeAccount?.id, true)}>Enable plan usage</button
@@ -324,7 +333,9 @@
 								href={device.verificationUrl}
 								target="_blank"
 								rel="noopener noreferrer">Open ChatGPT <ArrowUpRight size={17} /></a
-							><button class="secondary" onclick={oncancel}>Cancel</button>
+							><button type="button" class="secondary cancel-action" onclick={oncancel}
+								>Cancel</button
+							>
 						</div>
 						<p class="muted">Waiting for approval. This code expires in 15 minutes.</p>
 					</div>
@@ -579,6 +590,10 @@
 	}
 	.auth-fallback {
 		margin-top: 14px;
+	}
+	.cancel-action {
+		min-width: 44px;
+		min-height: 44px;
 	}
 	.catalog-credit {
 		color: var(--muted);

@@ -51,6 +51,7 @@
 		remove,
 		toggleHidden,
 		busy,
+		cancelNutrition = () => {},
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -66,6 +67,7 @@
 		remove: () => void;
 		toggleHidden: () => void;
 		busy: boolean;
+		cancelNutrition?: () => void;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
@@ -382,9 +384,23 @@
 							analysis.
 						</p>
 					</div>
-					<button class="text-button full" onclick={nutrition} disabled={busy}
-						>Refresh nutrition estimate with AI</button
-					>
+					<div class="nutrition-actions">
+						<button
+							type="button"
+							class="text-button full nutrition-refresh-button"
+							onclick={nutrition}
+							disabled={busy}
+							aria-busy={busy}
+							>{busy
+								? 'Refreshing nutrition estimate…'
+								: 'Refresh nutrition estimate with AI'}</button
+						>
+						{#if busy}<button
+								type="button"
+								class="secondary nutrition-cancel-button"
+								onclick={cancelNutrition}>Cancel</button
+							>{/if}
+					</div>
 				</div>{/if}
 			<div class="rating-box">
 				<div>
@@ -443,5 +459,29 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.nutrition-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+		margin-top: 14px;
+	}
+	.nutrition-refresh-button {
+		flex: 1 1 220px;
+		width: auto;
+		min-height: 44px;
+		margin-top: 0;
+		justify-content: flex-start;
+	}
+	.nutrition-cancel-button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 0 0 auto;
+	}
+	@media (max-width: 650px) {
+		.nutrition-cancel-button {
+			flex: 1 1 100%;
+		}
 	}
 </style>

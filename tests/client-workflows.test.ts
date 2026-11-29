@@ -4,7 +4,10 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
+	applyScopedNutritionResult,
+	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	matchesWorkflowOwner,
 	prepareGuestKitchenForAuth,
 	reconcileChatGPTPreferences,
 	runConcurrentModelCatalog,
@@ -13,7 +16,8 @@ import {
 	runOpenSettingsWorkflow,
 	runReconnectWorkflow,
 	runSampleCleanupWorkflow,
-	runSignedInHydration
+	runSignedInHydration,
+	snapshotWorkflowOwner
 } from '../src/lib/client-workflows.ts';
 import { clearGuestData, clearGuestKitchen } from '../src/lib/guest-storage.ts';
 import {
@@ -22,7 +26,7 @@ import {
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
-import type { AppState, Preferences, User } from '../src/lib/types.ts';
+import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -918,4 +922,165 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		loginAdopted?.pantry.map((item) => item.id),
 		['acct-salt']
 	);
+});
+
+test('snapshotWorkflowOwner and matchesWorkflowOwner enforce signed-in account and household identity', () => {
+	assert.equal(snapshotWorkflowOwner(null), null);
+	assert.equal(snapshotWorkflowOwner(undefined), null);
+	assert.equal(snapshotWorkflowOwner({ id: '', householdId: 'home-a' }), null);
+	assert.equal(snapshotWorkflowOwner({ id: 'user-a', householdId: '' }), null);
+
+	const owner = snapshotWorkflowOwner({ id: 'user-a', householdId: 'home-a' });
+	assert.deepEqual(owner, { userId: 'user-a', householdId: 'home-a' });
+	assert.equal(matchesWorkflowOwner(owner, { id: 'user-a', householdId: 'home-a' }), true);
+	assert.equal(matchesWorkflowOwner(owner, { id: 'user-b', householdId: 'home-a' }), false);
+	assert.equal(matchesWorkflowOwner(owner, { id: 'user-a', householdId: 'home-b' }), false);
+	assert.equal(matchesWorkflowOwner(owner, null), false);
+	assert.equal(matchesWorkflowOwner(null, { id: 'user-a', householdId: 'home-a' }), false);
+});
+
+test('createScopedWorkflow isolates busy/context, cancels pre-flight reservations, aborts signals, and guards owner changes', () => {
+	const busyTransitions: boolean[] = [];
+	const contextTransitions: Array<string | undefined> = [];
+	const workflow = createScopedWorkflow<string>({
+		onBusyChange: (busy) => busyTransitions.push(busy),
+		onContextChange: (ctx) => contextTransitions.push(ctx)
+	});
+	const userA = { id: 'user-a', householdId: 'home-a' };
+	const ownerA = snapshotWorkflowOwner(userA)!;
+
+	// 1. Pre-flight reservation cancelled before network start prevents delayed start.
+	const reserved = workflow.reserve();
+	assert.equal(workflow.isReserved(reserved), true);
+	assert.equal(workflow.busy, false);
+	assert.equal(workflow.cancel(), true);
+	assert.equal(workflow.isReserved(reserved), false);
+	assert.equal(workflow.start(ownerA, 'recipe-1', reserved), null);
+	assert.equal(workflow.busy, false);
+
+	// 2. Active attempt sets busy/context and aborts cleanly on cancel().
+	const reserved2 = workflow.reserve();
+	const attempt1 = workflow.start(ownerA, 'recipe-1', reserved2);
+	assert.ok(attempt1);
+	assert.equal(workflow.busy, true);
+	assert.equal(workflow.context, 'recipe-1');
+	assert.equal(attempt1.signal.aborted, false);
+	assert.equal(workflow.isCurrent(attempt1, userA), true);
+	assert.equal(workflow.isCurrent(attempt1, { id: 'user-a', householdId: 'home-b' }), false);
+	assert.equal(workflow.isCurrent(attempt1, null), false);
+
+	assert.equal(workflow.cancel(), true);
+	assert.equal(attempt1.signal.aborted, true);
+	assert.equal(workflow.busy, false);
+	assert.equal(workflow.context, undefined);
+	assert.equal(workflow.isCurrent(attempt1, userA), false);
+	assert.equal(workflow.cancel(), false);
+
+	// 3. Superseding start aborts previous attempt and ignores stale finish().
+	const attempt2 = workflow.start(ownerA, 'recipe-2');
+	assert.ok(attempt2);
+	const attempt3 = workflow.start(ownerA, 'recipe-3');
+	assert.ok(attempt3);
+	assert.equal(attempt2.signal.aborted, true);
+	assert.equal(workflow.isCurrent(attempt2, userA), false);
+	assert.equal(workflow.isCurrent(attempt3, userA), true);
+
+	workflow.finish(attempt2.id);
+	assert.equal(workflow.busy, true);
+	assert.equal(workflow.context, 'recipe-3');
+
+	workflow.finish(attempt3.id);
+	assert.equal(workflow.busy, false);
+	assert.equal(workflow.context, undefined);
+	assert.deepEqual(busyTransitions, [true, false, true, false]);
+	assert.deepEqual(contextTransitions, ['recipe-1', undefined, 'recipe-2', 'recipe-3', undefined]);
+});
+
+test('applyScopedNutritionResult updates only the target recipe without null crashes or cross-recipe overwrites', () => {
+	const makeSampleRecipe = (id: string, calories: number): Recipe => ({
+		id,
+		title: `Recipe ${id}`,
+		description: 'Test recipe',
+		image: `/covers/${id}.jpg`,
+		time: 20,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Italian',
+		tags: [],
+		ingredients: [{ name: 'tomato', quantity: 2, unit: 'each' }],
+		steps: ['Simmer.'],
+		nutrition: {
+			calories,
+			fat: 10,
+			saturatedFat: 2,
+			sodium: 200,
+			carbs: 30,
+			fiber: 4,
+			sugar: 5,
+			protein: 12
+		},
+		nutritionStale: true,
+		saved: true
+	});
+
+	const recipeA = makeSampleRecipe('recipe-a', 300);
+	const recipeB = makeSampleRecipe('recipe-b', 550);
+	const refreshedNutrition: Recipe['nutrition'] = {
+		calories: 420,
+		fat: 15,
+		saturatedFat: 3,
+		sodium: 280,
+		carbs: 44,
+		fiber: 7,
+		sugar: 6,
+		protein: 21
+	};
+
+	// 1. Target open in RecipeDetail updates both recipes collection and selected reference.
+	const whileOpen = applyScopedNutritionResult({
+		recipes: [recipeA, recipeB],
+		selected: recipeA,
+		targetRecipeId: 'recipe-a',
+		nutrition: refreshedNutrition
+	});
+	assert.equal(whileOpen.applied, true);
+	assert.deepEqual(whileOpen.recipes[0]?.nutrition, refreshedNutrition);
+	assert.equal(whileOpen.recipes[0]?.nutritionStale, false);
+	assert.equal(whileOpen.selected?.id, 'recipe-a');
+	assert.deepEqual(whileOpen.selected?.nutrition, refreshedNutrition);
+	assert.equal(whileOpen.recipes[1]?.nutrition.calories, 550);
+
+	// 2. Null selected never throws TypeError and keeps selected null.
+	const whenClosed = applyScopedNutritionResult({
+		recipes: [recipeA, recipeB],
+		selected: null,
+		targetRecipeId: 'recipe-a',
+		nutrition: refreshedNutrition
+	});
+	assert.equal(whenClosed.applied, true);
+	assert.equal(whenClosed.selected, null);
+	assert.equal(whenClosed.recipes[1]?.nutrition.calories, 550);
+
+	// 3. Switched selected to recipe-b never alters recipe-b or swaps selected back to recipe-a.
+	const whenSwitched = applyScopedNutritionResult({
+		recipes: [recipeA, recipeB],
+		selected: recipeB,
+		targetRecipeId: 'recipe-a',
+		nutrition: refreshedNutrition
+	});
+	assert.equal(whenSwitched.applied, true);
+	assert.equal(whenSwitched.selected, recipeB);
+	assert.equal(whenSwitched.selected?.nutrition.calories, 550);
+	assert.equal(whenSwitched.recipes[1]?.nutrition.calories, 550);
+
+	// 4. Deleted target recipe returns applied: false without mutating remaining recipes.
+	const whenDeleted = applyScopedNutritionResult({
+		recipes: [recipeB],
+		selected: null,
+		targetRecipeId: 'recipe-a',
+		nutrition: refreshedNutrition
+	});
+	assert.equal(whenDeleted.applied, false);
+	assert.equal(whenDeleted.recipes.length, 1);
+	assert.equal(whenDeleted.recipes[0]?.nutrition.calories, 550);
 });

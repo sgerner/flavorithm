@@ -6,7 +6,7 @@ import {
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
-import type { AppState, Preferences, User } from '#lib/types.ts';
+import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -385,4 +385,176 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+export type WorkflowOwner = {
+	userId: string;
+	householdId: string;
+};
+
+export type WorkflowAttempt<Context = void> = {
+	readonly id: number;
+	readonly owner: WorkflowOwner;
+	readonly context: Context;
+	readonly controller: AbortController;
+	readonly signal: AbortSignal;
+};
+
+export type ScopedWorkflow<Context = void> = {
+	readonly busy: boolean;
+	readonly context: Context | undefined;
+	readonly generation: number;
+	reserve: () => number;
+	isReserved: (attemptId: number) => boolean;
+	start: (
+		owner: WorkflowOwner,
+		context: Context,
+		expectedAttemptId?: number
+	) => WorkflowAttempt<Context> | null;
+	isCurrent: (
+		attempt: WorkflowAttempt<Context>,
+		user: Pick<User, 'id' | 'householdId'> | null | undefined
+	) => boolean;
+	finish: (attemptId: number) => void;
+	cancel: () => boolean;
+};
+
+/** Snapshot the active signed-in account and household identity before starting an AI workflow. */
+export function snapshotWorkflowOwner(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): WorkflowOwner | null {
+	if (!user?.id || !user?.householdId) return null;
+	return { userId: user.id, householdId: user.householdId };
+}
+
+/** Verify that the signed-in account and household still match the workflow's initiating owner. */
+export function matchesWorkflowOwner(
+	owner: WorkflowOwner | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): boolean {
+	return Boolean(
+		owner && user && user.id === owner.userId && user.householdId === owner.householdId
+	);
+}
+
+/** Create an isolated abortable workflow controller with pre-flight reservation and owner guards. */
+export function createScopedWorkflow<Context = void>(options?: {
+	onBusyChange?: (busy: boolean) => void;
+	onContextChange?: (context: Context | undefined) => void;
+}): ScopedWorkflow<Context> {
+	let generation = 0;
+	let activeBusy = false;
+	let reserved = false;
+	let activeContext: Context | undefined = undefined;
+	let activeController: AbortController | undefined;
+
+	const setBusy = (next: boolean) => {
+		if (activeBusy === next) return;
+		activeBusy = next;
+		options?.onBusyChange?.(next);
+	};
+
+	const setContext = (next: Context | undefined) => {
+		if (Object.is(activeContext, next)) return;
+		activeContext = next;
+		options?.onContextChange?.(next);
+	};
+
+	return {
+		get busy() {
+			return activeBusy;
+		},
+		get context() {
+			return activeContext;
+		},
+		get generation() {
+			return generation;
+		},
+		reserve() {
+			const id = ++generation;
+			reserved = true;
+			activeController?.abort();
+			activeController = undefined;
+			setContext(undefined);
+			setBusy(false);
+			return id;
+		},
+		isReserved(attemptId: number) {
+			return reserved && attemptId === generation;
+		},
+		start(owner: WorkflowOwner, context: Context, expectedAttemptId?: number) {
+			if (expectedAttemptId !== undefined && (!reserved || expectedAttemptId !== generation)) {
+				return null;
+			}
+			const id = expectedAttemptId ?? ++generation;
+			reserved = false;
+			activeController?.abort();
+			const controller = new AbortController();
+			activeController = controller;
+			setContext(context);
+			setBusy(true);
+			return {
+				id,
+				owner,
+				context,
+				controller,
+				signal: controller.signal
+			};
+		},
+		isCurrent(attempt, user) {
+			return (
+				attempt.id === generation &&
+				!attempt.signal.aborted &&
+				matchesWorkflowOwner(attempt.owner, user)
+			);
+		},
+		finish(attemptId: number) {
+			if (attemptId !== generation) return;
+			reserved = false;
+			activeController = undefined;
+			setContext(undefined);
+			setBusy(false);
+		},
+		cancel() {
+			const hadPending = activeBusy || reserved || Boolean(activeController);
+			generation++;
+			reserved = false;
+			activeController?.abort();
+			activeController = undefined;
+			setContext(undefined);
+			setBusy(false);
+			return hadPending;
+		}
+	};
+}
+
+/** Apply a completed nutrition refresh only to the matching recipe in the active collection. */
+export function applyScopedNutritionResult(options: {
+	recipes: Recipe[];
+	selected: Recipe | null;
+	targetRecipeId: string;
+	nutrition: Recipe['nutrition'];
+}): { applied: boolean; recipes: Recipe[]; selected: Recipe | null } {
+	const index = options.recipes.findIndex((recipe) => recipe.id === options.targetRecipeId);
+	if (index === -1) {
+		return {
+			applied: false,
+			recipes: options.recipes,
+			selected: options.selected
+		};
+	}
+	const updatedRecipe: Recipe = {
+		...options.recipes[index]!,
+		nutrition: options.nutrition,
+		nutritionStale: false
+	};
+	const nextRecipes = options.recipes.slice();
+	nextRecipes[index] = updatedRecipe;
+	const nextSelected =
+		options.selected?.id === options.targetRecipeId ? updatedRecipe : options.selected;
+	return {
+		applied: true,
+		recipes: nextRecipes,
+		selected: nextSelected
+	};
 }
