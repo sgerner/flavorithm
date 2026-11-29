@@ -87,6 +87,7 @@ export type VoiceControllerHost = {
 	onUnauthorized?: () => void | Promise<void>;
 	tick?: () => Promise<void>;
 	fetchImpl?: typeof fetch;
+	createAbortController?: () => AbortController | undefined;
 	getStorage?: () => Pick<Storage, 'getItem'> | null;
 	createCapture?: (callbacks: VoiceCaptureCallbacks) => VoiceCaptureLike;
 	onChange?: (snapshot: VoiceControllerSnapshot) => void;
@@ -124,6 +125,9 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let shoppingDictated = false;
 	let activeAccountId = '';
 	let availabilityRequestId = 0;
+	let probedOwnerId = '';
+	let activeProbeOwnerId = '';
+	let activeProbeAbort: (() => void) | null = null;
 
 	let capture: VoiceCaptureLike | undefined;
 	let returnFocus: HTMLElement | null = null;
@@ -244,27 +248,78 @@ export function createVoiceController(host: VoiceControllerHost) {
 		}
 	}
 
-	function probeLocalAvailability(ownerId: string) {
-		const fetchFn = host.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
-		if (!fetchFn || !ownerId) {
-			localAvailable = false;
-			emit();
+	function abortActiveProbe() {
+		availabilityRequestId++;
+		activeProbeAbort?.();
+	}
+
+	function resetAvailabilityProbe() {
+		abortActiveProbe();
+		probedOwnerId = '';
+		localAvailable = false;
+	}
+
+	function syncAvailability(modalOverride?: string) {
+		const ownerId = host.getUser()?.id ?? '';
+		const currentModal = modalOverride ?? host.getModal();
+		const shouldProbe =
+			Boolean(ownerId) &&
+			activeAccountId === ownerId &&
+			probedOwnerId !== ownerId &&
+			(provider === 'auto' || provider === 'local' || currentModal === 'settings');
+		if (!shouldProbe) {
+			if (activeProbeAbort) abortActiveProbe();
 			return;
 		}
+		if (activeProbeAbort) {
+			if (activeProbeOwnerId === ownerId) return;
+			abortActiveProbe();
+		}
+		const fetchFn =
+			host.fetchImpl ??
+			(typeof fetch === 'function'
+				? (...args: Parameters<typeof fetch>) => fetch(...args)
+				: undefined);
+		if (!fetchFn) return;
+		const controller = host.createAbortController
+			? host.createAbortController()
+			: typeof AbortController !== 'undefined'
+				? new AbortController()
+				: undefined;
+		let aborted = false;
 		const requestId = ++availabilityRequestId;
-		void fetchFn('/api/voice')
+		activeProbeOwnerId = ownerId;
+		activeProbeAbort = () => {
+			aborted = true;
+			activeProbeOwnerId = '';
+			activeProbeAbort = null;
+			controller?.abort();
+		};
+		let requestPromise: Promise<Response>;
+		try {
+			requestPromise = Promise.resolve(
+				controller ? fetchFn('/api/voice', { signal: controller.signal }) : fetchFn('/api/voice')
+			);
+		} catch {
+			requestPromise = Promise.reject(new Error('Voice probe failed'));
+		}
+		void requestPromise
 			.then((res) => (res.ok ? res.json() : null))
 			.then((data) => {
-				if (requestId !== availabilityRequestId) return;
-				if (host.getUser()?.id === ownerId) {
+				if (!aborted && requestId === availabilityRequestId && host.getUser()?.id === ownerId) {
 					localAvailable = Boolean(data?.localAvailable);
-					emit();
 				}
 			})
 			.catch(() => {
-				if (requestId !== availabilityRequestId) return;
-				if (host.getUser()?.id === ownerId) {
+				if (!aborted && requestId === availabilityRequestId && host.getUser()?.id === ownerId) {
 					localAvailable = false;
+				}
+			})
+			.finally(() => {
+				if (!aborted && requestId === availabilityRequestId && host.getUser()?.id === ownerId) {
+					probedOwnerId = ownerId;
+					activeProbeOwnerId = '';
+					activeProbeAbort = null;
 					emit();
 				}
 			});
@@ -278,10 +333,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 	function syncUser(user: User | null): { preservedRetained: boolean; switchedAccount: boolean } {
 		const nextId = user?.id ?? '';
 		if (!nextId) {
-			availabilityRequestId++;
+			const hadLocalAvailable = localAvailable;
+			resetAvailabilityProbe();
 			if (retained && capture?.hasRetainedAudio && binding?.ownerId) {
 				activeAccountId = binding.ownerId;
-				localAvailable = false;
 				emit();
 				return { preservedRetained: true, switchedAccount: false };
 			}
@@ -292,11 +347,9 @@ export function createVoiceController(host: VoiceControllerHost) {
 				apiKey = '';
 				provider = 'auto';
 				model = '';
-				localAvailable = false;
 				activeAccountId = '';
 				emit();
-			} else if (localAvailable) {
-				localAvailable = false;
+			} else if (hadLocalAvailable) {
 				emit();
 			}
 			return { preservedRetained: false, switchedAccount: false };
@@ -307,49 +360,49 @@ export function createVoiceController(host: VoiceControllerHost) {
 			(activeAccountId && activeAccountId !== nextId) || foreignRetained
 		);
 		if (switchedAccount) {
+			resetAvailabilityProbe();
 			clearSession(false);
 			shoppingTypedPrefix = '';
 			shoppingDictated = false;
 			apiKey = '';
-			localAvailable = false;
 			activeAccountId = nextId;
 			loadSavedPreferences(nextId);
 			emit();
-			probeLocalAvailability(nextId);
+			syncAvailability();
 			return { preservedRetained: false, switchedAccount: true };
 		}
 
 		if (hasRetainedForOwner(nextId)) {
 			activeAccountId = nextId;
 			emit();
-			probeLocalAvailability(nextId);
+			syncAvailability();
 			return { preservedRetained: true, switchedAccount: false };
 		}
 
 		if (activeAccountId !== nextId) {
+			resetAvailabilityProbe();
 			if (getBusy() && (!binding?.ownerId || binding.ownerId !== nextId)) {
 				clearSession(false);
 			}
 			activeAccountId = nextId;
-			localAvailable = false;
 			loadSavedPreferences(nextId);
 			emit();
-			probeLocalAvailability(nextId);
+			syncAvailability();
 			return { preservedRetained: false, switchedAccount: false };
 		}
 
+		syncAvailability();
 		return { preservedRetained: Boolean(retained), switchedAccount: false };
 	}
 
 	function signOut() {
-		availabilityRequestId++;
+		resetAvailabilityProbe();
 		clearSession(false);
 		shoppingTypedPrefix = '';
 		shoppingDictated = false;
 		apiKey = '';
 		provider = 'auto';
 		model = '';
-		localAvailable = false;
 		activeAccountId = '';
 		emit();
 	}
@@ -360,6 +413,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		overlay: boolean;
 		reviewingDraft: boolean;
 	}) {
+		syncAvailability(view.modal);
 		const target = getTarget();
 		if (!target) return;
 		if (getBusy() && !isVoiceTargetActive(target, view)) {
@@ -704,6 +758,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			if (provider === value) return;
 			provider = value;
 			emit();
+			syncAvailability();
 		},
 		setModel(value: string) {
 			if (model === value) return;
@@ -755,7 +810,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		resetShoppingDraft,
 		parseShoppingQuickAdd,
 		destroy() {
-			availabilityRequestId++;
+			abortActiveProbe();
 			clearSession(false);
 		}
 	};
