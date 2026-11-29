@@ -1,5 +1,6 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
+import { formatRecipeQuantity } from '#lib/domain.ts';
 import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
@@ -8,7 +9,7 @@ import {
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
-import type { AppState, Preferences, User } from '#lib/types.ts';
+import type { AppState, Preferences, ShoppingItem, User } from '#lib/types.ts';
 
 type StorageReader = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
@@ -69,6 +70,7 @@ export type KitchenExportResult = {
 };
 
 export const KITCHEN_EXPORT_FILENAME = 'flavorithm-kitchen.json';
+export const SHOPPING_EXPORT_FILENAME = 'flavorithm-shopping.txt';
 export const ACCOUNT_EXPORT_TIMEOUT_MS = 30_000;
 export const ACCOUNT_EXPORT_MAX_ATTEMPTS = 2;
 
@@ -747,4 +749,50 @@ export async function runExportKitchenWorkflow(
 	} finally {
 		options.setExporting(false);
 	}
+}
+
+export function formatShoppingListText(shopping: readonly ShoppingItem[]): string {
+	return shopping
+		.map(
+			(item) =>
+				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)} ${item.unit} ${item.name}`
+		)
+		.join('\n');
+}
+
+export async function runExportShoppingListWorkflow(options: {
+	shopping: readonly ShoppingItem[];
+	navigator?: {
+		share?: (data: { title: string; text: string }) => Promise<void>;
+		canShare?: (data: { title: string; text: string }) => boolean;
+		clipboard?: { writeText?: (text: string) => Promise<void> };
+	};
+	download: (content: string, filename: string, type: string) => void;
+	notify: (message: string) => void;
+}): Promise<void> {
+	if (!options.shopping.length) return;
+	const text = formatShoppingListText(options.shopping);
+	const shareData = { title: 'Shopping list', text };
+	const nav = options.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+	if (
+		typeof nav?.share === 'function' &&
+		(typeof nav.canShare !== 'function' || nav.canShare(shareData))
+	) {
+		try {
+			await nav.share(shareData);
+			return;
+		} catch (error) {
+			if ((error as { name?: string })?.name === 'AbortError') return;
+		}
+	}
+	if (typeof nav?.clipboard?.writeText === 'function') {
+		try {
+			await nav.clipboard.writeText(text);
+			options.notify('Shopping list copied.');
+			return;
+		} catch {
+			/* Fall back to file download when clipboard access is unavailable. */
+		}
+	}
+	options.download(text, SHOPPING_EXPORT_FILENAME, 'text/plain');
 }

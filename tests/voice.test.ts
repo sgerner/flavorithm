@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { getEventListeners } from 'node:events';
+import { createRequire } from 'node:module';
+import { beforeEach, test } from 'node:test';
+import type { User } from '../src/lib/types.ts';
+import type { VoiceProvider } from '../src/lib/voice-config.ts';
+import { makeMemoryStorage, mountReactiveScript } from './helpers/svelte-harness.ts';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
-const { transcribeVoice, validateVoiceAudio, localWhisperUrl } =
-	await import('../src/lib/server/voice.ts');
+const {
+	transcribeVoice,
+	validateVoiceAudio,
+	localWhisperUrl,
+	probeLocalWhisper,
+	resetLocalWhisperProbeCache
+} = await import('../src/lib/server/voice.ts');
+beforeEach(() => resetLocalWhisperProbeCache());
 const {
 	appendDictatedText,
 	appendVoiceTranscript,
@@ -940,4 +951,534 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 		modal: '',
 		resumeDialog: ''
 	});
+});
+
+test('probeLocalWhisper coalesces SvelteKit server_fetch wrappers, enforces 30s/5s TTLs, bounds 16 keys, and honors resetLocalWhisperProbeCache', async (t) => {
+	const oldUrl = process.env.WHISPER_TRANSCRIPTION_URL;
+	const oldKey = process.env.WHISPER_API_KEY;
+	const realNow = Date.now;
+	let fakeNow = 1_000_000;
+	Date.now = () => fakeNow;
+	t.after(() => {
+		Date.now = realNow;
+		if (oldUrl === undefined) delete process.env.WHISPER_TRANSCRIPTION_URL;
+		else process.env.WHISPER_TRANSCRIPTION_URL = oldUrl;
+		if (oldKey === undefined) delete process.env.WHISPER_API_KEY;
+		else process.env.WHISPER_API_KEY = oldKey;
+		resetLocalWhisperProbeCache();
+	});
+
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper:8000/v1/audio/transcriptions';
+	process.env.WHISPER_API_KEY = '  probe-token  ';
+
+	let upstreamCalls: string[] = [];
+	let releaseHealth!: () => void;
+	let gateHealth = true;
+	let fallbackStatus = 405;
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+		const target = String(input);
+		upstreamCalls.push(target);
+		if (target.endsWith('/health')) {
+			if (gateHealth) {
+				await new Promise<void>((resolve) => {
+					releaseHealth = resolve;
+				});
+			}
+			return new Response('not found', { status: 404 });
+		}
+		return new Response('', { status: fallbackStatus });
+	});
+
+	const makeNamedServerFetch = (): typeof fetch => {
+		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		return server_fetch;
+	};
+	const makeKitCreateFetchWrapper = (): typeof fetch => {
+		const noop = () => {};
+		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		return (input, init) => {
+			const response = server_fetch(input, init);
+			response.catch(noop);
+			return response;
+		};
+	};
+
+	// Benchmark scenario: 10 concurrent signed-in GET /api/voice loads across server_fetch wrappers
+	// coalesce to 2 upstream calls (1 /health + 1 fallback GET) instead of 20.
+	const concurrentPromises = Array.from({ length: 10 }, (_, index) =>
+		route.GET({
+			locals: { user: { id: `user-${index}` } },
+			fetch: index % 2 === 0 ? makeNamedServerFetch() : makeKitCreateFetchWrapper(),
+			request: new Request('https://flavorithm.example/api/voice')
+		} as any)
+	);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(upstreamCalls, ['http://whisper:8000/health']);
+	gateHealth = false;
+	releaseHealth();
+
+	const responses = await Promise.all(concurrentPromises);
+	const bodies = await Promise.all(responses.map((response) => response.json()));
+	assert.equal(
+		bodies.every((body) => body.localAvailable === true),
+		true
+	);
+	assert.deepEqual(upstreamCalls, [
+		'http://whisper:8000/health',
+		'http://whisper:8000/v1/audio/transcriptions'
+	]);
+
+	// Normalized URL and trimmed API key hit the 30s positive cache with 0 additional upstream requests.
+	upstreamCalls = [];
+	process.env.WHISPER_TRANSCRIPTION_URL = '  HTTP://WHISPER:8000/v1/audio/transcriptions  ';
+	process.env.WHISPER_API_KEY = 'probe-token';
+	fakeNow += 29_999;
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.equal(await probeLocalWhisper(), true);
+	assert.deepEqual(upstreamCalls, []);
+
+	// At 30s expiry, memorized direct mode skips /health and issues only 1 direct GET across 10 concurrent loads.
+	fakeNow += 1;
+	const refreshWave = await Promise.all(
+		Array.from({ length: 10 }, () => probeLocalWhisper(makeKitCreateFetchWrapper()))
+	);
+	assert.equal(refreshWave.every(Boolean), true);
+	assert.deepEqual(upstreamCalls, ['http://whisper:8000/v1/audio/transcriptions']);
+
+	// Editing WHISPER_API_KEY or WHISPER_TRANSCRIPTION_URL invalidates cache keys immediately.
+	upstreamCalls = [];
+	process.env.WHISPER_API_KEY = 'rotated-token';
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.deepEqual(upstreamCalls, [
+		'http://whisper:8000/health',
+		'http://whisper:8000/v1/audio/transcriptions'
+	]);
+
+	// Negative outcome caches false for 5s (not 30s) so setup-whisper.sh recovers after 5s.
+	upstreamCalls = [];
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper-down:8080/inference';
+	fallbackStatus = 503;
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), false);
+	assert.equal(upstreamCalls.length, 2);
+
+	upstreamCalls = [];
+	fakeNow += 4_999;
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), false);
+	assert.deepEqual(upstreamCalls, []);
+
+	fallbackStatus = 200;
+	fakeNow += 1;
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.equal(upstreamCalls.length, 2);
+
+	// Bounding cache map to 16 entries evicts least-recently-used key while keeping recent 16.
+	resetLocalWhisperProbeCache();
+	upstreamCalls = [];
+	for (let i = 0; i < 17; i++) {
+		process.env.WHISPER_TRANSCRIPTION_URL = `http://whisper-${i}:8000/v1/audio/transcriptions`;
+		assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	}
+	upstreamCalls = [];
+	// Entry 1..16 remain cached.
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper-1:8000/v1/audio/transcriptions';
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.deepEqual(upstreamCalls, []);
+	// Entry 0 was evicted and re-probes.
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper-0:8000/v1/audio/transcriptions';
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.equal(upstreamCalls.length, 2);
+
+	// resetLocalWhisperProbeCache clears cached entries immediately.
+	upstreamCalls = [];
+	resetLocalWhisperProbeCache();
+	assert.equal(await probeLocalWhisper(makeNamedServerFetch()), true);
+	assert.equal(upstreamCalls.length, 2);
+});
+
+test('probeLocalWhisper memorizes direct mode after /health 404/405 and re-checks /health once if direct GET returns 404', async (t) => {
+	const oldUrl = process.env.WHISPER_TRANSCRIPTION_URL;
+	const oldKey = process.env.WHISPER_API_KEY;
+	const realNow = Date.now;
+	let fakeNow = 5_000_000;
+	Date.now = () => fakeNow;
+	t.after(() => {
+		Date.now = realNow;
+		if (oldUrl === undefined) delete process.env.WHISPER_TRANSCRIPTION_URL;
+		else process.env.WHISPER_TRANSCRIPTION_URL = oldUrl;
+		if (oldKey === undefined) delete process.env.WHISPER_API_KEY;
+		else process.env.WHISPER_API_KEY = oldKey;
+		resetLocalWhisperProbeCache();
+	});
+
+	delete process.env.WHISPER_API_KEY;
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper-direct:8000/v1/audio/transcriptions';
+
+	let healthStatus = 405;
+	let directStatus = 405;
+	const calls: string[] = [];
+	const fetcher: typeof fetch = async (input) => {
+		const target = String(input);
+		calls.push(target);
+		if (target.endsWith('/health')) return new Response('', { status: healthStatus });
+		return new Response('', { status: directStatus });
+	};
+
+	// 1. /health returns 405 and fallback GET succeeds -> records direct mode.
+	assert.equal(await probeLocalWhisper(fetcher), true);
+	assert.deepEqual(calls, [
+		'http://whisper-direct:8000/health',
+		'http://whisper-direct:8000/v1/audio/transcriptions'
+	]);
+
+	// 2. Subsequent refresh skips /health and probes direct endpoint once.
+	calls.length = 0;
+	fakeNow += 30_000;
+	assert.equal(await probeLocalWhisper(fetcher), true);
+	assert.deepEqual(calls, ['http://whisper-direct:8000/v1/audio/transcriptions']);
+
+	// 3. Direct GET returning 404 re-checks /health once; if /health is 200 OK, returns true and switches back to health mode.
+	calls.length = 0;
+	directStatus = 404;
+	healthStatus = 200;
+	fakeNow += 30_000;
+	assert.equal(await probeLocalWhisper(fetcher), true);
+	assert.deepEqual(calls, [
+		'http://whisper-direct:8000/v1/audio/transcriptions',
+		'http://whisper-direct:8000/health'
+	]);
+
+	// Next refresh uses health mode directly (/health 200 -> 1 call).
+	calls.length = 0;
+	fakeNow += 30_000;
+	assert.equal(await probeLocalWhisper(fetcher), true);
+	assert.deepEqual(calls, ['http://whisper-direct:8000/health']);
+
+	// 4. Switch back to direct mode, then have both direct GET and /health return 404 -> returns false in 2 calls without looping.
+	calls.length = 0;
+	healthStatus = 404;
+	directStatus = 200;
+	fakeNow += 30_000;
+	assert.equal(await probeLocalWhisper(fetcher), true);
+	assert.deepEqual(calls, [
+		'http://whisper-direct:8000/health',
+		'http://whisper-direct:8000/v1/audio/transcriptions'
+	]);
+
+	calls.length = 0;
+	directStatus = 404;
+	healthStatus = 404;
+	fakeNow += 30_000;
+	assert.equal(await probeLocalWhisper(fetcher), false);
+	assert.deepEqual(calls, [
+		'http://whisper-direct:8000/v1/audio/transcriptions',
+		'http://whisper-direct:8000/health'
+	]);
+});
+
+test('probeLocalWhisper isolates caller AbortSignals without aborting shared probes, caching false negatives, or leaking listeners', async (t) => {
+	const oldUrl = process.env.WHISPER_TRANSCRIPTION_URL;
+	t.after(() => {
+		if (oldUrl === undefined) delete process.env.WHISPER_TRANSCRIPTION_URL;
+		else process.env.WHISPER_TRANSCRIPTION_URL = oldUrl;
+		resetLocalWhisperProbeCache();
+	});
+	process.env.WHISPER_TRANSCRIPTION_URL = 'http://whisper-shared:8080/inference';
+
+	// Already-aborted caller returns false immediately without invoking fetcher or caching false.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	let fetcherInvocations = 0;
+	let observedUpstreamSignal: AbortSignal | undefined;
+	let resolveUpstream!: (response: Response) => void;
+	const sharedFetcher: typeof fetch = async (_input, init) => {
+		fetcherInvocations++;
+		observedUpstreamSignal = init?.signal ?? undefined;
+		return new Promise<Response>((resolve) => {
+			resolveUpstream = resolve;
+		});
+	};
+
+	assert.equal(await probeLocalWhisper(sharedFetcher, preAborted.signal), false);
+	assert.equal(fetcherInvocations, 0);
+	assert.equal(getEventListeners(preAborted.signal, 'abort').length, 0);
+
+	// Start two concurrent callers sharing one probe; aborting caller A leaves caller B and upstream probe intact.
+	const callerA = new AbortController();
+	const callerB = new AbortController();
+	const pendingA = probeLocalWhisper(sharedFetcher, callerA.signal);
+	const pendingB = probeLocalWhisper(sharedFetcher, callerB.signal);
+
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(fetcherInvocations, 1);
+	assert.equal(getEventListeners(callerA.signal, 'abort').length, 1);
+	assert.equal(getEventListeners(callerB.signal, 'abort').length, 1);
+
+	callerA.abort();
+	assert.equal(await pendingA, false);
+	assert.equal(getEventListeners(callerA.signal, 'abort').length, 0);
+	assert.equal(observedUpstreamSignal?.aborted, false);
+
+	resolveUpstream(Response.json({ status: 'ok' }));
+	assert.equal(await pendingB, true);
+	assert.equal(getEventListeners(callerB.signal, 'abort').length, 0);
+
+	// Cache holds the true upstream result (not a false negative from callerA disconnecting).
+	assert.equal(await probeLocalWhisper(sharedFetcher), true);
+	assert.equal(fetcherInvocations, 1);
+});
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteClient = nodeRequire('svelte/internal/client') as {
+	flush: (fn?: () => void) => void;
+};
+
+type VoicePageHarnessApi = {
+	user: User | null;
+	modal: string;
+	voiceProvider: VoiceProvider;
+	voiceModel: string;
+	voiceApiKey: string;
+	readonly localVoiceAvailable: boolean;
+};
+
+const VOICE_PROBE_REACTIVE_SCRIPT = `
+	import { untrack } from 'svelte';
+	import type { User } from '#lib/types.ts';
+	import {
+		readStoredVoicePreferences,
+		shouldProbeLocalVoice,
+		startLocalVoiceProbe,
+		type VoiceProvider
+	} from '#lib/voice-config.ts';
+
+	let user = $state<User | null>(null);
+	let modal = $state('');
+	let voiceProvider = $state<VoiceProvider>('auto');
+	let voiceModel = $state('');
+	let voiceApiKey = $state('');
+	let localVoiceAvailable = $state(false);
+	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeVoice = $derived(
+		shouldProbeLocalVoice({
+			voiceOwner,
+			probedVoiceOwner,
+			voiceProvider,
+			modal
+		})
+	);
+
+	$effect(() => {
+		const owner = voiceOwner;
+		if (typeof window === 'undefined') return;
+		untrack(() => {
+			voiceApiKey = '';
+			const stored = readStoredVoicePreferences(localStorage, owner);
+			voiceProvider = stored.provider;
+			voiceModel = stored.model;
+			localVoiceAvailable = false;
+			probedVoiceOwner = '';
+		});
+	});
+
+	$effect(() => {
+		if (typeof window === 'undefined' || !shouldProbeVoice) return;
+		const owner = voiceOwner;
+		return startLocalVoiceProbe({
+			owner,
+			getCurrentUserId: () => user?.id,
+			setLocalVoiceAvailable: (available) => {
+				localVoiceAvailable = available;
+			},
+			setProbedVoiceOwner: (probedOwner) => {
+				probedVoiceOwner = probedOwner;
+			}
+		});
+	});
+
+	(globalThis as any).__exposeHarness({
+		get user() { return user; },
+		set user(value: User | null) { user = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; }
+	});
+`;
+
+function createVoicePageHarness(options: {
+	fetchImpl: typeof fetch;
+	includeAbortController?: boolean;
+	initialStorage?: Record<string, string>;
+}) {
+	const storage = makeMemoryStorage();
+	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
+		storage.setItem(key, value);
+	}
+	const mounted = mountReactiveScript<VoicePageHarnessApi>(VOICE_PROBE_REACTIVE_SCRIPT, {
+		filename: 'voice-probe-harness.svelte',
+		storage,
+		fetch: options.fetchImpl,
+		...(options.includeAbortController === false
+			? { extraGlobals: { AbortController: undefined } }
+			: {})
+	});
+	svelteClient.flush();
+	return { api: mounted.api, storage, dispose: mounted.dispose };
+}
+
+test('voice-config reactive probe flow gates /api/voice probes on auto/local/settings, preserves voiceApiKey, aborts in-flight probes on cleanup, and tolerates missing AbortController', async () => {
+	const voiceRequests: Array<{ signal?: AbortSignal; resolve: (response: Response) => void }> = [];
+	const harness = createVoicePageHarness({
+		initialStorage: {
+			'flavorithm-voice:user-cloud': JSON.stringify({
+				provider: 'groq',
+				model: 'whisper-large-v3-turbo'
+			}),
+			'flavorithm-voice:user-browser': JSON.stringify({
+				provider: 'browser',
+				model: ''
+			}),
+			'flavorithm-voice:user-deepgram': JSON.stringify({
+				provider: 'deepgram',
+				model: 'nova-3'
+			})
+		},
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url === '/api/voice') {
+				return new Promise<Response>((resolve) => {
+					voiceRequests.push({ signal: init?.signal ?? undefined, resolve });
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const flushMicrotasks = async () => {
+			await new Promise((resolve) => setImmediate(resolve));
+			svelteClient.flush();
+		};
+
+		// Non-local providers (browser, deepgram, groq) skip eager startup /api/voice fetches.
+		for (const id of ['user-browser', 'user-deepgram', 'user-cloud']) {
+			svelteClient.flush(() => {
+				api.user = {
+					id,
+					householdId: 'hh-1',
+					name: 'Chef',
+					email: `${id}@example.com`,
+					emailVerified: true
+				};
+			});
+			await flushMicrotasks();
+			assert.equal(voiceRequests.length, 0, `must not eagerly probe /api/voice for ${id}`);
+		}
+
+		// Opening Settings probes lazily while keeping voiceApiKey intact.
+		assert.equal(api.voiceProvider, 'groq');
+		svelteClient.flush(() => {
+			api.voiceApiKey = 'gsk_in_memory_secret';
+			api.modal = 'settings';
+		});
+		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
+		assert.equal(voiceRequests.length, 1);
+		assert.equal(voiceRequests[0].signal?.aborted, false);
+
+		// Closing Settings before settlement aborts in-flight /api/voice without marking owner probed.
+		svelteClient.flush(() => {
+			api.modal = '';
+		});
+		assert.equal(voiceRequests[0].signal?.aborted, true);
+		voiceRequests[0].resolve(Response.json({ localAvailable: true }));
+		await flushMicrotasks();
+		assert.equal(api.localVoiceAvailable, false);
+		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
+
+		// Reopening Settings retries because the earlier probe was aborted before settlement.
+		svelteClient.flush(() => {
+			api.modal = 'settings';
+		});
+		assert.equal(voiceRequests.length, 2);
+		voiceRequests[1].resolve(Response.json({ localAvailable: true }));
+		await flushMicrotasks();
+		assert.equal(api.localVoiceAvailable, true);
+		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
+
+		// After non-aborted settlement, closing/reopening Settings or switching to local/auto does not re-probe.
+		svelteClient.flush(() => {
+			api.modal = '';
+		});
+		svelteClient.flush(() => {
+			api.modal = 'settings';
+		});
+		svelteClient.flush(() => {
+			api.voiceProvider = 'local';
+			api.modal = '';
+		});
+		svelteClient.flush(() => {
+			api.voiceProvider = 'auto';
+		});
+		await flushMicrotasks();
+		assert.equal(voiceRequests.length, 2);
+
+		// Signing out and back in as an auto-provider user resets localVoiceAvailable and probes once.
+		svelteClient.flush(() => {
+			api.user = null;
+		});
+		assert.equal(api.localVoiceAvailable, false);
+		svelteClient.flush(() => {
+			api.user = {
+				id: 'user-auto',
+				householdId: 'hh-2',
+				name: 'Auto Chef',
+				email: 'auto@example.com',
+				emailVerified: true
+			};
+		});
+		assert.equal(voiceRequests.length, 3);
+		voiceRequests[2].resolve(Response.json({ localAvailable: true }));
+		await flushMicrotasks();
+		assert.equal(api.localVoiceAvailable, true);
+	} finally {
+		harness.dispose();
+	}
+
+	// VM sandbox without AbortController (matching planner.test.ts) still probes cleanly on auto.
+	let noAbortCalls = 0;
+	const noAbortHarness = createVoicePageHarness({
+		includeAbortController: false,
+		fetchImpl: async (input, init) => {
+			if (String(input) === '/api/voice') {
+				noAbortCalls++;
+				assert.equal(init, undefined);
+				return Response.json({ localAvailable: true });
+			}
+			return Response.json({ ok: true });
+		}
+	});
+	try {
+		svelteClient.flush(() => {
+			noAbortHarness.api.user = {
+				id: 'user-vm',
+				householdId: 'hh-vm',
+				name: 'VM Chef',
+				email: 'vm@example.com',
+				emailVerified: true
+			};
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(noAbortCalls, 1);
+		assert.equal(noAbortHarness.api.localVoiceAvailable, true);
+	} finally {
+		noAbortHarness.dispose();
+	}
 });

@@ -1,10 +1,6 @@
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
-	import {
-		recipeCardCoverLoading,
-		recipeImageError,
-		recipePlaceholder
-	} from '#lib/recipe-cover.ts';
+	import { recipeCardCoverLoading, recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
@@ -19,7 +15,6 @@
 	import {
 		backdropMotion,
 		dialogMotion,
-		fadeMotion,
 		motionDuration,
 		prefersReducedMotion,
 		revealMotion
@@ -38,7 +33,6 @@
 		CalendarDays,
 		Camera,
 		Carrot,
-		Check,
 		ChefHat,
 		Clock,
 		Download,
@@ -49,7 +43,6 @@
 		Plus,
 		RefreshCw,
 		Settings,
-		Share2,
 		ShoppingBasket,
 		SlidersHorizontal,
 		Sparkles,
@@ -126,6 +119,7 @@
 	import ScanPhotoInput from '#lib/components/ScanPhotoInput.svelte';
 	import ScanStatusBanner from '#lib/components/ScanStatusBanner.svelte';
 	import SettingsModal from '#lib/components/SettingsModal.svelte';
+	import ShoppingView from '#lib/components/ShoppingView.svelte';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
 	import {
@@ -145,7 +139,12 @@
 		type VoiceState,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
-	import { voiceProviders, type VoiceProvider } from '#lib/voice-config.ts';
+	import {
+		readStoredVoicePreferences,
+		shouldProbeLocalVoice,
+		startLocalVoiceProbe,
+		type VoiceProvider
+	} from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,
@@ -162,6 +161,7 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		applyOnboardingPreferences,
+		createToastController,
 		entitledChatGPTAccountId,
 		isFocusManagedByVoiceUi,
 		reconcileChatGPTPreferences,
@@ -191,7 +191,11 @@
 		quarantineLegacyKitchen,
 		sanitizeKitchenState
 	} from '#lib/guest-storage.ts';
-	import { downloadExportFile, runExportKitchenWorkflow } from '#lib/kitchen-export.ts';
+	import {
+		downloadExportFile,
+		runExportKitchenWorkflow,
+		runExportShoppingListWorkflow
+	} from '#lib/kitchen-export.ts';
 	import { createKitchenSync } from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
@@ -244,7 +248,20 @@
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
-	let toastVersion = 0;
+	const { isFocusInToast, dismissToast, trackToastClearance, notify, handleWindowFocusIn } =
+		createToastController({
+			getToast: () => toast,
+			setToast: (next) => {
+				toast = next;
+			},
+			setToastUndo: (next) => {
+				toastUndo = next;
+			},
+			setToastActionLabel: (next) => {
+				toastActionLabel = next;
+			},
+			getOwnerKey: () => `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+		});
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -479,6 +496,15 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeVoice = $derived(
+		shouldProbeLocalVoice({
+			voiceOwner,
+			probedVoiceOwner,
+			voiceProvider,
+			modal
+		})
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -486,32 +512,27 @@
 			clearVoiceSession(false);
 			shoppingVoiceInput = false;
 			voiceApiKey = '';
-			voiceProvider = 'auto';
-			voiceModel = '';
+			const stored = readStoredVoicePreferences(safeBrowserStorage('localStorage'), owner);
+			voiceProvider = stored.provider;
+			voiceModel = stored.model;
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
-		if (owner) {
-			try {
-				const saved = JSON.parse(localStorage.getItem(`flavorithm-voice:${owner}`) || '{}');
-				const spec = voiceProviders.find((item) => item.id === saved.provider);
-				if (spec) {
-					voiceProvider = spec.id;
-					voiceModel =
-						'models' in spec
-							? (spec.models as readonly string[]).includes(saved.model)
-								? saved.model
-								: spec.models[0]
-							: '';
-				}
-			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
-		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		if (typeof window === 'undefined' || !shouldProbeVoice) return;
+		const owner = voiceOwner;
+		return startLocalVoiceProbe({
+			owner,
+			getCurrentUserId: () => user?.id,
+			setLocalVoiceAvailable: (available) => {
+				localVoiceAvailable = available;
+			},
+			setProbedVoiceOwner: (probedOwner) => {
+				probedVoiceOwner = probedOwner;
+			}
+		});
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -830,41 +851,11 @@
 				.filter(Boolean)
 		)
 	);
-	let checkedCount = $derived(kitchen.shopping.filter((item) => item.checked).length);
-	let visibleShopping = $derived(
-		shoppingFilter === 'unpurchased'
-			? kitchen.shopping.filter((item) => !item.checked)
-			: kitchen.shopping
-	);
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
 	let plannerMeals = $derived(partitionMealsSinglePass(kitchen.meals));
 	let hasSampleRecords = $derived(
 		page === 'planner' ? hasSampleData(kitchen, plannerMeals.hasSampleMeal) : hasSampleData(kitchen)
 	);
-	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
-		toast = message;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
-		toastActionLabel = undo ? actionLabel : 'Undo';
-		toastUndo = undo
-			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
-					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
-				}
-			: null;
-		const version = ++toastVersion;
-		setTimeout(
-			() => {
-				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-				}
-			},
-			undo ? 10000 : 4200
-		);
-	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
 		normalizeShoppingItem(item, editingShoppingDraft?.id === item.id ? editingShoppingDraft : null);
 	}
@@ -3051,7 +3042,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -3110,11 +3102,6 @@
 		notify(
 			`${recipe.title} deleted, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
 		);
-	}
-	function shoppingSourceLabel(sourceKey?: string) {
-		if (sourceKey?.startsWith('recipe:')) return 'Recipe';
-		if (sourceKey?.startsWith('week:')) return 'Meal plan';
-		return 'Added by you';
 	}
 	function commitInlineEdits() {
 		if (pantryDraft) {
@@ -4222,32 +4209,11 @@
 	}
 
 	async function exportList() {
-		if (!kitchen.shopping.length) return;
-		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
-			.join('\n');
-		const shareData = { title: 'Shopping list', text };
-		if (
-			typeof navigator.share === 'function' &&
-			(typeof navigator.canShare !== 'function' || navigator.canShare(shareData))
-		) {
-			try {
-				await navigator.share(shareData);
-				return;
-			} catch (e) {
-				if ((e as { name?: string })?.name === 'AbortError') return;
-			}
-		}
-		if (typeof navigator.clipboard?.writeText === 'function') {
-			try {
-				await navigator.clipboard.writeText(text);
-				notify('Shopping list copied.');
-				return;
-			} catch {
-				/* Fall back to file download when clipboard access is unavailable. */
-			}
-		}
-		downloadExportFile(text, 'flavorithm-shopping.txt', 'text/plain');
+		await runExportShoppingListWorkflow({
+			shopping: kitchen.shopping,
+			download: downloadExportFile,
+			notify
+		});
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -4291,7 +4257,11 @@
 		runEscapeKeydownWorkflow({
 			key: e.key,
 			defaultPrevented: e.defaultPrevented,
-			preventDefault: () => e.preventDefault(),
+			preventDefault: () => e.preventDefault?.(),
+			target: e.target,
+			hasToast: Boolean(toast),
+			isFocusInToast,
+			dismissToast,
 			modal,
 			hasSelected: Boolean(selected),
 			hasEditingRecipe: Boolean(editingRecipe),
@@ -4314,6 +4284,10 @@
 				selected = null;
 				selectedMealServings = undefined;
 				selectedDetailTab = 'recipe';
+			},
+			closeButler: () => {
+				if (butlerChat) void butlerChat.close();
+				else butlerOpen = false;
 			},
 			cancelEditingShoppingItem
 		});
@@ -4390,7 +4364,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <ScanPhotoInput
 	bind:inputEl={imageInput}
 	inert={(!!modal && modal !== 'pantry') || !!selected || !!editingRecipe || butlerOpen}
@@ -4524,7 +4498,7 @@
 								>
 							</div>
 						</div>
-						<div class="banner-visual">
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
 							<img
 								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 								alt="A colorful bowl of fresh vegetables and greens"
@@ -4604,6 +4578,7 @@
 								<div class="recipe-image">
 									<button
 										class="image-open"
+										use:recipeCover={recipe}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -4612,7 +4587,6 @@
 										aria-label={`Open ${recipe.title}`}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt={recipe.title}
 											loading={recipeCardCoverLoading(i)}
 										/></button
@@ -4746,198 +4720,28 @@
 					onClearLeftovers={clearMealLeftovers}
 				/>
 			{:else if page === 'shopping'}
-				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-					<div>
-						<h1>Shopping list<span class="heading-spark" aria-hidden="true">✴</span></h1>
-						<p>
-							Generated rows show their recipe or meal-plan source. Editing a row keeps your changes
-							visible until that source is refreshed.
-						</p>
-					</div>
-					<button class="secondary" disabled={!kitchen.shopping.length} onclick={exportList}
-						><Share2 size={17} /> Share list</button
-					>
-				</section>
-				<div class="shopping-layout">
-					<div>
-						<div class="section-line">
-							<h2>Items to buy</h2>
-							<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
-						</div>
-						<div
-							class="shopping-progress"
-							role="progressbar"
-							aria-label="Shopping progress"
-							aria-valuemin={0}
-							aria-valuemax={kitchen.shopping.length}
-							aria-valuenow={checkedCount}
-						>
-							<span
-								style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
-							></span>
-						</div>
-						<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-							{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
-									type="button"
-									class:active={shoppingFilter === option.id}
-									aria-pressed={shoppingFilter === option.id}
-									onclick={() => {
-										if (option.id === 'unpurchased' && editingShoppingId) {
-											const active = kitchen.shopping.find(
-												(entry) => entry.id === editingShoppingId
-											);
-											if (active?.checked) {
-												applyShoppingEdit(active);
-												clearEditingShoppingState();
-											}
-										}
-										shoppingFilter = option.id;
-									}}>{option.label}<span>{option.count}</span></button
-								>{/each}
-						</div>
-						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
-						<form
-							class="inline-add"
-							onsubmit={(e) => {
-								e.preventDefault();
-								addShoppingQuickItem();
-							}}
-						>
-							<Plus size={18} /><input
-								aria-label="Add shopping item"
-								placeholder="Anything else for the basket?"
-								maxlength="2000"
-								bind:value={shoppingText}
-								oninput={() => {
-									if (!shoppingText.trim()) shoppingVoiceInput = false;
-								}}
-							/><button
-								bind:this={shoppingMicButton}
-								type="button"
-								class="icon-button"
-								aria-label="Dictate shopping items"
-								aria-disabled={voiceBusy || undefined}
-								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
-						</form>
-						{#each visibleShopping as item (item.id)}<div
-								class:checked={item.checked}
-								class="shopping-row"
-								animate:flip={{ duration: motionDuration(200) }}
-								in:revealMotion|global={{ y: 8, duration: 200 }}
-								out:fadeMotion={{ duration: 120 }}
-							>
-								<button
-									type="button"
-									role="checkbox"
-									aria-checked={item.checked}
-									class="check-box"
-									class:checked={item.checked}
-									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
-									onclick={() => {
-										item.checked = !item.checked;
-										if (
-											shoppingFilter === 'unpurchased' &&
-											item.checked &&
-											editingShoppingId === item.id
-										) {
-											applyShoppingEdit(item);
-											clearEditingShoppingState();
-										}
-									}}
-									>{#if item.checked}<Check size={16} />{/if}</button
-								>
-								{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
-										class="shopping-edit-form"
-										novalidate
-										onsubmit={(e) => {
-											e.preventDefault();
-											void finishEditingShoppingItem(item);
-										}}
-									>
-										<div class="shopping-item-edit">
-											<input
-												class="shopping-name"
-												data-shopping-name={item.id}
-												aria-label="Shopping item name"
-												bind:value={editingShoppingDraft.name}
-												maxlength="200"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
-										</div>
-										<span class="shopping-quantity"
-											><input
-												aria-label={`Quantity of ${item.name}`}
-												type="number"
-												min="0.01"
-												max="1000000"
-												step="0.01"
-												bind:value={editingShoppingDraft.quantity}
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><input
-												aria-label={`Unit for ${item.name}`}
-												bind:value={editingShoppingDraft.unit}
-												maxlength="40"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/></span
-										>
-										<button type="submit" class="text-button">Done</button>
-									</form>
-								{:else}
-									<div class="shopping-item-edit">
-										<button
-											type="button"
-											tabindex="-1"
-											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
-										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
-									</div>
-									<span class="shopping-quantity"
-										>{item.quantity}
-										{item.unit}<button
-											type="button"
-											class="text-button"
-											data-shopping-edit={item.id}
-											aria-label={`Edit ${item.name}`}
-											onclick={() => void startEditingShoppingItem(item)}>Edit</button
-										></span
-									>
-								{/if}
-								<button
-									type="button"
-									class="icon-button"
-									aria-label={`Remove ${item.name}`}
-									onclick={() => removeShoppingItem(item)}><X size={15} /></button
-								>
-							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
-								<ShoppingBasket size={40} />
-								<h3>Your shopping list is empty</h3>
-								<p>Add a recipe or shop your meal plan to make a list.</p>
-								<button class="secondary" onclick={() => navigate('discover')}
-									>Browse recipes <ArrowRight size={16} /></button
-								>
-							</div>{:else if !visibleShopping.length}<div class="shopping-complete">
-								<p>
-									<Check size={16} />All {checkedCount}
-									{checkedCount === 1 ? 'item' : 'items'} purchased.
-								</p>
-								<button class="text-button" onclick={movePurchasedToPantry}
-									>Put purchased items in my pantry <ArrowRight size={16} /></button
-								>
-							</div>{/if}
-						{#if !kitchen.shopping.length || visibleShopping.length}<button
-								class="text-button shopping-transfer"
-								onclick={movePurchasedToPantry}
-								>Put purchased items in my pantry <ArrowRight size={16} /></button
-							>{/if}
-					</div>
-				</div>
+				<ShoppingView
+					bind:shopping={kitchen.shopping}
+					bind:shoppingFilter
+					bind:shoppingText
+					bind:shoppingVoiceInput
+					bind:editingShoppingId
+					bind:editingShoppingDraft
+					bind:shoppingMicButton
+					{voiceBusy}
+					showVoiceSession={voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}
+					{voiceSession}
+					onExportList={exportList}
+					onAddQuickItem={addShoppingQuickItem}
+					onDictateShopping={dictateShopping}
+					onApplyShoppingEdit={applyShoppingEdit}
+					onClearEditingShoppingState={clearEditingShoppingState}
+					onStartEditingShoppingItem={(item) => void startEditingShoppingItem(item)}
+					onFinishEditingShoppingItem={(item) => void finishEditingShoppingItem(item)}
+					onRemoveShoppingItem={removeShoppingItem}
+					onMovePurchasedToPantry={movePurchasedToPantry}
+					onBrowseRecipes={() => navigate('discover')}
+				/>
 			{/if}
 		</div>
 	</main>
@@ -4945,16 +4749,15 @@
 <div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
-{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+{#if toast}<div
+		class="toast"
+		use:trackToastClearance={toast}
+		transition:revealMotion|global={{ y: 25, duration: 250 }}
+	>
 		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
 				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
+			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
+			><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
@@ -5422,66 +5225,6 @@
 		min-height: 44px;
 		min-width: 44px;
 	}
-	.shopping-edit-form {
-		display: contents;
-	}
-	.shopping-item-edit {
-		min-width: 100px;
-		flex: 1 1 180px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	button.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 8px 5px;
-		display: flex;
-		align-items: center;
-		text-align: left;
-		font-weight: 500;
-		overflow-wrap: anywhere;
-	}
-	.shopping-row.checked button.shopping-name {
-		color: var(--muted);
-	}
-	input.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 16px;
-		font-weight: 500;
-	}
-	.shopping-source {
-		padding-left: 5px;
-		color: var(--muted);
-		font-size: 12px;
-	}
-	.shopping-row .shopping-quantity {
-		margin-left: auto;
-		display: flex;
-		align-items: center;
-		gap: 5px;
-		white-space: nowrap;
-	}
-	.shopping-quantity input {
-		min-width: 0;
-		min-height: 44px;
-		width: 72px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		text-align: right;
-		font-size: 16px;
-	}
-	.shopping-quantity input:last-child {
-		width: 70px;
-		text-align: left;
-	}
 	@media (max-width: 650px) {
 		.expiry-filters {
 			display: grid;
@@ -5496,17 +5239,6 @@
 		}
 		.expiry-filters :global(button.active) {
 			padding-inline: 5px;
-		}
-		.shopping-row {
-			flex-wrap: wrap;
-			align-items: center;
-		}
-		.shopping-item-edit {
-			flex-basis: calc(100% - 66px);
-		}
-		.shopping-quantity {
-			flex: 1 1 auto;
-			margin-left: 44px !important;
 		}
 	}
 	@media (forced-colors: active) {

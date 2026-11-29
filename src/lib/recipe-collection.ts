@@ -48,6 +48,46 @@ export function filterTabsOverflow(metrics: {
 	};
 }
 
+export function scrollActiveFilterTabIntoView(
+	container: Pick<
+		HTMLElement,
+		| 'scrollLeft'
+		| 'clientWidth'
+		| 'scrollWidth'
+		| 'getBoundingClientRect'
+		| 'querySelectorAll'
+		| 'scrollTo'
+	>,
+	activeCategory: string,
+	reducedMotion = false
+): { left: boolean; right: boolean } {
+	const targetKey = activeCategory.trim().toLowerCase() || 'all';
+	const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+	const pill = buttons.find((button) => button.dataset.category === targetKey);
+	if (pill) {
+		const containerRect = container.getBoundingClientRect();
+		const pillRect = pill.getBoundingClientRect();
+		const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
+		const left = filterTabScrollTarget({
+			clientWidth: container.clientWidth,
+			scrollWidth: container.scrollWidth,
+			pillLeft,
+			pillWidth: pillRect.width
+		});
+		if (Math.abs(container.scrollLeft - left) > 1) {
+			container.scrollTo({
+				left,
+				behavior: reducedMotion ? 'instant' : 'smooth'
+			});
+		}
+	}
+	return filterTabsOverflow({
+		scrollLeft: container.scrollLeft,
+		clientWidth: container.clientWidth,
+		scrollWidth: container.scrollWidth
+	});
+}
+
 export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
 	return (
 		nutrition.calories === 0 &&

@@ -173,7 +173,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -198,7 +199,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 </style>

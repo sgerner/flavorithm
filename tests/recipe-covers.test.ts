@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import { compile, parse, type AST } from 'svelte/compiler';
 import { COVER_PATH, MAX_COVER_BYTES } from '../src/lib/cover-upload.ts';
 import {
 	MOBILE_CALENDAR_MEDIA_QUERY,
@@ -12,6 +13,7 @@ import {
 } from '../src/lib/planner.ts';
 import {
 	recipeCardCoverLoading,
+	recipeCover,
 	recipeImageError,
 	recipePlaceholder
 } from '../src/lib/recipe-cover.ts';
@@ -144,24 +146,198 @@ test('fallbacks are stable, local, themed, and varied', () => {
 		)
 	);
 
-	const recipe = { id: 'cover-fail', title: 'Tomato pasta' };
-	let currentAttr = `/api/recipe-covers/${'a'.repeat(64)}`;
-	let assignments = 0;
-	const img = {
-		getAttribute: (name: string) => (name === 'src' ? currentAttr : null),
-		set src(value: string) {
-			currentAttr = value;
-			assignments++;
+	function createMockImage(options: {
+		src?: string | null;
+		complete?: boolean;
+		naturalWidth?: number;
+	}) {
+		let currentAttr = options.src ?? null;
+		let complete = options.complete ?? false;
+		let naturalWidth = options.naturalWidth ?? 0;
+		let assignments = 0;
+		const listeners = new Set<(event?: Event) => void>();
+		const node = {
+			tagName: 'IMG',
+			get complete() {
+				return complete;
+			},
+			set complete(value: boolean) {
+				complete = value;
+			},
+			get naturalWidth() {
+				return naturalWidth;
+			},
+			set naturalWidth(value: number) {
+				naturalWidth = value;
+			},
+			getAttribute: (name: string) => (name === 'src' ? currentAttr : null),
+			setAttribute: (name: string, value: string) => {
+				if (name === 'src') currentAttr = value;
+			},
+			set src(value: string) {
+				currentAttr = value;
+				assignments++;
+			},
+			get src() {
+				return currentAttr ?? '';
+			},
+			addEventListener(type: string, listener: (event?: Event) => void) {
+				if (type === 'error') listeners.add(listener);
+			},
+			removeEventListener(type: string, listener: (event?: Event) => void) {
+				if (type === 'error') listeners.delete(listener);
+			}
+		};
+		return {
+			node: node as unknown as HTMLImageElement,
+			get assignments() {
+				return assignments;
+			},
+			get listenerCount() {
+				return listeners.size;
+			},
+			emitError() {
+				for (const listener of [...listeners]) {
+					listener({ target: node, currentTarget: node } as unknown as Event);
+				}
+			}
+		};
+	}
+
+	// Pre-hydration broken cover swaps immediately on mount when src is non-empty.
+	const preHydration = createMockImage({
+		src: `/api/recipe-covers/${'a'.repeat(64)}`,
+		complete: true,
+		naturalWidth: 0
+	});
+	const preHydrationAction = recipeCover(preHydration.node, {
+		id: 'cover-pre',
+		title: 'Tomato pasta',
+		image: `/api/recipe-covers/${'a'.repeat(64)}`
+	});
+	assert.equal(preHydration.node.getAttribute('src'), '/recipe-covers/pasta.svg');
+	assert.equal(preHydration.assignments, 1);
+	preHydrationAction.destroy();
+	assert.equal(preHydration.listenerCount, 0);
+
+	// Empty src does not swap even if complete && naturalWidth === 0.
+	const emptySrc = createMockImage({ src: '', complete: true, naturalWidth: 0 });
+	recipeCover(emptySrc.node, '/recipe-covers/garden.svg').destroy();
+	assert.equal(emptySrc.node.getAttribute('src'), '');
+	assert.equal(emptySrc.assignments, 0);
+
+	// Loaded valid cover does not swap on mount or update.
+	const loadedOk = createMockImage({
+		src: 'https://images.example/photo.jpg',
+		complete: true,
+		naturalWidth: 800
+	});
+	const loadedAction = recipeCover(loadedOk.node, {
+		id: 'ok-1',
+		title: 'Tomato pasta',
+		image: 'https://images.example/photo.jpg'
+	});
+	loadedAction.update({
+		id: 'ok-1',
+		title: 'Garden salad',
+		image: 'https://images.example/photo.jpg'
+	});
+	assert.equal(loadedOk.node.getAttribute('src'), 'https://images.example/photo.jpg');
+	assert.equal(loadedOk.assignments, 0);
+	loadedAction.destroy();
+
+	// Runtime error event, loop guard, update theme refresh, image reset, and destroy cleanup.
+	const runtimeImg = createMockImage({
+		src: 'https://broken.example/cover.jpg',
+		complete: false,
+		naturalWidth: 0
+	});
+	const runtimeAction = recipeCover(runtimeImg.node, {
+		id: 'draft-1',
+		title: 'Tomato pasta',
+		tags: [],
+		image: 'https://broken.example/cover.jpg'
+	});
+	assert.equal(runtimeImg.assignments, 0);
+	runtimeImg.emitError();
+	assert.equal(runtimeImg.node.getAttribute('src'), '/recipe-covers/pasta.svg');
+	assert.equal(runtimeImg.assignments, 1);
+	// Missing SVG firing error again must not loop.
+	runtimeImg.emitError();
+	assert.equal(runtimeImg.assignments, 1);
+	// Editing draft.title or draft.tags refreshes active fallback theme.
+	runtimeAction.update({
+		id: 'draft-1',
+		title: 'Garden salad',
+		tags: [],
+		image: 'https://broken.example/cover.jpg'
+	});
+	assert.equal(runtimeImg.node.getAttribute('src'), '/recipe-covers/garden.svg');
+	assert.equal(runtimeImg.assignments, 2);
+	runtimeAction.update({
+		id: 'draft-1',
+		title: 'House bowl',
+		tags: ['ramen'],
+		image: 'https://broken.example/cover.jpg'
+	});
+	assert.equal(runtimeImg.node.getAttribute('src'), '/recipe-covers/pasta.svg');
+	assert.equal(runtimeImg.assignments, 3);
+	// Changing draft.image to a new URL resets fallback state instead of overwriting the new cover.
+	runtimeImg.node.setAttribute('src', 'https://valid.example/new.jpg');
+	runtimeAction.update({
+		id: 'draft-1',
+		title: 'Garden salad',
+		tags: [],
+		image: 'https://valid.example/new.jpg'
+	});
+	assert.equal(runtimeImg.node.getAttribute('src'), 'https://valid.example/new.jpg');
+	assert.equal(runtimeImg.assignments, 3);
+	// After destroy(), subsequent error events are ignored.
+	runtimeAction.destroy();
+	assert.equal(runtimeImg.listenerCount, 0);
+	runtimeImg.emitError();
+	assert.equal(runtimeImg.node.getAttribute('src'), 'https://valid.example/new.jpg');
+	assert.equal(runtimeImg.assignments, 3);
+
+	// Container element delegation handles pre-hydration and capture-phase error events without inline onerror.
+	const childImg = createMockImage({
+		src: 'https://images.unsplash.com/photo-broken',
+		complete: false,
+		naturalWidth: 0
+	});
+	const captureListeners = new Set<(event?: Event) => void>();
+	const wrapper = {
+		tagName: 'DIV',
+		querySelector: (selector: string) => (selector === 'img' ? childImg.node : null),
+		addEventListener(type: string, listener: (event?: Event) => void, capture?: boolean) {
+			if (type === 'error' && capture === true) captureListeners.add(listener);
 		},
-		get src() {
-			return currentAttr;
+		removeEventListener(type: string, listener: (event?: Event) => void, capture?: boolean) {
+			if (type === 'error' && capture === true) captureListeners.delete(listener);
 		}
-	};
-	recipeImageError({ currentTarget: img } as unknown as Event, recipe);
-	assert.equal(currentAttr, '/recipe-covers/pasta.svg');
-	assert.equal(assignments, 1);
-	recipeImageError({ currentTarget: img } as unknown as Event, recipe);
-	assert.equal(assignments, 1);
+	} as unknown as HTMLElement;
+	const wrapperAction = recipeCover(wrapper, '/recipe-covers/garden.svg');
+	assert.equal(captureListeners.size, 1);
+	for (const listener of [...captureListeners]) {
+		listener({ target: {} } as unknown as Event);
+	}
+	assert.equal(childImg.assignments, 0);
+	for (const listener of [...captureListeners]) {
+		listener({ target: childImg.node } as unknown as Event);
+	}
+	assert.equal(childImg.node.getAttribute('src'), '/recipe-covers/garden.svg');
+	assert.equal(childImg.assignments, 1);
+	wrapperAction.destroy();
+	assert.equal(captureListeners.size, 0);
+
+	// Legacy helper remains idempotent.
+	const recipe = { id: 'cover-fail', title: 'Tomato pasta' };
+	const legacyImg = createMockImage({ src: `/api/recipe-covers/${'a'.repeat(64)}` });
+	recipeImageError({ currentTarget: legacyImg.node } as unknown as Event, recipe);
+	assert.equal(legacyImg.node.getAttribute('src'), '/recipe-covers/pasta.svg');
+	assert.equal(legacyImg.assignments, 1);
+	recipeImageError({ currentTarget: legacyImg.node } as unknown as Event, recipe);
+	assert.equal(legacyImg.assignments, 1);
 });
 
 test('offscreen and mobile recipe covers lazy load, decode asynchronously, declare dimensions, and suppress hidden mobile thumbnails', () => {
@@ -192,6 +368,93 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		},
 		saved: true
 	};
+
+	// 0. AST & SSR CSP verification: zero inline onerror attributes or this.__e=event handlers across all cover-bearing components.
+	type ElementRecord = { node: AST.RegularElement; ancestors: AST.SvelteNode[] };
+	function collectElements(source: string): ElementRecord[] {
+		const ast = parse(source, { modern: true });
+		const records: ElementRecord[] = [];
+		function walk(node: unknown, ancestors: AST.SvelteNode[] = []): void {
+			if (!node || typeof node !== 'object') return;
+			if (Array.isArray(node)) {
+				for (const item of node) walk(item, ancestors);
+				return;
+			}
+			const svelteNode = node as AST.SvelteNode & Record<string, unknown>;
+			const nextAncestors =
+				typeof svelteNode.type === 'string' ? [...ancestors, svelteNode] : ancestors;
+			if (svelteNode.type === 'RegularElement') {
+				records.push({ node: svelteNode as AST.RegularElement, ancestors });
+			}
+			for (const [key, value] of Object.entries(svelteNode)) {
+				if (key === 'parent') continue;
+				if (value && typeof value === 'object') walk(value, nextAncestors);
+			}
+		}
+		walk(ast.fragment);
+		return records;
+	}
+
+	function staticAttr(el: AST.RegularElement, name: string): string | undefined {
+		const attr = el.attributes.find((item) => item.type === 'Attribute' && item.name === name);
+		if (!attr || attr.type !== 'Attribute' || !Array.isArray(attr.value)) return undefined;
+		const first = attr.value[0];
+		return attr.value.length === 1 && first?.type === 'Text' ? first.data : undefined;
+	}
+
+	function rawDirective(source: string, el: AST.RegularElement, name: string): string | undefined {
+		const directive = el.attributes.find(
+			(item) => item.type === 'UseDirective' && item.name === name
+		);
+		if (!directive) return undefined;
+		return source.slice(directive.start, directive.end);
+	}
+
+	const coverFiles = [
+		'src/routes/+page.svelte',
+		'src/lib/components/RecipeEditor.svelte',
+		'src/lib/components/MealPlanner.svelte',
+		'src/lib/components/MealModals.svelte'
+	] as const;
+
+	for (const file of coverFiles) {
+		const source = readFileSync(file, 'utf8');
+		for (const { node } of collectElements(source)) {
+			assert.equal(
+				node.attributes.find((item) => item.type === 'Attribute' && item.name === 'onerror'),
+				undefined,
+				`Expected no inline onerror attribute in ${file}`
+			);
+		}
+		const serverJs = compile(source, { filename: file, generate: 'server' }).js.code;
+		assert.doesNotMatch(serverJs, /\bon(?:error|load)="this\.__e=event"/);
+	}
+
+	const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const pageElements = collectElements(pageSource);
+	const bannerVisual = pageElements.find(({ node }) =>
+		(staticAttr(node, 'class') ?? '').split(/\s+/).includes('banner-visual')
+	);
+	assert.ok(bannerVisual, 'expected .banner-visual in +page.svelte');
+	assert.equal(
+		rawDirective(pageSource, bannerVisual.node, 'recipeCover'),
+		"use:recipeCover={'/recipe-covers/garden.svg'}"
+	);
+	const imageOpen = pageElements.find(({ node }) =>
+		(staticAttr(node, 'class') ?? '').split(/\s+/).includes('image-open')
+	);
+	assert.ok(imageOpen, 'expected .image-open in +page.svelte');
+	assert.equal(rawDirective(pageSource, imageOpen.node, 'recipeCover'), 'use:recipeCover={recipe}');
+
+	const editorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const coverPicker = collectElements(editorSource).find(({ node }) =>
+		(staticAttr(node, 'class') ?? '').split(/\s+/).includes('cover-picker')
+	);
+	assert.ok(coverPicker, 'expected .cover-picker in RecipeEditor.svelte');
+	assert.match(
+		rawDirective(editorSource, coverPicker.node, 'recipeCover') ?? '',
+		/use:recipeCover=\{\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\}/s
+	);
 
 	// 1. MealModals .pick-list scrollport covers match 75x60 CSS and defer offscreen loads.
 	const pickListRender = renderComponent('#lib/components/MealModals.svelte', {
@@ -255,6 +518,10 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		appCss,
 		/@media \(max-width: 650px\)\s*\{[\s\S]*?\.calendar-meal img\s*\{\s*display:\s*none;\s*\}/
 	);
+	assert.match(
+		appCss,
+		/@media \(max-height: 500px\) and \(orientation: landscape\)\s*\{[\s\S]*?\.calendar-meal img\s*\{\s*display:\s*none;\s*\}/
+	);
 
 	const historyRow = queryAll(desktopPlanner.doc, (el) => hasClass(el, 'cooked-history-row'))[0];
 	assert.ok(historyRow, 'expected .cooked-history-row in MealPlanner render');
@@ -311,6 +578,7 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 	assert.equal(observed, false);
 	noopCleanup();
 
+	// Suppresses below/at 650px or short-height landscape, mounts immediately when resized out, and cleans up on unmount.
 	let matches = true;
 	const listeners = new Set<() => void>();
 	const queries: string[] = [];
@@ -336,7 +604,11 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 	const cleanup = observeMobileCalendar((next) => {
 		mobileCalendar = next;
 	}, mockWindow);
-	assert.ok(queries.every((q) => q === '(max-width: 650px)'));
+	assert.ok(
+		queries.every(
+			(q) => q === '(max-width: 650px), (max-height: 500px) and (orientation: landscape)'
+		)
+	);
 	assert.equal(listeners.size, 1);
 	assert.equal(mobileCalendar, true);
 

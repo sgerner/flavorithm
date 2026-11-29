@@ -18,9 +18,17 @@ import * as dataMod from '../src/lib/data.ts';
 import {
 	downloadExportFile,
 	runExportKitchenWorkflow,
+	runExportShoppingListWorkflow,
 	sanitizeKitchenState
 } from '../src/lib/kitchen-export.ts';
-import { applyPantryDraft, type PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import {
+	applyPantryDraft,
+	normalizeShoppingItem,
+	revertShoppingItem,
+	snapshotShoppingItem,
+	type PantryDraft,
+	type ShoppingItemDraft
+} from '../src/lib/kitchen-workflows.ts';
 import {
 	COOKED_HISTORY_PAGE_SIZE,
 	MEAL_SLOTS,
@@ -1077,4 +1085,84 @@ test('runExportKitchenWorkflow commits inline edits, merges account state, guard
 	assert.equal(JSON.parse(sandbox.downloads[4]!.content).source, 'offline');
 	assert.match(toast, /offline device kitchen data/i);
 	assert.equal(exporting, false);
+});
+
+test('ShoppingView.svelte and runExportShoppingListWorkflow format shopping rows and exports while allowing 0.005 tsp and 6-decimal inline edits', async () => {
+	const shoppingItems: ShoppingItem[] = [
+		{
+			id: 'milk-cup',
+			name: 'milk',
+			quantity: 0.577325,
+			unit: 'cup',
+			checked: false,
+			sourceKey: 'week:2026-11-23'
+		},
+		{
+			id: 'saffron-tsp',
+			name: 'saffron',
+			quantity: 0.005,
+			unit: 'tsp',
+			checked: true
+		}
+	];
+
+	const renderedDisplay = renderComponent('#lib/components/ShoppingView.svelte', {
+		shopping: structuredClone(shoppingItems)
+	});
+	assert.equal(renderedDisplay.html.includes('0.577325'), false);
+	assert.match(renderedDisplay.html, /0\.58\s+cup/);
+	assert.match(renderedDisplay.html, /0\.005\s+tsp/);
+
+	const renderedEdit = renderComponent('#lib/components/ShoppingView.svelte', {
+		shopping: structuredClone(shoppingItems),
+		editingShoppingId: shoppingItems[0]!.id,
+		editingShoppingDraft: {
+			id: shoppingItems[0]!.id,
+			name: shoppingItems[0]!.name,
+			quantity: shoppingItems[0]!.quantity,
+			unit: shoppingItems[0]!.unit
+		}
+	});
+	assert.match(
+		renderedEdit.html,
+		/<input[^>]*aria-label="Quantity of milk"[^>]*type="number"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+	);
+
+	const sandbox = createHarnessSandbox({ mode: 'client' });
+	const sandboxExportMod = sandbox.requireModule('#lib/kitchen-export.ts') as {
+		downloadExportFile: typeof downloadExportFile;
+	};
+	const shopping = structuredClone(shoppingItems);
+	await runExportShoppingListWorkflow({
+		shopping,
+		navigator: {},
+		download: (content, filename, type) =>
+			sandboxExportMod.downloadExportFile(content, filename, type),
+		notify: () => {}
+	});
+	assert.equal(sandbox.downloads.length, 1);
+	assert.equal(sandbox.downloads[0]!.filename, 'flavorithm-shopping.txt');
+	assert.equal(sandbox.downloads[0]!.content, '☐ 0.58 cup milk\n✓ 0.005 tsp saffron');
+	// Plain-text export formats quantities without mutating 6-decimal internal precision
+	assert.equal(shopping[0]!.quantity, 0.577325);
+
+	// Inline edit preserves sub-0.01 quantities (0.005 tsp) and rounds to 6 decimal places
+	const saffron = shopping[1]!;
+	let draft: ShoppingItemDraft = {
+		name: saffron.name,
+		quantity: 0.005,
+		unit: saffron.unit
+	};
+	normalizeShoppingItem(saffron, draft);
+	assert.equal(saffron.quantity, 0.005);
+
+	const snapshot = snapshotShoppingItem(saffron);
+	draft = { name: saffron.name, quantity: 2, unit: saffron.unit };
+	normalizeShoppingItem(saffron, draft);
+	revertShoppingItem(saffron, snapshot);
+	assert.equal(saffron.quantity, 0.005);
+
+	const milk = shopping[0]!;
+	normalizeShoppingItem(milk, { name: milk.name, quantity: 0.5773246, unit: milk.unit });
+	assert.equal(milk.quantity, 0.577325);
 });

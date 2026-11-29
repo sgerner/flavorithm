@@ -872,10 +872,219 @@ export function runIdentityResetWorkflow(options: {
 	options.resetPantryFilters();
 }
 
+export type ToastController = {
+	isInsideToast: (node: unknown) => boolean;
+	isFocusInToast: (eventTarget?: unknown) => boolean;
+	rememberToastReturnFocus: (candidate: unknown) => void;
+	canRestoreFocus: (target: HTMLElement | null | undefined) => target is HTMLElement;
+	dismissToast: (forceRestoreFocus?: boolean, restoreFromBody?: boolean) => void;
+	trackToastClearance: (
+		node: HTMLElement,
+		message?: string
+	) => { update: () => void; destroy: () => void };
+	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
+	handleWindowFocusIn: (event: { target?: unknown }) => void;
+};
+
+export function createToastController(options: {
+	getToast: () => string;
+	setToast: (next: string) => void;
+	setToastUndo: (next: (() => void) | null) => void;
+	setToastActionLabel: (next: string) => void;
+	getOwnerKey?: () => string;
+	getDocument?: () => Document | undefined;
+	getWindow?: () => Window | undefined;
+	getResizeObserver?: () => typeof ResizeObserver | undefined;
+	scheduleTimeout?: (fn: () => void, ms: number) => unknown;
+}): ToastController {
+	let toastVersion = 0;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
+
+	const getDoc = (): Document | undefined =>
+		options.getDocument
+			? options.getDocument()
+			: typeof document !== 'undefined'
+				? document
+				: undefined;
+	const getWin = (): Window | undefined =>
+		options.getWindow ? options.getWindow() : typeof window !== 'undefined' ? window : undefined;
+	const getObserverCtor = (): typeof ResizeObserver | undefined =>
+		options.getResizeObserver
+			? options.getResizeObserver()
+			: typeof ResizeObserver !== 'undefined'
+				? ResizeObserver
+				: undefined;
+	const schedule =
+		options.scheduleTimeout ??
+		((fn: () => void, ms: number) => {
+			setTimeout(fn, ms);
+		});
+
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const doc = getDoc();
+		const active = doc ? doc.activeElement : null;
+		return isInsideToast(active);
+	}
+
+	function rememberToastReturnFocus(candidate: unknown): void {
+		if (!candidate || typeof candidate !== 'object') return;
+		const doc = getDoc();
+		if (doc && (candidate === doc.body || candidate === doc.documentElement)) return;
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false): void {
+		const doc = getDoc();
+		const active = doc ? doc.activeElement : null;
+		const shouldRestoreFocus =
+			Boolean(options.getToast()) &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					Boolean(doc) &&
+					(active === doc!.body || active === doc!.documentElement)));
+		const returnTarget = toastReturnFocus;
+		options.setToast('');
+		options.setToastUndo(null);
+		options.setToastActionLabel('Undo');
+		toastReturnFocus = null;
+		toastVersion++;
+		if (!activeToastNode && doc) {
+			doc.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
+	}
+
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			const doc = getDoc();
+			if (activeToastNode !== node || !doc) return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const win = getWin();
+			const computedBottom =
+				win && typeof win.getComputedStyle === 'function'
+					? Number.parseFloat(win.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			doc.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const Observer = getObserverCtor();
+		const observer = Observer ? new Observer(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		getWin()?.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				getWin()?.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					getDoc()?.documentElement?.style?.removeProperty?.('--toast-clearance');
+				}
+			}
+		};
+	}
+
+	function notify(message: string, undo?: () => void, actionLabel = 'Undo'): void {
+		const doc = getDoc();
+		if (doc) {
+			rememberToastReturnFocus(doc.activeElement);
+		}
+		options.setToast(message);
+		const owner = options.getOwnerKey ? options.getOwnerKey() : '';
+		options.setToastActionLabel(undo ? actionLabel : 'Undo');
+		options.setToastUndo(
+			undo
+				? () => {
+						const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+						dismissToast();
+						if (!options.getOwnerKey || owner === options.getOwnerKey()) undo();
+						if (!options.getToast() && canRestoreFocus(restoreTarget)) {
+							restoreTarget.focus({ preventScroll: true });
+						}
+					}
+				: null
+		);
+		const version = ++toastVersion;
+		schedule(
+			() => {
+				if (toastVersion === version) {
+					dismissToast();
+				}
+			},
+			undo ? 10000 : 4200
+		);
+	}
+
+	function handleWindowFocusIn(event: { target?: unknown }): void {
+		if (options.getToast()) rememberToastReturnFocus(event.target);
+	}
+
+	return {
+		isInsideToast,
+		isFocusInToast,
+		rememberToastReturnFocus,
+		canRestoreFocus,
+		dismissToast,
+		trackToastClearance,
+		notify,
+		handleWindowFocusIn
+	};
+}
+
 export function runEscapeKeydownWorkflow(options: {
 	key: string;
-	defaultPrevented: boolean;
-	preventDefault: () => void;
+	defaultPrevented?: boolean;
+	preventDefault?: () => void;
+	target?: unknown;
+	hasToast?: boolean;
+	isFocusInToast?: (target?: unknown) => boolean;
+	dismissToast?: (forceRestoreFocus?: boolean, restoreFromBody?: boolean) => void;
 	modal: string;
 	hasSelected: boolean;
 	hasEditingRecipe: boolean;
@@ -889,9 +1098,15 @@ export function runEscapeKeydownWorkflow(options: {
 	closeDialog: () => void;
 	closeEditingRecipe: () => void;
 	closeSelectedRecipe: () => void;
+	closeButler?: () => void | Promise<void>;
 	cancelEditingShoppingItem: () => void | Promise<void>;
 }): void {
-	if (options.key !== 'Escape') return;
+	if (options.key !== 'Escape' || options.defaultPrevented) return;
+	if (options.hasToast && options.isFocusInToast?.(options.target)) {
+		options.preventDefault?.();
+		options.dismissToast?.(true);
+		return;
+	}
 	const overlayOpen = Boolean(
 		options.modal ||
 		options.hasSelected ||
@@ -899,8 +1114,22 @@ export function runEscapeKeydownWorkflow(options: {
 		options.butlerOpen ||
 		options.mobileNav
 	);
-	if (!overlayOpen && options.hasPantryDraft) {
-		void options.cancelPantryEdit();
+	if (!overlayOpen) {
+		if (options.hasPantryDraft) {
+			options.preventDefault?.();
+			void options.cancelPantryEdit();
+			return;
+		}
+		if (options.page === 'shopping' && options.hasEditingShopping) {
+			options.preventDefault?.();
+			void options.cancelEditingShoppingItem();
+			return;
+		}
+		if (options.hasToast) {
+			options.preventDefault?.();
+			options.dismissToast?.(false, true);
+		}
+		return;
 	}
 	options.closeMobileNav();
 	if (options.modal) {
@@ -909,14 +1138,7 @@ export function runEscapeKeydownWorkflow(options: {
 		options.closeEditingRecipe();
 	} else if (options.hasSelected) {
 		options.closeSelectedRecipe();
-	}
-	if (
-		!overlayOpen &&
-		!options.defaultPrevented &&
-		options.page === 'shopping' &&
-		options.hasEditingShopping
-	) {
-		options.preventDefault();
-		void options.cancelEditingShoppingItem();
+	} else if (options.butlerOpen) {
+		void options.closeButler?.();
 	}
 }

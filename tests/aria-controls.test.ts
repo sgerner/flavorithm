@@ -426,6 +426,11 @@ test('extracted shell, filter toolbar, settings modal, and pantry components ren
 			el.attrs.get('aria-label') === 'Filter pantry by category'
 	)[0];
 	assert.ok(categoryGroup, 'expected pantry-categories role="group"');
+	assert.equal(
+		Boolean(categoryGroup.parent && hasClass(categoryGroup.parent, 'filter-tabs-scroll')),
+		true,
+		'expected pantry-categories inside .filter-tabs-scroll wrapper'
+	);
 	const categoryButtons = queryAll(categoryGroup, (el) => el.tag === 'button');
 	assert.deepEqual(
 		categoryButtons.map((btn) => ({
@@ -434,10 +439,15 @@ test('extracted shell, filter toolbar, settings modal, and pantry components ren
 		})),
 		[
 			{ pressed: 'true', name: 'All categories' },
-			{ pressed: 'false', name: 'Dairy' },
-			{ pressed: 'false', name: 'Oils' }
+			{ pressed: 'false', name: 'Dairy, 1 item' },
+			{ pressed: 'false', name: 'Oils, 1 item' }
 		]
 	);
+
+	const emptySearchBox = queryAll(pantryReadOnlyDoc, (el) => hasClass(el, 'pantry-search'))[0];
+	assert.ok(emptySearchBox, 'expected .pantry-search container');
+	assert.equal(hasClass(emptySearchBox, 'has-clear'), false);
+	assert.equal(queryAll(emptySearchBox, (el) => hasClass(el, 'search-clear')).length, 0);
 
 	const readOnlyActionGroups = queryAll(
 		pantryReadOnlyDoc,
@@ -452,8 +462,10 @@ test('extracted shell, filter toolbar, settings modal, and pantry components ren
 	// Inline edit open on Olive oil while Greek yogurt remains in read-only mode
 	const pantryEditDoc = renderComponent('#lib/components/PantryView.svelte', {
 		pantry: structuredClone(samplePantry),
+		pantryQuery: 'olive',
 		pantryDraft: {
 			id: 'olive oil#1',
+			name: 'Olive oil',
 			quantity: 2,
 			unit: 'tbsp',
 			category: 'Oils',
@@ -461,6 +473,27 @@ test('extracted shell, filter toolbar, settings modal, and pantry components ren
 		}
 	}).doc;
 	const editIds = assertUniqueIds(pantryEditDoc, 'PantryView inline edit');
+
+	const filledSearchBox = queryAll(pantryEditDoc, (el) => hasClass(el, 'pantry-search'))[0];
+	assert.ok(filledSearchBox, 'expected .pantry-search container');
+	assert.equal(hasClass(filledSearchBox, 'has-clear'), true);
+	const clearSearchBtn = queryAll(filledSearchBox, (el) => hasClass(el, 'search-clear'))[0];
+	assert.ok(clearSearchBtn, 'expected .search-clear button when pantryQuery is non-empty');
+	assert.equal(clearSearchBtn.attrs.get('type'), 'button');
+	assert.equal(accessibleName(clearSearchBtn, editIds), 'Clear search');
+
+	const nameInput = queryAll(pantryEditDoc, (el) => hasClass(el, 'pantry-name-input'))[0];
+	assert.ok(nameInput, 'expected .pantry-name-input inside .pantry-edit-form');
+	assert.equal(nameInput.attrs.get('type'), 'text');
+	assert.equal(nameInput.attrs.get('maxlength'), '200');
+	const nameInputId = nameInput.attrs.get('id');
+	assert.ok(nameInputId, 'expected id on .pantry-name-input');
+	const nameLabels = queryAll(
+		pantryEditDoc,
+		(el) => el.tag === 'label' && el.attrs.get('for') === nameInputId
+	);
+	assert.equal(nameLabels.length, 1, 'expected one explicit <label for> for .pantry-name-input');
+	assert.equal(accessibleText(nameLabels[0]!), 'Ingredient name for Olive oil');
 
 	const editFieldsGroup = queryAll(
 		pantryEditDoc,

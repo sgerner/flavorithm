@@ -3,7 +3,8 @@ import type { Meal, Recipe } from '#lib/types.ts';
 export const COOKED_HISTORY_PAGE_SIZE = 20;
 export const MEAL_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
 export type MealSlot = (typeof MEAL_SLOTS)[number];
-export const MOBILE_CALENDAR_MEDIA_QUERY = '(max-width: 650px)';
+export const MOBILE_CALENDAR_MEDIA_QUERY =
+	'(max-width: 650px), (max-height: 500px) and (orientation: landscape)';
 
 export const weekdayFormatter = new Intl.DateTimeFormat('en', { weekday: 'short' });
 export const cookedBadgeFormatter = new Intl.DateTimeFormat('en', {

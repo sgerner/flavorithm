@@ -12,12 +12,15 @@ coverage/
 .env.*
 !.env.example
 
-# Local SQLite data; keep the data directory itself available for fresh installs.
+# Local SQLite data, backups, and encryption keys; keep the data directory itself available for fresh installs.
+backups/
 data/*.sqlite
 data/*.sqlite-*
 data/*.db
 data/*.db-*
 data/oauth.key
+oauth.key
+*.key
 *.sqlite
 *.sqlite-*
 *.db

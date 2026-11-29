@@ -19,7 +19,7 @@
 		weekdayFormatter,
 		type PlannerMealBuckets
 	} from '#lib/planner.ts';
-	import { recipeImageError, recipePlaceholder } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import type { Meal, Recipe } from '#lib/types.ts';
 
 	interface Props {
@@ -157,10 +157,12 @@
 						<span class="meal-label">{slot}</span
 						>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
 								effectiveRecipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
-									<button class="meal-open" onclick={() => onOpenRecipe(recipe, meal.servings)}
+									<button
+										class="meal-open"
+										use:recipeCover={recipe}
+										onclick={() => onOpenRecipe(recipe, meal.servings)}
 										>{#if !mobileCalendar}<img
 												src={recipe.image || recipePlaceholder(recipe)}
-												onerror={(event) => recipeImageError(event, recipe)}
 												alt=""
 												width="180"
 												height="65"
@@ -203,10 +205,9 @@
 	{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 			{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = effectiveRecipesById.get(
 					meal.recipeId
-				)}{#if recipe}<article class="cooked-history-row">
+				)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 						<img
 							src={recipe.image || recipePlaceholder(recipe)}
-							onerror={(event) => recipeImageError(event, recipe)}
 							alt=""
 							width="54"
 							height="48"
@@ -343,6 +344,19 @@
 		.cooked-history-actions {
 			grid-column: 2;
 			justify-content: flex-start;
+		}
+	}
+	@media (pointer: coarse) {
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
 		}
 	}
 </style>

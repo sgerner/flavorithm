@@ -6,7 +6,7 @@
 		validateMealDate,
 		validatePlannedServings
 	} from '#lib/form-validation.ts';
-	import { recipeImageError, recipePlaceholder } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import type { Meal, Recipe } from '#lib/types.ts';
 
@@ -205,10 +205,12 @@
 {:else if modal === 'pickRecipe'}
 	<h2>Choose a recipe</h2>
 	<div class="pick-list">
-		{#each recipes as recipe}<button type="button" onclick={() => onChoosePickedRecipe(recipe)}
+		{#each recipes as recipe}<button
+				type="button"
+				use:recipeCover={recipe}
+				onclick={() => onChoosePickedRecipe(recipe)}
 				><img
 					src={recipe.image || recipePlaceholder(recipe)}
-					onerror={(event) => recipeImageError(event, recipe)}
 					alt=""
 					width="75"
 					height="60"

@@ -74,10 +74,17 @@ export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 
 export type PantryDraft = {
 	id: string;
+	name?: string;
+	fallbackQuantity?: number;
 	quantity: number | string | null;
 	unit: string;
 	category: string;
 	expires: string;
+};
+
+export type PantryDraftFallback = {
+	name?: string;
+	quantity?: number;
 };
 
 export type PantryCategoryOption = {
@@ -87,31 +94,77 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
-	const rawQuantity =
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name: string;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback: { name: string; quantity?: number }
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
+	const rawFallbackQuantity = fallback?.quantity ?? draft.fallbackQuantity;
+	const clampedFallbackQuantity =
+		typeof rawFallbackQuantity === 'number' && Number.isFinite(rawFallbackQuantity)
+			? Math.max(0, Math.min(rawFallbackQuantity, 1_000_000))
+			: 0;
+	const defaultQuantity = Object.is(clampedFallbackQuantity, -0) ? 0 : clampedFallbackQuantity;
+	const parsedQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
 		(typeof draft.quantity === 'string' && draft.quantity.trim() === '')
-			? 0
+			? Number.NaN
 			: Number(draft.quantity);
-	const clampedQuantity = Number.isFinite(rawQuantity)
-		? Math.max(0, Math.min(rawQuantity, 1_000_000))
-		: 0;
+	const clampedQuantity = Number.isFinite(parsedQuantity)
+		? Math.max(0, Math.min(parsedQuantity, 1_000_000))
+		: defaultQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	return expires ? { quantity, unit, category, expires } : { quantity, unit, category };
+	const hasName = draft.name !== undefined || fallback?.name !== undefined;
+	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200);
+	const name = hasName
+		? (draft.name ?? '').trim().slice(0, 200) || fallbackName || 'Ingredient'
+		: undefined;
+	return {
+		...(name !== undefined ? { name } : {}),
+		quantity,
+		unit,
+		category,
+		...(expires ? { expires } : {})
+	};
 }
 
 export function applyPantryDraft(pantry: Ingredient[], draft: PantryDraft): Ingredient[] {
-	const normalized = normalizePantryDraft(draft);
 	return pantry.map((item) => {
 		if (item.id !== draft.id) return item;
+		const normalized = normalizePantryDraft(draft, {
+			name: item.name,
+			quantity: item.quantity
+		});
 		const currentCategory = item.category.trim() || 'Pantry';
 		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 		const changed =
+			item.name !== normalized.name ||
 			item.quantity !== normalized.quantity ||
 			item.unit !== normalized.unit ||
 			currentCategory !== normalized.category ||
@@ -119,7 +172,7 @@ export function applyPantryDraft(pantry: Ingredient[], draft: PantryDraft): Ingr
 		const updated: Ingredient = {
 			...(changed ? promoteSampleIngredient(item) : item),
 			id: item.id,
-			name: item.name,
+			name: normalized.name,
 			quantity: normalized.quantity,
 			unit: normalized.unit,
 			category: normalized.category
@@ -244,7 +297,8 @@ export function reconcileShoppingList(
 		const checkedBucket = checkedByBucket.get(key);
 		const resolved = resolveShoppingQuantity(
 			bucket.quantityBase - (checkedBucket?.quantityBase ?? 0),
-			[...bucket.units, ...(checkedBucket?.units ?? [])]
+			bucket.units,
+			checkedBucket?.units
 		);
 		if (!resolved) continue;
 		const reusableId = existingUncheckedIds.get(key);
@@ -276,6 +330,8 @@ export interface ShoppingItemDraft {
 	unit: string;
 }
 
+const MIN_SHOPPING_QUANTITY = 0.000001;
+
 /** Clamp and trim a shopping item's editable fields so inline edits remain valid. */
 export function normalizeShoppingItem(
 	item: ShoppingItem,
@@ -293,12 +349,14 @@ export function normalizeShoppingItem(
 			: Number(rawQuantity);
 	const fallbackQuantity =
 		Number.isFinite(item.quantity) &&
-		item.quantity >= 0.01 &&
+		item.quantity >= MIN_SHOPPING_QUANTITY &&
 		item.quantity <= MAX_SHOPPING_QUANTITY
-			? item.quantity
+			? roundShoppingQuantity(item.quantity)
 			: 1;
 	const quantity = Number.isFinite(parsed)
-		? Math.max(0.01, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+		? roundShoppingQuantity(
+				Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+			)
 		: fallbackQuantity;
 	item.name = name;
 	item.unit = unit;
@@ -527,10 +585,11 @@ export function restoreShoppingItem(
 						Number.isFinite(restoredItem.quantity) && restoredItem.quantity > 0
 							? restoredItem.quantity * restoredUnit.factor
 							: 0;
-					const resolved = resolveShoppingQuantity(collidingBase - restoredBase, [
-						collidingUnit,
-						restoredUnit
-					]);
+					const resolved = resolveShoppingQuantity(
+						collidingBase - restoredBase,
+						[collidingUnit],
+						[restoredUnit]
+					);
 					if (resolved) {
 						replacement.push({
 							...colliding,
@@ -1336,5 +1395,88 @@ export function clearSampleData(state: AppState, now: Date = new Date()): AppSta
 		meals,
 		shopping,
 		preferences: structuredClone(state.preferences)
+	};
+}
+
+export function createPantryEditController(options: {
+	getPantry: () => Ingredient[];
+	setPantry: (next: Ingredient[]) => void;
+	getDraft: () => PantryDraft | null;
+	setDraft: (next: PantryDraft | null) => void;
+	afterStateChange?: () => Promise<void>;
+	getDocument?: () => Document | undefined;
+}) {
+	const resolveDoc = (): Document | undefined =>
+		options.getDocument
+			? options.getDocument()
+			: typeof document !== 'undefined'
+				? document
+				: undefined;
+
+	async function savePantryEdit(restoreFocus = true): Promise<void> {
+		const draft = options.getDraft();
+		if (!draft) return;
+		options.setPantry(applyPantryDraft(options.getPantry(), draft));
+		const editedId = draft.id;
+		options.setDraft(null);
+		if (!restoreFocus) return;
+		await options.afterStateChange?.();
+		resolveDoc()
+			?.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+			?.focus();
+	}
+
+	async function startPantryEdit(item: Ingredient): Promise<void> {
+		const currentDraft = options.getDraft();
+		if (currentDraft && currentDraft.id !== item.id) {
+			await savePantryEdit(false);
+		}
+		const target = options.getPantry().find((entry) => entry.id === item.id) ?? item;
+		options.setDraft({
+			id: target.id,
+			name: target.name,
+			fallbackQuantity: target.quantity,
+			quantity: target.quantity,
+			unit: target.unit,
+			category: target.category.trim() || 'Pantry',
+			expires: target.expires ?? ''
+		});
+		await options.afterStateChange?.();
+		const doc = resolveDoc();
+		(
+			doc?.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-input') ??
+			doc?.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')
+		)?.focus();
+	}
+
+	async function cancelPantryEdit(): Promise<void> {
+		const editedId = options.getDraft()?.id;
+		options.setDraft(null);
+		if (editedId) {
+			await options.afterStateChange?.();
+			resolveDoc()
+				?.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+				?.focus();
+		}
+	}
+
+	function handlePantryInputKeydown(
+		event: Pick<KeyboardEvent, 'key' | 'preventDefault' | 'stopPropagation'>
+	): void {
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			void cancelPantryEdit();
+		} else if (event.key === 'Enter') {
+			event.preventDefault();
+			void savePantryEdit();
+		}
+	}
+
+	return {
+		startPantryEdit,
+		savePantryEdit,
+		cancelPantryEdit,
+		handlePantryInputKeydown
 	};
 }

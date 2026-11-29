@@ -20,6 +20,7 @@ import {
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
 import {
+	createToastController,
 	isFocusManagedByVoiceUi,
 	runClearVoiceSessionWorkflow,
 	runDiscardVoiceRecordingWorkflow,
@@ -30,10 +31,21 @@ import { MAX_AI_PHOTO_INPUT_BYTES } from '../src/lib/cover-upload.ts';
 import { createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { unitInfo } from '../src/lib/domain.ts';
 import { emptyImportSession, type ImportSession } from '../src/lib/import-session.ts';
-import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
-import type { AppState, Recipe, User } from '../src/lib/types.ts';
+import {
+	revertShoppingItem,
+	snapshotShoppingItem,
+	type PantryDraft,
+	type ShoppingItemSnapshot
+} from '../src/lib/kitchen-workflows.ts';
+import type { AppState, Recipe, ShoppingItem, User } from '../src/lib/types.ts';
 import type { ResumeDialog, VoiceTarget } from '../src/lib/voice-capture.ts';
-import { MockVoiceCapture, queryAll, renderComponent } from './helpers/svelte-harness.ts';
+import {
+	MockVoiceCapture,
+	queryAll,
+	queryById,
+	rawTextContent,
+	renderComponent
+} from './helpers/svelte-harness.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -1146,13 +1158,20 @@ test('clearVoiceSession, discardVoiceRecording, runIdentityResetWorkflow, and ru
 	api.user = { ...userA };
 	let editingShopping = false;
 	let defaultPrevented = false;
+	let activeToast = '';
 
-	const pressEscape = () =>
-		runEscapeKeydownWorkflow({
+	const pressEscape = () => {
+		defaultPrevented = false;
+		return runEscapeKeydownWorkflow({
 			key: 'Escape',
 			defaultPrevented,
 			preventDefault: () => {
 				defaultPrevented = true;
+			},
+			hasToast: Boolean(activeToast),
+			isFocusInToast: () => false,
+			dismissToast: () => {
+				activeToast = '';
 			},
 			modal: api.modal,
 			hasSelected: Boolean(api.selected),
@@ -1178,10 +1197,14 @@ test('clearVoiceSession, discardVoiceRecording, runIdentityResetWorkflow, and ru
 				api.selectedMealServings = undefined;
 				api.selectedDetailTab = 'recipe';
 			},
+			closeButler: () => {
+				api.butlerOpen = false;
+			},
 			cancelEditingShoppingItem: () => {
 				editingShopping = false;
 			}
 		});
+	};
 
 	// Layer 1: Settings modal over RecipeDetail (Nutrition facts) -> closes Settings first, then RecipeDetail
 	api.selected = roastSquash;
@@ -1215,24 +1238,43 @@ test('clearVoiceSession, discardVoiceRecording, runIdentityResetWorkflow, and ru
 	assert.equal(api.editingRecipe, null);
 	assert.equal(api.editingRecipeMode, 'edit');
 
-	// Layer 3: mobileNav over pantryDraft -> closes mobileNav first, then cancels pantryDraft
+	// Layer 3: mobileNav over pantryDraft and toast -> closes mobileNav, then pantryDraft, then toast
+	activeToast = 'Chickpeas restocked.';
 	api.pantryDraft = { id: 'p-1', quantity: 2, unit: 'can', category: 'Pantry', expires: '' };
 	api.mobileNav = true;
 
 	pressEscape();
 	assert.equal(api.mobileNav, false);
 	assert.equal(api.pantryDraft?.id, 'p-1');
+	assert.equal(activeToast, 'Chickpeas restocked.');
 
 	pressEscape();
 	assert.equal(api.pantryDraft, null);
+	assert.equal(activeToast, 'Chickpeas restocked.');
 
-	// Layer 4: shopping inline edit prevents default and cancels shopping edit when no overlay is open
+	pressEscape();
+	assert.equal(activeToast, '');
+
+	// Layer 4: Basil drawer closes before toast
+	activeToast = 'Basil’s changes applied.';
+	api.butlerOpen = true;
+	pressEscape();
+	assert.equal(api.butlerOpen, false);
+	assert.equal(activeToast, 'Basil’s changes applied.');
+	pressEscape();
+	assert.equal(activeToast, '');
+
+	// Layer 5: shopping inline edit prevents default and cancels shopping edit before toast
 	api.page = 'shopping';
 	editingShopping = true;
+	activeToast = 'Tomatoes removed.';
 	defaultPrevented = false;
 	pressEscape();
 	assert.equal(defaultPrevented, true);
 	assert.equal(editingShopping, false);
+	assert.equal(activeToast, 'Tomatoes removed.');
+	pressEscape();
+	assert.equal(activeToast, '');
 });
 
 test('runScanPantryPhotoWorkflow gates text-only models via ensureVisionSupport and records scan continuation', async () => {
@@ -1303,16 +1345,15 @@ test('RecipeDiscoveryModals renders omittedModel guidance, 2000-char bounds, and
 		omittedModel: 'gpt-legacy-retired',
 		busy: true
 	});
-	const generatePrompt = queryAll(generateView.document, '#generate-prompt')[0];
+	const generatePrompt = queryById(generateView.doc, 'generate-prompt');
 	assert.ok(generatePrompt);
-	assert.equal(generatePrompt.getAttribute('maxlength'), '2000');
-	assert.match(
-		generatePrompt.getAttribute('aria-describedby') ?? '',
-		/generate-omitted-model-help/
-	);
+	assert.equal(generatePrompt.attrs.get('maxlength'), '2000');
+	assert.match(generatePrompt.attrs.get('aria-describedby') ?? '', /generate-omitted-model-help/);
 	assert.match(generateView.html, /gpt-legacy-retired/);
 	assert.ok(
-		queryAll(generateView.document, 'button').some((btn) => btn.textContent?.trim() === 'Cancel')
+		queryAll(generateView.doc, (el) => el.tag === 'button').some(
+			(btn) => rawTextContent(btn) === 'Cancel'
+		)
 	);
 
 	const searchView = renderComponent('#lib/components/RecipeDiscoveryModals.svelte', {
@@ -1322,10 +1363,301 @@ test('RecipeDiscoveryModals renders omittedModel guidance, 2000-char bounds, and
 		recipeSearchAvailable: true,
 		busy: true
 	});
-	const searchInput = queryAll(searchView.document, '#search-query')[0];
+	const searchInput = queryById(searchView.doc, 'search-query');
 	assert.ok(searchInput);
-	assert.equal(searchInput.getAttribute('maxlength'), '2000');
+	assert.equal(searchInput.attrs.get('maxlength'), '2000');
 	assert.ok(
-		queryAll(searchView.document, 'button').some((btn) => btn.textContent?.trim() === 'Cancel')
+		queryAll(searchView.doc, (el) => el.tag === 'button').some(
+			(btn) => rawTextContent(btn) === 'Cancel'
+		)
 	);
+});
+
+test('Escape toast dismissal preserves active focus, restores non-inert focus from inside .toast, and measures wrapped toast clearance', async () => {
+	type MockFocusable = {
+		id: string;
+		isConnected: boolean;
+		inert?: boolean;
+		disabled?: boolean;
+		inToast?: boolean;
+		inInertTree?: boolean;
+		focusCalls: Array<{ preventScroll?: boolean } | undefined>;
+		focus: (opts?: { preventScroll?: boolean }) => void;
+		closest: (selector: string) => unknown;
+		hasAttribute: (attr: string) => boolean;
+	};
+
+	let activeElement: MockFocusable | Record<string, never> | null = null;
+	const docBody = {};
+	const docElementStyleProps = new Map<string, string>();
+	const docElement = {
+		style: {
+			setProperty: (prop: string, value: string) => {
+				docElementStyleProps.set(prop, value);
+			},
+			removeProperty: (prop: string) => {
+				docElementStyleProps.delete(prop);
+			}
+		}
+	};
+
+	const makeControl = (
+		id: string,
+		opts: { inToast?: boolean; isConnected?: boolean; inInertTree?: boolean; inert?: boolean } = {}
+	): MockFocusable => {
+		const ctrl: MockFocusable = {
+			id,
+			isConnected: opts.isConnected ?? true,
+			inert: opts.inert ?? false,
+			inToast: opts.inToast ?? false,
+			inInertTree: opts.inInertTree ?? false,
+			focusCalls: [],
+			focus(focusOpts) {
+				ctrl.focusCalls.push(focusOpts);
+				activeElement = ctrl;
+			},
+			closest(selector: string) {
+				if (selector === '.toast') return ctrl.inToast ? { className: 'toast' } : null;
+				if (selector === '[inert]') return ctrl.inInertTree ? { inert: true } : null;
+				return null;
+			},
+			hasAttribute(attr: string) {
+				return attr === 'inert' && Boolean(ctrl.inert);
+			}
+		};
+		return ctrl;
+	};
+
+	const editButtons = new Map<string, MockFocusable>();
+	const resizeCallbacks: Array<() => void> = [];
+	let resizeDisconnected = 0;
+
+	class MockResizeObserver {
+		callback: () => void;
+		constructor(cb: () => void) {
+			this.callback = cb;
+			resizeCallbacks.push(cb);
+		}
+		observe() {}
+		disconnect() {
+			resizeDisconnected++;
+		}
+	}
+
+	let computedToastBottom = '25px';
+	const mockDocument = {
+		body: docBody,
+		documentElement: docElement,
+		get activeElement() {
+			return activeElement;
+		},
+		querySelector: (selector: string) => {
+			const shoppingEditMatch = selector.match(/^\[data-shopping-edit="(.+)"\]$/);
+			if (shoppingEditMatch) return editButtons.get(shoppingEditMatch[1]!) ?? null;
+			return null;
+		}
+	} as unknown as Document;
+
+	const mockWindow = {
+		getComputedStyle: () => ({ bottom: computedToastBottom }),
+		addEventListener: () => {},
+		removeEventListener: () => {}
+	} as unknown as Window;
+
+	let toast = '';
+	let toastUndo: (() => void) | null = null;
+	let toastActionLabel = 'Undo';
+	let modal = '';
+	let page = 'discover';
+	let shopping: ShoppingItem[] = [];
+	let editingShoppingId = '';
+	let editingShoppingSnapshot: ShoppingItemSnapshot | null = null;
+
+	const toastController = createToastController({
+		getToast: () => toast,
+		setToast: (next) => {
+			toast = next;
+		},
+		setToastUndo: (next) => {
+			toastUndo = next;
+		},
+		setToastActionLabel: (next) => {
+			toastActionLabel = next;
+		},
+		getOwnerKey: () => 'guest:',
+		getDocument: () => mockDocument,
+		getWindow: () => mockWindow,
+		getResizeObserver: () => MockResizeObserver as unknown as typeof ResizeObserver,
+		scheduleTimeout: () => {}
+	});
+
+	const startEditingShoppingItem = (item: ShoppingItem) => {
+		editingShoppingSnapshot = snapshotShoppingItem(item);
+		editingShoppingId = item.id;
+	};
+
+	const cancelEditingShoppingItem = () => {
+		const id = editingShoppingId;
+		if (!id) return;
+		const active = shopping.find((entry) => entry.id === id);
+		if (active && editingShoppingSnapshot) revertShoppingItem(active, editingShoppingSnapshot);
+		editingShoppingId = '';
+		editingShoppingSnapshot = null;
+		(
+			mockDocument.querySelector(`[data-shopping-edit="${id}"]`) as unknown as MockFocusable | null
+		)?.focus();
+	};
+
+	const handleWindowKeydown = (event: {
+		key: string;
+		target?: unknown;
+		preventDefault?: () => void;
+	}) => {
+		runEscapeKeydownWorkflow({
+			key: event.key,
+			target: event.target,
+			preventDefault: event.preventDefault,
+			hasToast: Boolean(toast),
+			isFocusInToast: toastController.isFocusInToast,
+			dismissToast: toastController.dismissToast,
+			modal,
+			hasSelected: false,
+			hasEditingRecipe: false,
+			butlerOpen: false,
+			mobileNav: false,
+			hasPantryDraft: false,
+			page,
+			hasEditingShopping: Boolean(editingShoppingId),
+			cancelPantryEdit: () => {},
+			closeMobileNav: () => {},
+			closeDialog: () => {
+				modal = '';
+			},
+			closeEditingRecipe: () => {},
+			closeSelectedRecipe: () => {},
+			cancelEditingShoppingItem
+		});
+	};
+
+	// 1. Escape outside .toast dismisses toast while keeping focus on the current list control
+	const triggerBtn = makeControl('restock-trigger');
+	const nextRowBtn = makeControl('next-row-edit');
+	activeElement = triggerBtn;
+	toastController.notify('Spinach added to your shopping list.', () => {}, 'Undo');
+	assert.equal(toastActionLabel, 'Undo');
+	nextRowBtn.focus();
+	toastController.handleWindowFocusIn({ target: nextRowBtn });
+	assert.equal(activeElement, nextRowBtn);
+
+	handleWindowKeydown({
+		key: 'Escape',
+		preventDefault: () => {}
+	});
+	assert.equal(toast, '');
+	assert.equal(toastUndo, null);
+	assert.equal(activeElement, nextRowBtn);
+	assert.equal(triggerBtn.focusCalls.length, 0);
+
+	// 2. Escape while focus sits inside .toast closes .toast BEFORE inline edit and restores prior focus
+	const shoppingEditBtn = makeControl('shopping-edit-garlic');
+	editButtons.set('shop-garlic', shoppingEditBtn);
+	const shoppingInput = makeControl('shopping-input-garlic');
+	const toastUndoBtn = makeControl('toast-undo', { inToast: true });
+
+	const garlic: ShoppingItem = {
+		id: 'shop-garlic',
+		name: 'Garlic',
+		quantity: 2,
+		unit: 'head',
+		checked: false,
+		sourceKey: 'manual'
+	};
+	page = 'shopping';
+	shopping = [garlic];
+	startEditingShoppingItem(garlic);
+	shoppingInput.focus();
+	toastController.notify('Parsley removed.', () => {}, 'Undo');
+
+	toastUndoBtn.focus();
+	assert.equal(activeElement, toastUndoBtn);
+
+	let defaultPrevented = false;
+	handleWindowKeydown({
+		key: 'Escape',
+		target: toastUndoBtn,
+		preventDefault: () => {
+			defaultPrevented = true;
+		}
+	});
+	assert.equal(defaultPrevented, true);
+	assert.equal(toast, '');
+	assert.equal(editingShoppingId, 'shop-garlic');
+	assert.equal(activeElement, shoppingInput);
+	assert.equal(shoppingInput.focusCalls.at(-1)?.preventScroll, true);
+
+	// Next Escape cancels the shopping inline edit and returns focus to shoppingEditBtn
+	handleWindowKeydown({
+		key: 'Escape',
+		preventDefault: () => {}
+	});
+	assert.equal(editingShoppingId, '');
+	assert.equal(activeElement, shoppingEditBtn);
+
+	// 3. Disconnected and [inert] return targets are skipped safely
+	const deletedRowBtn = makeControl('deleted-row', { isConnected: true });
+	const toastDismissBtn = makeControl('toast-dismiss', { inToast: true });
+	deletedRowBtn.focus();
+	toastController.notify('Row deleted.');
+	deletedRowBtn.isConnected = false;
+	toastDismissBtn.focus();
+	handleWindowKeydown({
+		key: 'Escape',
+		target: toastDismissBtn,
+		preventDefault: () => {}
+	});
+	assert.equal(toast, '');
+	assert.equal(deletedRowBtn.focusCalls.length, 1);
+
+	const inertBackgroundBtn = makeControl('background-btn', { isConnected: true });
+	inertBackgroundBtn.focus();
+	toastController.notify('Saved before modal.');
+	inertBackgroundBtn.inInertTree = true;
+	modal = 'settings';
+	toastDismissBtn.focus();
+	handleWindowKeydown({
+		key: 'Escape',
+		target: toastDismissBtn,
+		preventDefault: () => {}
+	});
+	assert.equal(toast, '');
+	assert.equal(modal, 'settings');
+	assert.equal(inertBackgroundBtn.focusCalls.length, 1);
+	modal = '';
+
+	// 4. trackToastClearance writes --toast-clearance, expands on wrapped ResizeObserver updates, and cleans up
+	let mockToastHeight = 67;
+	computedToastBottom = '25px';
+	const mockToastNode = {
+		get offsetHeight() {
+			return mockToastHeight;
+		},
+		getBoundingClientRect: () => ({ height: mockToastHeight }),
+		contains: (candidate: unknown) => candidate === toastDismissBtn,
+		addEventListener: () => {},
+		removeEventListener: () => {}
+	} as unknown as HTMLElement;
+
+	const action = toastController.trackToastClearance(mockToastNode, 'Short toast.');
+	assert.equal(docElementStyleProps.get('--toast-clearance'), '104px');
+
+	// Simulate mobile 40dvh wrapped toast (e.g. 338px tall at 12px bottom offset)
+	mockToastHeight = 338;
+	computedToastBottom = '12px';
+	assert.equal(resizeCallbacks.length, 1, 'Expected ResizeObserver callback');
+	resizeCallbacks[0]!();
+	assert.equal(docElementStyleProps.get('--toast-clearance'), '362px');
+
+	action.destroy();
+	assert.equal(resizeDisconnected, 1);
+	assert.equal(docElementStyleProps.has('--toast-clearance'), false);
 });
