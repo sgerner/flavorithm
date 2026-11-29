@@ -242,9 +242,11 @@
 	let syncReady = $state(false);
 	let pendingSync = $state(false);
 	let sendingSync = $state(false);
+	let displacedSync = $state(false);
 	let syncErrors = $state('');
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
+	let activeStatePuts = 0;
 	let kitchenSync: ReturnType<typeof createKitchenSync> | undefined;
 	const PANTRY_FILTER = 'From my pantry';
 	let page = $state('discover');
@@ -451,7 +453,16 @@
 			localStorage.setItem('flavorithm-last-account', JSON.stringify(account));
 		} catch {}
 	}
-	function clearManagedIdentity() {
+	function clearManagedIdentity(confirmed = false): boolean {
+		if (activeStatePuts > 0 && !confirmed) {
+			const approved =
+				typeof window !== 'undefined' && typeof window.confirm === 'function'
+					? window.confirm(
+							'Your kitchen changes are still saving. Leave now and risk losing unsaved changes?'
+						)
+					: false;
+			if (!approved) return false;
+		}
 		cancelScan(true);
 		clearVoiceSession();
 		pantryInput = '';
@@ -477,6 +488,7 @@
 		currentInviteId = '';
 		joinCode = '';
 		resetPantryFilters();
+		return true;
 	}
 	function renewManagedSession(error: unknown) {
 		if (!navigator.onLine || (error as { status?: number })?.status !== 401) return;
@@ -744,7 +756,12 @@
 				(previousUser.id !== nextUser.id || previousUser.householdId !== nextUser.householdId)
 			) ||
 			Boolean(modeChanged && managedAuth && nextUser);
-		if (modeChanged && managedAuth) clearManagedIdentity();
+		if (managedAuth && activeStatePuts > 0 && (modeChanged || !nextUser || changedIdentity)) {
+			if (!clearManagedIdentity()) return { ...data, stateLoaded: false };
+		}
+		if (modeChanged && managedAuth) {
+			if (!clearManagedIdentity()) return { ...data, stateLoaded: false };
+		}
 		if (changedIdentity) {
 			cancelScan(true);
 			kitchenSync?.clearContext();
@@ -761,8 +778,7 @@
 		}
 		user = nextUser;
 		if (managedAuth && !user) {
-			clearManagedIdentity();
-			renewManagedSession({ status: 401 });
+			if (clearManagedIdentity()) renewManagedSession({ status: 401 });
 		}
 		let stateLoaded = false;
 		if (changedIdentity) {
@@ -1190,15 +1206,21 @@
 			if (stateEtag) headers['If-Match'] = stateEtag;
 			else headers['If-None-Match'] = '*';
 		}
-		const response = await fetch(url, {
-			signal,
-			method: body === undefined ? 'GET' : method,
-			headers,
-			body: body === undefined ? undefined : JSON.stringify(body)
-		});
+		const isStatePut = url === '/api/state' && body !== undefined && method === 'PUT';
+		if (isStatePut) activeStatePuts += 1;
+		let response: Response;
+		try {
+			response = await fetch(url, {
+				signal,
+				method: body === undefined ? 'GET' : method,
+				headers,
+				body: body === undefined ? undefined : JSON.stringify(body)
+			});
+		} finally {
+			if (isStatePut) activeStatePuts -= 1;
+		}
 		if (managedAuth && response.redirected) {
-			clearManagedIdentity();
-			renewManagedSession({ status: 401 });
+			if (clearManagedIdentity()) renewManagedSession({ status: 401 });
 			throw new Error('Your organization session needs to be renewed.');
 		}
 		let data: any;
@@ -1206,8 +1228,7 @@
 			data = await response.json();
 		} catch (error) {
 			if (managedAuth && (response.status === 401 || response.status === 403)) {
-				clearManagedIdentity();
-				renewManagedSession({ status: 401 });
+				if (clearManagedIdentity()) renewManagedSession({ status: 401 });
 			}
 			throw error;
 		}
@@ -1217,8 +1238,7 @@
 				managedAuth &&
 				(data?.code === 'session_expired' || data?.error === 'Authentication required')
 			) {
-				clearManagedIdentity();
-				renewManagedSession({ status: 401 });
+				if (clearManagedIdentity()) renewManagedSession({ status: 401 });
 			}
 			if (response.status === 412 || response.status === 428) {
 				clearTimeout(saveTimer);
@@ -1253,7 +1273,6 @@
 		}
 	});
 	let stateEtag: string | null = null;
-	let writeChain = Promise.resolve();
 	let saveTimer: ReturnType<typeof setTimeout>;
 	$effect(() => {
 		const rawSnapshot = JSON.stringify(kitchen);
@@ -1306,8 +1325,8 @@
 		kitchenSync = createKitchenSync({
 			storage: safeBrowserStorage('localStorage') ?? createMemoryStorageFallback(),
 			sessionStorage: safeBrowserStorage('sessionStorage'),
-			getUser: () => user,
-			getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+			getUser: () => (user ? $state.snapshot(user) : null),
+			getState: () => sanitizeKitchenState($state.snapshot(kitchen)),
 			setState: (state) => {
 				kitchen = sanitizeKitchenState(state);
 			},
@@ -1315,6 +1334,7 @@
 				syncReady = status.ready;
 				pendingSync = status.pending;
 				sendingSync = status.syncing;
+				displacedSync = Boolean(status.displaced);
 				conflicts = status.conflicts;
 				reviewedEtag = status.reviewedEtag;
 				syncErrors = status.error;
@@ -1336,24 +1356,29 @@
 					};
 				},
 				put: async (state, etag) => {
-					const response = await fetch('/api/state', {
-						method: 'PUT',
-						headers: {
-							'Content-Type': 'application/json',
-							...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
-						},
-						body: JSON.stringify({
-							state,
-							expectedUserId: owner.id,
-							expectedHouseholdId: owner.householdId
-						})
-					});
-					const data = await response.json();
-					if (!response.ok)
-						throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
-							status: response.status
+					activeStatePuts += 1;
+					try {
+						const response = await fetch('/api/state', {
+							method: 'PUT',
+							headers: {
+								'Content-Type': 'application/json',
+								...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
+							},
+							body: JSON.stringify({
+								state,
+								expectedUserId: owner.id,
+								expectedHouseholdId: owner.householdId
+							})
 						});
-					return { state: data.state, etag: response.headers.get('etag') || '' };
+						const data = await response.json();
+						if (!response.ok)
+							throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
+								status: response.status
+							});
+						return { state: data.state, etag: response.headers.get('etag') || '' };
+					} finally {
+						activeStatePuts -= 1;
+					}
 				}
 			})
 		});
@@ -1419,8 +1444,7 @@
 					kitchenSync?.clearContext();
 					localStorage.removeItem('flavorithm-last-account');
 					if (managedAuth) {
-						clearManagedIdentity();
-						renewManagedSession({ status: 401 });
+						if (clearManagedIdentity()) renewManagedSession({ status: 401 });
 					}
 					syncing = false;
 				} else {
@@ -1428,7 +1452,7 @@
 					kitchen = createNewUserState();
 					user = nextUser;
 					showStarter = false;
-					kitchenSync?.prepare(nextUser);
+					kitchenSync?.prepare($state.snapshot(nextUser));
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
 					const owner = nextUser.id;
@@ -1489,8 +1513,7 @@
 			})
 			.catch((error) => {
 				if (managedAuth) {
-					clearManagedIdentity();
-					renewManagedSession(error);
+					if (clearManagedIdentity()) renewManagedSession(error);
 				} else {
 					try {
 						const cached = JSON.parse(localStorage.getItem('flavorithm-last-account') || 'null');
@@ -1565,8 +1588,7 @@
 		} catch (e) {
 			syncErrors = (e as Error).message;
 			if (managedAuth) {
-				clearManagedIdentity();
-				renewManagedSession(e);
+				if (clearManagedIdentity()) renewManagedSession(e);
 			}
 		}
 	}
@@ -1577,14 +1599,15 @@
 				refreshAuth,
 				getCurrentUser: () => user,
 				onSignedOut: () => {
-					kitchenSync?.clearContext();
 					if (managedAuth) {
-						clearManagedIdentity();
-						renewManagedSession({ status: 401 });
-					} else notify('Sign in again to sync the edits saved on this device.');
+						if (clearManagedIdentity()) renewManagedSession({ status: 401 });
+					} else {
+						kitchenSync?.clearContext();
+						notify('Sign in again to sync the edits saved on this device.');
+					}
 				},
 				restoreContext: (currentUser) => {
-					kitchenSync?.restore(currentUser);
+					kitchenSync?.restore($state.snapshot(currentUser));
 				},
 				hasPendingEdits: () => Boolean(kitchenSync?.snapshot()),
 				fetchState: () => request('/api/state'),
@@ -1599,21 +1622,35 @@
 			kitchenSync?.failLoad((e as Error).message);
 			syncErrors = (e as Error).message;
 			if (managedAuth) {
-				clearManagedIdentity();
-				renewManagedSession(e);
+				if (clearManagedIdentity()) renewManagedSession(e);
 			}
 		}
 	}
 	function exportPendingChanges() {
+		const displaced = kitchenSync?.displacedBackup();
+		if (displaced) {
+			download(
+				JSON.stringify(displaced, null, 2),
+				'flavorithm-pending-kitchen.json',
+				'application/json'
+			);
+			notify('Previous household changes exported.');
+			return;
+		}
 		void exportKitchen();
+	}
+	function dismissDisplacedChanges() {
+		kitchenSync?.dismissDisplaced();
 	}
 	async function flushKitchen() {
 		commitInlineEdits();
 		clearTimeout(saveTimer);
-		await writeChain;
 		if (user && kitchenSync) {
-			kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+			kitchenSync.stage(sanitizeKitchenState($state.snapshot(kitchen)));
 			await kitchenSync.sync();
+			if (kitchenSync.snapshot() && !conflicts.length && !syncErrors) {
+				await kitchenSync.sync();
+			}
 			if (kitchenSync.snapshot())
 				throw new Error(
 					'Sync or back up your pending kitchen changes before switching accounts or households.'
@@ -1791,7 +1828,7 @@
 					stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
-					kitchenSync?.prepare(nextUser);
+					kitchenSync?.prepare($state.snapshot(nextUser));
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
 				},
@@ -1865,7 +1902,7 @@
 			} catch {
 				notify('Signing out. The latest edits may still be syncing.');
 			}
-			clearManagedIdentity();
+			if (!clearManagedIdentity()) return;
 			window.location.assign(providerLogoutUrl);
 			return;
 		}
@@ -1896,11 +1933,12 @@
 			quarantineLegacyKitchen(localStorage);
 			clearAIConnectionState();
 			stateEtag = null;
-			syncing = false;
 			modal = '';
 			notify('Signed out. Your household is safely saved.');
 		} catch (e) {
 			notify((e as Error).message);
+		} finally {
+			syncing = false;
 		}
 	}
 
@@ -4148,8 +4186,22 @@
 		busy = true;
 		try {
 			syncing = true;
+			commitInlineEdits();
 			clearTimeout(saveTimer);
-			await writeChain;
+			if (user && kitchenSync) {
+				kitchenSync.stage(sanitizeKitchenState($state.snapshot(kitchen)));
+				if (kitchenSync.snapshot() || sendingSync) {
+					let memberCount = members.length;
+					const roster = await request('/api/household');
+					if (Array.isArray(roster?.members)) {
+						applyHouseholdRoster(roster);
+						memberCount = roster.members.length;
+					}
+					if (memberCount > 1) {
+						await flushKitchen();
+					}
+				}
+			}
 			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
 			cancelScan(true);
 			if (user) {
@@ -4196,15 +4248,14 @@
 			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 			clearGuestData(localStorage);
 			quarantineLegacyKitchen(localStorage);
-			syncing = false;
 			modal = '';
 			notify('Your account and personal data have been deleted.');
 		} catch (e) {
 			error = (e as Error).message;
-			syncing = false;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
+			syncing = false;
 			busy = false;
 		}
 	}
@@ -4564,6 +4615,7 @@
 					ready={syncReady}
 					pending={pendingSync}
 					syncing={sendingSync}
+					displaced={displacedSync}
 					{conflicts}
 					error={syncErrors}
 					retry={() => {
@@ -4573,6 +4625,7 @@
 						void retrySync(choice, reviewedEtag);
 					}}
 					exportPending={exportPendingChanges}
+					dismissDisplaced={dismissDisplacedChanges}
 				/>{/if}
 			{#if showStarter && hasSampleRecords}<div class="starter-note">
 					<span><Sparkles size={14} /> Sample kitchen</span><button onclick={freshKitchen}

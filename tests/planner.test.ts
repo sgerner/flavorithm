@@ -99,6 +99,11 @@ function injectPlannerHook(svelteSource: string): string {
 			kitchen.recipes = [...kitchen.recipes];
 		},
 		logout,
+		refreshAuth,
+		reconnectKitchen,
+		flushKitchen,
+		dismissDisplacedChanges,
+		clearManagedIdentity,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
 		exportKitchen,
@@ -109,6 +114,18 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get error() { return error; },
+		get apiKey() { return apiKey; },
+		set apiKey(value: string) { apiKey = value; },
+		get members() { return members; },
+		set members(value: typeof members) { members = value; },
+		get syncing() { return syncing; },
+		get syncReady() { return syncReady; },
+		get pendingSync() { return pendingSync; },
+		get sendingSync() { return sendingSync; },
+		get displacedSync() { return displacedSync; },
+		get syncErrors() { return syncErrors; },
+		get conflicts() { return conflicts; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -118,8 +135,8 @@ function injectPlannerHook(svelteSource: string): string {
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
-				getUser: () => user,
-				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+				getUser: () => (user ? $state.snapshot(user) : null),
+				getState: () => sanitizeKitchenState($state.snapshot(kitchen)),
 				setState: (state) => {
 					kitchen = sanitizeKitchenState(state);
 				},
@@ -127,6 +144,7 @@ function injectPlannerHook(svelteSource: string): string {
 					syncReady = status.ready;
 					pendingSync = status.pending;
 					sendingSync = status.syncing;
+					displacedSync = Boolean(status.displaced);
 					conflicts = status.conflicts;
 					reviewedEtag = status.reviewedEtag;
 					syncErrors = status.error;
@@ -136,6 +154,67 @@ function injectPlannerHook(svelteSource: string): string {
 				}
 			});
 			kitchenSync.initialize(initialUser, baseline, etag);
+		},
+		mountKitchenSyncForTest: () => {
+			kitchenSync = createKitchenSync({
+				storage: localStorage,
+				getUser: () => (user ? $state.snapshot(user) : null),
+				getState: () => sanitizeKitchenState($state.snapshot(kitchen)),
+				setState: (state) => {
+					kitchen = sanitizeKitchenState(state);
+				},
+				onStatus: (status) => {
+					syncReady = status.ready;
+					pendingSync = status.pending;
+					sendingSync = status.syncing;
+					displacedSync = Boolean(status.displaced);
+					conflicts = status.conflicts;
+					reviewedEtag = status.reviewedEtag;
+					syncErrors = status.error;
+				},
+				transport: (owner) => ({
+					identity: { userId: owner.id, householdId: owner.householdId },
+					get: async () => {
+						const response = await fetch('/api/state');
+						const data = await response.json();
+						if (!response.ok)
+							throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
+								status: response.status
+							});
+						return {
+							state: data.state || createNewUserState(),
+							etag: response.headers.get('etag') || '',
+							userId: data.userId,
+							householdId: data.householdId
+						};
+					},
+					put: async (state, etag) => {
+						activeStatePuts += 1;
+						try {
+							const response = await fetch('/api/state', {
+								method: 'PUT',
+								headers: {
+									'Content-Type': 'application/json',
+									...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
+								},
+								body: JSON.stringify({
+									state,
+									expectedUserId: owner.id,
+									expectedHouseholdId: owner.householdId
+								})
+							});
+							const data = await response.json();
+							if (!response.ok)
+								throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
+									status: response.status
+								});
+							return { state: data.state, etag: response.headers.get('etag') || '' };
+						} finally {
+							activeStatePuts -= 1;
+						}
+					}
+				})
+			});
 		}
 	});
 `;
@@ -193,6 +272,11 @@ type PlannerHarnessApi = {
 	useLeftovers: (meal: Meal) => void;
 	rateRecipe: (recipe: Recipe, rating: number) => void;
 	logout: () => Promise<void>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	reconnectKitchen: () => Promise<void>;
+	flushKitchen: () => Promise<void>;
+	dismissDisplacedChanges: () => void;
+	clearManagedIdentity: (confirmed?: boolean) => boolean;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	exportKitchen: () => Promise<void>;
@@ -201,10 +285,21 @@ type PlannerHarnessApi = {
 	setPantryDraftQuantity: (value: string) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	readonly error: string;
+	apiKey: string;
+	members: Array<{ id: string; name: string; email: string; role: 'owner' | 'member' }>;
+	readonly syncing: boolean;
+	readonly syncReady: boolean;
+	readonly pendingSync: boolean;
+	readonly sendingSync: boolean;
+	readonly displacedSync: boolean;
+	readonly syncErrors: string;
+	readonly conflicts: syncMod.SyncStatus['conflicts'];
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
+	mountKitchenSyncForTest: () => void;
 };
 
 const noopComponent = () => {};
@@ -265,7 +360,7 @@ function createModuleMap() {
 	} as Record<string, unknown>;
 }
 
-function makeMemoryStorage() {
+function makeMemoryStorage(): Storage & Record<string, string> {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
@@ -273,6 +368,8 @@ function makeMemoryStorage() {
 			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
 			if (prop === 'removeItem') return (key: string) => void target.delete(key);
 			if (prop === 'clear') return () => target.clear();
+			if (prop === 'length') return target.size;
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
 			if (typeof prop === 'string') return target.get(prop);
 			return undefined;
 		},
@@ -285,7 +382,7 @@ function makeMemoryStorage() {
 			}
 			return undefined;
 		}
-	});
+	}) as unknown as Storage & Record<string, string>;
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -490,7 +587,8 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 				assign: (url: string) => assignedUrls.push(url),
 				reload: () => {}
 			},
-			scrollTo: () => {}
+			scrollTo: () => {},
+			confirm: undefined as ((message?: string) => boolean) | undefined
 		},
 		fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args)
 	};
@@ -509,6 +607,9 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		navigatorState,
 		setFetch: (next: typeof fetch) => {
 			fetchImpl = next;
+		},
+		setConfirm: (next: ((message?: string) => boolean) | undefined) => {
+			(sandbox.window as { confirm?: (message?: string) => boolean }).confirm = next;
 		},
 		storage,
 		dispose
@@ -1221,6 +1322,653 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+const syncStatusSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
+const syncStatusCompiledServerJs = ts.transpileModule(
+	compile(syncStatusSource, {
+		filename: 'src/lib/components/SyncStatus.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
+function renderRealSyncStatusFromApi(api: PlannerHarnessApi): string {
+	const exports: { default?: any } = {};
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/components/DisclosureButton.svelte': noopComponent
+	};
+	runInNewContext(syncStatusCompiledServerJs, {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected SyncStatus dependency ${id}`);
+		},
+		Map,
+		Object,
+		Array,
+		String,
+		Boolean,
+		RegExp
+	});
+	return render(exports.default, {
+		props: {
+			kitchen: api.kitchen,
+			online: api.online,
+			ready: api.syncReady,
+			pending: api.pendingSync,
+			syncing: api.sendingSync,
+			displaced: api.displacedSync,
+			conflicts: api.conflicts,
+			error: api.syncErrors,
+			retry: () => {
+				void api.reconnectKitchen();
+			},
+			resolve: () => {},
+			exportPending: api.exportPendingChanges,
+			dismissDisplaced: api.dismissDisplacedChanges
+		}
+	}).body;
+}
+
+test('removeHouseholdMember + reconnect/reload carries offline allergies, suppresses Kitchen saved, downloads flavorithm-pending-kitchen.json, and retires old journal keys on Dismiss', async () => {
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const db = await import('../src/lib/server/db.ts');
+	const ownerReg = await db.registerUser(
+		'Owner Chef',
+		'owner-displaced@example.test',
+		'ValidPass123!'
+	);
+	const memberReg = await db.registerUser(
+		'Removed Member',
+		'member-displaced@example.test',
+		'ValidPass123!'
+	);
+	const invite = db.createHouseholdInvite(ownerReg.user);
+	let activeMember = db.joinHousehold(memberReg.user, invite.inviteCode);
+	const oldHouseholdId = activeMember.householdId;
+
+	// Seed a shared recipe in the household before the member goes offline.
+	const sharedInitial = db.getState(activeMember)!;
+	sharedInitial.recipes = [{ ...makeRecipe('shared-soup', 'Shared Lentil Soup'), image: '' }];
+	db.saveState(ownerReg.user, sharedInitial, {
+		ifMatch: db.getStateEtag(ownerReg.user),
+		ifNoneMatch: null
+	});
+
+	const putStateCalls: Array<{ expectedHouseholdId: string; state: AppState }> = [];
+	const harness = createReactivePlanner({
+		fetch: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const currentUser = db.getUserFromSession(memberReg.token);
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user: currentUser,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				const state = db.getState(currentUser);
+				return new Response(
+					JSON.stringify({
+						state,
+						userId: currentUser.id,
+						householdId: currentUser.householdId
+					}),
+					{
+						status: 200,
+						headers: {
+							'content-type': 'application/json',
+							...(state ? { etag: db.getStateEtag(currentUser) } : {})
+						}
+					}
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				putStateCalls.push({
+					expectedHouseholdId: body.expectedHouseholdId,
+					state: structuredClone(body.state)
+				});
+				if (body.expectedHouseholdId !== currentUser.householdId) {
+					return Response.json(
+						{ error: 'Your account or household changed. Reload before syncing.' },
+						{ status: 409 }
+					);
+				}
+				const headers = new Headers(init?.headers);
+				const saved = db.saveState(currentUser, body.state, {
+					ifMatch: headers.get('if-match'),
+					ifNoneMatch: headers.get('if-none-match')
+				});
+				return new Response(JSON.stringify({ state: saved }), {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						etag: db.getStateEtag(currentUser)
+					}
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api, downloads, navigatorState, storage } = harness;
+		api.mountKitchenSyncForTest();
+		api.ready = true;
+		await api.refreshAuth();
+		assert.equal(api.user?.householdId, oldHouseholdId);
+
+		// Member goes offline and stages both personal allergies and shared pantry/shopping edits.
+		navigatorState.onLine = false;
+		api.online = false;
+		api.kitchen.preferences.allergies = 'peanuts, sesame';
+		api.kitchen.preferences.diet = 'vegetarian';
+		api.kitchen.preferences.ratings = { 'shared-soup': 5 };
+		api.kitchen.pantry = [
+			{ id: 'harissa', name: 'Harissa paste', quantity: 2, unit: 'jar', category: 'Condiments' }
+		];
+		api.kitchen.shopping = [
+			{ id: 'mint', name: 'Fresh mint', quantity: 1, unit: 'bunch', checked: false }
+		];
+		await new Promise((resolve) => setImmediate(resolve));
+
+		const oldJournalKeys = Object.keys(storage).filter(
+			(key) =>
+				key.startsWith('flavorithm-pending-journal:v1:') &&
+				key.includes(encodeURIComponent(oldHouseholdId))
+		);
+		assert.equal(oldJournalKeys.length, 1);
+
+		// Owner removes the member on the server while the member is offline.
+		activeMember = db.removeHouseholdMember(ownerReg.user, memberReg.user.id);
+		assert.notEqual(activeMember.householdId, oldHouseholdId);
+
+		// Member reconnects: allergies carry to new personal kitchen and sync, while shared edits stay quarantined.
+		navigatorState.onLine = true;
+		api.online = true;
+		await api.reconnectKitchen();
+		svelte.flushSync();
+
+		assert.equal(api.user?.householdId, activeMember.householdId);
+		assert.equal(api.kitchen.preferences.allergies, 'peanuts, sesame');
+		assert.equal(api.kitchen.preferences.diet, 'vegetarian');
+		assert.deepEqual(api.kitchen.preferences.ratings ?? {}, {});
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// Verify PUT /api/state saved allergies to the new personal household and never uploaded old shared items.
+		assert.equal(putStateCalls.length, 1);
+		assert.equal(putStateCalls[0]?.expectedHouseholdId, activeMember.householdId);
+		assert.equal(putStateCalls[0]?.state.preferences.allergies, 'peanuts, sesame');
+		assert.equal(putStateCalls[0]?.state.pantry.length, 0);
+		assert.equal(db.getState(activeMember)?.preferences.allergies, 'peanuts, sesame');
+		assert.equal(db.getState(ownerReg.user)?.pantry.length, 0);
+
+		// SyncStatus suppresses "Kitchen saved" and displays "Back up my changes" and "Dismiss".
+		assert.equal(api.pendingSync, false);
+		assert.equal(api.displacedSync, true);
+		const displacedBannerHtml = renderRealSyncStatusFromApi(api);
+		assert.doesNotMatch(displacedBannerHtml, /Kitchen saved/);
+		assert.match(displacedBannerHtml, /Back up my changes/);
+		assert.match(displacedBannerHtml, /Dismiss/);
+
+		// Clicking "Back up my changes" downloads flavorithm-pending-kitchen.json with the removed member's offline snapshot.
+		api.exportPendingChanges();
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0]?.filename, 'flavorithm-pending-kitchen.json');
+		const exportedSnapshot = JSON.parse(downloads[0]!.content) as AppState;
+		assert.equal(exportedSnapshot.preferences.allergies, 'peanuts, sesame');
+		assert.equal(exportedSnapshot.preferences.ratings?.['shared-soup'], 5);
+		assert.deepEqual(
+			exportedSnapshot.pantry.map((item) => item.id),
+			['harissa']
+		);
+		assert.deepEqual(
+			exportedSnapshot.shopping.map((item) => item.id),
+			['mint']
+		);
+		assert.ok(
+			storage.getItem(oldJournalKeys[0]!),
+			'backup must not retire displaced journal before Dismiss'
+		);
+
+		// Clicking "Dismiss" retires the old localStorage journal keys and restores "Kitchen saved".
+		api.dismissDisplacedChanges();
+		svelte.flushSync();
+		assert.equal(api.displacedSync, false);
+		assert.equal(storage.getItem(oldJournalKeys[0]!), null);
+		const savedBannerHtml = renderRealSyncStatusFromApi(api);
+		assert.match(savedBannerHtml, /Kitchen saved/);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('deleteAccount flushes pending shared edits in multi-member households, halts on sync failure without deleting journals, allows solo deletion without sync, and clears AI state', async () => {
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const db = await import('../src/lib/server/db.ts');
+	const password = 'DeleteTestPass123!';
+	const ownerReg = await db.registerUser('Shared Owner', 'owner-del@example.test', password);
+	const memberReg = await db.registerUser('Leaving Member', 'member-del@example.test', password);
+	const invite = db.createHouseholdInvite(ownerReg.user);
+	const joinedMember = db.joinHousehold(memberReg.user, invite.inviteCode);
+
+	let failStateSync = true;
+	let statePutCount = 0;
+	let deleteAuthCount = 0;
+	let currentToken = memberReg.token;
+
+	const harness = createReactivePlanner({
+		fetch: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const currentUser = db.getUserFromSession(currentToken);
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user: currentUser,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/household' && method === 'GET') {
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				return Response.json({
+					members: db.listHouseholdMembers(currentUser),
+					invites: [],
+					canManage: false
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				if (failStateSync) return Response.json({ error: 'Sync offline' }, { status: 503 });
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				const state = db.getState(currentUser);
+				return new Response(
+					JSON.stringify({
+						state,
+						userId: currentUser.id,
+						householdId: currentUser.householdId
+					}),
+					{
+						status: 200,
+						headers: {
+							'content-type': 'application/json',
+							...(state ? { etag: db.getStateEtag(currentUser) } : {})
+						}
+					}
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				statePutCount += 1;
+				if (failStateSync) return Response.json({ error: 'Sync failed' }, { status: 503 });
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				const headers = new Headers(init?.headers);
+				const saved = db.saveState(currentUser, body.state, {
+					ifMatch: headers.get('if-match'),
+					ifNoneMatch: headers.get('if-none-match')
+				});
+				return new Response(JSON.stringify({ state: saved }), {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						etag: db.getStateEtag(currentUser)
+					}
+				});
+			}
+			if (url === '/api/auth' && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'deleteAccount') {
+					deleteAuthCount += 1;
+					await db.deleteUserAccount(currentUser!.id, body.password);
+					db.deleteSession(currentToken);
+					return Response.json({ ok: true });
+				}
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api, storage } = harness;
+		failStateSync = false;
+		api.mountKitchenSyncForTest();
+		api.ready = true;
+		await api.refreshAuth();
+		assert.equal(api.user?.id, joinedMember.id);
+
+		// Stage a shared pantry edit and an AI key, then make sync fail during multi-member deleteAccount.
+		failStateSync = true;
+		api.apiKey = 'sk-ephemeral-secret';
+		api.kitchen.pantry = [
+			{ id: 'shared-olive-oil', name: 'Olive oil', quantity: 1, unit: 'bottle', category: 'Oils' }
+		];
+		await new Promise((resolve) => setImmediate(resolve));
+
+		const memberJournalKeys = () =>
+			Object.keys(storage).filter(
+				(key) =>
+					key.startsWith('flavorithm-pending-journal:v1:') &&
+					key.includes(encodeURIComponent(joinedMember.id))
+			);
+		assert.equal(memberJournalKeys().length, 1);
+
+		api.deletePassword = password;
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal(deleteAuthCount, 0, 'must not delete multi-member account when flush fails');
+		assert.equal(api.user?.id, joinedMember.id);
+		assert.equal(api.syncing, false);
+		assert.match(api.error, /Sync or back up your pending kitchen changes/i);
+		assert.equal(
+			memberJournalKeys().length,
+			1,
+			'localStorage journal must survive failed multi-member deleteAccount'
+		);
+
+		// Restore sync: deleteAccount now flushes the shared edit to the household before deleting the member.
+		failStateSync = false;
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal(statePutCount, 1);
+		assert.equal(deleteAuthCount, 1);
+		assert.equal(api.user, null);
+		assert.equal(api.apiKey, '');
+		assert.equal(api.syncing, false);
+		assert.equal(memberJournalKeys().length, 0);
+		assert.deepEqual(
+			db.getState(ownerReg.user)?.pantry.map((item) => item.id),
+			['shared-olive-oil'],
+			'remaining household member retains flushed shared edits'
+		);
+
+		// Solo household deletion: succeeds without a /api/state network sync even with unsynced local edits.
+		const soloReg = await db.registerUser('Solo Chef', 'solo-del@example.test', password);
+		currentToken = soloReg.token;
+		await api.refreshAuth();
+		assert.equal((api as PlannerHarnessApi).user?.id, soloReg.user.id);
+
+		failStateSync = true;
+		const putsBeforeSoloDelete = statePutCount;
+		api.apiKey = 'sk-solo-secret';
+		api.kitchen.pantry = [
+			{ id: 'solo-salt', name: 'Sea salt', quantity: 1, unit: 'box', category: 'Spices' }
+		];
+		svelte.flushSync();
+		api.deletePassword = password;
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal(
+			statePutCount,
+			putsBeforeSoloDelete,
+			'solo deletion must not require a network state sync'
+		);
+		assert.equal(deleteAuthCount, 2);
+		assert.equal(api.user, null);
+		assert.equal(api.apiKey, '');
+		assert.equal(api.syncing, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('flushKitchen during an active 500ms background save awaits in-flight PUT /api/state and syncs mid-flight edits, with writeChain removed', async () => {
+	assert.equal(rawPageSource.includes('writeChain'), false, 'unused writeChain must be removed');
+
+	const user: User = {
+		id: 'flush-cook',
+		name: 'Flush Cook',
+		email: 'flush@example.test',
+		householdId: 'flush-home'
+	};
+	let serverState = dataMod.createNewUserState();
+	let serverEtag = 'etag-1';
+	let putCount = 0;
+	let resolveFirstPut!: () => void;
+	const firstPutGate = new Promise<void>((resolve) => {
+		resolveFirstPut = resolve;
+	});
+	let resolveSecondPut!: () => void;
+	const secondPutGate = new Promise<void>((resolve) => {
+		resolveSecondPut = resolve;
+	});
+
+	const harness = createReactivePlanner({
+		fetch: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: user.id,
+						householdId: user.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				putCount += 1;
+				const currentPut = putCount;
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (currentPut === 1) await firstPutGate;
+				if (currentPut === 2) await secondPutGate;
+				serverState = structuredClone(body.state);
+				serverEtag = `etag-${currentPut + 1}`;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.mountKitchenSyncForTest();
+		api.ready = true;
+		await api.refreshAuth();
+
+		// Trigger an edit and wait for the 500ms background saveTimer to start PUT #1.
+		api.kitchen.preferences.allergies = 'cashews';
+		svelte.flushSync();
+		await new Promise((resolve) => setTimeout(resolve, 560));
+		for (let i = 0; i < 15 && putCount < 1; i += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		assert.equal(putCount, 1, '500ms background save should be in flight');
+		assert.equal(api.sendingSync, true);
+
+		// Stage a mid-flight edit and call flushKitchen while PUT #1 is still running.
+		api.kitchen.pantry = [
+			{ id: 'chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' }
+		];
+		svelte.flushSync();
+
+		let flushDone = false;
+		const flushing = api.flushKitchen().then(() => {
+			flushDone = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(flushDone, false, 'flushKitchen must wait for active PUT #1');
+
+		resolveFirstPut();
+		for (let i = 0; i < 20 && putCount < 2; i += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		assert.equal(putCount, 2, 'mid-flight edit should start PUT #2');
+		assert.equal(flushDone, false, 'flushKitchen must wait for mid-flight PUT #2');
+
+		resolveSecondPut();
+		await flushing;
+		assert.equal(flushDone, true);
+		assert.equal(api.pendingSync, false);
+		assert.equal(serverState.preferences.allergies, 'cashews');
+		assert.deepEqual(
+			serverState.pantry.map((item) => item.id),
+			['chickpeas']
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('failed local logout resets syncing for future saveTimer auto-saves, and clearManagedIdentity blocks during active PUT /api/state unless confirmed', async () => {
+	const user: User = {
+		id: 'logout-cook',
+		name: 'Logout Cook',
+		email: 'logout@example.test',
+		householdId: 'logout-home'
+	};
+	let serverState = dataMod.createNewUserState();
+	let serverEtag = 'etag-1';
+	let failLogoutPost = true;
+	let putCount = 0;
+	let holdPut = false;
+	let resolveHeldPut!: () => void;
+	let heldPutPromise = new Promise<void>((resolve) => {
+		resolveHeldPut = resolve;
+	});
+
+	const harness = createReactivePlanner({
+		fetch: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/auth' && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'logout' && failLogoutPost) {
+					return Response.json({ error: 'Temporary sign-out failure' }, { status: 503 });
+				}
+				return Response.json({ ok: true });
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: user.id,
+						householdId: user.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				putCount += 1;
+				if (holdPut) await heldPutPromise;
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				serverState = structuredClone(body.state);
+				serverEtag = `etag-${putCount + 1}`;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api, assignedUrls, setConfirm } = harness;
+		api.mountKitchenSyncForTest();
+		api.ready = true;
+		await api.refreshAuth();
+
+		// 1. Failed local logout must reset syncing to false in finally so later edits auto-save after 500ms.
+		await api.logout();
+		assert.equal(api.user?.id, user.id);
+		assert.equal(api.syncing, false, 'failed logout must reset syncing to false');
+		assert.match(api.toast, /Temporary sign-out failure/);
+
+		const putsBeforeEdit = putCount;
+		api.kitchen.preferences.allergies = 'almonds';
+		svelte.flushSync();
+		await new Promise((resolve) => setTimeout(resolve, 560));
+		for (let i = 0; i < 15 && putCount <= putsBeforeEdit; i += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		assert.equal(putCount, putsBeforeEdit + 1, 'auto-save saveTimer must fire after failed logout');
+		assert.equal(serverState.preferences.allergies, 'almonds');
+
+		// 2. Managed identity clearing blocks while PUT /api/state is running unless confirmed.
+		api.runtimeAuthMode = 'oidc';
+		api.runtimeLogoutUrl = 'https://idp.example.test/logout';
+		api.authMetadataLoaded = true;
+		holdPut = true;
+		heldPutPromise = new Promise<void>((resolve) => {
+			resolveHeldPut = resolve;
+		});
+
+		api.kitchen.preferences.allergies = 'almonds, walnuts';
+		svelte.flushSync();
+		await new Promise((resolve) => setTimeout(resolve, 560));
+		for (let i = 0; i < 15 && putCount < 2; i += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		assert.equal(putCount, 2, 'managed PUT /api/state should be in flight');
+
+		let confirmPrompts = 0;
+		setConfirm(() => {
+			confirmPrompts += 1;
+			return false;
+		});
+		assert.equal(
+			api.clearManagedIdentity(),
+			false,
+			'unconfirmed clearManagedIdentity must block during PUT'
+		);
+		assert.equal(confirmPrompts, 1);
+		assert.equal(api.user?.id, user.id);
+		assert.equal(assignedUrls.length, 0);
+
+		// Confirming via clearManagedIdentity(true) (or confirm() => true) clears identity when explicitly confirmed.
+		setConfirm(() => {
+			confirmPrompts += 1;
+			return true;
+		});
+		assert.equal(api.clearManagedIdentity(), true);
+		assert.equal(confirmPrompts, 2);
+		assert.equal(api.user, null);
+
+		resolveHeldPut();
+		await new Promise((resolve) => setTimeout(resolve, 20));
 	} finally {
 		harness.dispose();
 	}

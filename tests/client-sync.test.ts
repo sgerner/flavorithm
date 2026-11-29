@@ -1831,3 +1831,234 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
 });
+
+test('displaced prior-household journals replay non-rating preferences once, quarantine shared edits from PUT /api/state, export backups, and retire on dismiss', async () => {
+	const oldUser = makeUser('member-1', 'shared-home');
+	const newUser = makeUser('member-1', 'personal-home');
+	const storage = memoryStorage();
+	const sharedBase = createNewUserState();
+	sharedBase.recipes.push({
+		id: 'family-chili',
+		title: 'Family Chili',
+		description: 'Shared stew',
+		image: '',
+		time: 40,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'American',
+		tags: ['Dinner'],
+		ingredients: [{ name: 'beans', quantity: 2, unit: 'can' }],
+		steps: ['Simmer.'],
+		nutrition: {
+			calories: 320,
+			fat: 8,
+			saturatedFat: 1,
+			sodium: 420,
+			carbs: 44,
+			fiber: 10,
+			sugar: 4,
+			protein: 16
+		},
+		saved: true
+	});
+
+	const offlineSharedTab = harness({ user: oldUser, storage });
+	offlineSharedTab.controller.initialize(oldUser, sharedBase, 'shared-v1');
+	const offlineSharedEdit = structuredClone(sharedBase);
+	offlineSharedEdit.pantry.push({
+		id: 'secret-spice',
+		name: 'Smoked paprika',
+		quantity: 1,
+		unit: 'tin',
+		category: 'Spices'
+	});
+	offlineSharedEdit.meals.push({
+		id: 'meal-shared',
+		date: '2026-11-28',
+		slot: 'Dinner',
+		recipeId: 'family-chili',
+		servings: 4
+	});
+	offlineSharedEdit.shopping.push({
+		id: 'shop-shared',
+		name: 'Sour cream',
+		quantity: 1,
+		unit: 'tub',
+		checked: false
+	});
+	offlineSharedEdit.preferences.allergies = 'tree nuts';
+	offlineSharedEdit.preferences.diet = 'gluten-free';
+	offlineSharedEdit.preferences.dark = true;
+	offlineSharedEdit.preferences.ratings = { 'family-chili': 5 };
+	offlineSharedTab.controller.stage(offlineSharedEdit);
+	offlineSharedTab.controller.clearContext();
+
+	const oldJournalKeys = [...storage.values.keys()].filter(
+		(key) => key.includes('shared-home') && key.startsWith('flavorithm-pending-journal:')
+	);
+	assert.equal(oldJournalKeys.length, 1);
+
+	let personalServer = createNewUserState();
+	let personalEtag = 'personal-v1';
+	const putPayloads: AppState[] = [];
+	const transport = (): KitchenTransport => ({
+		identity: { userId: newUser.id, householdId: newUser.householdId },
+		get: async () => ({
+			state: structuredClone(personalServer),
+			etag: personalEtag,
+			userId: newUser.id,
+			householdId: newUser.householdId
+		}),
+		put: async (state) => {
+			putPayloads.push(structuredClone(state));
+			personalServer = structuredClone(state);
+			personalEtag = `personal-v${putPayloads.length + 1}`;
+			return { state: structuredClone(personalServer), etag: personalEtag };
+		}
+	});
+
+	const removedMemberTab = harness({ user: newUser, storage, transport });
+	removedMemberTab.controller.prepare(newUser);
+	assert.equal(removedMemberTab.state.preferences.allergies, 'tree nuts');
+	assert.equal(removedMemberTab.state.preferences.diet, 'gluten-free');
+	assert.equal(removedMemberTab.state.preferences.dark, true);
+	assert.equal(removedMemberTab.state.pantry.length, 0);
+	assert.equal(removedMemberTab.statuses.at(-1)?.displaced, true);
+
+	removedMemberTab.controller.initialize(newUser, personalServer, personalEtag);
+	assert.equal(removedMemberTab.statuses.at(-1)?.pending, true);
+	assert.equal(removedMemberTab.statuses.at(-1)?.displaced, true);
+
+	await removedMemberTab.controller.sync();
+	assert.equal(putPayloads.length, 1);
+	assert.equal(putPayloads[0]?.preferences.allergies, 'tree nuts');
+	assert.equal(putPayloads[0]?.preferences.diet, 'gluten-free');
+	assert.equal(putPayloads[0]?.preferences.dark, true);
+	assert.deepEqual(putPayloads[0]?.preferences.ratings ?? {}, {});
+	assert.equal(putPayloads[0]?.pantry.length, 0);
+	assert.equal(putPayloads[0]?.recipes.length, createNewUserState().recipes.length);
+	assert.equal(
+		putPayloads[0]?.recipes.some((recipe) => recipe.id === 'family-chili'),
+		false
+	);
+	assert.equal(putPayloads[0]?.meals.length, 0);
+	assert.equal(putPayloads[0]?.shopping.length, 0);
+
+	// After personal preferences sync, displaced remains true and old journal keys stay intact until dismissed.
+	assert.equal(removedMemberTab.statuses.at(-1)?.pending, false);
+	assert.equal(removedMemberTab.statuses.at(-1)?.displaced, true);
+	assert.ok(storage.getItem(oldJournalKeys[0]!));
+
+	const displacedBackup = removedMemberTab.controller.displacedBackup();
+	assert.ok(displacedBackup && 'pantry' in displacedBackup);
+	assert.deepEqual(
+		displacedBackup.pantry.map((item) => item.id),
+		['secret-spice']
+	);
+	assert.equal(displacedBackup.preferences.allergies, 'tree nuts');
+	assert.equal(displacedBackup.preferences.ratings?.['family-chili'], 5);
+
+	// Updating allergies in the new kitchen and reloading before dismissing must not re-apply stale displaced preferences.
+	const updatedPersonal = structuredClone(removedMemberTab.state);
+	updatedPersonal.preferences.allergies = 'tree nuts, sesame';
+	removedMemberTab.controller.stage(updatedPersonal);
+	await removedMemberTab.controller.sync();
+	removedMemberTab.controller.clearContext();
+
+	const reloadedBeforeDismiss = harness({ user: newUser, storage, transport });
+	reloadedBeforeDismiss.controller.initialize(newUser, personalServer, personalEtag);
+	assert.equal(reloadedBeforeDismiss.state.preferences.allergies, 'tree nuts, sesame');
+	assert.equal(reloadedBeforeDismiss.statuses.at(-1)?.pending, false);
+	assert.equal(reloadedBeforeDismiss.statuses.at(-1)?.displaced, true);
+
+	reloadedBeforeDismiss.controller.dismissDisplaced();
+	assert.equal(reloadedBeforeDismiss.statuses.at(-1)?.displaced, undefined);
+	assert.equal(reloadedBeforeDismiss.controller.displacedBackup(), null);
+	assert.equal(storage.getItem(oldJournalKeys[0]!), null);
+});
+
+test('calling sync() during an active save awaits the in-flight PUT and drains mid-flight staged records before resolving', async () => {
+	const user = makeUser('serial-user', 'serial-home');
+	const base = createNewUserState();
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	let currentEtag = 'v1';
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	const secondPut = deferred<{ state: AppState; etag: string }>();
+	let putCalls = 0;
+
+	const sync = harness({
+		user,
+		storage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: currentEtag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				putCalls += 1;
+				if (putCalls === 1) return firstPut.promise;
+				if (putCalls === 2) return secondPut.promise;
+				server = structuredClone(state);
+				currentEtag = `v${putCalls + 1}`;
+				return { state: structuredClone(server), etag: currentEtag };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'v1');
+	const edit1 = structuredClone(base);
+	edit1.preferences.allergies = 'peanuts';
+	sync.controller.stage(edit1);
+
+	const backgroundSave = sync.controller.sync();
+	for (let i = 0; i < 10 && putCalls < 1; i += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCalls, 1);
+
+	// Stage a newer edit mid-flight and invoke a second sync() (like flushKitchen).
+	const edit2 = structuredClone(edit1);
+	edit2.pantry.push({
+		id: 'oats',
+		name: 'Rolled oats',
+		quantity: 1,
+		unit: 'bag',
+		category: 'Grains'
+	});
+	sync.controller.stage(edit2);
+
+	let queuedSyncResolved = false;
+	const queuedSync = sync.controller.sync().then(() => {
+		queuedSyncResolved = true;
+	});
+	await Promise.resolve();
+	assert.equal(queuedSyncResolved, false, 'queued sync must wait for active PUT');
+
+	server = structuredClone(edit1);
+	currentEtag = 'v2';
+	firstPut.resolve({ state: structuredClone(edit1), etag: 'v2' });
+	await backgroundSave;
+
+	for (let i = 0; i < 15 && putCalls < 2; i += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+	assert.equal(putCalls, 2);
+	assert.equal(queuedSyncResolved, false, 'queued sync must wait for mid-flight continuation PUT');
+
+	server = structuredClone(edit2);
+	currentEtag = 'v3';
+	secondPut.resolve({ state: structuredClone(edit2), etag: 'v3' });
+	await queuedSync;
+
+	assert.equal(queuedSyncResolved, true);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(server.preferences.allergies, 'peanuts');
+	assert.deepEqual(
+		server.pantry.map((item) => item.id),
+		['oats']
+	);
+});

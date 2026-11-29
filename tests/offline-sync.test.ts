@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
 import {
+	applyDisplacedPreferenceDeltas,
 	clearPendingJournalRecords,
 	isKitchenState,
 	MAX_QUARANTINED_JOURNAL_ENTRIES,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
+	readDisplacedPendingJournals,
 	readPendingJournal,
 	readQuarantinedJournal,
+	retireDisplacedHouseholdJournals,
 	syncPendingKitchenJournal,
 	type PendingJournalRecord,
 	writePending,
@@ -920,4 +923,138 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 			remote: 60
 		}
 	]);
+});
+
+test('displaced journal helpers scan prior households without cross-account collisions, replay only non-rating preferences, and retire captured versions', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		get length() {
+			return values.size;
+		},
+		key: (index: number) => [...values.keys()][index] ?? null,
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+
+	const removedOldUser = {
+		id: 'chef:1',
+		householdId: 'shared:house',
+		name: 'Chef One',
+		email: 'chef1@example.test'
+	};
+	const removedNewUser = {
+		...removedOldUser,
+		householdId: 'personal:house'
+	};
+	const neighborUser = {
+		id: 'chef:1:other',
+		householdId: 'neighbor-house',
+		name: 'Neighbor',
+		email: 'neighbor@example.test'
+	};
+
+	const oldBase = createNewUserState();
+	const oldLocal = structuredClone(oldBase);
+	oldLocal.pantry.push({
+		id: 'tahini',
+		name: 'Tahini',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Condiments'
+	});
+	oldLocal.shopping.push({
+		id: 'lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	oldLocal.preferences.allergies = 'peanuts, shellfish';
+	oldLocal.preferences.diet = 'pescatarian';
+	oldLocal.preferences.cuisines = ['Japanese', 'Mediterranean'];
+	oldLocal.preferences.maxTime = 25;
+	oldLocal.preferences.complexity = 'Easy';
+	oldLocal.preferences.theme = 'cerberus';
+	oldLocal.preferences.dark = true;
+	oldLocal.preferences.onboardingStatus = 'completed';
+	oldLocal.preferences.ratings = { 'shared-recipe-1': 5 };
+	oldLocal.preferences.provider = 'anthropic';
+
+	writePendingJournal(storage, {
+		userId: removedOldUser.id,
+		householdId: removedOldUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'etag-old',
+		createdAt: 100,
+		updatedAt: 120,
+		writerId: 'tab-1',
+		writeId: 'write-1'
+	});
+	writePending(storage, {
+		userId: removedOldUser.id,
+		householdId: removedOldUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'etag-old',
+		createdAt: 100,
+		updatedAt: 120,
+		writerId: 'tab-1',
+		writeId: 'write-1'
+	});
+
+	// Another user whose ID shares a colon-prefix with removedOldUser must never be scanned or quarantined.
+	writePending(storage, {
+		userId: neighborUser.id,
+		householdId: neighborUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'etag-neighbor',
+		updatedAt: 150
+	});
+
+	const displaced = readDisplacedPendingJournals(storage, removedNewUser);
+	assert.equal(displaced.length, 1);
+	assert.equal(displaced[0]?.householdId, 'shared:house');
+	assert.equal(displaced[0]?.records.length, 1);
+	assert.ok(
+		storage.getItem(`flavorithm-pending:${neighborUser.id}:${neighborUser.householdId}`),
+		'neighbor legacy pending key must remain untouched'
+	);
+
+	const newStarter = createNewUserState();
+	const replayed = applyDisplacedPreferenceDeltas(newStarter, displaced[0]!.records);
+	assert.equal(replayed.changed, true);
+	assert.equal(replayed.state.preferences.allergies, 'peanuts, shellfish');
+	assert.equal(replayed.state.preferences.diet, 'pescatarian');
+	assert.deepEqual(replayed.state.preferences.cuisines, ['Japanese', 'Mediterranean']);
+	assert.equal(replayed.state.preferences.maxTime, 25);
+	assert.equal(replayed.state.preferences.complexity, 'Easy');
+	assert.equal(replayed.state.preferences.theme, 'cerberus');
+	assert.equal(replayed.state.preferences.dark, true);
+	assert.equal(replayed.state.preferences.onboardingStatus, 'completed');
+	// Ratings, provider, and shared collections from the old household must never leak into the new kitchen.
+	assert.deepEqual(replayed.state.preferences.ratings ?? {}, {});
+	assert.equal(replayed.state.preferences.provider, newStarter.preferences.provider);
+	assert.equal(replayed.state.pantry.length, 0);
+	assert.equal(replayed.state.shopping.length, 0);
+
+	retireDisplacedHouseholdJournals(storage, removedNewUser, displaced);
+	assert.equal(readDisplacedPendingJournals(storage, removedNewUser).length, 0);
+	assert.equal(
+		storage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(removedOldUser.id)}:${encodeURIComponent(removedOldUser.householdId)}:tab-1`
+		),
+		null
+	);
+	assert.equal(
+		storage.getItem(`flavorithm-pending:${removedOldUser.id}:${removedOldUser.householdId}`),
+		null
+	);
+	assert.ok(storage.getItem(`flavorithm-pending:${neighborUser.id}:${neighborUser.householdId}`));
 });

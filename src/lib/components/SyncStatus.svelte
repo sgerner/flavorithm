@@ -14,6 +14,8 @@
 		retry,
 		resolve,
 		exportPending,
+		dismissDisplaced,
+		displaced = false,
 		error = ''
 	}: {
 		kitchen: AppState;
@@ -25,6 +27,8 @@
 		retry: () => void;
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
+		dismissDisplaced?: () => void;
+		displaced?: boolean;
 		error?: string;
 	} = $props();
 	const reviewPanelId = $props.id();
@@ -114,13 +118,17 @@
 	}
 </script>
 
-{#if online && ready && !pending && !syncing && !conflicts.length && !error}
+{#if online && ready && !pending && !syncing && !conflicts.length && !error && !displaced}
 	<p class="muted" role="status">Kitchen saved</p>
 {:else}
 	<section class="sync-notice" aria-label="Kitchen synchronization" in:revealMotion|global>
 		<div role="status">
 			{#if !online}<CloudOff size={18} /><span
-					>Offline{pending ? ' · Changes pending on this device' : ''}</span
+					>Offline{pending
+						? ' · Changes pending on this device'
+						: displaced
+							? ' · Previous household changes saved on this device'
+							: ''}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 			{:else if syncing}<RefreshCw size={18} /><span>Syncing your kitchen…</span>
@@ -128,6 +136,10 @@
 					>{error
 						? 'Kitchen sync failed. Your changes are pending.'
 						: 'Changes pending on this device. Waiting to sync.'}</span
+				>
+			{:else if displaced}<span
+					>Offline changes from your previous household are saved on this device. Personal
+					preferences were carried over.</span
 				>
 			{:else if error}<span
 					>{error.includes('invalid')
@@ -146,13 +158,18 @@
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if online && !syncing}<button class="secondary" type="button" onclick={retry}
-				>Retry sync</button
+		{:else if online && !syncing && (!displaced || !ready || pending || Boolean(error))}<button
+				class="secondary"
+				type="button"
+				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if (pending || conflicts.length > 0 || displaced || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
+		{/if}
+		{#if displaced && dismissDisplaced && !reviewOpen}
+			<button class="secondary" type="button" onclick={dismissDisplaced}>Dismiss</button>
 		{/if}
 		{#if reviewOpen}
 			<div id={reviewPanelId} class="sync-review">

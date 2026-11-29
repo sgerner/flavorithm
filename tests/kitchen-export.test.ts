@@ -49,6 +49,8 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
+	displaced?: boolean;
+	dismissDisplaced?: () => void;
 	error?: string;
 }): string {
 	const exports: { default?: any } = {};
@@ -842,4 +844,51 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 		error: 'A saved offline journal entry could not be read safely and was quarantined.'
 	});
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
+});
+
+test('SyncStatus suppresses Kitchen saved when displaced edits exist and renders Back up my changes and Dismiss', () => {
+	const kitchen = createNewUserState();
+	const displacedOnlineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		displaced: true,
+		dismissDisplaced: () => {}
+	});
+	assert.doesNotMatch(displacedOnlineHtml, /Kitchen saved/);
+	assert.match(displacedOnlineHtml, /previous household/i);
+	assert.match(displacedOnlineHtml, /Back up my changes/);
+	assert.match(displacedOnlineHtml, /Dismiss/);
+	assert.doesNotMatch(displacedOnlineHtml, /Retry sync/);
+
+	const displacedOfflineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		displaced: true,
+		dismissDisplaced: () => {}
+	});
+	assert.doesNotMatch(displacedOfflineHtml, /Kitchen saved/);
+	assert.match(displacedOfflineHtml, /Previous household changes saved on this device/);
+	assert.match(displacedOfflineHtml, /Back up my changes/);
+	assert.match(displacedOfflineHtml, /Dismiss/);
+
+	const dismissedHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		displaced: false,
+		dismissDisplaced: () => {}
+	});
+	assert.match(dismissedHtml, /Kitchen saved/);
+	assert.doesNotMatch(dismissedHtml, /Dismiss/);
 });

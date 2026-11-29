@@ -43,6 +43,23 @@ export type QuarantinedJournalEntry = {
 	raw: string;
 	parsed?: unknown;
 };
+export const REPLAYABLE_PREFERENCE_KEYS = [
+	'allergies',
+	'diet',
+	'cuisines',
+	'maxTime',
+	'complexity',
+	'theme',
+	'dark',
+	'onboardingStatus'
+] as const;
+export type ReplayablePreferenceKey = (typeof REPLAYABLE_PREFERENCE_KEYS)[number];
+export type DisplacedHouseholdJournal = {
+	householdId: string;
+	records: PendingJournalRecord[];
+	quarantined: QuarantinedJournalEntry[];
+	error: string;
+};
 
 /**
  * Validate a candidate kitchen snapshot while allowing untouched legacy fields already present in
@@ -356,6 +373,170 @@ export function clearPendingJournalRecords(
 			if (current && sameJournalVersion(current, captured.pending))
 				storage.removeItem(captured.key);
 		}
+	}
+}
+
+/**
+ * Scan enumerable browser storage for unacknowledged or quarantined journal entries belonging to
+ * the same `user.id` under any prior `householdId !== user.householdId`.
+ */
+export function readDisplacedPendingJournals(
+	storage: StorageLike,
+	user: User
+): DisplacedHouseholdJournal[] {
+	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') return [];
+	const priorHouseholdIds = new Set<string>();
+	const encodedUser = encodeURIComponent(user.id);
+	const v1Prefix = `flavorithm-pending-journal:v1:${encodedUser}:`;
+	const quarantinedUserPrefix = `flavorithm-quarantined-journal:v1:${encodedUser}:`;
+	const legacyPrefix = `flavorithm-pending:${user.id}:`;
+	try {
+		const snapshotKeys: string[] = [];
+		for (let index = 0; index < storage.length; index += 1) {
+			const storageKey = storage.key(index);
+			if (storageKey) snapshotKeys.push(storageKey);
+		}
+		for (const storageKey of snapshotKeys) {
+			if (storageKey.startsWith(v1Prefix)) {
+				const rest = storageKey.slice(v1Prefix.length);
+				const sep = rest.indexOf(':');
+				if (sep > 0) {
+					try {
+						const householdId = decodeURIComponent(rest.slice(0, sep));
+						if (householdId && householdId !== user.householdId) priorHouseholdIds.add(householdId);
+					} catch {
+						// Ignore malformed key encoding.
+					}
+				}
+			} else if (storageKey.startsWith(quarantinedUserPrefix)) {
+				const rest = storageKey.slice(quarantinedUserPrefix.length);
+				const sep = rest.indexOf(':');
+				if (sep > 0) {
+					try {
+						const householdId = decodeURIComponent(rest.slice(0, sep));
+						if (householdId && householdId !== user.householdId) priorHouseholdIds.add(householdId);
+					} catch {
+						// Ignore malformed key encoding.
+					}
+				}
+			} else if (storageKey.startsWith(legacyPrefix)) {
+				const rawHouseholdId = storageKey.slice(legacyPrefix.length);
+				if (!rawHouseholdId || rawHouseholdId === user.householdId) continue;
+				let raw: string | null = null;
+				try {
+					raw = storage.getItem(storageKey);
+				} catch {
+					raw = null;
+				}
+				if (raw === null) continue;
+				try {
+					const parsed = JSON.parse(raw) as Partial<PendingKitchen> | null;
+					if (parsed && typeof parsed === 'object') {
+						if (typeof parsed.userId === 'string' && parsed.userId !== user.id) continue;
+						const householdId =
+							typeof parsed.householdId === 'string' ? parsed.householdId : rawHouseholdId;
+						if (householdId && householdId !== user.householdId) priorHouseholdIds.add(householdId);
+					} else if (!rawHouseholdId.includes(':')) {
+						priorHouseholdIds.add(rawHouseholdId);
+					}
+				} catch {
+					if (!rawHouseholdId.includes(':')) priorHouseholdIds.add(rawHouseholdId);
+				}
+			}
+		}
+	} catch {
+		return [];
+	}
+
+	const groups: DisplacedHouseholdJournal[] = [];
+	for (const householdId of priorHouseholdIds) {
+		const priorUser: User = { ...user, householdId };
+		const read = readPendingJournal(storage, priorUser);
+		const quarantined = readQuarantinedJournal(storage, priorUser);
+		if (read.records.length > 0 || quarantined.length > 0) {
+			groups.push({
+				householdId,
+				records: read.records,
+				quarantined,
+				error: read.error
+			});
+		}
+	}
+	const earliestTimestamp = (group: DisplacedHouseholdJournal) =>
+		group.records.length
+			? Math.min(
+					...group.records.map((record) => record.pending.createdAt ?? record.pending.updatedAt)
+				)
+			: Number.MAX_SAFE_INTEGER;
+	groups.sort(
+		(a, b) =>
+			earliestTimestamp(a) - earliestTimestamp(b) || a.householdId.localeCompare(b.householdId)
+	);
+	return groups;
+}
+
+/**
+ * Replay only non-rating personal `preferences` deltas (`allergies`, `diet`, `cuisines`,
+ * `maxTime`, `complexity`, `theme`, `dark`, `onboardingStatus`) from displaced journal records
+ * onto `target` without copying `ratings` or shared household collections.
+ */
+export function applyDisplacedPreferenceDeltas(
+	target: AppState,
+	records: PendingJournalRecord[]
+): { state: AppState; changed: boolean } {
+	if (!records.length) return { state: target, changed: false };
+	const ordered = [...records].sort(
+		(a, b) =>
+			(a.pending.createdAt ?? a.pending.updatedAt) - (b.pending.createdAt ?? b.pending.updatedAt) ||
+			a.writerId.localeCompare(b.writerId)
+	);
+	const candidate = sanitizeKitchenState(JSON.parse(JSON.stringify(target)) as AppState);
+	let touched = false;
+	for (const record of ordered) {
+		const basePrefs = record.pending.base.preferences;
+		const localPrefs = record.pending.local.preferences;
+		for (const prefKey of REPLAYABLE_PREFERENCE_KEYS) {
+			if (!equal(basePrefs[prefKey], localPrefs[prefKey])) {
+				const nextValue = localPrefs[prefKey];
+				if (!equal(candidate.preferences[prefKey], nextValue)) {
+					if (nextValue === undefined) {
+						delete (candidate.preferences as Record<string, unknown>)[prefKey];
+					} else {
+						(candidate.preferences as Record<string, unknown>)[prefKey] = JSON.parse(
+							JSON.stringify(nextValue)
+						);
+					}
+					touched = true;
+				}
+			}
+		}
+	}
+	if (!touched) return { state: target, changed: false };
+	const sanitized = sanitizeKitchenState(candidate);
+	if (!isKitchenState(sanitized) || equal(sanitized, target)) {
+		return { state: target, changed: false };
+	}
+	return { state: sanitized, changed: true };
+}
+
+/** Retire captured displaced journal records and quarantined entries for prior households. */
+export function retireDisplacedHouseholdJournals(
+	storage: StorageLike,
+	user: User,
+	groups: DisplacedHouseholdJournal[]
+): void {
+	const encodedUser = encodeURIComponent(user.id);
+	for (const group of groups) {
+		const priorUser: User = { ...user, householdId: group.householdId };
+		clearPendingJournalRecords(storage, priorUser, group.records);
+		for (const entry of group.quarantined) {
+			if (storage.getItem(entry.key) === entry.raw) {
+				storage.removeItem(entry.key);
+			}
+		}
+		storage.removeItem(
+			`flavorithm-confirmed:v1:${encodedUser}:${encodeURIComponent(group.householdId)}`
+		);
 	}
 }
 
