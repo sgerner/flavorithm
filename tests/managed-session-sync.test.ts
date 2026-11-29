@@ -364,7 +364,9 @@ async function mountManagedHarness(options: {
 			windowListeners.get(type)?.delete(fn);
 		},
 		scrollTo: () => {},
-		open: () => null
+		open: () => null,
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+		clearInterval
 	};
 
 	const documentStub = {
@@ -372,7 +374,10 @@ async function mountManagedHarness(options: {
 			dataset: {} as Record<string, string>,
 			classList: { toggle: () => {} }
 		},
+		visibilityState: 'visible',
 		activeElement: null,
+		addEventListener: () => {},
+		removeEventListener: () => {},
 		getElementById: () => null,
 		querySelector: () => null,
 		createElement: (tag: string) => {
@@ -512,6 +517,9 @@ async function mountManagedHarness(options: {
 		Request,
 		Response,
 		AbortController,
+		AbortSignal,
+		DOMException,
+		RangeError,
 		Blob: SyncBlob,
 		File,
 		CSS: { escape: (v: string) => v },
@@ -519,6 +527,8 @@ async function mountManagedHarness(options: {
 		structuredClone,
 		setTimeout,
 		clearTimeout,
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+		clearInterval,
 		queueMicrotask,
 		Promise,
 		JSON,
