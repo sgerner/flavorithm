@@ -755,6 +755,7 @@ function createReactivePage(options?: {
 		RangeError,
 		DOMException,
 		AbortController,
+		AbortSignal,
 		CSS: { escape: (value: string) => value },
 		File,
 		Blob,
@@ -1483,6 +1484,8 @@ function compileSvelteServerComponent(
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -1577,6 +1580,8 @@ function renderContinuationPage(setup: (api: PageContinuationApi) => void): stri
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -1815,7 +1820,13 @@ test('scanPantryPhoto stages recognized ingredients without opening pantry dialo
 					ingredients: [{ name: detectedName, quantity: 2, unit: 'each', category: 'Produce' }]
 				});
 			}
-			return Response.json({ ok: true });
+			return Response.json({
+				ok: true,
+				providers: [],
+				accounts: [],
+				configured: false,
+				mode: 'unavailable'
+			});
 		}
 	});
 	try {
@@ -2068,7 +2079,13 @@ test('editing pantryDraft commits before ButlerChat, askButler, applyButler, ope
 					return Response.json({ recipes: [makeRecipe('gen-pasta', 'Lemon Olive Pasta')] });
 				}
 			}
-			return Response.json({ ok: true });
+			return Response.json({
+				ok: true,
+				providers: [],
+				accounts: [],
+				configured: false,
+				mode: 'unavailable'
+			});
 		}
 	});
 
