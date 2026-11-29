@@ -1178,7 +1178,11 @@ function scoreRecipe(
 	const diet = normalizeDietChoice(preferences.diet);
 	if (diet !== 'none') {
 		if (!advisory.dietConflict) {
-			score += recipeSatisfiesDietTag(recipe.tags, diet) ? 6 : 2.5;
+			score += recipeSatisfiesDietTag(recipe.tags, diet)
+				? 6
+				: recipe.ingredients.length > 0
+					? 5
+					: 2.5;
 		} else {
 			score -= 35;
 		}

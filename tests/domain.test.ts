@@ -968,3 +968,47 @@ test('culinary compound ingredient names avoid false-positive allergen and diet 
 		'30 minutes · Adventurous · Japanese, Italian · Pescatarian · Avoids: chicken, peanuts'
 	);
 });
+
+test('ranking and conflict evaluation keep existing recipe records non-destructive including legacy tag sets', () => {
+	const initial = createInitialState();
+	const legacyRecipes = structuredClone(initial.recipes).map((item) => {
+		if (item.id === 'sesame-salmon-bowls') {
+			return { ...item, tags: ['high-protein', 'quick', 'dairy-free'], saved: true };
+		}
+		if (item.id === 'tomato-butter-beans') {
+			return { ...item, tags: ['vegetarian', 'quick', 'comfort-food'], saved: true };
+		}
+		if (item.id === 'coconut-red-lentil-dal') {
+			return { ...item, tags: ['vegan', 'comfort-food', 'meal-prep'] };
+		}
+		return item;
+	});
+	const snapshotBefore = structuredClone(legacyRecipes);
+
+	const rankedPescatarian = rankRecipes(legacyRecipes, [], {
+		...initial.preferences,
+		diet: 'pescatarian',
+		cuisines: ['Japanese', 'Italian'],
+		allergies: 'chicken'
+	});
+	assert.deepEqual(
+		rankedPescatarian
+			.slice(0, 2)
+			.map((item) => item.id)
+			.sort(),
+		['sesame-salmon-bowls', 'tomato-butter-beans']
+	);
+
+	const rankedGlutenFree = rankPantryRecipes(
+		legacyRecipes,
+		[pantry('red lentils', 1, 'cup'), pantry('orzo', 2, 'cups')],
+		{
+			...initial.preferences,
+			diet: 'gluten-free',
+			allergies: 'dairy',
+			cuisines: []
+		}
+	);
+	assert.equal(rankedGlutenFree[0].id, 'coconut-red-lentil-dal');
+	assert.deepEqual(legacyRecipes, snapshotBefore);
+});

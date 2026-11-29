@@ -1812,7 +1812,10 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			}
 		}
 
-		// Session hideConflictingRecipes toggle removes chicken conflicts and resets via resetRecipeFilters.
+		// Session hideConflictingRecipes toggle removes chicken conflicts on Discover without mutating
+		// existing recipe records or removing saved bookmarks from Saved.
+		api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')!.saved = true;
+		const recipesBeforeFilter = JSON.stringify(api.kitchen.recipes);
 		api.filter = 'High protein';
 		assert.equal(
 			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
@@ -1827,6 +1830,13 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			api.recipes.some((r) => r.id === 'sesame-salmon-bowls'),
 			true
 		);
+		api.page = 'saved';
+		assert.equal(
+			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
+			true
+		);
+		api.page = 'discover';
+		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
 
 		api.resetRecipeFilters();
 		assert.equal(api.filter, 'For you');
@@ -1836,6 +1846,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		api.openOnboarding();
 		assert.equal(api.quizDietaryOpen, true);
 		assert.equal(api.quizDiet, 'pescatarian');
+		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
 	} finally {
 		dispose();
 	}
