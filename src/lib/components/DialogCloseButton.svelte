@@ -5,11 +5,27 @@
 
 	type Props = Omit<HTMLButtonAttributes, 'aria-label' | 'children'> & {
 		size?: number;
+		label?: string;
 	};
 
-	let { size = 20, type = 'button', class: className, ...rest }: Props = $props();
+	let {
+		size = 20,
+		label = CLOSE_DIALOG_LABEL,
+		type = 'button',
+		class: className,
+		...rest
+	}: Props = $props();
+
+	const hasIconButtonClass = $derived(
+		typeof className === 'string' && className.split(/\s+/).includes('icon-button')
+	);
 </script>
 
-<button {...rest} {type} class={['icon-button', className]} aria-label={CLOSE_DIALOG_LABEL}>
+<button
+	{...rest}
+	{type}
+	class={[!hasIconButtonClass && 'icon-button', className]}
+	aria-label={label}
+>
 	<X {size} aria-hidden="true" />
 </button>

@@ -485,6 +485,37 @@ baseModMap['#lib/components/DisclosureButton.svelte'] = {
 	default: DisclosureButtonServer
 };
 
+const ModalDialogServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/ModalDialog.svelte'), 'ModalDialog.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/ModalDialog.svelte'] = {
+	__esModule: true,
+	default: ModalDialogServer
+};
+
+const MobileDrawerServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/MobileDrawer.svelte'), 'MobileDrawer.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/MobileDrawer.svelte'] = {
+	__esModule: true,
+	default: MobileDrawerServer
+};
+
+const FormFieldServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/FormField.svelte'), 'FormField.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/FormField.svelte'] = {
+	__esModule: true,
+	default: FormFieldServer
+};
+baseModMap['./FormField.svelte'] = {
+	__esModule: true,
+	default: FormFieldServer
+};
+
 test('action-labels exports canonical labels and state helpers', () => {
 	assert.deepEqual(ACTION_LABELS, {
 		scanIngredients: 'Scan ingredients',
@@ -546,6 +577,15 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 	assert.equal(hasClass(closeBtn, 'icon-button'), true);
 	assert.equal(hasClass(closeBtn, 'custom-close'), true);
 	assert.equal(accessibleName(closeBtn, buildIdMap(closeDoc)), CLOSE_DIALOG_LABEL);
+
+	const dedupCloseDoc = parseHtml(
+		render(DialogCloseButtonServer, {
+			props: { class: 'icon-button dialog-close', label: 'Close settings', size: 21 }
+		}).body
+	);
+	const dedupCloseBtn = queryAll(dedupCloseDoc, (el) => el.tag === 'button')[0]!;
+	assert.equal(dedupCloseBtn.attrs.get('class'), 'icon-button dialog-close');
+	assert.equal(accessibleName(dedupCloseBtn, buildIdMap(dedupCloseDoc)), 'Close settings');
 
 	const sampleRecipe: Recipe = {
 		id: 'herb-pasta',
