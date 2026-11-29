@@ -121,7 +121,7 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
-			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
+			(typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) : '') || 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		result.push({
@@ -330,8 +330,8 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	const dark = typeof value.dark === 'boolean' ? value.dark : fallback.dark;
 	const provider = clampString(value.provider, 100, fallback.provider);
 	const rawChatgptAccountId =
-		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId
-			? value.chatgptAccountId.slice(0, 100)
+		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId.trim()
+			? value.chatgptAccountId.trim().slice(0, 100)
 			: undefined;
 	const isHostAccount = rawChatgptAccountId === HOST_CONNECTION_ID;
 	const chatgptAccountId = isHostAccount ? undefined : rawChatgptAccountId;

@@ -6,7 +6,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
+import {
+	appStateSchema,
+	normalizeEntityId,
+	preferencesSchema,
+	validateKitchenState
+} from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1016,9 +1021,21 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 }
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
-	if (preferences.chatgptAccountId !== HOST_CONNECTION_ID) return preferences;
+	const parsed = preferencesSchema.safeParse(preferences);
+	if (parsed.success) return parsed.data;
+	const trimmedAccountId =
+		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
+			? preferences.chatgptAccountId.trim().slice(0, 100)
+			: undefined;
+	if (trimmedAccountId && trimmedAccountId !== HOST_CONNECTION_ID) {
+		return trimmedAccountId === preferences.chatgptAccountId
+			? preferences
+			: { ...preferences, chatgptAccountId: trimmedAccountId };
+	}
 	const { chatgptAccountId: _hostAccountId, ...rest } = preferences;
-	return rest.provider === 'chatgpt' ? { ...rest, model: '' } : rest;
+	return trimmedAccountId === HOST_CONNECTION_ID && rest.provider === 'chatgpt'
+		? { ...rest, model: '' }
+		: rest;
 }
 
 export function getState(user: User): AppState | null {
@@ -1037,16 +1054,31 @@ export function getState(user: User): AppState | null {
 				? (JSON.parse(preferenceRow.preferences_json) as Preferences)
 				: DEFAULT_PREFERENCES
 		);
-		const ratings = preferences.ratings ?? {};
-		const recipes = shared.recipes.map((recipe) => {
+		const rawRatings =
+			preferences.ratings && typeof preferences.ratings === 'object' ? preferences.ratings : {};
+		const normalizedRatings: Record<string, number> = {};
+		for (const [rawKey, score] of Object.entries(rawRatings)) {
+			const trimmedKey = rawKey.trim();
+			if (trimmedKey && typeof score === 'number' && Number.isFinite(score)) {
+				normalizedRatings[trimmedKey] = score;
+			}
+		}
+		const usedRecipeIds = new Set<string>();
+		const recipes = shared.recipes.map((recipe, index) => {
+			const canonicalId = normalizeEntityId(
+				typeof recipe.id === 'string' ? recipe.id : '',
+				'recipe',
+				index,
+				usedRecipeIds
+			);
 			const { rating: _householdRating, ...householdRecipe } = recipe;
-			const personalRating = ratings[recipe.id];
+			const personalRating = normalizedRatings[canonicalId];
 			return personalRating === undefined
-				? householdRecipe
-				: { ...householdRecipe, rating: personalRating };
+				? { ...householdRecipe, id: canonicalId }
+				: { ...householdRecipe, id: canonicalId, rating: personalRating };
 		});
 		const parsed = appStateSchema.safeParse({ ...shared, recipes, preferences });
-		return parsed.success ? (parsed.data as AppState) : null;
+		return parsed.success ? parsed.data : null;
 	} catch {
 		return null;
 	}
@@ -1068,7 +1100,8 @@ export function saveState(
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): AppState {
-	const { preferences, ...stateWithoutPreferences } = value;
+	const canonical = validateKitchenState(value) ?? value;
+	const { preferences, ...stateWithoutPreferences } = canonical;
 	const ratings: Record<string, number> = {};
 	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
@@ -1077,7 +1110,11 @@ export function saveState(
 	});
 	const shared = { ...stateWithoutPreferences, recipes: sharedRecipes };
 	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const personalPreferences: Preferences = { ...sanitizedPreferences, ratings };
+	const { ratings: existingRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const personalPreferences: Preferences =
+		Object.keys(ratings).length > 0 || existingRatings !== undefined
+			? { ...preferencesWithoutRatings, ratings }
+			: preferencesWithoutRatings;
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -1118,7 +1155,7 @@ export function saveState(
       ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1, updated_at = excluded.updated_at`
 		).run(user.id, JSON.stringify(personalPreferences), now);
 		db.exec('COMMIT');
-		return { ...value, preferences: sanitizedPreferences };
+		return { ...canonical, preferences: personalPreferences };
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;

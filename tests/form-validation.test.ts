@@ -872,6 +872,47 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		}).body,
 		'AIConnection api-key with catalog error'
 	);
+	const derivedAccountPrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'chatgpt',
+		chatgptAccountId: 'stale-removed-account'
+	};
+	const derivedAccounts = [
+		{ id: 'acct-secondary', label: 'Secondary', connected: false, planEnabled: false },
+		{ id: 'acct-entitled', label: 'Entitled Personal', connected: true, planEnabled: true }
+	];
+	const resolvedDerivedAccount = clientWorkflowsMod.resolveChatGPTAccount(
+		derivedAccountPrefs,
+		derivedAccounts
+	);
+	const derivedMenuHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: derivedAccountPrefs,
+			apiKey: '',
+			providers: [],
+			accountModels: [{ id: 'gpt-5', name: 'GPT-5', vision: true }],
+			chatGPT: { configured: true, mode: 'popup', accounts: derivedAccounts },
+			activeAccount: resolvedDerivedAccount,
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(derivedMenuHtml, 'AIConnection derived personal account');
+	assert.equal(derivedAccountPrefs.chatgptAccountId, 'stale-removed-account');
+	assert.match(derivedMenuHtml, /<option[^>]*value="acct-entitled"[^>]*selected/);
 	assertValidRenderedAccessibility(
 		render(aiConnectionSsrMod.default, {
 			props: {

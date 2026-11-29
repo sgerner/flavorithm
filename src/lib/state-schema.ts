@@ -1,45 +1,102 @@
 import { z } from 'zod';
+import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
-import type { AppState } from '#lib/types.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	Preferences,
+	Recipe,
+	RecipeIngredient,
+	ShoppingItem
+} from '#lib/types.ts';
+
+function normalizeZero(value: number): number {
+	return Object.is(value, -0) ? 0 : value;
+}
+
+export function normalizeEntityId(
+	value: string,
+	prefix: string,
+	index: number,
+	usedIds: Set<string>
+): string {
+	const base = value.trim().slice(0, 100) || `${prefix}-${index + 1}`;
+	let candidate = base;
+	let suffix = 2;
+	while (usedIds.has(candidate)) {
+		const tag = `-${suffix++}`;
+		candidate = `${base.slice(0, Math.max(1, 100 - tag.length))}${tag}`;
+	}
+	usedIds.add(candidate);
+	return candidate;
+}
 
 function isPublicHttpsUrl(value: string): boolean {
-	if (!value) return true;
+	const trimmed = value.trim();
+	if (!trimmed) return true;
 	try {
-		const url = new URL(value);
+		const url = new URL(trimmed);
 		return url.protocol === 'https:' && !url.username && !url.password;
 	} catch {
 		return false;
 	}
 }
 
+function isValidRecipeImage(value: string): boolean {
+	const trimmed = value.trim();
+	return !trimmed || COVER_PATH.test(trimmed) || isPublicHttpsUrl(trimmed);
+}
+
 export const publicUrlSchema = z
 	.string()
 	.max(4_000)
-	.refine(isPublicHttpsUrl, 'Only public HTTPS URLs are allowed');
+	.refine(isPublicHttpsUrl, 'Only public HTTPS URLs are allowed')
+	.transform((value) => value.trim());
 
-export const nutritionSchema = z.object({
-	calories: z.number().min(0).max(1_000_000),
-	fat: z.number().min(0).max(1_000_000),
-	saturatedFat: z.number().min(0).max(1_000_000),
-	sodium: z.number().min(0).max(1_000_000),
-	carbs: z.number().min(0).max(1_000_000),
-	fiber: z.number().min(0).max(1_000_000),
-	sugar: z.number().min(0).max(1_000_000),
-	protein: z.number().min(0).max(1_000_000)
-});
+export const nutritionSchema = z
+	.object({
+		calories: z.number().min(0).max(1_000_000),
+		fat: z.number().min(0).max(1_000_000),
+		saturatedFat: z.number().min(0).max(1_000_000),
+		sodium: z.number().min(0).max(1_000_000),
+		carbs: z.number().min(0).max(1_000_000),
+		fiber: z.number().min(0).max(1_000_000),
+		sugar: z.number().min(0).max(1_000_000),
+		protein: z.number().min(0).max(1_000_000)
+	})
+	.transform((nutrition): Recipe['nutrition'] => ({
+		calories: normalizeZero(nutrition.calories),
+		fat: normalizeZero(nutrition.fat),
+		saturatedFat: normalizeZero(nutrition.saturatedFat),
+		sodium: normalizeZero(nutrition.sodium),
+		carbs: normalizeZero(nutrition.carbs),
+		fiber: normalizeZero(nutrition.fiber),
+		sugar: normalizeZero(nutrition.sugar),
+		protein: normalizeZero(nutrition.protein)
+	}));
 
-export const recipeIngredientSchema = z.object({
-	name: z.string().trim().min(1).max(200),
-	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
-});
+export const recipeIngredientSchema = z
+	.object({
+		name: z.string().trim().min(1).max(200),
+		quantity: z.number().min(0).max(1_000_000),
+		unit: z.string().max(40)
+	})
+	.transform((ingredient): RecipeIngredient => ({
+		name: ingredient.name,
+		quantity: normalizeZero(ingredient.quantity),
+		unit: ingredient.unit
+	}));
 
-export const recipeSchema = z.object({
-	id: z.string().min(1).max(100),
+const rawRecipeSchema = z.object({
+	id: z.string().max(100),
 	title: z.string().trim().min(1).max(200),
 	description: z.string().max(10_000),
-	image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
+	image: z
+		.string()
+		.max(4_000)
+		.refine(isValidRecipeImage, 'Only public HTTPS URLs or recipe cover paths are allowed'),
 	time: z.number().min(0).max(100_000),
 	servings: z.number().min(1).max(10_000),
 	difficulty: z.string().max(80),
@@ -58,83 +115,244 @@ export const recipeSchema = z.object({
 	hidden: z.boolean().optional()
 });
 
-export const preferencesSchema = z.object({
-	diet: z.string().max(200),
-	allergies: z.string().max(2_000),
-	maxTime: z.number().min(0).max(100_000),
-	complexity: z.string().max(100),
-	cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
-	onboardingStatus: z.enum(['completed', 'skipped']).optional(),
-	theme: z.string().max(100),
-	dark: z.boolean(),
-	provider: z.string().max(100),
-	model: z.string().max(200),
-	reasoning: z
-		.object({
-			effort: z
-				.string()
-				.regex(/^[a-z_]{1,24}$/)
-				.optional(),
-			enabled: z.boolean().optional(),
-			budgetTokens: z.number().int().min(0).max(32_768).optional()
-		})
-		.optional(),
-	chatgptAccountId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional(),
-	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+function normalizeRecipe(
+	raw: z.output<typeof rawRecipeSchema>,
+	index: number,
+	usedIds: Set<string>
+): Recipe {
+	const source = raw.source || undefined;
+	return {
+		id: normalizeEntityId(raw.id, 'recipe', index, usedIds),
+		title: raw.title,
+		description: raw.description,
+		image: raw.image.trim(),
+		time: normalizeZero(raw.time),
+		servings: normalizeZero(raw.servings),
+		difficulty: raw.difficulty,
+		cuisine: raw.cuisine,
+		tags: raw.tags,
+		ingredients: raw.ingredients,
+		steps: raw.steps,
+		nutrition: raw.nutrition,
+		...(source !== undefined ? { source } : {}),
+		...(raw.provenance !== undefined ? { provenance: raw.provenance } : {}),
+		...(raw.importNotes !== undefined ? { importNotes: raw.importNotes } : {}),
+		...(raw.nutritionStale !== undefined ? { nutritionStale: raw.nutritionStale } : {}),
+		...(raw.rating !== undefined ? { rating: normalizeZero(raw.rating) } : {}),
+		...(raw.saved !== undefined ? { saved: raw.saved } : {}),
+		...(raw.sampleSaved !== undefined ? { sampleSaved: raw.sampleSaved } : {}),
+		...(raw.hidden !== undefined ? { hidden: raw.hidden } : {})
+	};
+}
+
+export const recipeSchema = rawRecipeSchema.transform((recipe) =>
+	normalizeRecipe(recipe, 0, new Set())
+);
+
+export const preferencesSchema = z
+	.object({
+		diet: z.string().max(200),
+		allergies: z.string().max(2_000),
+		maxTime: z.number().min(0).max(100_000),
+		complexity: z.string().max(100),
+		cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
+		onboardingStatus: z.enum(['completed', 'skipped']).optional(),
+		theme: z.string().max(100),
+		dark: z.boolean(),
+		provider: z.string().max(100),
+		model: z.string().max(200),
+		reasoning: z
+			.object({
+				effort: z
+					.string()
+					.regex(/^[a-z_]{1,24}$/)
+					.optional(),
+				enabled: z.boolean().optional(),
+				budgetTokens: z.number().int().min(0).max(32_768).optional()
+			})
+			.optional(),
+		chatgptAccountId: z.string().max(100).optional(),
+		usePersonalAI: z.boolean().optional(),
+		ratings: z.record(z.string().max(100), z.number().min(0).max(5)).optional()
+	})
+	.transform((raw): Preferences => {
+		const theme = raw.theme.trim() || 'nosh';
+		const rawChatgptAccountId = raw.chatgptAccountId?.trim() || undefined;
+		const isHostAccount = rawChatgptAccountId === HOST_CONNECTION_ID;
+		const chatgptAccountId = isHostAccount ? undefined : rawChatgptAccountId;
+		const model = isHostAccount && raw.provider === 'chatgpt' ? '' : raw.model;
+
+		let reasoning: Preferences['reasoning'] | undefined;
+		if (raw.reasoning) {
+			const { effort, enabled, budgetTokens } = raw.reasoning;
+			if (effort !== undefined || enabled !== undefined || budgetTokens !== undefined) {
+				reasoning = {
+					...(effort !== undefined ? { effort } : {}),
+					...(enabled !== undefined ? { enabled } : {}),
+					...(budgetTokens !== undefined ? { budgetTokens: normalizeZero(budgetTokens) } : {})
+				};
+			}
+		}
+
+		let ratings: Record<string, number> | undefined;
+		if (raw.ratings !== undefined) {
+			ratings = {};
+			for (const [rawKey, score] of Object.entries(raw.ratings)) {
+				const key = rawKey.trim();
+				if (!key) continue;
+				ratings[key] = normalizeZero(score);
+			}
+		}
+
+		return {
+			diet: raw.diet,
+			allergies: raw.allergies,
+			maxTime: normalizeZero(raw.maxTime),
+			complexity: raw.complexity,
+			...(raw.cuisines !== undefined ? { cuisines: raw.cuisines } : {}),
+			...(raw.onboardingStatus !== undefined ? { onboardingStatus: raw.onboardingStatus } : {}),
+			theme,
+			dark: raw.dark,
+			provider: raw.provider,
+			model,
+			...(reasoning !== undefined ? { reasoning } : {}),
+			...(chatgptAccountId !== undefined ? { chatgptAccountId } : {}),
+			...(raw.usePersonalAI !== undefined ? { usePersonalAI: raw.usePersonalAI } : {}),
+			...(ratings !== undefined ? { ratings } : {})
+		};
+	});
+
+const rawPantryItemSchema = z.object({
+	id: z.string().max(100),
+	name: z.string().trim().min(1).max(200),
+	quantity: z.number().min(0).max(1_000_000),
+	unit: z.string().max(40),
+	category: z.string().max(100),
+	expires: z.string().max(50).optional(),
+	sample: z.boolean().optional()
 });
 
-export const appStateSchema = z.object({
-	pantry: z
-		.array(
-			z.object({
-				id: z.string().min(1).max(100),
-				name: z.string().trim().min(1).max(200),
-				quantity: z.number().min(0).max(1_000_000),
-				unit: z.string().max(40),
-				category: z.string().max(100),
-				expires: z.string().max(50).optional(),
-				sample: z.boolean().optional()
-			})
-		)
-		.max(1_000),
-	recipes: z.array(recipeSchema).max(MAX_RECIPES),
-	meals: z
-		.array(
-			z.object({
-				id: z.string().min(1).max(100),
-				date: z.string().max(50),
-				slot: z.string().max(100),
-				recipeId: z.string().max(100),
-				servings: z.number().finite().min(1).max(10_000),
-				completedAt: z.string().max(50).optional(),
-				leftoverServings: z.number().finite().min(0).max(10_000).optional(),
-				sample: z.boolean().optional()
-			})
-		)
-		.max(1_000),
-	shopping: z
-		.array(
-			z.object({
-				id: z.string().min(1).max(100),
-				name: z.string().trim().min(1).max(200),
-				quantity: z.number().min(0).max(1_000_000),
-				unit: z.string().max(40),
-				checked: z.boolean(),
-				sourceKey: z.string().max(200).optional()
-			})
-		)
-		.max(1_000),
-	preferences: preferencesSchema
+const rawMealSchema = z.object({
+	id: z.string().max(100),
+	date: z.string().max(50),
+	slot: z.string().max(100),
+	recipeId: z.string().max(100),
+	servings: z.number().finite().min(1).max(10_000),
+	completedAt: z.string().max(50).optional(),
+	leftoverServings: z.number().finite().min(0).max(10_000).optional(),
+	sample: z.boolean().optional()
 });
+
+const rawShoppingItemSchema = z.object({
+	id: z.string().max(100),
+	name: z.string().trim().min(1).max(200),
+	quantity: z.number().min(0).max(1_000_000),
+	unit: z.string().max(40),
+	checked: z.boolean(),
+	sourceKey: z.string().max(200).optional()
+});
+
+export const appStateSchema = z
+	.object({
+		pantry: z.array(rawPantryItemSchema).max(1_000),
+		recipes: z.array(rawRecipeSchema).max(MAX_RECIPES),
+		meals: z.array(rawMealSchema).max(1_000),
+		shopping: z.array(rawShoppingItemSchema).max(1_000),
+		preferences: preferencesSchema
+	})
+	.transform((raw): AppState => {
+		const usedPantryIds = new Set<string>();
+		const pantry: Ingredient[] = raw.pantry.map((item, index) => {
+			const expires = item.expires?.trim() || undefined;
+			return {
+				id: normalizeEntityId(item.id, 'pantry', index, usedPantryIds),
+				name: item.name,
+				quantity: normalizeZero(item.quantity),
+				unit: item.unit.trim() || 'piece',
+				category: item.category.trim() || 'Pantry',
+				...(expires !== undefined ? { expires } : {}),
+				...(item.sample !== undefined ? { sample: item.sample } : {})
+			};
+		});
+
+		const usedRecipeIds = new Set<string>();
+		const recipes: Recipe[] = raw.recipes.map((recipe, index) =>
+			normalizeRecipe(recipe, index, usedRecipeIds)
+		);
+
+		const usedMealIds = new Set<string>();
+		const meals: Meal[] = raw.meals.map((meal, index) => {
+			const completedAt = meal.completedAt?.trim() || undefined;
+			return {
+				id: normalizeEntityId(meal.id, 'meal', index, usedMealIds),
+				date: meal.date,
+				slot: meal.slot,
+				recipeId: meal.recipeId,
+				servings: normalizeZero(meal.servings),
+				...(completedAt !== undefined ? { completedAt } : {}),
+				...(meal.leftoverServings !== undefined
+					? { leftoverServings: normalizeZero(meal.leftoverServings) }
+					: {}),
+				...(meal.sample !== undefined ? { sample: meal.sample } : {})
+			};
+		});
+
+		const usedShoppingIds = new Set<string>();
+		const shopping: ShoppingItem[] = raw.shopping.map((item, index) => {
+			const sourceKey = item.sourceKey?.trim() || undefined;
+			return {
+				id: normalizeEntityId(item.id, 'shopping', index, usedShoppingIds),
+				name: item.name,
+				quantity: normalizeZero(item.quantity),
+				unit: item.unit.trim() || 'piece',
+				checked: item.checked,
+				...(sourceKey !== undefined ? { sourceKey } : {})
+			};
+		});
+
+		return {
+			pantry,
+			recipes,
+			meals,
+			shopping,
+			preferences: raw.preferences
+		};
+	});
+
+function isCanonicallyEqual(left: unknown, right: unknown): boolean {
+	if (Object.is(left, right)) return true;
+	if (typeof left !== typeof right || left === null || right === null) return false;
+	if (Array.isArray(left) || Array.isArray(right)) {
+		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+		for (let index = 0; index < left.length; index += 1) {
+			if (!isCanonicallyEqual(left[index], right[index])) return false;
+		}
+		return true;
+	}
+	if (typeof left === 'object' && typeof right === 'object') {
+		const leftRecord = left as Record<string, unknown>;
+		const rightRecord = right as Record<string, unknown>;
+		const leftKeys = Object.keys(leftRecord);
+		const rightKeys = Object.keys(rightRecord);
+		if (leftKeys.length !== rightKeys.length) return false;
+		for (let index = 0; index < leftKeys.length; index += 1) {
+			const key = leftKeys[index];
+			if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
+			if (!isCanonicallyEqual(leftRecord[key], rightRecord[key])) return false;
+		}
+		return true;
+	}
+	return false;
+}
 
 export function validateKitchenState(value: unknown): AppState | null {
 	const parsed = appStateSchema.safeParse(value);
-	return parsed.success ? (parsed.data as AppState) : null;
+	return parsed.success ? parsed.data : null;
 }
 
 export function isKitchenState(value: unknown): value is AppState {
-	return appStateSchema.safeParse(value).success;
+	const validated = validateKitchenState(value);
+	return validated !== null && isCanonicallyEqual(validated, value);
 }
 
 export function isKitchenStateShape(value: unknown): value is AppState {

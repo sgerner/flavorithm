@@ -516,3 +516,180 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
+
+test('server validation, SQLite state retrieval, and client sanitization produce identical output across all 16 divergent paths', async () => {
+	const backend = await import(backendModulePath);
+	const { isKitchenState, validateKitchenState } = await import('../src/lib/state-schema.ts');
+
+	const starter = createInitialState();
+	const baseRecipe = structuredClone(starter.recipes[0]);
+	const rawUnnormalized: AppState = {
+		pantry: [
+			{
+				id: '  pantry-alpha  ', // 1. pantry[].id untrimmed
+				name: '  olive oil  ',
+				quantity: 2,
+				unit: '   ', // 2. pantry[].unit blank -> 'piece'
+				category: '   ', // 3. pantry[].category blank -> 'Pantry'
+				expires: '   ', // 4. pantry[].expires blank -> omitted
+				sample: true
+			},
+			{
+				id: 'pantry-alpha', // duplicate after trim -> 'pantry-alpha-2'
+				name: 'sea salt',
+				quantity: 1,
+				unit: '  jar  ',
+				category: '  Spices  ',
+				expires: '  2027-01-15  '
+			},
+			{
+				id: '   ', // blank -> 'pantry-3'
+				name: 'black pepper',
+				quantity: 1,
+				unit: '',
+				category: ''
+			}
+		],
+		recipes: [
+			{
+				...baseRecipe,
+				id: '  recipe-soup  ', // 5. recipes[].id untrimmed
+				title: '  Roasted Tomato Soup  ',
+				image: '  https://example.com/soup.jpg  ', // 6. recipes[].image untrimmed
+				source: '   ', // 7. recipes[].source blank -> omitted
+				provenance: 'manual',
+				rating: 4,
+				sampleSaved: true
+			},
+			{
+				...baseRecipe,
+				id: 'recipe-soup', // duplicate after trim -> 'recipe-soup-2'
+				title: 'Garden Salad',
+				image: '   ', // whitespace image -> ''
+				source: '  https://example.com/salad  ',
+				provenance: 'web-import',
+				importNotes: ['  Halved dressing  ']
+			},
+			{
+				...baseRecipe,
+				id: '', // blank -> 'recipe-3'
+				title: 'Quick Toast',
+				image: `/api/recipe-covers/${'b'.repeat(64)}`,
+				provenance: 'ai-generated'
+			}
+		],
+		meals: [
+			{
+				id: '  meal-mon  ', // 8. meals[].id untrimmed
+				date: '2026-05-01',
+				slot: 'Dinner',
+				recipeId: 'recipe-soup',
+				servings: 2,
+				completedAt: '   ', // 9. meals[].completedAt blank -> omitted
+				sample: true
+			},
+			{
+				id: 'meal-mon', // duplicate -> 'meal-mon-2'
+				date: '2026-05-02',
+				slot: 'Lunch',
+				recipeId: 'recipe-soup-2',
+				servings: 2,
+				completedAt: '  2026-05-02T12:30:00Z  '
+			}
+		],
+		shopping: [
+			{
+				id: '  shop-tomatoes  ', // 10. shopping[].id untrimmed
+				name: '  roma tomatoes  ',
+				quantity: 6,
+				unit: '   ', // 11. shopping[].unit blank -> 'piece'
+				checked: false,
+				sourceKey: '   ' // 12. shopping[].sourceKey blank -> omitted
+			},
+			{
+				id: 'shop-tomatoes', // duplicate -> 'shop-tomatoes-2'
+				name: 'basil',
+				quantity: 1,
+				unit: '  bunch  ',
+				checked: true,
+				sourceKey: '  meal:meal-mon  '
+			}
+		],
+		preferences: {
+			...starter.preferences,
+			theme: '   ', // 13. preferences.theme blank -> 'nosh'
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			reasoning: {}, // 14. preferences.reasoning empty -> omitted
+			chatgptAccountId: '  host-chatgpt  ', // 15. host-chatgpt stripped & model cleared
+			usePersonalAI: true,
+			ratings: {
+				'  recipe-soup  ': 4, // 16. preferences.ratings untrimmed & blank keys
+				'   ': 2
+			}
+		}
+	};
+
+	assert.equal(isKitchenState(rawUnnormalized), false);
+
+	const clientSanitized = sanitizeKitchenState(structuredClone(rawUnnormalized));
+	const schemaValidated = validateKitchenState(structuredClone(rawUnnormalized));
+	const serverValidated = backend.validateAppState(structuredClone(rawUnnormalized));
+
+	assert.ok(schemaValidated);
+	assert.ok(serverValidated);
+	assert.deepEqual(schemaValidated, clientSanitized);
+	assert.deepEqual(serverValidated, clientSanitized);
+	assert.equal(JSON.stringify(schemaValidated), JSON.stringify(clientSanitized));
+	assert.equal(JSON.stringify(serverValidated), JSON.stringify(clientSanitized));
+	assert.equal(isKitchenState(schemaValidated), true);
+
+	// Also verify personal non-host untrimmed chatgptAccountId parity.
+	const withPersonalChatGPT = structuredClone(rawUnnormalized);
+	withPersonalChatGPT.preferences.chatgptAccountId = '  acct-personal-1  ';
+	withPersonalChatGPT.preferences.theme = '  saffron  ';
+	assert.deepEqual(
+		backend.validateAppState(withPersonalChatGPT),
+		sanitizeKitchenState(withPersonalChatGPT)
+	);
+	assert.equal(
+		JSON.stringify(backend.validateAppState(withPersonalChatGPT)),
+		JSON.stringify(sanitizeKitchenState(withPersonalChatGPT))
+	);
+
+	// Verify existing un-normalized SQLite household_state and user_preferences rows normalize cleanly on getState without migration.
+	const account = await backend.registerUser(
+		'Canonical Tester',
+		`canonical-${Date.now()}@example.com`,
+		'correct horse battery'
+	);
+	const db = backend.getDatabase();
+	const { preferences: rawPrefs, ...rawShared } = rawUnnormalized;
+	db.prepare(
+		`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
+		 ON CONFLICT(household_id) DO UPDATE SET state_json = excluded.state_json, version = household_state.version + 1`
+	).run(account.user.householdId, JSON.stringify(rawShared), Date.now());
+	db.prepare(
+		`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1`
+	).run(account.user.id, JSON.stringify(rawPrefs), Date.now());
+
+	const loadedFromDb = backend.getState(account.user);
+	assert.ok(loadedFromDb);
+	assert.deepEqual(loadedFromDb, clientSanitized);
+	assert.equal(JSON.stringify(loadedFromDb), JSON.stringify(clientSanitized));
+	assert.equal(loadedFromDb.recipes[0]?.provenance, 'manual');
+	assert.equal(loadedFromDb.recipes[0]?.sampleSaved, true);
+	assert.equal(loadedFromDb.pantry[0]?.sample, true);
+	assert.equal(loadedFromDb.preferences.usePersonalAI, true);
+
+	// Verify saveState and subsequent getState return identical canonical output without spurious ratings mismatch.
+	const freshState = createNewUserState();
+	const savedFresh = backend.saveState(account.user, freshState, {
+		ifMatch: backend.getStateEtag(account.user),
+		ifNoneMatch: null
+	});
+	const fetchedFresh = backend.getState(account.user);
+	assert.deepEqual(savedFresh, fetchedFresh);
+	assert.equal(JSON.stringify(savedFresh), JSON.stringify(fetchedFresh));
+});

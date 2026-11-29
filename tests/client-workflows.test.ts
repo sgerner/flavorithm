@@ -6,7 +6,8 @@ import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
 	entitledChatGPTAccountId,
 	prepareGuestKitchenForAuth,
-	reconcileChatGPTPreferences,
+	resolveChatGPTAccount,
+	resolveChatGPTAccountId,
 	runConcurrentModelCatalog,
 	runHouseholdTransition,
 	runLocalAuthenticateWorkflow,
@@ -15,7 +16,11 @@ import {
 	runSampleCleanupWorkflow,
 	runSignedInHydration
 } from '../src/lib/client-workflows.ts';
-import { clearGuestData, clearGuestKitchen } from '../src/lib/guest-storage.ts';
+import {
+	clearGuestData,
+	clearGuestKitchen,
+	sanitizeKitchenState
+} from '../src/lib/guest-storage.ts';
 import {
 	hasSampleData,
 	normalizeIngredientName,
@@ -51,7 +56,7 @@ function memoryStorage() {
 	};
 }
 
-test('signed-in startup dispatches /api/state and /api/connections/chatgpt concurrently and reconciles preferences after adoptKitchen', async () => {
+test('signed-in startup dispatches /api/state and /api/connections/chatgpt concurrently and derives active ChatGPT account after adoptKitchen without mutating saved preferences', async () => {
 	const stateDeferred = deferred<{ state: AppState }>();
 	const connectionsDeferred = deferred<{
 		host: null;
@@ -59,6 +64,7 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 	}>();
 	const events: string[] = [];
 	let preferences: Preferences = { ...defaultPreferences, provider: 'chatgpt', model: 'gpt-4.1' };
+	let connectedAccounts: Array<{ id: string; connected: boolean; planEnabled: boolean }> = [];
 
 	const hydration = runSignedInHydration({
 		returnFromChatGPT: false,
@@ -78,8 +84,8 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 			events.push('openSettings');
 		},
 		onConnections: (result) => {
-			events.push('reconcileChatGPT');
-			reconcileChatGPTPreferences(preferences, result);
+			events.push('onConnections');
+			connectedAccounts = result.accounts;
 		},
 		onConnectionsError: () => {
 			events.push('connectionsError');
@@ -88,7 +94,7 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 
 	assert.deepEqual(events, ['start:/api/connections/chatgpt', 'start:/api/state']);
 
-	// Even when /api/connections/chatgpt finishes before /api/state, reconciliation waits until after adoptKitchen.
+	// Even when /api/connections/chatgpt finishes before /api/state, connection handling waits until after adoptKitchen.
 	connectionsDeferred.resolve({
 		host: null,
 		accounts: [{ id: 'acct-entitled', connected: true, planEnabled: true }]
@@ -106,9 +112,12 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 		'start:/api/connections/chatgpt',
 		'start:/api/state',
 		'adoptKitchen',
-		'reconcileChatGPT'
+		'onConnections'
 	]);
-	assert.equal(preferences.chatgptAccountId, 'acct-entitled');
+	// Saved preferences remain untouched during passive hydration while active account resolves to acct-entitled.
+	assert.equal(preferences.chatgptAccountId, 'stale-account');
+	assert.equal(resolveChatGPTAccount(preferences, connectedAccounts)?.id, 'acct-entitled');
+	assert.equal(entitledChatGPTAccountId(preferences, connectedAccounts), 'acct-entitled');
 });
 
 test('returnFromChatGPT startup delegates to openSettings and skips a duplicate refreshConnections call', async () => {
@@ -263,7 +272,7 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 	await runA;
 	assert.deepEqual(modelsA, ['codex-mini']);
 
-	// Subcase B: refreshConnections switches chatgptAccountId from acct-old to acct-new.
+	// Subcase B: refreshConnections replaces acct-old with acct-new without mutating saved preferences.
 	const preferencesB: Preferences = {
 		...defaultPreferences,
 		provider: 'chatgpt',
@@ -276,7 +285,6 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 	await runConcurrentModelCatalog({
 		connectionsTask: Promise.resolve().then(() => {
 			accountsB = [{ id: 'acct-new', connected: true, planEnabled: true }];
-			reconcileChatGPTPreferences(preferencesB, { accounts: accountsB });
 		}),
 		isCurrent: () => true,
 		getEntitledAccountId: () => entitledChatGPTAccountId(preferencesB, accountsB),
@@ -295,6 +303,7 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 		}
 	});
 
+	assert.equal(preferencesB.chatgptAccountId, 'acct-old');
 	assert.deepEqual(callsB, ['acct-old', 'acct-new']);
 	assert.deepEqual(modelsB, ['model-acct-new']);
 });
@@ -493,30 +502,51 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 	assert.equal(serverState2.pantry[0]?.name, 'Bread flour');
 });
 
-test('reconcileChatGPTPreferences clears stale host-chatgpt model while preserving personal reasoning and runConcurrentModelCatalog awaits async onResult', async () => {
-	const preferences: Preferences = {
+test('sanitizeKitchenState strips stale host-chatgpt model while resolveChatGPTAccount derives fallback personal accounts without mutation and runConcurrentModelCatalog awaits async onResult', async () => {
+	const rawState = createNewUserState();
+	rawState.preferences = {
 		...defaultPreferences,
 		provider: 'chatgpt',
 		chatgptAccountId: 'host-chatgpt',
 		model: 'codex-shared-model',
 		reasoning: { effort: 'high' }
 	};
-	reconcileChatGPTPreferences(preferences, {
-		host: null,
-		accounts: [{ id: 'personal-1', connected: true, planEnabled: true }]
-	});
-	assert.equal(preferences.chatgptAccountId, 'personal-1');
+	const sanitized = sanitizeKitchenState(rawState);
+	const preferences = sanitized.preferences;
+	assert.equal(preferences.chatgptAccountId, undefined);
 	assert.equal(preferences.model, '');
 	assert.deepEqual(preferences.reasoning, { effort: 'high' });
+
+	const personalAccounts = [
+		{ id: 'host-chatgpt', connected: true, planEnabled: true },
+		{ id: 'personal-disconnected', connected: false, planEnabled: true },
+		{ id: 'personal-1', connected: true, planEnabled: true }
+	];
+	assert.equal(resolveChatGPTAccountId(preferences, personalAccounts), 'personal-1');
+	assert.equal(preferences.chatgptAccountId, undefined);
+
+	// Preserves saved personal selection across non-ChatGPT providers and empty account lists.
+	const anthropicPreferences: Preferences = {
+		...defaultPreferences,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4',
+		chatgptAccountId: 'saved-personal'
+	};
+	assert.equal(resolveChatGPTAccount(anthropicPreferences, []), undefined);
+	assert.equal(anthropicPreferences.chatgptAccountId, 'saved-personal');
+	assert.equal(
+		resolveChatGPTAccount(anthropicPreferences, [
+			{ id: 'other-personal', connected: true, planEnabled: true }
+		])?.id,
+		'other-personal'
+	);
+	assert.equal(anthropicPreferences.chatgptAccountId, 'saved-personal');
 
 	let reportedAccountId: string | null = null;
 	let asyncCompleted = false;
 	await runConcurrentModelCatalog({
 		isCurrent: () => true,
-		getEntitledAccountId: () =>
-			entitledChatGPTAccountId(preferences, [
-				{ id: 'personal-1', connected: true, planEnabled: true }
-			]),
+		getEntitledAccountId: () => entitledChatGPTAccountId(preferences, personalAccounts),
 		fetchPublicCatalog: async () => ({ providers: [] }),
 		fetchAccountCatalog: async () => {
 			throw Object.assign(new Error('Host AI is currently unavailable.'), {
@@ -532,7 +562,94 @@ test('reconcileChatGPTPreferences clears stale host-chatgpt model while preservi
 		}
 	});
 	assert.equal(reportedAccountId, 'personal-1');
+	assert.equal(preferences.chatgptAccountId, undefined);
 	assert.equal(asyncCompleted, true);
+});
+
+test('signed-in hydration and Settings visits stage 0 pending sync entries and send 0 unprompted PUT /api/state writes', async () => {
+	const storage = memoryStorage();
+	const user: User = {
+		id: 'passive-u',
+		householdId: 'passive-h',
+		name: 'Passive Reader',
+		email: 'passive@example.test'
+	};
+	const serverState = createNewUserState();
+	serverState.preferences.provider = 'chatgpt';
+	serverState.preferences.chatgptAccountId = 'saved-account-1';
+	let uiState = createNewUserState();
+	let putCount = 0;
+	let latestPending = false;
+
+	const sync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(structuredClone(uiState)),
+		setState: (next) => {
+			uiState = sanitizeKitchenState(next);
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onStatus: (status) => {
+			latestPending = status.pending;
+		},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: sanitizeKitchenState(structuredClone(serverState)),
+				etag: 'etag-1',
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (next) => {
+				putCount += 1;
+				return { state: sanitizeKitchenState(next), etag: `etag-${putCount + 1}` };
+			}
+		})
+	});
+
+	let accounts: Array<{ id: string; connected: boolean; planEnabled: boolean }> = [];
+	sync.prepare(user);
+	await runSignedInHydration({
+		returnFromChatGPT: false,
+		fetchState: async () => ({ state: structuredClone(serverState), etag: 'etag-1' }),
+		fetchConnections: async () => ({
+			host: null,
+			accounts: [{ id: 'fallback-account-2', connected: true, planEnabled: true }]
+		}),
+		adoptState: (saved) => {
+			sync.initialize(user, saved.state, saved.etag);
+		},
+		openSettings: async () => {},
+		onConnections: (result) => {
+			accounts = result.accounts;
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onConnectionsError: () => {}
+	});
+
+	assert.equal(resolveChatGPTAccount(uiState.preferences, accounts)?.id, 'fallback-account-2');
+	assert.equal(uiState.preferences.chatgptAccountId, 'saved-account-1');
+	assert.equal(latestPending, false);
+	assert.equal(sync.snapshot(), null);
+	assert.equal(putCount, 0);
+
+	// Opening Settings with an empty account list or different provider still stages 0 sync entries.
+	await runOpenSettingsWorkflow({
+		initialUserId: user.id,
+		getCurrentUserId: () => user.id,
+		refreshAuth: async () => ({}),
+		loadConnectionsAndCatalog: async () => {
+			accounts = [];
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onAuthError: () => {},
+		onError: () => {}
+	});
+	assert.equal(resolveChatGPTAccount(uiState.preferences, accounts), undefined);
+	assert.equal(uiState.preferences.chatgptAccountId, 'saved-account-1');
+	assert.equal(latestPending, false);
+	assert.equal(sync.snapshot(), null);
+	assert.equal(putCount, 0);
 });
 
 test('runSampleCleanupWorkflow clears sample records in place, restores via Undo, and guards post-cleanup edits', () => {

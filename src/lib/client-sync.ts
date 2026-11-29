@@ -1,5 +1,6 @@
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, User } from '#lib/types.ts';
 import {
 	clearPendingJournalRecords,
@@ -149,6 +150,15 @@ function sortRecords(records: PendingJournalRecord[]): PendingJournalRecord[] {
 	);
 }
 
+function normalizeSyncState(state: AppState): AppState {
+	if (!isKitchenStateShape(state)) return state;
+	return validateKitchenState(state) ?? sanitizeKitchenState(state);
+}
+
+function needsLegacyHealing(state: AppState): boolean {
+	return isKitchenStateShape(state) && validateKitchenState(state) === null;
+}
+
 function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitchen | null {
 	try {
 		const value = JSON.parse(storage.getItem(confirmedKey(identity)) || 'null');
@@ -161,12 +171,13 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 			return null;
 		}
 		const rawState = clone(value.state);
-		const normalizedState = isKitchenState(rawState) ? rawState : sanitizeKitchenState(rawState);
+		const normalizedState = normalizeSyncState(rawState);
+		const hasLegacyInvalid = needsLegacyHealing(rawState);
 		return {
 			userId: value.userId,
 			householdId: value.householdId,
 			state: normalizedState,
-			...(rawState !== normalizedState ? { rawState } : {}),
+			...(hasLegacyInvalid ? { rawState } : {}),
 			etag: value.etag,
 			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
 		};
@@ -383,21 +394,18 @@ export function createKitchenSync(options: {
 
 	function saveBaseline(context: ActiveContext, state: AppState, etag: string): void {
 		const rawState = clone(state);
-		const normalizedState =
-			isKitchenState(rawState) || !isKitchenStateShape(rawState)
-				? rawState
-				: sanitizeKitchenState(rawState);
+		const normalizedState = normalizeSyncState(rawState);
+		const hasLegacyInvalid = needsLegacyHealing(rawState);
 		const baseline: ConfirmedKitchen = {
 			userId: context.identity.userId,
 			householdId: context.identity.householdId,
 			state: normalizedState,
-			...(rawState !== normalizedState ? { rawState } : {}),
+			...(hasLegacyInvalid ? { rawState } : {}),
 			etag,
 			updatedAt: Date.now()
 		};
 		context.baseline = baseline;
-		if (rawState !== normalizedState) context.legacyReference = rawState;
-		else context.legacyReference = null;
+		context.legacyReference = hasLegacyInvalid ? rawState : null;
 		baselines.set(context.key, baseline);
 		options.storage.setItem(
 			confirmedKey(context.identity),
@@ -549,10 +557,7 @@ export function createKitchenSync(options: {
 		context.loading = false;
 		context.loadError = '';
 		context.initializedOnline = true;
-		const normalizedRemote =
-			isKitchenState(remoteState) || !isKitchenStateShape(remoteState)
-				? remoteState
-				: sanitizeKitchenState(remoteState);
+		const normalizedRemote = normalizeSyncState(remoteState);
 		const carriedQuarantine =
 			previous &&
 			previous.key === context.key &&
@@ -566,7 +571,7 @@ export function createKitchenSync(options: {
 		} catch {
 			baselineError = 'The confirmed kitchen could not be saved for offline use.';
 		}
-		if (normalizedRemote !== remoteState) context.legacyReference = clone(remoteState);
+		if (needsLegacyHealing(remoteState)) context.legacyReference = clone(remoteState);
 		let loaded = loadJournal(context);
 		let quarantineError = loaded.error || carriedQuarantine;
 		let merged = updateAggregate(context, loaded, normalizedRemote);
@@ -677,7 +682,7 @@ export function createKitchenSync(options: {
 			return;
 		}
 		const reference =
-			context.legacyReference && !isKitchenState(context.legacyReference)
+			context.legacyReference && needsLegacyHealing(context.legacyReference)
 				? context.legacyReference
 				: rawBase;
 		const validatedNext = repairLegacyKitchenState(next, reference);
@@ -690,7 +695,7 @@ export function createKitchenSync(options: {
 		if (own && (equal(next, own.pending.local) || equal(validatedNext, own.pending.local))) {
 			const priorError = context.validationError ? '' : context.error;
 			context.validationError = false;
-			context.viewState = next;
+			context.viewState = clone(validatedNext);
 			const merged = updateAggregate(context, loaded, conflictSeed);
 			syncReviewedConflictSeed(merged.conflicts);
 			context.error =
@@ -711,7 +716,7 @@ export function createKitchenSync(options: {
 						? context.storageAlert
 						: '';
 				context.storageAlert = after.error || preservedAlert;
-				context.viewState = next;
+				context.viewState = clone(validatedNext);
 				const merged = updateAggregate(
 					context,
 					after,
@@ -876,12 +881,16 @@ export function createKitchenSync(options: {
 			};
 			const result = await syncPendingKitchenJournal(captured, guarded, prefer, pinnedEtag);
 			if (!isActive(context)) return;
+			const normalizedResultState = normalizeSyncState(result.state);
+			const normalizedRemoteState = result.remoteState
+				? normalizeSyncState(result.remoteState)
+				: undefined;
 			if (!result.saved) {
 				context.conflicts = clone(result.conflicts);
 				context.reviewedEtag = result.conflicts.length ? result.etag : null;
 				context.reviewedState =
-					result.conflicts.length && result.remoteState ? clone(result.remoteState) : null;
-				context.pending = aggregatePending(context, captured, result.state);
+					result.conflicts.length && normalizedRemoteState ? clone(normalizedRemoteState) : null;
+				context.pending = aggregatePending(context, captured, normalizedResultState);
 				if (result.staleEtag) {
 					context.error = result.conflicts.length
 						? 'Your household updated while you were reviewing changes. Review the latest conflicts and choose again.'
@@ -896,7 +905,7 @@ export function createKitchenSync(options: {
 			context.loadError = '';
 			saved = true;
 			savedEtag = result.etag;
-			savedState = clone(result.state);
+			savedState = clone(normalizedResultState);
 			// Failure ordering after server acknowledgement:
 			// 1. Write the new confirmed baseline first so a crash before journal cleanup never drops
 			//    acknowledged edits between journal removal and baseline persistence.
@@ -943,7 +952,7 @@ export function createKitchenSync(options: {
 				context,
 				captured,
 				remaining.records,
-				result.state,
+				normalizedResultState,
 				result.etag
 			);
 			remaining = loadJournal(context);
@@ -952,7 +961,7 @@ export function createKitchenSync(options: {
 			const afterSaveError =
 				baselineSaveError || retireError || rebaseError || remainingPersistent || persistentAlert;
 			context.storageAlert = afterSaveError || remaining.error;
-			const merged = updateAggregate(context, remaining, result.state);
+			const merged = updateAggregate(context, remaining, normalizedResultState);
 			if (remaining.records.length) {
 				context.viewState = clone(merged.state);
 				context.error = afterSaveError || remaining.error;
@@ -979,9 +988,9 @@ export function createKitchenSync(options: {
 				context.pendingDurable = false;
 				context.blockedByStorage = !!remaining.error;
 				context.conflicts = [];
-				context.viewState = clone(result.state);
+				context.viewState = clone(normalizedResultState);
 				context.error = afterSaveError || remaining.error;
-				setContextState(context, result.state);
+				setContextState(context, normalizedResultState);
 			}
 		} catch (error) {
 			if (isActive(context)) {

@@ -31,27 +31,30 @@ function settle<T>(promise: Promise<T>): Promise<SettledValue<T>> {
 	);
 }
 
-/** Reconcile saved AI preferences against the latest server ChatGPT connection status. */
-export function reconcileChatGPTPreferences(
-	preferences: Preferences,
-	chatGPT: ChatGPTConnectionSummary
-): void {
-	const personalAccounts = chatGPT.accounts.filter((account) => account.id !== HOST_CONNECTION_ID);
-	if (preferences.chatgptAccountId === HOST_CONNECTION_ID) {
-		preferences.chatgptAccountId = undefined;
-		if (preferences.provider === 'chatgpt') preferences.model = '';
+/** Resolve the active or fallback personal ChatGPT account without mutating saved preferences. */
+export function resolveChatGPTAccount<T extends ChatGPTAccountSummary>(
+	preferences: Pick<Preferences, 'chatgptAccountId'>,
+	accounts: readonly T[]
+): T | undefined {
+	const personalAccounts = accounts.filter((account) => account.id !== HOST_CONNECTION_ID);
+	if (!personalAccounts.length) return undefined;
+	const preferredId = preferences.chatgptAccountId?.trim();
+	if (preferredId && preferredId !== HOST_CONNECTION_ID) {
+		const matching = personalAccounts.find((account) => account.id === preferredId);
+		if (matching) return matching;
 	}
-	if (
-		personalAccounts.length &&
-		(preferences.provider === 'chatgpt' || preferences.chatgptAccountId) &&
-		!personalAccounts.some((account) => account.id === preferences.chatgptAccountId)
-	) {
-		preferences.chatgptAccountId =
-			personalAccounts.find((account) => account.connected && account.planEnabled)?.id ||
-			personalAccounts[0]?.id;
-	} else if (!personalAccounts.length && preferences.chatgptAccountId) {
-		preferences.chatgptAccountId = undefined;
-	}
+	return (
+		personalAccounts.find((account) => account.connected && account.planEnabled) ??
+		personalAccounts[0]
+	);
+}
+
+/** Return the resolved personal ChatGPT account ID without mutating saved preferences. */
+export function resolveChatGPTAccountId(
+	preferences: Pick<Preferences, 'chatgptAccountId'>,
+	accounts: readonly ChatGPTAccountSummary[]
+): string | undefined {
+	return resolveChatGPTAccount(preferences, accounts)?.id;
 }
 
 /** Return the selected ChatGPT account ID only when ChatGPT plan inference is active and entitled. */
@@ -61,12 +64,14 @@ export function entitledChatGPTAccountId(
 	host?: { model: string } | null
 ): string | null {
 	if (host && !preferences.usePersonalAI) return null;
-	const accountId = preferences.chatgptAccountId;
-	if (preferences.provider !== 'chatgpt' || !accountId || accountId === HOST_CONNECTION_ID) {
+	if (
+		preferences.provider !== 'chatgpt' ||
+		preferences.chatgptAccountId?.trim() === HOST_CONNECTION_ID
+	) {
 		return null;
 	}
-	const account = accounts.find((candidate) => candidate.id === accountId);
-	return account?.connected && account.planEnabled ? accountId : null;
+	const account = resolveChatGPTAccount(preferences, accounts);
+	return account?.connected && account.planEnabled ? account.id : null;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { isKitchenState, isKitchenStateShape } from '#lib/state-schema.ts';
+import { isKitchenState, isKitchenStateShape, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, User } from '#lib/types.ts';
 
 export { isKitchenState, isKitchenStateShape };
@@ -53,14 +53,19 @@ export function repairLegacyKitchenState(
 	value: unknown,
 	referenceBase?: AppState | null
 ): AppState | null {
-	if (isKitchenState(value)) return value;
+	const validated = validateKitchenState(value);
+	if (validated) return validated;
 	if (!isKitchenStateShape(value)) return null;
-	if (!referenceBase || !isKitchenStateShape(referenceBase) || isKitchenState(referenceBase)) {
+	if (
+		!referenceBase ||
+		!isKitchenStateShape(referenceBase) ||
+		validateKitchenState(referenceBase) !== null
+	) {
 		return null;
 	}
 	const sanitizedBase = sanitizeKitchenState(referenceBase);
 	const candidate = mergeKitchenStates(referenceBase, value, sanitizedBase, 'local').state;
-	return isKitchenState(candidate) ? candidate : null;
+	return validateKitchenState(candidate);
 }
 
 function listQuarantinedKeys(
@@ -200,7 +205,7 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 	if (!repairedLocal) return null;
 	return {
 		...candidate,
-		base: isKitchenState(candidate.base) ? candidate.base : sanitizeKitchenState(candidate.base),
+		base: validateKitchenState(candidate.base) ?? sanitizeKitchenState(candidate.base),
 		local: repairedLocal
 	};
 }
@@ -842,7 +847,8 @@ export function mergePendingKitchenJournal(
 }
 
 function prepareMergedStateForPut(mergedState: AppState, remoteState: AppState): AppState {
-	if (isKitchenState(mergedState)) return mergedState;
+	const validated = validateKitchenState(mergedState);
+	if (validated) return validated;
 	return repairLegacyKitchenState(mergedState, remoteState) ?? sanitizeKitchenState(mergedState);
 }
 
@@ -867,18 +873,19 @@ export async function syncPendingKitchenJournal(
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
+		const remoteState = validateKitchenState(remote.state) ?? remote.state;
 		if (typeof expectedEtag !== 'string' || remote.etag !== expectedEtag) {
-			const recomputed = mergePendingKitchenJournal(records, remote.state);
+			const recomputed = mergePendingKitchenJournal(records, remoteState);
 			return {
 				state: recomputed.state,
 				etag: remote.etag,
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: structuredClone(remote.state)
+				remoteState: structuredClone(remoteState)
 			};
 		}
-		const resolved = mergePendingKitchenJournal(records, remote.state, prefer);
+		const resolved = mergePendingKitchenJournal(records, remoteState, prefer);
 		try {
 			const result = await transport.put(
 				prepareMergedStateForPut(resolved.state, remote.state),
@@ -890,14 +897,15 @@ export async function syncPendingKitchenJournal(
 			const latest = await transport.get();
 			assertSameSyncIdentity(identity, latest);
 			assertSameSyncIdentity(identity, transport.identity);
-			const recomputed = mergePendingKitchenJournal(records, latest.state);
+			const latestState = validateKitchenState(latest.state) ?? latest.state;
+			const recomputed = mergePendingKitchenJournal(records, latestState);
 			return {
 				state: recomputed.state,
 				etag: latest.etag,
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: structuredClone(latest.state)
+				remoteState: structuredClone(latestState)
 			};
 		}
 	}
@@ -905,14 +913,15 @@ export async function syncPendingKitchenJournal(
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
-		const merged = mergePendingKitchenJournal(records, remote.state);
+		const remoteState = validateKitchenState(remote.state) ?? remote.state;
+		const merged = mergePendingKitchenJournal(records, remoteState);
 		if (merged.conflicts.length) {
 			return {
 				state: merged.state,
 				etag: remote.etag,
 				conflicts: merged.conflicts,
 				saved: false,
-				remoteState: structuredClone(remote.state)
+				remoteState: structuredClone(remoteState)
 			};
 		}
 		try {

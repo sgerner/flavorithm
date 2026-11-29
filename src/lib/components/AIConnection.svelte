@@ -59,7 +59,7 @@
 		oncancel: () => void;
 		oncopycode: () => void;
 		onselect: (id: string) => void;
-		onaccount: () => void;
+		onaccount: (id: string) => void;
 		onconnect: (id?: string, reconsent?: boolean) => void;
 		ondisconnect: () => void;
 		onrefresh: () => void;
@@ -267,8 +267,8 @@
 					<FormField id="ai-chatgpt-account" label="ChatGPT account">
 						{#snippet children(field)}
 							<select
-								bind:value={preferences.chatgptAccountId}
-								onchange={onaccount}
+								value={activeAccount?.id ?? ''}
+								onchange={(event) => onaccount(event.currentTarget.value)}
 								disabled={busy}
 								{...field}
 							>

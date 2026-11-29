@@ -192,7 +192,7 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		entitledChatGPTAccountId,
-		reconcileChatGPTPreferences,
+		resolveChatGPTAccount,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
 		runLocalAuthenticateWorkflow,
@@ -617,7 +617,7 @@
 		chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID)
 	);
 	let activeChatGPTAccount = $derived(
-		personalChatGPTAccounts.find((a) => a.id === kitchen.preferences.chatgptAccountId)
+		resolveChatGPTAccount(kitchen.preferences, personalChatGPTAccounts)
 	);
 	let usingHostAI = $derived(Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI));
 	$effect(() => {
@@ -1329,7 +1329,7 @@
 							status: response.status
 						});
 					return {
-						state: data.state || createNewUserState(),
+						state: sanitizeKitchenState(data.state || createNewUserState()),
 						etag: response.headers.get('etag') || '',
 						userId: data.userId,
 						householdId: data.householdId
@@ -1353,7 +1353,10 @@
 						throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
 							status: response.status
 						});
-					return { state: data.state, etag: response.headers.get('etag') || '' };
+					return {
+						state: sanitizeKitchenState(data.state),
+						etag: response.headers.get('etag') || ''
+					};
 				}
 			})
 		});
@@ -1451,7 +1454,6 @@
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
 								chatGPT = result;
-								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 							},
 							onConnectionsError: () => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
@@ -1998,7 +2000,6 @@
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
 		chatGPT = result;
-		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 	}
 	async function refreshAISettings() {
 		error = '';
@@ -2074,6 +2075,16 @@
 			error = (e as Error).message;
 		}
 	}
+	async function selectChatGPTAccount(accountId: string) {
+		const trimmed = accountId.trim();
+		if (!trimmed || trimmed === HOST_CONNECTION_ID) return;
+		const previousActiveId = activeChatGPTAccount?.id;
+		if (trimmed === previousActiveId && trimmed === kitchen.preferences.chatgptAccountId) return;
+		kitchen.preferences.chatgptAccountId = trimmed;
+		if (trimmed !== previousActiveId) {
+			await changeConnection();
+		}
+	}
 	async function connectChatGPT(accountId?: string, reconsent = false) {
 		if (!user) {
 			openAuthentication();
@@ -2082,7 +2093,7 @@
 		const currentDevice = chatGPTDevice;
 		const attempt = ++connectionAttempt;
 		const owner = user.id;
-		const previousAccountId = kitchen.preferences.chatgptAccountId;
+		const previousAccountId = activeChatGPTAccount?.id ?? kitchen.preferences.chatgptAccountId;
 		const previousModel = kitchen.preferences.model;
 		const previousReasoning = kitchen.preferences.reasoning
 			? { ...kitchen.preferences.reasoning }
@@ -2338,17 +2349,32 @@
 
 	async function disconnectChatGPT() {
 		if (!activeChatGPTAccount) return;
+		const disconnectedAccountId = activeChatGPTAccount.id;
 		connectionBusy = true;
 		error = '';
 		try {
 			const result = await request('/api/connections/chatgpt', {
 				action: 'disconnect',
-				accountId: activeChatGPTAccount.id
+				accountId: disconnectedAccountId
 			});
 			await refreshConnections();
+			const remainingAccounts = chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID);
+			const nextAccount = resolveChatGPTAccount(
+				{
+					chatgptAccountId:
+						kitchen.preferences.chatgptAccountId === disconnectedAccountId
+							? undefined
+							: kitchen.preferences.chatgptAccountId
+				},
+				remainingAccounts
+			);
+			kitchen.preferences.chatgptAccountId = nextAccount?.id;
 			accountModels = [];
 			kitchen.preferences.reasoning = undefined;
 			kitchen.preferences.model = '';
+			if (entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host)) {
+				await loadModelCatalog();
+			}
 			notify(
 				result.remoteRevoked
 					? 'ChatGPT disconnected.'
@@ -2508,7 +2534,9 @@
 					: {
 							usePersonalAI: true,
 							...(kitchen.preferences.provider === 'chatgpt'
-								? { connectionId: kitchen.preferences.chatgptAccountId }
+								? {
+										connectionId: activeChatGPTAccount?.id ?? kitchen.preferences.chatgptAccountId
+									}
 								: { apiKey }),
 							provider: kitchen.preferences.provider,
 							model: kitchen.preferences.model,
@@ -4030,7 +4058,10 @@
 							? {
 									usePersonalAI: true,
 									...(kitchen.preferences.provider === 'chatgpt'
-										? { connectionId: kitchen.preferences.chatgptAccountId }
+										? {
+												connectionId:
+													activeChatGPTAccount?.id ?? kitchen.preferences.chatgptAccountId
+											}
 										: { apiKey }),
 									provider: kitchen.preferences.provider,
 									model: kitchen.preferences.model,
@@ -5981,7 +6012,7 @@
 							oncancel={cancelChatGPTDevice}
 							oncopycode={copyChatGPTDeviceCode}
 							onselect={(id) => changeConnection(id)}
-							onaccount={() => changeConnection()}
+							onaccount={selectChatGPTAccount}
 							onconnect={connectChatGPT}
 							ondisconnect={disconnectChatGPT}
 							onrefresh={refreshAISettings}
