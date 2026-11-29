@@ -9,6 +9,8 @@ import { test } from 'node:test';
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
+const securityWorkflowPath = resolve('.github/workflows/security.yml');
+const agentsDocPath = resolve('AGENTS.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -539,5 +541,25 @@ test('container workflow triggers on CI and Security with non-cancelling per-SHA
 	assert.match(
 		workflow,
 		/publish:\s[\s\S]*?needs:\s*gate[\s\S]*?needs\.gate\.outputs\.ready == 'true'/
+	);
+});
+
+test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+
+	assert.match(
+		securityWorkflow,
+		/audit:\s[\s\S]*?run:\s*npm ci --ignore-scripts[\s\S]*?run:\s*npm audit --audit-level=high(?:\s|$)/
+	);
+	assert.doesNotMatch(
+		securityWorkflow,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+
+	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
+	assert.doesNotMatch(
+		agentsDoc,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
 	);
 });

@@ -16,9 +16,10 @@ be enabled in repository settings. GitGuardian already checks this repository
 for secrets.
 
 The Security workflow runs CodeQL for JavaScript/TypeScript and Actions, plus
-a production dependency audit, on pull requests, main pushes, and weekly.
-CodeQL results appear under GitHub's Security tab. The audit fails for high
-or critical production dependency vulnerabilities.
+a full lockfile dependency audit (including bundled dependencies), on pull
+requests, main pushes, and weekly. CodeQL results appear under GitHub's
+Security tab. The audit fails for high or critical vulnerabilities across the
+full lockfile.
 
 After both the CI and Security push runs on main succeed for a commit, Publish
 container checks that the commit tag is not already in GitHub Container
