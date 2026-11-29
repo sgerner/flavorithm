@@ -1431,6 +1431,99 @@ test('meal.complete guards allow expired lot deletions and post-deduction restoc
 			),
 		/already deducts recipe ingredients/
 	);
+
+	// Order-independent #97 weekly shopping refresh when meal.upsert precedes meal.complete(deductPantry: true)
+	const crossWeekState = structuredClone(current);
+	crossWeekState.pantry = [
+		{
+			id: 'fresh-garlic',
+			name: 'garlic',
+			quantity: 3,
+			unit: 'cloves',
+			category: 'Produce',
+			expires: '2026-11-05'
+		}
+	];
+	crossWeekState.shopping = [];
+	const nextWeekMeal = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'next-tuesday',
+			date: '2026-10-27',
+			slot: 'Dinner' as const,
+			recipeId: recipe.id,
+			servings: 2
+		}
+	};
+	const finishTonight = {
+		type: 'meal.complete' as const,
+		id: 'tonight',
+		deductPantry: true
+	};
+	const upsertThenComplete = applyButlerCommands(
+		crossWeekState,
+		[nextWeekMeal, finishTonight],
+		now
+	).state;
+	const completeThenUpsert = applyButlerCommands(
+		crossWeekState,
+		[finishTonight, nextWeekMeal],
+		now
+	).state;
+	assert.deepEqual(upsertThenComplete.shopping, completeThenUpsert.shopping);
+	assert.deepEqual(
+		upsertThenComplete.shopping.map(({ name, quantity, unit, sourceKey }) => ({
+			name,
+			quantity,
+			unit,
+			sourceKey
+		})),
+		[{ name: 'garlic', quantity: 3, unit: 'clove', sourceKey: 'week:2026-10-26' }]
+	);
+
+	// High-water pre-deduction baseline updates after an intermediate restock between two completions
+	const twoMealsState = structuredClone(current);
+	twoMealsState.meals.push({
+		id: 'tomorrow',
+		date: '2026-10-24',
+		slot: 'Dinner',
+		recipeId: recipe.id,
+		servings: 2
+	});
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				twoMealsState,
+				[
+					{ type: 'meal.complete', id: 'tonight', deductPantry: true },
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'fresh-garlic',
+							name: 'garlic',
+							quantity: 12,
+							unit: 'cloves',
+							category: 'Produce',
+							expires: '2026-11-05'
+						}
+					},
+					{ type: 'meal.complete', id: 'tomorrow', deductPantry: true },
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'fresh-garlic',
+							name: 'garlic',
+							quantity: 10,
+							unit: 'cloves',
+							category: 'Produce',
+							expires: '2026-11-05'
+						}
+					}
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
 });
 
 test('recipe.upsert preserves omitted rating, source, importNotes, and web-import provenance, and preferences.update merges ratings cleanly', () => {

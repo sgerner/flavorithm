@@ -754,3 +754,90 @@ test('recipe.delete joins shopping.delete targeting that recipe:<id> scope and a
 	assert.equal(applied.meals.length, 0);
 	assert.deepEqual(applied.shopping, [kitchen.shopping[2]]);
 });
+
+test('checked shopping.delete cascades group atomically with matching pantry.upsert and deducting meal.complete', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+	const kitchen = createInitialState();
+	const recipe = structuredClone(kitchen.recipes[0]!);
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'garlic', quantity: 2, unit: 'cloves' }];
+	kitchen.recipes = [recipe];
+	kitchen.pantry = [];
+	kitchen.meals = [
+		{ id: 'tonight', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	kitchen.shopping = [
+		{
+			id: 'checked-milk',
+			name: 'milk',
+			quantity: 1,
+			unit: 'l',
+			checked: true,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'checked-garlic',
+			name: 'garlic',
+			quantity: 2,
+			unit: 'clove',
+			checked: true,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'unchecked-bread',
+			name: 'bread',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false
+		}
+	];
+
+	const transferActions = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-milk', name: 'milk', quantity: 1000, unit: 'ml', category: 'Dairy' }
+			},
+			{ type: 'shopping.delete', id: 'checked-milk' },
+			{ type: 'shopping.delete', id: 'unchecked-bread' }
+		],
+		kitchen
+	);
+	assert.equal(transferActions.length, 2);
+	assert.equal(transferActions[0].commands.length, 2);
+	assert.equal(transferActions[1].commands.length, 1);
+	const afterTransfer = applyButlerCommands(kitchen, transferActions[0].commands, now).state;
+	assert.equal(afterTransfer.pantry.find((item) => item.id === 'p-milk')?.quantity, 1000);
+	assert.equal(
+		afterTransfer.shopping.some((item) => item.id === 'checked-milk'),
+		false
+	);
+
+	const completeDeductActions = buildButlerActions(
+		[
+			{ type: 'meal.complete', id: 'tonight', deductPantry: true },
+			{ type: 'shopping.delete', id: 'checked-garlic' }
+		],
+		kitchen
+	);
+	assert.equal(completeDeductActions.length, 1);
+	const afterCompleteDeduct = applyButlerCommands(
+		kitchen,
+		completeDeductActions[0].commands,
+		now
+	).state;
+	assert.ok(afterCompleteDeduct.meals[0]?.completedAt);
+	assert.equal(
+		afterCompleteDeduct.shopping.some((item) => item.id === 'checked-garlic'),
+		false
+	);
+
+	const completeOptOutActions = buildButlerActions(
+		[
+			{ type: 'meal.complete', id: 'tonight', deductPantry: false },
+			{ type: 'shopping.delete', id: 'checked-garlic' }
+		],
+		kitchen
+	);
+	assert.equal(completeOptOutActions.length, 2);
+});

@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { ButlerCommandSchema, type ButlerCommand } from './butler.ts';
+import { normalizeName, unitInfo, weekStartForDate } from './kitchen-workflows.ts';
 import type { AppState } from './types.ts';
+
+function ingredientBucketKey(name: string, unit: string): string {
+	return `${normalizeName(name)}\u0000${unitInfo(unit).dimension}`;
+}
 
 export type ButlerAction = {
 	id: string;
@@ -120,19 +125,47 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			for (const recipeIndex of recipeChanges.get(meal.recipeId) ?? []) join(index, recipeIndex);
 		}
 	}
-	const shoppingScopeById = new Map<string, string | undefined>(
-		kitchen.shopping.map((item) => [item.id, item.sourceKey])
+	const shoppingById = new Map<string, AppState['shopping'][number]>(
+		kitchen.shopping.map((item) => [item.id, item])
 	);
 	for (const command of commands) {
 		if (command.type === 'shopping.upsert') {
-			shoppingScopeById.set(command.item.id, command.item.sourceKey);
+			shoppingById.set(command.item.id, command.item);
 		}
 	}
 	commands.forEach((command, index) => {
 		if (command.type !== 'shopping.delete') return;
-		const recipeId = shoppingScopeById.get(command.id)?.match(/^recipe:(.+)$/)?.[1];
-		if (!recipeId) return;
-		for (const recipeIndex of recipeDeletes.get(recipeId) ?? []) join(index, recipeIndex);
+		const shoppingItem = shoppingById.get(command.id);
+		const recipeId = shoppingItem?.sourceKey?.match(/^recipe:(.+)$/)?.[1];
+		if (recipeId) {
+			for (const recipeIndex of recipeDeletes.get(recipeId) ?? []) join(index, recipeIndex);
+		}
+		if (!shoppingItem?.checked || !shoppingItem.name.trim() || !shoppingItem.unit.trim()) return;
+		const itemBucket = ingredientBucketKey(shoppingItem.name, shoppingItem.unit);
+		commands.forEach((candidate, candidateIndex) => {
+			if (
+				candidate.type === 'pantry.upsert' &&
+				candidate.item.name.trim() &&
+				candidate.item.unit.trim() &&
+				ingredientBucketKey(candidate.item.name, candidate.item.unit) === itemBucket
+			) {
+				join(index, candidateIndex);
+			} else if (candidate.type === 'meal.complete' && candidate.deductPantry) {
+				const meal = findMeal(candidate.id, kitchen, commands);
+				if (!meal || shoppingItem.sourceKey !== `week:${weekStartForDate(meal.date)}`) return;
+				const recipe = findRecipe(meal.recipeId, kitchen, commands);
+				if (
+					recipe?.ingredients.some(
+						(ing) =>
+							ing.name.trim() &&
+							ing.unit.trim() &&
+							ingredientBucketKey(ing.name, ing.unit) === itemBucket
+					)
+				) {
+					join(index, candidateIndex);
+				}
+			}
+		});
 	});
 
 	const groups = new Map<number, { index: number; command: ButlerCommand }[]>();

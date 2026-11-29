@@ -422,11 +422,19 @@ export function applyButlerCommands(
 					safeNow
 				);
 				if (state.pantry !== beforePantry) {
+					let pantryDeducted = false;
 					for (const item of state.pantry) {
 						const prev = beforePantry.find((entry) => entry.id === item.id);
-						if (prev && item.quantity < prev.quantity && !deductedBaselineById.has(item.id)) {
-							deductedBaselineById.set(item.id, prev);
+						if (prev && item.quantity < prev.quantity) {
+							pantryDeducted = true;
+							const existingBaseline = deductedBaselineById.get(item.id);
+							if (!existingBaseline || increasesUsableStock(existingBaseline, prev, safeNow)) {
+								deductedBaselineById.set(item.id, prev);
+							}
 						}
+					}
+					if (pantryDeducted) {
+						for (const week of touchedWeeks) state = refreshWeekShopping(state, week, safeNow);
 					}
 				}
 				recordShoppingScopes(state);
