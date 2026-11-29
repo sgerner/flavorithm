@@ -39,6 +39,7 @@ branch="${FLAVORITHM_UPDATE_BRANCH:-main}"
 repo_url="${FLAVORITHM_UPDATE_REPO_URL:-https://github.com/sgerner/flavorithm.git}"
 github_api_url="${FLAVORITHM_GITHUB_API_URL:-https://api.github.com}"
 ci_workflow_path="${FLAVORITHM_CI_WORKFLOW_PATH:-.github/workflows/ci.yml}"
+security_workflow_path="${FLAVORITHM_SECURITY_WORKFLOW_PATH:-.github/workflows/security.yml}"
 app_dir="${FLAVORITHM_UPDATE_APP_DIR:-/app}"
 source_script="${FLAVORITHM_UPDATER_SOURCE_SCRIPT:-$app_dir/deploy/skynet/update.sh}"
 state_dir="${FLAVORITHM_UPDATE_STATE_DIR:-/state}"
@@ -248,58 +249,126 @@ github_api_get() {
 	fi
 }
 
-verify_ci_check_run() {
+verify_push_gates() {
 	target_sha="$1"
-	check_url="${github_api_url%/}/repos/${repo_owner}/${repo_name}/commits/${target_sha}/check-runs?check_name=verify&filter=latest"
-	response="$(github_api_get "$check_url")" || return 1
+	if [ -z "$branch" ]; then
+		return 1
+	fi
+	encoded_branch="$(jq -rn --arg branch "$branch" '$branch | @uri' 2>/dev/null)" || return 1
+	repo_full_name="${repo_owner}/${repo_name}"
+	gate_state='{"fetched":0,"ci":null,"security":null}'
+	runs_page=1
 
-	run_ids="$(
-		printf '%s\n' "$response" | jq -er --arg sha "$target_sha" '
-			if (.check_runs | type) != "array" then
-				error("invalid check_runs")
-			else
-				[
-					.check_runs[]
-					| select(
-						.name == "verify" and
-						(.app.slug? == "github-actions") and
-						(((.head_sha? // $sha) | tostring | ascii_downcase) == ($sha | ascii_downcase))
-					)
-				] as $runs
-				| if ($runs | length) == 0 or (all($runs[]; .status == "completed" and .conclusion == "success") | not) then
-					error("verify not green")
-				else
-					[
-						$runs[]
-						| ((.details_url? // .html_url? // "") | tostring)
-						| capture("/actions/runs/(?<id>[0-9]+)(?:/|$)")
-						| .id
-					]
-					| unique
-					| if length == 0 then error("missing workflow run id") else .[] end
-				end
-			end
-		' 2>/dev/null
-	)" || return 1
-
-	matched_ci_workflow=0
-	for run_id in $run_ids; do
-		case "$run_id" in
-			'' | *[!0-9]*) return 1 ;;
-		esac
-		run_url="${github_api_url%/}/repos/${repo_owner}/${repo_name}/actions/runs/${run_id}"
-		run_response="$(github_api_get "$run_url")" || return 1
-		if printf '%s\n' "$run_response" | jq -e --arg sha "$target_sha" --arg wf "$ci_workflow_path" '
-			(.path? == $wf) and
-			(((.head_sha? // "") | tostring | ascii_downcase) == ($sha | ascii_downcase)) and
-			(.status == "completed") and
-			(.conclusion == "success")
-		' >/dev/null 2>&1; then
-			matched_ci_workflow=1
+	while :; do
+		if [ "$runs_page" -gt 50 ]; then
+			return 1
 		fi
-	done
 
-	[ "$matched_ci_workflow" -eq 1 ]
+		runs_url="${github_api_url%/}/repos/${repo_owner}/${repo_name}/actions/runs?head_sha=${target_sha}&event=push&branch=${encoded_branch}&per_page=100&page=${runs_page}"
+		runs_response="$(github_api_get "$runs_url")" || return 1
+
+		gate_out="$(
+			printf '%s\n' "$runs_response" | jq -er \
+				--arg sha "$target_sha" \
+				--arg branch "$branch" \
+				--arg repo "$repo_full_name" \
+				--arg ci_wf "$ci_workflow_path" \
+				--arg sec_wf "$security_workflow_path" \
+				--argjson state "$gate_state" '
+				def normalize_path:
+					if type == "string" then
+						(index("@") as $i | if $i == null then . else .[:$i] end) | sub("^/+"; "")
+					else
+						""
+					end;
+				def run_key:
+					[.run_number, .run_attempt, .id];
+
+				if (. | type) != "object" or (.workflow_runs | type) != "array" then
+					error("invalid workflow_runs")
+				elif (.total_count != null) and (((.total_count | type) != "number") or ((.total_count | isfinite) | not) or (.total_count < 0) or ((.total_count | floor) != .total_count)) then
+					error("invalid total_count")
+				else
+					($ci_wf | normalize_path) as $ci_norm
+					| ($sec_wf | normalize_path) as $sec_norm
+					| if ($ci_norm == "" or $sec_norm == "") then
+						error("invalid workflow path")
+					else
+						(.workflow_runs | length) as $page_len
+						| ($state.fetched + $page_len) as $fetched
+						| (.total_count // $fetched) as $total
+						| if ($fetched < $total) and ($page_len == 0) then
+							error("truncated workflow_runs")
+						else
+							[
+								.workflow_runs[]
+								| select((. | type) == "object")
+								| select(
+									((.head_sha | if type == "string" then ascii_downcase else "" end) == ($sha | ascii_downcase)) and
+									(.event == "push") and
+									(.head_branch == $branch) and
+									((.head_repository | type) == "object") and
+									(.head_repository.fork != true) and
+									((.head_repository.full_name | if type == "string" then ascii_downcase else "" end) == ($repo | ascii_downcase))
+								)
+								| (.path | normalize_path) as $norm_path
+								| select($norm_path == $ci_norm or $norm_path == $sec_norm)
+								| if ((.run_number | type) != "number") or ((.run_number | isfinite) | not) then
+									error("invalid run_number")
+								else
+									{
+										path: $norm_path,
+										run_number: .run_number,
+										run_attempt: (if (.run_attempt | type) == "number" and (.run_attempt | isfinite) then .run_attempt else 1 end),
+										id: (if (.id | type) == "number" and (.id | isfinite) then .id else 0 end),
+										status: .status,
+										conclusion: .conclusion
+									}
+								end
+							] as $candidates
+							| (
+								reduce $candidates[] as $r (
+									$state | .fetched = $fetched;
+									(if $r.path == $ci_norm and (.ci == null or (($r | run_key) > (.ci | run_key))) then .ci = $r else . end)
+									| (if $r.path == $sec_norm and (.security == null or (($r | run_key) > (.security | run_key))) then .security = $r else . end)
+								)
+							) as $next
+							| (
+								if $fetched < $total then
+									"more"
+								elif (
+									$next.ci != null and
+									$next.ci.status == "completed" and
+									$next.ci.conclusion == "success" and
+									$next.security != null and
+									$next.security.status == "completed" and
+									$next.security.conclusion == "success"
+								) then
+									"ready"
+								else
+									"not_ready"
+								end
+							) + ":" + ($next | tojson)
+						end
+					end
+				end
+			' 2>/dev/null
+		)" || return 1
+
+		gate_decision="${gate_out%%:*}"
+		gate_state="${gate_out#*:}"
+		case "$gate_decision" in
+			more)
+				runs_page=$((runs_page + 1))
+				;;
+			ready)
+				return 0
+				;;
+			*)
+				return 1
+				;;
+		esac
+	done
 }
 
 rollback_to_deployed() {
@@ -398,8 +467,8 @@ poll_once() {
 		return 0
 	fi
 
-	if ! verify_ci_check_run "$remote_sha"; then
-		log "Skipping $remote_sha: GitHub Actions verify check-run has not completed with success."
+	if ! verify_push_gates "$remote_sha"; then
+		log "Skipping $remote_sha: GitHub Actions CI and Security push gates have not completed with success."
 		return 0
 	fi
 
