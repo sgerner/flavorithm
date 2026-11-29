@@ -10,6 +10,7 @@ import * as svelte from 'svelte';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
+const { HOST_CONNECTION_ID } = await import('../src/lib/ai-connections.ts');
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
@@ -891,4 +892,92 @@ test('SyncStatus suppresses Kitchen saved when displaced edits exist and renders
 	});
 	assert.match(dismissedHtml, /Kitchen saved/);
 	assert.doesNotMatch(dismissedHtml, /Dismiss/);
+});
+
+test('exportKitchenArchive includes sanitized displaced prior-household snapshots and quarantined entries in unified flavorithm-kitchen.json', async () => {
+	const oldUser: User = {
+		id: 'displaced-cook',
+		name: 'Displaced Cook',
+		email: 'displaced@example.test',
+		householdId: 'old-shared-home'
+	};
+	const newUser: User = {
+		...oldUser,
+		householdId: 'new-personal-home'
+	};
+	const storage = memoryStorage();
+	const oldBase = createNewUserState();
+	oldBase.preferences.chatgptAccountId = HOST_CONNECTION_ID;
+	oldBase.preferences.provider = 'chatgpt';
+	oldBase.preferences.model = 'gpt-5.4';
+	const oldLocal = structuredClone(oldBase);
+	oldLocal.pantry = [
+		{ id: 'saffron', name: 'Saffron', quantity: 1, unit: 'tin', category: 'Spices' }
+	];
+	oldLocal.preferences.allergies = 'hazelnuts';
+	(oldLocal.preferences as Record<string, unknown>).apiKey = 'sk-should-never-export';
+
+	writePendingJournal(storage, {
+		userId: oldUser.id,
+		householdId: oldUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'old-etag-1',
+		createdAt: 100,
+		updatedAt: 120,
+		writerId: 'old-tab',
+		writeId: 'old-write-1'
+	});
+	storage.setItem(
+		`flavorithm-pending-journal:v1:${oldUser.id}:${oldUser.householdId}:corrupt-old-tab`,
+		'{"corruptDisplaced":true'
+	);
+
+	const personalServerState = createNewUserState();
+	personalServerState.preferences.allergies = 'hazelnuts';
+
+	const accountBackup = await exportKitchenArchive({
+		user: newUser,
+		state: personalServerState,
+		online: true,
+		hasPendingSync: false,
+		storage,
+		now: fixedNow,
+		fetchAccountExport: async () => ({
+			user: newUser,
+			state: personalServerState
+		})
+	});
+
+	assert.equal(accountBackup.filename, KITCHEN_EXPORT_FILENAME);
+	assert.equal(accountBackup.envelope.source, 'account');
+	assert.equal(accountBackup.envelope.hasPendingChanges, false);
+	assert.equal(accountBackup.envelope.state.pantry.length, 0);
+	assert.equal(accountBackup.envelope.displaced?.length, 1);
+	const displacedEntry = accountBackup.envelope.displaced![0]!;
+	assert.equal(displacedEntry.householdId, 'old-shared-home');
+	assert.deepEqual(
+		displacedEntry.state?.pantry.map((item) => item.id),
+		['saffron']
+	);
+	assert.equal(displacedEntry.state?.preferences.allergies, 'hazelnuts');
+	assert.equal(displacedEntry.base.preferences.chatgptAccountId, undefined);
+	assert.equal(displacedEntry.base.preferences.model, '');
+	assert.equal('apiKey' in (displacedEntry.state?.preferences ?? {}), false);
+	assert.equal(displacedEntry.quarantined?.length, 1);
+	assert.equal(displacedEntry.quarantined?.[0]?.slot, 'corrupt-old-tab');
+	assert.equal(displacedEntry.quarantined?.[0]?.raw, '{"corruptDisplaced":true');
+	assert.equal(accountBackup.json.includes('sk-should-never-export'), false);
+
+	const offlineBackup = await exportKitchenArchive({
+		user: newUser,
+		state: personalServerState,
+		online: false,
+		storage,
+		now: fixedNow
+	});
+	assert.equal(offlineBackup.filename, KITCHEN_EXPORT_FILENAME);
+	assert.equal(offlineBackup.envelope.source, 'offline');
+	assert.equal(offlineBackup.envelope.displaced?.length, 1);
+	assert.equal(offlineBackup.envelope.displaced?.[0]?.householdId, 'old-shared-home');
 });

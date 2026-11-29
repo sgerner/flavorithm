@@ -3,6 +3,7 @@ import { createNewUserState } from '#lib/data.ts';
 import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
+	readDisplacedPendingJournals,
 	readPendingJournal,
 	readQuarantinedJournal,
 	type PendingKitchen,
@@ -30,6 +31,21 @@ export class KitchenExportError extends Error {
 	}
 }
 
+export type DisplacedKitchenExport = {
+	householdId: string;
+	base: AppState;
+	state: AppState | null;
+	quarantined?: QuarantinedJournalEntry[];
+};
+
+export type DisplacedKitchenExportInput = {
+	householdId: string;
+	base: AppState;
+	state?: AppState | null;
+	local?: AppState | null;
+	quarantined?: QuarantinedJournalEntry[];
+};
+
 export type KitchenExportEnvelope = {
 	exportedAt: string;
 	source: KitchenExportSource;
@@ -37,6 +53,7 @@ export type KitchenExportEnvelope = {
 	user?: User;
 	state: AppState;
 	quarantined?: QuarantinedJournalEntry[];
+	displaced?: DisplacedKitchenExport[];
 };
 
 export type ServerExportPayload = {
@@ -51,6 +68,7 @@ export type KitchenExportOptions = {
 	online?: boolean;
 	pendingSnapshot?: PendingKitchen | null;
 	quarantined?: QuarantinedJournalEntry[];
+	displaced?: DisplacedKitchenExportInput[];
 	hasPendingSync?: boolean;
 	storage?: StorageReader | null;
 	fetcher?: typeof fetch;
@@ -255,6 +273,57 @@ function collectQuarantinedEntries(
 	return [...merged.values()];
 }
 
+function collectDisplacedEntries(
+	storage: StorageReader | null | undefined,
+	user: User,
+	provided?: DisplacedKitchenExportInput[]
+): DisplacedKitchenExport[] {
+	const merged = new Map<string, DisplacedKitchenExport>();
+	for (const entry of provided ?? []) {
+		if (!entry || typeof entry.householdId !== 'string' || !entry.householdId) continue;
+		if (entry.householdId === user.householdId || !isValidAppState(entry.base)) continue;
+		const candidateState = entry.state ?? entry.local ?? null;
+		merged.set(entry.householdId, {
+			householdId: entry.householdId,
+			base: sanitizeKitchenState(entry.base),
+			state:
+				candidateState && isValidAppState(candidateState)
+					? sanitizeKitchenState(candidateState)
+					: null,
+			...(entry.quarantined?.length ? { quarantined: entry.quarantined } : {})
+		});
+	}
+	if (storage) {
+		try {
+			for (const group of readDisplacedPendingJournals(storage, user)) {
+				if (!group.householdId || group.householdId === user.householdId) continue;
+				if (merged.has(group.householdId)) continue;
+				const priorUser: User = { ...user, householdId: group.householdId };
+				const priorBase =
+					readConfirmedBaseline(storage, priorUser) ??
+					(group.records.length > 0
+						? sanitizeKitchenState(group.records[0].pending.base)
+						: createNewUserState());
+				const composedState =
+					group.records.length > 0
+						? sanitizeKitchenState(
+								mergePendingKitchenJournal(group.records, priorBase, 'local').state
+							)
+						: null;
+				merged.set(group.householdId, {
+					householdId: group.householdId,
+					base: priorBase,
+					state: composedState,
+					...(group.quarantined.length ? { quarantined: group.quarantined } : {})
+				});
+			}
+		} catch {
+			// Ignore blocked or unreadable storage while assembling backups.
+		}
+	}
+	return [...merged.values()];
+}
+
 export function resolveClientKitchenState(options: {
 	state: AppState;
 	user?: User | null;
@@ -360,13 +429,28 @@ export function serializeKitchenExport(
 	fallbackReason: KitchenExportFallbackReason = 'offline'
 ): KitchenExportResult {
 	const sanitizedUser = sanitizeExportUser(envelope.user);
+	const normalizedDisplaced = envelope.displaced
+		?.filter(
+			(entry) =>
+				Boolean(entry) &&
+				typeof entry.householdId === 'string' &&
+				entry.householdId.length > 0 &&
+				isValidAppState(entry.base)
+		)
+		.map((entry) => ({
+			householdId: entry.householdId,
+			base: sanitizeKitchenState(entry.base),
+			state: entry.state && isValidAppState(entry.state) ? sanitizeKitchenState(entry.state) : null,
+			...(entry.quarantined?.length ? { quarantined: entry.quarantined } : {})
+		}));
 	const normalized: KitchenExportEnvelope = {
 		exportedAt: envelope.exportedAt,
 		source: envelope.source,
 		hasPendingChanges: Boolean(envelope.hasPendingChanges),
 		...(sanitizedUser ? { user: sanitizedUser } : {}),
 		state: sanitizeKitchenState(envelope.state),
-		...(envelope.quarantined?.length ? { quarantined: envelope.quarantined } : {})
+		...(envelope.quarantined?.length ? { quarantined: envelope.quarantined } : {}),
+		...(normalizedDisplaced?.length ? { displaced: normalizedDisplaced } : {})
 	};
 	return {
 		envelope: normalized,
@@ -551,6 +635,7 @@ export async function exportKitchenArchive(
 		clientUser,
 		options.quarantined
 	);
+	const displacedEntries = collectDisplacedEntries(options.storage, clientUser, options.displaced);
 
 	const isOnline =
 		options.online ?? (typeof navigator === 'undefined' ? true : Boolean(navigator.onLine));
@@ -573,7 +658,8 @@ export async function exportKitchenArchive(
 				hasPendingChanges: resolved.hasQueuedChanges,
 				user: clientUser,
 				state: resolved.state,
-				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+				...(displacedEntries.length ? { displaced: displacedEntries } : {})
 			},
 			'offline'
 		);
@@ -648,7 +734,8 @@ export async function exportKitchenArchive(
 			hasPendingChanges: resolved.hasQueuedChanges,
 			user: confirmedUser,
 			state: mergedState,
-			...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+			...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+			...(displacedEntries.length ? { displaced: displacedEntries } : {})
 		});
 	} catch (error) {
 		const fallbackReason = classifyExportError(error);
@@ -659,7 +746,8 @@ export async function exportKitchenArchive(
 				hasPendingChanges: resolved.hasQueuedChanges,
 				user: clientUser,
 				state: resolved.state,
-				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+				...(displacedEntries.length ? { displaced: displacedEntries } : {})
 			},
 			fallbackReason
 		);

@@ -1327,16 +1327,39 @@ test('displaced journal helpers scan prior households without cross-account coll
 	assert.equal(compactedReplay.state.preferences.allergies, 'sesame');
 	assert.equal(compactedReplay.state.preferences.diet, newStarter.preferences.diet);
 
-	retireDisplacedHouseholdJournals(storage, removedNewUser, displaced);
+	// Even if one storage key throws on removal (#129), remaining prior-household keys still retire before rethrowing.
+	const confirmedPriorKey = `flavorithm-confirmed:v1:${encodeURIComponent(removedOldUser.id)}:${encodeURIComponent(removedOldUser.householdId)}`;
+	const quarantinedPriorKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(removedOldUser.id)}:${encodeURIComponent(removedOldUser.householdId)}:corrupt-slot`;
+	storage.setItem(confirmedPriorKey, '{"state":null}');
+	storage.setItem(quarantinedPriorKey, '{"corrupt":1}');
+	const displacedWithQuarantine = readDisplacedPendingJournals(storage, removedNewUser);
+	let failFirstJournalRemove = true;
+	const flakyStorage = {
+		...storage,
+		removeItem: (targetKey: string) => {
+			if (failFirstJournalRemove && targetKey.startsWith('flavorithm-pending-journal:')) {
+				failFirstJournalRemove = false;
+				throw new Error('Blocked slot');
+			}
+			values.delete(targetKey);
+		}
+	};
+	assert.throws(() =>
+		retireDisplacedHouseholdJournals(flakyStorage, removedNewUser, displacedWithQuarantine)
+	);
+	assert.equal(storage.getItem(quarantinedPriorKey), null);
+	assert.equal(storage.getItem(confirmedPriorKey), null);
+	assert.equal(
+		storage.getItem(`flavorithm-pending:${removedOldUser.id}:${removedOldUser.householdId}`),
+		null
+	);
+
+	retireDisplacedHouseholdJournals(storage, removedNewUser, displacedWithQuarantine);
 	assert.equal(readDisplacedPendingJournals(storage, removedNewUser).length, 0);
 	assert.equal(
 		storage.getItem(
 			`flavorithm-pending-journal:v1:${encodeURIComponent(removedOldUser.id)}:${encodeURIComponent(removedOldUser.householdId)}:tab-1`
 		),
-		null
-	);
-	assert.equal(
-		storage.getItem(`flavorithm-pending:${removedOldUser.id}:${removedOldUser.householdId}`),
 		null
 	);
 	assert.ok(storage.getItem(`flavorithm-pending:${neighborUser.id}:${neighborUser.householdId}`));

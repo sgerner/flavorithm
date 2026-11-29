@@ -1491,7 +1491,7 @@ function renderRealSyncStatusFromApi(api: PlannerHarnessApi): string {
 	}).body;
 }
 
-test('removeHouseholdMember + reconnect/reload carries offline allergies, suppresses Kitchen saved, downloads flavorithm-pending-kitchen.json, and retires old journal keys on Dismiss', async () => {
+test('removeHouseholdMember + reconnect/reload carries offline allergies, suppresses Kitchen saved, downloads flavorithm-kitchen.json with displaced backup, and retires old journal keys on Dismiss', async () => {
 	process.env.FLAVORITHM_DB_PATH = ':memory:';
 	const db = await import('../src/lib/server/db.ts');
 	const ownerReg = await db.registerUser(
@@ -1508,11 +1508,18 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 	let activeMember = db.joinHousehold(memberReg.user, invite.inviteCode);
 	const oldHouseholdId = activeMember.householdId;
 
-	// Seed a shared recipe in the household before the member goes offline.
+	// Seed a shared recipe and pre-existing personal preferences before the member goes offline.
 	const sharedInitial = db.getState(activeMember)!;
 	sharedInitial.recipes = [{ ...makeRecipe('shared-soup', 'Shared Lentil Soup'), image: '' }];
 	db.saveState(ownerReg.user, sharedInitial, {
 		ifMatch: db.getStateEtag(ownerReg.user),
+		ifNoneMatch: null
+	});
+	const memberInitial = db.getState(activeMember)!;
+	memberInitial.preferences.allergies = 'shellfish';
+	memberInitial.preferences.maxTime = 30;
+	db.saveState(activeMember, memberInitial, {
+		ifMatch: db.getStateEtag(activeMember),
 		ifNoneMatch: null
 	});
 
@@ -1527,6 +1534,15 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 					authMode: 'local',
 					user: currentUser,
 					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/export' && method === 'GET') {
+				if (!currentUser)
+					return Response.json({ error: 'Authentication required' }, { status: 401 });
+				return Response.json({
+					exportedAt: new Date().toISOString(),
+					user: currentUser,
+					state: db.getState(currentUser) ?? dataMod.createNewUserState()
 				});
 			}
 			if (url === '/api/state' && method === 'GET') {
@@ -1585,11 +1601,13 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 		api.ready = true;
 		await api.refreshAuth();
 		assert.equal(api.user?.householdId, oldHouseholdId);
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish');
+		assert.equal(api.kitchen.preferences.maxTime, 30);
 
 		// Member goes offline and stages both personal allergies and shared pantry/shopping edits.
 		navigatorState.onLine = false;
 		api.online = false;
-		api.kitchen.preferences.allergies = 'peanuts, sesame';
+		api.kitchen.preferences.allergies = 'shellfish, peanuts, sesame';
 		api.kitchen.preferences.diet = 'vegetarian';
 		api.kitchen.preferences.ratings = { 'shared-soup': 5 };
 		api.kitchen.pantry = [
@@ -1611,15 +1629,17 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 		activeMember = db.removeHouseholdMember(ownerReg.user, memberReg.user.id);
 		assert.notEqual(activeMember.householdId, oldHouseholdId);
 
-		// Member reconnects: allergies carry to new personal kitchen and sync, while shared edits stay quarantined.
+		// Member reconnects: allergies carry to new personal kitchen and sync cleanly without false conflicts, while shared edits stay quarantined.
 		navigatorState.onLine = true;
 		api.online = true;
 		await api.reconnectKitchen();
 		svelte.flushSync();
 
 		assert.equal(api.user?.householdId, activeMember.householdId);
-		assert.equal(api.kitchen.preferences.allergies, 'peanuts, sesame');
+		assert.equal(api.conflicts.length, 0);
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish, peanuts, sesame');
 		assert.equal(api.kitchen.preferences.diet, 'vegetarian');
+		assert.equal(api.kitchen.preferences.maxTime, 30);
 		assert.deepEqual(api.kitchen.preferences.ratings ?? {}, {});
 		assert.equal(api.kitchen.pantry.length, 0);
 		assert.equal(api.kitchen.shopping.length, 0);
@@ -1627,9 +1647,9 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 		// Verify PUT /api/state saved allergies to the new personal household and never uploaded old shared items.
 		assert.equal(putStateCalls.length, 1);
 		assert.equal(putStateCalls[0]?.expectedHouseholdId, activeMember.householdId);
-		assert.equal(putStateCalls[0]?.state.preferences.allergies, 'peanuts, sesame');
+		assert.equal(putStateCalls[0]?.state.preferences.allergies, 'shellfish, peanuts, sesame');
 		assert.equal(putStateCalls[0]?.state.pantry.length, 0);
-		assert.equal(db.getState(activeMember)?.preferences.allergies, 'peanuts, sesame');
+		assert.equal(db.getState(activeMember)?.preferences.allergies, 'shellfish, peanuts, sesame');
 		assert.equal(db.getState(ownerReg.user)?.pantry.length, 0);
 
 		// SyncStatus suppresses "Kitchen saved" and displays "Back up my changes" and "Dismiss".
@@ -1640,19 +1660,34 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 		assert.match(displacedBannerHtml, /Back up my changes/);
 		assert.match(displacedBannerHtml, /Dismiss/);
 
-		// Clicking "Back up my changes" downloads flavorithm-pending-kitchen.json with the removed member's offline snapshot.
+		// Clicking "Back up my changes" runs unified #126 exportKitchenArchive -> flavorithm-kitchen.json with displaced snapshot.
 		api.exportPendingChanges();
+		for (let i = 0; i < 20 && downloads.length < 1; i += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
 		assert.equal(downloads.length, 1);
-		assert.equal(downloads[0]?.filename, 'flavorithm-pending-kitchen.json');
-		const exportedSnapshot = JSON.parse(downloads[0]!.content) as AppState;
-		assert.equal(exportedSnapshot.preferences.allergies, 'peanuts, sesame');
-		assert.equal(exportedSnapshot.preferences.ratings?.['shared-soup'], 5);
+		assert.equal(downloads[0]?.filename, 'flavorithm-kitchen.json');
+		const exportedEnvelope = JSON.parse(downloads[0]!.content) as {
+			source: string;
+			state: AppState;
+			displaced?: Array<{ householdId: string; base: AppState; state: AppState | null }>;
+		};
+		assert.equal(exportedEnvelope.source, 'account');
+		assert.equal(exportedEnvelope.state.preferences.allergies, 'shellfish, peanuts, sesame');
+		assert.equal(exportedEnvelope.state.pantry.length, 0);
+		assert.equal(exportedEnvelope.displaced?.length, 1);
+		assert.equal(exportedEnvelope.displaced?.[0]?.householdId, oldHouseholdId);
+		assert.equal(
+			exportedEnvelope.displaced?.[0]?.state?.preferences.allergies,
+			'shellfish, peanuts, sesame'
+		);
+		assert.equal(exportedEnvelope.displaced?.[0]?.state?.preferences.ratings?.['shared-soup'], 5);
 		assert.deepEqual(
-			exportedSnapshot.pantry.map((item) => item.id),
+			exportedEnvelope.displaced?.[0]?.state?.pantry.map((item) => item.id),
 			['harissa']
 		);
 		assert.deepEqual(
-			exportedSnapshot.shopping.map((item) => item.id),
+			exportedEnvelope.displaced?.[0]?.state?.shopping.map((item) => item.id),
 			['mint']
 		);
 		assert.ok(
@@ -1667,6 +1702,11 @@ test('removeHouseholdMember + reconnect/reload carries offline allergies, suppre
 		assert.equal(storage.getItem(oldJournalKeys[0]!), null);
 		const savedBannerHtml = renderRealSyncStatusFromApi(api);
 		assert.match(savedBannerHtml, /Kitchen saved/);
+
+		await api.exportKitchen();
+		assert.equal(downloads.length, 2);
+		const postDismissEnvelope = JSON.parse(downloads[1]!.content) as { displaced?: unknown };
+		assert.equal(postDismissEnvelope.displaced, undefined);
 	} finally {
 		harness.dispose();
 	}

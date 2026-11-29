@@ -460,7 +460,10 @@
 	function saveLastAccount(account: User) {
 		if (managedAuth) return;
 		try {
-			localStorage.setItem('flavorithm-last-account', JSON.stringify(account));
+			safeBrowserStorage('localStorage')?.setItem(
+				'flavorithm-last-account',
+				JSON.stringify(account)
+			);
 		} catch {}
 	}
 	function clearManagedIdentity(confirmed = false): boolean {
@@ -1976,16 +1979,6 @@
 		}
 	}
 	function exportPendingChanges() {
-		const displaced = kitchenSync?.displacedBackup();
-		if (displaced) {
-			download(
-				JSON.stringify(displaced, null, 2),
-				'flavorithm-pending-kitchen.json',
-				'application/json'
-			);
-			notify('Previous household changes exported.');
-			return;
-		}
 		void exportKitchen();
 	}
 	function dismissDisplacedChanges() {
@@ -4627,6 +4620,7 @@
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
 				quarantined: currentUser ? kitchenSync?.quarantined() : undefined,
+				displaced: currentUser ? kitchenSync?.displaced() : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser ? fetch : undefined
@@ -4691,12 +4685,19 @@
 					const store = safeBrowserStorage('localStorage');
 					if (store) {
 						const encodedId = encodeURIComponent(user.id);
-						for (const key of Object.keys(store)) {
+						const keysToRemove: string[] = [];
+						for (let index = 0; index < store.length; index += 1) {
+							const key = store.key(index);
 							if (
+								key &&
 								key.startsWith('flavorithm-') &&
 								(key.includes(`:${user.id}:`) || key.includes(`:${encodedId}:`))
-							)
-								store.removeItem(key);
+							) {
+								keysToRemove.push(key);
+							}
+						}
+						for (const key of keysToRemove) {
+							store.removeItem(key);
 						}
 					}
 				} catch {
@@ -4705,8 +4706,9 @@
 			}
 			kitchenSync?.clearContext();
 			clearHouseholdViewState();
+			const postDeleteStorage = safeBrowserStorage('localStorage');
 			try {
-				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
+				postDeleteStorage?.removeItem('flavorithm-last-account');
 			} catch {
 				// Ignore blocked browser storage.
 			}
@@ -4729,8 +4731,10 @@
 			stateEtag = null;
 			kitchen = createInitialState();
 			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
-			clearGuestData(localStorage);
-			quarantineLegacyKitchen(localStorage);
+			if (postDeleteStorage) {
+				clearGuestData(postDeleteStorage);
+				quarantineLegacyKitchen(postDeleteStorage);
+			}
 			modal = '';
 			notify('Your account and personal data have been deleted.');
 		} catch (e) {

@@ -3047,14 +3047,16 @@ test('displaced prior-household journals replay non-rating preferences once, qua
 	assert.equal(removedMemberTab.statuses.at(-1)?.displaced, true);
 	assert.ok(storage.getItem(oldJournalKeys[0]!));
 
-	const displacedBackup = removedMemberTab.controller.displacedBackup();
-	assert.ok(displacedBackup && 'pantry' in displacedBackup);
+	const backup = removedMemberTab.controller.exportBackup();
+	assert.ok(backup && 'displaced' in backup);
+	assert.equal(backup.displaced.length, 1);
+	assert.equal(backup.displaced[0]?.householdId, 'shared-home');
 	assert.deepEqual(
-		displacedBackup.pantry.map((item) => item.id),
+		backup.displaced[0]?.state?.pantry.map((item) => item.id),
 		['secret-spice']
 	);
-	assert.equal(displacedBackup.preferences.allergies, 'tree nuts');
-	assert.equal(displacedBackup.preferences.ratings?.['family-chili'], 5);
+	assert.equal(backup.displaced[0]?.state?.preferences.allergies, 'tree nuts');
+	assert.equal(backup.displaced[0]?.state?.preferences.ratings?.['family-chili'], 5);
 
 	// Updating allergies in the new kitchen and reloading before dismissing must not re-apply stale displaced preferences.
 	const updatedPersonal = structuredClone(removedMemberTab.state);
@@ -3071,8 +3073,109 @@ test('displaced prior-household journals replay non-rating preferences once, qua
 
 	reloadedBeforeDismiss.controller.dismissDisplaced();
 	assert.equal(reloadedBeforeDismiss.statuses.at(-1)?.displaced, undefined);
-	assert.equal(reloadedBeforeDismiss.controller.displacedBackup(), null);
+	assert.equal(reloadedBeforeDismiss.controller.exportBackup(), null);
 	assert.equal(storage.getItem(oldJournalKeys[0]!), null);
+});
+
+test('provisional prepare -> failLoad / initialize -> sync preserves pre-existing server preferences without false conflicts and clears displaced quarantine alerts on dismiss', async () => {
+	const oldUser = makeUser('provisional-removed', 'old-house');
+	const newUser = makeUser('provisional-removed', 'new-house');
+	const storage = memoryStorage();
+
+	// User already had confirmed personal preferences on the server before going offline in old-house.
+	const sharedBase = createNewUserState();
+	sharedBase.preferences.allergies = 'shellfish';
+	sharedBase.preferences.diet = 'pescatarian';
+	sharedBase.preferences.maxTime = 30;
+
+	const oldSession = harness({ user: oldUser, storage });
+	oldSession.controller.initialize(oldUser, sharedBase, 'old-v1');
+	const offlineEdit = structuredClone(sharedBase);
+	offlineEdit.preferences.allergies = 'shellfish, tree nuts';
+	offlineEdit.pantry.push({
+		id: 'capers',
+		name: 'Capers',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Condiments'
+	});
+	oldSession.controller.stage(offlineEdit);
+	oldSession.controller.clearContext();
+
+	// Also plant a corrupt journal slot under old-house (#129 quarantine integration).
+	const corruptOldKey = `flavorithm-pending-journal:v1:${encodeURIComponent(oldUser.id)}:${encodeURIComponent(oldUser.householdId)}:corrupt-writer`;
+	storage.setItem(corruptOldKey, '{"corrupt":true');
+
+	// Server preserves user_preferences across removeHouseholdMember / leaveHousehold.
+	let personalServer = createNewUserState();
+	personalServer.preferences.allergies = 'shellfish';
+	personalServer.preferences.diet = 'pescatarian';
+	personalServer.preferences.maxTime = 30;
+	let personalEtag = 'new-v1';
+	const putPayloads: AppState[] = [];
+	const transport = (): KitchenTransport => ({
+		identity: { userId: newUser.id, householdId: newUser.householdId },
+		get: async () => ({
+			state: structuredClone(personalServer),
+			etag: personalEtag,
+			userId: newUser.id,
+			householdId: newUser.householdId
+		}),
+		put: async (state) => {
+			putPayloads.push(requireValidState(state));
+			personalServer = structuredClone(state);
+			personalEtag = `new-v${putPayloads.length + 1}`;
+			return { state: structuredClone(personalServer), etag: personalEtag };
+		}
+	});
+
+	const nextTab = harness({ user: newUser, storage, transport });
+	assert.equal(nextTab.controller.prepare(newUser), true);
+	assert.equal(nextTab.state.preferences.allergies, 'shellfish, tree nuts');
+	assert.equal(nextTab.state.preferences.diet, 'pescatarian');
+	assert.equal(nextTab.state.preferences.maxTime, 30);
+	assert.equal(nextTab.state.pantry.length, 0);
+	assert.equal(nextTab.statuses.at(-1)?.displaced, true);
+	assert.match(nextTab.statuses.at(-1)?.error || '', /quarantined/i);
+
+	// Initial GET /api/state fails transiently (#121 failLoad), then succeeds via initialize + sync.
+	nextTab.controller.failLoad('Could not load your kitchen.');
+	assert.equal(nextTab.statuses.at(-1)?.ready, false);
+	assert.equal(nextTab.statuses.at(-1)?.pending, true);
+	assert.equal(nextTab.statuses.at(-1)?.displaced, true);
+
+	nextTab.controller.initialize(newUser, personalServer, personalEtag);
+	assert.equal(
+		nextTab.statuses.at(-1)?.conflicts.length,
+		0,
+		'must not false-conflict against pre-existing server allergies'
+	);
+	assert.equal(nextTab.statuses.at(-1)?.pending, true);
+	assert.equal(nextTab.statuses.at(-1)?.displaced, true);
+	assert.match(nextTab.statuses.at(-1)?.error || '', /quarantined/i);
+
+	await nextTab.controller.sync();
+	assert.equal(putPayloads.length, 1);
+	assert.equal(putPayloads[0]?.preferences.allergies, 'shellfish, tree nuts');
+	assert.equal(putPayloads[0]?.preferences.diet, 'pescatarian');
+	assert.equal(putPayloads[0]?.preferences.maxTime, 30);
+	assert.equal(putPayloads[0]?.pantry.length, 0);
+	assert.equal(nextTab.statuses.at(-1)?.conflicts.length, 0);
+	assert.equal(nextTab.statuses.at(-1)?.pending, false);
+	assert.equal(nextTab.statuses.at(-1)?.displaced, true);
+
+	const backup = nextTab.controller.exportBackup();
+	assert.ok(backup && 'displaced' in backup);
+	assert.equal(backup.displaced[0]?.quarantined?.length, 1);
+	assert.equal(backup.displaced[0]?.quarantined?.[0]?.slot, 'corrupt-writer');
+
+	// Dismissing retires both valid and quarantined prior-household keys and clears the displaced quarantine alert.
+	nextTab.controller.dismissDisplaced();
+	assert.equal(nextTab.statuses.at(-1)?.displaced, undefined);
+	assert.equal(nextTab.statuses.at(-1)?.error, '');
+	assert.equal(nextTab.controller.exportBackup(), null);
+	const lingeringPriorKeys = [...storage.values.keys()].filter((key) => key.includes('old-house'));
+	assert.deepEqual(lingeringPriorKeys, []);
 });
 
 test('calling sync() during an active save awaits the in-flight PUT and drains mid-flight staged records before resolving', async () => {

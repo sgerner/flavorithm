@@ -538,7 +538,7 @@ export function applyDisplacedPreferenceDeltas(
 		}
 	}
 	if (!touched) return { state: target, changed: false };
-	const sanitized = sanitizeKitchenState(candidate);
+	const sanitized = repairLegacyKitchenState(candidate, target) ?? sanitizeKitchenState(candidate);
 	if (!isKitchenState(sanitized) || equal(sanitized, target)) {
 		return { state: target, changed: false };
 	}
@@ -552,18 +552,39 @@ export function retireDisplacedHouseholdJournals(
 	groups: DisplacedHouseholdJournal[]
 ): void {
 	const encodedUser = encodeURIComponent(user.id);
+	let firstError: unknown = null;
+	let hasError = false;
+	const recordError = (error: unknown) => {
+		if (!hasError) {
+			hasError = true;
+			firstError = error;
+		}
+	};
 	for (const group of groups) {
 		const priorUser: User = { ...user, householdId: group.householdId };
-		clearPendingJournalRecords(storage, priorUser, group.records);
+		try {
+			clearPendingJournalRecords(storage, priorUser, group.records);
+		} catch (error) {
+			recordError(error);
+		}
 		for (const entry of group.quarantined) {
-			if (storage.getItem(entry.key) === entry.raw) {
-				storage.removeItem(entry.key);
+			try {
+				if (storage.getItem(entry.key) === entry.raw) {
+					storage.removeItem(entry.key);
+				}
+			} catch (error) {
+				recordError(error);
 			}
 		}
-		storage.removeItem(
-			`flavorithm-confirmed:v1:${encodedUser}:${encodeURIComponent(group.householdId)}`
-		);
+		try {
+			storage.removeItem(
+				`flavorithm-confirmed:v1:${encodedUser}:${encodeURIComponent(group.householdId)}`
+			);
+		} catch (error) {
+			recordError(error);
+		}
 	}
+	if (hasError) throw firstError;
 }
 
 export function jsonEqual(a: unknown, b: unknown): boolean {
