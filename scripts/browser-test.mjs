@@ -821,6 +821,14 @@ try {
 		`Boolean(document.querySelector('.scan-status'))`,
 		'photo scan status banner active'
 	);
+	for (let i = 0; i < 60; i++) {
+		if (readUpstreamEvents().some((e) => e.kind === 'openai-vision-start')) break;
+		await pause(50);
+	}
+	assert.ok(
+		readUpstreamEvents().some((e) => e.kind === 'openai-vision-start'),
+		'Expected User A vision scan to reach upstream before User B sign-in'
+	);
 
 	// While the scan is actively in flight, open Account sign-in via Basil and sign in as Ben!
 	await clickSelector('button.butler-launcher');
