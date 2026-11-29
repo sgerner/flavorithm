@@ -7,8 +7,10 @@
 	import { backdropMotion, dialogMotion, fadeMotion, revealMotion } from '#lib/motion.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import {
+		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
 		bookmarkLabel,
+		formatNutritionDelta,
 		formatScaledIngredientQuantity,
 		isValidServings,
 		nextRatingStarForKey,
@@ -51,6 +53,10 @@
 		remove,
 		toggleHidden,
 		busy,
+		cancelNutrition,
+		pendingNutrition = null,
+		applyNutrition,
+		discardNutrition,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -66,6 +72,10 @@
 		remove: () => void;
 		toggleHidden: () => void;
 		busy: boolean;
+		cancelNutrition?: () => void;
+		pendingNutrition?: Recipe['nutrition'] | null;
+		applyNutrition?: () => void;
+		discardNutrition?: () => void;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
@@ -330,6 +340,40 @@
 							><option value="recipe">Whole recipe</option></select
 						></label
 					>
+					{#if pendingNutrition && !busy}<section
+							class="nutrition-diff"
+							aria-labelledby="nutrition-diff-heading"
+						>
+							<div class="nutrition-diff-header">
+								<h3 id="nutrition-diff-heading">Review AI nutrition estimate</h3>
+								<p class="nutrition-diff-caption">
+									{nutritionAmountHeading(nutritionMode, activeServings)}: current vs. estimated
+								</p>
+							</div>
+							<ul class="nutrition-diff-list">
+								{#each NUTRITION_COMPARISON_ROWS as row}{@const currentVal = scaleNutritionValue(
+										recipe.nutrition[row.key],
+										nutritionMultiplier
+									)}{@const estimatedVal = scaleNutritionValue(
+										pendingNutrition[row.key],
+										nutritionMultiplier
+									)}
+									<li class="nutrition-diff-row">
+										<b>{row.label}</b>
+										<span class="nutrition-diff-values"
+											>{currentVal}{row.unit} → <strong>{estimatedVal}{row.unit}</strong></span
+										>
+										<span class="nutrition-diff-delta"
+											>{formatNutritionDelta(currentVal, estimatedVal, row.unit)}</span
+										>
+									</li>{/each}
+							</ul>
+							<div class="nutrition-diff-actions">
+								<button type="button" class="primary" onclick={applyNutrition}
+									>Apply estimate</button
+								><button type="button" class="secondary" onclick={discardNutrition}>Discard</button>
+							</div>
+						</section>{/if}
 					<div class="nutrition-label">
 						<h3>Nutrition Facts</h3>
 						<div>{recipe.servings} servings per recipe</div>
@@ -382,9 +426,20 @@
 							analysis.
 						</p>
 					</div>
-					<button class="text-button full" onclick={nutrition} disabled={busy}
-						>Refresh nutrition estimate with AI</button
-					>
+					<div class="nutrition-actions">
+						<button
+							type="button"
+							class="text-button full"
+							onclick={nutrition}
+							disabled={busy}
+							aria-busy={busy}
+							>{busy ? 'Estimating nutrition…' : 'Refresh nutrition estimate with AI'}</button
+						>{#if busy && cancelNutrition}<button
+								type="button"
+								class="secondary"
+								onclick={cancelNutrition}>Cancel</button
+							>{/if}
+					</div>
 				</div>{/if}
 			<div class="rating-box">
 				<div>
@@ -443,5 +498,74 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.nutrition-diff {
+		padding: 14px;
+		margin-bottom: 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.nutrition-diff-header h3 {
+		margin: 0 0 4px;
+		font-size: 16px;
+	}
+	.nutrition-diff-caption {
+		margin: 0 0 10px;
+		font-size: 13px;
+		color: var(--muted);
+	}
+	.nutrition-diff-list {
+		display: grid;
+		gap: 6px;
+		margin: 0 0 14px;
+		padding: 0;
+		list-style: none;
+	}
+	.nutrition-diff-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1.3fr) auto auto;
+		gap: 10px;
+		align-items: baseline;
+		padding: 6px 8px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		font-size: 14px;
+	}
+	.nutrition-diff-values {
+		color: var(--ink);
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.nutrition-diff-delta {
+		color: var(--muted);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+		text-align: right;
+	}
+	.nutrition-diff-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.nutrition-diff-actions button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 1 1 140px;
+		justify-content: center;
+	}
+	.nutrition-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+		margin-top: 8px;
+	}
+	.nutrition-actions button {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.nutrition-actions .full {
+		flex: 1 1 220px;
 	}
 </style>

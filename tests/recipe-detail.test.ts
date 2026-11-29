@@ -1,14 +1,29 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as svelteRuntime from 'svelte';
+import ts from 'typescript';
 import { rankRecipes } from '../src/lib/discovery.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as motionMod from '../src/lib/motion.ts';
 import { mergeKitchenStates } from '../src/lib/offline-sync.ts';
+import * as coverMod from '../src/lib/recipe-cover.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import { MAX_SERVINGS } from '../src/lib/recipe-draft.ts';
+import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import {
 	MAX_RECIPE_SERVINGS,
 	MIN_RECIPE_SERVINGS,
+	NUTRITION_COMPARISON_ROWS,
 	applyRecipeRating,
 	bookmarkLabel,
 	clampServings,
+	formatNutritionDelta,
 	formatScaledIngredientQuantity,
 	isValidServings,
 	nextRatingStarForKey,
@@ -16,6 +31,7 @@ import {
 	nutritionAmountHeading,
 	nutritionMultiplierFor,
 	nutritionServingSizeLabel,
+	parseNutritionEstimate,
 	ratingTabIndex,
 	resolveActiveServings,
 	resolveServingsFallback,
@@ -285,4 +301,146 @@ test('clearing a rating deletes keys across recipe, preferences, discovery, offl
 	assert.equal(target.id in (afterClear.preferences.ratings ?? {}), false);
 	assert.equal(afterClear.recipes[1]?.rating, 3);
 	assert.equal(afterClear.preferences.ratings?.[secondary.id], 3);
+});
+
+test('parseNutritionEstimate validates all eight flat NutritionSchema fields and rejects nested or malformed values', () => {
+	const validFlat = {
+		calories: 480,
+		fat: 16,
+		saturatedFat: 4,
+		sodium: 350,
+		carbs: 58,
+		fiber: 6,
+		sugar: 3,
+		protein: 22
+	};
+	assert.deepEqual(parseNutritionEstimate(validFlat), validFlat);
+	assert.equal(parseNutritionEstimate(undefined), null);
+	assert.equal(parseNutritionEstimate(null), null);
+	assert.equal(parseNutritionEstimate([validFlat]), null);
+	assert.equal(parseNutritionEstimate({ nutrition: validFlat }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, calories: -1 }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, sodium: 1_000_001 }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, protein: Number.NaN }), null);
+	const { fiber: _omitted, ...missingField } = validFlat;
+	assert.equal(parseNutritionEstimate(missingField), null);
+
+	assert.equal(formatNutritionDelta(420, 480, ''), '+60');
+	assert.equal(formatNutritionDelta(380, 350, 'mg'), '-30mg');
+	assert.equal(formatNutritionDelta(3, 3, 'g'), 'No change');
+});
+
+test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages current-vs-estimated diff card with Apply estimate and Discard', () => {
+	const compileServer = (filePath: string, filename: string) => {
+		const source = readFileSync(filePath, 'utf8');
+		const js = compile(source, { filename, generate: 'server' }).js.code;
+		return ts.transpileModule(js, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+	};
+	const noopIcon = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopIcon });
+	const loadServer = (cjsCode: string, modMap: Record<string, unknown>) => {
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			module: { exports },
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR import: ${id}`);
+			},
+			JSON,
+			Object,
+			Array,
+			String,
+			Number,
+			Boolean,
+			Math
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(cjsCode, sandbox);
+		return (sandbox.module as { exports: { default?: any } }).exports.default ?? exports.default;
+	};
+
+	const svelteInternalServer = createRequire(import.meta.url)('svelte/internal/server');
+	const baseMods: Record<string, unknown> = {
+		svelte: svelteRuntime,
+		'svelte/internal/server': svelteInternalServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': motionMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-detail.ts': recipeDetailMod
+	};
+	const ToggleButtonServer = loadServer(
+		compileServer('src/lib/components/ToggleButton.svelte', 'ToggleButton.svelte'),
+		baseMods
+	);
+	const RecipeDetailServer = loadServer(
+		compileServer('src/lib/components/RecipeDetail.svelte', 'RecipeDetail.svelte'),
+		{
+			...baseMods,
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+		}
+	);
+
+	const recipe = sampleRecipe({ nutritionStale: true });
+	const pendingEstimate: Recipe['nutrition'] = {
+		calories: 480,
+		fat: 16,
+		saturatedFat: 4,
+		sodium: 350,
+		carbs: 58,
+		fiber: 6,
+		sugar: 3,
+		protein: 22
+	};
+	const baseProps = {
+		recipe,
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		tab: 'nutrition' as const
+	};
+
+	const busyHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			busy: true,
+			cancelNutrition: () => {},
+			pendingNutrition: pendingEstimate
+		}
+	}).body;
+	assert.match(busyHtml, /Estimating nutrition…/);
+	assert.match(busyHtml, />Cancel<\/button>/);
+	assert.doesNotMatch(busyHtml, /Review AI nutrition estimate/);
+
+	const stagedHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			busy: false,
+			cancelNutrition: () => {},
+			pendingNutrition: pendingEstimate,
+			applyNutrition: () => {},
+			discardNutrition: () => {}
+		}
+	}).body;
+	assert.match(stagedHtml, /Review AI nutrition estimate/);
+	assert.match(stagedHtml, />Apply estimate<\/button>/);
+	assert.match(stagedHtml, />Discard<\/button>/);
+	for (const row of NUTRITION_COMPARISON_ROWS) {
+		assert.ok(stagedHtml.includes(row.label), `expected comparison card to include ${row.label}`);
+	}
+	assert.match(stagedHtml, /\+60/);
+	assert.match(stagedHtml, /-30mg/);
+	assert.match(stagedHtml, /No change/);
+	assert.doesNotMatch(stagedHtml, />Cancel<\/button>/);
 });
