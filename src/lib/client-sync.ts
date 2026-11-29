@@ -1425,7 +1425,7 @@ export function createKitchenSync(options: {
 			writeId: randomId(),
 			...(foldedFrom ? { foldedFrom } : {})
 		};
-		context.viewState = next;
+		context.viewState = clone(validatedNext);
 		let durable = false;
 		let persistenceError = '';
 		try {
@@ -1481,7 +1481,7 @@ export function createKitchenSync(options: {
 		);
 		// Stage is driven by the UI's current state. Keep it as the view even if a different tab has
 		// additional queued deltas that are not reflected in this tab yet.
-		context.viewState = next;
+		context.viewState = clone(validatedNext);
 		context.error = persistenceError || after.error || context.storageAlert;
 		if (aggregate.conflicts.length) context.conflicts = clone(aggregate.conflicts);
 		syncReviewedConflictSeed(aggregate.conflicts);

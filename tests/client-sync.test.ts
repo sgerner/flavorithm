@@ -9,7 +9,12 @@ import {
 import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
 import { validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
-import { jsonEqual, mergeKitchenStates, type KitchenTransport } from '../src/lib/offline-sync.ts';
+import {
+	jsonEqual,
+	mergeKitchenStates,
+	readPendingJournal,
+	type KitchenTransport
+} from '../src/lib/offline-sync.ts';
 
 function requireValidState(state: AppState): AppState {
 	const parsed = validateKitchenState(state);
@@ -3012,11 +3017,16 @@ test('un-normalized cached baselines and remote /api/state payloads normalize on
 	assert.equal(sync.controller.snapshot(), null);
 	assert.equal(putRequests, 0);
 
-	// Edit a single preference and sync: even if transport.put returned un-normalized fields, 1 PUT settles cleanly with 0 follow-up pending entries.
+	// Edit a single preference with un-normalized whitespace and sync: canonical viewState avoids duplicate journal writes and 1 PUT settles cleanly with 0 follow-up pending entries.
 	const singleEdit = structuredClone(sync.state);
 	singleEdit.preferences.maxTime = 25;
+	singleEdit.preferences.theme = '  saffron  ';
 	sync.controller.stage(singleEdit);
+	const firstWriteId = readPendingJournal(storage, user).records[0]?.pending.writeId;
+	assert.ok(firstWriteId);
 	assert.equal(sync.statuses.at(-1)?.pending, true);
+	sync.controller.stage(requireValidState(singleEdit), { echo: true });
+	assert.equal(readPendingJournal(storage, user).records[0]?.pending.writeId, firstWriteId);
 
 	await sync.controller.sync();
 	await Promise.resolve();
