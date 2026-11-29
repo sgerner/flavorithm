@@ -2884,6 +2884,42 @@ test('two offline tabs staging 25 and 70 over server 45 report remote 45 and kee
 	}
 });
 
+test('sequential cross-tab wall-clock stage preserves last-writer conflict order regardless of writerId sort order', () => {
+	for (let iteration = 0; iteration < 25; iteration += 1) {
+		const user = makeUser(`user-monotonic-${iteration}`, `home-monotonic-${iteration}`);
+		const base = createNewUserState();
+		base.preferences.maxTime = 45;
+		const storage = memoryStorage();
+
+		// Force reverse lexicographic writerIds ('z-first' > 'a-second') so any same-millisecond
+		// Date.now() tie without monotonic advancement would wrongly replay 'a-second' before 'z-first'.
+		const tabFirst = harness({ user, storage, writerId: 'z-first' });
+		const tabSecond = harness({ user, storage, writerId: 'a-second' });
+		tabFirst.controller.initialize(user, base, 'etag-1');
+		tabSecond.controller.initialize(user, base, 'etag-1');
+
+		const editFirst = structuredClone(base);
+		editFirst.preferences.maxTime = 25;
+		const editSecond = structuredClone(base);
+		editSecond.preferences.maxTime = 70;
+
+		tabFirst.controller.stage(editFirst);
+		tabSecond.controller.stage(editSecond);
+		tabFirst.controller.clearContext();
+		tabSecond.controller.clearContext();
+
+		const reloaded = harness({ user, storage });
+		assert.equal(reloaded.controller.restore(user), true);
+		assert.deepEqual(reloaded.statuses.at(-1)?.conflicts, [
+			{
+				path: 'kitchen.preferences.maxTime',
+				local: 70,
+				remote: 45
+			}
+		]);
+	}
+});
+
 test('initialize records reviewedEtag on conflicts and blocks stale resolution if the server advances again', async () => {
 	const user = makeUser();
 	const base = createNewUserState();
