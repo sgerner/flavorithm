@@ -1667,3 +1667,535 @@ test('ShoppingView.svelte and runExportShoppingListWorkflow format shopping rows
 	normalizeShoppingItem(milk, { name: milk.name, quantity: 0.5773246, unit: milk.unit });
 	assert.equal(milk.quantity, 0.577325);
 });
+
+test('closeRecipeDetail and closeRecipeEditor isolate state from modal closeDialog branches', () => {
+	const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	assert.match(pageSource, /<RecipeDetail[\s\S]*?\bclose=\{closeRecipeDetail\}/);
+	assert.match(pageSource, /<RecipeEditor[\s\S]*?\bcancel=\{closeRecipeEditor\}/);
+	assert.match(pageSource, /<RecipeEditor[\s\S]*?\bbind:this=\{recipeEditor\}/);
+
+	type IsolationApi = {
+		modal: string;
+		resumeDialog: string;
+		selected: Recipe | null;
+		selectedMealServings: number | undefined;
+		editingRecipe: Recipe | null;
+		editingRecipeMode: 'create' | 'edit';
+		recipeToDelete: Recipe | null;
+		closeRecipeDetail: () => void;
+		closeRecipeEditor: () => void;
+		closeDialog: () => void;
+	};
+
+	const { api, dispose } = mountReactiveScript<IsolationApi>(`
+		import { resolveClosedDialog } from '#lib/voice-capture.ts';
+		import type { Recipe } from '#lib/types.ts';
+
+		let modal = $state('');
+		let resumeDialog = $state('');
+		let selected = $state<Recipe | null>(null);
+		let selectedMealServings = $state<number | undefined>(undefined);
+		let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+		let editingRecipe = $state<Recipe | null>(null);
+		let editingRecipeMode = $state<'create' | 'edit'>('edit');
+		let recipeToDelete = $state<Recipe | null>(null);
+
+		function closeRecipeDetail() {
+			selected = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+
+		function closeRecipeEditor() {
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
+		}
+
+		function closeDialog() {
+			if (modal === 'plan') {
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+			}
+			if (modal === 'deleteRecipe') recipeToDelete = null;
+			if (modal) {
+				const next = resolveClosedDialog(modal, resumeDialog);
+				resumeDialog = next.resumeDialog;
+				modal = next.modal;
+			}
+		}
+
+		(globalThis as any).__exposeHarness({
+			get modal() { return modal; },
+			set modal(v: string) { modal = v; },
+			get resumeDialog() { return resumeDialog; },
+			set resumeDialog(v: string) { resumeDialog = v; },
+			get selected() { return selected; },
+			set selected(v: Recipe | null) { selected = v; },
+			get selectedMealServings() { return selectedMealServings; },
+			set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+			get editingRecipe() { return editingRecipe; },
+			set editingRecipe(v: Recipe | null) { editingRecipe = v; },
+			get editingRecipeMode() { return editingRecipeMode; },
+			set editingRecipeMode(v: 'create' | 'edit') { editingRecipeMode = v; },
+			get recipeToDelete() { return recipeToDelete; },
+			set recipeToDelete(v: Recipe | null) { recipeToDelete = v; },
+			closeRecipeDetail,
+			closeRecipeEditor,
+			closeDialog
+		});
+	`);
+
+	try {
+		const detailRecipe = makeRecipe('detail-1', 'Lemon Orzo');
+		const draftRecipe = makeRecipe('draft-1', 'Draft Focaccia');
+		const deleteTarget = { ...makeRecipe('delete-1', 'Saved Tart'), saved: true };
+
+		// Closing RecipeDetail clears only selected/selectedMealServings even if a modal or editor is open
+		api.selected = detailRecipe;
+		api.selectedMealServings = 6;
+		api.modal = 'plan';
+		api.resumeDialog = 'settings';
+		api.editingRecipe = draftRecipe;
+		api.editingRecipeMode = 'create';
+
+		api.closeRecipeDetail();
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.resumeDialog, 'settings');
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+		assert.equal(api.editingRecipeMode, 'create');
+
+		// Closing RecipeEditor clears only editingRecipe/editingRecipeMode without touching modal or selected
+		api.selected = detailRecipe;
+		api.selectedMealServings = 4;
+		api.closeRecipeEditor();
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.editingRecipeMode, 'edit');
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.selected?.id, detailRecipe.id);
+		assert.equal(api.selectedMealServings, 4);
+
+		// closeDialog on modal === 'plan' clears both modal and selected (matching main)
+		api.resumeDialog = '';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+
+		// closeDialog on non-plan modals (e.g. deleteRecipe) clears modal/recipeToDelete without clearing selected
+		api.selected = detailRecipe;
+		api.selectedMealServings = 5;
+		api.recipeToDelete = deleteTarget;
+		api.modal = 'deleteRecipe';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.recipeToDelete, null);
+		assert.equal(api.selected?.id, detailRecipe.id);
+		assert.equal(api.selectedMealServings, 5);
+	} finally {
+		dispose();
+	}
+});
+
+test('handleWindowKeydown dismisses one Escape layer at a time in strict precedence order', async () => {
+	type EscapeHarnessApi = {
+		kitchen: AppState;
+		page: string;
+		modal: string;
+		resumeDialog: string;
+		selected: Recipe | null;
+		selectedMealServings: number | undefined;
+		editingRecipe: Recipe | null;
+		editingRecipeMode: 'create' | 'edit';
+		butlerOpen: boolean;
+		mobileNav: boolean;
+		pantryDraft: PantryDraft | null;
+		readonly editingShoppingId: string;
+		readonly voiceTarget: 'pantry' | 'import' | 'shopping' | '';
+		readonly voiceBusy: boolean;
+		setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => void;
+		setButlerChat: (value: { close: () => void | Promise<void> } | undefined) => void;
+		setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
+		setVoiceStateForTest: (next: {
+			target?: 'pantry' | 'import' | 'shopping' | '';
+			starting?: boolean;
+			retained?: boolean;
+		}) => void;
+		startEditingShoppingItem: (item: ShoppingItem) => Promise<void>;
+		scheduleVoiceIdleFocus: (
+			endedTarget: 'pantry' | 'import' | 'shopping' | '',
+			restoreEl: HTMLElement | null
+		) => void;
+		handleWindowKeydown: (event: KeyboardEvent) => void;
+	};
+
+	const { api, dispose } = mountReactiveScript<EscapeHarnessApi>(`
+		import { tick } from 'svelte';
+		import { resolveClosedDialog } from '#lib/voice-capture.ts';
+		import {
+			resolveVoiceIdleFocusElement,
+			runEscapeKeydownWorkflow
+		} from '#lib/client-workflows.ts';
+		import { createInitialState } from '#lib/data.ts';
+		import {
+			revertShoppingItem,
+			snapshotShoppingItem,
+			type PantryDraft,
+			type ShoppingItemSnapshot
+		} from '#lib/kitchen-workflows.ts';
+		import type { AppState, Recipe, ShoppingItem } from '#lib/types.ts';
+
+		let kitchen = $state<AppState>(createInitialState());
+		let page = $state('discover');
+		let modal = $state('');
+		let resumeDialog = $state('');
+		let selected = $state<Recipe | null>(null);
+		let selectedMealServings = $state<number | undefined>(undefined);
+		let editingRecipe = $state<Recipe | null>(null);
+		let editingRecipeMode = $state<'create' | 'edit'>('edit');
+		let recipeEditor = $state<{ requestCancel: () => void | Promise<void> } | undefined>(undefined);
+		let butlerOpen = $state(false);
+		let butlerChat = $state<{ close: () => void | Promise<void> } | undefined>(undefined);
+		let mobileNav = $state(false);
+		let pantryDraft = $state<PantryDraft | null>(null);
+		let editingShoppingId = $state('');
+		let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
+		let voiceTarget = $state<'pantry' | 'import' | 'shopping' | ''>('');
+		let voiceStarting = $state(false);
+		let voiceRetained = $state(false);
+		let voiceBusy = $derived(voiceStarting);
+		let pantryVoiceButton = $state<HTMLButtonElement | undefined>(undefined);
+		let toast = $state('');
+
+		function closeRecipeDetail() {
+			selected = null;
+			selectedMealServings = undefined;
+		}
+
+		function closeRecipeEditor() {
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
+		}
+
+		function closeDialog() {
+			if (modal === 'plan') closeRecipeDetail();
+			if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
+				clearVoiceSession();
+			}
+			if (modal) {
+				const next = resolveClosedDialog(modal, resumeDialog);
+				resumeDialog = next.resumeDialog;
+				modal = next.modal;
+			}
+		}
+
+		function clearVoiceSession() {
+			voiceTarget = '';
+			voiceStarting = false;
+			voiceRetained = false;
+		}
+
+		async function startEditingShoppingItem(item: ShoppingItem) {
+			editingShoppingId = item.id;
+			editingShoppingSnapshot = snapshotShoppingItem(item);
+			await tick();
+		}
+
+		function cancelEditingShoppingItem() {
+			const id = editingShoppingId;
+			if (!id) return;
+			const active = kitchen.shopping.find((entry) => entry.id === id);
+			if (active && editingShoppingSnapshot) revertShoppingItem(active, editingShoppingSnapshot);
+			editingShoppingId = '';
+			editingShoppingSnapshot = null;
+		}
+
+		function scheduleVoiceIdleFocus(
+			endedTarget: 'pantry' | 'import' | 'shopping' | '',
+			restoreEl: HTMLElement | null
+		) {
+			void tick().then(() => {
+				resolveVoiceIdleFocusElement({
+					endedTarget,
+					restoreEl,
+					modal,
+					page,
+					pantryVoiceButton,
+					shoppingVoiceButton: null
+				})?.focus();
+			});
+		}
+
+		function handleWindowKeydown(e: KeyboardEvent) {
+			runEscapeKeydownWorkflow({
+				key: e.key,
+				defaultPrevented: e.defaultPrevented,
+				preventDefault: () => e.preventDefault?.(),
+				target: e.target,
+				hasToast: Boolean(toast),
+				isFocusInToast: () => false,
+				dismissToast: () => {
+					toast = '';
+				},
+				modal,
+				hasSelected: Boolean(selected),
+				hasEditingRecipe: Boolean(editingRecipe),
+				butlerOpen,
+				mobileNav,
+				voiceTarget,
+				voiceBusy,
+				hasPantryDraft: Boolean(pantryDraft),
+				page,
+				hasEditingShopping: Boolean(editingShoppingId),
+				clearVoiceSession,
+				cancelPantryEdit: () => {
+					pantryDraft = null;
+				},
+				closeMobileNav: () => {
+					mobileNav = false;
+				},
+				closeDialog,
+				closeEditingRecipe: () => {
+					if (recipeEditor) void recipeEditor.requestCancel();
+					else closeRecipeEditor();
+				},
+				closeSelectedRecipe: closeRecipeDetail,
+				closeButler: () => {
+					if (butlerChat?.close) void butlerChat.close();
+					else butlerOpen = false;
+				},
+				cancelEditingShoppingItem
+			});
+		}
+
+		(globalThis as any).__exposeHarness({
+			get kitchen() { return kitchen; },
+			set kitchen(v: AppState) { kitchen = v; },
+			get page() { return page; },
+			set page(v: string) { page = v; },
+			get modal() { return modal; },
+			set modal(v: string) { modal = v; },
+			get resumeDialog() { return resumeDialog; },
+			set resumeDialog(v: string) { resumeDialog = v; },
+			get selected() { return selected; },
+			set selected(v: Recipe | null) { selected = v; },
+			get selectedMealServings() { return selectedMealServings; },
+			set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+			get editingRecipe() { return editingRecipe; },
+			set editingRecipe(v: Recipe | null) { editingRecipe = v; },
+			get editingRecipeMode() { return editingRecipeMode; },
+			set editingRecipeMode(v: 'create' | 'edit') { editingRecipeMode = v; },
+			get butlerOpen() { return butlerOpen; },
+			set butlerOpen(v: boolean) { butlerOpen = v; },
+			get mobileNav() { return mobileNav; },
+			set mobileNav(v: boolean) { mobileNav = v; },
+			get pantryDraft() { return pantryDraft; },
+			set pantryDraft(v: PantryDraft | null) { pantryDraft = v; },
+			get editingShoppingId() { return editingShoppingId; },
+			get voiceTarget() { return voiceTarget; },
+			get voiceBusy() { return voiceBusy; },
+			setRecipeEditor: (v) => { recipeEditor = v; },
+			setButlerChat: (v) => { butlerChat = v; },
+			setPantryVoiceButton: (el) => { pantryVoiceButton = el; },
+			setVoiceStateForTest: (next) => {
+				if (next.target !== undefined) voiceTarget = next.target;
+				if (next.starting !== undefined) voiceStarting = next.starting;
+				if (next.retained !== undefined) voiceRetained = next.retained;
+			},
+			startEditingShoppingItem,
+			scheduleVoiceIdleFocus,
+			handleWindowKeydown
+		});
+	`);
+
+	try {
+		const detailRecipe = makeRecipe('esc-detail', 'Herbed Polenta');
+		const draftRecipe = makeRecipe('esc-draft', 'Draft Gnocchi');
+		const lot = api.kitchen.pantry[0];
+		assert.ok(lot);
+
+		let butlerCloseCalls = 0;
+		api.setButlerChat({
+			close: () => {
+				butlerCloseCalls += 1;
+				api.butlerOpen = false;
+			}
+		});
+
+		api.editingRecipe = draftRecipe;
+		api.editingRecipeMode = 'create';
+		api.modal = 'auth';
+		api.resumeDialog = 'settings';
+		api.selected = detailRecipe;
+		api.selectedMealServings = 3;
+		api.butlerOpen = true;
+		api.mobileNav = true;
+		api.pantryDraft = {
+			id: lot.id,
+			quantity: String(lot.quantity),
+			unit: lot.unit,
+			category: lot.category ?? 'Pantry',
+			expires: lot.expires ?? ''
+		};
+
+		const makeKeyEvent = (key: string, prePrevented = false) => {
+			let prevented = prePrevented;
+			return {
+				key,
+				get defaultPrevented() {
+					return prevented;
+				},
+				preventDefault() {
+					prevented = true;
+				}
+			} as unknown as KeyboardEvent;
+		};
+
+		// Already-handled Escape (e.g. open SearchPicker or inner dialog stop/preventDefault) is ignored
+		api.handleWindowKeydown(makeKeyEvent('Escape', true));
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+		assert.equal(api.modal, 'auth');
+
+		// Non-Escape key is ignored
+		api.handleWindowKeydown(makeKeyEvent('Enter'));
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+
+		// 1. Steps topmost modal from auth back to resumeDialog ('settings') without touching underlying editingRecipe
+		const esc1 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc1);
+		assert.equal(esc1.defaultPrevented, true);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+		assert.equal(api.selected?.id, detailRecipe.id);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.mobileNav, true);
+		assert.ok(api.pantryDraft);
+
+		// 2. Dismisses modal ('settings' -> '') while keeping editingRecipe intact
+		const esc2 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc2);
+		assert.equal(esc2.defaultPrevented, true);
+		assert.equal(api.modal, '');
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+		assert.equal(api.selected?.id, detailRecipe.id);
+
+		// 3. Dismisses editingRecipe next
+		const esc3 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc3);
+		assert.equal(esc3.defaultPrevented, true);
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.editingRecipeMode, 'edit');
+		assert.equal(api.selected?.id, detailRecipe.id);
+		assert.equal(api.butlerOpen, true);
+
+		// 4. Dismisses selected RecipeDetail
+		const esc4 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc4);
+		assert.equal(esc4.defaultPrevented, true);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.mobileNav, true);
+
+		// 5. Closes ButlerChat
+		const esc5 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc5);
+		assert.equal(esc5.defaultPrevented, true);
+		assert.equal(butlerCloseCalls, 1);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+		assert.ok(api.pantryDraft);
+
+		api.page = 'shopping';
+		if (api.kitchen.shopping.length === 0) {
+			api.kitchen.shopping = [
+				{ id: 'shop-1', name: 'Lemons', quantity: 3, unit: 'pieces', checked: false }
+			];
+		}
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.kitchen.shopping[0]!.name = 'Edited lemons';
+		assert.equal(api.editingShoppingId, api.kitchen.shopping[0]!.id);
+
+		// 6. Closes mobileNav drawer before inline voice or row edits
+		const esc6 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc6);
+		assert.equal(esc6.defaultPrevented, true);
+		assert.equal(api.mobileNav, false);
+		assert.equal(api.editingShoppingId, api.kitchen.shopping[0]!.id);
+		assert.ok(api.pantryDraft);
+
+		// 6b. Cancels active inline shopping voice session before cancelling shopping row edit
+		api.setVoiceStateForTest({ target: 'shopping', starting: true });
+		assert.equal(api.voiceBusy, true);
+		const escVoice = makeKeyEvent('Escape');
+		api.handleWindowKeydown(escVoice);
+		assert.equal(escVoice.defaultPrevented, true);
+		assert.equal(api.voiceTarget, '');
+		assert.equal(api.voiceBusy, false);
+		assert.equal(api.editingShoppingId, api.kitchen.shopping[0]!.id);
+		assert.ok(api.pantryDraft);
+
+		// 7. Cancels active shopping row edit when on the shopping page
+		const esc7 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc7);
+		assert.equal(esc7.defaultPrevented, true);
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.kitchen.shopping[0]!.name, 'Lemons');
+		assert.ok(api.pantryDraft);
+
+		// 8. Cancels inline pantryDraft edit last
+		const esc8 = makeKeyEvent('Escape');
+		api.handleWindowKeydown(esc8);
+		assert.equal(esc8.defaultPrevented, true);
+		assert.equal(api.pantryDraft, null);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// Also delegates editingRecipe window Escape to RecipeEditor.requestCancel when mounted
+		let requestCancelCalls = 0;
+		api.editingRecipe = draftRecipe;
+		api.setRecipeEditor({
+			requestCancel: () => {
+				requestCancelCalls += 1;
+			}
+		});
+		const escGuard = makeKeyEvent('Escape');
+		api.handleWindowKeydown(escGuard);
+		assert.equal(escGuard.defaultPrevented, true);
+		assert.equal(requestCancelCalls, 1);
+		assert.equal(api.editingRecipe?.id, draftRecipe.id);
+		api.editingRecipe = null;
+
+		// scheduleVoiceIdleFocus skips inert/disconnected background triggers when dictation opened modal='pantry'
+		api.modal = 'pantry';
+		let inertFocusCalls = 0;
+		let modalVoiceFocusCalls = 0;
+		const inertDiscoverTrigger = {
+			isConnected: true,
+			disabled: false,
+			closest: (selector: string) => (selector.includes('[inert]') ? ({} as Element) : null),
+			focus: () => {
+				inertFocusCalls += 1;
+			}
+		} as unknown as HTMLElement;
+		const modalVoiceBtn = {
+			isConnected: true,
+			disabled: false,
+			closest: () => null,
+			focus: () => {
+				modalVoiceFocusCalls += 1;
+			}
+		} as unknown as HTMLButtonElement;
+		api.setPantryVoiceButton(modalVoiceBtn);
+		api.scheduleVoiceIdleFocus('pantry', inertDiscoverTrigger);
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(inertFocusCalls, 0);
+		assert.equal(modalVoiceFocusCalls, 1);
+	} finally {
+		dispose();
+	}
+});

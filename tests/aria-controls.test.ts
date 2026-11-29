@@ -357,7 +357,74 @@ test('extracted shell, filter toolbar, settings modal, and pantry components ren
 		for (const btn of [sidebarDarkBtn, topbarDarkBtn, settingsDarkBtn]) {
 			assert.equal(btn.attrs.get('aria-pressed'), String(dark));
 		}
+
+		const mobileMenuBtn = queryAll(
+			combinedDoc,
+			(el) => el.tag === 'button' && hasClass(el, 'mobile-menu')
+		)[0];
+		assert.ok(mobileMenuBtn, 'expected .mobile-menu button in KitchenTopbar');
+		assert.equal(mobileMenuBtn.attrs.get('type'), 'button');
+		assert.equal(mobileMenuBtn.attrs.get('aria-expanded'), 'false');
+		assert.equal(mobileMenuBtn.attrs.get('aria-controls'), 'kitchen-sidebar');
+		const sidebarEl = settingsIds.get('kitchen-sidebar');
+		assert.ok(sidebarEl, 'expected #kitchen-sidebar target from KitchenSidebar MobileDrawer');
+		assert.equal(sidebarEl.tag, 'aside');
 	}
+
+	const mobileHiddenDoc = parseHtml(
+		`${
+			renderComponent('#lib/components/KitchenSidebar.svelte', {
+				nav: navItems,
+				page: 'discover',
+				mobileNav: false,
+				mobileViewport: true,
+				mobileDrawerOpen: false
+			}).html
+		}${
+			renderComponent('#lib/components/KitchenTopbar.svelte', {
+				pageName: 'Discover',
+				mobileNav: false
+			}).html
+		}`
+	);
+	const mobileHiddenIds = assertUniqueIds(mobileHiddenDoc, 'mobile drawer closed');
+	const closedMenuBtn = queryAll(
+		mobileHiddenDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'mobile-menu')
+	)[0]!;
+	assert.equal(closedMenuBtn.attrs.get('aria-expanded'), 'false');
+	const hiddenAside = mobileHiddenIds.get('kitchen-sidebar')!;
+	assert.equal(hiddenAside.attrs.has('inert'), true);
+	assert.equal(hiddenAside.attrs.has('role'), false);
+	assert.equal(hiddenAside.attrs.has('aria-modal'), false);
+
+	const mobileOpenDoc = parseHtml(
+		`${
+			renderComponent('#lib/components/KitchenSidebar.svelte', {
+				nav: navItems,
+				page: 'discover',
+				mobileNav: true,
+				mobileViewport: true,
+				mobileDrawerOpen: true
+			}).html
+		}${
+			renderComponent('#lib/components/KitchenTopbar.svelte', {
+				pageName: 'Discover',
+				mobileNav: true
+			}).html
+		}`
+	);
+	const mobileOpenIds = assertUniqueIds(mobileOpenDoc, 'mobile drawer open');
+	const openMenuBtn = queryAll(
+		mobileOpenDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'mobile-menu')
+	)[0]!;
+	assert.equal(openMenuBtn.attrs.get('aria-expanded'), 'true');
+	const openAside = mobileOpenIds.get('kitchen-sidebar')!;
+	assert.equal(openAside.attrs.has('inert'), false);
+	assert.equal(openAside.attrs.get('role'), 'dialog');
+	assert.equal(openAside.attrs.get('aria-modal'), 'true');
+	assert.equal(openAside.attrs.get('aria-label'), 'Kitchen navigation');
 
 	// 2. PantryView (read-only & inline editing) + ScanPhotoInput + ScanStatusBanner
 	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);

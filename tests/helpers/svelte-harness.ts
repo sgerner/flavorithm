@@ -666,10 +666,14 @@ export function createHarnessSandbox(options: HarnessOptions = {}): HarnessSandb
 		}
 		const override = normalizedOverrides.get(absPath);
 		if (override) {
-			record.exports = {
+			const nextExports: Record<string, unknown> = {
 				...record.exports,
 				...override
 			};
+			if (record.exports && record.exports.__esModule && !('__esModule' in nextExports)) {
+				Object.defineProperty(nextExports, '__esModule', { value: true });
+			}
+			record.exports = nextExports;
 		}
 		return record.exports;
 	}

@@ -3,13 +3,18 @@
 	import { flip } from 'svelte/animate';
 	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
-	import type { ShoppingItemDraft } from '#lib/kitchen-workflows.ts';
+	import {
+		countRemainingShoppingItems,
+		filterShoppingItems,
+		type ShoppingFilter,
+		type ShoppingItemDraft
+	} from '#lib/kitchen-workflows.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import type { ShoppingItem } from '#lib/types.ts';
 
 	interface Props {
 		shopping?: ShoppingItem[];
-		shoppingFilter?: 'all' | 'unpurchased';
+		shoppingFilter?: ShoppingFilter;
 		shoppingText?: string;
 		shoppingVoiceInput?: boolean;
 		editingShoppingId?: string;
@@ -32,7 +37,7 @@
 
 	let {
 		shopping = $bindable<ShoppingItem[]>([]),
-		shoppingFilter = $bindable<'all' | 'unpurchased'>('all'),
+		shoppingFilter = $bindable<ShoppingFilter>('all'),
 		shoppingText = $bindable(''),
 		shoppingVoiceInput = $bindable(false),
 		editingShoppingId = $bindable(''),
@@ -53,10 +58,9 @@
 		onBrowseRecipes = () => {}
 	}: Props = $props();
 
-	let checkedCount = $derived(shopping.filter((item) => item.checked).length);
-	let visibleShopping = $derived(
-		shoppingFilter === 'unpurchased' ? shopping.filter((item) => !item.checked) : shopping
-	);
+	let remainingShoppingCount = $derived(countRemainingShoppingItems(shopping));
+	let checkedCount = $derived(shopping.length - remainingShoppingCount);
+	let visibleShopping = $derived(filterShoppingItems(shopping, shoppingFilter));
 
 	function shoppingSourceLabel(sourceKey?: string) {
 		if (sourceKey?.startsWith('recipe:')) return 'Recipe';
@@ -73,43 +77,46 @@
 			until that source is refreshed.
 		</p>
 	</div>
-	<button class="secondary" disabled={!shopping.length} onclick={onExportList}
+	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}
 		><Share2 size={17} /> Share list</button
 	>
 </section>
 <div class="shopping-layout">
 	<div>
-		<div class="section-line">
-			<h2>Items to buy</h2>
-			<span class="muted">{checkedCount} of {shopping.length} purchased</span>
-		</div>
-		<div
-			class="shopping-progress"
-			role="progressbar"
-			aria-label="Shopping progress"
-			aria-valuemin={0}
-			aria-valuemax={shopping.length}
-			aria-valuenow={checkedCount}
-		>
-			<span style={`width:${shopping.length ? (checkedCount / shopping.length) * 100 : 0}%`}></span>
-		</div>
-		<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-			{#each [{ id: 'all' as const, label: 'Show all', count: shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
-					type="button"
-					class:active={shoppingFilter === option.id}
-					aria-pressed={shoppingFilter === option.id}
-					onclick={() => {
-						if (option.id === 'unpurchased' && editingShoppingId) {
-							const active = shopping.find((entry) => entry.id === editingShoppingId);
-							if (active?.checked) {
-								onApplyShoppingEdit(active);
-								onClearEditingShoppingState();
+		{#if shopping.length}
+			<div class="section-line">
+				<h2>Items to buy</h2>
+				<span class="muted">{checkedCount} of {shopping.length} purchased</span>
+			</div>
+			<div
+				class="shopping-progress"
+				role="progressbar"
+				aria-label="Shopping progress"
+				aria-valuemin={0}
+				aria-valuemax={shopping.length}
+				aria-valuenow={checkedCount}
+			>
+				<span style={`width:${shopping.length ? (checkedCount / shopping.length) * 100 : 0}%`}
+				></span>
+			</div>
+			<div class="shopping-filters" role="group" aria-label="Filter shopping list">
+				{#each [{ id: 'all' as const, label: 'Show all', count: shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: remainingShoppingCount }] as option}<button
+						type="button"
+						class:active={shoppingFilter === option.id}
+						aria-pressed={shoppingFilter === option.id}
+						onclick={() => {
+							if (option.id === 'unpurchased' && editingShoppingId) {
+								const active = shopping.find((entry) => entry.id === editingShoppingId);
+								if (active?.checked) {
+									onApplyShoppingEdit(active);
+									onClearEditingShoppingState();
+								}
 							}
-						}
-						shoppingFilter = option.id;
-					}}>{option.label}<span class="filter-count">{option.count}</span></button
-				>{/each}
-		</div>
+							shoppingFilter = option.id;
+						}}>{option.label}<span class="filter-count">{option.count}</span></button
+					>{/each}
+			</div>
+		{/if}
 		{#if showVoiceSession && voiceSession}{@render voiceSession()}{/if}
 		<form
 			class="inline-add"
@@ -228,7 +235,7 @@
 				>
 			</div>{/each}{#if !shopping.length}<div class="empty-state">
 				<ShoppingBasket size={40} />
-				<h3>Your shopping list is empty</h3>
+				<h2>Your shopping list is empty</h2>
 				<p>Add a recipe or shop your meal plan to make a list.</p>
 				<button class="secondary" onclick={onBrowseRecipes}
 					>Browse recipes <ArrowRight size={16} /></button
@@ -242,7 +249,7 @@
 					>Put purchased items in my pantry <ArrowRight size={16} /></button
 				>
 			</div>{/if}
-		{#if !shopping.length || visibleShopping.length}<button
+		{#if visibleShopping.length}<button
 				class="text-button shopping-transfer"
 				onclick={onMovePurchasedToPantry}
 				>Put purchased items in my pantry <ArrowRight size={16} /></button

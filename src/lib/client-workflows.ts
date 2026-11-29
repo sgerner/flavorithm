@@ -3,7 +3,7 @@ import {
 	type ConnectionModel,
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
-import { createNewUserState } from '#lib/data.ts';
+import { createNewUserState, defaultPreferences } from '#lib/data.ts';
 import {
 	validateLeftoverServings,
 	validateMealDate,
@@ -70,6 +70,84 @@ export function reconcileChatGPTPreferences(
 			personalAccounts[0]?.id;
 	} else if (!personalAccounts.length && preferences.chatgptAccountId) {
 		preferences.chatgptAccountId = undefined;
+	}
+}
+
+const fallbackNotifiedUsers = new Set<string>();
+
+/** True when a user has saved non-default personal AI settings beyond starter defaults or sanitized host state. */
+export function hasSavedPersonalAIConfig(
+	preferences: Pick<Preferences, 'provider' | 'model' | 'chatgptAccountId' | 'reasoning'>,
+	chatGPT?: ChatGPTConnectionSummary
+): boolean {
+	if (preferences.chatgptAccountId && preferences.chatgptAccountId !== HOST_CONNECTION_ID) {
+		return true;
+	}
+	if (
+		preferences.provider === 'chatgpt' &&
+		chatGPT?.accounts.some((account) => account.id !== HOST_CONNECTION_ID && account.connected)
+	) {
+		return true;
+	}
+	if (
+		preferences.provider !== defaultPreferences.provider &&
+		!(preferences.provider === 'chatgpt' && !preferences.model)
+	) {
+		return true;
+	}
+	if (preferences.model && preferences.model !== defaultPreferences.model) {
+		return true;
+	}
+	return Boolean(
+		preferences.reasoning &&
+		(preferences.reasoning.effort !== undefined ||
+			preferences.reasoning.enabled !== undefined ||
+			preferences.reasoning.budgetTokens !== undefined)
+	);
+}
+
+/** True when Host AI is active and an existing user with saved personal AI settings has no explicit usePersonalAI choice yet. */
+export function shouldNotifyHostAIDefault(
+	preferences: Pick<
+		Preferences,
+		'provider' | 'model' | 'chatgptAccountId' | 'reasoning' | 'usePersonalAI'
+	>,
+	chatGPT: ChatGPTConnectionSummary
+): boolean {
+	return (
+		Boolean(chatGPT.host) &&
+		preferences.usePersonalAI === undefined &&
+		hasSavedPersonalAIConfig(preferences, chatGPT)
+	);
+}
+
+/** Record and return true once per user when Host AI becomes the default over a saved personal AI configuration. */
+export function consumeHostAIDefaultNotice(options: {
+	userId: string;
+	storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
+	preferences: Pick<
+		Preferences,
+		'provider' | 'model' | 'chatgptAccountId' | 'reasoning' | 'usePersonalAI'
+	>;
+	chatGPT: ChatGPTConnectionSummary;
+}): boolean {
+	if (!options.userId || !shouldNotifyHostAIDefault(options.preferences, options.chatGPT)) {
+		return false;
+	}
+	const key = `flavorithm-host-ai-notice:${options.userId}:v1`;
+	if (!options.storage) {
+		if (fallbackNotifiedUsers.has(options.userId)) return false;
+		fallbackNotifiedUsers.add(options.userId);
+		return true;
+	}
+	try {
+		if (options.storage.getItem(key) === '1') return false;
+		options.storage.setItem(key, '1');
+		return true;
+	} catch {
+		if (fallbackNotifiedUsers.has(options.userId)) return false;
+		fallbackNotifiedUsers.add(options.userId);
+		return true;
 	}
 }
 
@@ -412,6 +490,7 @@ export function runRemoveShoppingItemWorkflow(options: {
 	setShopping: (shopping: ShoppingItem[]) => void;
 	getEditingShoppingId: () => string;
 	clearEditingShoppingState: () => void;
+	pruneEditingShoppingState?: () => void;
 	notify: (message: string, undo?: () => void) => void;
 }): void {
 	if (options.getEditingShoppingId() === options.item.id) {
@@ -420,9 +499,13 @@ export function runRemoveShoppingItemWorkflow(options: {
 	const removed = structuredClone(options.item);
 	const nextShopping = deleteShoppingItem(options.getKitchen(), removed.id);
 	options.setShopping(nextShopping);
-	const activeEditId = options.getEditingShoppingId();
-	if (activeEditId && !options.getKitchen().shopping.some((entry) => entry.id === activeEditId)) {
-		options.clearEditingShoppingState();
+	if (options.pruneEditingShoppingState) {
+		options.pruneEditingShoppingState();
+	} else {
+		const activeEditId = options.getEditingShoppingId();
+		if (activeEditId && !options.getKitchen().shopping.some((entry) => entry.id === activeEditId)) {
+			options.clearEditingShoppingState();
+		}
 	}
 	options.notify(`${options.item.name} removed.`, () => {
 		if (options.getEditingShoppingId() === removed.id) {
@@ -430,12 +513,16 @@ export function runRemoveShoppingItemWorkflow(options: {
 		}
 		const restored = restoreShoppingItem(options.getKitchen(), removed);
 		options.setShopping(restored);
-		const currentEditId = options.getEditingShoppingId();
-		if (
-			currentEditId &&
-			!options.getKitchen().shopping.some((entry) => entry.id === currentEditId)
-		) {
-			options.clearEditingShoppingState();
+		if (options.pruneEditingShoppingState) {
+			options.pruneEditingShoppingState();
+		} else {
+			const currentEditId = options.getEditingShoppingId();
+			if (
+				currentEditId &&
+				!options.getKitchen().shopping.some((entry) => entry.id === currentEditId)
+			) {
+				options.clearEditingShoppingState();
+			}
 		}
 	});
 }
@@ -524,6 +611,42 @@ export function isFocusManagedByVoiceUi(options: {
 		active === options.shoppingMicButton ||
 		Boolean(options.voiceSessionEl?.contains(active as Node))
 	);
+}
+
+export function isInteractiveFocusElement(el: HTMLElement | null | undefined): el is HTMLElement {
+	return Boolean(
+		el &&
+		el.isConnected &&
+		!(el as HTMLButtonElement).disabled &&
+		!el.closest?.('[inert], [hidden]')
+	);
+}
+
+export function resolveVoiceIdleFocusElement(options: {
+	endedTarget: VoiceTarget | '';
+	restoreEl: HTMLElement | null;
+	pantryVoiceButton?: HTMLElement | null;
+	doc?: Pick<Document, 'activeElement' | 'querySelector'> | null;
+}): HTMLElement | null {
+	if (!options.endedTarget) return null;
+	if (isInteractiveFocusElement(options.restoreEl)) {
+		return options.restoreEl;
+	}
+	if (options.endedTarget === 'pantry' && isInteractiveFocusElement(options.pantryVoiceButton)) {
+		return options.pantryVoiceButton;
+	}
+	const doc =
+		options.doc === undefined ? (typeof document !== 'undefined' ? document : null) : options.doc;
+	if (doc) {
+		const activeDialog = doc.querySelector<HTMLElement>('[aria-modal="true"]');
+		if (activeDialog && !activeDialog.contains(doc.activeElement)) {
+			const dialogControl = activeDialog.querySelector<HTMLElement>(
+				'button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"])'
+			);
+			return isInteractiveFocusElement(dialogControl) ? dialogControl : activeDialog;
+		}
+	}
+	return null;
 }
 
 export function runClearVoiceSessionWorkflow<
@@ -1094,13 +1217,16 @@ export function runEscapeKeydownWorkflow(options: {
 	hasEditingRecipe: boolean;
 	butlerOpen: boolean;
 	mobileNav: boolean;
+	voiceTarget?: VoiceTarget | '';
+	voiceBusy?: boolean;
 	hasPantryDraft: boolean;
 	page: string;
 	hasEditingShopping: boolean;
+	clearVoiceSession?: () => void;
 	cancelPantryEdit: () => void | Promise<void>;
 	closeMobileNav: () => void;
 	closeDialog: () => void;
-	closeEditingRecipe: () => void;
+	closeEditingRecipe: () => void | Promise<void>;
 	closeSelectedRecipe: () => void;
 	closeButler?: () => void | Promise<void>;
 	cancelEditingShoppingItem: () => void | Promise<void>;
@@ -1111,38 +1237,36 @@ export function runEscapeKeydownWorkflow(options: {
 		options.dismissToast?.(true);
 		return;
 	}
-	const overlayOpen = Boolean(
-		options.modal ||
-		options.hasSelected ||
-		options.hasEditingRecipe ||
-		options.butlerOpen ||
-		options.mobileNav
-	);
-	if (!overlayOpen) {
-		if (options.hasPantryDraft) {
-			options.preventDefault?.();
-			void options.cancelPantryEdit();
-			return;
-		}
-		if (options.page === 'shopping' && options.hasEditingShopping) {
-			options.preventDefault?.();
-			void options.cancelEditingShoppingItem();
-			return;
-		}
-		if (options.hasToast) {
-			options.preventDefault?.();
-			options.dismissToast?.(false, true);
-		}
-		return;
-	}
-	options.closeMobileNav();
 	if (options.modal) {
+		options.preventDefault?.();
 		options.closeDialog();
 	} else if (options.hasEditingRecipe) {
-		options.closeEditingRecipe();
+		options.preventDefault?.();
+		void options.closeEditingRecipe();
 	} else if (options.hasSelected) {
+		options.preventDefault?.();
 		options.closeSelectedRecipe();
 	} else if (options.butlerOpen) {
+		options.preventDefault?.();
 		void options.closeButler?.();
+	} else if (options.mobileNav) {
+		options.preventDefault?.();
+		options.closeMobileNav();
+	} else if (
+		options.page === 'shopping' &&
+		options.voiceTarget === 'shopping' &&
+		options.voiceBusy
+	) {
+		options.preventDefault?.();
+		options.clearVoiceSession?.();
+	} else if (options.page === 'shopping' && options.hasEditingShopping) {
+		options.preventDefault?.();
+		void options.cancelEditingShoppingItem();
+	} else if (options.hasPantryDraft) {
+		options.preventDefault?.();
+		void options.cancelPantryEdit();
+	} else if (options.hasToast) {
+		options.preventDefault?.();
+		options.dismissToast?.(false, true);
 	}
 }

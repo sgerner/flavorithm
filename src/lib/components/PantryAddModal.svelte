@@ -12,6 +12,7 @@
 		voiceBusy?: boolean;
 		stagedScanFile?: File | null;
 		formEl?: HTMLFormElement | undefined;
+		voiceButton?: HTMLButtonElement | undefined;
 		onsubmit?: (event: SubmitEvent) => void;
 		oncancelscan?: () => void;
 		onscanstaged?: (file: File) => void;
@@ -27,6 +28,7 @@
 		voiceBusy = false,
 		stagedScanFile = $bindable<File | null>(null),
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
+		voiceButton = $bindable<HTMLButtonElement | undefined>(undefined),
 		onsubmit = (event: SubmitEvent) => event.preventDefault(),
 		oncancelscan = () => {},
 		onscanstaged = () => {},
@@ -75,8 +77,12 @@
 			</div>
 		</div>{/if}
 	<div class="dialog-actions">
-		<button type="button" class="secondary" disabled={voiceBusy || busy} onclick={ondictate}
-			><Mic size={17} /> Use voice</button
+		<button
+			bind:this={voiceButton}
+			type="button"
+			class="secondary"
+			disabled={voiceBusy || busy}
+			onclick={ondictate}><Mic size={17} /> Use voice</button
 		><button
 			type="button"
 			class="secondary"

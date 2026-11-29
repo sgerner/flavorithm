@@ -1,7 +1,9 @@
 <script lang="ts">
 	import type { Component } from 'svelte';
-	import { ArrowUpRight, Moon, Plus, Settings, Sun, Users, X } from '@lucide/svelte';
+	import { ArrowUpRight, Moon, Plus, Settings, Sun, Users } from '@lucide/svelte';
+	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { countRemainingShoppingItems } from '#lib/kitchen-workflows.ts';
 	import type { ShoppingItem, User } from '#lib/types.ts';
 
 	type NavItem = {
@@ -14,6 +16,9 @@
 		nav: readonly NavItem[];
 		page: string;
 		mobileNav?: boolean;
+		mobileViewport?: boolean;
+		mobileDrawerOpen?: boolean;
+		mobileMenuButton?: HTMLElement | null;
 		dark?: boolean;
 		shopping?: readonly ShoppingItem[];
 		user?: User | null;
@@ -28,6 +33,9 @@
 		nav,
 		page,
 		mobileNav = $bindable(false),
+		mobileViewport = false,
+		mobileDrawerOpen = false,
+		mobileMenuButton = null,
 		dark = $bindable(false),
 		shopping = [],
 		user = null,
@@ -38,15 +46,16 @@
 		onOpenAuth = () => {}
 	}: Props = $props();
 
-	let uncheckedShoppingCount = $derived(shopping.filter((item) => !item.checked).length);
+	let remainingShoppingCount = $derived(countRemainingShoppingItems(shopping));
 </script>
 
-<aside class:mobile-open={mobileNav} class="sidebar">
-	<button
-		class="icon-button sidebar-close"
-		aria-label="Close navigation"
-		onclick={() => (mobileNav = false)}><X size={20} /></button
-	>
+<MobileDrawer
+	open={mobileNav}
+	modal={mobileDrawerOpen}
+	hidden={mobileViewport && !mobileNav}
+	trigger={mobileMenuButton}
+	onclose={() => (mobileNav = false)}
+>
 	<a class="brand" href="/" aria-label="Flavorithm home"
 		><img src="/favicon.svg" alt="" /><span>flavorithm<span class="brand-dot">✳</span></span></a
 	>
@@ -56,8 +65,8 @@
 				aria-current={page === item.id ? 'page' : undefined}
 				onclick={() => onNavigate(item.id)}
 				><item.icon size={19} strokeWidth={1.65} /><span>{item.name}</span
-				>{#if item.id === 'shopping' && uncheckedShoppingCount}<small
-						>{uncheckedShoppingCount}</small
+				>{#if item.id === 'shopping' && remainingShoppingCount}<small
+						>{remainingShoppingCount}</small
 					>{/if}</button
 			>{/each}
 	</nav>
@@ -86,4 +95,4 @@
 			></span
 		><ArrowUpRight size={16} /></button
 	>
-</aside>
+</MobileDrawer>

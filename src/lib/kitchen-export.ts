@@ -1,6 +1,6 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { formatRecipeQuantity } from '#lib/domain.ts';
+import { formatShoppingExportText } from '#lib/kitchen-workflows.ts';
 import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
@@ -752,12 +752,7 @@ export async function runExportKitchenWorkflow(
 }
 
 export function formatShoppingListText(shopping: readonly ShoppingItem[]): string {
-	return shopping
-		.map(
-			(item) =>
-				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)} ${item.unit} ${item.name}`
-		)
-		.join('\n');
+	return formatShoppingExportText(shopping);
 }
 
 export async function runExportShoppingListWorkflow(options: {

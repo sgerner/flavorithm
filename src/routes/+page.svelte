@@ -3,7 +3,6 @@
 	import { recipeCardCoverLoading, recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
-	import { focusTrap } from '#lib/focus.ts';
 	import {
 		focusFirstInvalid,
 		validateEmail,
@@ -12,13 +11,7 @@
 		validatePassword,
 		validateRegistrationName
 	} from '#lib/form-validation.ts';
-	import {
-		backdropMotion,
-		dialogMotion,
-		motionDuration,
-		prefersReducedMotion,
-		revealMotion
-	} from '#lib/motion.ts';
+	import { motionDuration, prefersReducedMotion, revealMotion } from '#lib/motion.ts';
 	import {
 		COOKED_HISTORY_PAGE_SIZE,
 		dateKey,
@@ -70,12 +63,14 @@
 		backfillSampleData,
 		deleteRecipe,
 		expiryStatus,
+		filterShoppingItems,
 		hasSampleData,
 		movePurchasesToPantry,
 		normalizeIngredientName,
 		normalizeShoppingItem,
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
+		resolveShoppingFilter,
 		restockDepletedPantryItems,
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
@@ -83,6 +78,7 @@
 		snapshotShoppingItem,
 		unitInfo,
 		type PantryDraft,
+		type ShoppingFilter,
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
@@ -104,6 +100,7 @@
 	import KitchenTopbar from '#lib/components/KitchenTopbar.svelte';
 	import MealModals from '#lib/components/MealModals.svelte';
 	import MealPlanner from '#lib/components/MealPlanner.svelte';
+	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import OnboardingModal from '#lib/components/OnboardingModal.svelte';
 	import PantryAddModal from '#lib/components/PantryAddModal.svelte';
 	import PantryExpiryToggles from '#lib/components/PantryExpiryToggles.svelte';
@@ -161,10 +158,12 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		applyOnboardingPreferences,
+		consumeHostAIDefaultNotice,
 		createToastController,
 		entitledChatGPTAccountId,
 		isFocusManagedByVoiceUi,
 		reconcileChatGPTPreferences,
+		resolveVoiceIdleFocusElement,
 		runAddPlannedMealWorkflow,
 		runChoosePickedRecipeWorkflow,
 		runClearMealLeftoversWorkflow,
@@ -292,6 +291,9 @@
 		});
 	}
 	let mobileNav = $state(false);
+	let mobileViewport = $state(false);
+	let mobileMenuButton = $state<HTMLButtonElement | null>(null);
+	let mobileDrawerOpen = $derived(mobileViewport && mobileNav);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
 		onboarding: 'Recipe preferences',
@@ -361,6 +363,7 @@
 			notify('Sign-in is unavailable because authentication is misconfigured.');
 			return;
 		}
+		mobileNav = false;
 		modal = 'auth';
 	}
 	function clearHouseholdViewState() {
@@ -488,6 +491,7 @@
 	let voiceTarget = $state<VoiceTarget | ''>('');
 	let shoppingVoiceInput = $state(false);
 	let shoppingMicButton = $state<HTMLButtonElement>();
+	let pantryVoiceButton = $state<HTMLButtonElement>();
 	let voiceSessionEl = $state<HTMLDivElement>();
 	let voiceStopButton = $state<HTMLButtonElement>();
 	let voiceCancelButton = $state<HTMLButtonElement>();
@@ -662,7 +666,11 @@
 	let pantryQuery = $state('');
 	let pantryCategory = $state('all');
 	let pantryDraft = $state<PantryDraft | null>(null);
-	let shoppingFilter = $state<'all' | 'unpurchased'>('all');
+	let shoppingFilter = $state<ShoppingFilter>('all');
+	$effect(() => {
+		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+		if (shoppingFilter !== next) shoppingFilter = next;
+	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
 	let editingShoppingDraft = $state<(ShoppingItemDraft & { id: string }) | null>(null);
@@ -852,6 +860,7 @@
 		)
 	);
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
 	let plannerMeals = $derived(partitionMealsSinglePass(kitchen.meals));
 	let hasSampleRecords = $derived(
 		page === 'planner' ? hasSampleData(kitchen, plannerMeals.hasSampleMeal) : hasSampleData(kitchen)
@@ -867,6 +876,7 @@
 	function pruneEditingShoppingState() {
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
+		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
 		if (editingShoppingId && editingShoppingId !== item.id) {
@@ -911,6 +921,7 @@
 			},
 			getEditingShoppingId: () => editingShoppingId,
 			clearEditingShoppingState,
+			pruneEditingShoppingState,
 			notify
 		});
 	}
@@ -1086,6 +1097,7 @@
 				pendingSyncEchoJson = serialized;
 				unmodifiedSyncEchoJson = serialized;
 				kitchen = sanitized;
+				shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 			},
 			onStatus: (status) => {
 				syncReady = status.ready;
@@ -1228,6 +1240,7 @@
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
 								chatGPT = result;
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
+								maybeNotifyHostAIDefault();
 							},
 							onConnectionsError: () => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
@@ -1307,6 +1320,16 @@
 			if (online) void reconnectKitchen();
 			else if (managedAuth) clearManagedIdentity();
 		};
+		const mobileMedia =
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
+		const syncMobileViewport = () => {
+			mobileViewport = Boolean(mobileMedia?.matches);
+			if (!mobileMedia?.matches && mobileNav) mobileNav = false;
+		};
+		syncMobileViewport();
+		mobileMedia?.addEventListener('change', syncMobileViewport);
 		const releaseSyncLease = () => {
 			kitchenSync?.releaseLease();
 		};
@@ -1326,6 +1349,7 @@
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
+			mobileMedia?.removeEventListener('change', syncMobileViewport);
 			window.removeEventListener('beforeinstallprompt', install);
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
@@ -1349,6 +1373,7 @@
 			kitchenSync.initialize(snapshotUser, sanitized, stateEtag || '');
 			saveLastAccount(snapshotUser);
 		} else kitchen = sanitized;
+		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 	}
 	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
 		if (!online || !user || !kitchenSync) return;
@@ -1433,11 +1458,13 @@
 			onCleaned: () => {
 				pantryDraft = null;
 				resetPantryFilters();
+				shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 			},
 			onUndoRestore: (restored) => {
 				pantryDraft = null;
 				clearEditingShoppingState();
 				kitchen = restored;
+				shoppingFilter = resolveShoppingFilter(restored.shopping, shoppingFilter);
 			},
 			getShowStarter: () => showStarter,
 			setShowStarter: (show) => {
@@ -1518,8 +1545,7 @@
 		const updated = addPantryItems(kitchen, additions);
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		pantryInput = '';
@@ -1541,11 +1567,7 @@
 				) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
-					if (
-						editingShoppingId &&
-						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
-					)
-						clearEditingShoppingState();
+					pruneEditingShoppingState();
 				} else notify('Your pantry changed again. Review the current quantities before editing.');
 			}
 		);
@@ -1800,6 +1822,26 @@
 			await loadModelCatalog();
 		}
 	}
+	function maybeNotifyHostAIDefault() {
+		if (
+			!user ||
+			!consumeHostAIDefaultNotice({
+				userId: user.id,
+				storage: safeBrowserStorage('localStorage'),
+				preferences: kitchen.preferences,
+				chatGPT
+			})
+		) {
+			return;
+		}
+		notify(
+			'Shared host AI is now active by default. Your saved personal AI settings are preserved.',
+			() => {
+				void openSettings('ai');
+			},
+			'Settings'
+		);
+	}
 	async function refreshConnections() {
 		if (!user) return;
 		const owner = user.id;
@@ -1808,6 +1850,7 @@
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
 		chatGPT = result;
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
+		maybeNotifyHostAIDefault();
 	}
 	async function refreshAISettings() {
 		error = '';
@@ -2672,22 +2715,25 @@
 		});
 	}
 	function scheduleVoiceIdleFocus(endedTarget: VoiceTarget | '', restoreEl: HTMLElement | null) {
-		if (!endedTarget || !restoreEl) return;
+		if (!endedTarget) return;
 		void tick().then(() => {
 			if (
-				!voiceBusy &&
-				!voiceRetained &&
-				isVoiceTargetActive(endedTarget, {
+				voiceBusy ||
+				voiceRetained ||
+				!isVoiceTargetActive(endedTarget, {
 					modal,
 					page,
 					overlay: voiceOverlay,
 					reviewingDraft: isReviewingImportDraft(importSession)
-				}) &&
-				restoreEl.isConnected &&
-				!(restoreEl as HTMLButtonElement).disabled
+				})
 			) {
-				restoreEl.focus();
+				return;
 			}
+			resolveVoiceIdleFocusElement({
+				endedTarget,
+				restoreEl,
+				pantryVoiceButton
+			})?.focus({ preventScroll: true });
 		});
 	}
 	function clearVoiceSession(restoreFocus = true) {
@@ -3169,8 +3215,7 @@
 		const updated = movePurchasesToPantry(kitchen);
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		notify(
@@ -3182,11 +3227,7 @@
 				) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
-					if (
-						editingShoppingId &&
-						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
-					)
-						clearEditingShoppingState();
+					pruneEditingShoppingState();
 				} else {
 					notify('Your kitchen changed again. Review the current values before editing.');
 				}
@@ -3202,8 +3243,7 @@
 		const additions = buildShoppingList(items, kitchen.pantry, meals);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		selected = null;
 		page = 'shopping';
 		notify(
@@ -3374,8 +3414,7 @@
 			) {
 				kitchen.pantry = previousPantry;
 				kitchen.shopping = previousShopping;
-				if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-					clearEditingShoppingState();
+				pruneEditingShoppingState();
 			} else {
 				notify('Your kitchen changed again. Review the current items before editing.');
 			}
@@ -3694,6 +3733,18 @@
 			}
 		}
 	}
+	let recipeEditor = $state<RecipeEditor>();
+	function closeRecipeDetail() {
+		if (busy) cancelAIRequest();
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+	}
+	function closeRecipeEditor() {
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
+		error = '';
+	}
 	function closeDialog() {
 		if (modal === 'generate' || modal === 'search') {
 			if (aiController) cancelAIRequest();
@@ -3730,7 +3781,7 @@
 		}
 		if (modal === 'settings') resetAccountForms(user);
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
-			clearVoiceSession();
+			clearVoiceSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();
 		else if (pendingAIContinuation && modal === 'delete') {
@@ -3741,7 +3792,7 @@
 		) {
 			if (isAIReady()) restoreAIContinuation();
 			else dismissAIContinuation();
-		} else {
+		} else if (modal) {
 			const next = resolveClosedDialog(modal, resumeDialog);
 			resumeDialog = next.resumeDialog;
 			modal = next.modal;
@@ -4181,8 +4232,9 @@
 	}
 
 	async function exportList() {
+		commitInlineEdits();
 		await runExportShoppingListWorkflow({
-			shopping: kitchen.shopping,
+			shopping: visibleShopping,
 			download: downloadExportFile,
 			notify
 		});
@@ -4239,26 +4291,26 @@
 			hasEditingRecipe: Boolean(editingRecipe),
 			butlerOpen,
 			mobileNav,
+			voiceTarget,
+			voiceBusy,
 			hasPantryDraft: Boolean(pantryDraft),
 			page,
 			hasEditingShopping: Boolean(editingShoppingId),
+			clearVoiceSession: () => {
+				clearVoiceSession();
+			},
 			cancelPantryEdit,
 			closeMobileNav: () => {
 				mobileNav = false;
 			},
 			closeDialog,
 			closeEditingRecipe: () => {
-				editingRecipe = null;
-				editingRecipeMode = 'edit';
+				if (recipeEditor) void recipeEditor.requestCancel();
+				else closeRecipeEditor();
 			},
-			closeSelectedRecipe: () => {
-				if (busy) cancelAIRequest();
-				selected = null;
-				selectedMealServings = undefined;
-				selectedDetailTab = 'recipe';
-			},
+			closeSelectedRecipe: closeRecipeDetail,
 			closeButler: () => {
-				if (butlerChat) void butlerChat.close();
+				if (butlerChat?.close) void butlerChat.close();
 				else butlerOpen = false;
 			},
 			cancelEditingShoppingItem
@@ -4317,7 +4369,7 @@
 {/snippet}
 
 {#if ready}
-	<div inert={!!modal || !!selected || !!editingRecipe}>
+	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
 		<ButlerChat
 			bind:this={butlerChat}
 			bind:open={butlerOpen}
@@ -4339,26 +4391,27 @@
 <svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <ScanPhotoInput
 	bind:inputEl={imageInput}
-	inert={(!!modal && modal !== 'pantry') || !!selected || !!editingRecipe || butlerOpen}
+	inert={(!!modal && modal !== 'pantry') ||
+		!!selected ||
+		!!editingRecipe ||
+		butlerOpen ||
+		mobileDrawerOpen}
 	onchange={scan}
 	disabled={scanBusy || busy || voiceBusy}
 />
 <a
 	class="skip-link"
-	inert={!!modal || !!selected || !!editingRecipe || butlerOpen}
+	inert={!!modal || !!selected || !!editingRecipe || butlerOpen || mobileDrawerOpen}
 	href="#kitchen-content">Skip to kitchen content</a
 >
 <div class="app-shell" inert={!!modal || !!selected || !!editingRecipe || butlerOpen}>
-	{#if mobileNav}<button
-			class="nav-backdrop"
-			aria-label="Dismiss navigation"
-			onclick={() => (mobileNav = false)}
-			transition:backdropMotion|global
-		></button>{/if}
 	<KitchenSidebar
 		{nav}
 		{page}
 		bind:mobileNav
+		{mobileViewport}
+		{mobileDrawerOpen}
+		{mobileMenuButton}
 		bind:dark={kitchen.preferences.dark}
 		shopping={kitchen.shopping}
 		{user}
@@ -4368,10 +4421,11 @@
 		onOpenSettings={() => openSettings()}
 		onOpenAuth={openAuthentication}
 	/>
-	<main id="kitchen-content" tabindex="-1">
+	<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
 		<KitchenTopbar
 			pageName={nav.find((n) => n.id === page)?.name || 'Discover'}
 			bind:mobileNav
+			bind:menuButton={mobileMenuButton}
 			bind:dark={kitchen.preferences.dark}
 			{user}
 			onOpenHousehold={household}
@@ -4742,12 +4796,7 @@
 				cookingSteps[cookingSessionKey] = steps;
 			}
 		}
-		close={() => {
-			if (busy) cancelAIRequest();
-			selected = null;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-		}}
+		close={closeRecipeDetail}
 		save={() => saveRecipe(selected!)}
 		shop={(servings) =>
 			shoppingFor(
@@ -4775,349 +4824,332 @@
 		}}
 	/>{/if}
 {#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
+			bind:this={recipeEditor}
 			recipe={editingRecipe}
 			mode={editingRecipeMode}
 			canUploadCover={Boolean(user) && online}
-			cancel={() => {
-				editingRecipe = null;
-				editingRecipeMode = 'edit';
-			}}
+			cancel={closeRecipeEditor}
 			save={saveEditedRecipe}
 		/>{/key}{/if}
-{#if modal}<div class="modal-backdrop" transition:backdropMotion|global>
-		{#key modal}
-			<div
-				class="flavor-dialog"
-				class:onboarding-dialog={modal === 'onboarding'}
-				use:focusTrap
-				class:wide={modal === 'settings' ||
-					modal === 'pickRecipe' ||
-					modal === 'import' ||
-					modal === 'editMeal' ||
-					modal === 'cookMeal'}
-				class:capture-dialog={modal === 'import'}
-				role="dialog"
-				aria-labelledby={modal === 'import' ? 'recipe-import-title' : undefined}
-				aria-modal="true"
-				aria-label={dialogNames[modal] || 'Kitchen dialog'}
-				tabindex="-1"
-				transition:dialogMotion|global
+{#if modal}<ModalDialog
+		viewKey={modal}
+		dialogClass={[
+			'flavor-dialog',
+			modal === 'onboarding' && 'onboarding-dialog',
+			(modal === 'settings' ||
+				modal === 'pickRecipe' ||
+				modal === 'import' ||
+				modal === 'editMeal' ||
+				modal === 'cookMeal') &&
+				'wide',
+			modal === 'import' && 'capture-dialog'
+		]
+			.filter(Boolean)
+			.join(' ')}
+		labelledBy={modal === 'import' ? 'recipe-import-title' : undefined}
+		label={dialogNames[modal] || 'Kitchen dialog'}
+		onclose={closeDialog}
+	>
+		{#snippet header()}
+			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
+		{/snippet}
+		{#if modal === 'import'}<RecipeImport
+				bind:session={importSession}
+				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+				opensettings={() => {
+					resumeDialog = 'import';
+					void openSettings(true);
+				}}
+				capture={captureImport}
+				save={saveImportedRecipe}
+				dictate={dictateRecipe}
+				{voiceBusy}
+			/>
+		{:else if modal === 'onboarding'}
+			<OnboardingModal
+				bind:quizTime
+				bind:quizComplexity
+				bind:quizCuisines
+				bind:quizDiet
+				bind:quizAllergies
+				{cuisineChoices}
+				bind:formEl={dialogFormEl}
+				onsubmit={finishOnboarding}
+				ondismiss={dismissOnboarding}
+			/>
+		{:else if modal === 'pantry'}
+			<PantryAddModal
+				bind:pantryInput
+				{formSubmitted}
+				{scanBusy}
+				{busy}
+				{voiceBusy}
+				bind:stagedScanFile
+				bind:formEl={dialogFormEl}
+				bind:voiceButton={pantryVoiceButton}
+				onsubmit={addIngredients}
+				oncancelscan={() => cancelScan()}
+				onscanstaged={(file) => scanPantryPhoto(file)}
+				ondictate={dictate}
+				onchoosephoto={openPantryPhotoScan}
+			/>
+		{:else if modal === 'auth' || ((modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth)}
+			<AuthModals
+				modal={modal as 'auth' | 'delete' | 'recover' | 'reset'}
+				bind:authMode
+				{managedAuth}
+				{providerLoginUrl}
+				emailDelivery={capabilities.emailDelivery}
+				bind:name
+				bind:email
+				bind:password
+				bind:deletePassword
+				bind:error
+				{busy}
+				bind:formSubmitted
+				bind:formEl={dialogFormEl}
+				onAuthenticate={authenticate}
+				onDeleteAccount={deleteAccount}
+				onRecover={recover}
+				onOpenRecover={() => {
+					modal = 'recover';
+					formSubmitted = false;
+					error = '';
+				}}
+				onBackToSignIn={() => {
+					modal = 'auth';
+					authMode = 'login';
+					formSubmitted = false;
+					error = '';
+				}}
+				onToggleAuthMode={() => {
+					authMode = authMode === 'register' ? 'login' : 'register';
+					formSubmitted = false;
+					error = '';
+				}}
+			/>
+		{:else if modal === 'generate' || modal === 'taste' || modal === 'search'}
+			<RecipeDiscoveryModals
+				modal={modal as 'generate' | 'taste' | 'search'}
+				bind:prompt
+				bind:preferences={kitchen.preferences}
+				recipes={kitchen.recipes}
+				recipeSearchAvailable={capabilities.recipeSearch}
+				{searchResults}
+				omittedModel={!usingHostAI && connectionModel.modelOmitted ? kitchen.preferences.model : ''}
+				{error}
+				{busy}
+				bind:formEl={dialogFormEl}
+				onGenerate={generate}
+				onSearch={internetSearch}
+				onCancel={cancelAIRequest}
+				onOpenImport={() => openImport()}
+				onImportUrl={importRecipe}
+				onOpenOnboarding={openOnboarding}
+			/>
+		{:else if modal === 'settings'}
+			<SettingsModal
+				{themes}
+				bind:preferences={kitchen.preferences}
+				{user}
+				{managedAuth}
+				{providerLogoutUrl}
+				emailDelivery={capabilities.emailDelivery}
+				{verificationBusy}
+				bind:profileName
+				bind:profileEmail
+				bind:profileCurrentPassword
+				{profileBusy}
+				bind:profileError
+				bind:profileSubmitted
+				bind:profileFormEl
+				bind:currentPassword
+				bind:newPassword
+				bind:confirmNewPassword
+				{passwordBusy}
+				bind:passwordError
+				bind:passwordSubmitted
+				bind:passwordFormEl
+				bind:voiceProvider
+				bind:voiceModel
+				bind:voiceApiKey
+				{localVoiceAvailable}
+				bind:apiKey
+				{providers}
+				{accountModels}
+				{chatGPT}
+				{activeChatGPTAccount}
+				{connectionBusy}
+				{catalogLoading}
+				{catalogError}
+				{chatGPTAuthorizationUrl}
+				{chatGPTDevice}
+				{hasSampleRecords}
+				{error}
+				{deferredInstall}
+				onOpenOnboarding={openOnboarding}
+				onSendEmailVerification={sendEmailVerification}
+				onSaveAccountProfile={saveAccountProfile}
+				onSubmitPasswordChange={submitPasswordChange}
+				onCancelChatGPTDevice={cancelChatGPTDevice}
+				onCopyChatGPTDeviceCode={copyChatGPTDeviceCode}
+				onSelectProvider={(id) => changeConnection(id)}
+				onSelectAccount={() => changeConnection()}
+				onConnectChatGPT={connectChatGPT}
+				onDisconnectChatGPT={disconnectChatGPT}
+				onRefreshAI={refreshAISettings}
+				onOpenAuth={openAuthentication}
+				onOverrideAI={() => {
+					void loadModelCatalog();
+				}}
+				onClearSample={freshKitchen}
+				onExportKitchen={exportKitchen}
+				onOpenDeleteAccount={() => {
+					modal = 'delete';
+					error = '';
+				}}
+				onLogout={logout}
+				onDone={() => {
+					closeDialog();
+					notify('Preferences saved.');
+				}}
+			/>
+		{:else if modal === 'household'}
+			<HouseholdModal
+				{user}
+				{members}
+				{householdInvites}
+				{canManageHousehold}
+				{householdBusy}
+				{inviteCode}
+				bind:joinCode
+				{error}
+				{formSubmitted}
+				bind:formEl={dialogFormEl}
+				onAskRemoveMember={askRemoveMember}
+				onCreateInvite={invite}
+				onRevokeInvite={revokeInvite}
+				onCopyInviteCode={() => {
+					navigator.clipboard
+						.writeText(inviteCode)
+						.then(() => notify('Invite code copied.'))
+						.catch(() => notify('Select and copy the code manually.'));
+				}}
+				onJoin={join}
+				onOpenLeave={() => {
+					modal = 'leave';
+					error = '';
+				}}
+			/>
+		{:else if modal === 'confirmJoin'}
+			<h2>Replace your personal kitchen?</h2>
+			<p class="muted">
+				Joining this household will replace your current personal kitchen, including any saved
+				recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup
+				first if you want to keep a copy.
+			</p>
+			<button class="secondary full" disabled={householdBusy} onclick={exportKitchen}
+				><Download size={17} /> Export backup</button
 			>
-				{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
-
+			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			<div class="dialog-actions">
 				<button
-					class="icon-button dialog-close"
+					class="secondary"
+					disabled={householdBusy}
 					onclick={() => {
-						closeDialog();
-					}}
-					aria-label="Close dialog"><X size={21} /></button
+						error = '';
+						modal = 'household';
+					}}>Cancel</button
+				><button class="primary danger-action" disabled={householdBusy} onclick={() => join(true)}
+					>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
 				>
-				{#if modal === 'import'}<RecipeImport
-						bind:session={importSession}
-						visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-						opensettings={() => {
-							resumeDialog = 'import';
-							void openSettings(true);
-						}}
-						capture={captureImport}
-						save={saveImportedRecipe}
-						dictate={dictateRecipe}
-						{voiceBusy}
-					/>
-				{:else if modal === 'onboarding'}
-					<OnboardingModal
-						bind:quizTime
-						bind:quizComplexity
-						bind:quizCuisines
-						bind:quizDiet
-						bind:quizAllergies
-						{cuisineChoices}
-						bind:formEl={dialogFormEl}
-						onsubmit={finishOnboarding}
-						ondismiss={dismissOnboarding}
-					/>
-				{:else if modal === 'pantry'}
-					<PantryAddModal
-						bind:pantryInput
-						{formSubmitted}
-						{scanBusy}
-						{busy}
-						{voiceBusy}
-						bind:stagedScanFile
-						bind:formEl={dialogFormEl}
-						onsubmit={addIngredients}
-						oncancelscan={() => cancelScan()}
-						onscanstaged={(file) => scanPantryPhoto(file)}
-						ondictate={dictate}
-						onchoosephoto={openPantryPhotoScan}
-					/>
-				{:else if modal === 'auth' || ((modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth)}
-					<AuthModals
-						modal={modal as 'auth' | 'delete' | 'recover' | 'reset'}
-						bind:authMode
-						{managedAuth}
-						{providerLoginUrl}
-						emailDelivery={capabilities.emailDelivery}
-						bind:name
-						bind:email
-						bind:password
-						bind:deletePassword
-						bind:error
-						{busy}
-						bind:formSubmitted
-						bind:formEl={dialogFormEl}
-						onAuthenticate={authenticate}
-						onDeleteAccount={deleteAccount}
-						onRecover={recover}
-						onOpenRecover={() => {
-							modal = 'recover';
-							formSubmitted = false;
-							error = '';
-						}}
-						onBackToSignIn={() => {
-							modal = 'auth';
-							authMode = 'login';
-							formSubmitted = false;
-							error = '';
-						}}
-						onToggleAuthMode={() => {
-							authMode = authMode === 'register' ? 'login' : 'register';
-							formSubmitted = false;
-							error = '';
-						}}
-					/>
-				{:else if modal === 'generate' || modal === 'taste' || modal === 'search'}
-					<RecipeDiscoveryModals
-						modal={modal as 'generate' | 'taste' | 'search'}
-						bind:prompt
-						bind:preferences={kitchen.preferences}
-						recipes={kitchen.recipes}
-						recipeSearchAvailable={capabilities.recipeSearch}
-						{searchResults}
-						omittedModel={!usingHostAI && connectionModel.modelOmitted
-							? kitchen.preferences.model
-							: ''}
-						{error}
-						{busy}
-						bind:formEl={dialogFormEl}
-						onGenerate={generate}
-						onSearch={internetSearch}
-						onCancel={cancelAIRequest}
-						onOpenImport={() => openImport()}
-						onImportUrl={importRecipe}
-						onOpenOnboarding={openOnboarding}
-					/>
-				{:else if modal === 'settings'}
-					<SettingsModal
-						{themes}
-						bind:preferences={kitchen.preferences}
-						{user}
-						{managedAuth}
-						{providerLogoutUrl}
-						emailDelivery={capabilities.emailDelivery}
-						{verificationBusy}
-						bind:profileName
-						bind:profileEmail
-						bind:profileCurrentPassword
-						{profileBusy}
-						bind:profileError
-						bind:profileSubmitted
-						bind:profileFormEl
-						bind:currentPassword
-						bind:newPassword
-						bind:confirmNewPassword
-						{passwordBusy}
-						bind:passwordError
-						bind:passwordSubmitted
-						bind:passwordFormEl
-						bind:voiceProvider
-						bind:voiceModel
-						bind:voiceApiKey
-						{localVoiceAvailable}
-						bind:apiKey
-						{providers}
-						{accountModels}
-						{chatGPT}
-						{activeChatGPTAccount}
-						{connectionBusy}
-						{catalogLoading}
-						{catalogError}
-						{chatGPTAuthorizationUrl}
-						{chatGPTDevice}
-						{hasSampleRecords}
-						{error}
-						{deferredInstall}
-						onOpenOnboarding={openOnboarding}
-						onSendEmailVerification={sendEmailVerification}
-						onSaveAccountProfile={saveAccountProfile}
-						onSubmitPasswordChange={submitPasswordChange}
-						onCancelChatGPTDevice={cancelChatGPTDevice}
-						onCopyChatGPTDeviceCode={copyChatGPTDeviceCode}
-						onSelectProvider={(id) => changeConnection(id)}
-						onSelectAccount={() => changeConnection()}
-						onConnectChatGPT={connectChatGPT}
-						onDisconnectChatGPT={disconnectChatGPT}
-						onRefreshAI={refreshAISettings}
-						onOpenAuth={openAuthentication}
-						onOverrideAI={() => {
-							void loadModelCatalog();
-						}}
-						onClearSample={freshKitchen}
-						onExportKitchen={exportKitchen}
-						onOpenDeleteAccount={() => {
-							modal = 'delete';
-							error = '';
-						}}
-						onLogout={logout}
-						onDone={() => {
-							closeDialog();
-							notify('Preferences saved.');
-						}}
-					/>
-				{:else if modal === 'household'}
-					<HouseholdModal
-						{user}
-						{members}
-						{householdInvites}
-						{canManageHousehold}
-						{householdBusy}
-						{inviteCode}
-						bind:joinCode
-						{error}
-						{formSubmitted}
-						bind:formEl={dialogFormEl}
-						onAskRemoveMember={askRemoveMember}
-						onCreateInvite={invite}
-						onRevokeInvite={revokeInvite}
-						onCopyInviteCode={() => {
-							navigator.clipboard
-								.writeText(inviteCode)
-								.then(() => notify('Invite code copied.'))
-								.catch(() => notify('Select and copy the code manually.'));
-						}}
-						onJoin={join}
-						onOpenLeave={() => {
-							modal = 'leave';
-							error = '';
-						}}
-					/>
-				{:else if modal === 'confirmJoin'}
-					<h2>Replace your personal kitchen?</h2>
-					<p class="muted">
-						Joining this household will replace your current personal kitchen, including any saved
-						recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup
-						first if you want to keep a copy.
-					</p>
-					<button class="secondary full" disabled={householdBusy} onclick={exportKitchen}
-						><Download size={17} /> Export backup</button
-					>
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={householdBusy}
-							onclick={() => {
-								error = '';
-								modal = 'household';
-							}}>Cancel</button
-						><button
-							class="primary danger-action"
-							disabled={householdBusy}
-							onclick={() => join(true)}>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
-						>
-					</div>
-				{:else if modal === 'removeMember'}
-					<h2>Remove household member?</h2>
-					<p class="muted">
-						{memberToRemove?.name} will lose access to this shared kitchen. Their account will remain
-						active.
-					</p>
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={householdBusy}
-							onclick={() => {
-								memberToRemove = null;
-								error = '';
-								modal = 'household';
-							}}>Keep member</button
-						><button
-							class="primary danger-action"
-							disabled={householdBusy}
-							onclick={confirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
-						>
-					</div>
-				{:else if modal === 'leave'}
-					{@const nextHouseholdOwner = canManageHousehold
-						? members.find((member) => member.id !== user?.id)
-						: undefined}
-					<h2>Leave this household?</h2>
-					<p class="muted">
-						Leaving gives you a new personal kitchen. The shared pantry and recipes stay with your
-						household. You can rejoin with a new invitation.
-					</p>
-					{#if nextHouseholdOwner}
-						<p class="field-help" id="leave-owner-help">
-							Ownership of this household will transfer to <b>{nextHouseholdOwner.name}</b>.
-						</p>
-					{/if}
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<div class="dialog-actions">
-						<button
-							class="secondary"
-							disabled={busy || householdBusy}
-							onclick={() => {
-								error = '';
-								modal = 'household';
-							}}>Stay in household</button
-						><button
-							class="primary danger-action"
-							aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-							disabled={busy || householdBusy}
-							onclick={leaveHousehold}
-							>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
-						>
-					</div>
-				{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
-					<h2>Delete saved recipe?</h2>
-					<p class="muted">
-						{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
-							(meal) => meal.recipeId === recipeToDelete?.id
-						).length} planned or cooked meal entries and your personal rating.
-					</p>
-					<div class="dialog-actions">
-						<button class="secondary" onclick={closeDialog}>Keep recipe</button>
-						<button class="primary danger-action" onclick={confirmDeleteRecipe}
-							>Delete recipe</button
-						>
-					</div>
-				{:else if modal === 'editMeal' || modal === 'cookMeal' || modal === 'plan' || modal === 'pickRecipe'}
-					<MealModals
-						modal={modal as 'editMeal' | 'cookMeal' | 'plan' | 'pickRecipe'}
-						recipes={kitchen.recipes}
-						meals={kitchen.meals}
-						{recipesById}
-						selectedRecipe={selected}
-						{editingMealId}
-						{cookingMealId}
-						bind:mealDate
-						bind:mealSlot
-						bind:plannedServings
-						bind:deductPantry
-						bind:leftoverServings
-						{formSubmitted}
-						bind:formEl={dialogFormEl}
-						onAddMeal={addMeal}
-						onSaveMealChanges={saveMealChanges}
-						onMarkMealCooked={markMealCooked}
-						onChoosePickedRecipe={choosePickedRecipe}
-						onCancel={closeDialog}
-					/>
-				{/if}
 			</div>
-		{/key}
-	</div>{/if}
+		{:else if modal === 'removeMember'}
+			<h2>Remove household member?</h2>
+			<p class="muted">
+				{memberToRemove?.name} will lose access to this shared kitchen. Their account will remain active.
+			</p>
+			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			<div class="dialog-actions">
+				<button
+					class="secondary"
+					disabled={householdBusy}
+					onclick={() => {
+						memberToRemove = null;
+						error = '';
+						modal = 'household';
+					}}>Keep member</button
+				><button
+					class="primary danger-action"
+					disabled={householdBusy}
+					onclick={confirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
+				>
+			</div>
+		{:else if modal === 'leave'}
+			{@const nextHouseholdOwner = canManageHousehold
+				? members.find((member) => member.id !== user?.id)
+				: undefined}
+			<h2>Leave this household?</h2>
+			<p class="muted">
+				Leaving gives you a new personal kitchen. The shared pantry and recipes stay with your
+				household. You can rejoin with a new invitation.
+			</p>
+			{#if nextHouseholdOwner}
+				<p class="field-help" id="leave-owner-help">
+					Ownership of this household will transfer to <b>{nextHouseholdOwner.name}</b>.
+				</p>
+			{/if}
+			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			<div class="dialog-actions">
+				<button
+					class="secondary"
+					disabled={busy || householdBusy}
+					onclick={() => {
+						error = '';
+						modal = 'household';
+					}}>Stay in household</button
+				><button
+					class="primary danger-action"
+					aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
+					disabled={busy || householdBusy}
+					onclick={leaveHousehold}>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
+				>
+			</div>
+		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
+			<h2>Delete saved recipe?</h2>
+			<p class="muted">
+				{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
+					(meal) => meal.recipeId === recipeToDelete?.id
+				).length} planned or cooked meal entries and your personal rating.
+			</p>
+			<div class="dialog-actions">
+				<button class="secondary" onclick={closeDialog}>Keep recipe</button>
+				<button class="primary danger-action" onclick={confirmDeleteRecipe}>Delete recipe</button>
+			</div>
+		{:else if modal === 'editMeal' || modal === 'cookMeal' || modal === 'plan' || modal === 'pickRecipe'}
+			<MealModals
+				modal={modal as 'editMeal' | 'cookMeal' | 'plan' | 'pickRecipe'}
+				recipes={kitchen.recipes}
+				meals={kitchen.meals}
+				{recipesById}
+				selectedRecipe={selected}
+				{editingMealId}
+				{cookingMealId}
+				bind:mealDate
+				bind:mealSlot
+				bind:plannedServings
+				bind:deductPantry
+				bind:leftoverServings
+				{formSubmitted}
+				bind:formEl={dialogFormEl}
+				onAddMeal={addMeal}
+				onSaveMealChanges={saveMealChanges}
+				onMarkMealCooked={markMealCooked}
+				onChoosePickedRecipe={choosePickedRecipe}
+				onCancel={closeDialog}
+			/>
+		{/if}
+	</ModalDialog>{/if}
 
 <style>
 	.voice-session {

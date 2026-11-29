@@ -31,6 +31,7 @@ import {
 	assertValidRenderedAccessibility,
 	findElementTextById,
 	getTagById,
+	loadServerComponent,
 	mountReactiveScript,
 	renderComponent
 } from './helpers/svelte-harness.ts';
@@ -388,6 +389,50 @@ test('rendered detail, editor, import, voice, and AI connection components resol
 		}).html,
 		'VoiceSettings local unavailable'
 	);
+
+	const hostDefaultStandaloneHtml = renderComponent('#lib/components/HostAIDefault.svelte', {
+		host: { model: 'gpt-5.4' },
+		signedIn: true,
+		usingHost: true,
+		usePersonalAI: false,
+		ontoggle: () => {}
+	}).html;
+	const hostDefaultStandaloneTags = assertValidRenderedAccessibility(
+		hostDefaultStandaloneHtml,
+		'HostAIDefault standalone active'
+	);
+	assert.equal(
+		getTagById(hostDefaultStandaloneTags, 'ai-host-override')?.attrs['aria-describedby'],
+		'ai-host-override-help'
+	);
+	assert.equal(
+		getTagById(hostDefaultStandaloneTags, 'ai-host-override')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(hostDefaultStandaloneTags, 'ai-host-connection')?.attrs['aria-describedby'],
+		'ai-host-help'
+	);
+	assert.equal(
+		getTagById(hostDefaultStandaloneTags, 'ai-host-model')?.attrs['aria-describedby'],
+		'ai-host-model-help'
+	);
+
+	const hostOverrideStandaloneHtml = renderComponent('#lib/components/HostAIDefault.svelte', {
+		host: { model: 'gpt-5.4' },
+		signedIn: true,
+		usingHost: false,
+		usePersonalAI: true,
+		ontoggle: () => {}
+	}).html;
+	const hostOverrideStandaloneTags = assertValidRenderedAccessibility(
+		hostOverrideStandaloneHtml,
+		'HostAIDefault standalone override'
+	);
+	assert.equal(getTagById(hostOverrideStandaloneTags, 'ai-host-connection'), undefined);
+	assert.equal(getTagById(hostOverrideStandaloneTags, 'ai-host-model'), undefined);
+	assert.ok(getTagById(hostOverrideStandaloneTags, 'ai-host-help'));
+
 	assertValidRenderedAccessibility(
 		renderComponent('#lib/components/AIConnection.svelte', {
 			preferences: structuredClone(createInitialState().preferences),
@@ -421,9 +466,16 @@ test('rendered detail, editor, import, voice, and AI connection components resol
 		}).html,
 		'AIConnection api-key with catalog error'
 	);
-	assertValidRenderedAccessibility(
-		renderComponent('#lib/components/AIConnection.svelte', {
-			preferences: structuredClone(createInitialState().preferences),
+
+	const realHostAIDefault = loadServerComponent('#lib/components/HostAIDefault.svelte').component;
+	let capturedToggle: ((enabled: boolean) => void) | undefined;
+	const togglePrefs = structuredClone(createInitialState().preferences);
+	assert.equal(togglePrefs.usePersonalAI, undefined);
+	const overrideEvents: boolean[] = [];
+	const aiHostSignedInHtml = renderComponent(
+		'#lib/components/AIConnection.svelte',
+		{
+			preferences: togglePrefs,
 			apiKey: '',
 			providers: [],
 			accountModels: [],
@@ -447,10 +499,199 @@ test('rendered detail, editor, import, voice, and AI connection components resol
 			onconnect: () => {},
 			ondisconnect: () => {},
 			onrefresh: () => {},
-			onsignin: () => {}
-		}).html,
+			onsignin: () => {},
+			onoverride: (enabled: boolean) => overrideEvents.push(enabled)
+		},
+		{
+			moduleOverrides: {
+				'#lib/components/HostAIDefault.svelte': {
+					default: ($$renderer: unknown, hostProps: Record<string, any>) => {
+						capturedToggle = hostProps.ontoggle;
+						return realHostAIDefault($$renderer, hostProps);
+					}
+				}
+			}
+		}
+	).html;
+	const aiHostSignedInTags = assertValidRenderedAccessibility(
+		aiHostSignedInHtml,
 		'AIConnection host default active'
 	);
+	assert.equal(
+		getTagById(aiHostSignedInTags, 'ai-host-connection')?.attrs['aria-describedby'],
+		'ai-host-help'
+	);
+	assert.equal(
+		getTagById(aiHostSignedInTags, 'ai-host-model')?.attrs['aria-describedby'],
+		'ai-host-model-help'
+	);
+	assert.ok(capturedToggle, 'expected HostAIDefault ontoggle callback from AIConnection');
+	capturedToggle(true);
+	assert.equal(togglePrefs.usePersonalAI, true);
+	capturedToggle(false);
+	assert.equal(togglePrefs.usePersonalAI, false);
+	assert.deepEqual(overrideEvents, [true, false]);
+
+	const aiHostSignedOutHtml = renderComponent('#lib/components/AIConnection.svelte', {
+		preferences: structuredClone(createInitialState().preferences),
+		apiKey: '',
+		providers: [],
+		accountModels: [],
+		chatGPT: {
+			configured: true,
+			mode: 'device',
+			host: { model: 'gpt-5.4' },
+			accounts: []
+		},
+		signedIn: false,
+		managedAuth: false,
+		busy: false,
+		loading: false,
+		catalogError: '',
+		authorizationUrl: '',
+		device: null,
+		oncancel: () => {},
+		oncopycode: () => {},
+		onselect: () => {},
+		onaccount: () => {},
+		onconnect: () => {},
+		ondisconnect: () => {},
+		onrefresh: () => {},
+		onsignin: () => {}
+	}).html;
+	const aiHostSignedOutTags = assertValidRenderedAccessibility(
+		aiHostSignedOutHtml,
+		'AIConnection host default signed-out'
+	);
+	assert.equal(
+		getTagById(aiHostSignedOutTags, 'ai-host-connection')?.attrs['aria-describedby'],
+		'ai-signin-help ai-host-help'
+	);
+
+	assertValidRenderedAccessibility(
+		renderComponent('#lib/components/AIConnection.svelte', {
+			preferences: {
+				...structuredClone(createInitialState().preferences),
+				usePersonalAI: true
+			},
+			apiKey: '',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+				}
+			],
+			accountModels: [],
+			chatGPT: {
+				configured: true,
+				mode: 'device',
+				host: { model: 'gpt-5.4' },
+				accounts: []
+			},
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}).html,
+		'AIConnection personal override active'
+	);
+
+	const connectedPersonalAccount = {
+		id: 'acct-personal',
+		label: 'Personal ChatGPT',
+		connected: true,
+		planEnabled: true
+	};
+	const aiHostWithPersonalSubHtml = renderComponent('#lib/components/AIConnection.svelte', {
+		preferences: {
+			...structuredClone(createInitialState().preferences),
+			provider: 'chatgpt',
+			chatgptAccountId: 'acct-personal',
+			usePersonalAI: false
+		},
+		apiKey: '',
+		providers: [],
+		accountModels: [],
+		chatGPT: {
+			configured: true,
+			mode: 'device',
+			host: { model: 'gpt-5.4' },
+			accounts: [connectedPersonalAccount]
+		},
+		activeAccount: connectedPersonalAccount,
+		signedIn: true,
+		managedAuth: false,
+		busy: false,
+		loading: false,
+		catalogError: '',
+		authorizationUrl: '',
+		device: null,
+		oncancel: () => {},
+		oncopycode: () => {},
+		onselect: () => {},
+		onaccount: () => {},
+		onconnect: () => {},
+		ondisconnect: () => {},
+		onrefresh: () => {},
+		onsignin: () => {}
+	}).html;
+	assertValidRenderedAccessibility(
+		aiHostWithPersonalSubHtml,
+		'AIConnection host active with personal ChatGPT saved'
+	);
+	assert.equal(aiHostWithPersonalSubHtml.includes('Refresh account models'), false);
+
+	const aiOverrideEmptySubHtml = renderComponent('#lib/components/AIConnection.svelte', {
+		preferences: {
+			...structuredClone(createInitialState().preferences),
+			provider: 'chatgpt',
+			chatgptAccountId: 'acct-personal',
+			usePersonalAI: true
+		},
+		apiKey: '',
+		providers: [],
+		accountModels: [],
+		chatGPT: {
+			configured: true,
+			mode: 'device',
+			host: { model: 'gpt-5.4' },
+			accounts: [connectedPersonalAccount]
+		},
+		activeAccount: connectedPersonalAccount,
+		signedIn: true,
+		managedAuth: false,
+		busy: false,
+		loading: false,
+		catalogError: '',
+		authorizationUrl: '',
+		device: null,
+		oncancel: () => {},
+		oncopycode: () => {},
+		onselect: () => {},
+		onaccount: () => {},
+		onconnect: () => {},
+		ondisconnect: () => {},
+		onrefresh: () => {},
+		onsignin: () => {}
+	}).html;
+	assertValidRenderedAccessibility(
+		aiOverrideEmptySubHtml,
+		'AIConnection personal ChatGPT override empty catalog'
+	);
+	assert.equal(aiOverrideEmptySubHtml.includes('Refresh account models'), true);
 });
 
 test('extracted modal components resolve aria-describedby and keep unique IDs across error states', () => {

@@ -6,6 +6,7 @@
 	interface Props {
 		pageName: string;
 		mobileNav?: boolean;
+		menuButton?: HTMLButtonElement | null;
 		dark?: boolean;
 		user?: User | null;
 		onOpenHousehold?: () => void;
@@ -15,6 +16,7 @@
 	let {
 		pageName,
 		mobileNav = $bindable(false),
+		menuButton = $bindable<HTMLButtonElement | null>(null),
 		dark = $bindable(false),
 		user = null,
 		onOpenHousehold = () => {},
@@ -24,7 +26,11 @@
 
 <header class="topbar">
 	<button
+		type="button"
 		class="icon-button mobile-menu"
+		bind:this={menuButton}
+		aria-expanded={mobileNav}
+		aria-controls="kitchen-sidebar"
 		onclick={() => (mobileNav = !mobileNav)}
 		aria-label="Toggle navigation"><Menu size={22} /></button
 	>
@@ -42,6 +48,7 @@
 					aria-hidden="true"
 				/>{/if}</ToggleButton
 		><button
+			type="button"
 			class="top-avatar"
 			aria-label={user ? 'Open household and account' : 'Sign in or create an account'}
 			onclick={() => (user ? onOpenHousehold() : onOpenAuth())}
