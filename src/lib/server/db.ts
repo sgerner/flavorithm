@@ -215,24 +215,49 @@ export async function readJson(request: Request): Promise<unknown> {
 export class ApiError extends Error {
 	readonly status: number;
 	readonly code?: string;
+	readonly retryAfter?: number;
 
-	constructor(status: number, message: string, code?: string) {
+	constructor(
+		status: number,
+		message: string,
+		meta?: string | number | { code?: string; retryAfter?: number }
+	) {
 		super(message);
 		this.name = 'ApiError';
 		this.status = status;
-		if (code) this.code = code;
+		if (typeof meta === 'string') {
+			if (meta) this.code = meta;
+		} else if (typeof meta === 'number') {
+			this.retryAfter = meta;
+		} else if (meta) {
+			if (meta.code) this.code = meta.code;
+			if (meta.retryAfter !== undefined) this.retryAfter = meta.retryAfter;
+		}
 	}
+}
+
+export function formatRetryWait(seconds: number): string {
+	const safeSeconds = Math.max(1, Math.ceil(seconds));
+	if (safeSeconds >= 60) {
+		const minutes = Math.ceil(safeSeconds / 60);
+		return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+	}
+	return `${safeSeconds} second${safeSeconds === 1 ? '' : 's'}`;
 }
 
 export function errorResponse(error: unknown): Response {
 	const status = error instanceof ApiError ? error.status : 500;
 	const message = error instanceof ApiError ? error.message : 'An unexpected server error occurred';
+	const headers =
+		error instanceof ApiError && error.retryAfter
+			? { 'Retry-After': String(Math.max(1, Math.ceil(error.retryAfter))) }
+			: undefined;
 	if (status === 500) console.error('API request failed:', error);
 	return Response.json(
 		error instanceof ApiError && error.code
 			? { error: message, code: error.code }
 			: { error: message },
-		{ status }
+		{ status, ...(headers ? { headers } : {}) }
 	);
 }
 
@@ -1191,7 +1216,14 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
 		return;
 	}
-	if (current.count >= limit) throw new ApiError(429, 'Too many attempts. Please try again later.');
+	if (current.count >= limit) {
+		const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+		const wait = formatRetryWait(retryAfter);
+		const message = key.startsWith('ai-user:')
+			? `Hourly AI limit reached (${limit} requests per hour). Try again in ${wait}.`
+			: `Too many attempts. Try again in ${wait}.`;
+		throw new ApiError(429, message, retryAfter);
+	}
 	current.count += 1;
 }
 
@@ -1232,15 +1264,47 @@ export function getState(user: User): AppState | null {
 	}
 }
 
+type StateVersionRow = {
+	household_id: string;
+	household_version: number | null;
+	preferences_version: number | null;
+};
+
+function formatStateEtag(
+	householdId: string,
+	userId: string,
+	householdVersion: number,
+	preferencesVersion: number
+): string {
+	return `"${hashToken(`${householdId}:${userId}:${householdVersion}:${preferencesVersion}`)}"`;
+}
+
+function readStateVersions(user: User): StateVersionRow {
+	const row = db
+		.prepare(
+			`SELECT users.household_id,
+			        household_state.version AS household_version,
+			        user_preferences.version AS preferences_version
+			 FROM users
+			 LEFT JOIN household_state ON household_state.household_id = users.household_id
+			 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
+			 WHERE users.id = ?`
+		)
+		.get(user.id) as StateVersionRow | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
+	if (row.household_id !== user.householdId)
+		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
+	return row;
+}
+
 export function getStateEtag(user: User): string {
-	assertCurrentHousehold(user);
-	const household = db
-		.prepare('SELECT version FROM household_state WHERE household_id = ?')
-		.get(user.householdId) as { version: number } | undefined;
-	const preferences = db
-		.prepare('SELECT version FROM user_preferences WHERE user_id = ?')
-		.get(user.id) as { version: number } | undefined;
-	return `"${hashToken(`${user.householdId}:${user.id}:${household?.version ?? 0}:${preferences?.version ?? 0}`)}"`;
+	const snapshot = readStateVersions(user);
+	return formatStateEtag(
+		user.householdId,
+		user.id,
+		snapshot.household_version ?? 0,
+		snapshot.preferences_version ?? 0
+	);
 }
 
 export function matchesStateEtag(ifMatchHeader: string, currentEtag: string): boolean {
@@ -1259,29 +1323,39 @@ export function matchesStateEtag(ifMatchHeader: string, currentEtag: string): bo
 	});
 }
 
-export function saveState(
+export function saveStateWithEtag(
 	user: User,
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
-): AppState {
-	const { preferences, ...stateWithoutPreferences } = value;
+): { state: AppState; etag: string } {
+	let hasRatings = false;
 	const ratings: Record<string, number> = {};
-	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
+	const sharedRecipes = value.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
-		if (rating !== undefined) ratings[recipe.id] = rating;
+		if (rating !== undefined) {
+			ratings[recipe.id] = rating;
+			hasRatings = true;
+		}
 		return sharedRecipe;
 	});
-	const shared = { ...stateWithoutPreferences, recipes: sharedRecipes };
-	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const personalPreferences: Preferences = { ...sanitizedPreferences, ratings };
+	const shared = {
+		pantry: value.pantry,
+		recipes: sharedRecipes,
+		meals: value.meals,
+		shopping: value.shopping
+	};
+	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
+	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const personalPreferences: Preferences = hasRatings
+		? { ...preferencesWithoutRatings, ratings }
+		: preferencesWithoutRatings;
+	const sharedJson = JSON.stringify(shared);
+	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		assertCurrentHousehold(user);
-		const existing = db
-			.prepare('SELECT 1 FROM household_state WHERE household_id = ?')
-			.get(user.householdId);
-		if (existing) {
+		const snapshot = readStateVersions(user);
+		if (snapshot.household_version !== null) {
 			if (conditions.ifNoneMatch?.trim() === '*') {
 				throw new ApiError(
 					412,
@@ -1290,7 +1364,13 @@ export function saveState(
 			}
 			const ifMatch = conditions.ifMatch?.trim() || '';
 			if (!ifMatch) throw new ApiError(428, 'If-Match is required to update this kitchen.');
-			if (!matchesStateEtag(ifMatch, getStateEtag(user))) {
+			const currentEtag = formatStateEtag(
+				user.householdId,
+				user.id,
+				snapshot.household_version,
+				snapshot.preferences_version ?? 0
+			);
+			if (!matchesStateEtag(ifMatch, currentEtag)) {
 				throw new ApiError(
 					412,
 					'This kitchen changed in another session. Reload its latest state and try again.'
@@ -1305,20 +1385,51 @@ export function saveState(
 			if (conditions.ifNoneMatch?.trim() !== '*')
 				throw new ApiError(428, 'If-None-Match: * is required to initialize this kitchen.');
 		}
-		db.prepare(
-			`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
-      ON CONFLICT(household_id) DO UPDATE SET state_json = excluded.state_json, version = household_state.version + 1, updated_at = excluded.updated_at`
-		).run(user.householdId, JSON.stringify(shared), now);
-		db.prepare(
-			`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
-      ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1, updated_at = excluded.updated_at`
-		).run(user.id, JSON.stringify(personalPreferences), now);
+		const householdResult = db
+			.prepare(
+				`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
+				 ON CONFLICT(household_id) DO UPDATE SET
+				   state_json = excluded.state_json,
+				   version = household_state.version + 1,
+				   updated_at = excluded.updated_at
+				 WHERE household_state.state_json <> excluded.state_json`
+			)
+			.run(user.householdId, sharedJson, now);
+		const preferencesResult = db
+			.prepare(
+				`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
+				 ON CONFLICT(user_id) DO UPDATE SET
+				   preferences_json = excluded.preferences_json,
+				   version = user_preferences.version + 1,
+				   updated_at = excluded.updated_at
+				 WHERE user_preferences.preferences_json <> excluded.preferences_json`
+			)
+			.run(user.id, personalPreferencesJson, now);
+		const nextHouseholdVersion =
+			snapshot.household_version === null
+				? 1
+				: snapshot.household_version + (Number(householdResult.changes) > 0 ? 1 : 0);
+		const nextPreferencesVersion =
+			snapshot.preferences_version === null
+				? 1
+				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
-		return { ...value, preferences: sanitizedPreferences };
+		return {
+			state: { ...value, preferences: sanitizedPreferences },
+			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
+		};
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
 	}
+}
+
+export function saveState(
+	user: User,
+	value: AppState,
+	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
+): AppState {
+	return saveStateWithEtag(user, value, conditions).state;
 }
 
 export type HouseholdMember = Pick<User, 'id' | 'name' | 'email'> & { role: 'owner' | 'member' };

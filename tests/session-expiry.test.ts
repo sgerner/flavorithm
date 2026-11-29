@@ -533,8 +533,14 @@ function createPageInstance(
 		localStorage: storage,
 		sessionStorage: createStorage(),
 		document: {
+			visibilityState: 'visible',
+			activeElement: null,
+			body: {},
+			addEventListener: () => {},
+			removeEventListener: () => {},
 			documentElement: {
 				dataset: {} as Record<string, string>,
+				style: { setProperty: () => {}, removeProperty: () => {} },
 				classList: { toggle: () => {} }
 			},
 			createElement: (tag: string) => ({
@@ -565,6 +571,8 @@ function createPageInstance(
 			history: {
 				replaceState: () => {}
 			},
+			setInterval: () => nextTimerId++,
+			clearInterval: () => {},
 			addEventListener: () => {},
 			removeEventListener: () => {},
 			scrollTo: () => {}
@@ -1170,7 +1178,7 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 		}
 		server.setInterceptor(null);
 
-		// 3. Non-ChatGPT API-key upstream 401 on /api/ai surfaces as 502 upstream provider error on main without expiring the session.
+		// 3. Non-ChatGPT API-key upstream 401 on /api/ai maps through #127 + mapSignedInAIRouteError to 409 provider_auth (and upstream 500 to 502) without expiring the session.
 		await assert.rejects(
 			() =>
 				app.callAI(
@@ -1205,8 +1213,50 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 					}
 				),
 			{
+				status: 409,
+				code: 'provider_auth',
+				message:
+					'AI provider rejected your API key. Enter a valid API key in Settings → AI connection.'
+			}
+		);
+		assert.equal(app.sessionExpired, false);
+
+		await assert.rejects(
+			() =>
+				app.callAI(
+					{
+						action: 'vision',
+						usePersonalAI: true,
+						provider: 'openai',
+						model: 'gpt-4o-mini',
+						apiKey: 'sk-valid-key',
+						image: 'data:image/png;base64,aGVsbG8='
+					},
+					async (input) => {
+						const url =
+							typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+						if (url === 'https://models.dev/api.json') {
+							return Response.json({
+								openai: {
+									name: 'OpenAI',
+									env: ['OPENAI_API_KEY'],
+									models: {
+										'gpt-4o-mini': {
+											id: 'gpt-4o-mini',
+											name: 'GPT-4o mini',
+											attachment: true,
+											tool_call: true
+										}
+									}
+								}
+							});
+						}
+						return Response.json({ error: { message: 'Upstream outage' } }, { status: 500 });
+					}
+				),
+			{
 				status: 502,
-				message: 'AI provider request failed with status 401.'
+				message: 'AI provider request failed with status 500. Please try again.'
 			}
 		);
 		assert.equal(app.sessionExpired, false);
@@ -1292,6 +1342,55 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 			}
 		);
 		assert.equal(app.sessionExpired, false);
+
+		// 6. #127 missing-account 404 (chatgpt_account_not_found) and 429 Retry-After quota errors leave sessionExpired false and format wait times cleanly.
+		await assert.rejects(
+			() =>
+				app.callAI({
+					action: 'vision',
+					usePersonalAI: true,
+					provider: 'chatgpt',
+					connectionId: 'missing-chatgpt-account',
+					model: 'gpt-4o-mini',
+					image: 'data:image/png;base64,aGVsbG8='
+				}),
+			{
+				status: 404,
+				code: 'chatgpt_account_not_found'
+			}
+		);
+		assert.equal(app.sessionExpired, false);
+
+		server.setInterceptor((url) =>
+			url.pathname === '/api/ai'
+				? Response.json(
+						{ error: 'AI quota reached for this hour.', code: 'rate_limited' },
+						{ status: 429, headers: { 'Retry-After': '120' } }
+					)
+				: null
+		);
+		try {
+			await assert.rejects(
+				() =>
+					app.callAI({
+						action: 'vision',
+						usePersonalAI: true,
+						provider: 'chatgpt',
+						connectionId: liveAccount.id,
+						model: 'gpt-4o-mini',
+						image: 'data:image/png;base64,aGVsbG8='
+					}),
+				{
+					status: 429,
+					code: 'rate_limited',
+					retryAfter: 120,
+					message: 'AI quota reached for this hour. Try again in 2 minutes.'
+				}
+			);
+			assert.equal(app.sessionExpired, false);
+		} finally {
+			server.setInterceptor(null);
+		}
 
 		// Kitchen sync continues scheduling and syncing edits after provider errors.
 		const syncCountBeforeEdit = app.autoSyncCount;
