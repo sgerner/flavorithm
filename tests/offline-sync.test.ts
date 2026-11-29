@@ -4,6 +4,7 @@ import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
 import {
 	clearPendingJournalRecords,
+	cloneSnapshot,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	isKitchenState,
@@ -1859,4 +1860,34 @@ test('offline journal validates shopping provenance fields and merges disjoint d
 	});
 	assert.equal(merged.state.shopping[0]?.customized, true);
 	assert.equal(merged.state.shopping[0]?.requirementKey, 'olive oil::volume');
+});
+
+test('cloneSnapshot deep-clones plain objects, proxies, Dates, circular graphs, and __proto__ keys safely', () => {
+	const parsedWithProto = JSON.parse(
+		'{"__proto__":{"polluted":true},"nested":["a",1,null]}'
+	) as Record<string, unknown>;
+	const clonedProto = cloneSnapshot(parsedWithProto);
+	assert.equal(({} as { polluted?: boolean }).polluted, undefined);
+	assert.equal(Object.getPrototypeOf(clonedProto), Object.prototype);
+	assert.deepEqual(Object.getOwnPropertyDescriptor(clonedProto, '__proto__')?.value, {
+		polluted: true
+	});
+	assert.notEqual(clonedProto.nested, parsedWithProto.nested);
+
+	const proxied = new Proxy({ id: 'p1', tags: ['quick'] }, {});
+	const unproxied = cloneSnapshot(proxied);
+	unproxied.tags.push('saved');
+	assert.deepEqual(proxied.tags, ['quick']);
+
+	const stamp = new Date('2026-10-22T18:00:00.000Z');
+	const clonedDate = cloneSnapshot({ stamp });
+	assert.ok(clonedDate.stamp instanceof Date);
+	assert.notEqual(clonedDate.stamp, stamp);
+	assert.equal(clonedDate.stamp.toISOString(), stamp.toISOString());
+
+	const cyclic: Record<string, unknown> = { label: 'loop' };
+	cyclic.self = cyclic;
+	const clonedCyclic = cloneSnapshot(cyclic);
+	assert.notEqual(clonedCyclic, cyclic);
+	assert.equal(clonedCyclic.self, clonedCyclic);
 });
