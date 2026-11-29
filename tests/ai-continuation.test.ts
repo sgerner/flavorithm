@@ -416,6 +416,14 @@ function injectContinuationHook(svelteSource: string): string {
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
 		get toastMessage() { return toast; },
+		get toastUndo() { return toastUndo; },
+		get toastActionLabel() { return toastActionLabel; },
+		get editingShoppingId() { return editingShoppingId; },
+		notify,
+		dismissToast,
+		trackToastClearance,
+		startEditingShoppingItem,
+		handleWindowFocusIn,
 		isAIReady,
 		restoreAIContinuation,
 		dismissAIContinuation,
@@ -488,6 +496,17 @@ type PageContinuationApi = {
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
 	readonly toastMessage: string;
+	readonly toastUndo: (() => void) | null;
+	readonly toastActionLabel: string;
+	readonly editingShoppingId: string;
+	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
+	dismissToast: (forceRestoreFocus?: boolean, restoreFromBody?: boolean) => void;
+	trackToastClearance: (
+		node: HTMLElement,
+		message?: string
+	) => { update: () => void; destroy: () => void };
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	handleWindowFocusIn: (event: FocusEvent) => void;
 	isAIReady: () => boolean;
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
@@ -572,6 +591,9 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 function createReactivePage(options?: {
 	fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	preparePhotoImpl?: (file: File, opts?: { signal?: AbortSignal }) => Promise<string>;
+	documentImpl?: Record<string, unknown>;
+	windowImpl?: Record<string, unknown>;
+	ResizeObserverImpl?: unknown;
 }) {
 	const preparePhoto =
 		options?.preparePhotoImpl ??
@@ -718,17 +740,20 @@ function createReactivePage(options?: {
 		clearInterval,
 		localStorage: storage,
 		navigator: { onLine: true },
-		document: {
+		document: options?.documentImpl ?? {
 			getElementById: () => null,
 			querySelector: () => null
 		},
-		window: {
+		window: options?.windowImpl ?? {
 			location: {
 				assign: (url: string) => assignedUrls.push(url),
 				reload: () => {}
 			},
 			scrollTo: () => {}
 		},
+		...(options?.ResizeObserverImpl !== undefined
+			? { ResizeObserver: options.ResizeObserverImpl }
+			: {}),
 		fetch: options?.fetchImpl ?? defaultFetch
 	};
 	sandbox.globalThis = sandbox;
@@ -1323,7 +1348,8 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		assert.equal(api.editingRecipe, null);
 		assert.equal(api.editingRecipeMode, 'edit');
 
-		// 3. Escape when mobileNav is open over pantryDraft closes mobileNav first, then cancels pantryDraft
+		// 3. Escape when mobileNav is open over pantryDraft and toast closes mobileNav, then pantryDraft, then toast
+		api.notify('Chickpeas restocked.', () => {}, 'Undo');
 		api.pantryDraft = {
 			id: 'p-1',
 			quantity: 2,
@@ -1336,10 +1362,285 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.mobileNav, false);
 		assert.equal(api.pantryDraft?.id, 'p-1');
+		assert.equal(api.toastMessage, 'Chickpeas restocked.');
 
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
+		assert.equal(api.toastMessage, 'Chickpeas restocked.');
+
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.toastUndo, null);
+		assert.equal(api.toastActionLabel, 'Undo');
+
+		// 4. Escape closes modals, RecipeDetail, RecipeEditor, Basil drawer, and shopping inline edits before toast
+		api.notify('Shopping list ready.');
+		api.selected = recipe;
+		api.modal = 'settings';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, '');
+		assert.equal(api.selected?.id, 'roast-squash');
+		assert.equal(api.toastMessage, 'Shopping list ready.');
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.selected, null);
+		assert.equal(api.toastMessage, 'Shopping list ready.');
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+
+		api.notify('Basil’s changes applied.');
+		api.butlerOpen = true;
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await Promise.resolve();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.toastMessage, 'Basil’s changes applied.');
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+
+		const shoppingItem = {
+			id: 'shop-olive-oil',
+			name: 'Olive oil',
+			quantity: 1,
+			unit: 'bottle',
+			checked: false,
+			sourceKey: 'manual'
+		};
+		api.page = 'shopping';
+		api.kitchen.shopping = [shoppingItem];
+		await api.startEditingShoppingItem(shoppingItem);
+		api.notify('Tomatoes removed.');
+		assert.equal(api.editingShoppingId, 'shop-olive-oil');
+
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.toastMessage, 'Tomatoes removed.');
+
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Escape toast dismissal preserves active focus, restores non-inert focus from inside .toast, and measures wrapped toast clearance', async () => {
+	type MockFocusable = {
+		id: string;
+		isConnected: boolean;
+		inert?: boolean;
+		disabled?: boolean;
+		inToast?: boolean;
+		inInertTree?: boolean;
+		focusCalls: Array<{ preventScroll?: boolean } | undefined>;
+		focus: (opts?: { preventScroll?: boolean }) => void;
+		closest: (selector: string) => unknown;
+		hasAttribute: (attr: string) => boolean;
+	};
+
+	let activeElement: MockFocusable | Record<string, never> | null = null;
+	const docBody = {};
+	const docElementStyleProps = new Map<string, string>();
+	const docElement = {
+		style: {
+			setProperty: (prop: string, value: string) => {
+				docElementStyleProps.set(prop, value);
+			},
+			removeProperty: (prop: string) => {
+				docElementStyleProps.delete(prop);
+			}
+		}
+	};
+
+	const makeControl = (
+		id: string,
+		opts: { inToast?: boolean; isConnected?: boolean; inInertTree?: boolean; inert?: boolean } = {}
+	): MockFocusable => {
+		const ctrl: MockFocusable = {
+			id,
+			isConnected: opts.isConnected ?? true,
+			inert: opts.inert ?? false,
+			inToast: opts.inToast ?? false,
+			inInertTree: opts.inInertTree ?? false,
+			focusCalls: [],
+			focus(focusOpts) {
+				ctrl.focusCalls.push(focusOpts);
+				activeElement = ctrl;
+			},
+			closest(selector: string) {
+				if (selector === '.toast') return ctrl.inToast ? { className: 'toast' } : null;
+				if (selector === '[inert]') return ctrl.inInertTree ? { inert: true } : null;
+				return null;
+			},
+			hasAttribute(attr: string) {
+				return attr === 'inert' && Boolean(ctrl.inert);
+			}
+		};
+		return ctrl;
+	};
+
+	const editButtons = new Map<string, MockFocusable>();
+	const resizeCallbacks: Array<() => void> = [];
+	let resizeDisconnected = 0;
+
+	class MockResizeObserver {
+		callback: () => void;
+		constructor(cb: () => void) {
+			this.callback = cb;
+			resizeCallbacks.push(cb);
+		}
+		observe() {}
+		disconnect() {
+			resizeDisconnected++;
+		}
+	}
+
+	let computedToastBottom = '25px';
+	const harness = createReactivePage({
+		documentImpl: {
+			body: docBody,
+			documentElement: docElement,
+			get activeElement() {
+				return activeElement;
+			},
+			getElementById: () => null,
+			querySelector: (selector: string) => {
+				const shoppingEditMatch = selector.match(/^\[data-shopping-edit="(.+)"\]$/);
+				if (shoppingEditMatch) return editButtons.get(shoppingEditMatch[1]) ?? null;
+				return null;
+			}
+		},
+		windowImpl: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			getComputedStyle: () => ({ bottom: computedToastBottom }),
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		},
+		ResizeObserverImpl: MockResizeObserver
+	});
+
+	try {
+		const { api } = harness;
+
+		// 1. Escape outside .toast dismisses toast while keeping focus on the current list control
+		const triggerBtn = makeControl('restock-trigger');
+		const nextRowBtn = makeControl('next-row-edit');
+		activeElement = triggerBtn;
+		api.notify('Spinach added to your shopping list.', () => {}, 'Undo');
+		nextRowBtn.focus();
+		assert.equal(activeElement, nextRowBtn);
+
+		api.handleWindowKeydown({
+			key: 'Escape',
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.toastUndo, null);
+		assert.equal(activeElement, nextRowBtn);
+		assert.equal(triggerBtn.focusCalls.length, 0);
+
+		// 2. Escape while focus sits inside .toast closes .toast BEFORE inline edit and restores prior focus
+		const shoppingEditBtn = makeControl('shopping-edit-garlic');
+		editButtons.set('shop-garlic', shoppingEditBtn);
+		const shoppingInput = makeControl('shopping-input-garlic');
+		const toastUndoBtn = makeControl('toast-undo', { inToast: true });
+
+		const garlic = {
+			id: 'shop-garlic',
+			name: 'Garlic',
+			quantity: 2,
+			unit: 'head',
+			checked: false,
+			sourceKey: 'manual'
+		};
+		api.page = 'shopping';
+		api.kitchen.shopping = [garlic];
+		await api.startEditingShoppingItem(garlic);
+		shoppingInput.focus();
+		api.notify('Parsley removed.', () => {}, 'Undo');
+
+		toastUndoBtn.focus();
+		assert.equal(activeElement, toastUndoBtn);
+
+		let defaultPrevented = false;
+		api.handleWindowKeydown({
+			key: 'Escape',
+			target: toastUndoBtn,
+			preventDefault: () => {
+				defaultPrevented = true;
+			}
+		} as unknown as KeyboardEvent);
+		assert.equal(defaultPrevented, true);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.editingShoppingId, 'shop-garlic');
+		assert.equal(activeElement, shoppingInput);
+		assert.equal(shoppingInput.focusCalls.at(-1)?.preventScroll, true);
+
+		// Next Escape cancels the shopping inline edit and returns focus to shoppingEditBtn
+		api.handleWindowKeydown({
+			key: 'Escape',
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(activeElement, shoppingEditBtn);
+
+		// 3. Disconnected and [inert] return targets are skipped safely
+		const deletedRowBtn = makeControl('deleted-row', { isConnected: true });
+		const toastDismissBtn = makeControl('toast-dismiss', { inToast: true });
+		deletedRowBtn.focus();
+		api.notify('Row deleted.');
+		deletedRowBtn.isConnected = false;
+		toastDismissBtn.focus();
+		api.handleWindowKeydown({
+			key: 'Escape',
+			target: toastDismissBtn,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+		assert.equal(deletedRowBtn.focusCalls.length, 1);
+
+		const inertBackgroundBtn = makeControl('background-btn', { isConnected: true });
+		inertBackgroundBtn.focus();
+		api.notify('Saved before modal.');
+		inertBackgroundBtn.inInertTree = true;
+		api.modal = 'settings';
+		toastDismissBtn.focus();
+		api.handleWindowKeydown({
+			key: 'Escape',
+			target: toastDismissBtn,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.modal, 'settings');
+		assert.equal(inertBackgroundBtn.focusCalls.length, 1);
+		api.modal = '';
+
+		// 4. trackToastClearance writes --toast-clearance, expands on wrapped ResizeObserver updates, and cleans up
+		let mockToastHeight = 67;
+		computedToastBottom = '25px';
+		const mockToastNode = {
+			get offsetHeight() {
+				return mockToastHeight;
+			},
+			getBoundingClientRect: () => ({ height: mockToastHeight }),
+			contains: (candidate: unknown) => candidate === toastDismissBtn,
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		} as unknown as HTMLElement;
+
+		const action = api.trackToastClearance(mockToastNode, 'Short toast.');
+		assert.equal(docElementStyleProps.get('--toast-clearance'), '104px');
+
+		// Simulate mobile 40dvh wrapped toast (e.g. 338px tall at 12px bottom offset)
+		mockToastHeight = 338;
+		computedToastBottom = '12px';
+		assert.equal(resizeCallbacks.length, 1, 'Expected ResizeObserver callback');
+		resizeCallbacks[0]();
+		assert.equal(docElementStyleProps.get('--toast-clearance'), '362px');
+
+		action.destroy();
+		assert.equal(resizeDisconnected, 1);
+		assert.equal(docElementStyleProps.has('--toast-clearance'), false);
 	} finally {
 		harness.dispose();
 	}

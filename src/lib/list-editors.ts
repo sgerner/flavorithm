@@ -40,6 +40,8 @@ export type PantryExpiryOption = {
 export function createPantryDraft(item: Ingredient): PantryDraft {
 	return {
 		id: item.id,
+		name: item.name,
+		fallbackQuantity: item.quantity,
 		quantity: item.quantity,
 		unit: item.unit,
 		category: item.category.trim() || 'Pantry',
@@ -49,15 +51,20 @@ export function createPantryDraft(item: Ingredient): PantryDraft {
 
 /**
  * Commit an inline pantry draft into the pantry array, promoting sample ingredients
- * whenever any editable field changed.
+ * whenever any editable field (including name) changed and falling back to each row's
+ * existing name and quantity when cleared.
  */
 export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDraft): Ingredient[] {
-	const normalized = normalizePantryDraft(draft);
 	return pantry.map((item) => {
 		if (item.id !== draft.id) return item;
+		const normalized = normalizePantryDraft(draft, {
+			name: item.name,
+			quantity: item.quantity
+		});
 		const currentCategory = item.category.trim() || 'Pantry';
 		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 		const changed =
+			item.name !== normalized.name ||
 			item.quantity !== normalized.quantity ||
 			item.unit !== normalized.unit ||
 			currentCategory !== normalized.category ||
@@ -65,7 +72,7 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 		const updated: Ingredient = {
 			...(changed ? promoteSampleIngredient(item) : item),
 			id: item.id,
-			name: item.name,
+			name: normalized.name,
 			quantity: normalized.quantity,
 			unit: normalized.unit,
 			category: normalized.category

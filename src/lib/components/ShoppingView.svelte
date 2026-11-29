@@ -3,6 +3,7 @@
 	import { flip } from 'svelte/animate';
 	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
 	import { escapeSelectorValue, focusFirstMatching, hasLostFocus } from '#lib/focus.ts';
+	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import {
 		deleteShoppingItem,
 		normalizeShoppingItem,
@@ -78,6 +79,10 @@
 		editingShoppingSnapshot = null;
 	}
 
+	function activeFocusDoc() {
+		return typeof document !== 'undefined' ? document : null;
+	}
+
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
@@ -89,7 +94,10 @@
 		editingShoppingId = switched.id;
 		editingShoppingDraft = switched.draft;
 		await tick();
-		focusFirstMatching([`[data-shopping-name="${escapeSelectorValue(item.id)}"]`]);
+		focusFirstMatching(
+			[`[data-shopping-name="${escapeSelectorValue(item.id)}"]`],
+			activeFocusDoc()
+		);
 	}
 
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
@@ -97,7 +105,7 @@
 		applyShoppingEdit(item);
 		clearEditingShoppingState();
 		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'edit'));
+		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
 	}
 
 	async function toggleShoppingItemChecked(item: AppState['shopping'][number]) {
@@ -115,7 +123,7 @@
 		);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await tick();
-		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'check'));
+		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'check'), activeFocusDoc());
 	}
 
 	async function removeShoppingItem(item: AppState['shopping'][number]) {
@@ -136,7 +144,7 @@
 		);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
 		await tick();
-		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'));
+		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
 	}
 
 	function addShoppingQuickItem() {
@@ -172,11 +180,12 @@
 		commitInlineEdits();
 		onMovePurchasedToPantry();
 		await tick();
-		if (hasLostFocus()) {
+		const doc = activeFocusDoc();
+		if (hasLostFocus(doc)) {
 			const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter).map(
 				(entry) => entry.id
 			);
-			focusFirstMatching(shoppingFocusSelectors(survivingIds[0] ?? null, 'check'));
+			focusFirstMatching(shoppingFocusSelectors(survivingIds[0] ?? null, 'check'), doc);
 		}
 	}
 </script>
@@ -322,7 +331,7 @@
 						><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 					</div>
 					<span class="shopping-quantity"
-						>{item.quantity}
+						>{formatRecipeQuantity(item.quantity)}
 						{item.unit}<button
 							type="button"
 							class="text-button"

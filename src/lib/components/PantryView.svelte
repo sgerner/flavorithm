@@ -31,6 +31,7 @@
 		switchPantryDraft
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
+	import { filterTabsOverflow } from '#lib/recipe-collection.ts';
 	import type { AppState } from '#lib/types.ts';
 
 	let {
@@ -39,11 +40,14 @@
 		pantryFilter = $bindable('all'),
 		pantryQuery = $bindable(''),
 		pantryCategory = $bindable('all'),
+		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
+		pantryCategoryOverflow = $bindable({ left: false, right: false }),
 		hasSampleRecords,
 		scanBusy,
 		busy,
 		voiceBusy,
 		commitInlineEdits,
+		onSyncCategoryOverflow,
 		onAddIngredients,
 		onRestock,
 		onFreshKitchen,
@@ -58,11 +62,14 @@
 		pantryFilter?: string;
 		pantryQuery?: string;
 		pantryCategory?: string;
+		pantryCategoryTabs?: HTMLDivElement | null;
+		pantryCategoryOverflow?: { left: boolean; right: boolean };
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
 		busy: boolean;
 		voiceBusy: boolean;
 		commitInlineEdits: () => void;
+		onSyncCategoryOverflow?: () => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
 		onFreshKitchen: () => void;
@@ -84,12 +91,35 @@
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry));
 
+	function handleCategoryScroll() {
+		if (onSyncCategoryOverflow) {
+			onSyncCategoryOverflow();
+			return;
+		}
+		if (!pantryCategoryTabs) {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		pantryCategoryOverflow = filterTabsOverflow({
+			scrollLeft: pantryCategoryTabs.scrollLeft,
+			clientWidth: pantryCategoryTabs.clientWidth,
+			scrollWidth: pantryCategoryTabs.scrollWidth
+		});
+	}
+
+	function activeFocusDoc() {
+		return typeof document !== 'undefined' ? document : null;
+	}
+
 	async function startPantryEdit(item: AppState['pantry'][number]) {
 		const switched = switchPantryDraft(pantry, pantryDraft, item);
 		if (switched.pantry !== pantry) pantry = switched.pantry;
 		pantryDraft = switched.draft;
 		await tick();
-		focusFirstMatching(['.pantry-row.editing input[type="number"]']);
+		focusFirstMatching(
+			['.pantry-row.editing .pantry-name-input', '.pantry-row.editing input[type="number"]'],
+			activeFocusDoc()
+		);
 	}
 
 	async function savePantryEdit(restoreFocus = true) {
@@ -108,7 +138,7 @@
 		}).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await tick();
-		focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'));
+		focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), activeFocusDoc());
 	}
 
 	async function cancelPantryEdit() {
@@ -116,7 +146,7 @@
 		pantryDraft = null;
 		if (editedId) {
 			await tick();
-			focusFirstMatching(pantryFocusSelectors(editedId, 'edit'));
+			focusFirstMatching(pantryFocusSelectors(editedId, 'edit'), activeFocusDoc());
 		}
 	}
 
@@ -143,7 +173,7 @@
 		}).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await tick();
-		focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'));
+		focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
 	}
 
 	async function clearDepletedItems() {
@@ -162,8 +192,9 @@
 		}).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);
 		await tick();
-		if (hasLostFocus()) {
-			focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'));
+		const doc = activeFocusDoc();
+		if (hasLostFocus(doc)) {
+			focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
 		}
 	}
 
@@ -216,10 +247,19 @@
 	</div>{/if}
 <div class="pantry-controls">
 	<div class="pantry-filter-bar">
-		<label class="search-box pantry-search">
-			<Search size={17} aria-hidden="true" /><span class="visually-hidden">Search pantry</span
-			><input type="search" placeholder="Search pantry" bind:value={pantryQuery} />
-		</label>
+		<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
+			<Search size={17} aria-hidden="true" /><input
+				type="search"
+				aria-label="Search pantry"
+				placeholder="Search pantry"
+				bind:value={pantryQuery}
+			/>{#if pantryQuery}<button
+					type="button"
+					class="search-clear"
+					aria-label="Clear search"
+					onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+				>{/if}
+		</div>
 		<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 			{#each expiryOptions as option}<ToggleButton
 					class={{ active: pantryFilter === option.id }}
@@ -235,22 +275,37 @@
 		</div>
 	</div>
 	{#if pantryCategories.length}<div
-			class="filter-tabs pantry-categories"
-			role="group"
-			aria-label="Filter pantry by category"
+			class="filter-tabs-scroll"
+			class:can-scroll-left={pantryCategoryOverflow.left}
+			class:can-scroll-right={pantryCategoryOverflow.right}
 		>
-			<ToggleButton
-				class={{ active: pantryCategory === 'all' }}
-				pressed={pantryCategory === 'all'}
-				onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
-			>{#each pantryCategories as category (category.key)}<ToggleButton
-					class={{ active: pantryCategory.toLowerCase() === category.key }}
-					pressed={pantryCategory.toLowerCase() === category.key}
-					onclick={() =>
-						(pantryCategory =
-							pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-					>{category.label}</ToggleButton
-				>{/each}
+			<div
+				class="filter-tabs pantry-categories"
+				role="group"
+				aria-label="Filter pantry by category"
+				bind:this={pantryCategoryTabs}
+				onscroll={handleCategoryScroll}
+			>
+				<ToggleButton
+					data-category="all"
+					class={{ active: pantryCategory === 'all' }}
+					pressed={pantryCategory === 'all'}
+					onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+				>{#each pantryCategories as category (category.key)}<ToggleButton
+						data-category={category.key}
+						class={{ active: pantryCategory.toLowerCase() === category.key }}
+						pressed={pantryCategory.toLowerCase() === category.key}
+						onclick={() =>
+							(pantryCategory =
+								pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+						><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+							class="category-count"
+							>{category.count}<span class="visually-hidden"
+								>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+							></span
+						></ToggleButton
+					>{/each}
+			</div>
 		</div>{/if}
 </div>
 <div class="pantry-table">
@@ -284,10 +339,19 @@
 							<div class="pantry-edit-header">
 								<span class="pantry-ingredient">
 									<span class="ingredient-symbol" aria-hidden="true"
-										>{ingredientEmoji(item.name)}</span
+										>{ingredientEmoji(pantryDraft.name || item.name)}</span
 									><span class="ingredient-title-line"
-										><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-										>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+										><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
+											>Ingredient name for <span id={`pantry-item-${itemDomId}`}>{item.name}</span
+											></label
+										><input
+											id={`pantry-name-${itemDomId}`}
+											class="pantry-name-input"
+											type="text"
+											maxlength="200"
+											bind:value={pantryDraft.name}
+											onkeydown={handlePantryInputKeydown}
+										/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 									>
 								</span>
 								<div class="pantry-edit-actions">
@@ -477,6 +541,7 @@
 		flex-direction: column;
 		gap: 10px;
 		margin: 18px 0 10px;
+		min-width: 0;
 	}
 	.pantry-filter-bar {
 		display: flex;
@@ -491,13 +556,26 @@
 		min-height: 44px;
 	}
 	.pantry-search input {
+		flex: 1 1 auto;
 		width: 100%;
 		min-width: 0;
 		font-size: 14px;
 		padding: 9px 10px;
 	}
 	.pantry-categories {
+		position: relative;
 		padding-bottom: 4px;
+	}
+	.pantry-categories :global(button) {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.pantry-categories .category-count,
+	.expiry-filters .expiry-count {
+		min-width: 22px;
+		padding: 2px 5px;
+		background: color-mix(in srgb, currentColor 12%, transparent);
+		text-align: center;
 	}
 	.expiry-filters {
 		display: flex;
@@ -521,12 +599,6 @@
 		color: var(--ink);
 		border: 2px solid var(--chip-active-border);
 		font-weight: 700;
-	}
-	.expiry-filters .expiry-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -645,6 +717,25 @@
 		justify-content: space-between;
 		gap: 10px;
 		flex-wrap: wrap;
+	}
+	.pantry-edit-header > .pantry-ingredient {
+		flex: 1 1 220px;
+		min-width: 0;
+	}
+	.pantry-edit-header .ingredient-title-line {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.pantry-name-input {
+		flex: 1 1 160px;
+		min-width: 0;
+		min-height: 40px;
+		padding: 7px 9px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.pantry-edit-actions {
 		display: flex;
@@ -771,10 +862,48 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-edit-header > .pantry-ingredient {
+			flex: 1 1 100%;
+		}
+		.pantry-name-input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
 		.pantry-edit-fields {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
 		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-name-input,
 		.pantry-field input {
 			min-height: 44px;
 			padding: 8px;

@@ -497,7 +497,7 @@ try {
 	assert.match(rowSwitchState.row1Text, /Farmstand/);
 	assert.match(rowSwitchState.row1Text, /2026-12-22/);
 	assert.equal(rowSwitchState.row1HasSampleBadge, false, 'Edited sample row must promote sample');
-	assert.equal(rowSwitchState.activeId, 'pantry-amount-p-sample-2');
+	assert.equal(rowSwitchState.activeId, 'pantry-name-p-sample-2');
 
 	// =========================================================================
 	// 2. Active pantry edit commits before /api/ai in Basil chat & recipe generation
@@ -829,9 +829,7 @@ try {
 		'Pantry category pills'
 	);
 	await cdp.eval(`(() => {
-		Array.from(document.querySelectorAll('.pantry-categories button'))
-			.find((b) => b.textContent?.trim() === 'Produce')
-			?.click();
+		document.querySelector('.pantry-categories button[data-category="produce"]')?.click();
 	})()`);
 	await pause(80);
 
