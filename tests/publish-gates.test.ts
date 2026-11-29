@@ -12,6 +12,7 @@ const ciWorkflowPath = resolve('.github/workflows/ci.yml');
 const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
+const agentsDocPath = resolve('AGENTS.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -579,4 +580,24 @@ test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci comm
 			);
 		}
 	}
+});
+
+test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+
+	assert.match(
+		securityWorkflow,
+		/audit:\s[\s\S]*?run:\s*npm ci --ignore-scripts[\s\S]*?run:\s*npm audit --audit-level=high(?:\s|$)/
+	);
+	assert.doesNotMatch(
+		securityWorkflow,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+
+	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
+	assert.doesNotMatch(
+		agentsDoc,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
 });
