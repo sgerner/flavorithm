@@ -107,6 +107,7 @@ type ConnectionHarnessApi = {
 	readonly connectionPoll: ConnectionPollHandle | undefined;
 	readonly connectionPopup: MockPopup | null;
 	readonly connectionAttempt: number;
+	readonly aiController: AbortController | undefined;
 	pendingAIContinuation: PendingAIContinuation | null;
 	resumeDialog: ResumeDialog;
 	readonly importSession: {
@@ -121,6 +122,7 @@ type ConnectionHarnessApi = {
 	readonly toast: string;
 	clearPendingAIState: () => void;
 	clearAIConnectionState: () => void;
+	startAIRequest: () => AbortController;
 	refreshConnections: () => Promise<void>;
 	refreshAISettings: () => Promise<void>;
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
@@ -169,6 +171,7 @@ function injectConnectionHook(svelteSource: string): string {
 		get connectionPoll() { return connectionPoll; },
 		get connectionPopup() { return connectionPopup; },
 		get connectionAttempt() { return connectionAttempt; },
+		get aiController() { return aiController; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get resumeDialog() { return resumeDialog; },
@@ -177,6 +180,7 @@ function injectConnectionHook(svelteSource: string): string {
 		get toast() { return toast; },
 		clearPendingAIState,
 		clearAIConnectionState,
+		startAIRequest,
 		refreshConnections,
 		refreshAISettings,
 		openSettings,
@@ -443,6 +447,7 @@ function createConnectionHarness(options?: {
 		TypeError,
 		RangeError,
 		DOMException,
+		AbortController,
 		AbortSignal,
 		CSS: { escape: (value: string) => value },
 		Promise,
@@ -651,9 +656,14 @@ test('reset and cancel helpers teardown polls, popups, and pending device logins
 	assert.equal(readApi().connectionPoll?.active, true);
 	assert.equal(harness.popups[0]?.closeCalls, 0);
 
-	// 4. clearAIConnectionState stops poll and closes popup while keeping clearPendingAIState separate
+	// 4. clearAIConnectionState stops poll, closes popup, and aborts active aiController while keeping clearPendingAIState separate
 	harness.api.apiKey = 'sk-secret';
+	const activeController = harness.api.startAIRequest();
+	assert.equal(activeController.signal.aborted, false);
+	assert.equal(readApi().aiController, activeController);
 	harness.api.clearAIConnectionState();
+	assert.equal(activeController.signal.aborted, true);
+	assert.equal(readApi().aiController, undefined);
 	assert.equal(readApi().connectionAttempt, attemptDuringOAuth + 1);
 	assert.equal(readApi().connectionActive, false);
 	assert.equal(readApi().connectionBusy, false);
