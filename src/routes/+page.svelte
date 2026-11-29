@@ -5107,11 +5107,12 @@
 				>{/each}
 		</nav>
 		<div class="bottom-nav">
-			<button onclick={household}
+			<button type="button" onclick={household}
 				><Users size={18} aria-hidden="true" />
 				{ACTION_LABELS.myHousehold}
 				<Plus size={15} aria-hidden="true" /></button
-			><button onclick={() => openSettings()}><Settings size={18} /> Settings & themes</button
+			><button type="button" onclick={() => openSettings()}
+				><Settings size={18} aria-hidden="true" /> Settings & themes</button
 			><ToggleButton
 				pressed={kitchen.preferences.dark}
 				onclick={() => {

@@ -4746,6 +4746,12 @@ textarea[aria-invalid='true'] {
 	}
 
 	.profile-button small {
+		position: static;
+		width: auto;
+		height: auto;
+		overflow: visible;
+		clip: auto;
+		white-space: normal;
 		display: block;
 	}
 
@@ -4779,17 +4785,23 @@ textarea[aria-invalid='true'] {
 	}
 
 	.topbar-actions {
-		gap: 10px;
+		gap: 8px;
+		flex-wrap: wrap;
+		justify-content: flex-end;
 	}
 
 	.main-content {
-		padding: 16px max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left));
+		padding-top: 16px;
+		padding-right: max(20px, env(safe-area-inset-right));
+		padding-bottom: max(calc(6.5rem + env(safe-area-inset-bottom)), var(--toast-clearance, 0px));
+		padding-left: max(20px, env(safe-area-inset-left));
 	}
 
 	.page-heading {
 		margin-bottom: 12px;
 		gap: 12px;
 		flex-direction: row;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 	}
@@ -4819,7 +4831,7 @@ textarea[aria-invalid='true'] {
 		justify-content: center;
 		min-width: 44px;
 		min-height: 44px;
-		padding: 6px 0 6px 8px;
+		padding: 6px 0;
 		margin: 0;
 		border: 0;
 		font-size: 14px;

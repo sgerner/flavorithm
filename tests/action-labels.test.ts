@@ -684,6 +684,13 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 	const butlerPanel = butlerOpenIds.get('butler-panel');
 	assert.ok(butlerPanel, 'expected #butler-panel when open');
 	const butlerHeader = queryAll(butlerPanel, (el) => el.tag === 'header')[0]!;
+	const butlerPauseBtns = queryAll(
+		butlerHeader,
+		(el) => el.tag === 'button' && accessibleName(el, butlerOpenIds) === 'Pause animations'
+	);
+	assert.equal(butlerPauseBtns.length, 1, 'expected Pause animations ToggleButton in header');
+	assert.equal(butlerPauseBtns[0]!.attrs.get('type'), 'button');
+	assert.equal(butlerPauseBtns[0]!.attrs.get('aria-pressed'), 'false');
 	const butlerCloseBtns = queryAll(
 		butlerHeader,
 		(el) => el.tag === 'button' && accessibleName(el, butlerOpenIds) === CLOSE_DIALOG_LABEL

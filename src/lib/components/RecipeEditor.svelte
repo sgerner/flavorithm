@@ -639,6 +639,9 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
+	#recipe-editor-title {
+		margin-right: 44px;
+	}
 	.recipe-editor-dialog :global(.full-field) {
 		grid-column: 1 / -1;
 	}

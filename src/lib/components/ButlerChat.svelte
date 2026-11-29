@@ -14,6 +14,7 @@
 	} from '@lucide/svelte';
 	import { BASIL_CHAT_LABEL } from '#lib/action-labels.ts';
 	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
+	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
@@ -325,20 +326,20 @@
 				<h2>Basil</h2>
 				<p>{status}</p>
 			</div>
-			<button
-				type="button"
+			<ToggleButton
 				class="icon-button"
-				aria-pressed={paused}
-				aria-label="Pause animations"
+				pressed={paused}
+				label="Pause animations"
 				title="Pause animations"
-				onclick={togglePause}><Pause size={17} /></button
+				onclick={togglePause}><Pause size={17} aria-hidden="true" /></ToggleButton
 			>
 			<button
+				type="button"
 				class="icon-button"
 				onclick={clear}
 				disabled={working || messages.length === 0}
 				aria-label="Clear conversation"
-				title="Clear conversation"><RotateCcw size={17} /></button
+				title="Clear conversation"><RotateCcw size={17} aria-hidden="true" /></button
 			>
 			<DialogCloseButton size={20} onclick={close} />
 		</header>
@@ -578,10 +579,13 @@
 		padding: 10px;
 		border-radius: 8px;
 	}
-	header :global(.icon-button:hover) {
+	header
+		:global(
+			.icon-button:hover:not(:disabled):not([aria-disabled='true']):not([aria-pressed='true'])
+		) {
 		background: var(--wash);
 	}
-	.icon-button[aria-pressed='true'] {
+	header :global(.icon-button[aria-pressed='true']) {
 		background: var(--ink);
 		color: var(--surface);
 	}
@@ -848,6 +852,12 @@
 			outline-offset: 2px;
 			box-shadow: none;
 		}
+		header :global(.icon-button[aria-pressed='true']) {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
+		}
 		.butler-transcript:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
@@ -942,6 +952,10 @@
 		}
 	}
 	@media (pointer: coarse) {
+		.butler-launcher {
+			min-width: 44px;
+			min-height: 44px;
+		}
 		textarea {
 			font-size: 16px;
 		}
