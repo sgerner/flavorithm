@@ -436,6 +436,10 @@ function injectContinuationHook(svelteSource: string): string {
 		saveImportedRecipe,
 		shoppingFor,
 		toggleRecipeHidden,
+		planRecipe,
+		openCookDialog,
+		markMealCooked,
+		applyButler,
 		rateSelected(n: number | undefined) {
 			if (!selected) return;
 			kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
@@ -596,6 +600,10 @@ type PageContinuationApi = {
 	saveImportedRecipe: (recipe: Recipe) => void;
 	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
 	toggleRecipeHidden: (recipe: Recipe) => void;
+	planRecipe: (recipe: Recipe, servings?: number) => void;
+	openCookDialog: (meal: AppState['meals'][number]) => void;
+	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
 	rateSelected: (n: number | undefined) => void;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
@@ -2071,6 +2079,120 @@ test('saveEditedRecipe keeps manual non-zero nutrition fresh, skips refresh prom
 		assert.equal(api.toastMessage, 'Recipe updated. Refresh its nutrition estimate.');
 		assert.equal(api.kitchen.recipes[0].nutritionStale, true);
 		assert.deepEqual(api.recipes, []);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('meal completion and Basil cook mode preserve existing selection invariants across sync and orphaned meals', async () => {
+	let serverState = dataMod.createNewUserState();
+	let serverEtag = 'etag-cook-1';
+	let etagCounter = 1;
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body ?? '{}')) as { state: AppState };
+				serverState = JSON.parse(JSON.stringify(body.state));
+				serverEtag = `etag-cook-${++etagCounter}`;
+				return new Response(JSON.stringify({ state: JSON.parse(JSON.stringify(serverState)) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(
+					JSON.stringify({
+						state: JSON.parse(JSON.stringify(serverState)),
+						userId: userA.id,
+						householdId: userA.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const baseline = dataMod.createNewUserState();
+		const pasta = { ...makeRecipe('pasta-night', 'Herb Rigatoni'), image: '' };
+		const soup = { ...makeRecipe('soup-night', 'Tomato Bisque'), image: '' };
+		baseline.recipes = [pasta, soup];
+		baseline.meals = [
+			{
+				id: 'meal-pasta',
+				date: '2026-11-29',
+				slot: 'Dinner',
+				recipeId: 'pasta-night',
+				servings: 6
+			}
+		];
+		serverState = JSON.parse(JSON.stringify(baseline));
+		api.initKitchenSyncForTest({ ...userA }, baseline, serverEtag);
+
+		// Basil recipe.open in cook mode opens cookMeal without clearing any open selected recipe.
+		api.openRecipeDetail('soup-night', { servings: 2, tab: 'nutrition' });
+		const snapshotBeforeButler = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[{ type: 'recipe.open', id: 'pasta-night', mode: 'cook' }],
+			snapshotBeforeButler
+		);
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(api.selectedRecipeId, 'soup-night');
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.selectedRecipeId, 'soup-night');
+
+		// Completing a meal opens the cooked recipe by ID at meal.servings on the recipe tab and survives sync.
+		api.openCookDialog(api.kitchen.meals.find((m) => m.id === 'meal-pasta')!);
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.selectedRecipeId, 'pasta-night');
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.toastMessage, 'Marked cooked. How did you like Herb Rigatoni?');
+
+		const preSyncSelected = api.selected!;
+		await new Promise((resolve) => setTimeout(resolve, 550));
+		const postSyncStored = api.kitchen.recipes.find((r) => r.id === 'pasta-night')!;
+		assert.notEqual(postSyncStored, preSyncSelected);
+		assert.equal(api.selected, postSyncStored);
+		api.rateSelected(5);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'pasta-night')?.rating, 5);
+
+		// Completing an orphaned meal whose recipe is missing preserves any existing selected recipe.
+		api.kitchen.meals = [
+			...api.kitchen.meals,
+			{
+				id: 'meal-orphan',
+				date: '2026-11-29',
+				slot: 'Lunch',
+				recipeId: 'deleted-recipe',
+				servings: 3
+			}
+		];
+		api.selectedDetailTab = 'nutrition';
+		api.openCookDialog(api.kitchen.meals.find((m) => m.id === 'meal-orphan')!);
+		await api.markMealCooked();
+		assert.equal(api.selectedRecipeId, 'pasta-night');
+		assert.equal(api.selectedMealServings, 3);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.toastMessage, 'Meal marked cooked.');
 	} finally {
 		harness.dispose();
 	}

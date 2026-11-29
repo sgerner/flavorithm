@@ -3058,12 +3058,8 @@
 					const meal = kitchen.meals.find(
 						(item) => item.recipeId === recipe.id && !item.completedAt
 					);
-					if (meal) {
-						clearSelectedRecipe();
-						openCookDialog(meal);
-					} else {
-						openRecipeDetail(recipe.id);
-					}
+					if (meal) openCookDialog(meal);
+					else openRecipeDetail(recipe.id);
 				} else {
 					openRecipeDetail(recipe?.id);
 				}
@@ -3952,7 +3948,7 @@
 	function planRecipe(r: Recipe, servings = r.servings) {
 		resetMealDialogState();
 		plannedServings = servings;
-		openRecipeDetail(r.id);
+		selectedRecipeId = r.id;
 		mealDate = dateKey(new Date());
 		mealSlot = 'Dinner';
 		formSubmitted = false;
@@ -4030,7 +4026,9 @@
 		resetMealDialogState();
 		modal = '';
 		const recipe = kitchen.recipes.find((item) => item.id === recipeId);
-		openRecipeDetail(recipe?.id, { servings: servingsCooked });
+		selectedMealServings = servingsCooked;
+		selectedDetailTab = 'recipe';
+		if (recipe) selectedRecipeId = recipe.id;
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
