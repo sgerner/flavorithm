@@ -129,10 +129,13 @@ function injectPlannerHook(svelteSource: string): string {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
 				getUser: () => user,
-				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+				getState: () => getSanitizedKitchen(),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					kitchen = sanitized;
 					markKitchenClean();
+					unmodifiedSyncEchoJson = serialized;
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -1208,6 +1211,7 @@ function createMountedPageHarness(options: {
 		removeEventListener: docEvents.removeEventListener,
 		getElementById: () => null
 	};
+	const unrefSetInterval = (fn: () => void, ms?: number) => setInterval(fn, ms).unref();
 	const windowMock = {
 		localStorage: storage,
 		location: {
@@ -1219,6 +1223,10 @@ function createMountedPageHarness(options: {
 			replaceState: () => {}
 		},
 		scrollTo: () => {},
+		setTimeout,
+		clearTimeout,
+		setInterval: unrefSetInterval,
+		clearInterval,
 		addEventListener: winEvents.addEventListener,
 		removeEventListener: winEvents.removeEventListener
 	};
@@ -1264,7 +1272,7 @@ function createMountedPageHarness(options: {
 		queueMicrotask,
 		setTimeout,
 		clearTimeout,
-		setInterval,
+		setInterval: unrefSetInterval,
 		clearInterval,
 		localStorage: storage,
 		navigator: navigatorMock,
@@ -1283,6 +1291,7 @@ function createMountedPageHarness(options: {
 	svelteClient.flush();
 	return {
 		api,
+		storage: storage as unknown as Storage,
 		storageStore,
 		journalWrites,
 		guestWrites,
@@ -1895,4 +1904,131 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('mounted +page.svelte preserves conflicted journal entries across unmodified setState echo and flushes microtasks before releasing writer lease on unmount', async () => {
+	const signedInUser: User = {
+		id: 'u-echo',
+		name: 'Chef Grace',
+		email: 'grace@example.test',
+		householdId: 'h-echo'
+	};
+	const base = dataMod.createNewUserState();
+	base.preferences.maxTime = 45;
+	let serverState = structuredClone(base);
+	let serverEtag = '"etag-1"';
+	let logoutCalls = 0;
+
+	const harness = createMountedPageHarness({
+		fetch: async (input, init) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user: signedInUser,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/auth') && method === 'POST') {
+				logoutCalls += 1;
+				return Response.json({ ok: true });
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ connected: false, accounts: [] });
+			}
+			if (url.endsWith('/api/state') && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			throw new Error(`Unexpected fetch ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsyncTurns(8);
+		assert.equal(harness.api.user?.id, signedInUser.id);
+		assert.equal(harness.api.kitchen.preferences.maxTime, 45);
+
+		const peerSync = syncMod.createKitchenSync({
+			storage: harness.storage,
+			getUser: () => signedInUser,
+			getState: () => structuredClone(serverState),
+			setState: () => {},
+			onStatus: () => {},
+			transport: () => {
+				throw new Error('Unused peer transport');
+			}
+		});
+		peerSync.initialize(signedInUser, structuredClone(base), '"etag-1"');
+
+		// Go offline and stage maxTime = 20 on this tab.
+		harness.setOnline(false);
+		harness.api.kitchen.preferences.maxTime = 20;
+		await harness.flushTick();
+
+		// Simulate the concurrent leased peer tab staging maxTime = 60 and the server also advancing to 60.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		const peerEdit = structuredClone(base);
+		peerEdit.preferences.maxTime = 60;
+		peerSync.stage(peerEdit);
+
+		serverState = structuredClone(base);
+		serverState.preferences.maxTime = 60;
+		serverEtag = '"etag-2"';
+
+		// Re-adopt remote state via adoptKitchen -> initialize -> setState (viewState becomes 60 while own slot stays 20).
+		harness.setOnline(true);
+		harness.api.adoptKitchen(serverState);
+		await flushAsyncTurns(4);
+		assert.equal(harness.api.kitchen.preferences.maxTime, 60);
+		const journalKeysBeforeLogout = [...harness.storageStore.keys()].filter((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		);
+		assert.equal(journalKeysBeforeLogout.length, 2);
+
+		// Calling logout() without modifying kitchen runs flushKitchen() with { echo: true }, preserving own slot (20) and blocking logout on unresolved conflict.
+		await harness.api.logout();
+		assert.equal(logoutCalls, 0);
+		assert.equal(
+			[...harness.storageStore.keys()].filter((key) =>
+				key.startsWith('flavorithm-pending-journal:')
+			).length,
+			2,
+			'unmodified sync echo must not retire conflicted own journal slot during flushKitchen()'
+		);
+
+		// Schedule a microtask edit right before unmount: dispose() must flush the edit into the journal AND still release this tab's writer lease.
+		peerSync.releaseLease();
+		harness.api.kitchen.preferences.allergies = 'sesame';
+		harness.flush();
+	} finally {
+		harness.dispose();
+	}
+
+	const remainingLeases = [...harness.storageStore.keys()].filter((key) =>
+		key.startsWith('flavorithm-writer-lease:')
+	);
+	assert.equal(
+		remainingLeases.length,
+		0,
+		'unmount must flush pending persistence before releasing writer lease so no orphaned lease remains'
+	);
+	const savedOwnRecords = [...harness.storageStore.entries()]
+		.filter(([key]) => key.startsWith('flavorithm-pending-journal:'))
+		.map(([, raw]) => JSON.parse(raw));
+	assert.equal(
+		savedOwnRecords.some((entry) => entry.local?.preferences?.allergies === 'sesame'),
+		true,
+		'unmount flush durably stages pending microtask edit'
+	);
 });
