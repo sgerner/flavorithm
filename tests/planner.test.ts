@@ -152,13 +152,10 @@ function injectPlannerHook(svelteSource: string): string {
 		set pantryInput(value: string) { pantryInput = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
-		get modal() { return modal; },
-		set modal(value: string) { modal = value; },
 		addIngredients,
 		movePurchasedToPantry,
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
-		get toastUndo() { return toastUndo; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -273,12 +270,10 @@ type PlannerHarnessApi = {
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	pantryInput: string;
 	stagedScanFile: File | null;
-	modal: string;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	movePurchasedToPantry: () => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
-	readonly toastUndo: (() => void) | null;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
