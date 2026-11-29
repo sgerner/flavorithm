@@ -469,6 +469,7 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
+		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		kitchenLoaded = false;
@@ -590,6 +591,72 @@
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
 	let verificationBusy = $state(false);
+	let profileName = $state('');
+	let profileEmail = $state('');
+	let profileCurrentPassword = $state('');
+	let profileBusy = $state(false);
+	let profileError = $state('');
+	let profileSubmitted = $state(false);
+	let profileFormEl = $state<HTMLFormElement | undefined>();
+	let currentPassword = $state('');
+	let newPassword = $state('');
+	let confirmNewPassword = $state('');
+	let passwordBusy = $state(false);
+	let passwordError = $state('');
+	let passwordSubmitted = $state(false);
+	let passwordFormEl = $state<HTMLFormElement | undefined>();
+	let profileEmailChanged = $derived(
+		Boolean(user && profileEmail.trim().toLowerCase() !== user.email.toLowerCase())
+	);
+	let profileDirty = $derived(
+		Boolean(user && (profileName.trim() !== user.name || profileEmailChanged))
+	);
+	let profileNameError = $derived(profileSubmitted ? validateRegistrationName(profileName) : '');
+	let profileEmailError = $derived(profileSubmitted ? validateEmail(profileEmail, 'register') : '');
+	let profilePasswordError = $derived(
+		profileSubmitted && profileEmailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: ''
+	);
+	let currentPasswordError = $derived(
+		passwordSubmitted ? validatePassword(currentPassword, 'login') : ''
+	);
+	let newPasswordError = $derived(
+		passwordSubmitted ? validatePassword(newPassword, 'register') : ''
+	);
+	let confirmPasswordError = $derived(
+		passwordSubmitted
+			? confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register')
+			: ''
+	);
+	let lastProfileUserKey = '';
+	$effect(() => {
+		const nextKey = user ? `${user.id}:${user.name}:${user.email}` : '';
+		if (nextKey !== lastProfileUserKey) {
+			lastProfileUserKey = nextKey;
+			profileName = user?.name ?? '';
+			profileEmail = user?.email ?? '';
+			profileCurrentPassword = '';
+			profileError = '';
+			profileSubmitted = false;
+		}
+	});
+	function resetAccountForms(account: User | null = user) {
+		profileName = account?.name ?? '';
+		profileEmail = account?.email ?? '';
+		profileCurrentPassword = '';
+		profileError = '';
+		profileSubmitted = false;
+		currentPassword = '';
+		newPassword = '';
+		confirmNewPassword = '';
+		passwordError = '';
+		passwordSubmitted = false;
+	}
 	type ChatGPTAccount = {
 		id: string;
 		label: string;
@@ -722,6 +789,16 @@
 	let recoverEmailError = $derived(
 		formSubmitted && modal === 'recover' ? validateEmail(email, 'recover') : ''
 	);
+	let cliRecoverEmailError = $derived(
+		modal === 'recover' && !capabilities.emailDelivery && email.trim()
+			? validateEmail(email, 'recover')
+			: ''
+	);
+	let cliRecoverCommandEmail = $derived(
+		email.trim() && !validateEmail(email, 'recover')
+			? email.trim().toLowerCase()
+			: 'you@example.com'
+	);
 	let resetPasswordError = $derived(
 		formSubmitted && modal === 'reset' ? validatePassword(password, 'reset') : ''
 	);
@@ -740,7 +817,6 @@
 			emailDelivery: Boolean(data.capabilities?.emailDelivery),
 			recipeSearch: Boolean(data.capabilities?.recipeSearch)
 		};
-		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
 		const sameUser = Boolean(
@@ -1834,6 +1910,7 @@
 					stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
+					resetAccountForms(nextUser);
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
@@ -1922,6 +1999,7 @@
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			resetAccountForms(null);
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -2060,6 +2138,7 @@
 		}
 		modal = 'settings';
 		error = '';
+		resetAccountForms(user);
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
 				? 'ai-connection-heading'
@@ -2069,7 +2148,11 @@
 		await runOpenSettingsWorkflow({
 			initialUserId: user?.id ?? null,
 			getCurrentUserId: () => user?.id ?? null,
-			refreshAuth,
+			refreshAuth: async () => {
+				const result = await refreshAuth();
+				resetAccountForms(user);
+				return result;
+			},
 			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
 			onReadyToFocus: headingId
 				? async () => {
@@ -4005,6 +4088,7 @@
 			inviteCode = '';
 			currentInviteId = '';
 		}
+		if (modal === 'settings') resetAccountForms(user);
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
 			clearVoiceSession();
 		}
@@ -4249,6 +4333,7 @@
 					clearAIConnectionState();
 					resetPantryFilters();
 					deletePassword = '';
+					resetAccountForms(null);
 					stateEtag = null;
 					kitchen = createInitialState();
 					cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -4280,6 +4365,92 @@
 			verificationBusy = false;
 		}
 	}
+	async function saveAccountProfile(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		const nextName = profileName.trim();
+		const nextEmail = profileEmail.trim();
+		const emailChanged = nextEmail.toLowerCase() !== user.email.toLowerCase();
+		profileError = '';
+		error = '';
+		const nameErr = validateRegistrationName(profileName);
+		const emailErr = validateEmail(profileEmail, 'register');
+		const passErr = emailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: '';
+		if (nameErr || emailErr || passErr) {
+			profileSubmitted = true;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+			return;
+		}
+		profileSubmitted = false;
+		profileBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'updateAccountProfile',
+				name: nextName,
+				email: nextEmail,
+				...(emailChanged ? { currentPassword: profileCurrentPassword } : {})
+			});
+			user = result.user;
+			try {
+				localStorage.setItem('flavorithm-last-account', JSON.stringify(result.user));
+			} catch {}
+			resetAccountForms(result.user);
+			notify(
+				emailChanged
+					? 'Account email updated. Other sessions have been signed out and verification has been reset.'
+					: 'Display name updated.'
+			);
+		} catch (e) {
+			profileError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+		} finally {
+			profileBusy = false;
+		}
+	}
+	async function submitPasswordChange(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		passwordError = '';
+		error = '';
+		const curErr = validatePassword(currentPassword, 'login');
+		const nextErr = validatePassword(newPassword, 'register');
+		const confirmErr =
+			confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register');
+		if (curErr || nextErr || confirmErr) {
+			passwordSubmitted = true;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+			return;
+		}
+		passwordSubmitted = false;
+		passwordBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'changePassword',
+				currentPassword,
+				newPassword
+			});
+			user = result.user;
+			currentPassword = '';
+			newPassword = '';
+			confirmNewPassword = '';
+			notify('Password updated. Other sessions have been signed out.');
+		} catch (e) {
+			passwordError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+		} finally {
+			passwordBusy = false;
+		}
+	}
 	async function recover(event: SubmitEvent) {
 		event.preventDefault();
 		if (managedAuth) {
@@ -4288,7 +4459,7 @@
 		}
 		if (modal !== 'reset' && !capabilities.emailDelivery) {
 			error =
-				'Password recovery is unavailable. Ask the server operator to configure email delivery.';
+				'Email recovery is unavailable on this server. Reset the password with npm run auth:reset-password.';
 			return;
 		}
 		error = '';
@@ -4320,6 +4491,7 @@
 						// Ignore blocked browser storage.
 					}
 					user = null;
+					resetAccountForms(null);
 					inviteCode = '';
 					currentInviteId = '';
 					joinCode = '';
@@ -5969,17 +6141,18 @@
 							>Edit my taste preferences <SlidersHorizontal size={16} /></button
 						>
 					</div>
-					{#if user}<div class="settings-section">
-							<h3>{managedAuth ? 'Organization account' : 'Account email'}</h3>
-							<p class="muted">
-								{user.email}{managedAuth
-									? ' · Managed by your identity provider'
-									: ` · ${user.emailVerified ? 'Verified' : 'Not verified'}`}
-							</p>
-							{#if !managedAuth}
-								{#if user.emailVerified}<p class="muted">
+					{#if user}{#if managedAuth}<div class="settings-section">
+								<h3>Organization account</h3>
+								<p class="muted">{user.email} · Managed by your identity provider</p>
+							</div>{:else}<div class="settings-section account-controls">
+								<h3>Account profile</h3>
+								<p class="muted">
+									{user.email} · {user.emailVerified ? 'Verified' : 'Not verified'}
+								</p>
+								{#if user.emailVerified}<p class="field-help">
 										Email verification is optional for using your kitchen.
 									</p>{:else}<button
+										type="button"
 										class="secondary"
 										aria-describedby={!capabilities.emailDelivery
 											? 'settings-email-delivery-help'
@@ -5994,8 +6167,150 @@
 											Email delivery is unavailable. Ask the server operator to configure email
 											delivery.
 										</p>{/if}{/if}
-							{/if}
-						</div>{/if}
+								<form
+									novalidate
+									class="account-form"
+									bind:this={profileFormEl}
+									onsubmit={saveAccountProfile}
+								>
+									<FormField
+										id="profile-name"
+										label="Display name"
+										error={profileNameError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profileNameError || profileError)}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												maxlength="80"
+												autocomplete="name"
+												bind:value={profileName}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="profile-email"
+										label="Email address"
+										error={profileEmailError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profileEmailError || profileError)}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												type="email"
+												maxlength="254"
+												autocomplete="email"
+												bind:value={profileEmail}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="profile-current-password"
+										label="Current password"
+										help={profileEmailChanged
+											? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
+											: 'Required only when changing your email address.'}
+										error={profilePasswordError}
+										errorId={profileError ? 'profile-form-error' : undefined}
+										invalid={Boolean(profilePasswordError || (profileError && profileEmailChanged))}
+										alert={!profileError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="current-password"
+												bind:value={profileCurrentPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									{#if profileError}<p class="error" id="profile-form-error" role="alert">
+											{profileError}
+										</p>{/if}
+									<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+										>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
+									>
+								</form>
+							</div>
+							<div class="settings-section account-controls">
+								<h3>Change password</h3>
+								<p class="muted">
+									Keeps this browser signed in and signs out sessions on other devices.
+								</p>
+								<form
+									novalidate
+									class="account-form"
+									bind:this={passwordFormEl}
+									onsubmit={submitPasswordChange}
+								>
+									<FormField
+										id="change-current-password"
+										label="Current password"
+										error={currentPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(currentPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="current-password"
+												bind:value={currentPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="change-new-password"
+										label="New password"
+										help="Use between 10 and 128 characters."
+										error={newPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(newPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="new-password"
+												bind:value={newPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									<FormField
+										id="change-confirm-password"
+										label="Confirm new password"
+										error={confirmPasswordError}
+										errorId={passwordError ? 'password-form-error' : undefined}
+										invalid={Boolean(confirmPasswordError || passwordError)}
+										alert={!passwordError}
+									>
+										{#snippet children(field)}
+											<input
+												type="password"
+												maxlength="128"
+												autocomplete="new-password"
+												bind:value={confirmNewPassword}
+												{...field}
+											/>
+										{/snippet}
+									</FormField>
+									{#if passwordError}<p class="error" id="password-form-error" role="alert">
+											{passwordError}
+										</p>{/if}
+									<button type="submit" class="secondary" disabled={passwordBusy}
+										>{passwordBusy ? 'Updating password…' : 'Update password'}</button
+									>
+								</form>
+							</div>{/if}{/if}
 					<div class="settings-section">
 						<VoiceSettings
 							bind:provider={voiceProvider}
@@ -6132,7 +6447,7 @@
 						onLeaveHousehold={leaveHousehold}
 						onExportKitchen={exportKitchen}
 					/>
-				{:else if (modal === 'delete' || modal === 'reset' || (modal === 'recover' && capabilities.emailDelivery)) && !managedAuth}
+				{:else if (modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth}
 					<AccountDialogs
 						{modal}
 						{managedAuth}
@@ -6143,6 +6458,8 @@
 						{deletePasswordError}
 						{resetPasswordError}
 						{recoverEmailError}
+						{cliRecoverEmailError}
+						{cliRecoverCommandEmail}
 						bind:authMode
 						bind:name
 						bind:email
@@ -6154,6 +6471,12 @@
 						onRecover={recover}
 						onOpenRecover={() => {
 							modal = 'recover';
+							formSubmitted = false;
+							error = '';
+						}}
+						onBackToLogin={() => {
+							modal = 'auth';
+							authMode = 'login';
 							formSubmitted = false;
 							error = '';
 						}}
