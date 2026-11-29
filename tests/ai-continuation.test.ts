@@ -391,6 +391,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get importSession() { return importSession; },
 		set importSession(value: any) { importSession = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
 		get resumeDialog() { return resumeDialog; },
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
 		get selected() { return selected; },
@@ -421,6 +423,7 @@ function injectContinuationHook(svelteSource: string): string {
 		generate,
 		askButler,
 		captureImport,
+		openImportAISettings,
 		refreshNutrition,
 		scan,
 		scanPantryPhoto,
@@ -470,6 +473,19 @@ type PageContinuationApi = {
 		baseline: Recipe | null;
 		assumptions: string[];
 	};
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: Array<{
+			id: string;
+			label: string;
+			planEnabled: boolean;
+			connected: boolean;
+		}>;
+	};
 	resumeDialog: ResumeDialog;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
@@ -501,6 +517,7 @@ type PageContinuationApi = {
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) => Promise<unknown>;
+	openImportAISettings: () => void;
 	refreshNutrition: () => Promise<void>;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
@@ -635,6 +652,7 @@ function createReactivePage(options?: {
 	let api!: PageContinuationApi;
 	const assignedUrls: string[] = [];
 	const reopenedPrompts: string[] = [];
+	const focusedIds: string[] = [];
 	let butlerCloseCalls = 0;
 	const imageInputStub = { value: '', files: [] as File[] };
 	const storage = makeMemoryStorage();
@@ -714,7 +732,12 @@ function createReactivePage(options?: {
 		localStorage: storage,
 		navigator: { onLine: true },
 		document: {
-			getElementById: () => null,
+			getElementById: (id: string) => ({
+				id,
+				focus: () => {
+					focusedIds.push(id);
+				}
+			}),
 			querySelector: () => null
 		},
 		window: {
@@ -749,6 +772,7 @@ function createReactivePage(options?: {
 		api,
 		assignedUrls,
 		reopenedPrompts,
+		focusedIds,
 		getButlerCloseCalls: () => butlerCloseCalls,
 		imageInputStub,
 		storage,
@@ -1335,6 +1359,192 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('standalone URL captureImport omits usePersonalAI when override is off, refreshes connections on host/auth failures, and recovers via openImportAISettings', async () => {
+	const importBodies: Array<Record<string, unknown>> = [];
+	let connectionChecks = 0;
+	let hostState: { model: string } | null = null;
+	let nextImportResponse: () => Response = () =>
+		new Response(
+			JSON.stringify({
+				recipe: makeRecipe('host-imported', 'Shared Host Chili'),
+				assumptions: []
+			}),
+			{ status: 200, headers: { 'content-type': 'application/json' } }
+		);
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/recipe-import')) {
+				importBodies.push(JSON.parse(String(init?.body ?? '{}')));
+				return nextImportResponse();
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				connectionChecks += 1;
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'device',
+						host: hostState,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(JSON.stringify({ providers: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ state: null }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api, focusedIds } = harness;
+		api.user = { ...userA };
+		api.modal = 'import';
+		api.importSession = {
+			...api.importSession,
+			url: 'https://blog.example.test/unstructured-chili'
+		};
+
+		// 1. Unhydrated chatGPT.host with usePersonalAI off omits usePersonalAI: true and avoids extra /api/connections/chatgpt calls.
+		assert.equal(api.chatGPT.host, undefined);
+		assert.equal(Boolean(api.kitchen.preferences.usePersonalAI), false);
+		const unhydratedResult = (await api.captureImport(
+			{ url: 'https://blog.example.test/unstructured-chili', prompt: '' },
+			new AbortController().signal
+		)) as { recipe: Recipe };
+		assert.equal(unhydratedResult.recipe.title, 'Shared Host Chili');
+		assert.equal(connectionChecks, 0);
+		assert.deepEqual(importBodies[0], {
+			url: 'https://blog.example.test/unstructured-chili'
+		});
+
+		// 2. Enabling personal AI override sends explicit usePersonalAI: true.
+		api.kitchen.preferences.usePersonalAI = true;
+		nextImportResponse = () =>
+			new Response(
+				JSON.stringify({
+					error:
+						'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
+					code: 'ai_connection_required'
+				}),
+				{ status: 422, headers: { 'content-type': 'application/json' } }
+			);
+		await assert.rejects(
+			() =>
+				api.captureImport(
+					{ url: 'https://blog.example.test/unstructured-chili', prompt: '' },
+					new AbortController().signal
+				),
+			(err: unknown) => {
+				assert.equal((err as { status?: number }).status, 422);
+				assert.equal((err as { code?: string }).code, 'ai_connection_required');
+				return true;
+			}
+		);
+		assert.deepEqual(importBodies[1], {
+			url: 'https://blog.example.test/unstructured-chili',
+			usePersonalAI: true
+		});
+
+		// 3. Clicking inline Open Settings focuses #ai-connection-heading, records import continuation, and restores Import + URL on close.
+		focusedIds.length = 0;
+		api.openImportAISettings();
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.ok(focusedIds.includes('ai-connection-heading'));
+
+		// Closing Settings without AI ready still restores Import with URL intact.
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// Opening Settings again, configuring personal AI, and closing Settings also restores Import with URL intact.
+		api.openImportAISettings();
+		assert.equal(api.modal, 'settings');
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-ready';
+		assert.equal(api.isAIReady(), true);
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// 4. Refresh connection status when standalone URL imports report unavailable host AI or expired auth.
+		api.apiKey = '';
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.chatGPT = {
+			configured: true,
+			mode: 'device',
+			host: { model: 'gpt-4o-mini' },
+			accounts: []
+		};
+		hostState = null;
+		const checksBeforeHostFailure = connectionChecks;
+		nextImportResponse = () =>
+			new Response(
+				JSON.stringify({
+					error: 'Host AI is currently unavailable.',
+					code: 'host_ai_unavailable'
+				}),
+				{ status: 503, headers: { 'content-type': 'application/json' } }
+			);
+		await assert.rejects(() =>
+			api.captureImport(
+				{ url: 'https://blog.example.test/unstructured-chili', prompt: '' },
+				new AbortController().signal
+			)
+		);
+		assert.equal(connectionChecks, checksBeforeHostFailure + 1);
+		assert.equal(api.chatGPT.host, null);
+
+		for (const authError of [
+			{ status: 409, code: 'chatgpt_reauth_required', error: 'Reconnect ChatGPT.' },
+			{ status: 409, code: 'provider_auth', error: 'Invalid API key.' },
+			{ status: 401, code: 'session_expired', error: 'Authentication required' }
+		]) {
+			const before = connectionChecks;
+			nextImportResponse = () =>
+				new Response(JSON.stringify({ error: authError.error, code: authError.code }), {
+					status: authError.status,
+					headers: { 'content-type': 'application/json' }
+				});
+			await assert.rejects(() =>
+				api.captureImport(
+					{ url: 'https://blog.example.test/unstructured-chili', prompt: '' },
+					new AbortController().signal
+				)
+			);
+			assert.equal(connectionChecks, before + 1, `expected refresh for ${authError.code}`);
+		}
 	} finally {
 		harness.dispose();
 	}

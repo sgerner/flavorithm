@@ -601,11 +601,59 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 	return 'Medium';
 }
 
+function isPrivateOrLocalImageHost(rawHost: string): boolean {
+	const hostname =
+		rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+	if (
+		!hostname ||
+		hostname.endsWith('.') ||
+		hostname === 'localhost' ||
+		hostname.endsWith('.localhost') ||
+		hostname.endsWith('.local')
+	) {
+		return true;
+	}
+	if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
+		const parts = hostname.split('.').map(Number);
+		const [a, b] = parts;
+		if (parts.some((part) => part < 0 || part > 255)) return true;
+		if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+		if (a === 100 && b >= 64 && b <= 127) return true;
+		if (a === 169 && b === 254) return true;
+		if (a === 172 && b >= 16 && b <= 31) return true;
+		if (a === 192 && (b === 0 || b === 168)) return true;
+		if (a === 192 && b === 88 && parts[2] === 99) return true;
+		if (a === 198 && (b === 18 || b === 19 || (b === 51 && parts[2] === 100))) return true;
+		if (a === 203 && b === 0 && parts[2] === 113) return true;
+	}
+	if (hostname.includes(':')) {
+		if (
+			hostname === '::' ||
+			hostname === '::1' ||
+			/^f[cd][0-9a-f]{0,2}:/i.test(hostname) ||
+			/^fe[89ab][0-9a-f]:/i.test(hostname) ||
+			hostname.startsWith('::ffff:')
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function safeHttpsImage(value: string): string {
 	if (!value || value.length > 4_000) return '';
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : '';
+		if (
+			url.protocol !== 'https:' ||
+			url.username ||
+			url.password ||
+			url.port ||
+			isPrivateOrLocalImageHost(url.hostname.toLowerCase())
+		) {
+			return '';
+		}
+		return url.toString();
 	} catch {
 		return '';
 	}

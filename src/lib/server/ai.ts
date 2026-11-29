@@ -33,11 +33,13 @@ const MAX_ANTHROPIC_BASE64_BYTES = 5 * 1024 * 1024;
 
 export class AIRequestError extends Error {
 	status: number;
+	code?: string;
 
-	constructor(message: string, status = 400) {
+	constructor(message: string, status = 400, code?: string) {
 		super(message);
 		this.name = 'AIRequestError';
 		this.status = status;
+		if (code) this.code = code;
 	}
 }
 
@@ -1486,6 +1488,7 @@ async function captureRecipe(
 	let sourceUrl: string | undefined;
 	let sourceRecipe: ImportedRecipeData | undefined;
 	let pageText: string | undefined;
+	let metaImage = '';
 
 	if (inputUrl) {
 		const selectedUrl = validateCaptureRecipeUrl(inputUrl);
@@ -1502,6 +1505,7 @@ async function captureRecipe(
 		const html = await decodeRecipePageHtml(response, contentType);
 		sourceRecipe = extractJsonLdRecipe(html);
 		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+		metaImage = extractMetaRecipeImage(html, selectedUrl);
 		if (!sourceRecipe) {
 			pageText = htmlToRecipeText(html);
 			if (!pageText) {
@@ -1561,7 +1565,7 @@ async function captureRecipe(
 			nutrition: mergeNutrition
 				? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
 				: draft.nutrition,
-			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? '',
+			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? metaImage,
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
@@ -1663,9 +1667,13 @@ export async function importRecipeFromUrl(
 	const html = await decodeRecipePageHtml(response, contentType);
 
 	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+	const metaImage = extractMetaRecipeImage(html, selectedUrl);
 	const structured = extractScrapedRecipe(html);
 	if (structured) {
-		return buildStructuredRecipeDraft(structured, sourceUrl);
+		return buildStructuredRecipeDraft(
+			structured.image ? structured : { ...structured, image: metaImage },
+			sourceUrl
+		);
 	}
 
 	const pageText = htmlToRecipeText(html);
@@ -1679,7 +1687,8 @@ export async function importRecipeFromUrl(
 			input.authenticated === false
 				? 'This page does not include structured recipe data. Sign in and connect a model in Settings to extract it, or paste the recipe text.'
 				: 'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
-			422
+			422,
+			'ai_connection_required'
 		);
 	}
 
@@ -1726,7 +1735,7 @@ export async function importRecipeFromUrl(
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
-			image: '',
+			image: metaImage,
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'
@@ -3048,11 +3057,77 @@ function readHtmlAttribute(attributes: string, name: string): string | undefined
 	return undefined;
 }
 
+const OPEN_GRAPH_IMAGE_META_KEYS = new Set(['og:image', 'og:image:secure_url', 'og:image:url']);
+const TWITTER_IMAGE_META_KEYS = new Set(['twitter:image', 'twitter:image:src']);
+
+function resolveMetaImageCandidate(rawContent: string, baseUrl?: URL): string | undefined {
+	const decoded = decodeHtmlEntities(rawContent).trim();
+	if (!decoded || decoded.length > 2_000) return undefined;
+	if (decoded.startsWith('https://')) {
+		return safeHttpsUrl(decoded);
+	}
+	if (baseUrl && decoded.startsWith('/')) {
+		try {
+			return safeHttpsUrl(new URL(decoded, baseUrl).href);
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+function extractMetaRecipeImage(html: string, baseUrl?: URL): string {
+	const ignoredDepth = new Map<string, number>();
+	let twitterFallback = '';
+	for (const token of scanHtmlTokens(html)) {
+		if (token.kind !== 'tag') continue;
+		if (token.name === 'template' || token.name === 'svg' || token.name === 'noscript') {
+			if (token.closing) {
+				const depth = ignoredDepth.get(token.name) ?? 0;
+				if (depth <= 1) ignoredDepth.delete(token.name);
+				else ignoredDepth.set(token.name, depth - 1);
+			} else if (!token.selfClosing) {
+				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
+			}
+			continue;
+		}
+		if (ignoredDepth.size || token.closing || token.name !== 'meta') continue;
+		const key = (
+			readHtmlAttribute(token.attributes, 'property')?.trim() ||
+			readHtmlAttribute(token.attributes, 'name')?.trim() ||
+			''
+		).toLowerCase();
+		if (!OPEN_GRAPH_IMAGE_META_KEYS.has(key) && !TWITTER_IMAGE_META_KEYS.has(key)) continue;
+		const content = readHtmlAttribute(token.attributes, 'content');
+		if (!content) continue;
+		const validated = resolveMetaImageCandidate(content, baseUrl);
+		if (!validated) continue;
+		if (OPEN_GRAPH_IMAGE_META_KEYS.has(key)) return validated;
+		if (!twitterFallback) twitterFallback = validated;
+	}
+	return twitterFallback;
+}
+
 function safeHttpsUrl(value: string) {
 	if (value.length > 2_000) return undefined;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : undefined;
+		const hostname = unbracketHostname(url.hostname.toLowerCase());
+		const ipVersion = isIP(hostname);
+		if (
+			url.protocol !== 'https:' ||
+			url.username ||
+			url.password ||
+			url.port ||
+			hostname.endsWith('.') ||
+			hostname === 'localhost' ||
+			hostname.endsWith('.localhost') ||
+			hostname.endsWith('.local') ||
+			(ipVersion !== 0 && !isPublicAddress(hostname))
+		) {
+			return undefined;
+		}
+		return url.toString();
 	} catch {
 		return undefined;
 	}

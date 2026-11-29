@@ -4014,39 +4014,65 @@
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-			const connected = !useHost && hasPersonalAIReady();
-			return request(
-				'/api/recipe-import',
-				{
-					url: standaloneUrl,
-					...(useHost && chatGPT.host
+			const personalOverride = Boolean(kitchen.preferences.usePersonalAI);
+			const buildImportPayload = (hostMode: boolean) => ({
+				url: standaloneUrl,
+				...(hostMode && chatGPT.host
+					? {
+							usePersonalAI: false,
+							provider: 'chatgpt',
+							model: chatGPT.host.model,
+							connectionId: HOST_CONNECTION_ID
+						}
+					: !hostMode && hasPersonalAIReady()
 						? {
-								usePersonalAI: false,
-								provider: 'chatgpt',
-								model: chatGPT.host.model,
-								connectionId: HOST_CONNECTION_ID
+								...(personalOverride ? { usePersonalAI: true } : {}),
+								...(kitchen.preferences.provider === 'chatgpt'
+									? { connectionId: kitchen.preferences.chatgptAccountId }
+									: { apiKey }),
+								provider: kitchen.preferences.provider,
+								model: kitchen.preferences.model,
+								reasoning: kitchen.preferences.reasoning
 							}
-						: connected
-							? {
-									usePersonalAI: true,
-									...(kitchen.preferences.provider === 'chatgpt'
-										? { connectionId: kitchen.preferences.chatgptAccountId }
-										: { apiKey }),
-									provider: kitchen.preferences.provider,
-									model: kitchen.preferences.model,
-									reasoning: kitchen.preferences.reasoning
-								}
-							: { usePersonalAI: true })
-				},
-				'POST',
-				signal
-			);
+						: personalOverride
+							? { usePersonalAI: true }
+							: {})
+			});
+			try {
+				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+			} catch (err) {
+				const status = (err as { status?: number })?.status;
+				const code = (err as { code?: string })?.code;
+				if (
+					useHost &&
+					(status === 400 || code === 'host_ai_unavailable' || code === 'ai_connection_required')
+				) {
+					await refreshConnections().catch(() => {});
+					if (!chatGPT.host && hasPersonalAIReady()) {
+						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+					}
+				} else if (
+					status === 401 ||
+					code === 'session_expired' ||
+					code === 'chatgpt_reauth_required' ||
+					code === 'provider_auth' ||
+					code === 'host_ai_unavailable'
+				) {
+					await refreshConnections().catch(() => {});
+				}
+				throw err;
+			}
 		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });
 			return null;
 		}
 		return ai('capture', input, signal);
+	}
+	function openImportAISettings() {
+		const task = openSettings(true);
+		recordAIContinuation({ kind: 'import' });
+		void task;
 	}
 	function saveImportedRecipe(recipe: Recipe) {
 		const previousPage = page;
@@ -5600,6 +5626,7 @@
 						capture={captureImport}
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
+						openSettings={openImportAISettings}
 						{voiceBusy}
 					/>{:else if modal === 'onboarding'}
 					<span class="dialog-spark">✷</span>

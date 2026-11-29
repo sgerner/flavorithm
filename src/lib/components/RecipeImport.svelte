@@ -4,7 +4,17 @@
 
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
-	import { ArrowDown, ArrowUp, Camera, Mic, Plus, X, Check, ChevronLeft } from '@lucide/svelte';
+	import {
+		ArrowDown,
+		ArrowUp,
+		Camera,
+		Mic,
+		Plus,
+		Settings,
+		X,
+		Check,
+		ChevronLeft
+	} from '@lucide/svelte';
 	import { prepareAIPhoto } from '#lib/cover-upload.ts';
 	import {
 		emptyRecipeDraftValidation,
@@ -38,6 +48,7 @@
 		capture,
 		save,
 		dictate,
+		openSettings,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
@@ -47,12 +58,14 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		openSettings?: () => void;
 		voiceBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
 	let retryAvailable = $state(false);
 	let error = $state('');
+	let errorCode = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
 	let moreDetailsOpen = $state(false);
@@ -72,6 +85,14 @@
 	);
 	let showLinkFallbackHelp = $derived(
 		Boolean(error && (session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim())))
+	);
+	let showAISettingsAction = $derived(
+		!busy &&
+			Boolean(error) &&
+			(errorCode === 'ai_connection_required' ||
+				errorCode === 'host_ai_unavailable' ||
+				errorCode === 'chatgpt_reauth_required' ||
+				errorCode === 'provider_auth')
 	);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
@@ -203,6 +224,7 @@
 			moreDetailsOpen = false;
 			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
 			error = '';
+			errorCode = '';
 			retryAvailable = false;
 		}
 		if (session.draft !== null && session.baseline === null) {
@@ -222,6 +244,7 @@
 		}
 		reading = true;
 		error = '';
+		errorCode = '';
 		const targetSession = session;
 		try {
 			const photo = await prepareAIPhoto(file, {
@@ -235,6 +258,7 @@
 		} catch (e) {
 			if (alive && session === targetSession) {
 				error = e instanceof Error ? e.message : 'Could not read that photo. Try another file.';
+				errorCode = '';
 			}
 		} finally {
 			if (alive) reading = false;
@@ -288,6 +312,7 @@
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
 		error = '';
+		errorCode = '';
 		if (validateRecipeLink(session.url)) {
 			captureSubmitted = true;
 			await tick();
@@ -324,11 +349,15 @@
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
-				error = currentController.signal.aborted
-					? 'Request cancelled. Your input is still here; try again when you’re ready.'
-					: e instanceof Error
-						? e.message
-						: 'Could not create a recipe draft. Please try again.';
+				if (currentController.signal.aborted) {
+					error = 'Request cancelled. Your input is still here; try again when you’re ready.';
+					errorCode = '';
+				} else {
+					error =
+						e instanceof Error ? e.message : 'Could not create a recipe draft. Please try again.';
+					errorCode =
+						typeof (e as { code?: unknown })?.code === 'string' ? (e as { code: string }).code : '';
+				}
 				retryAvailable = true;
 				await tick();
 				if (alive && generation === captureGeneration && session === targetSession) {
@@ -349,6 +378,7 @@
 		controller = undefined;
 		busy = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
+		errorCode = '';
 		retryAvailable = true;
 	}
 	async function saveDraft(event: SubmitEvent) {
@@ -357,6 +387,7 @@
 		const draft = session.draft;
 		if (!draft) return;
 		error = '';
+		errorCode = '';
 		const check = validateRecipeDraftFields(draft);
 		if (check.hasErrors) {
 			draftSubmitted = true;
@@ -377,6 +408,7 @@
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
 			error = validation.error;
+			errorCode = '';
 			return;
 		}
 		draftSubmitted = false;
@@ -384,6 +416,7 @@
 			save(validation.recipe);
 		} catch (e) {
 			error = (e as Error).message;
+			errorCode = '';
 		}
 	}
 </script>
@@ -481,6 +514,7 @@
 						onclick={() => {
 							clearImportSourceInPlace(session);
 							error = '';
+							errorCode = '';
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
@@ -508,7 +542,12 @@
 					If a website can’t be read, copy its recipe text or attach a screenshot instead.
 				</p>{/if}{/if}
 		<div class="capture-actions">
-			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button>{/if}
+			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button
+				>{:else if showAISettingsAction}<button
+					class="secondary"
+					type="button"
+					onclick={() => openSettings?.()}><Settings size={16} /> Open Settings</button
+				>{/if}
 			<button
 				class="primary full"
 				type="submit"
@@ -528,6 +567,7 @@
 				disabled={voiceBusy}
 				onclick={() => {
 					error = '';
+					errorCode = '';
 					captureSubmitted = false;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
@@ -787,6 +827,7 @@
 			onclick={() => {
 				session = emptyImportSession();
 				error = '';
+				errorCode = '';
 				captureSubmitted = false;
 				draftSubmitted = false;
 				moreDetailsOpen = false;

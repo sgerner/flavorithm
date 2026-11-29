@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as svelte from 'svelte';
+import ts from 'typescript';
+import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import { createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as importSessionMod from '../src/lib/import-session.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -13,6 +24,7 @@ import {
 	AIRequestError,
 	fetchCaptureRecipePage,
 	importRecipeFromUrl,
+	runAIRequest,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
 
@@ -406,6 +418,7 @@ test('importRecipeFromUrl falls back to connected AI on unstructured pages with 
 		(error: unknown) => {
 			assert.ok(error instanceof AIRequestError);
 			assert.equal(error.status, 422);
+			assert.equal(error.code, 'ai_connection_required');
 			assert.match(
 				error.message,
 				/Sign in and connect a model in Settings.*paste the recipe text/i
@@ -432,6 +445,7 @@ test('importRecipeFromUrl falls back to connected AI on unstructured pages with 
 		(error: unknown) => {
 			assert.ok(error instanceof AIRequestError);
 			assert.equal(error.status, 422);
+			assert.equal(error.code, 'ai_connection_required');
 			assert.match(
 				error.message,
 				/Connect a model in Settings to extract it, or paste the recipe text/i
@@ -752,6 +766,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 			{ pageFetcher: mockPageFetcher }
 		);
 		assert.equal(personalSelectedWithoutConnection.status, 422);
+		assert.equal((await personalSelectedWithoutConnection.json()).code, 'ai_connection_required');
 		assert.equal(hostAiCalls, 1);
 
 		host.configureHostAI(hostAdmin.user.id);
@@ -1178,4 +1193,444 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_required from empty-page 422 errors and render Open Settings only for AI setup errors', async () => {
+	const user = await backend.registerUser(
+		'Import Recovery User',
+		'import-recovery@example.test',
+		'a strong import recovery password'
+	);
+	const unstructuredHtml =
+		'<!doctype html><html><body><article><h1>Skillet Cornbread</h1><p>Bake cornmeal batter in hot cast iron for 22 minutes.</p></article></body></html>';
+	const emptyHtml = '<!doctype html><html><head><title>Blank</title></head><body></body></html>';
+
+	const missingAiRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.40',
+			user: user.user,
+			body: { url: 'https://blog.example.com/cornbread' }
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(unstructuredHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(missingAiRes.status, 422);
+	const missingAiPayload = await missingAiRes.json();
+	assert.equal(missingAiPayload.code, 'ai_connection_required');
+	assert.match(missingAiPayload.error, /Connect a model in Settings/i);
+
+	const emptyPageRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.41',
+			user: user.user,
+			body: { url: 'https://blog.example.com/empty' }
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(emptyHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(emptyPageRes.status, 422);
+	const emptyPagePayload = await emptyPageRes.json();
+	assert.equal(emptyPagePayload.code, undefined);
+	assert.match(emptyPagePayload.error, /does not contain readable recipe content/i);
+
+	// Compile RecipeImport.svelte (SSR + client script) to verify prepare() catch handling and Open Settings rendering.
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const iconProxy = new Proxy({}, { get: () => () => {} });
+
+	const compileSsr = (filename: string, source: string, extra: Record<string, unknown> = {}) => {
+		const compiled = compile(source, { filename, generate: 'server' });
+		const cjs = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const exports: Record<string, any> = {};
+		const modMap: Record<string, unknown> = {
+			svelte,
+			'svelte/internal/server': svelteServer,
+			'svelte/internal/disclose-version': {},
+			'@lucide/svelte': iconProxy,
+			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/import-session.ts': importSessionMod,
+			'#lib/motion.ts': { revealMotion: () => ({}) },
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			...extra
+		};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR import ${id}`);
+			},
+			Boolean,
+			Number,
+			String,
+			Array,
+			Object,
+			Math,
+			RegExp,
+			Error,
+			URL,
+			Promise,
+			crypto,
+			console
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(cjs, sandbox);
+		return { exports, sandbox };
+	};
+
+	const formFieldSsr = compileSsr(
+		'src/lib/components/FormField.svelte',
+		readFileSync('src/lib/components/FormField.svelte', 'utf8')
+	).exports;
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const instanceEnd = rawImport.lastIndexOf('</script>');
+	const ssrSource =
+		rawImport.slice(0, instanceEnd) +
+		`\n;(globalThis as any).__onImportRender?.({ setFailure(msg: string, code: string) { error = msg; errorCode = code; retryAvailable = true; } });\n` +
+		rawImport.slice(instanceEnd);
+	const importSsr = compileSsr('src/lib/components/RecipeImport.svelte', ssrSource, {
+		'./FormField.svelte': formFieldSsr
+	});
+
+	importSsr.sandbox.__onImportRender = (api: { setFailure: (msg: string, code: string) => void }) =>
+		api.setFailure(missingAiPayload.error, missingAiPayload.code);
+	const aiRequiredHtml = render(importSsr.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				url: 'https://blog.example.com/cornbread'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assert.match(aiRequiredHtml, /Open Settings/);
+	assert.match(aiRequiredHtml, /Try again/);
+
+	importSsr.sandbox.__onImportRender = (api: { setFailure: (msg: string, code: string) => void }) =>
+		api.setFailure(emptyPagePayload.error, emptyPagePayload.code ?? '');
+	const emptyPageHtml = render(importSsr.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				url: 'https://blog.example.com/empty'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assert.doesNotMatch(emptyPageHtml, /Open Settings/);
+	assert.match(emptyPageHtml, /Try again/);
+
+	// Verify live reactive prepare() captures errorCode and clears it on non-AI errors.
+	const instanceStart = rawImport.indexOf('<script lang="ts">');
+	const clientScript =
+		rawImport.slice(instanceStart, instanceEnd) +
+		`\n;(globalThis as any).__onImportClient?.({ prepare, get error() { return error; }, get errorCode() { return errorCode; }, get showAISettingsAction() { return showAISettingsAction; }, openSettingsClick() { openSettings?.(); } });\n</script>`;
+	const clientJs = ts.transpileModule(
+		compile(clientScript, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	let nextCaptureError: Error = Object.assign(new Error(missingAiPayload.error), {
+		status: 422,
+		code: 'ai_connection_required'
+	});
+	let settingsOpened = 0;
+	let clientApi!: {
+		prepare: (event: SubmitEvent) => Promise<void>;
+		readonly error: string;
+		readonly errorCode: string;
+		readonly showAISettingsAction: boolean;
+		openSettingsClick: () => void;
+	};
+	const destroyCallbacks: Array<() => void> = [];
+	const clientExports: { default?: any } = {};
+	const clientSandbox: Record<string, unknown> = {
+		exports: clientExports,
+		require: (id: string) => {
+			const map: Record<string, unknown> = {
+				svelte: {
+					...svelte,
+					onDestroy: (fn: () => void) => {
+						destroyCallbacks.push(fn);
+					}
+				},
+				'svelte/internal/client': svelteClient,
+				'svelte/internal/disclose-version': {},
+				'@lucide/svelte': iconProxy,
+				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/form-validation.ts': formValidationMod,
+				'#lib/import-session.ts': importSessionMod,
+				'#lib/motion.ts': { revealMotion: () => ({}) },
+				'#lib/recipe-draft.ts': recipeDraftMod,
+				'./FormField.svelte': { default: () => {} }
+			};
+			if (id in map) return map[id];
+			throw new Error(`Unexpected client import ${id}`);
+		},
+		Boolean,
+		Number,
+		String,
+		Array,
+		Object,
+		Math,
+		RegExp,
+		Error,
+		URL,
+		AbortController,
+		Promise,
+		crypto,
+		console,
+		__onImportClient: (api: typeof clientApi) => {
+			clientApi = api;
+		}
+	};
+	clientSandbox.globalThis = clientSandbox;
+	runInNewContext(clientJs, clientSandbox);
+	const liveSession = {
+		...importSessionMod.emptyImportSession(),
+		url: 'https://blog.example.com/cornbread'
+	};
+	const dispose = svelteClient.effect_root(() => {
+		clientExports.default(null, {
+			session: liveSession,
+			capture: async () => {
+				throw nextCaptureError;
+			},
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {
+				settingsOpened += 1;
+			}
+		});
+	});
+	try {
+		await clientApi.prepare({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(clientApi.errorCode, 'ai_connection_required');
+		assert.equal(clientApi.showAISettingsAction, true);
+		clientApi.openSettingsClick();
+		assert.equal(settingsOpened, 1);
+
+		nextCaptureError = Object.assign(new Error(emptyPagePayload.error), { status: 422 });
+		await clientApi.prepare({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(clientApi.errorCode, '');
+		assert.equal(clientApi.showAISettingsAction, false);
+	} finally {
+		for (const fn of destroyCallbacks) fn();
+		dispose();
+	}
+});
+
+test('importRecipeFromUrl and captureRecipe extract validated HTTPS Open Graph and Twitter meta images without fetching remote images', async () => {
+	const modelDraft = {
+		title: 'Charred Broccolini Pasta',
+		description: 'Lemony orecchiette with charred broccolini.',
+		image: '',
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Italian',
+		tags: ['Pasta'],
+		ingredients: [
+			{ name: 'orecchiette', quantity: 12, unit: 'oz' },
+			{ name: 'broccolini', quantity: 1, unit: 'bunch' }
+		],
+		steps: ['Boil pasta.', 'Char broccolini and toss together.'],
+		nutrition: {
+			calories: 430,
+			fat: 12,
+			saturatedFat: 2,
+			sodium: 390,
+			carbs: 64,
+			fiber: 5,
+			sugar: 3,
+			protein: 14
+		},
+		assumptions: []
+	};
+
+	const fetchedUrls: string[] = [];
+	const aiFetcher: typeof fetch = async (input) => {
+		const url = String(input);
+		fetchedUrls.push(url);
+		assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+		return Response.json({
+			choices: [{ message: { content: JSON.stringify(modelDraft) } }]
+		});
+	};
+
+	// 1. Unstructured page with both twitter:image and og:image prefers HTTPS og:image in importRecipeFromUrl and captureRecipe.
+	const ogAndTwitterHtml = `<!doctype html>
+<html>
+  <head>
+    <meta name="twitter:image" content="https://cdn.example.com/twitter-broccolini.jpg">
+    <meta property="og:image" content="https://cdn.example.com/og-broccolini.jpg?w=1200&amp;q=80">
+  </head>
+  <body><article><h1>Charred Broccolini Pasta</h1><p>Boil 12 oz orecchiette and toss with 1 bunch charred broccolini.</p></article></body>
+</html>`;
+
+	const importedOg = await importRecipeFromUrl(
+		{
+			url: 'https://blog.example.com/broccolini-pasta',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-meta-test',
+				fetcher: aiFetcher
+			})
+		},
+		async (url) => {
+			fetchedUrls.push(url);
+			return new Response(ogAndTwitterHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			});
+		}
+	);
+	assert.equal(importedOg.recipe.image, 'https://cdn.example.com/og-broccolini.jpg?w=1200&q=80');
+
+	const capturedOg = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'sk-meta-test',
+			url: 'https://blog.example.com/broccolini-pasta',
+			prompt: 'Add chili flakes.'
+		},
+		aiFetcher,
+		async (url) => {
+			fetchedUrls.push(url);
+			return new Response(ogAndTwitterHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			});
+		}
+	)) as { recipe: { image: string } };
+	assert.equal(capturedOg.recipe.image, 'https://cdn.example.com/og-broccolini.jpg?w=1200&q=80');
+
+	// 2. Structured schema.org/Recipe lacking image falls back to twitter:image; template/noscript meta tags are ignored.
+	const structuredNoImageTwitterHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Crisp Scallion Pancakes',
+			recipeYield: '4 servings',
+			totalTime: 'PT35M',
+			recipeIngredient: ['2 cups flour', '1 bunch scallions'],
+			recipeInstructions: ['Roll dough with scallions.', 'Pan-fry until golden.']
+		},
+		`<template><meta property="og:image" content="https://cdn.example.com/template-ignored.jpg"></template>
+		 <meta name="twitter:image:src" content="https://cdn.example.com/twitter-scallion.jpg">`
+	);
+	const structuredWithMeta = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/scallion-pancakes' },
+		async (url) => {
+			fetchedUrls.push(url);
+			return new Response(structuredNoImageTwitterHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			});
+		}
+	);
+	assert.equal(structuredWithMeta.recipe.image, 'https://cdn.example.com/twitter-scallion.jpg');
+
+	const capturedStructuredWithMeta = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'sk-meta-test',
+			url: 'https://recipes.example.com/scallion-pancakes',
+			prompt: 'Serve with soy dipping sauce.'
+		},
+		aiFetcher,
+		async (url) => {
+			fetchedUrls.push(url);
+			return new Response(structuredNoImageTwitterHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			});
+		}
+	)) as { recipe: { image: string } };
+	assert.equal(
+		capturedStructuredWithMeta.recipe.image,
+		'https://cdn.example.com/twitter-scallion.jpg'
+	);
+
+	// 3. HTTP, credentialed, nonstandard-port, and private/localhost meta image URLs are rejected.
+	for (const unsafeImageUrl of [
+		'http://cdn.example.com/insecure.jpg',
+		'https://chef:secret@cdn.example.com/private.jpg',
+		'https://127.0.0.1/loopback.jpg',
+		'https://localhost/local.jpg',
+		'https://cdn.example.com:8443/port.jpg'
+	]) {
+		const unsafeHtml = `<!doctype html>
+<html>
+  <head>
+    <meta property="og:image" content="${unsafeImageUrl}">
+    <meta name="twitter:image" content="${unsafeImageUrl}">
+  </head>
+  <body><article><h1>Charred Broccolini Pasta</h1><p>Boil pasta and toss with broccolini.</p></article></body>
+</html>`;
+
+		const unsafeImported = await importRecipeFromUrl(
+			{
+				url: 'https://blog.example.com/unsafe-meta',
+				authenticated: true,
+				resolveFallback: async () => ({
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-meta-test',
+					fetcher: aiFetcher
+				})
+			},
+			async (url) => {
+				fetchedUrls.push(url);
+				return new Response(unsafeHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+		);
+		assert.equal(unsafeImported.recipe.image, '', `expected empty image for ${unsafeImageUrl}`);
+
+		const unsafeCaptured = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'sk-meta-test',
+				url: 'https://blog.example.com/unsafe-meta',
+				prompt: 'Keep simple.'
+			},
+			aiFetcher,
+			async (url) => {
+				fetchedUrls.push(url);
+				return new Response(unsafeHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+		)) as { recipe: { image: string } };
+		assert.equal(unsafeCaptured.recipe.image, '', `expected empty image for ${unsafeImageUrl}`);
+	}
+
+	// Verify zero remote image URLs were ever fetched.
+	assert.equal(
+		fetchedUrls.some((url) => url.includes('cdn.example.com') || url.endsWith('.jpg')),
+		false
+	);
 });
