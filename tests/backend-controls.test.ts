@@ -409,6 +409,26 @@ test('shopping provenance and edit tracking fields persist through state validat
 	assert.deepEqual(saved.dismissedShopping, {
 		'week:2026-10-19': { 'onion::count': true }
 	});
+
+	const etagAfterDismissal = backend.getStateEtag(account.user);
+	const idempotentSave = backend.saveStateWithEtag(account.user, saved, {
+		ifMatch: etagAfterDismissal,
+		ifNoneMatch: null
+	});
+	assert.equal(idempotentSave.etag, etagAfterDismissal);
+	assert.deepEqual(idempotentSave.state.dismissedShopping, {
+		'week:2026-10-19': { 'onion::count': true }
+	});
+
+	const clearedState = structuredClone(saved);
+	delete clearedState.dismissedShopping;
+	const clearedSave = backend.saveStateWithEtag(account.user, clearedState, {
+		ifMatch: etagAfterDismissal,
+		ifNoneMatch: null
+	});
+	assert.notEqual(clearedSave.etag, etagAfterDismissal);
+	assert.equal(clearedSave.state.dismissedShopping, undefined);
+	assert.equal(backend.getState(account.user)?.dismissedShopping, undefined);
 });
 
 test('household endpoint blocks solo leave and requires confirmReplace before replacing populated solo kitchens', async () => {
