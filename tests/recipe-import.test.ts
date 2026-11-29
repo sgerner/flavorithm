@@ -1179,3 +1179,203 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
+
+test('RecipeImport disables Create recipe draft and Return to reviewed draft and blocks prepare while voiceRetained is true', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const ts = (await import('typescript')).default;
+	const { compile } = await import('svelte/compiler');
+	const svelte = await import('svelte');
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const { render } = await import('svelte/server');
+	const coverUploadMod = await import('../src/lib/cover-upload.ts');
+	const formValidationMod = await import('../src/lib/form-validation.ts');
+	const importSessionMod = await import('../src/lib/import-session.ts');
+	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
+
+	const noopComponent = () => {};
+	const iconProxy = new Proxy(
+		{ __esModule: true },
+		{ get: (target, prop) => (prop in target ? (target as any)[prop] : noopComponent) }
+	);
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'./FormField.svelte': { __esModule: true, default: noopComponent }
+	};
+
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const serverJs = ts.transpileModule(
+		compile(rawImport, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const serverExports: { default?: any } = {};
+	runInNewContext(serverJs, {
+		exports: serverExports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected RecipeImport dependency ${id}`);
+		},
+		console,
+		AbortController,
+		URL
+	});
+
+	const existingDraft = {
+		id: 'draft-1',
+		title: 'Herbed Chickpeas',
+		description: 'Quick skillet chickpeas.',
+		image: '',
+		time: 20,
+		servings: 2,
+		difficulty: 'Easy' as const,
+		cuisine: 'Mediterranean',
+		tags: ['Dinner'],
+		ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'can' }],
+		steps: ['Warm chickpeas with herbs.'],
+		nutrition: {
+			calories: 320,
+			fat: 8,
+			saturatedFat: 1,
+			sodium: 290,
+			carbs: 45,
+			fiber: 11,
+			sugar: 5,
+			protein: 15
+		},
+		saved: true
+	};
+
+	const retainedHtml = render(serverExports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				text: 'Spoken intro note',
+				draft: structuredClone(existingDraft),
+				reviewingDraft: false
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			voiceRetained: true
+		}
+	}).body;
+	assert.match(
+		retainedHtml,
+		/<button[^>]*type="submit"[^>]*disabled[^>]*>[\s\S]*?Create recipe draft/
+	);
+	assert.match(retainedHtml, /<button[^>]*disabled[^>]*>Return to reviewed draft<\/button>/);
+
+	const clearedHtml = render(serverExports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				text: 'Spoken intro note',
+				draft: structuredClone(existingDraft),
+				reviewingDraft: false
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			voiceRetained: false
+		}
+	}).body;
+	assert.doesNotMatch(
+		clearedHtml,
+		/<button[^>]*type="submit"[^>]*disabled[^>]*>[\s\S]*?Create recipe draft/
+	);
+	assert.doesNotMatch(clearedHtml, /<button[^>]*disabled[^>]*>Return to reviewed draft<\/button>/);
+
+	// Also verify prepare() is blocked while voiceRetained is true and runs once cleared
+	const scriptEnd =
+		rawImport.indexOf('</script>', rawImport.indexOf('<script lang="ts">')) + '</script>'.length;
+	const hookedScript =
+		rawImport.slice(0, scriptEnd - '</script>'.length) +
+		`\n;(globalThis as any).__onRecipeImportInit?.({ prepare });\n</script>`;
+	const clientJs = ts.transpileModule(
+		compile(hookedScript, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const clientExports: { default?: any } = {};
+	let importApi!: { prepare: (event: SubmitEvent) => Promise<void> };
+	const clientModMap: Record<string, unknown> = {
+		...modMap,
+		svelte: { ...svelte, onDestroy: () => {} }
+	};
+	const clientSandbox: Record<string, unknown> = {
+		exports: clientExports,
+		require: (id: string) => {
+			if (id in clientModMap) return clientModMap[id];
+			throw new Error(`Unexpected RecipeImport client dependency ${id}`);
+		},
+		console,
+		AbortController,
+		URL,
+		Promise,
+		__onRecipeImportInit: (api: { prepare: (event: SubmitEvent) => Promise<void> }) => {
+			importApi = api;
+		}
+	};
+	clientSandbox.globalThis = clientSandbox;
+	runInNewContext(clientJs, clientSandbox);
+
+	let captureCalls = 0;
+	const session = {
+		...importSessionMod.emptyImportSession(),
+		text: 'Simmer garlic in olive oil'
+	};
+	let retainedFlag = true;
+	const dispose = svelteClient.effect_root(() => {
+		clientExports.default(null, {
+			get session() {
+				return session;
+			},
+			set session(next: typeof session) {
+				Object.assign(session, next);
+			},
+			capture: async () => {
+				captureCalls++;
+				return { recipe: structuredClone(existingDraft), assumptions: [] };
+			},
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			get voiceRetained() {
+				return retainedFlag;
+			}
+		});
+	});
+	try {
+		await importApi.prepare({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(captureCalls, 0);
+		assert.equal(session.reviewingDraft, false);
+
+		retainedFlag = false;
+		await importApi.prepare({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(captureCalls, 1);
+		assert.equal(session.reviewingDraft, true);
+	} finally {
+		dispose();
+	}
+});

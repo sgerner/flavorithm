@@ -30,6 +30,71 @@ export function isVoiceTargetActive(
 	return view.modal === target;
 }
 
+export function isVoiceRecoveryModal(
+	modal: string,
+	options?: { onboardingFromSettings?: boolean }
+): boolean {
+	if (modal === 'settings' || modal === 'auth' || modal === 'recover') return true;
+	if (modal === 'onboarding' && options?.onboardingFromSettings) return true;
+	return false;
+}
+
+export function shouldKeepRetainedVoiceSession(
+	target: VoiceTarget | '',
+	view: {
+		modal: string;
+		page: string;
+		overlay?: boolean;
+		reviewingDraft?: boolean;
+		onboardingFromSettings?: boolean;
+	}
+): boolean {
+	if (!target || view.overlay) return false;
+	if (target === 'shopping' && view.page !== 'shopping') return false;
+	if (isVoiceTargetActive(target, view)) return true;
+	return isVoiceRecoveryModal(view.modal, {
+		onboardingFromSettings: view.onboardingFromSettings
+	});
+}
+
+export type VoiceOwnerTransition =
+	| { action: 'none'; owner: null }
+	| { action: 'preserve'; owner: string }
+	| { action: 'rebind'; owner: string }
+	| { action: 'clear'; owner: null };
+
+export function transitionVoiceOwner(input: {
+	sessionOwner: string | null;
+	nextUserId: string | null;
+	hasVoiceSession: boolean;
+	hasRetainedAudio: boolean;
+	explicitReset?: boolean;
+	householdChanged?: boolean;
+}): VoiceOwnerTransition {
+	if (!input.hasVoiceSession || !input.sessionOwner) {
+		return { action: 'none', owner: null };
+	}
+	if (input.explicitReset || input.householdChanged) {
+		return { action: 'clear', owner: null };
+	}
+	if (input.nextUserId) {
+		if (input.sessionOwner === 'guest') {
+			return { action: 'rebind', owner: input.nextUserId };
+		}
+		if (input.sessionOwner === input.nextUserId) {
+			return { action: 'preserve', owner: input.nextUserId };
+		}
+		return { action: 'clear', owner: null };
+	}
+	if (input.sessionOwner === 'guest') {
+		return { action: 'preserve', owner: 'guest' };
+	}
+	if (input.hasRetainedAudio) {
+		return { action: 'preserve', owner: input.sessionOwner };
+	}
+	return { action: 'clear', owner: null };
+}
+
 export function appendVoiceTranscript(
 	current: string,
 	transcript: string,
@@ -256,7 +321,10 @@ export function resolveClosedDialog(
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
 		return { modal: resumeDialog, resumeDialog: '' };
 	}

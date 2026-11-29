@@ -6,12 +6,15 @@ const { transcribeVoice, validateVoiceAudio, localWhisperUrl } =
 const {
 	appendDictatedText,
 	appendVoiceTranscript,
+	isVoiceRecoveryModal,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
 	planVoiceRetry,
 	planVoiceStart,
 	resolveClosedDialog,
+	shouldKeepRetainedVoiceSession,
+	transitionVoiceOwner,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
 const { MAX_WAV_BYTES } = await import('../src/lib/voice-config.ts');
@@ -940,4 +943,190 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 		modal: '',
 		resumeDialog: ''
 	});
+	assert.deepEqual(resolveClosedDialog('onboarding', 'import'), {
+		modal: 'import',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('onboarding', ''), {
+		modal: '',
+		resumeDialog: ''
+	});
+});
+
+test('transitionVoiceOwner preserves owned recordings across session expiry, rebinds guest captures, and clears cross-account or household switches', () => {
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: null,
+			nextUserId: 'user-a',
+			hasVoiceSession: false,
+			hasRetainedAudio: false
+		}),
+		{ action: 'none', owner: null }
+	);
+
+	// Session expiry with retained audio keeps owner so the same user can sign back in and retry
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: null,
+			hasVoiceSession: true,
+			hasRetainedAudio: true
+		}),
+		{ action: 'preserve', owner: 'user-a' }
+	);
+
+	// Same-owner re-authentication preserves retained session
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: 'user-a',
+			hasVoiceSession: true,
+			hasRetainedAudio: true
+		}),
+		{ action: 'preserve', owner: 'user-a' }
+	);
+
+	// Unowned guest session rebinds on sign-in
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'guest',
+			nextUserId: 'user-a',
+			hasVoiceSession: true,
+			hasRetainedAudio: false
+		}),
+		{ action: 'rebind', owner: 'user-a' }
+	);
+
+	// Expired user-a recording never transfers to user-b
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: 'user-b',
+			hasVoiceSession: true,
+			hasRetainedAudio: true
+		}),
+		{ action: 'clear', owner: null }
+	);
+
+	// Household switches, explicit resets, and sign-out without retained audio clear
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: 'user-a',
+			hasVoiceSession: true,
+			hasRetainedAudio: true,
+			householdChanged: true
+		}),
+		{ action: 'clear', owner: null }
+	);
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: 'user-a',
+			hasVoiceSession: true,
+			hasRetainedAudio: true,
+			explicitReset: true
+		}),
+		{ action: 'clear', owner: null }
+	);
+	assert.deepEqual(
+		transitionVoiceOwner({
+			sessionOwner: 'user-a',
+			nextUserId: null,
+			hasVoiceSession: true,
+			hasRetainedAudio: false
+		}),
+		{ action: 'clear', owner: null }
+	);
+});
+
+test('shouldKeepRetainedVoiceSession allows auth/settings/recover/settings-onboarding detours and rejects overlays or unrelated modals', () => {
+	assert.equal(isVoiceRecoveryModal('settings'), true);
+	assert.equal(isVoiceRecoveryModal('auth'), true);
+	assert.equal(isVoiceRecoveryModal('recover'), true);
+	assert.equal(isVoiceRecoveryModal('onboarding', { onboardingFromSettings: true }), true);
+	assert.equal(isVoiceRecoveryModal('onboarding', { onboardingFromSettings: false }), false);
+	assert.equal(isVoiceRecoveryModal('generate'), false);
+
+	// Active targets and valid recovery detours stay retained
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'import',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		true
+	);
+	for (const detour of ['settings', 'auth', 'recover']) {
+		assert.equal(
+			shouldKeepRetainedVoiceSession('import', {
+				modal: detour,
+				page: 'discover',
+				overlay: false
+			}),
+			true
+		);
+	}
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'onboarding',
+			page: 'discover',
+			overlay: false,
+			onboardingFromSettings: true
+		}),
+		true
+	);
+
+	// Non-settings onboarding, unrelated modals, overlays, draft review, and leaving shopping clear
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'onboarding',
+			page: 'discover',
+			overlay: false,
+			onboardingFromSettings: false
+		}),
+		false
+	);
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'generate',
+			page: 'discover',
+			overlay: false
+		}),
+		false
+	);
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'settings',
+			page: 'discover',
+			overlay: true
+		}),
+		false
+	);
+	assert.equal(
+		shouldKeepRetainedVoiceSession('import', {
+			modal: 'import',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: true
+		}),
+		false
+	);
+	assert.equal(
+		shouldKeepRetainedVoiceSession('shopping', {
+			modal: 'settings',
+			page: 'shopping',
+			overlay: false
+		}),
+		true
+	);
+	assert.equal(
+		shouldKeepRetainedVoiceSession('shopping', {
+			modal: 'settings',
+			page: 'discover',
+			overlay: false
+		}),
+		false
+	);
 });

@@ -919,3 +919,60 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		['acct-salt']
 	);
 });
+
+test('openSettings probes refreshVoiceAvailability concurrently and re-probes when auth establishes or changes user without failing on probe errors', async () => {
+	const authDeferred = deferred<{ stateLoaded: boolean }>();
+	const catalogDeferred = deferred<void>();
+	const voiceDeferred = deferred<void>();
+	const started: string[] = [];
+
+	const concurrentRun = runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => 'user-1',
+		refreshAuth: () => {
+			started.push('GET /api/auth');
+			return authDeferred.promise;
+		},
+		loadConnectionsAndCatalog: () => {
+			started.push('GET /api/models');
+			return catalogDeferred.promise;
+		},
+		refreshVoiceAvailability: () => {
+			started.push('GET /api/voice');
+			return voiceDeferred.promise;
+		},
+		onError: (err) => {
+			throw err;
+		}
+	});
+
+	assert.deepEqual(started, ['GET /api/auth', 'GET /api/models', 'GET /api/voice']);
+	catalogDeferred.resolve();
+	voiceDeferred.reject(new Error('Whisper probe offline'));
+	authDeferred.resolve({ stateLoaded: false });
+	await concurrentRun;
+	assert.equal(started.length, 3);
+
+	// Guest -> signed-in during refreshAuth runs refreshVoiceAvailability in stage 2
+	let currentUser: string | null = null;
+	const stage2Calls: string[] = [];
+	await runOpenSettingsWorkflow({
+		initialUserId: null,
+		getCurrentUserId: () => currentUser,
+		refreshAuth: async () => {
+			stage2Calls.push('GET /api/auth');
+			currentUser = 'user-2';
+			return { stateLoaded: true };
+		},
+		loadConnectionsAndCatalog: async () => {
+			stage2Calls.push('GET /api/models');
+		},
+		refreshVoiceAvailability: async () => {
+			stage2Calls.push('GET /api/voice');
+		},
+		onError: (err) => {
+			throw err;
+		}
+	});
+	assert.deepEqual(stage2Calls, ['GET /api/auth', 'GET /api/voice', 'GET /api/models']);
+});

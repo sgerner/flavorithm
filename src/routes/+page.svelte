@@ -169,11 +169,14 @@
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import {
 		appendDictatedText,
+		isVoiceRecoveryModal,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
 		planVoiceRetry,
 		planVoiceStart,
 		resolveClosedDialog,
+		shouldKeepRetainedVoiceSession,
+		transitionVoiceOwner,
 		VoiceCapture,
 		type ResumeDialog,
 		type VoiceState,
@@ -407,7 +410,13 @@
 		'Middle Eastern',
 		'American'
 	];
+	let onboardingFromSettings = $state(false);
 	function openOnboarding() {
+		const fromSettings = modal === 'settings';
+		onboardingFromSettings = fromSettings;
+		if (!fromSettings && modal !== 'auth' && modal !== 'recover') {
+			resumeDialog = '';
+		}
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -456,6 +465,8 @@
 		clearVoiceSession();
 		pantryInput = '';
 		importSession = emptyImportSession();
+		shoppingText = '';
+		shoppingVoiceInput = false;
 		resumeDialog = '';
 		clearPendingAIState();
 		clearAIConnectionState();
@@ -544,14 +555,53 @@
 	let voiceRetryButton = $state<HTMLButtonElement>();
 	let voiceReturnFocus: HTMLElement | null = null;
 	let voiceCapture: VoiceCapture | undefined;
+	let voiceSessionOwner: string | null = null;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	async function probeLocalVoice(
+		expectedOwner = user?.id ?? ''
+	): Promise<'ok' | 'unauthorized' | 'error'> {
+		if (!expectedOwner) {
+			localVoiceAvailable = false;
+			return 'unauthorized';
+		}
+		try {
+			const response = await fetch('/api/voice');
+			if (response.status === 401) {
+				if (user?.id === expectedOwner) localVoiceAvailable = false;
+				return 'unauthorized';
+			}
+			if (!response.ok) return 'error';
+			const data = await response.json().catch(() => null);
+			if (
+				user?.id === expectedOwner &&
+				data &&
+				typeof data === 'object' &&
+				'localAvailable' in data
+			) {
+				localVoiceAvailable = Boolean((data as { localAvailable?: unknown }).localAvailable);
+			}
+			return 'ok';
+		} catch {
+			return 'error';
+		}
+	}
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
 		untrack(() => {
-			clearVoiceSession(false);
-			shoppingVoiceInput = false;
+			const transition = transitionVoiceOwner({
+				sessionOwner: voiceSessionOwner,
+				nextUserId: owner || null,
+				hasVoiceSession: Boolean(voiceCapture || voiceRetained || voiceBusy),
+				hasRetainedAudio: Boolean(voiceCapture?.hasRetainedAudio || voiceRetained)
+			});
+			if (transition.action === 'preserve' || transition.action === 'rebind') {
+				voiceSessionOwner = transition.owner;
+			} else {
+				clearVoiceSession(false);
+				shoppingVoiceInput = false;
+			}
 			voiceApiKey = '';
 			voiceProvider = 'auto';
 			voiceModel = '';
@@ -571,14 +621,14 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
+			void probeLocalVoice(owner);
 		}
-		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => () => untrack(() => clearVoiceSession(false)));
+	$effect(() => {
+		if (modal !== 'onboarding' && onboardingFromSettings) {
+			onboardingFromSettings = false;
+		}
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -744,14 +794,32 @@
 				(previousUser.id !== nextUser.id || previousUser.householdId !== nextUser.householdId)
 			) ||
 			Boolean(modeChanged && managedAuth && nextUser);
+		const householdChanged = Boolean(
+			previousUser && nextUser && previousUser.householdId !== nextUser.householdId
+		);
 		if (modeChanged && managedAuth) clearManagedIdentity();
 		if (changedIdentity) {
 			cancelScan(true);
 			kitchenSync?.clearContext();
-			clearVoiceSession();
-			pantryInput = '';
-			importSession = emptyImportSession();
-			resumeDialog = '';
+			const voiceTransition = managedAuth
+				? { action: 'clear' as const, owner: null }
+				: transitionVoiceOwner({
+						sessionOwner: voiceSessionOwner,
+						nextUserId: nextUser?.id ?? null,
+						hasVoiceSession: Boolean(voiceCapture || voiceRetained || voiceBusy),
+						hasRetainedAudio: Boolean(voiceCapture?.hasRetainedAudio || voiceRetained),
+						householdChanged
+					});
+			if (voiceTransition.action === 'preserve' || voiceTransition.action === 'rebind') {
+				voiceSessionOwner = voiceTransition.owner;
+			} else {
+				clearVoiceSession();
+				pantryInput = '';
+				importSession = emptyImportSession();
+				shoppingText = '';
+				shoppingVoiceInput = false;
+				resumeDialog = '';
+			}
 			clearPendingAIState();
 			clearAIConnectionState();
 			clearHouseholdViewState();
@@ -1723,6 +1791,7 @@
 			clearEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
+		if (voiceTarget === 'pantry') clearVoiceSession(false);
 		pantryInput = '';
 		stagedScanFile = null;
 		modal = '';
@@ -1787,6 +1856,23 @@
 				onAuthenticated: (nextUser, initialKitchen) => {
 					password = '';
 					showStarter = false;
+					const voiceTransition = transitionVoiceOwner({
+						sessionOwner: voiceSessionOwner,
+						nextUserId: nextUser.id,
+						hasVoiceSession: Boolean(voiceCapture || voiceRetained || voiceBusy),
+						hasRetainedAudio: Boolean(voiceCapture?.hasRetainedAudio || voiceRetained),
+						householdChanged: Boolean(user && user.householdId !== nextUser.householdId)
+					});
+					if (voiceTransition.action === 'preserve' || voiceTransition.action === 'rebind') {
+						voiceSessionOwner = voiceTransition.owner;
+					} else if (voiceTransition.action === 'clear') {
+						clearVoiceSession(false);
+						pantryInput = '';
+						importSession = emptyImportSession();
+						shoppingText = '';
+						shoppingVoiceInput = false;
+						resumeDialog = '';
+					}
 					clearHouseholdViewState();
 					stateEtag = null;
 					kitchen = initialKitchen;
@@ -1837,7 +1923,8 @@
 				modal = target;
 			} else {
 				modal = '';
-				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus) openOnboarding();
+				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus && !voiceRetained)
+					openOnboarding();
 			}
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
@@ -1887,6 +1974,8 @@
 			clearVoiceSession();
 			pantryInput = '';
 			importSession = emptyImportSession();
+			shoppingText = '';
+			shoppingVoiceInput = false;
 			resumeDialog = '';
 			clearPendingAIState();
 			resetPantryFilters();
@@ -2027,6 +2116,9 @@
 			getCurrentUserId: () => user?.id ?? null,
 			refreshAuth,
 			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
+			refreshVoiceAvailability: async () => {
+				await probeLocalVoice();
+			},
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;
@@ -2459,10 +2551,19 @@
 		}
 	}
 	function completePostSetupSurface() {
-		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
-		if (next === 'settings') void openSettings(true);
-		else if (next === 'resume') restoreAIContinuation();
-		else modal = '';
+		const returnToSettings = onboardingFromSettings;
+		onboardingFromSettings = false;
+		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady(), returnToSettings);
+		if (next === 'settings') {
+			modal = 'settings';
+			void openSettings(returnToSettings ? false : true);
+		} else if (next === 'resume') {
+			restoreAIContinuation();
+		} else {
+			const closed = resolveClosedDialog(modal, resumeDialog);
+			resumeDialog = closed.resumeDialog;
+			modal = closed.modal;
+		}
 	}
 	async function needAI() {
 		if (!user) {
@@ -2552,19 +2653,27 @@
 	let butlerChat = $state<ButlerChat>();
 	let butlerOpen = $state(false);
 	let voiceOverlay = $derived(
-		Boolean(butlerOpen || editingRecipe || (!modal && (selected || mobileNav)))
+		Boolean(butlerOpen || editingRecipe || selected || (!modal && mobileNav))
 	);
 	$effect(() => {
 		if (!voiceTarget) return;
-		if (
-			voiceBusy &&
-			!isVoiceTargetActive(voiceTarget, {
-				modal,
-				page,
-				overlay: voiceOverlay,
-				reviewingDraft: isReviewingImportDraft(importSession)
-			})
-		) {
+		const view = {
+			modal,
+			page,
+			overlay: voiceOverlay,
+			reviewingDraft: isReviewingImportDraft(importSession),
+			onboardingFromSettings
+		};
+		if (voiceBusy && !isVoiceTargetActive(voiceTarget, view)) {
+			clearVoiceSession();
+		} else if (voiceRetained && !shouldKeepRetainedVoiceSession(voiceTarget, view)) {
+			if (
+				modal &&
+				modal !== resumeDialog &&
+				!isVoiceRecoveryModal(modal, { onboardingFromSettings })
+			) {
+				resumeDialog = '';
+			}
 			clearVoiceSession();
 		} else if (voiceTarget === 'shopping' && page !== 'shopping') {
 			clearVoiceSession();
@@ -2916,6 +3025,7 @@
 		});
 		const current = voiceCapture;
 		voiceCapture = undefined;
+		voiceSessionOwner = null;
 		current?.cancel();
 		voiceStarting = false;
 		voiceState = 'idle';
@@ -2940,6 +3050,13 @@
 		clearVoiceSession();
 	}
 	async function retryVoiceTranscription() {
+		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		if (user) {
+			const probeStatus = await probeLocalVoice(user.id);
+			if (probeStatus === 'unauthorized') {
+				await refreshAuth().catch(() => {});
+			}
+		}
 		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
 		const plan = planVoiceRetry({
 			modal,
@@ -3021,6 +3138,11 @@
 				: null;
 		clearVoiceSession(false);
 		resumeDialog = '';
+		if (selected) {
+			selected = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
 		voiceReturnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
 		if (target === 'import') {
 			importSession.reviewingDraft = false;
@@ -3038,7 +3160,7 @@
 		voiceStarting = true;
 		voiceTarget = target;
 		activeVoiceImportSession = importSession;
-		const owner = user?.id;
+		voiceSessionOwner = user?.id ?? 'guest';
 		const capture = new VoiceCapture({
 			state: (value) => {
 				if (voiceCapture !== capture) return;
@@ -3076,6 +3198,9 @@
 							endedTarget === 'shopping'
 								? (shoppingMicButton ?? voiceReturnFocus)
 								: voiceReturnFocus;
+						voiceCapture = undefined;
+						voiceSessionOwner = null;
+						activeVoiceImportSession = undefined;
 						voiceTarget = '';
 						voiceReturnFocus = null;
 						if (focusInVoiceUi) {
@@ -3099,27 +3224,30 @@
 					})
 				)
 					return;
+				const expectedUserId =
+					voiceSessionOwner === 'guest' ? undefined : (voiceSessionOwner ?? undefined);
 				if (target === 'import') {
 					if (
+						!voiceSessionOwner ||
 						!activeVoiceImportSession ||
 						!canAppendImportTranscript({
 							modal,
 							currentSession: importSession,
 							startedSession: activeVoiceImportSession,
 							currentUserId: user?.id,
-							startedUserId: owner
+							startedUserId: expectedUserId
 						})
 					)
 						return;
 					voiceError = '';
 					importSession.text = appendDictatedText('import', importSession.text, text);
 				} else if (target === 'pantry') {
-					if (user?.id !== owner) return;
+					if (!voiceSessionOwner || user?.id !== expectedUserId) return;
 					voiceError = '';
 					pantryInput = appendDictatedText('pantry', pantryInput, text).slice(0, 20000);
 					notify('Review your ingredients, then add them.');
 				} else {
-					if (user?.id !== owner) return;
+					if (!voiceSessionOwner || user?.id !== expectedUserId) return;
 					voiceError = '';
 					shoppingText = appendDictatedText('shopping', shoppingText, text);
 					shoppingVoiceInput = true;
@@ -3352,6 +3480,7 @@
 		} else {
 			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
 		}
+		if (voiceTarget === 'shopping') clearVoiceSession(false);
 		shoppingText = '';
 		shoppingVoiceInput = false;
 		if (accepted.length < additions.length) {
@@ -3849,6 +3978,12 @@
 				onMutated: () => {
 					joinedHousehold = true;
 					kitchenSync?.clearContext();
+					clearVoiceSession();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					shoppingText = '';
+					shoppingVoiceInput = false;
+					resumeDialog = '';
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -4186,6 +4321,8 @@
 			clearVoiceSession();
 			pantryInput = '';
 			importSession = emptyImportSession();
+			shoppingText = '';
+			shoppingVoiceInput = false;
 			resumeDialog = '';
 			clearPendingAIState();
 			clearAIConnectionState();
@@ -4280,6 +4417,12 @@
 				onMutated: () => {
 					leftHousehold = true;
 					kitchenSync?.clearContext();
+					clearVoiceSession();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					shoppingText = '';
+					shoppingVoiceInput = false;
+					resumeDialog = '';
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -5601,6 +5744,7 @@
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
 						{voiceBusy}
+						voiceRetained={voiceRetained && voiceTarget === 'import'}
 					/>{:else if modal === 'onboarding'}
 					<span class="dialog-spark">✷</span>
 					<h2>Recipe preferences</h2>

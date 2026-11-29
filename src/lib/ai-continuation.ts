@@ -67,8 +67,10 @@ export type PostSetupResolution = 'settings' | 'resume' | 'none';
 
 export function resolvePostSetupAction(
 	continuation: PendingAIContinuation | null,
-	aiReady: boolean
+	aiReady: boolean,
+	returnToSettings = false
 ): PostSetupResolution {
+	if (returnToSettings) return 'settings';
 	if (!continuation) return 'none';
 	return aiReady ? 'resume' : 'settings';
 }

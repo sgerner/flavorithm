@@ -38,7 +38,8 @@
 		capture,
 		save,
 		dictate,
-		voiceBusy = false
+		voiceBusy = false,
+		voiceRetained = false
 	}: {
 		session: ImportSession;
 		capture: (
@@ -48,6 +49,7 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		voiceBusy?: boolean;
+		voiceRetained?: boolean;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -285,7 +287,14 @@
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
 		const url = session.url.trim();
-		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
+		if (
+			busy ||
+			reading ||
+			voiceBusy ||
+			voiceRetained ||
+			!alive ||
+			(!url && !session.text.trim() && !session.photo)
+		)
 			return;
 		error = '';
 		if (validateRecipeLink(session.url)) {
@@ -515,6 +524,7 @@
 				disabled={busy ||
 					reading ||
 					voiceBusy ||
+					voiceRetained ||
 					(!session.url.trim() && !session.text.trim() && !session.photo)}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
@@ -525,8 +535,9 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				disabled={voiceBusy}
+				disabled={voiceBusy || voiceRetained}
 				onclick={() => {
+					if (voiceBusy || voiceRetained) return;
 					error = '';
 					captureSubmitted = false;
 					session.reviewingDraft = true;

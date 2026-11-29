@@ -152,14 +152,16 @@ export async function runConcurrentModelCatalog(options: {
 }
 
 /**
- * Run refreshAuth, refreshConnections, and loadModelCatalog concurrently when opening Settings
- * for a signed-in user, while handling identity changes or offline auth errors cleanly.
+ * Run refreshAuth, refreshConnections, loadModelCatalog, and optional voice availability probing
+ * concurrently when opening Settings for a signed-in user, while handling identity changes or
+ * offline auth errors cleanly.
  */
 export async function runOpenSettingsWorkflow(options: {
 	initialUserId: string | null;
 	getCurrentUserId: () => string | null;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
 	loadConnectionsAndCatalog: () => Promise<void>;
+	refreshVoiceAvailability?: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
 	onAuthError?: (error: unknown) => void;
 	onError: (error: unknown) => void;
@@ -168,6 +170,10 @@ export async function runOpenSettingsWorkflow(options: {
 	const initialCatalogTask = options.initialUserId
 		? settle(options.loadConnectionsAndCatalog())
 		: null;
+	const initialVoiceTask =
+		options.initialUserId && options.refreshVoiceAvailability
+			? settle(options.refreshVoiceAvailability())
+			: null;
 
 	if (options.onReadyToFocus) {
 		await options.onReadyToFocus();
@@ -186,15 +192,19 @@ export async function runOpenSettingsWorkflow(options: {
 		if (options.onReadyToFocus) {
 			await options.onReadyToFocus();
 		}
+		const voiceTask = options.refreshVoiceAvailability
+			? settle(options.refreshVoiceAvailability())
+			: null;
 		try {
 			await options.loadConnectionsAndCatalog();
 		} catch (error) {
 			if (options.getCurrentUserId()) options.onError(error);
 		}
+		if (voiceTask) await voiceTask;
 		return;
 	}
 
-	const catalogResult = await initialCatalogTask;
+	const [catalogResult] = await Promise.all([initialCatalogTask, initialVoiceTask]);
 	if (catalogResult.status === 'rejected' && options.getCurrentUserId() === options.initialUserId) {
 		options.onError(catalogResult.reason);
 	}

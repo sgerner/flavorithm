@@ -135,6 +135,9 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
 	assert.equal(resolvePostSetupAction(null, false), 'none');
 	assert.equal(resolvePostSetupAction(null, true), 'none');
+	assert.equal(resolvePostSetupAction(null, false, true), 'settings');
+	assert.equal(resolvePostSetupAction(null, true, true), 'settings');
+	assert.equal(resolvePostSetupAction({ kind: 'import' }, true, true), 'settings');
 
 	const continuations: PendingAIContinuation[] = [
 		{ kind: 'import' },
@@ -355,6 +358,7 @@ test('transitionButlerOwner wipes messages, draft, failedPrompt, and recipeDraft
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	flush_sync?: () => void;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -413,11 +417,52 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
+		get authMode() { return authMode; },
+		set authMode(value: string) { authMode = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: any) { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; },
+		set localVoiceAvailable(value: boolean) { localVoiceAvailable = value; },
+		get voiceState() { return voiceState; },
+		get voiceRetained() { return voiceRetained; },
+		get voiceError() { return voiceError; },
+		get voiceTarget() { return voiceTarget; },
+		get voiceCapture() { return voiceCapture; },
+		get shoppingText() { return shoppingText; },
+		set shoppingText(value: string) { shoppingText = value; },
+		get shoppingVoiceInput() { return shoppingVoiceInput; },
+		set shoppingVoiceInput(value: boolean) { shoppingVoiceInput = value; },
+		get joinCode() { return joinCode; },
+		set joinCode(value: string) { joinCode = value; },
 		get toastMessage() { return toast; },
 		isAIReady,
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
+		openSettings,
+		openOnboarding,
+		dismissOnboarding,
+		finishOnboarding,
+		authenticate,
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		openVoiceSettings,
+		retryVoiceTranscription,
+		discardVoiceRecording,
+		addShoppingQuickItem,
+		join,
+		leaveHousehold,
 		generate,
 		askButler,
 		captureImport,
@@ -485,11 +530,41 @@ type PageContinuationApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	authMode: string;
+	name: string;
+	email: string;
+	password: string;
+	voiceProvider: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram';
+	voiceModel: string;
+	voiceApiKey: string;
+	localVoiceAvailable: boolean;
+	readonly voiceState: 'idle' | 'recording' | 'transcribing';
+	readonly voiceRetained: boolean;
+	readonly voiceError: string;
+	readonly voiceTarget: '' | 'pantry' | 'import' | 'shopping';
+	readonly voiceCapture: unknown;
+	shoppingText: string;
+	shoppingVoiceInput: boolean;
+	joinCode: string;
 	readonly toastMessage: string;
 	isAIReady: () => boolean;
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openOnboarding: () => void;
+	dismissOnboarding: () => void;
+	finishOnboarding: (event: SubmitEvent) => void;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	openVoiceSettings: () => void;
+	retryVoiceTranscription: () => Promise<void>;
+	discardVoiceRecording: () => void;
+	addShoppingQuickItem: () => void;
+	join: (eventOrConfirm?: SubmitEvent | boolean) => Promise<void>;
+	leaveHousehold: () => Promise<void>;
 	generate: () => Promise<void>;
 	askButler: (
 		message: string,
@@ -570,6 +645,7 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 function createReactivePage(options?: {
 	fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	preparePhotoImpl?: (file: File, opts?: { signal?: AbortSignal }) => Promise<string>;
+	VoiceCaptureImpl?: unknown;
 }) {
 	const preparePhoto =
 		options?.preparePhotoImpl ??
@@ -611,7 +687,10 @@ function createReactivePage(options?: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-capture.ts': {
+			...voiceCaptureMod,
+			VoiceCapture: options?.VoiceCaptureImpl ?? class {}
+		},
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -697,6 +776,7 @@ function createReactivePage(options?: {
 		Error,
 		RangeError,
 		DOMException,
+		HTMLElement: class HTMLElement {},
 		AbortController,
 		CSS: { escape: (value: string) => value },
 		File,
@@ -1335,6 +1415,457 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+class MockVoiceCapture {
+	static instances: MockVoiceCapture[] = [];
+	static nextStartOutcome: 'recording' | 'retain-error' = 'recording';
+	static nextRetryTranscript = '2 cloves garlic';
+	static nextRetryError = '';
+	callbacks: {
+		state: (value: 'idle' | 'recording' | 'transcribing') => void;
+		retained: (value: boolean) => void;
+		text: (value: string) => void;
+		error: (message: string) => void;
+	};
+	hasRetainedAudio = false;
+	cancelled = false;
+	discarded = false;
+	startCalls: Array<{ provider: string; model: string; apiKey: string }> = [];
+	retryCalls: Array<{ provider: string; model: string; apiKey: string }> = [];
+
+	constructor(callbacks: MockVoiceCapture['callbacks']) {
+		this.callbacks = callbacks;
+		MockVoiceCapture.instances.push(this);
+	}
+
+	async start(options: { provider: string; model: string; apiKey: string }) {
+		this.startCalls.push(options);
+		this.callbacks.state('recording');
+		if (MockVoiceCapture.nextStartOutcome === 'retain-error') {
+			this.failWithRetainedAudio('Sign in to use voice transcription.');
+		}
+	}
+
+	failWithRetainedAudio(message = 'Voice upload failed.') {
+		this.callbacks.state('transcribing');
+		this.hasRetainedAudio = true;
+		this.callbacks.retained(true);
+		this.callbacks.error(message);
+		this.callbacks.state('idle');
+	}
+
+	completeWithText(transcript: string) {
+		this.hasRetainedAudio = false;
+		this.callbacks.retained(false);
+		this.callbacks.text(transcript);
+		this.callbacks.state('idle');
+	}
+
+	async retry(options: { provider: string; model: string; apiKey: string }) {
+		this.retryCalls.push(options);
+		this.callbacks.state('transcribing');
+		if (MockVoiceCapture.nextRetryError) {
+			this.hasRetainedAudio = true;
+			this.callbacks.retained(true);
+			this.callbacks.error(MockVoiceCapture.nextRetryError);
+			this.callbacks.state('idle');
+			return;
+		}
+		this.completeWithText(MockVoiceCapture.nextRetryTranscript);
+	}
+
+	discard() {
+		this.discarded = true;
+		this.hasRetainedAudio = false;
+		this.callbacks.retained(false);
+	}
+
+	cancel() {
+		this.cancelled = true;
+		this.hasRetainedAudio = false;
+		this.callbacks.retained(false);
+		this.callbacks.state('idle');
+	}
+}
+
+test('voice recovery preserves retained audio across session expiry and same-owner sign-in, rebinds guest captures, and isolates accounts', async () => {
+	MockVoiceCapture.instances = [];
+	MockVoiceCapture.nextStartOutcome = 'recording';
+	MockVoiceCapture.nextRetryTranscript = 'fresh basil and olive oil';
+	MockVoiceCapture.nextRetryError = '';
+
+	const userA: User = {
+		id: 'user-a',
+		householdId: 'house-a',
+		name: 'Ada Lovelace',
+		email: 'ada@example.test'
+	};
+	const userB: User = {
+		id: 'user-b',
+		householdId: 'house-b',
+		name: 'Grace Hopper',
+		email: 'grace@example.test'
+	};
+	let currentAuthUser: User | null = { ...userA };
+	let voiceProbeStatus = 200;
+	let voiceLocalAvailable = true;
+
+	const harness = createReactivePage({
+		VoiceCaptureImpl: MockVoiceCapture,
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/voice')) {
+				if (voiceProbeStatus === 401) {
+					return new Response(JSON.stringify({ error: 'Sign in to configure voice input.' }), {
+						status: 401,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({ localAvailable: voiceLocalAvailable }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/auth')) {
+				const body = init?.body ? JSON.parse(String(init.body)) : null;
+				if (body?.action === 'login') {
+					currentAuthUser = body.email === userB.email ? { ...userB } : { ...userA };
+					return new Response(JSON.stringify({ user: currentAuthUser }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body?.action === 'logout' || body?.action === 'deleteAccount') {
+					currentAuthUser = null;
+					return new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						user: currentAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api, storage } = harness;
+		const readUserId = () => api.user?.id ?? null;
+		(storage as unknown as Storage).setItem(
+			'flavorithm-voice:user-a',
+			JSON.stringify({ provider: 'local', model: '' })
+		);
+		api.user = { ...userA };
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.voiceProvider, 'local');
+		assert.equal(api.localVoiceAvailable, true);
+
+		// 1. Start recipe import voice session as user-a, then fail upload while session expires
+		api.modal = 'import';
+		api.importSession.text = 'Simmer tomatoes';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const captureA = MockVoiceCapture.instances.at(-1)!;
+		captureA.failWithRetainedAudio('Sign in to use voice transcription.');
+		assert.equal(api.voiceRetained, true);
+		assert.equal(api.voiceTarget, 'import');
+
+		// Clicking Retry transcription when /api/voice returns 401 refreshes auth, preserves audio & draft, and opens Sign-in
+		voiceProbeStatus = 401;
+		currentAuthUser = null;
+		await api.retryVoiceTranscription();
+		assert.equal(api.user, null);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.voiceRetained, true);
+		assert.equal(captureA.hasRetainedAudio, true);
+		assert.equal(api.importSession.text, 'Simmer tomatoes');
+
+		// Same-owner sign-in restores import modal, preserves retained WAV, and appends transcript on retry
+		voiceProbeStatus = 200;
+		voiceLocalAvailable = true;
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(readUserId(), 'user-a');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.voiceRetained, true);
+		assert.equal(captureA.hasRetainedAudio, true);
+
+		await api.retryVoiceTranscription();
+		assert.equal(api.voiceRetained, false);
+		assert.equal(api.importSession.text, 'Simmer tomatoes\nfresh basil and olive oil');
+
+		// 2. Unowned guest voice session rebinds on sign-in and appends transcript
+		currentAuthUser = null;
+		await api.logout();
+		api.modal = 'import';
+		api.importSession.text = 'Guest starter note';
+		api.voiceProvider = 'browser';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const guestCapture = MockVoiceCapture.instances.at(-1)!;
+		guestCapture.failWithRetainedAudio('Sign in to retry voice transcription.');
+		assert.equal(api.voiceRetained, true);
+
+		api.modal = 'auth';
+		api.resumeDialog = 'import';
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		MockVoiceCapture.nextRetryTranscript = 'rebound guest dictation';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(readUserId(), 'user-a');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.voiceRetained, true);
+		await api.retryVoiceTranscription();
+		assert.equal(api.importSession.text, 'Guest starter note\nrebound guest dictation');
+
+		// 3. Expired user-a recording never transfers to user-b on sign-in
+		api.modal = 'import';
+		api.importSession.text = 'Ada private spoken recipe';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const privateCapture = MockVoiceCapture.instances.at(-1)!;
+		privateCapture.failWithRetainedAudio('Temporary error');
+		currentAuthUser = null;
+		await api.refreshAuth();
+		assert.equal(api.user, null);
+		assert.equal(api.voiceRetained, true);
+
+		api.modal = 'auth';
+		api.resumeDialog = 'import';
+		api.authMode = 'login';
+		api.email = userB.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(readUserId(), 'user-b');
+		assert.equal(api.voiceRetained, false);
+		assert.equal(privateCapture.cancelled, true);
+		assert.equal(api.importSession.text, '');
+		assert.equal(api.resumeDialog, '');
+
+		// 4. Explicit logout, deleteAccount, and clearManagedIdentity clear retained audio
+		for (const action of ['logout', 'delete', 'managed'] as const) {
+			currentAuthUser = { ...userA };
+			api.user = { ...userA };
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			api.modal = 'import';
+			api.importSession.text = 'Draft text';
+			api.dictateRecipe();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			const activeCap = MockVoiceCapture.instances.at(-1)!;
+			activeCap.failWithRetainedAudio('Failed');
+			assert.equal(api.voiceRetained, true);
+			if (action === 'logout') {
+				await api.logout();
+			} else if (action === 'delete') {
+				api.deletePassword = 'ValidPassword123!';
+				await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+			} else {
+				api.clearManagedIdentity();
+			}
+			assert.equal(api.voiceRetained, false);
+			assert.equal(activeCap.cancelled, true);
+			assert.equal(api.importSession.text, '');
+			assert.equal(api.resumeDialog, '');
+		}
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('submits, Basil, recipe overlays, and non-recovery dialogs release retained audio while Settings -> Taste Preferences -> Settings preserves recovery state and refreshes Whisper', async () => {
+	MockVoiceCapture.instances = [];
+	MockVoiceCapture.nextStartOutcome = 'recording';
+	let voiceLocalAvailable = false;
+	let voiceProbeCalls = 0;
+
+	const signedInUser: User = {
+		id: 'user-a',
+		householdId: 'house-a',
+		name: 'Ada Lovelace',
+		email: 'ada@example.test'
+	};
+
+	const harness = createReactivePage({
+		VoiceCaptureImpl: MockVoiceCapture,
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/voice')) {
+				voiceProbeCalls++;
+				return new Response(JSON.stringify({ localAvailable: voiceLocalAvailable }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: signedInUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...signedInUser };
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.localVoiceAvailable, false);
+		api.voiceProvider = 'groq';
+		api.voiceApiKey = 'gsk_test_key';
+
+		// 1. Settings -> Edit my taste preferences -> Save/Dismiss -> Settings -> Close restores resumeDialog & refreshes Whisper
+		api.modal = 'import';
+		api.importSession.text = '2 cups chickpeas';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const importCapture = MockVoiceCapture.instances.at(-1)!;
+		importCapture.failWithRetainedAudio('Upstream timeout');
+		assert.equal(api.voiceRetained, true);
+
+		voiceLocalAvailable = true;
+		const probesBeforeSettings = voiceProbeCalls;
+		api.openVoiceSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.voiceRetained, true);
+		assert.equal(api.localVoiceAvailable, true);
+		assert.ok(voiceProbeCalls > probesBeforeSettings);
+
+		api.openOnboarding();
+		svelteClient.flush_sync?.();
+		assert.equal(api.modal, 'onboarding');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.voiceRetained, true);
+
+		api.finishOnboarding({ preventDefault: () => {} } as unknown as SubmitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.voiceRetained, true);
+
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.voiceRetained, true);
+
+		// Opening Basil chat immediately releases retained audio
+		api.butlerOpen = true;
+		svelteClient.flush_sync?.();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.voiceRetained, false);
+		assert.equal(importCapture.cancelled, true);
+		api.butlerOpen = false;
+
+		// 2. Submitting pantry ingredients releases retained audio
+		api.modal = 'pantry';
+		api.pantryInput = '3 lemons';
+		api.dictate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const pantryCapture = MockVoiceCapture.instances.at(-1)!;
+		pantryCapture.failWithRetainedAudio('Network hiccup');
+		assert.equal(api.voiceRetained, true);
+		await api.addIngredients({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(api.voiceRetained, false);
+		assert.equal(pantryCapture.cancelled, true);
+
+		// 3. Submitting shopping quick items releases retained audio
+		api.page = 'shopping';
+		api.modal = '';
+		api.shoppingText = '2 loaves sourdough';
+		api.dictateShopping();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const shoppingCapture = MockVoiceCapture.instances.at(-1)!;
+		shoppingCapture.failWithRetainedAudio('Network hiccup');
+		assert.equal(api.voiceRetained, true);
+		api.addShoppingQuickItem();
+		assert.equal(api.voiceRetained, false);
+		assert.equal(shoppingCapture.cancelled, true);
+
+		// 4. Opening a recipe overlay or unrelated dialog releases retained audio
+		api.dictateShopping();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const overlayCapture = MockVoiceCapture.instances.at(-1)!;
+		overlayCapture.failWithRetainedAudio('Network hiccup');
+		assert.equal(api.voiceRetained, true);
+		api.selected = makeRecipe('soup-1', 'Tomato Soup');
+		svelteClient.flush_sync?.();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.voiceRetained, false);
+		assert.equal(overlayCapture.cancelled, true);
+		api.selected = null;
+
+		api.modal = 'import';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const unrelatedModalCapture = MockVoiceCapture.instances.at(-1)!;
+		unrelatedModalCapture.failWithRetainedAudio('Network hiccup');
+		api.openVoiceSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.resumeDialog, 'import');
+		api.modal = 'generate';
+		svelteClient.flush_sync?.();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.voiceRetained, false);
+		assert.equal(unrelatedModalCapture.cancelled, true);
+		assert.equal(api.resumeDialog, '');
 	} finally {
 		harness.dispose();
 	}
