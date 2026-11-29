@@ -30,7 +30,7 @@
 
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
 	import {
@@ -5061,7 +5061,7 @@
 								>
 							</div>
 						</div>
-						<div class="banner-visual">
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
 							<img
 								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 								alt="A colorful bowl of fresh vegetables and greens"
@@ -5187,6 +5187,7 @@
 								<div class="recipe-image">
 									<button
 										class="image-open"
+										use:recipeCover={recipe}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -5195,7 +5196,6 @@
 										aria-label={`Open ${recipe.title}`}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt={recipe.title}
 											loading={i > 2 ? 'lazy' : 'eager'}
 										/></button
@@ -5614,6 +5614,7 @@
 												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
 													<button
 														class="meal-open"
+														use:recipeCover={recipe}
 														onclick={() => {
 															selectedMealServings = meal.servings;
 															selectedDetailTab = 'recipe';
@@ -5621,7 +5622,6 @@
 														}}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
-																onerror={(event) => recipeImageError(event, recipe)}
 																alt=""
 																width="180"
 																height="65"
@@ -5667,10 +5667,9 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row">
+								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt=""
 											width="54"
 											height="48"
@@ -7083,10 +7082,10 @@
 			<div class="pick-list">
 				{#each kitchen.recipes as recipe}<button
 						type="button"
+						use:recipeCover={recipe}
 						onclick={() => choosePickedRecipe(recipe)}
 						><img
 							src={recipe.image || recipePlaceholder(recipe)}
-							onerror={(event) => recipeImageError(event, recipe)}
 							alt=""
 							width="75"
 							height="60"
