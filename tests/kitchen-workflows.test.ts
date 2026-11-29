@@ -2330,14 +2330,6 @@ function createShoppingPageHarness() {
 		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 	).outputText;
 
-	const mobileDrawerServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8'), {
-			filename: 'src/lib/components/MobileDrawer.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
 	const noopComponent = () => {};
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
 	const modMap: Record<string, unknown> = {
@@ -2393,6 +2385,29 @@ function createShoppingPageHarness() {
 		}
 	};
 
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
+	};
+
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2403,23 +2418,13 @@ function createShoppingPageHarness() {
 		};
 	};
 
-	const mobileDrawerSsrExports: { default?: any } = {};
-	runInNewContext(mobileDrawerServerJs, {
-		exports: mobileDrawerSsrExports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected MobileDrawer SSR dependency ${id}`);
-		}
-	});
-
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id === '#lib/components/MobileDrawer.svelte') return mobileDrawerSsrExports;
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
