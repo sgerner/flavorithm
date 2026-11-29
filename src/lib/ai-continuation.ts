@@ -11,7 +11,7 @@ export type GenerateGuestFilters = Partial<Pick<Preferences, 'maxTime' | 'diet' 
 
 export type PendingAIContinuation =
 	| { kind: 'import' }
-	| { kind: 'generate'; prompt: string; guestFilters?: GenerateGuestFilters }
+	| { kind: 'generate'; prompt: string; oneShot?: boolean; guestFilters?: GenerateGuestFilters }
 	| { kind: 'butler'; prompt: string }
 	| { kind: 'scan'; returnToPantryModal?: boolean }
 	| { kind: 'nutrition'; recipeId: string; servings?: number };

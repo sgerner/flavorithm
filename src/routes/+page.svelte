@@ -104,6 +104,17 @@
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
 	import {
+		DIET_OPTIONS,
+		MAX_TIME_OPTIONS,
+		buildAIRequestPayload,
+		buildUseFirstPrompt,
+		commitPreferenceDraft,
+		createPreferenceDraft,
+		type CanonicalDiet,
+		type CanonicalMaxTime,
+		type PreferenceDraft
+	} from '#lib/ai-workflows.ts';
+	import {
 		buildShoppingList,
 		normalizeName,
 		parseIngredientLines,
@@ -383,16 +394,21 @@
 		taste: 'Recipe preferences',
 		search: 'Find recipes online'
 	};
-	let quizTime = $state(45);
+	let quizTime = $state<CanonicalMaxTime>(45);
 	let quizComplexity = $state('Easy');
 	let quizCuisines = $state<string[]>([]);
-	let quizDiet = $state('none');
+	let quizDiet = $state<CanonicalDiet>('none');
 	let quizAllergies = $state('');
+	let onboardingFromRegistration = $state(false);
+	let generateDraft = $state<PreferenceDraft>(createPreferenceDraft(defaultPreferences));
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
 	let lastModal = '';
 	$effect(() => {
 		if (modal !== lastModal) {
+			if (modal === 'generate' && lastModal !== 'generate') {
+				generateDraft = untrack(() => createPreferenceDraft(kitchen.preferences));
+			}
 			lastModal = modal;
 			formSubmitted = false;
 		}
@@ -407,14 +423,23 @@
 		'Middle Eastern',
 		'American'
 	];
-	function openOnboarding() {
-		quizTime = kitchen.preferences.maxTime;
+	function openOnboarding(fromRegistration?: boolean | Event) {
+		const draft = createPreferenceDraft(kitchen.preferences);
+		quizTime = draft.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
-		quizAllergies = kitchen.preferences.allergies;
+		quizDiet = draft.diet;
+		quizAllergies = draft.allergies;
+		onboardingFromRegistration = fromRegistration === true;
 		formSubmitted = false;
 		modal = 'onboarding';
+	}
+	function openGenerate() {
+		generateDraft = createPreferenceDraft(kitchen.preferences);
+		lastModal = 'generate';
+		formSubmitted = false;
+		error = '';
+		modal = 'generate';
 	}
 	function openAuthentication() {
 		if (installationAuthMode === 'oidc') {
@@ -444,6 +469,10 @@
 		editingShoppingDraft = null;
 		shoppingFilter = 'all';
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+		generateDraft = createPreferenceDraft(defaultPreferences);
+		generatePrompt = '';
+		searchQuery = '';
+		searchResults = [];
 	}
 	function saveLastAccount(account: User) {
 		if (managedAuth) return;
@@ -497,17 +526,23 @@
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
 	function dismissOnboarding() {
-		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
+		if (onboardingFromRegistration && !kitchen.preferences.onboardingStatus) {
+			kitchen.preferences.onboardingStatus = 'skipped';
+		}
+		onboardingFromRegistration = false;
 		completePostSetupSurface();
 	}
 	function finishOnboarding(event: SubmitEvent) {
 		event.preventDefault();
-		Object.assign(kitchen.preferences, {
+		onboardingFromRegistration = false;
+		commitPreferenceDraft(kitchen.preferences, {
 			maxTime: quizTime,
+			diet: quizDiet,
+			allergies: quizAllergies
+		});
+		Object.assign(kitchen.preferences, {
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
-			diet: quizDiet,
-			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
 		completePostSetupSurface();
@@ -631,7 +666,8 @@
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
-	let prompt = $state('');
+	let generatePrompt = $state('');
+	let searchQuery = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
@@ -1837,7 +1873,9 @@
 				modal = target;
 			} else {
 				modal = '';
-				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus) openOnboarding();
+				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus) {
+					openOnboarding(true);
+				}
 			}
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
@@ -2399,8 +2437,13 @@
 				modal = 'import';
 				break;
 			case 'generate':
-				prompt = continuation.prompt;
-				modal = 'generate';
+				if (continuation.oneShot) {
+					modal = '';
+					if (isAIReady()) void generate(continuation.prompt);
+				} else {
+					generatePrompt = continuation.prompt;
+					openGenerate();
+				}
 				break;
 			case 'butler':
 				modal = '';
@@ -2434,7 +2477,7 @@
 				modal = 'import';
 				break;
 			case 'generate':
-				prompt = continuation.prompt;
+				if (!continuation.oneShot) generatePrompt = continuation.prompt;
 				modal = '';
 				break;
 			case 'butler':
@@ -2494,38 +2537,22 @@
 	async function ai(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) {
 		const isSearch = action === 'search';
 		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-		const buildPayload = (hostMode: boolean) => ({
-			action,
-			...(isSearch
-				? {}
-				: hostMode && chatGPT.host
-					? {
-							usePersonalAI: false,
-							provider: 'chatgpt',
-							model: chatGPT.host.model,
-							connectionId: HOST_CONNECTION_ID
-						}
-					: {
-							usePersonalAI: true,
-							...(kitchen.preferences.provider === 'chatgpt'
-								? { connectionId: kitchen.preferences.chatgptAccountId }
-								: { apiKey }),
-							provider: kitchen.preferences.provider,
-							model: kitchen.preferences.model,
-							reasoning: kitchen.preferences.reasoning
-						}),
-			...(action === 'capture' || action === 'chat' || isSearch
-				? {}
-				: {
-						pantry: kitchen.pantry.filter(
-							(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-						),
-						preferences: kitchen.preferences,
-						recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
-						prompt
-					}),
-			...extra
-		});
+		const buildPayload = (hostMode: boolean) =>
+			buildAIRequestPayload({
+				action,
+				connection: {
+					hostMode,
+					hostModel: chatGPT.host?.model ?? null,
+					preferences: kitchen.preferences,
+					apiKey
+				},
+				pantry: kitchen.pantry,
+				preferences: kitchen.preferences,
+				recipes: kitchen.recipes,
+				generatePrompt,
+				searchQuery,
+				extra
+			});
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
@@ -2730,7 +2757,7 @@
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				openGenerate();
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
@@ -2746,20 +2773,29 @@
 		}
 	}
 
-	async function generate(event?: SubmitEvent) {
-		event?.preventDefault();
-		const currentPrompt = prompt;
+	async function generate(eventOrOverridePrompt?: SubmitEvent | string) {
+		const isOverride = typeof eventOrOverridePrompt === 'string';
+		if (!isOverride) eventOrOverridePrompt?.preventDefault();
+		if (!isOverride && modal === 'generate') {
+			commitPreferenceDraft(kitchen.preferences, generateDraft);
+		}
+		const currentPrompt = isOverride ? eventOrOverridePrompt : generatePrompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
 			: undefined;
 		if (!(await needAI())) {
-			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
+			recordAIContinuation({
+				kind: 'generate',
+				prompt: currentPrompt,
+				...(isOverride ? { oneShot: true } : {}),
+				...(guestFilters ? { guestFilters } : {})
+			});
 			return;
 		}
 		busy = true;
 		error = '';
 		try {
-			const result = await ai('generate');
+			const result = await ai('generate', { prompt: currentPrompt });
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
 			modal = '';
 			page = 'discover';
@@ -3620,41 +3656,19 @@
 			}
 		});
 	}
-	function useFirstIngredients(items: AppState['pantry']) {
+	async function useFirstIngredients(items: AppState['pantry']) {
 		commitInlineEdits();
-		const targetIds = new Set(items.map((item) => item.id));
-		const targets = kitchen.pantry.filter(
-			(item) =>
-				targetIds.has(item.id) &&
-				expiryStatus(item.expires) === 'soon' &&
-				Number.isFinite(item.quantity) &&
-				item.quantity > 0 &&
-				item.name.trim()
-		);
-		if (!targets.length) return;
-		const names = targets.map((item) => item.name.trim());
-		prompt = `Use these ingredients first, prioritizing them because they are expiring: ${names.join(', ')}. Build a practical recipe that uses as much of them as possible while following my preferences.`;
-		priorityPantryIds = targets.map((item) => item.id);
+		const built = buildUseFirstPrompt(kitchen.pantry, items);
+		if (!built) return;
+		priorityPantryIds = built.targets.map((item) => item.id);
 		query = '';
 		lastActivePill = 'filter';
 		filter = PANTRY_FILTER;
 		navigate('discover');
+		await generate(built.prompt);
 	}
 	function cookFromPantry() {
 		commitInlineEdits();
-		const stockedNames = kitchen.pantry
-			.filter(
-				(item) =>
-					Number.isFinite(item.quantity) &&
-					item.quantity > 0 &&
-					expiryStatus(item.expires) !== 'expired' &&
-					!(Boolean(item.expires?.trim()) && expiryStatus(item.expires) === 'unknown') &&
-					item.name.trim()
-			)
-			.map((item) => item.name.trim());
-		prompt = stockedNames.length
-			? `Build practical recipes around what is currently in my pantry: ${stockedNames.slice(0, 12).join(', ')}.`
-			: '';
 		priorityPantryIds = [];
 		query = '';
 		lastActivePill = 'filter';
@@ -3944,8 +3958,13 @@
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
 			clearVoiceSession();
 		}
-		if (modal === 'onboarding') dismissOnboarding();
-		else if (pendingAIContinuation && modal === 'delete') {
+		if (modal === 'generate') {
+			generateDraft = createPreferenceDraft(kitchen.preferences);
+		}
+		if (modal === 'onboarding') {
+			onboardingFromRegistration = false;
+			completePostSetupSurface();
+		} else if (pendingAIContinuation && modal === 'delete') {
 			completePostSetupSurface();
 		} else if (
 			pendingAIContinuation &&
@@ -4352,8 +4371,7 @@
 		busy = true;
 		error = '';
 		try {
-			searchResults = (await ai('search', { prompt: prompt || 'seasonal weeknight recipes' }))
-				.results;
+			searchResults = (await ai('search', { searchQuery })).results;
 		} catch (e) {
 			error = (e as Error).message;
 			await tick();
@@ -4677,12 +4695,7 @@
 							<button class="secondary" onclick={() => openImport()}
 								><Plus size={17} />Import</button
 							>
-							<button
-								class="primary"
-								onclick={() => {
-									modal = 'generate';
-									error = '';
-								}}><Sparkles size={17} /> Generate</button
+							<button class="primary" onclick={openGenerate}><Sparkles size={17} /> Generate</button
 							>
 						</div>
 					</div>
@@ -4757,12 +4770,8 @@
 										class="text-button"
 										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
 									>{/if}
-								<button
-									class="secondary"
-									onclick={() => {
-										modal = 'generate';
-										error = '';
-									}}><Sparkles size={16} /> Generate with AI</button
+								<button class="secondary" onclick={openGenerate}
+									><Sparkles size={16} /> Generate with AI</button
 								>
 							</div>
 						</div>
@@ -5611,7 +5620,7 @@
 						<fieldset class="quiz-group">
 							<legend>Preferred cooking time</legend>
 							<div class="quiz-options quiz-time">
-								{#each [15, 30, 45, 60] as minutes}<label class="quiz-option"
+								{#each MAX_TIME_OPTIONS as minutes}<label class="quiz-option"
 										><input
 											type="radio"
 											name="cooking-time"
@@ -5655,13 +5664,9 @@
 							<FormField id="onboarding-diet" label="Dietary style">
 								{#snippet children(field)}
 									<select bind:value={quizDiet} {...field}
-										><option value="none">No dietary restriction</option><option value="vegetarian"
-											>Vegetarian</option
-										><option value="vegan">Vegan</option><option value="pescatarian"
-											>Pescatarian</option
-										><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-											>Dairy-free</option
-										></select
+										>{#each DIET_OPTIONS as option}<option value={option.value}
+												>{option.label}</option
+											>{/each}</select
 									>
 								{/snippet}
 							</FormField>
@@ -5673,7 +5678,7 @@
 								{#snippet children(field)}
 									<input
 										bind:value={quizAllergies}
-										maxlength="2000"
+										maxlength="500"
 										placeholder="e.g. peanuts, shellfish"
 										{...field}
 									/>
@@ -5845,7 +5850,8 @@
 							{#snippet children(field)}
 								<textarea
 									rows="3"
-									bind:value={prompt}
+									maxlength="2000"
+									bind:value={generatePrompt}
 									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 									{...field}></textarea>
 							{/snippet}
@@ -5853,19 +5859,19 @@
 						<div class="two-fields">
 							<FormField id="generate-time" label="Time to cook">
 								{#snippet children(field)}
-									<select bind:value={kitchen.preferences.maxTime} {...field}
-										><option value={15}>15 minutes</option><option value={30}>30 minutes</option
-										><option value={45}>45 minutes</option><option value={60}>An hour</option
-										><option value={120}>A slow afternoon</option></select
+									<select bind:value={generateDraft.maxTime} {...field}
+										>{#each MAX_TIME_OPTIONS as minutes}<option value={minutes}
+												>{minutes} minutes</option
+											>{/each}</select
 									>
 								{/snippet}
 							</FormField>
 							<FormField id="generate-diet" label="Dietary style">
 								{#snippet children(field)}
-									<select bind:value={kitchen.preferences.diet} {...field}
-										><option value="none">A bit of everything</option><option>Vegetarian</option
-										><option>Vegan</option><option>Pescatarian</option><option>Gluten-free</option
-										><option>Low-carb</option></select
+									<select bind:value={generateDraft.diet} {...field}
+										>{#each DIET_OPTIONS as option}<option value={option.value}
+												>{option.label}</option
+											>{/each}</select
 									>
 								{/snippet}
 							</FormField>
@@ -5877,8 +5883,8 @@
 						>
 							{#snippet children(field)}
 								<input
-									bind:value={kitchen.preferences.allergies}
-									maxlength="2000"
+									bind:value={generateDraft.allergies}
+									maxlength="500"
 									placeholder="e.g. peanuts, shellfish"
 									{...field}
 								/>
@@ -6502,7 +6508,12 @@
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
-								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+								<input
+									bind:value={searchQuery}
+									maxlength="2000"
+									placeholder="Lemony weeknight pasta…"
+									{...field}
+								/>
 							{/snippet}
 						</FormField>
 						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}

@@ -9,6 +9,7 @@ import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as aiWorkflowsMod from '../src/lib/ai-workflows.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -377,8 +378,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set modal(value: string) { modal = value; },
 		get mobileNav() { return mobileNav; },
 		set mobileNav(value: boolean) { mobileNav = value; },
-		get prompt() { return prompt; },
-		set prompt(value: string) { prompt = value; },
+		get prompt() { return generatePrompt; },
+		set prompt(value: string) { generatePrompt = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
@@ -600,6 +601,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-workflows.ts': aiWorkflowsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,

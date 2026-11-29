@@ -10,6 +10,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as aiWorkflowsMod from '../src/lib/ai-workflows.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -310,6 +311,7 @@ function compileServerModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-workflows.ts': aiWorkflowsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -1122,7 +1124,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	});
 	const onboardingTags = assertValidRenderedAccessibility(onboardingHtml, '+page onboarding');
 	const onboardingAllergies = getTagById(onboardingTags, 'onboarding-allergies');
-	assert.equal(onboardingAllergies?.attrs.maxlength, '2000');
+	assert.equal(onboardingAllergies?.attrs.maxlength, '500');
 	assert.equal(onboardingAllergies?.attrs['aria-invalid'], 'false');
 
 	const searchHtml = renderPageModal((api) => {
@@ -1189,6 +1191,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-workflows.ts': aiWorkflowsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,

@@ -2578,7 +2578,7 @@ textarea[aria-invalid='true'] {
 }
 
 .quiz-options.quiz-time {
-	grid-template-columns: repeat(4, minmax(0, 1fr));
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .quiz-options.quiz-cuisines {
