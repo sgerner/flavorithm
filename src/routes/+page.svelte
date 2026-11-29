@@ -395,6 +395,7 @@
 	function clearManagedIdentity() {
 		resetIdentitySessionState();
 		user = null;
+		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		kitchenLoaded = false;
@@ -509,6 +510,44 @@
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
 	let verificationBusy = $state(false);
+	let profileName = $state('');
+	let profileEmail = $state('');
+	let profileCurrentPassword = $state('');
+	let profileBusy = $state(false);
+	let profileError = $state('');
+	let profileSubmitted = $state(false);
+	let profileFormEl = $state<HTMLFormElement | undefined>();
+	let currentPassword = $state('');
+	let newPassword = $state('');
+	let confirmNewPassword = $state('');
+	let passwordBusy = $state(false);
+	let passwordError = $state('');
+	let passwordSubmitted = $state(false);
+	let passwordFormEl = $state<HTMLFormElement | undefined>();
+	let lastProfileUserKey = '';
+	$effect(() => {
+		const nextKey = user ? `${user.id}:${user.name}:${user.email}` : '';
+		if (nextKey !== lastProfileUserKey) {
+			lastProfileUserKey = nextKey;
+			profileName = user?.name ?? '';
+			profileEmail = user?.email ?? '';
+			profileCurrentPassword = '';
+			profileError = '';
+			profileSubmitted = false;
+		}
+	});
+	function resetAccountForms(account: User | null = user) {
+		profileName = account?.name ?? '';
+		profileEmail = account?.email ?? '';
+		profileCurrentPassword = '';
+		profileError = '';
+		profileSubmitted = false;
+		currentPassword = '';
+		newPassword = '';
+		confirmNewPassword = '';
+		passwordError = '';
+		passwordSubmitted = false;
+	}
 	type ChatGPTAccount = {
 		id: string;
 		label: string;
@@ -610,7 +649,6 @@
 			emailDelivery: Boolean(data.capabilities?.emailDelivery),
 			recipeSearch: Boolean(data.capabilities?.recipeSearch)
 		};
-		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
 		const changedIdentity =
@@ -1585,6 +1623,7 @@
 			resetIdentitySessionState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			resetAccountForms(null);
 			clearHouseholdRosterState();
 			kitchen = createInitialState();
 			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -1711,6 +1750,7 @@
 		}
 		modal = 'settings';
 		error = '';
+		resetAccountForms(user);
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
 				? 'ai-connection-heading'
@@ -1720,7 +1760,11 @@
 		await runOpenSettingsWorkflow({
 			initialUserId: user?.id ?? null,
 			getCurrentUserId: () => user?.id ?? null,
-			refreshAuth,
+			refreshAuth: async () => {
+				const result = await refreshAuth();
+				resetAccountForms(user);
+				return result;
+			},
 			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
 			onReadyToFocus: headingId
 				? async () => {
@@ -3579,6 +3623,7 @@
 			inviteCode = '';
 			currentInviteId = '';
 		}
+		if (modal === 'settings') resetAccountForms(user);
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
 			clearVoiceSession();
 		}
@@ -3802,6 +3847,7 @@
 			user = null;
 			clearHouseholdRosterState();
 			deletePassword = '';
+			resetAccountForms(null);
 			stateEtag = null;
 			kitchen = createInitialState();
 			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -3833,6 +3879,92 @@
 			verificationBusy = false;
 		}
 	}
+	async function saveAccountProfile(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		const nextName = profileName.trim();
+		const nextEmail = profileEmail.trim();
+		const emailChanged = nextEmail.toLowerCase() !== user.email.toLowerCase();
+		profileError = '';
+		error = '';
+		const nameErr = validateRegistrationName(profileName);
+		const emailErr = validateEmail(profileEmail, 'register');
+		const passErr = emailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: '';
+		if (nameErr || emailErr || passErr) {
+			profileSubmitted = true;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+			return;
+		}
+		profileSubmitted = false;
+		profileBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'updateAccountProfile',
+				name: nextName,
+				email: nextEmail,
+				...(emailChanged ? { currentPassword: profileCurrentPassword } : {})
+			});
+			user = result.user;
+			try {
+				localStorage.setItem('flavorithm-last-account', JSON.stringify(result.user));
+			} catch {}
+			resetAccountForms(result.user);
+			notify(
+				emailChanged
+					? 'Account email updated. Other sessions have been signed out and verification has been reset.'
+					: 'Display name updated.'
+			);
+		} catch (e) {
+			profileError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(profileFormEl);
+		} finally {
+			profileBusy = false;
+		}
+	}
+	async function submitPasswordChange(event: SubmitEvent) {
+		event.preventDefault();
+		if (!user || managedAuth) return;
+		passwordError = '';
+		error = '';
+		const curErr = validatePassword(currentPassword, 'login');
+		const nextErr = validatePassword(newPassword, 'register');
+		const confirmErr =
+			confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register');
+		if (curErr || nextErr || confirmErr) {
+			passwordSubmitted = true;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+			return;
+		}
+		passwordSubmitted = false;
+		passwordBusy = true;
+		try {
+			const result = await request('/api/auth', {
+				action: 'changePassword',
+				currentPassword,
+				newPassword
+			});
+			user = result.user;
+			currentPassword = '';
+			newPassword = '';
+			confirmNewPassword = '';
+			notify('Password updated. Other sessions have been signed out.');
+		} catch (e) {
+			passwordError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(passwordFormEl);
+		} finally {
+			passwordBusy = false;
+		}
+	}
 	async function recover(event: SubmitEvent) {
 		event.preventDefault();
 		if (managedAuth) {
@@ -3841,7 +3973,7 @@
 		}
 		if (modal !== 'reset' && !capabilities.emailDelivery) {
 			error =
-				'Password recovery is unavailable. Ask the server operator to configure email delivery.';
+				'Email recovery is unavailable on this server. Reset the password with npm run auth:reset-password.';
 			return;
 		}
 		error = '';
@@ -4726,7 +4858,8 @@
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
 						{voiceBusy}
-					/>{:else if modal === 'onboarding'}
+					/>
+				{:else if modal === 'onboarding'}
 					<OnboardingModal
 						bind:quizTime
 						bind:quizComplexity
@@ -4753,7 +4886,7 @@
 						ondictate={dictate}
 						onchoosephoto={() => imageInput?.click()}
 					/>
-				{:else if modal === 'auth' || (modal === 'delete' && !managedAuth) || ((modal === 'reset' || (modal === 'recover' && capabilities.emailDelivery)) && !managedAuth)}
+				{:else if modal === 'auth' || ((modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth)}
 					<AuthModals
 						modal={modal as 'auth' | 'delete' | 'recover' | 'reset'}
 						bind:authMode
@@ -4773,6 +4906,12 @@
 						onRecover={recover}
 						onOpenRecover={() => {
 							modal = 'recover';
+							formSubmitted = false;
+							error = '';
+						}}
+						onBackToSignIn={() => {
+							modal = 'auth';
+							authMode = 'login';
 							formSubmitted = false;
 							error = '';
 						}}
@@ -4808,6 +4947,20 @@
 						{providerLogoutUrl}
 						emailDelivery={capabilities.emailDelivery}
 						{verificationBusy}
+						bind:profileName
+						bind:profileEmail
+						bind:profileCurrentPassword
+						{profileBusy}
+						bind:profileError
+						bind:profileSubmitted
+						bind:profileFormEl
+						bind:currentPassword
+						bind:newPassword
+						bind:confirmNewPassword
+						{passwordBusy}
+						bind:passwordError
+						bind:passwordSubmitted
+						bind:passwordFormEl
 						bind:voiceProvider
 						bind:voiceModel
 						bind:voiceApiKey
@@ -4827,6 +4980,8 @@
 						{deferredInstall}
 						onOpenOnboarding={openOnboarding}
 						onSendEmailVerification={sendEmailVerification}
+						onSaveAccountProfile={saveAccountProfile}
+						onSubmitPasswordChange={submitPasswordChange}
 						onCancelChatGPTDevice={cancelChatGPTDevice}
 						onCopyChatGPTDeviceCode={copyChatGPTDeviceCode}
 						onSelectProvider={(id) => changeConnection(id)}

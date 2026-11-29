@@ -25,11 +25,12 @@
 		onDeleteAccount?: (event: SubmitEvent) => void;
 		onRecover?: (event: SubmitEvent) => void;
 		onOpenRecover?: () => void;
+		onBackToSignIn?: () => void;
 		onToggleAuthMode?: () => void;
 	}
 
 	let {
-		modal,
+		modal = $bindable(),
 		authMode = $bindable('register'),
 		managedAuth = false,
 		providerLoginUrl = null,
@@ -46,8 +47,20 @@
 		onDeleteAccount = (event: SubmitEvent) => event.preventDefault(),
 		onRecover = (event: SubmitEvent) => event.preventDefault(),
 		onOpenRecover,
+		onBackToSignIn,
 		onToggleAuthMode
 	}: Props = $props();
+
+	function handleBackToSignIn() {
+		if (onBackToSignIn) {
+			onBackToSignIn();
+			return;
+		}
+		modal = 'auth';
+		authMode = 'login';
+		formSubmitted = false;
+		error = '';
+	}
 
 	let authNameError = $derived(
 		formSubmitted && modal === 'auth' && authMode === 'register'
@@ -74,6 +87,14 @@
 	);
 	let recoverEmailError = $derived(
 		formSubmitted && modal === 'recover' ? validateEmail(email, 'recover') : ''
+	);
+	let cliRecoverEmailError = $derived(
+		modal === 'recover' && !emailDelivery && email.trim() ? validateEmail(email, 'recover') : ''
+	);
+	let cliRecoverCommandEmail = $derived(
+		email.trim() && !validateEmail(email, 'recover')
+			? email.trim().toLowerCase()
+			: 'you@example.com'
 	);
 	let resetPasswordError = $derived(
 		formSubmitted && modal === 'reset' ? validatePassword(password, 'reset') : ''
@@ -131,16 +152,17 @@
 				/>
 			{/snippet}
 		</FormField>
-		{#if authMode === 'login' && emailDelivery}<button
+		{#if authMode === 'login'}<button
 				type="button"
 				class="text-button"
 				onclick={() => {
 					if (onOpenRecover) onOpenRecover();
 					else {
+						modal = 'recover';
 						formSubmitted = false;
 						error = '';
 					}
-				}}>Forgot your password?</button
+				}}>{emailDelivery ? 'Forgot your password?' : 'Forgot your password? CLI recovery'}</button
 			>{/if}{#if error || authValidationSummary}<p class="error" id="auth-form-error" role="alert">
 				{error || authValidationSummary}
 			</p>{/if}<button type="submit" class="primary full" disabled={busy}
@@ -196,52 +218,96 @@
 			>Permanently delete my account</button
 		>
 	</form>
-{:else if (modal === 'reset' || (modal === 'recover' && emailDelivery)) && !managedAuth}<span
-		class="dialog-spark">✳</span
+{:else if (modal === 'recover' || modal === 'reset') && !managedAuth}<span class="dialog-spark"
+		>✳</span
 	>
 	<h2>{modal === 'reset' ? 'Reset password' : 'Forgot your password?'}</h2>
-	<p class="muted">
-		{modal === 'reset'
-			? 'Choose a new password to open your kitchen again.'
-			: 'We’ll email a link to reset your password.'}
-	</p>
-	<form novalidate bind:this={formEl} onsubmit={onRecover}>
-		{#if modal === 'reset'}<FormField
-				id="reset-password"
-				label="New password"
-				help="Use 10 to 128 characters."
-				error={resetPasswordError}
-				errorId={error ? 'recover-form-error' : undefined}
-				invalid={Boolean(resetPasswordError || error)}
-				alert={!error}
+	{#if modal === 'reset' || emailDelivery}
+		<p class="muted">
+			{modal === 'reset'
+				? 'Choose a new password to open your kitchen again.'
+				: 'We’ll email a link to reset your password.'}
+		</p>
+		<form novalidate bind:this={formEl} onsubmit={onRecover}>
+			{#if modal === 'reset'}<FormField
+					id="reset-password"
+					label="New password"
+					help="Use 10 to 128 characters."
+					error={resetPasswordError}
+					errorId={error ? 'recover-form-error' : undefined}
+					invalid={Boolean(resetPasswordError || error)}
+					alert={!error}
+				>
+					{#snippet children(field)}
+						<input
+							type="password"
+							maxlength="128"
+							autocomplete="new-password"
+							bind:value={password}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>{:else}<FormField
+					id="recover-email"
+					label="Email address"
+					help="We’ll send a reset link if an account matches this email."
+					error={recoverEmailError}
+					errorId={error ? 'recover-form-error' : undefined}
+					invalid={Boolean(recoverEmailError || error)}
+					alert={!error}
+				>
+					{#snippet children(field)}
+						<input type="email" autocomplete="email" bind:value={email} {...field} />
+					{/snippet}
+				</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
+					{error}
+				</p>{/if}<button type="submit" class="primary full" disabled={busy}
+				>{busy
+					? 'One moment…'
+					: modal === 'reset'
+						? 'Reset password'
+						: 'Send reset link'}<ArrowRight size={17} /></button
 			>
-				{#snippet children(field)}
-					<input
-						type="password"
-						maxlength="128"
-						autocomplete="new-password"
-						bind:value={password}
-						{...field}
-					/>
-				{/snippet}
-			</FormField>{:else}<FormField
-				id="recover-email"
-				label="Email address"
-				help="We’ll send a reset link if an account matches this email."
-				error={recoverEmailError}
-				errorId={error ? 'recover-form-error' : undefined}
-				invalid={Boolean(recoverEmailError || error)}
-				alert={!error}
+		</form>
+		{#if modal === 'recover'}
+			<button type="button" class="text-button full" onclick={handleBackToSignIn}
+				>Back to sign in</button
 			>
-				{#snippet children(field)}
-					<input type="email" autocomplete="email" bind:value={email} {...field} />
-				{/snippet}
-			</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
-				{error}
-			</p>{/if}<button type="submit" class="primary full" disabled={busy}
-			>{busy ? 'One moment…' : modal === 'reset' ? 'Reset password' : 'Send reset link'}<ArrowRight
-				size={17}
-			/></button
+		{/if}
+	{:else}
+		<p class="muted">
+			Email delivery is not configured on this server, so reset links cannot be sent by email.
+		</p>
+		<FormField
+			id="cli-recover-email"
+			label="Email address"
+			help="Optional: enter your email to prefill the operator reset command."
+			error={cliRecoverEmailError}
+			errorId={error ? 'recover-form-error' : undefined}
+			invalid={Boolean(cliRecoverEmailError || error)}
+			alert={!error}
 		>
-	</form>
+			{#snippet children(field)}
+				<input type="email" maxlength="254" autocomplete="email" bind:value={email} {...field} />
+			{/snippet}
+		</FormField>
+		<div class="cli-recovery-box">
+			<p class="field-help">
+				A server operator can reset a local account password and revoke active sessions from the
+				host or container terminal:
+			</p>
+			<div class="invite-code">
+				<code>npm run auth:reset-password -- --email {cliRecoverCommandEmail} --password-stdin</code
+				>
+			</div>
+			<p class="field-help">
+				Pipe a replacement password via standard input (10–128 characters) to keep it out of shell
+				history and scrollback, or ask the server operator to configure email delivery.
+			</p>
+		</div>
+		{#if error}<p class="error" id="recover-form-error" role="alert">{error}</p>{/if}
+		<button type="button" class="secondary full" onclick={handleBackToSignIn}
+			>Back to sign in</button
+		>
+	{/if}
 {/if}

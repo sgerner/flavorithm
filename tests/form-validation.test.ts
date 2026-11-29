@@ -604,6 +604,75 @@ test('extracted modal components resolve aria-describedby and keep unique IDs ac
 		getTagById(generateTags, 'generate-prompt')?.attrs['aria-describedby'],
 		'generate-form-error'
 	);
+
+	const cliRecoverHtml = renderComponent('#lib/components/AuthModals.svelte', {
+		modal: 'recover',
+		emailDelivery: false,
+		email: 'cook@example.com'
+	}).html;
+	const cliRecoverTags = assertValidRenderedAccessibility(cliRecoverHtml, 'AuthModals recover cli');
+	assert.equal(getTagById(cliRecoverTags, 'cli-recover-email')?.attrs['aria-invalid'], 'false');
+	assert.match(
+		cliRecoverHtml,
+		/npm run auth:reset-password -- --email cook@example\.com --password-stdin/
+	);
+
+	const cliRecoverInvalidHtml = renderComponent('#lib/components/AuthModals.svelte', {
+		modal: 'recover',
+		emailDelivery: false,
+		email: 'invalid-email'
+	}).html;
+	const cliRecoverInvalidTags = assertValidRenderedAccessibility(
+		cliRecoverInvalidHtml,
+		'AuthModals recover cli invalid'
+	);
+	assert.equal(
+		getTagById(cliRecoverInvalidTags, 'cli-recover-email')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(cliRecoverInvalidTags, 'cli-recover-email')?.attrs['aria-describedby'],
+		'cli-recover-email-help cli-recover-email-error'
+	);
+	assert.match(
+		cliRecoverInvalidHtml,
+		/npm run auth:reset-password -- --email you@example\.com --password-stdin/
+	);
+
+	const settingsInvalidHtml = renderComponent('#lib/components/SettingsModal.svelte', {
+		themes: ['cerberus', 'nosh', 'rose', 'mint'],
+		preferences: structuredClone(initial.preferences),
+		emailDelivery: false,
+		user: {
+			id: 'u-1',
+			householdId: 'h-1',
+			name: 'Chef',
+			email: 'chef@example.com',
+			emailVerified: false
+		},
+		profileName: 'C',
+		profileEmail: 'next@example.com',
+		profileSubmitted: true,
+		profileError: 'Email already in use.',
+		newPassword: 'short',
+		confirmNewPassword: 'mismatch-password',
+		passwordSubmitted: true,
+		passwordError: 'Current password is incorrect.'
+	}).html;
+	const settingsTags = assertValidRenderedAccessibility(
+		settingsInvalidHtml,
+		'SettingsModal account controls'
+	);
+	assert.equal(getTagById(settingsTags, 'profile-name')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(settingsTags, 'profile-current-password')?.attrs['aria-describedby'],
+		'profile-current-password-help profile-current-password-error profile-form-error'
+	);
+	assert.equal(
+		getTagById(settingsTags, 'change-new-password')?.attrs['aria-describedby'],
+		'change-new-password-help change-new-password-error password-form-error'
+	);
+	assert.equal(getTagById(settingsTags, 'change-confirm-password')?.attrs['aria-invalid'], 'true');
 });
 
 test('login, onboarding, and meal validation workflows allow non-standard login emails, link server errors, and preserve 2,000-char allergies', async () => {

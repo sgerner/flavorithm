@@ -2,8 +2,14 @@
 	import { Check, Download, LogOut, Moon, SlidersHorizontal, Sun } from '@lucide/svelte';
 	import type { ConnectionModel, ConnectionProvider } from '#lib/ai-connections.ts';
 	import AIConnection from '#lib/components/AIConnection.svelte';
+	import FormField from '#lib/components/FormField.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import {
+		validateEmail,
+		validatePassword,
+		validateRegistrationName
+	} from '#lib/form-validation.ts';
 	import type { Preferences, User } from '#lib/types.ts';
 	import type { VoiceProvider } from '#lib/voice-config.ts';
 
@@ -25,6 +31,20 @@
 		providerLogoutUrl?: string | null;
 		emailDelivery?: boolean;
 		verificationBusy?: boolean;
+		profileName?: string;
+		profileEmail?: string;
+		profileCurrentPassword?: string;
+		profileBusy?: boolean;
+		profileError?: string;
+		profileSubmitted?: boolean;
+		profileFormEl?: HTMLFormElement | undefined;
+		currentPassword?: string;
+		newPassword?: string;
+		confirmNewPassword?: string;
+		passwordBusy?: boolean;
+		passwordError?: string;
+		passwordSubmitted?: boolean;
+		passwordFormEl?: HTMLFormElement | undefined;
 		voiceProvider?: VoiceProvider;
 		voiceModel?: string;
 		voiceApiKey?: string;
@@ -57,6 +77,8 @@
 		deferredInstall?: { prompt: () => void } | null;
 		onOpenOnboarding?: () => void;
 		onSendEmailVerification?: () => void;
+		onSaveAccountProfile?: (event: SubmitEvent) => void;
+		onSubmitPasswordChange?: (event: SubmitEvent) => void;
 		onCancelChatGPTDevice?: () => void;
 		onCopyChatGPTDeviceCode?: () => void;
 		onSelectProvider?: (id: string) => void;
@@ -81,6 +103,20 @@
 		providerLogoutUrl = null,
 		emailDelivery = false,
 		verificationBusy = false,
+		profileName = $bindable(''),
+		profileEmail = $bindable(''),
+		profileCurrentPassword = $bindable(''),
+		profileBusy = false,
+		profileError = $bindable(''),
+		profileSubmitted = $bindable(false),
+		profileFormEl = $bindable<HTMLFormElement | undefined>(undefined),
+		currentPassword = $bindable(''),
+		newPassword = $bindable(''),
+		confirmNewPassword = $bindable(''),
+		passwordBusy = false,
+		passwordError = $bindable(''),
+		passwordSubmitted = $bindable(false),
+		passwordFormEl = $bindable<HTMLFormElement | undefined>(undefined),
 		voiceProvider = $bindable<VoiceProvider>('auto'),
 		voiceModel = $bindable(''),
 		voiceApiKey = $bindable(''),
@@ -100,6 +136,8 @@
 		deferredInstall = null,
 		onOpenOnboarding = () => {},
 		onSendEmailVerification = () => {},
+		onSaveAccountProfile = (event: SubmitEvent) => event.preventDefault(),
+		onSubmitPasswordChange = (event: SubmitEvent) => event.preventDefault(),
 		onCancelChatGPTDevice = () => {},
 		onCopyChatGPTDeviceCode = () => {},
 		onSelectProvider = () => {},
@@ -115,6 +153,35 @@
 		onLogout = () => {},
 		onDone = () => {}
 	}: Props = $props();
+
+	let profileEmailChanged = $derived(
+		Boolean(user && profileEmail.trim().toLowerCase() !== user.email.toLowerCase())
+	);
+	let profileDirty = $derived(
+		Boolean(user && (profileName.trim() !== user.name || profileEmailChanged))
+	);
+	let profileNameError = $derived(profileSubmitted ? validateRegistrationName(profileName) : '');
+	let profileEmailError = $derived(profileSubmitted ? validateEmail(profileEmail, 'register') : '');
+	let profilePasswordError = $derived(
+		profileSubmitted && profileEmailChanged
+			? !profileCurrentPassword
+				? 'Enter your current password to change your email address.'
+				: validatePassword(profileCurrentPassword, 'login')
+			: ''
+	);
+	let currentPasswordError = $derived(
+		passwordSubmitted ? validatePassword(currentPassword, 'login') : ''
+	);
+	let newPasswordError = $derived(
+		passwordSubmitted ? validatePassword(newPassword, 'register') : ''
+	);
+	let confirmPasswordError = $derived(
+		passwordSubmitted
+			? confirmNewPassword !== newPassword
+				? 'New passwords do not match.'
+				: validatePassword(confirmNewPassword, 'register')
+			: ''
+	);
 </script>
 
 <h2>Settings</h2>
@@ -152,17 +219,18 @@
 		>Edit my taste preferences <SlidersHorizontal size={16} /></button
 	>
 </div>
-{#if user}<div class="settings-section">
-		<h3>{managedAuth ? 'Organization account' : 'Account email'}</h3>
-		<p class="muted">
-			{user.email}{managedAuth
-				? ' · Managed by your identity provider'
-				: ` · ${user.emailVerified ? 'Verified' : 'Not verified'}`}
-		</p>
-		{#if !managedAuth}
-			{#if user.emailVerified}<p class="muted">
+{#if user}{#if managedAuth}<div class="settings-section">
+			<h3>Organization account</h3>
+			<p class="muted">{user.email} · Managed by your identity provider</p>
+		</div>{:else}<div class="settings-section account-controls">
+			<h3>Account profile</h3>
+			<p class="muted">
+				{user.email} · {user.emailVerified ? 'Verified' : 'Not verified'}
+			</p>
+			{#if user.emailVerified}<p class="field-help">
 					Email verification is optional for using your kitchen.
 				</p>{:else}<button
+					type="button"
 					class="secondary"
 					aria-describedby={!emailDelivery ? 'settings-email-delivery-help' : undefined}
 					disabled={!emailDelivery || verificationBusy}
@@ -171,8 +239,143 @@
 				>{#if !emailDelivery}<p class="field-help" id="settings-email-delivery-help">
 						Email delivery is unavailable. Ask the server operator to configure email delivery.
 					</p>{/if}{/if}
-		{/if}
-	</div>{/if}
+			<form
+				novalidate
+				class="account-form"
+				bind:this={profileFormEl}
+				onsubmit={onSaveAccountProfile}
+			>
+				<FormField
+					id="profile-name"
+					label="Display name"
+					error={profileNameError}
+					errorId={profileError ? 'profile-form-error' : undefined}
+					invalid={Boolean(profileNameError || profileError)}
+					alert={!profileError}
+				>
+					{#snippet children(field)}
+						<input maxlength="80" autocomplete="name" bind:value={profileName} {...field} />
+					{/snippet}
+				</FormField>
+				<FormField
+					id="profile-email"
+					label="Email address"
+					error={profileEmailError}
+					errorId={profileError ? 'profile-form-error' : undefined}
+					invalid={Boolean(profileEmailError || profileError)}
+					alert={!profileError}
+				>
+					{#snippet children(field)}
+						<input
+							type="email"
+							maxlength="254"
+							autocomplete="email"
+							bind:value={profileEmail}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="profile-current-password"
+					label="Current password"
+					help={profileEmailChanged
+						? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
+						: 'Required only when changing your email address.'}
+					error={profilePasswordError}
+					errorId={profileError ? 'profile-form-error' : undefined}
+					invalid={Boolean(profilePasswordError || (profileError && profileEmailChanged))}
+					alert={!profileError}
+				>
+					{#snippet children(field)}
+						<input
+							type="password"
+							maxlength="128"
+							autocomplete="current-password"
+							bind:value={profileCurrentPassword}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				{#if profileError}<p class="error" id="profile-form-error" role="alert">
+						{profileError}
+					</p>{/if}
+				<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+					>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
+				>
+			</form>
+		</div>
+		<div class="settings-section account-controls">
+			<h3>Change password</h3>
+			<p class="muted">Keeps this browser signed in and signs out sessions on other devices.</p>
+			<form
+				novalidate
+				class="account-form"
+				bind:this={passwordFormEl}
+				onsubmit={onSubmitPasswordChange}
+			>
+				<FormField
+					id="change-current-password"
+					label="Current password"
+					error={currentPasswordError}
+					errorId={passwordError ? 'password-form-error' : undefined}
+					invalid={Boolean(currentPasswordError || passwordError)}
+					alert={!passwordError}
+				>
+					{#snippet children(field)}
+						<input
+							type="password"
+							maxlength="128"
+							autocomplete="current-password"
+							bind:value={currentPassword}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="change-new-password"
+					label="New password"
+					help="Use between 10 and 128 characters."
+					error={newPasswordError}
+					errorId={passwordError ? 'password-form-error' : undefined}
+					invalid={Boolean(newPasswordError || passwordError)}
+					alert={!passwordError}
+				>
+					{#snippet children(field)}
+						<input
+							type="password"
+							maxlength="128"
+							autocomplete="new-password"
+							bind:value={newPassword}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="change-confirm-password"
+					label="Confirm new password"
+					error={confirmPasswordError}
+					errorId={passwordError ? 'password-form-error' : undefined}
+					invalid={Boolean(confirmPasswordError || passwordError)}
+					alert={!passwordError}
+				>
+					{#snippet children(field)}
+						<input
+							type="password"
+							maxlength="128"
+							autocomplete="new-password"
+							bind:value={confirmNewPassword}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
+				{#if passwordError}<p class="error" id="password-form-error" role="alert">
+						{passwordError}
+					</p>{/if}
+				<button type="submit" class="secondary" disabled={passwordBusy}
+					>{passwordBusy ? 'Updating password…' : 'Update password'}</button
+				>
+			</form>
+		</div>{/if}{/if}
 <div class="settings-section">
 	<VoiceSettings
 		bind:provider={voiceProvider}
