@@ -597,3 +597,91 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.equal(validated.pantry[0].category.length, 100);
 	assert.equal(validated.pantry[0].expires, undefined);
 });
+
+test('validateAppState rejects fractional servings and PUT/GET /api/state preserve Basil personalPreferences ratings', async () => {
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
+	const { GET: getStateRoute, PUT: putStateRoute } =
+		await import('../src/routes/api/state/+server.ts');
+
+	const fractionalRecipe = data.createInitialState();
+	fractionalRecipe.recipes[0].servings = 2.5;
+	assert.equal(backend.validateAppState(fractionalRecipe), null);
+
+	const fractionalMeal = data.createInitialState();
+	fractionalMeal.meals[0].servings = 1.5;
+	assert.equal(backend.validateAppState(fractionalMeal), null);
+
+	const registered = await backend.registerUser(
+		'ratings-route-user',
+		'ratings-route@example.com',
+		'correct horse battery'
+	);
+	const locals = {
+		user: registered.user,
+		sessionToken: registered.token,
+		authMode: 'local',
+		managedAuth: false
+	} as App.Locals;
+
+	const initialGet = await getStateRoute({ locals } as any);
+	const initialEtag = initialGet.headers.get('etag');
+	const initialBody = await initialGet.json();
+	assert.equal(initialBody.state.preferences.ratings, undefined);
+
+	// Saving unrated state keeps preferences.ratings undefined without key drift
+	const unratedPut = await putStateRoute({
+		locals,
+		request: new Request('http://localhost/api/state', {
+			method: 'PUT',
+			headers: {
+				'Content-Type': 'application/json',
+				Origin: 'http://localhost',
+				'If-Match': initialEtag!
+			},
+			body: JSON.stringify({ state: sanitizeKitchenState(initialBody.state) })
+		}),
+		url: new URL('http://localhost/api/state')
+	} as any);
+	assert.equal(unratedPut.status, 200);
+	const unratedSaved = await unratedPut.json();
+	assert.equal(unratedSaved.state.preferences.ratings, undefined);
+	assert.equal(
+		JSON.stringify(sanitizeKitchenState(unratedSaved.state)),
+		JSON.stringify(sanitizeKitchenState(initialBody.state))
+	);
+
+	// Applying preferences.update via Basil updates recipes[].rating and survives PUT /api/state + GET /api/state
+	const recipeId = unratedSaved.state.recipes[0].id;
+	const afterBasilRating = sanitizeKitchenState(
+		applyButlerCommands(unratedSaved.state, [
+			{ type: 'preferences.update', preferences: { ratings: { [recipeId]: 5 } } }
+		]).state
+	);
+	const ratedPut = await putStateRoute({
+		locals,
+		request: new Request('http://localhost/api/state', {
+			method: 'PUT',
+			headers: {
+				'Content-Type': 'application/json',
+				Origin: 'http://localhost',
+				'If-Match': unratedPut.headers.get('etag')!
+			},
+			body: JSON.stringify({ state: afterBasilRating })
+		}),
+		url: new URL('http://localhost/api/state')
+	} as any);
+	assert.equal(ratedPut.status, 200);
+	const ratedPutBody = await ratedPut.json();
+	assert.equal(ratedPutBody.state.recipes[0].rating, 5);
+	assert.deepEqual(ratedPutBody.state.preferences.ratings, { [recipeId]: 5 });
+	assert.equal(
+		JSON.stringify(sanitizeKitchenState(ratedPutBody.state)),
+		JSON.stringify(afterBasilRating)
+	);
+
+	const ratedGet = await getStateRoute({ locals } as any);
+	const ratedGetBody = await ratedGet.json();
+	assert.equal(ratedGetBody.state.recipes[0].rating, 5);
+	assert.deepEqual(ratedGetBody.state.preferences.ratings, { [recipeId]: 5 });
+});

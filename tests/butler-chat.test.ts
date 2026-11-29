@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createInitialState } from '../src/lib/data.ts';
+import { applyButlerCommands } from '../src/lib/butler.ts';
+import { createKitchenSync } from '../src/lib/client-sync.ts';
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
 import {
 	BUTLER_HISTORY_LIMIT,
 	BUTLER_TIMEOUT_MESSAGE,
@@ -9,11 +12,16 @@ import {
 	formatButlerMessage,
 	pairButlerHistory,
 	shouldRestoreDraft,
+	snapshotButlerKitchen,
 	type ButlerChatMessage,
 	type ButlerChatResult,
 	type ButlerTurn
 } from '../src/lib/butler-chat.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
+
+process.env.FLAVORITHM_DB_PATH = ':memory:';
+const backendModulePath: string = '../src/lib/server/db.ts';
+const backend = (await import(backendModulePath)) as typeof import('../src/lib/server/db.ts');
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -421,4 +429,325 @@ test('null request result from AI setup detour rolls back unanswered turn, resto
 	assert.equal(harness.draft, 'Plan dinners for the week using my pantry.');
 	assert.equal(harness.messages.length, 2);
 	assert.equal(harness.messages[1].actions?.[0]?.status, 'pending');
+});
+
+function memoryStorage() {
+	const map = new Map<string, string>();
+	return {
+		getItem: (key: string) => map.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			map.set(key, String(value));
+		},
+		removeItem: (key: string) => {
+			map.delete(key);
+		}
+	};
+}
+
+test('multi-card Basil proposals and Undo stay active across /api/state sync while local or remote edits mark snapshots stale', async () => {
+	const account = await backend.registerUser(
+		'basil-sync-chef',
+		'basil-sync-chef@example.com',
+		'correct horse battery'
+	);
+	let activeUser = account.user;
+	let kitchen = sanitizeKitchenState(backend.getState(activeUser) ?? createNewUserState());
+	let etag = backend.getStateEtag(activeUser);
+	let toastMessage = '';
+	const toastBox: { undo: (() => void) | null } = { undo: null };
+
+	const kitchenSync = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => activeUser,
+		getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+		setState: (next) => {
+			kitchen = sanitizeKitchenState(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: backend.getState(owner) ?? createNewUserState(),
+				etag: backend.getStateEtag(owner),
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, ifMatch) => {
+				const validated = backend.validateAppState(state);
+				assert.ok(validated, 'synced state must pass validateAppState');
+				const saved = backend.saveState(owner, validated, {
+					ifMatch: ifMatch || null,
+					ifNoneMatch: ifMatch ? null : '*'
+				});
+				etag = backend.getStateEtag(owner);
+				return { state: saved, etag };
+			}
+		})
+	});
+	kitchenSync.initialize(activeUser, kitchen, etag);
+
+	const notify = (message: string, undo?: () => void) => {
+		const notifyOwner = `${activeUser.id}:${activeUser.householdId}`;
+		toastMessage = message;
+		toastBox.undo = undo
+			? () => {
+					toastBox.undo = null;
+					toastMessage = '';
+					if (notifyOwner === `${activeUser.id}:${activeUser.householdId}`) undo();
+				}
+			: null;
+	};
+
+	const applyButler = (commands: unknown[], expectedSnapshot: string, onUndo?: () => void) => {
+		if (snapshotButlerKitchen(kitchen) !== expectedSnapshot) {
+			throw new Error(
+				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
+			);
+		}
+		const previousKitchen = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
+		const result = applyButlerCommands(structuredClone(previousKitchen), commands);
+		kitchen = sanitizeKitchenState(result.state);
+		const appliedSnapshot = snapshotButlerKitchen(kitchen);
+		notify('Basil’s changes applied.', () => {
+			if (snapshotButlerKitchen(kitchen) === appliedSnapshot) {
+				kitchen = previousKitchen;
+				onUndo?.();
+			} else {
+				notify('Your kitchen changed again. Review the current values before editing.');
+			}
+		});
+		return appliedSnapshot;
+	};
+
+	let owner = `${activeUser.id}:${activeUser.householdId}`;
+	let draft = '';
+	let messages: ButlerChatMessage[] = [];
+	let recipeDrafts: Recipe[] = [];
+	let busy = false;
+	let applying = '';
+	let error = '';
+	let failedPrompt = '';
+
+	const newStew: Recipe = {
+		...structuredClone(kitchen.recipes[0]!),
+		id: 'basil-herb-stew',
+		title: 'Herb Bean Stew',
+		servings: 4,
+		saved: true,
+		sampleSaved: undefined
+	};
+	const existingRecipeId = kitchen.recipes[0]!.id;
+
+	const chat = createButlerChat({
+		getKitchen: () => kitchen,
+		getOwner: () => owner,
+		isWorking: () => busy || !!applying,
+		getDraft: () => draft,
+		setDraft: (value) => {
+			draft = value;
+		},
+		getMessages: () => messages,
+		setMessages: (value) => {
+			messages = value;
+		},
+		getRecipeDrafts: () => recipeDrafts,
+		setRecipeDrafts: (value) => {
+			recipeDrafts = value;
+		},
+		setBusy: (value) => {
+			busy = value;
+		},
+		setApplying: (value) => {
+			applying = value;
+		},
+		setError: (value) => {
+			error = value;
+		},
+		getFailedPrompt: () => failedPrompt,
+		setFailedPrompt: (value) => {
+			failedPrompt = value;
+		},
+		apply: applyButler,
+		request: async () => ({
+			reply: 'I have prepared a stew card, stocked thyme, and noted your five-star rating.',
+			commands: [
+				{ type: 'recipe.upsert', recipe: newStew },
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'fresh-thyme',
+						name: 'Thyme',
+						quantity: 1,
+						unit: 'bunch',
+						category: 'Produce',
+						expires: ''
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: { ratings: { [existingRecipeId]: 5 } }
+				}
+			]
+		})
+	});
+
+	await chat.send('Prepare supper, stock thyme, and rate my first recipe');
+	const assistantMessage = messages[1]!;
+	assert.equal(assistantMessage.actions?.length, 3);
+	assert.equal(
+		recipeDrafts.some((r) => r.id === 'basil-herb-stew'),
+		true
+	);
+
+	// 1. Apply Card 1 (recipe.upsert) and test pre-sync Undo restoring card, snapshot, recipeDrafts, and history
+	await chat.applyAction(assistantMessage, assistantMessage.actions![0]!);
+	assert.equal(error, '');
+	assert.equal(assistantMessage.actions![0]!.status, 'applied');
+	assert.equal(
+		recipeDrafts.some((r) => r.id === 'basil-herb-stew'),
+		false
+	);
+	assert.equal(
+		kitchen.recipes.some((r) => r.id === 'basil-herb-stew'),
+		true
+	);
+	assert.match(formatButlerMessage(assistantMessage), /\[User applied:/);
+
+	assert.ok(toastBox.undo);
+	toastBox.undo();
+	assert.equal(
+		kitchen.recipes.some((r) => r.id === 'basil-herb-stew'),
+		false
+	);
+	assert.equal(assistantMessage.actions![0]!.status, 'pending');
+	assert.equal(
+		recipeDrafts.some((r) => r.id === 'basil-herb-stew'),
+		true
+	);
+	assert.equal(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+	assert.doesNotMatch(formatButlerMessage(assistantMessage), /\[User applied:/);
+	const historyAfterUndo = pairButlerHistory(messages, formatButlerMessage);
+	assert.doesNotMatch(historyAfterUndo[1]?.content ?? '', /\[User applied:/);
+
+	// 2. Re-apply Card 1, run 500ms /api/state background sync, and verify sibling cards + Undo stay active
+	await chat.applyAction(assistantMessage, assistantMessage.actions![0]!);
+	assert.equal(assistantMessage.actions![0]!.status, 'applied');
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+
+	assert.equal(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+	assert.equal(assistantMessage.actions![1]!.status, 'pending');
+	assert.equal(assistantMessage.actions![2]!.status, 'pending');
+
+	// 3. Apply sibling Card 2 (pantry.upsert with expires: '') AFTER sync, then sync again
+	await chat.applyAction(assistantMessage, assistantMessage.actions![1]!);
+	assert.equal(error, '');
+	assert.equal(assistantMessage.actions![1]!.status, 'applied');
+	assert.equal(
+		kitchen.pantry.some((item) => item.id === 'fresh-thyme'),
+		true
+	);
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	assert.equal(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+
+	// 4. Undo Card 2 AFTER sync: reverts thyme, resets Card 2 to pending, keeps Card 1 applied and Card 3 active
+	assert.ok(toastBox.undo);
+	toastBox.undo();
+	assert.equal(
+		kitchen.pantry.some((item) => item.id === 'fresh-thyme'),
+		false
+	);
+	assert.equal(assistantMessage.actions![0]!.status, 'applied');
+	assert.equal(assistantMessage.actions![1]!.status, 'pending');
+	assert.equal(assistantMessage.actions![2]!.status, 'pending');
+	assert.equal(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+
+	// 5. Apply Card 3 (preferences.update rating) and sync: rating persists on recipe and preferences across /api/state
+	await chat.applyAction(assistantMessage, assistantMessage.actions![2]!);
+	assert.equal(assistantMessage.actions![2]!.status, 'applied');
+	assert.equal(kitchen.recipes.find((r) => r.id === existingRecipeId)?.rating, 5);
+	assert.equal(kitchen.preferences.ratings?.[existingRecipeId], 5);
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	assert.equal(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+	const reloadedFromDb = backend.getState(activeUser)!;
+	assert.equal(reloadedFromDb.recipes.find((r) => r.id === existingRecipeId)?.rating, 5);
+	assert.equal(reloadedFromDb.preferences.ratings?.[existingRecipeId], 5);
+
+	// 6. Intervening local edit marks pending sibling Card 2 and Undo snapshot stale
+	const staleUndo = toastBox.undo;
+	kitchen = {
+		...kitchen,
+		pantry: [
+			...kitchen.pantry,
+			{ id: 'local-lemon', name: 'Lemon', quantity: 3, unit: 'each', category: 'Produce' }
+		]
+	};
+	assert.notEqual(assistantMessage.snapshot, snapshotButlerKitchen(kitchen));
+	await chat.applyAction(assistantMessage, assistantMessage.actions![1]!);
+	assert.match(error, /Your kitchen changed/);
+	assert.equal(assistantMessage.actions![1]!.status, 'pending');
+	staleUndo?.();
+	assert.match(toastMessage, /Your kitchen changed again/);
+	assert.equal(kitchen.recipes.find((r) => r.id === existingRecipeId)?.rating, 5);
+
+	// 7. Intervening remote sync update (412 three-way merge during 500ms sync) marks pending cards and Undo stale
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	await chat.send('Stock thyme again');
+	const latestMessage = messages.at(-1)!;
+	assert.equal(latestMessage.snapshot, snapshotButlerKitchen(kitchen));
+
+	const remoteState = structuredClone(backend.getState(activeUser)!);
+	remoteState.pantry.push({
+		id: 'remote-capers',
+		name: 'Capers',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	backend.saveState(activeUser, remoteState, {
+		ifMatch: backend.getStateEtag(activeUser),
+		ifNoneMatch: null
+	});
+
+	// Apply local Basil card while remote-capers is already committed on the server, then run 500ms sync
+	await chat.applyAction(latestMessage, latestMessage.actions![1]!);
+	const undoBeforeRemoteMerge = toastBox.undo;
+	kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+	await kitchenSync.sync();
+	assert.equal(
+		kitchen.pantry.some((item) => item.id === 'remote-capers'),
+		true
+	);
+	assert.notEqual(latestMessage.snapshot, snapshotButlerKitchen(kitchen));
+	undoBeforeRemoteMerge?.();
+	assert.match(toastMessage, /Your kitchen changed again/);
+	assert.equal(
+		kitchen.pantry.some((item) => item.id === 'remote-capers'),
+		true
+	);
+
+	// 8. Owner guard blocks Undo callbacks across account/household switches
+	await chat.send('Stock thyme for current owner');
+	const ownerGuardedMessage = messages.at(-1)!;
+	await chat.applyAction(ownerGuardedMessage, ownerGuardedMessage.actions![0]!);
+	const crossOwnerUndo = toastBox.undo;
+	const otherAccount = await backend.registerUser(
+		'second-owner',
+		'second-owner@example.com',
+		'correct horse battery'
+	);
+	activeUser = otherAccount.user;
+	owner = `${activeUser.id}:${activeUser.householdId}`;
+	kitchen = sanitizeKitchenState(backend.getState(activeUser) ?? createNewUserState());
+	messages = [];
+	recipeDrafts = [];
+	crossOwnerUndo?.();
+	assert.equal(messages.length, 0);
+	assert.equal(recipeDrafts.length, 0);
 });

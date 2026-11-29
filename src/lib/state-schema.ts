@@ -41,7 +41,7 @@ export const recipeSchema = z.object({
 	description: z.string().max(10_000),
 	image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
 	time: z.number().min(0).max(100_000),
-	servings: z.number().min(1).max(10_000),
+	servings: z.number().int().min(1).max(10_000),
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),
 	tags: z.array(z.string().max(100)).max(100),
@@ -106,7 +106,7 @@ export const appStateSchema = z.object({
 				date: z.string().max(50),
 				slot: z.string().max(100),
 				recipeId: z.string().max(100),
-				servings: z.number().finite().min(1).max(10_000),
+				servings: z.number().int().min(1).max(10_000),
 				completedAt: z.string().max(50).optional(),
 				leftoverServings: z.number().finite().min(0).max(10_000).optional(),
 				sample: z.boolean().optional()

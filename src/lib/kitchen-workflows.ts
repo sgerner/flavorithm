@@ -1001,6 +1001,9 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
 	}
+	if (updated.rating === undefined && previous?.rating !== undefined) {
+		updated.rating = previous.rating;
+	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
 		previous && NUTRITION_KEYS.some((key) => previous.nutrition[key] !== updated.nutrition[key])

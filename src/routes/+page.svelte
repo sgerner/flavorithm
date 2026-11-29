@@ -160,6 +160,7 @@
 	import {
 		BUTLER_HISTORY_LIMIT,
 		pairButlerHistory,
+		snapshotButlerKitchen,
 		type ButlerChatResult
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
@@ -2626,15 +2627,18 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+	function applyButler(commands: unknown[], expectedSnapshot: string, onUndo?: () => void) {
+		if (snapshotButlerKitchen(kitchen) !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
 			);
 		}
-		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
-		kitchen = result.state;
+		const previousKitchen = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
+		const result = applyButlerCommands(structuredClone(previousKitchen), commands);
+		kitchen = sanitizeKitchenState(result.state);
+		if (selected) {
+			selected = kitchen.recipes.find((entry) => entry.id === selected!.id) ?? null;
+		}
 		pruneEditingShoppingState();
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
@@ -2662,11 +2666,15 @@
 				openButlerControl(effect.action);
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
+		const appliedSnapshot = snapshotButlerKitchen(kitchen);
 		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
+			if (snapshotButlerKitchen(kitchen) === appliedSnapshot) {
 				kitchen = previousKitchen;
+				if (selected) {
+					selected = kitchen.recipes.find((entry) => entry.id === selected!.id) ?? null;
+				}
 				pruneEditingShoppingState();
+				onUndo?.();
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
 		return appliedSnapshot;

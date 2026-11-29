@@ -1069,15 +1069,21 @@ export function saveState(
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): AppState {
 	const { preferences, ...stateWithoutPreferences } = value;
-	const ratings: Record<string, number> = {};
+	const rawRatings: Array<[string, number]> = [];
 	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
-		if (rating !== undefined) ratings[recipe.id] = rating;
+		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
+	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = { ...stateWithoutPreferences, recipes: sharedRecipes };
 	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const personalPreferences: Preferences = { ...sanitizedPreferences, ratings };
+	const { ratings: previousRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const personalPreferences: Preferences =
+		rawRatings.length > 0 || previousRatings !== undefined
+			? { ...preferencesWithoutRatings, ratings }
+			: preferencesWithoutRatings;
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -1118,7 +1124,7 @@ export function saveState(
       ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1, updated_at = excluded.updated_at`
 		).run(user.id, JSON.stringify(personalPreferences), now);
 		db.exec('COMMIT');
-		return { ...value, preferences: sanitizedPreferences };
+		return { ...value, preferences: personalPreferences };
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
