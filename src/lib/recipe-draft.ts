@@ -1,3 +1,4 @@
+import { COVER_PATH } from '#lib/cover-upload.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -254,11 +255,27 @@ export type DraftValidationResult =
 			nutritionInvalid: boolean;
 	  };
 
+export function isValidRecipeImage(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	if (!trimmed) return true;
+	if (COVER_PATH.test(trimmed)) return true;
+	if (trimmed.length > 4_000) return false;
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+	} catch {
+		return false;
+	}
+}
+
 export function validateRecipeDraft(
 	draft: Recipe,
 	options?: { baseline?: RecipeDraftBaseline | null; assumptions?: string[] }
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
+	const imageValid = isValidRecipeImage(draft.image);
+	const image = imageValid ? draft.image.trim() : '';
 	const ingredients = Array.isArray(draft.ingredients)
 		? draft.ingredients.map((item) => ({
 				...item,
@@ -301,13 +318,15 @@ export function validateRecipeDraft(
 		steps.length <= MAX_DRAFT_STEPS &&
 		steps.every((step) => step.length <= 10_000);
 
-	if (!coreValid || !nutritionValid) {
+	if (!coreValid || !nutritionValid || !imageValid) {
 		const error =
 			!coreValid && !nutritionValid
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: !coreValid
+						? 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.'
+						: 'Use a public HTTPS image URL, or leave it blank.';
 		return {
 			ok: false,
 			error,
@@ -322,6 +341,7 @@ export function validateRecipeDraft(
 			...draft,
 			title,
 			description: draft.description.trim().slice(0, 10_000),
+			image,
 			cuisine: draft.cuisine.trim().slice(0, 100),
 			difficulty: draft.difficulty.trim().slice(0, 80),
 			ingredients,

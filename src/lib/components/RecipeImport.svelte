@@ -5,7 +5,12 @@
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { ArrowDown, ArrowUp, Camera, Mic, Plus, X, Check, ChevronLeft } from '@lucide/svelte';
-	import { prepareAIPhoto } from '#lib/cover-upload.ts';
+	import {
+		COVER_PATH,
+		prepareAIPhoto,
+		prepareCover,
+		prepareCoverFromDataUrl
+	} from '#lib/cover-upload.ts';
 	import {
 		emptyRecipeDraftValidation,
 		fieldAria,
@@ -20,6 +25,7 @@
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
+	import { recipeImageError, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import {
 		createDraftBaseline,
 		insertDraftItem,
@@ -35,12 +41,14 @@
 	import FormField from './FormField.svelte';
 	let {
 		session = $bindable(),
+		canUploadCover = false,
 		capture,
 		save,
 		dictate,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
+		canUploadCover?: boolean;
 		capture: (
 			input: { url?: string; prompt: string; image?: string },
 			signal: AbortSignal
@@ -51,6 +59,7 @@
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
+	let uploadingCover = $state(false);
 	let retryAvailable = $state(false);
 	let error = $state('');
 	let captureSubmitted = $state(false);
@@ -61,14 +70,27 @@
 	);
 	let dragging = $state(false);
 	let photoInput = $state<HTMLInputElement>();
+	let coverInput = $state<HTMLInputElement>();
 	let heading = $state<HTMLHeadingElement>();
 	let captureFormEl = $state<HTMLFormElement>();
 	let draftFormEl = $state<HTMLFormElement>();
 	let urlError = $derived(captureSubmitted ? validateRecipeLink(session.url) : '');
 	let draftValidation = $derived(
 		draftSubmitted && session.draft
-			? validateRecipeDraftFields(session.draft)
+			? validateRecipeDraftFields(session.draft, {
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				})
 			: emptyRecipeDraftValidation()
+	);
+	let promotingPhotoCover = $derived(
+		Boolean(
+			canUploadCover &&
+			session.draft &&
+			!session.draft.image.trim() &&
+			session.photo &&
+			!session.skipPhotoCover
+		)
 	);
 	let showLinkFallbackHelp = $derived(
 		Boolean(error && (session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim())))
@@ -198,6 +220,7 @@
 			controller?.abort();
 			controller = undefined;
 			busy = false;
+			uploadingCover = false;
 			captureSubmitted = false;
 			draftSubmitted = false;
 			moreDetailsOpen = false;
@@ -231,6 +254,7 @@
 			if (alive && session === targetSession) {
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
+				delete targetSession.skipPhotoCover;
 			}
 		} catch (e) {
 			if (alive && session === targetSession) {
@@ -314,6 +338,7 @@
 				targetSession.draft = result.recipe;
 				targetSession.baseline = createDraftBaseline(result.recipe);
 				targetSession.assumptions = result.assumptions;
+				delete targetSession.skipPhotoCover;
 				targetSession.reviewingDraft = true;
 				draftSubmitted = false;
 				moreDetailsOpen = false;
@@ -351,13 +376,57 @@
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
 	}
+	async function postCoverBlob(body: Blob): Promise<string> {
+		const response = await fetch('/api/recipe-covers', {
+			method: 'POST',
+			headers: { 'Content-Type': 'image/jpeg' },
+			body
+		});
+		const result = await response.json();
+		if (!response.ok) throw new Error(result.error || 'Could not upload the cover photo.');
+		if (typeof result.image !== 'string' || !COVER_PATH.test(result.image)) {
+			throw new Error('Could not upload the cover photo.');
+		}
+		return result.image;
+	}
+	async function uploadCover(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		const targetSession = session;
+		const targetDraft = session.draft;
+		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBusy) {
+			input.value = '';
+			return;
+		}
+		uploadingCover = true;
+		error = '';
+		try {
+			const body = await prepareCover(file);
+			const image = await postCoverBlob(body);
+			if (alive && session === targetSession && session.draft === targetDraft) {
+				targetDraft.image = image;
+				if (targetSession.photo) targetSession.skipPhotoCover = true;
+			}
+		} catch (cause) {
+			if (alive && session === targetSession) {
+				error = cause instanceof Error ? cause.message : 'Could not read that photo.';
+			}
+		} finally {
+			if (alive) uploadingCover = false;
+			input.value = '';
+		}
+	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
-		if (voiceBusy) return;
-		const draft = session.draft;
+		if (voiceBusy || uploadingCover) return;
+		const targetSession = session;
+		const draft = targetSession.draft;
 		if (!draft) return;
 		error = '';
-		const check = validateRecipeDraftFields(draft);
+		const check = validateRecipeDraftFields(draft, {
+			checkImage: true,
+			coverPathPattern: COVER_PATH
+		});
 		if (check.hasErrors) {
 			draftSubmitted = true;
 			if (check.hasDetailErrors) moreDetailsOpen = true;
@@ -371,13 +440,35 @@
 			return;
 		}
 		const validation = validateRecipeDraft(draft, {
-			baseline: session.baseline,
-			assumptions: session.assumptions.map((note) => note.trim()).filter(Boolean)
+			baseline: targetSession.baseline,
+			assumptions: targetSession.assumptions.map((note) => note.trim()).filter(Boolean)
 		});
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
 			error = validation.error;
 			return;
+		}
+		if (
+			canUploadCover &&
+			!validation.recipe.image &&
+			targetSession.photo &&
+			!targetSession.skipPhotoCover
+		) {
+			uploadingCover = true;
+			try {
+				const body = await prepareCoverFromDataUrl(targetSession.photo);
+				const image = await postCoverBlob(body);
+				if (!alive || session !== targetSession || session.draft !== draft) return;
+				draft.image = image;
+				validation.recipe.image = image;
+			} catch (e) {
+				if (alive && session === targetSession) {
+					error = e instanceof Error ? e.message : 'Could not upload the cover photo.';
+				}
+				return;
+			} finally {
+				if (alive) uploadingCover = false;
+			}
 		}
 		draftSubmitted = false;
 		try {
@@ -499,6 +590,7 @@
 						onclick={() => {
 							session.photo = '';
 							session.photoName = '';
+							delete session.skipPhotoCover;
 						}}><X size={18} /></button
 					>
 				</div>{/if}
@@ -563,6 +655,66 @@
 					/>
 				{/snippet}
 			</FormField>
+			<div class="full-field cover-picker">
+				<img
+					src={promotingPhotoCover ? session.photo : draft.image || recipePlaceholder(draft)}
+					alt="Recipe cover preview"
+					onerror={(event) => recipeImageError(event, draft)}
+				/>
+				{#if canUploadCover}<input
+						hidden
+						type="file"
+						accept="image/jpeg,image/png,image/webp"
+						bind:this={coverInput}
+						onchange={uploadCover}
+						disabled={uploadingCover || voiceBusy}
+					/>
+					<button
+						type="button"
+						class="secondary"
+						aria-describedby="import-cover-help"
+						disabled={uploadingCover || voiceBusy}
+						onclick={() => coverInput?.click()}
+						>{uploadingCover ? 'Uploading…' : 'Upload cover photo'}</button
+					>{/if}
+				{#if draft.image || promotingPhotoCover}<button
+						type="button"
+						class="text-button"
+						disabled={uploadingCover || voiceBusy}
+						onclick={() => {
+							if (session.photo) session.skipPhotoCover = true;
+							draft.image = '';
+						}}>Remove cover</button
+					>{/if}
+				<p class="muted" id="import-cover-help">
+					{canUploadCover
+						? promotingPhotoCover
+							? 'Using your attached recipe photo as the cover. Upload another photo or remove it before saving.'
+							: 'JPG, PNG, or WebP up to 10 MB. Photos are resized and shared with your household.'
+						: 'Paste a public HTTPS image link below, or sign in while online to upload a cover photo.'}
+				</p>
+			</div>
+			{#if !COVER_PATH.test(draft.image)}<FormField
+					id="import-image"
+					class="full-field"
+					label="Image URL"
+					help="Optional public HTTPS image URL."
+					error={draftValidation.image}
+				>
+					{#snippet children(field)}
+						<input
+							bind:value={draft.image}
+							oninput={() => {
+								if (session.photo) session.skipPhotoCover = true;
+							}}
+							maxlength="4000"
+							type="text"
+							placeholder="https://… (optional)"
+							disabled={uploadingCover || voiceBusy}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>{/if}
 		</div>
 		{#if session.assumptions.length}<div class="import-assumptions">
 				<h3>Estimates to check</h3>
@@ -784,6 +936,7 @@
 		<button
 			class="text-button"
 			type="button"
+			disabled={uploadingCover}
 			onclick={() => {
 				session = emptyImportSession();
 				error = '';
@@ -808,14 +961,32 @@
 			<button
 				class="secondary"
 				type="button"
+				disabled={uploadingCover}
 				onclick={() => {
 					session.reviewingDraft = false;
 					draftSubmitted = false;
 					error = '';
 				}}><ChevronLeft size={18} />Back</button
-			><button class="primary" type="submit" disabled={voiceBusy}
+			><button class="primary" type="submit" disabled={voiceBusy || uploadingCover}
 				><Check size={18} />Save recipe</button
 			>
 		</div>
 	</form>
 {/if}
+
+<style>
+	.cover-picker img {
+		width: 100%;
+		height: 180px;
+		object-fit: cover;
+		border-radius: 12px;
+		margin-bottom: 12px;
+	}
+	.cover-picker p {
+		font-size: 13px;
+		margin-top: 10px;
+	}
+	.draft-summary :global(.full-field) {
+		grid-column: 1 / -1;
+	}
+</style>

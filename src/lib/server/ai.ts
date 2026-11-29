@@ -1486,6 +1486,7 @@ async function captureRecipe(
 	let sourceUrl: string | undefined;
 	let sourceRecipe: ImportedRecipeData | undefined;
 	let pageText: string | undefined;
+	let pageImage = '';
 
 	if (inputUrl) {
 		const selectedUrl = validateCaptureRecipeUrl(inputUrl);
@@ -1500,8 +1501,9 @@ async function captureRecipe(
 			throw new AIRequestError('The selected page did not return HTML.', 415);
 		}
 		const html = await decodeRecipePageHtml(response, contentType);
-		sourceRecipe = extractJsonLdRecipe(html);
+		sourceRecipe = extractJsonLdRecipe(html, selectedUrl);
 		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+		pageImage = sourceRecipe?.image || extractMetaImageUrl(html, selectedUrl);
 		if (!sourceRecipe) {
 			pageText = htmlToRecipeText(html);
 			if (!pageText) {
@@ -1561,7 +1563,7 @@ async function captureRecipe(
 			nutrition: mergeNutrition
 				? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
 				: draft.nutrition,
-			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? '',
+			image: resolvePublicHttpsImageUrl(pageImage) ?? '',
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
@@ -1663,9 +1665,13 @@ export async function importRecipeFromUrl(
 	const html = await decodeRecipePageHtml(response, contentType);
 
 	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
-	const structured = extractScrapedRecipe(html);
+	const metaImage = extractMetaImageUrl(html, selectedUrl);
+	const structured = extractScrapedRecipe(html, selectedUrl);
 	if (structured) {
-		return buildStructuredRecipeDraft(structured, sourceUrl);
+		return buildStructuredRecipeDraft(
+			structured.image ? structured : { ...structured, image: metaImage },
+			sourceUrl
+		);
 	}
 
 	const pageText = htmlToRecipeText(html);
@@ -1726,7 +1732,7 @@ export async function importRecipeFromUrl(
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
-			image: '',
+			image: metaImage,
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'
@@ -2239,11 +2245,15 @@ async function importRecipe(
 	if (new TextEncoder().encode(html).byteLength > MAX_RECIPE_PAGE_BYTES) {
 		throw new AIRequestError('Recipe page is larger than 1 MB.', 413);
 	}
-	const sourceRecipe = extractJsonLdRecipe(html);
+	const sourceRecipe = extractJsonLdRecipe(html, selectedUrl);
 	if (!sourceRecipe)
 		throw new AIRequestError('The selected page does not contain a structured recipe.', 422);
 	const sourceUrl = canonicalRecipeUrl(html, selectedUrl);
-	const prompt = buildImportPrompt(sourceRecipe, sourceUrl);
+	const pageImage = sourceRecipe.image || extractMetaImageUrl(html, selectedUrl);
+	const prompt = buildImportPrompt(
+		pageImage && !sourceRecipe.image ? { ...sourceRecipe, image: pageImage } : sourceRecipe,
+		sourceUrl
+	);
 	const modelResult = await callProvider(
 		provider,
 		model,
@@ -2264,7 +2274,7 @@ async function importRecipe(
 				nutrition: canMergeSourceNutrition(sourceRecipe, parsed.data.servings)
 					? mergeRecipeNutrition(parsed.data.nutrition, sourceRecipe.nutrition)
 					: parsed.data.nutrition,
-				image: safeHttpsUrl(sourceRecipe.image) ?? '',
+				image: resolvePublicHttpsImageUrl(pageImage) ?? '',
 				source: sourceUrl,
 				provenance: 'web-import' as const
 			}
@@ -2282,7 +2292,7 @@ function buildImportPrompt(sourceRecipe: ImportedRecipeData, sourceUrl: string) 
 	].join('\n');
 }
 
-function extractJsonLdRecipe(html: string): ImportedRecipeData | undefined {
+function extractJsonLdRecipe(html: string, baseUrl?: URL): ImportedRecipeData | undefined {
 	const candidates: unknown[] = [];
 	let scripts = 0;
 	let jsonLdScript = false;
@@ -2325,7 +2335,7 @@ function extractJsonLdRecipe(html: string): ImportedRecipeData | undefined {
 		if (!value || typeof value !== 'object') continue;
 		const record = value as Record<string, unknown>;
 		if (isRecipeNode(record)) {
-			const parsed = normalizeStructuredRecipe(record);
+			const parsed = normalizeStructuredRecipe(record, baseUrl);
 			if (parsed) return parsed;
 		}
 		for (const child of Object.values(record).slice(0, 100)) {
@@ -2359,7 +2369,10 @@ function isRecipeNode(value: Record<string, unknown>) {
 	return types.some((type) => typeof type === 'string' && /(?:^|\/)Recipe$/i.test(type));
 }
 
-function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedRecipeData | undefined {
+function normalizeStructuredRecipe(
+	value: Record<string, unknown>,
+	baseUrl?: URL
+): ImportedRecipeData | undefined {
 	const title = scalarText(value.name);
 	const ingredients = Array.isArray(value.recipeIngredient)
 		? value.recipeIngredient
@@ -2372,7 +2385,7 @@ function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedReci
 		.slice(0, 40)
 		.map((item) => item.slice(0, 10_000));
 	if (!title || ingredients.length === 0 || steps.length === 0) return undefined;
-	const image = extractImageUrl(value.image);
+	const image = extractImageUrl(value.image, baseUrl);
 	const yieldText = scalarText(value.recipeYield).slice(0, 100);
 	const nutritionRecord =
 		value.nutrition && typeof value.nutrition === 'object' && !Array.isArray(value.nutrition)
@@ -2409,10 +2422,10 @@ function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedReci
 	return normalized;
 }
 
-function extractScrapedRecipe(html: string): ScrapedRecipeMetadata | undefined {
-	const record = findJsonLdRecipeRecord(html);
+function extractScrapedRecipe(html: string, baseUrl?: URL): ScrapedRecipeMetadata | undefined {
+	const record = findJsonLdRecipeRecord(html, baseUrl);
 	if (!record) return undefined;
-	const base = normalizeStructuredRecipe(record);
+	const base = normalizeStructuredRecipe(record, baseUrl);
 	if (!base) return undefined;
 	const { servings } = parseRecipeServings(base.yield);
 	const mergeNutrition = canMergeSourceNutrition(base, servings);
@@ -2453,7 +2466,7 @@ function skippedScrapedNutritionNote(
 	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
 }
 
-function findJsonLdRecipeRecord(html: string): Record<string, unknown> | undefined {
+function findJsonLdRecipeRecord(html: string, baseUrl?: URL): Record<string, unknown> | undefined {
 	const candidates: unknown[] = [];
 	let scripts = 0;
 	let jsonLdScript = false;
@@ -2495,7 +2508,7 @@ function findJsonLdRecipeRecord(html: string): Record<string, unknown> | undefin
 		}
 		if (!value || typeof value !== 'object') continue;
 		const record = value as Record<string, unknown>;
-		if (isRecipeNode(record) && normalizeStructuredRecipe(record)) {
+		if (isRecipeNode(record) && normalizeStructuredRecipe(record, baseUrl)) {
 			return record;
 		}
 		for (const child of Object.values(record).slice(0, 100)) {
@@ -2618,21 +2631,28 @@ function parseRecipeDuration(value: unknown): number | undefined {
 	return Math.min(100_000, Math.max(1, Math.round(totalMinutes)));
 }
 
-function extractImageUrl(value: unknown): string {
+function extractImageUrl(value: unknown, baseUrl?: URL): string {
 	const stack = [value];
 	let visited = 0;
 	while (stack.length && visited < 100) {
 		const item = stack.shift();
 		visited += 1;
 		if (typeof item === 'string') {
-			const url = safeHttpsUrl(item);
+			const url = resolvePublicHttpsImageUrl(decodeHtmlEntities(item), baseUrl);
 			if (url) return url;
 		} else if (Array.isArray(item)) {
 			stack.push(...item.slice(0, 20));
 		} else if (item && typeof item === 'object') {
 			const record = item as Record<string, unknown>;
-			if (typeof record.url === 'string') stack.push(record.url);
-			if (typeof record.contentUrl === 'string') stack.push(record.contentUrl);
+			if (typeof record.url === 'string' || (record.url && typeof record.url === 'object')) {
+				stack.push(record.url);
+			}
+			if (
+				typeof record.contentUrl === 'string' ||
+				(record.contentUrl && typeof record.contentUrl === 'object')
+			) {
+				stack.push(record.contentUrl);
+			}
 		}
 	}
 	return '';
@@ -2992,6 +3012,65 @@ function canonicalRecipeUrl(
 	return selectedUrl.href;
 }
 
+function extractMetaImageUrl(html: string, baseUrl?: URL): string {
+	const ignoredDepth = new Map<string, number>();
+	let ogSecureImage = '';
+	let ogImage = '';
+	let twitterImage = '';
+	let metaTags = 0;
+
+	for (const token of scanHtmlTokens(html)) {
+		if (token.kind !== 'tag') continue;
+		if (token.name === 'template' || token.name === 'svg' || token.name === 'noscript') {
+			if (token.closing) {
+				const depth = ignoredDepth.get(token.name) ?? 0;
+				if (depth <= 1) ignoredDepth.delete(token.name);
+				else ignoredDepth.set(token.name, depth - 1);
+			} else if (!token.selfClosing) {
+				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
+			}
+			continue;
+		}
+		if (ignoredDepth.size || token.closing || token.name !== 'meta') continue;
+		metaTags += 1;
+		if (metaTags > 500) break;
+
+		let matchedKey = '';
+		for (const attr of ['property', 'name']) {
+			const candidate = readHtmlAttribute(token.attributes, attr)?.trim().toLowerCase() ?? '';
+			if (
+				candidate === 'og:image:secure_url' ||
+				candidate === 'og:image' ||
+				candidate === 'og:image:url' ||
+				candidate === 'twitter:image' ||
+				candidate === 'twitter:image:src'
+			) {
+				matchedKey = candidate;
+				break;
+			}
+		}
+		if (!matchedKey) continue;
+
+		const rawContent = readHtmlAttribute(token.attributes, 'content');
+		if (!rawContent) continue;
+		const resolved = resolvePublicHttpsImageUrl(decodeHtmlEntities(rawContent), baseUrl);
+		if (!resolved) continue;
+
+		if (matchedKey === 'og:image:secure_url' && !ogSecureImage) {
+			ogSecureImage = resolved;
+		} else if ((matchedKey === 'og:image' || matchedKey === 'og:image:url') && !ogImage) {
+			ogImage = resolved;
+		} else if (
+			(matchedKey === 'twitter:image' || matchedKey === 'twitter:image:src') &&
+			!twitterImage
+		) {
+			twitterImage = resolved;
+		}
+	}
+
+	return ogSecureImage || ogImage || twitterImage;
+}
+
 function readHtmlAttribute(attributes: string, name: string): string | undefined {
 	const expectedName = name.toLowerCase();
 	let cursor = 0;
@@ -3053,6 +3132,33 @@ function safeHttpsUrl(value: string) {
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function resolvePublicHttpsImageUrl(value: string, baseUrl?: URL): string | undefined {
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 4_000 || trimmed.startsWith('#')) return undefined;
+	try {
+		const url = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+		const hostname = unbracketHostname(url.hostname.toLowerCase());
+		const ipVersion = isIP(hostname);
+		if (
+			url.protocol !== 'https:' ||
+			url.username ||
+			url.password ||
+			url.port ||
+			hostname.endsWith('.') ||
+			hostname === 'localhost' ||
+			hostname.endsWith('.localhost') ||
+			hostname.endsWith('.local') ||
+			(ipVersion !== 0 && !isPublicAddress(hostname))
+		) {
+			return undefined;
+		}
+		const resolved = url.toString();
+		return resolved.length <= 4_000 ? resolved : undefined;
 	} catch {
 		return undefined;
 	}

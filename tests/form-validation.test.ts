@@ -55,6 +55,7 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	proxy: <T>(value: T) => T;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -1365,6 +1366,255 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.preferences.onboardingStatus, 'completed');
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
+	} finally {
+		dispose();
+	}
+});
+
+test('RecipeImport draft review renders cover-picker and promotes attached session.photo on save or honors cover removal', async () => {
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImport = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onRecipeImportTestInit?.({
+			get session() { return session; },
+			get error() { return error; },
+			get promotingPhotoCover() { return promotingPhotoCover; },
+			markDraftSubmitted() { draftSubmitted = true; },
+			saveDraft,
+			uploadCover
+		});`
+	);
+
+	// 1. SSR accessibility across cover states (promoted photo, uploaded cover path, invalid HTTPS URL).
+	const ssrImport = compileServerModule('src/lib/components/RecipeImport.svelte', hookedImport, {
+		'./FormField.svelte': formFieldMod
+	});
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.image = '';
+	const samplePhoto =
+		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==';
+
+	ssrImport.sandbox.__onRecipeImportTestInit = undefined;
+	const promotedPreviewHtml = render(ssrImport.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: samplePhoto,
+				photoName: 'dish.png',
+				draft: structuredClone(baseDraft),
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const promotedTags = assertValidRenderedAccessibility(
+		promotedPreviewHtml,
+		'RecipeImport promoted photo preview'
+	);
+	assert.ok(promotedTags.some((t) => t.tag === 'img' && t.attrs.src === samplePhoto));
+	assert.ok(
+		getTagById(promotedTags, 'import-image'),
+		'expected #import-image when cover is not uploaded yet'
+	);
+	assert.match(
+		findElementTextById(promotedPreviewHtml, 'import-cover-help') ?? '',
+		/Using your attached recipe photo as the cover/
+	);
+
+	const uploadedCoverDraft = structuredClone(baseDraft);
+	uploadedCoverDraft.image = `/api/recipe-covers/${'c'.repeat(64)}`;
+	const uploadedCoverHtml = render(ssrImport.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				draft: uploadedCoverDraft,
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const uploadedTags = assertValidRenderedAccessibility(
+		uploadedCoverHtml,
+		'RecipeImport uploaded cover'
+	);
+	assert.equal(getTagById(uploadedTags, 'import-image'), undefined);
+
+	const invalidImageDraft = structuredClone(baseDraft);
+	invalidImageDraft.image = 'http://insecure.example.com/dish.jpg';
+	ssrImport.sandbox.__onRecipeImportTestInit = (api: { markDraftSubmitted: () => void }) =>
+		api.markDraftSubmitted();
+	const invalidImageHtml = render(ssrImport.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				draft: invalidImageDraft,
+				reviewingDraft: true
+			},
+			canUploadCover: false,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const invalidImageTags = assertValidRenderedAccessibility(
+		invalidImageHtml,
+		'RecipeImport invalid image URL'
+	);
+	assert.equal(getTagById(invalidImageTags, 'import-image')?.attrs['aria-invalid'], 'true');
+
+	// 2. Client behavior: saveDraft promotes session.photo via POST /api/recipe-covers, and skipPhotoCover skips upload.
+	const scriptEnd =
+		hookedImport.indexOf('</script>', hookedImport.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedImport.slice(0, scriptEnd), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let preparedDataUrls: string[] = [];
+	let uploadedBlobs: Blob[] = [];
+	const savedRecipes: Recipe[] = [];
+	const uploadedCoverPath = `/api/recipe-covers/${'d'.repeat(64)}`;
+
+	const modMap: Record<string, unknown> = {
+		svelte: { ...svelte, onDestroy: () => {} },
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'./FormField.svelte': { default: noopComponent },
+		'#lib/cover-upload.ts': {
+			...coverUploadMod,
+			prepareCover: async () => new Blob(['picked-jpeg'], { type: 'image/jpeg' }),
+			prepareCoverFromDataUrl: async (dataUrl: string) => {
+				preparedDataUrls.push(dataUrl);
+				return new Blob(['promoted-jpeg'], { type: 'image/jpeg' });
+			}
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod
+	};
+
+	const exports: { default?: any } = {};
+	let importApi!: {
+		readonly session: importSessionMod.ImportSession;
+		readonly error: string;
+		readonly promotingPhotoCover: boolean;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+		uploadCover: (event: Event) => Promise<void>;
+	};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Blob,
+		File,
+		Response,
+		Request,
+		AbortController,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		fetch: async (url: string, init?: RequestInit) => {
+			assert.equal(url, '/api/recipe-covers');
+			assert.equal(init?.method, 'POST');
+			uploadedBlobs.push(init?.body as Blob);
+			return Response.json({ image: uploadedCoverPath });
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onRecipeImportTestInit = (captured: typeof importApi) => {
+		importApi = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+
+	const sessionState: importSessionMod.ImportSession = svelteClient.proxy({
+		...importSessionMod.emptyImportSession(),
+		photo: samplePhoto,
+		photoName: 'dish.png',
+		draft: structuredClone(baseDraft),
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	});
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(
+			{},
+			{
+				session: sessionState,
+				canUploadCover: true,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		assert.equal(importApi.promotingPhotoCover, true);
+
+		await importApi.saveDraft(submitEvent);
+		assert.deepEqual(preparedDataUrls, [samplePhoto]);
+		assert.equal(uploadedBlobs.length, 1);
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].image, uploadedCoverPath);
+		assert.equal(importApi.session.draft?.image, uploadedCoverPath);
+
+		// Opting out of photo cover skips upload and saves empty image.
+		preparedDataUrls = [];
+		uploadedBlobs = [];
+		importApi.session.draft!.image = '';
+		importApi.session.skipPhotoCover = true;
+		assert.equal(importApi.promotingPhotoCover, false);
+		await importApi.saveDraft(submitEvent);
+		assert.equal(preparedDataUrls.length, 0);
+		assert.equal(uploadedBlobs.length, 0);
+		assert.equal(savedRecipes.length, 2);
+		assert.equal(savedRecipes[1].image, '');
+
+		// Manual uploadCover replaces draft.image with /api/recipe-covers/<sha256>.
+		const fakeInput = {
+			files: [new File(['raw'], 'custom.jpg', { type: 'image/jpeg' })],
+			value: 'C:\\fakepath\\custom.jpg'
+		};
+		await importApi.uploadCover({ currentTarget: fakeInput } as unknown as Event);
+		assert.equal(uploadedBlobs.length, 1);
+		assert.equal(importApi.session.draft?.image, uploadedCoverPath);
+		assert.equal(fakeInput.value, '');
 	} finally {
 		dispose();
 	}

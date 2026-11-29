@@ -12,6 +12,7 @@ import {
 	insertDraftItem,
 	isDraftNutritionStale,
 	isValidNutrition,
+	isValidRecipeImage,
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
@@ -381,4 +382,43 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 			shopping
 		})
 	);
+});
+
+test('validateRecipeDraft trims and validates empty, cover-path, and credential-free HTTPS images while rejecting unsafe values', () => {
+	const coverId = `/api/recipe-covers/${'a'.repeat(64)}`;
+	for (const [raw, expected] of [
+		['', ''],
+		['   ', ''],
+		[`  ${coverId}  `, coverId],
+		[
+			'  https://cdn.example.com/recipes/stew.jpg?w=1200  ',
+			'https://cdn.example.com/recipes/stew.jpg?w=1200'
+		]
+	] as const) {
+		assert.equal(isValidRecipeImage(raw), true, `expected valid image: ${raw}`);
+		const draft = sampleDraft({ image: raw });
+		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(draft) });
+		assert.equal(result.ok, true);
+		if (!result.ok) continue;
+		assert.equal(result.recipe.image, expected);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [result.recipe] }));
+	}
+
+	for (const invalid of [
+		'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+		'http://cdn.example.com/stew.jpg',
+		'https://chef:secret@cdn.example.com/stew.jpg',
+		'/images/local-cover.svg',
+		`/api/recipe-covers/${'A'.repeat(64)}`,
+		`https://cdn.example.com/${'x'.repeat(4_000)}`
+	]) {
+		assert.equal(isValidRecipeImage(invalid), false, `expected invalid image: ${invalid}`);
+		const draft = sampleDraft({ image: invalid });
+		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(sampleDraft()) });
+		assert.equal(result.ok, false);
+		if (!result.ok) {
+			assert.equal(result.nutritionInvalid, false);
+			assert.match(result.error, /HTTPS image URL/i);
+		}
+	}
 });

@@ -5597,6 +5597,7 @@
 				>
 				{#if modal === 'import'}<RecipeImport
 						bind:session={importSession}
+						canUploadCover={Boolean(user) && online}
 						capture={captureImport}
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}

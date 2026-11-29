@@ -2406,3 +2406,113 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('capture and import resolve relative JSON-LD images and OpenGraph/Twitter meta images against the fetched page URL', async () => {
+	// 1. capture action resolves root-relative JSON-LD image and supplies it when model returns empty image.
+	const captureJsonLdHtml = `<!doctype html>
+<html>
+  <head>
+    <meta property="og:image" content="https://cdn.example.test/unused-og.jpg">
+    <script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Lemon Herb Chickpeas',
+			image: '/images/lemon-chickpeas.jpg',
+			recipeYield: '2 servings',
+			totalTime: 'PT25M',
+			recipeIngredient: ['1 can chickpeas', '2 cups tomatoes'],
+			recipeInstructions: ['Simmer chickpeas and tomatoes.']
+		})}</script>
+  </head>
+  <body></body>
+</html>`;
+
+	const capturedWithJsonLdImage = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/weeknight/lemon-chickpeas',
+			prompt: 'Add fresh dill at the end.'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, image: '' }) } }]
+			}),
+		async () => new Response(captureJsonLdHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+	assert.equal(
+		capturedWithJsonLdImage.recipe.image,
+		'https://recipes.example.test/images/lemon-chickpeas.jpg'
+	);
+
+	// 2. capture action falls back to og:image on unstructured pages and rejects private-IP meta URLs.
+	const captureMetaHtml = `<!doctype html>
+<html>
+  <head>
+    <meta property="og:image" content="https://127.0.0.1/private.jpg">
+    <meta name="twitter:image" content="../media/noodles-card.webp">
+  </head>
+  <body>
+    <main>
+      <h1>Garlic Chili Noodles</h1>
+      <p>Boil 8 oz noodles and toss with garlic chili oil.</p>
+    </main>
+  </body>
+</html>`;
+	const capturedWithMetaImage = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/asian/garlic-noodles'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, image: '' }) } }]
+			}),
+		async () => new Response(captureMetaHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+	assert.equal(
+		capturedWithMetaImage.recipe.image,
+		'https://recipes.example.test/media/noodles-card.webp'
+	);
+
+	// 3. import action resolves protocol-relative og:image when structured data has no image.
+	const importMetaHtml = `<!doctype html>
+<html>
+  <head>
+    <meta property="og:image" content="//images.bbcgoodfood.com/uploads/tomato-tart.jpg">
+    <script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Heirloom Tomato Tart',
+			recipeYield: '4 servings',
+			totalTime: 'PT25M',
+			recipeIngredient: ['1 sheet puff pastry', '4 heirloom tomatoes'],
+			recipeInstructions: ['Bake puff pastry with mustard and sliced tomatoes for 25 minutes.']
+		})}</script>
+  </head>
+  <body></body>
+</html>`;
+	const importedWithMetaImage = (await runAIRequest(
+		{
+			action: 'import',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'import-key',
+			url: 'https://www.bbcgoodfood.com/recipes/tomato-tart'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...generatedRecipe, image: '' }) } }]
+			}),
+		async () => new Response(importMetaHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+	assert.equal(
+		importedWithMetaImage.recipes[0].image,
+		'https://images.bbcgoodfood.com/uploads/tomato-tart.jpg'
+	);
+});

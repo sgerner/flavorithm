@@ -601,11 +601,37 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 	return 'Medium';
 }
 
-function safeHttpsImage(value: string): string {
-	if (!value || value.length > 4_000) return '';
+function safeHttpsImage(value: string, baseUrl?: string): string {
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 4_000 || trimmed.startsWith('#')) return '';
 	try {
-		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : '';
+		let parsedBase: URL | undefined;
+		if (baseUrl) {
+			const candidateBase = new URL(baseUrl);
+			if (
+				candidateBase.protocol === 'https:' &&
+				!candidateBase.username &&
+				!candidateBase.password
+			) {
+				parsedBase = candidateBase;
+			}
+		}
+		const url = parsedBase ? new URL(trimmed, parsedBase) : new URL(trimmed);
+		const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+		if (
+			url.protocol !== 'https:' ||
+			url.username ||
+			url.password ||
+			url.port ||
+			hostname.endsWith('.') ||
+			hostname === 'localhost' ||
+			hostname.endsWith('.localhost') ||
+			hostname.endsWith('.local')
+		) {
+			return '';
+		}
+		const resolved = url.toString();
+		return resolved.length <= 4_000 ? resolved : '';
 	} catch {
 		return '';
 	}
@@ -726,7 +752,7 @@ export function buildStructuredRecipeDraft(
 			id: crypto.randomUUID(),
 			title,
 			description,
-			image: safeHttpsImage(source.image),
+			image: safeHttpsImage(source.image, sourceUrl),
 			time,
 			servings,
 			difficulty,
