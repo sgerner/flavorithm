@@ -29,12 +29,19 @@ ghcr.io/sgerner/flavorithm:sha-<full-commit-sha>
 ```
 
 A read-only gate job checks workflow status and existing registry manifests
-first; only the publish job receives package write permission. Pull-request,
-scheduled, and manual runs cannot trigger publication. Per-commit concurrency
-and commit tags avoid duplicate pushes or a delayed run overwriting a newer
-release tag. The workflow uses the built-in GITHUB_TOKEN, so no registry
-password needs to be configured. Package visibility and access are controlled
-separately in GitHub Packages; publishing does not make a package public.
+first, retrying transient GitHub API and registry failures with bounded backoff;
+only the publish job receives package write permission. Job conditionals skip
+the gate runner on failed, fork, pull-request, scheduled, and manual CI or
+Security `workflow_run` events, so non-push CI and Security runs cannot trigger
+publication. To recover a missed `main` release, `Publish container` can be
+dispatched manually on `main` with a full 40-character `commit_sha`; the gate
+verifies that the commit is on `main` (`identical` or `behind`), has passing CI
+and Security `push` runs on `main`, and does not already exist in GHCR before
+exporting the verified SHA to `publish`. Per-commit concurrency and commit tags
+avoid duplicate pushes or a delayed run overwriting a newer release tag. The
+workflow uses the built-in GITHUB_TOKEN, so no registry password needs to be
+configured. Package visibility and access are controlled separately in GitHub
+Packages; publishing does not make a package public.
 
 The Skynet deployment continues to use its existing source updater and health
 check rollback described in [Docker deployment](docker-deployment.md).

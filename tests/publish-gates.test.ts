@@ -31,11 +31,25 @@ type WorkflowRunFixture = {
 	};
 };
 
+type MockStepResponse = {
+	status?: number;
+	headers?: Record<string, string>;
+	body?: unknown;
+	delayMs?: number;
+	destroySocket?: boolean;
+};
+
 type MockServerConfig = {
 	pages?: WorkflowRunFixture[][];
 	githubStatus?: number;
+	githubCompareStatus?: number;
+	githubComparePayload?: Record<string, unknown>;
 	ghcrTokenStatus?: number;
 	ghcrManifestStatus?: number;
+	compareSequence?: MockStepResponse[];
+	runsSequence?: MockStepResponse[];
+	ghcrTokenSequence?: MockStepResponse[];
+	ghcrManifestSequence?: MockStepResponse[];
 	expectedRepository?: string;
 	expectedActor?: string;
 };
@@ -117,13 +131,52 @@ async function withMockApis<T>(
 			accept: req.headers.accept ?? null
 		});
 
+		const applyStep = (sequence: MockStepResponse[] | undefined): boolean => {
+			const step = sequence?.shift();
+			if (!step) return false;
+			const respond = () => {
+				if (step.destroySocket) {
+					req.socket.destroy();
+					return;
+				}
+				const status = step.status ?? 200;
+				res.writeHead(status, {
+					'Content-Type': 'application/json',
+					...step.headers
+				});
+				res.end(step.body !== undefined ? JSON.stringify(step.body) : '');
+			};
+			if (step.delayMs && step.delayMs > 0) {
+				setTimeout(respond, step.delayMs);
+			} else {
+				respond();
+			}
+			return true;
+		};
+
+		if (requestUrl.pathname.includes('/compare/')) {
+			assert.equal(req.headers.authorization, `Bearer ${testGithubToken}`);
+			if (applyStep(config.compareSequence)) return;
+			const status = config.githubCompareStatus ?? 200;
+			res.writeHead(status, { 'Content-Type': 'application/json' });
+			res.end(
+				JSON.stringify(
+					status === 200
+						? (config.githubComparePayload ?? { status: 'behind' })
+						: { message: 'Not Found' }
+				)
+			);
+			return;
+		}
+
 		if (requestUrl.pathname.endsWith('/actions/runs')) {
+			assert.equal(req.headers.authorization, `Bearer ${testGithubToken}`);
+			if (applyStep(config.runsSequence)) return;
 			if (config.githubStatus && config.githubStatus !== 200) {
 				res.writeHead(config.githubStatus, { 'Content-Type': 'application/json' });
 				res.end(JSON.stringify({ message: 'GitHub API error' }));
 				return;
 			}
-			assert.equal(req.headers.authorization, `Bearer ${testGithubToken}`);
 			const pageNumber = Number(requestUrl.searchParams.get('page') ?? '1');
 			const pageRuns = pages[pageNumber - 1] ?? [];
 			const totalCount = pages.reduce((sum, page) => sum + page.length, 0);
@@ -139,6 +192,7 @@ async function withMockApis<T>(
 		}
 
 		if (requestUrl.pathname === '/token') {
+			if (applyStep(config.ghcrTokenSequence)) return;
 			if (config.ghcrTokenStatus && config.ghcrTokenStatus !== 200) {
 				res.writeHead(config.ghcrTokenStatus, { 'Content-Type': 'application/json' });
 				res.end(JSON.stringify({ errors: [{ code: 'UNAUTHORIZED' }] }));
@@ -156,6 +210,7 @@ async function withMockApis<T>(
 
 		if (requestUrl.pathname.startsWith('/v2/')) {
 			assert.equal(req.headers.authorization, `Bearer ${testRegistryToken}`);
+			if (applyStep(config.ghcrManifestSequence)) return;
 			const status = config.ghcrManifestStatus ?? 404;
 			res.writeHead(status, { 'Content-Type': 'application/json' });
 			res.end(
@@ -201,6 +256,7 @@ async function runGate(options: {
 			GITHUB_EVENT_NAME: 'workflow_run',
 			GITHUB_EVENT_PATH: eventPath,
 			GITHUB_OUTPUT: outputPath,
+			PUBLISH_GATE_RETRY_BASE_DELAY_MS: '10',
 			...options.env
 		};
 		for (const [key, value] of Object.entries(childEnv)) {
@@ -273,7 +329,7 @@ test('publish gate sets ready=true when CI and Security succeeded and GHCR lacks
 			});
 
 			assert.equal(result.status, 0, result.stderr);
-			assert.equal(result.outputFile, 'ready=true\n');
+			assert.equal(result.outputFile, `ready=true\ncommit_sha=${defaultSha}\n`);
 			assert.match(result.stdout, /ready=true/);
 			assert.equal(requests.length, 3);
 			assert.equal(
@@ -379,7 +435,7 @@ test('publish gate selects highest run_number and strips @ref suffixes across pa
 				env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
 			});
 			assert.equal(recovered.status, 0, recovered.stderr);
-			assert.equal(recovered.outputFile, 'ready=true\n');
+			assert.equal(recovered.outputFile, `ready=true\ncommit_sha=${defaultSha}\n`);
 			assert.equal(requests.length, 4, 'two paginated GitHub pages plus GHCR token and manifest');
 		}
 	);
@@ -473,13 +529,14 @@ test('publish gate rejects fork, non-push, and non-main workflow_run events with
 });
 
 test('publish gate exits non-zero on GitHub or GHCR API errors without exposing tokens', async () => {
-	await withMockApis({ githubStatus: 502 }, async ({ baseUrl }) => {
+	await withMockApis({ githubStatus: 502 }, async ({ baseUrl, requests }) => {
 		const githubError = await runGate({
 			event: buildEvent(),
 			env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
 		});
 		assert.notEqual(githubError.status, 0);
 		assert.equal(githubError.outputFile, '');
+		assert.equal(requests.length, 4, 'initial attempt plus 3 bounded retries');
 		assert.match(githubError.stderr, /GitHub workflow runs request failed \(502\)/);
 		assert.doesNotMatch(githubError.stderr, new RegExp(testGithubToken));
 	});
@@ -489,13 +546,14 @@ test('publish gate exits non-zero on GitHub or GHCR API errors without exposing 
 			pages: [[makeRun('CI'), makeRun('Security')]],
 			ghcrTokenStatus: 401
 		},
-		async ({ baseUrl }) => {
+		async ({ baseUrl, requests }) => {
 			const tokenError = await runGate({
 				event: buildEvent(),
 				env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
 			});
 			assert.notEqual(tokenError.status, 0);
 			assert.equal(tokenError.outputFile, '');
+			assert.equal(requests.length, 2, '401 must fail immediately without retrying GHCR token');
 			assert.match(tokenError.stderr, /GHCR token login failed \(401\)/);
 			assert.doesNotMatch(tokenError.stderr, new RegExp(testGithubToken));
 		}
@@ -506,13 +564,14 @@ test('publish gate exits non-zero on GitHub or GHCR API errors without exposing 
 			pages: [[makeRun('CI'), makeRun('Security')]],
 			ghcrManifestStatus: 500
 		},
-		async ({ baseUrl }) => {
+		async ({ baseUrl, requests }) => {
 			const manifestError = await runGate({
 				event: buildEvent(),
 				env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
 			});
 			assert.notEqual(manifestError.status, 0);
 			assert.equal(manifestError.outputFile, '');
+			assert.equal(requests.length, 6, '1 runs + 1 token + 4 manifest attempts');
 			assert.match(manifestError.stderr, /GHCR manifest inspection failed \(500\)/);
 			assert.doesNotMatch(manifestError.stderr, new RegExp(testRegistryToken));
 		}
@@ -526,18 +585,423 @@ test('publish gate exits non-zero on GitHub or GHCR API errors without exposing 
 	assert.match(missingToken.stderr, /GITHUB_TOKEN is required/);
 });
 
-test('container workflow triggers on CI and Security with non-cancelling per-SHA concurrency and isolated write permissions', () => {
+test('publish gate retries transient 429, Retry-After 403, 5xx, network, and timeout failures while failing fast on client errors', async () => {
+	const retryAfterHttpDate = new Date(Date.now() + 30_000).toUTCString();
+	await withMockApis(
+		{
+			pages: [[makeRun('CI'), makeRun('Security')]],
+			runsSequence: [
+				{ status: 403, headers: { 'Retry-After': '300' }, body: { message: 'secondary limit' } },
+				{ status: 502, body: { message: 'bad gateway' } }
+			],
+			ghcrTokenSequence: [
+				{ status: 429, headers: { 'Retry-After': retryAfterHttpDate }, body: { message: 'rate' } }
+			],
+			ghcrManifestSequence: [{ destroySocket: true }, { delayMs: 120, status: 200 }],
+			ghcrManifestStatus: 404
+		},
+		async ({ baseUrl, requests }) => {
+			const startedAt = Date.now();
+			const recovered = await runGate({
+				event: buildEvent(),
+				env: {
+					GITHUB_API_URL: baseUrl,
+					GHCR_URL: baseUrl,
+					PUBLISH_GATE_MAX_RETRY_DELAY_MS: '20',
+					PUBLISH_GATE_REQUEST_TIMEOUT_MS: '40'
+				}
+			});
+			const elapsedMs = Date.now() - startedAt;
+
+			assert.equal(recovered.status, 0, recovered.stderr);
+			assert.equal(recovered.outputFile, `ready=true\ncommit_sha=${defaultSha}\n`);
+			assert.equal(
+				requests.length,
+				8,
+				'3 runs attempts + 2 token attempts + 3 manifest attempts (reset, timeout, 404)'
+			);
+			assert.ok(elapsedMs < 5_000, `expected capped Retry-After delay, took ${elapsedMs}ms`);
+		}
+	);
+
+	await withMockApis(
+		{
+			runsSequence: [{ status: 403, body: { message: 'resource not accessible' } }]
+		},
+		async ({ baseUrl, requests }) => {
+			const forbiddenWithoutRetryAfter = await runGate({
+				event: buildEvent(),
+				env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
+			});
+			assert.notEqual(forbiddenWithoutRetryAfter.status, 0);
+			assert.equal(requests.length, 1, '403 without Retry-After must not retry');
+			assert.match(
+				forbiddenWithoutRetryAfter.stderr,
+				/GitHub workflow runs request failed \(403\)/
+			);
+		}
+	);
+
+	await withMockApis(
+		{
+			runsSequence: [{ status: 400, headers: { 'Retry-After': '1' }, body: { message: 'bad' } }]
+		},
+		async ({ baseUrl, requests }) => {
+			const badRequest = await runGate({
+				event: buildEvent(),
+				env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
+			});
+			assert.notEqual(badRequest.status, 0);
+			assert.equal(requests.length, 1, '400 must not retry');
+			assert.match(badRequest.stderr, /GitHub workflow runs request failed \(400\)/);
+		}
+	);
+});
+
+test('publish gate validates workflow_dispatch ref, commit_sha format, main ancestry, push runs, and GHCR tag', async () => {
+	const upperSha = defaultSha.toUpperCase();
+
+	for (const compareStatus of ['identical', 'behind'] as const) {
+		await withMockApis(
+			{
+				githubComparePayload: { status: compareStatus },
+				compareSequence: compareStatus === 'behind' ? [{ status: 503 }] : [],
+				pages: [[makeRun('CI'), makeRun('Security')]],
+				ghcrManifestStatus: 404
+			},
+			async ({ baseUrl, requests }) => {
+				const dispatched = await runGate({
+					event: {
+						repository: { full_name: defaultRepository },
+						inputs: { commit_sha: upperSha }
+					},
+					env: {
+						GITHUB_EVENT_NAME: 'workflow_dispatch',
+						GITHUB_REF: 'refs/heads/main',
+						GITHUB_API_URL: baseUrl,
+						GHCR_URL: baseUrl
+					}
+				});
+
+				assert.equal(dispatched.status, 0, dispatched.stderr);
+				assert.equal(dispatched.outputFile, `ready=true\ncommit_sha=${defaultSha}\n`);
+				assert.equal(requests[0]?.url, `/repos/${defaultRepository}/compare/main...${defaultSha}`);
+				assert.equal(requests.length, compareStatus === 'behind' ? 5 : 4);
+			}
+		);
+	}
+
+	await withMockApis({ pages: [] }, async ({ baseUrl, requests }) => {
+		const nonMainRef = await runGate({
+			event: {
+				repository: { full_name: defaultRepository },
+				inputs: { commit_sha: defaultSha }
+			},
+			env: {
+				GITHUB_EVENT_NAME: 'workflow_dispatch',
+				GITHUB_REF: 'refs/heads/feature/test',
+				GITHUB_API_URL: baseUrl,
+				GHCR_URL: baseUrl
+			}
+		});
+		assert.equal(nonMainRef.status, 0, nonMainRef.stderr);
+		assert.equal(nonMainRef.outputFile, 'ready=false\n');
+		assert.equal(requests.length, 0);
+
+		const invalidSha = await runGate({
+			event: {
+				repository: { full_name: defaultRepository },
+				inputs: { commit_sha: 'not-a-40-char-sha' }
+			},
+			env: {
+				GITHUB_EVENT_NAME: 'workflow_dispatch',
+				GITHUB_REF: 'refs/heads/main',
+				GITHUB_API_URL: baseUrl,
+				GHCR_URL: baseUrl
+			}
+		});
+		assert.notEqual(invalidSha.status, 0);
+		assert.equal(invalidSha.outputFile, '');
+		assert.match(invalidSha.stderr, /inputs\.commit_sha must be a 40-character hexadecimal/);
+		assert.equal(requests.length, 0);
+	});
+
+	for (const offMainCase of [
+		{ githubCompareStatus: 404 },
+		{ githubComparePayload: { status: 'ahead' } },
+		{ githubComparePayload: { status: 'diverged' } }
+	]) {
+		await withMockApis(
+			{
+				...offMainCase,
+				pages: [[makeRun('CI'), makeRun('Security')]],
+				ghcrManifestStatus: 404
+			},
+			async ({ baseUrl, requests }) => {
+				const rejected = await runGate({
+					event: {
+						repository: { full_name: defaultRepository },
+						inputs: { commit_sha: defaultSha }
+					},
+					env: {
+						GITHUB_EVENT_NAME: 'workflow_dispatch',
+						GITHUB_REF: 'refs/heads/main',
+						GITHUB_API_URL: baseUrl,
+						GHCR_URL: baseUrl
+					}
+				});
+				assert.equal(rejected.status, 0, rejected.stderr);
+				assert.equal(rejected.outputFile, 'ready=false\n');
+				assert.equal(
+					requests.length,
+					1,
+					'off-main or missing commit must stop after compare without querying runs or GHCR'
+				);
+			}
+		);
+	}
+
+	await withMockApis(
+		{
+			githubComparePayload: { status: 'behind' },
+			pages: [[makeRun('CI'), makeRun('Security', { conclusion: 'failure' })]]
+		},
+		async ({ baseUrl, requests }) => {
+			const failedPushRun = await runGate({
+				event: {
+					repository: { full_name: defaultRepository },
+					inputs: { commit_sha: defaultSha }
+				},
+				env: {
+					GITHUB_EVENT_NAME: 'workflow_dispatch',
+					GITHUB_REF: 'refs/heads/main',
+					GITHUB_API_URL: baseUrl,
+					GHCR_URL: baseUrl
+				}
+			});
+			assert.equal(failedPushRun.status, 0, failedPushRun.stderr);
+			assert.equal(failedPushRun.outputFile, 'ready=false\n');
+			assert.equal(requests.length, 2);
+		}
+	);
+
+	await withMockApis(
+		{
+			githubComparePayload: { status: 'behind' },
+			pages: [[makeRun('CI'), makeRun('Security')]],
+			ghcrManifestStatus: 200
+		},
+		async ({ baseUrl, requests }) => {
+			const existingTag = await runGate({
+				event: {
+					repository: { full_name: defaultRepository },
+					inputs: { commit_sha: defaultSha }
+				},
+				env: {
+					GITHUB_EVENT_NAME: 'workflow_dispatch',
+					GITHUB_REF: 'refs/heads/main',
+					GITHUB_API_URL: baseUrl,
+					GHCR_URL: baseUrl
+				}
+			});
+			assert.equal(existingTag.status, 0, existingTag.stderr);
+			assert.equal(existingTag.outputFile, 'ready=false\n');
+			assert.equal(requests.length, 4);
+		}
+	);
+});
+
+test('container workflow filters gate and publish, supports workflow_dispatch recovery, and isolates write permissions', () => {
 	const workflow = readFileSync(containerWorkflowPath, 'utf8');
 	assert.match(workflow, /workflows:\s*\[CI,\s*Security\]/);
 	assert.match(
 		workflow,
-		/group:\s*publish-container-\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\}\}/
+		/workflow_dispatch:\s[\s\S]*?inputs:\s[\s\S]*?commit_sha:\s[\s\S]*?required:\s*true[\s\S]*?type:\s*string/
 	);
-	assert.match(workflow, /cancel-in-progress:\s*false/);
-	assert.match(workflow, /gate:\s[\s\S]*?actions:\s*read[\s\S]*?packages:\s*read/);
-	assert.equal((workflow.match(/packages:\s*write/g) ?? []).length, 1);
 	assert.match(
 		workflow,
-		/publish:\s[\s\S]*?needs:\s*gate[\s\S]*?needs\.gate\.outputs\.ready == 'true'/
+		/group:\s*publish-container-\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\|\|\s*github\.event\.inputs\.commit_sha\s*\}\}/
 	);
+	assert.doesNotMatch(
+		workflow,
+		/(?<!github\.event\.)inputs\.commit_sha/,
+		'must use github.event.inputs.commit_sha instead of inputs.commit_sha on workflow_run workflows'
+	);
+	assert.match(workflow, /cancel-in-progress:\s*false/);
+
+	const [, gateSection = '', publishSection = ''] = workflow.split(/\n  (?:gate|publish):\n/);
+	assert.match(gateSection, /github\.event_name == 'workflow_run'/);
+	assert.match(gateSection, /github\.event\.workflow_run\.conclusion == 'success'/);
+	assert.match(gateSection, /github\.event\.workflow_run\.event == 'push'/);
+	assert.match(gateSection, /github\.event\.workflow_run\.head_branch == 'main'/);
+	assert.match(gateSection, /github\.event\.workflow_run\.head_repository\.fork == false/);
+	assert.match(
+		gateSection,
+		/github\.event\.workflow_run\.head_repository\.full_name == github\.repository/
+	);
+	assert.match(gateSection, /github\.event_name == 'workflow_dispatch'/);
+	assert.match(gateSection, /github\.ref == 'refs\/heads\/main'/);
+	assert.match(gateSection, /github\.event\.inputs\.commit_sha/);
+	assert.match(gateSection, /actions:\s*read[\s\S]*?packages:\s*read/);
+	assert.match(gateSection, /commit_sha:\s*\$\{\{\s*steps\.verify\.outputs\.commit_sha\s*\}\}/);
+
+	assert.equal((workflow.match(/packages:\s*write/g) ?? []).length, 1);
+	assert.match(publishSection, /needs:\s*gate/);
+	assert.match(publishSection, /needs\.gate\.outputs\.ready == 'true'/);
+	assert.match(publishSection, /needs\.gate\.outputs\.commit_sha != ''/);
+	assert.match(publishSection, /github\.event_name == 'workflow_dispatch'/);
+	assert.match(publishSection, /ref:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/);
+	assert.equal(
+		(publishSection.match(/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g) ?? [])
+			.length,
+		2
+	);
+	assert.doesNotMatch(publishSection, /github\.event\.workflow_run\.head_sha/);
+
+	const extractIfExpression = (section: string): string => {
+		const lines = section.split('\n');
+		const startIndex = lines.findIndex((line) => /^ {4}if:\s*>-\s*$/.test(line));
+		assert.notEqual(startIndex, -1, 'expected folded job-level if: block');
+		const exprLines: string[] = [];
+		for (let i = startIndex + 1; i < lines.length; i += 1) {
+			const line = lines[i] ?? '';
+			if (!line.startsWith('      ')) break;
+			exprLines.push(line.trim());
+		}
+		return exprLines.join(' ');
+	};
+
+	const evalWorkflowIf = (
+		expression: string,
+		context: { github: Record<string, unknown>; needs?: Record<string, unknown> }
+	): boolean => {
+		const getPath = (root: unknown, rawPath: string): unknown => {
+			let current: unknown = root;
+			for (const key of rawPath.split('.')) {
+				if (current === null || current === undefined || typeof current !== 'object') {
+					return null;
+				}
+				current = (current as Record<string, unknown>)[key];
+			}
+			return current ?? null;
+		};
+		const jsExpr = expression
+			.replace(
+				/\b(github|needs)((?:\.[A-Za-z0-9_]+)+)/g,
+				(_match, rootName: string, rest: string) =>
+					`get(${JSON.stringify(rootName)}, ${JSON.stringify(rest.slice(1))})`
+			)
+			.replace(/!=|==/g, (op) => (op === '==' ? '===' : '!=='));
+		const fn = new Function('get', `return Boolean(${jsExpr});`) as (
+			get: (rootName: string, path: string) => unknown
+		) => boolean;
+		const roots: Record<string, unknown> = {
+			github: context.github,
+			needs: context.needs ?? {}
+		};
+		return fn((rootName, path) => getPath(roots[rootName], path));
+	};
+
+	const gateIf = extractIfExpression(gateSection);
+	const publishIf = extractIfExpression(publishSection);
+
+	const qualifyingWorkflowRun = {
+		event_name: 'workflow_run',
+		repository: defaultRepository,
+		ref: 'refs/heads/main',
+		event: {
+			workflow_run: {
+				conclusion: 'success',
+				event: 'push',
+				head_branch: 'main',
+				head_repository: {
+					fork: false,
+					full_name: defaultRepository
+				}
+			}
+		}
+	};
+
+	assert.equal(evalWorkflowIf(gateIf, { github: qualifyingWorkflowRun }), true);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingWorkflowRun,
+			needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
+		}),
+		true
+	);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingWorkflowRun,
+			needs: { gate: { outputs: { ready: 'false', commit_sha: '' } } }
+		}),
+		false
+	);
+
+	for (const nonQualifyingOverride of [
+		{ conclusion: 'failure' },
+		{ event: 'pull_request' },
+		{ event: 'schedule' },
+		{ event: 'workflow_dispatch' },
+		{ head_branch: 'feature/branch' },
+		{ head_repository: { fork: true, full_name: defaultRepository } },
+		{ head_repository: { fork: false, full_name: 'attacker/flavorithm' } }
+	]) {
+		const github = {
+			...qualifyingWorkflowRun,
+			event: {
+				workflow_run: {
+					...qualifyingWorkflowRun.event.workflow_run,
+					...nonQualifyingOverride
+				}
+			}
+		};
+		assert.equal(evalWorkflowIf(gateIf, { github }), false);
+		assert.equal(
+			evalWorkflowIf(publishIf, {
+				github,
+				needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
+			}),
+			false
+		);
+	}
+
+	const qualifyingDispatch = {
+		event_name: 'workflow_dispatch',
+		repository: defaultRepository,
+		ref: 'refs/heads/main',
+		event: {
+			inputs: { commit_sha: defaultSha }
+		}
+	};
+	assert.equal(evalWorkflowIf(gateIf, { github: qualifyingDispatch }), true);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingDispatch,
+			needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
+		}),
+		true
+	);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingDispatch,
+			needs: { gate: { outputs: { ready: 'true', commit_sha: '' } } }
+		}),
+		false
+	);
+
+	for (const rejectedDispatch of [
+		{ ...qualifyingDispatch, ref: 'refs/heads/feature/branch' },
+		{ ...qualifyingDispatch, event: { inputs: { commit_sha: '' } } },
+		{ ...qualifyingDispatch, event: {} }
+	]) {
+		assert.equal(evalWorkflowIf(gateIf, { github: rejectedDispatch }), false);
+		assert.equal(
+			evalWorkflowIf(publishIf, {
+				github: rejectedDispatch,
+				needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
+			}),
+			false
+		);
+	}
 });
