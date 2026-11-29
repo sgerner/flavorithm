@@ -2,7 +2,7 @@
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import { untrack } from 'svelte';
-	import { busyAction, focusTrap } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, focusTrap } from '#lib/focus.ts';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import { backdropMotion, dialogMotion, fadeMotion, revealMotion } from '#lib/motion.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -47,6 +47,7 @@
 		plan,
 		rate,
 		nutrition,
+		oncancel,
 		edit,
 		remove,
 		toggleHidden,
@@ -62,6 +63,7 @@
 		plan: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
+		oncancel?: () => void;
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
@@ -382,13 +384,22 @@
 							analysis.
 						</p>
 					</div>
-					<button
-						class="text-button full"
-						use:busyAction={busy}
-						onclick={() => {
-							if (!busy) nutrition();
-						}}>Refresh nutrition estimate with AI</button
-					>
+					{#if busy && oncancel}<button
+							class="secondary full"
+							type="button"
+							use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
+							onclick={oncancel}>Cancel nutrition refresh</button
+						>{:else}<button
+							class="text-button full"
+							use:busyAction={busy}
+							use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
+							onclick={() => {
+								if (!busy) nutrition();
+							}}
+							>{busy
+								? 'Refreshing nutrition estimate…'
+								: 'Refresh nutrition estimate with AI'}</button
+						>{/if}
 				</div>{/if}
 			<div class="rating-box">
 				<div>

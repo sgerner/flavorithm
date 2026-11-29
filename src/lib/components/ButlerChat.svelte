@@ -8,7 +8,7 @@
 		LoaderCircle,
 		Square,
 		Plus,
-		Trash2,
+		Trash,
 		Pencil,
 		ArrowRight,
 		Pause
@@ -171,6 +171,7 @@
 			failedPrompt = value;
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		timeoutMs: 100_000,
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
@@ -415,7 +416,7 @@
 												{#if applying === `${message.id}:${action.id}`}<LoaderCircle
 														size={15}
 														class="spin"
-													/>{:else if action.destructive}<Trash2
+													/>{:else if action.destructive}<Trash
 														size={14}
 													/>{:else if action.label.startsWith('Add')}<Plus
 														size={14}
@@ -948,6 +949,17 @@
 		}
 		textarea {
 			font-size: 16px;
+		}
+	}
+	@media (pointer: coarse) {
+		textarea {
+			font-size: 16px;
+		}
+		.butler-send {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
 		}
 	}
 	@media (max-height: 420px) {
