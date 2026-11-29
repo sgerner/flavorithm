@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { ButlerCommandSchema, type ButlerCommand } from './butler.ts';
-import { consumePantry, promoteSampleIngredient } from './kitchen-workflows.ts';
+import {
+	consumePantry,
+	convertCompatibleQuantity,
+	normalizeName,
+	promoteSampleIngredient
+} from './kitchen-workflows.ts';
 import type { AppState, Ingredient } from './types.ts';
 
 export type ButlerAction = {
@@ -59,22 +64,9 @@ export function buildButlerActions(
 			case 'recipe.complete':
 				share(index, `recipe:${command.id}`);
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
-				if (command.deductPantry) {
-					for (const candidateIndex of dependentPantryIndicesForRecipeComplete(
-						commands,
-						index,
-						kitchen,
-						safeNow
-					)) {
-						join(index, candidateIndex);
-					}
-				}
 				break;
 			case 'pantry.upsert':
-				share(index, `pantry:${command.item.id}`);
-				break;
 			case 'pantry.delete':
-				share(index, `pantry:${command.id}`);
 				break;
 			case 'meal.upsert':
 				share(index, `meal:${command.meal.id}`);
@@ -83,12 +75,6 @@ export function buildButlerActions(
 			case 'meal.delete':
 			case 'meal.complete':
 				share(index, `meal:${command.id}`);
-				if (command.type === 'meal.complete' && command.deductPantry) {
-					commands.forEach((candidate, candidateIndex) => {
-						if (candidate.type === 'pantry.upsert' || candidate.type === 'pantry.delete')
-							join(index, candidateIndex);
-					});
-				}
 				break;
 			case 'shopping.upsert':
 				share(index, `shopping:${command.item.id}`);
@@ -108,10 +94,19 @@ export function buildButlerActions(
 		}
 	});
 
-	// A plan refresh is the result of the whole proposed kitchen plan.
+	const hasCompletion = commands.some(isCompletionCommand);
+
+	// A plan refresh is the result of the whole proposed kitchen plan, while cook completions
+	// only admit pantry edits they actually depend on so unrelated pantry edits stay separate.
 	if (planIndex !== undefined)
 		commands.forEach((command, index) => {
-			if (index !== planIndex && isKitchenMutation(command)) join(index, planIndex!);
+			if (
+				index !== planIndex &&
+				isKitchenMutation(command) &&
+				(!hasCompletion || !isPantryWrite(command))
+			) {
+				join(index, planIndex!);
+			}
 		});
 	for (const { index, recipeId } of mealCommands) {
 		for (const recipeIndex of recipeChanges.get(recipeId) ?? []) join(index, recipeIndex);
@@ -139,6 +134,33 @@ export function buildButlerActions(
 		}
 	}
 
+	const groupHasCompletion = (root: number): boolean =>
+		commands.some((command, index) => isCompletionCommand(command) && find(index) === root);
+
+	commands.forEach((command, index) => {
+		if (isCompletionCommand(command) && command.deductPantry) {
+			for (const candidateIndex of dependentPantryIndicesForCompletion(
+				commands,
+				index,
+				kitchen,
+				safeNow,
+				find,
+				groupHasCompletion
+			)) {
+				join(index, candidateIndex);
+			}
+		}
+	});
+
+	const unclaimedPantryById = new Map<string, number>();
+	commands.forEach((command, index) => {
+		if (!isPantryWrite(command) || groupHasCompletion(find(index))) return;
+		const pantryId = command.type === 'pantry.upsert' ? command.item.id : command.id;
+		const previous = unclaimedPantryById.get(pantryId);
+		if (previous === undefined) unclaimedPantryById.set(pantryId, index);
+		else join(index, previous);
+	});
+
 	const groups = new Map<number, { index: number; command: ButlerCommand }[]>();
 	commands.forEach((command, index) => {
 		const root = find(index);
@@ -160,6 +182,26 @@ export function buildButlerActions(
 
 function isKitchenMutation(command: ButlerCommand): boolean {
 	return !['navigate', 'recipe.open', 'ui'].includes(command.type);
+}
+
+function isCompletionCommand(
+	command: ButlerCommand
+): command is Extract<ButlerCommand, { type: 'recipe.complete' | 'meal.complete' }> {
+	return command.type === 'recipe.complete' || command.type === 'meal.complete';
+}
+
+function isPantryWrite(
+	command: ButlerCommand
+): command is Extract<ButlerCommand, { type: 'pantry.upsert' | 'pantry.delete' }> {
+	return command.type === 'pantry.upsert' || command.type === 'pantry.delete';
+}
+
+function reducesIngredientStock(before: Ingredient | undefined, after: Ingredient): boolean {
+	if (!before || !(before.quantity > 0)) return false;
+	if (normalizeName(after.name) !== normalizeName(before.name)) return true;
+	const nextInBeforeUnit = convertCompatibleQuantity(after.quantity, after.unit, before.unit);
+	if (nextInBeforeUnit === undefined) return true;
+	return nextInBeforeUnit + 1e-9 < before.quantity;
 }
 
 function resolvedRecipeCompleteServings(
@@ -195,117 +237,214 @@ function deductionsDiffer(left: Map<string, number>, right: Map<string, number>)
 	return false;
 }
 
-function dependentPantryIndicesForRecipeComplete(
+type SimulatedKitchen = {
+	recipes: AppState['recipes'];
+	meals: AppState['meals'];
+	pantry: Ingredient[];
+};
+
+function stepSimulatedKitchen(
+	state: SimulatedKitchen,
+	entry: ButlerCommand,
+	now: Date
+): SimulatedKitchen {
+	let { recipes, meals, pantry } = state;
+	switch (entry.type) {
+		case 'recipe.upsert':
+			recipes = recipes.some((item) => item.id === entry.recipe.id)
+				? recipes.map((item) => (item.id === entry.recipe.id ? entry.recipe : item))
+				: [...recipes, entry.recipe];
+			break;
+		case 'recipe.delete':
+			recipes = recipes.filter((item) => item.id !== entry.id);
+			meals = meals.filter((item) => item.recipeId !== entry.id);
+			break;
+		case 'pantry.upsert': {
+			const promoted = promoteSampleIngredient(entry.item);
+			pantry = pantry.some((item) => item.id === promoted.id)
+				? pantry.map((item) => (item.id === promoted.id ? promoted : item))
+				: [...pantry, promoted];
+			break;
+		}
+		case 'pantry.delete':
+			pantry = pantry.filter((item) => item.id !== entry.id);
+			break;
+		case 'meal.upsert': {
+			const previous = meals.find((item) => item.id === entry.meal.id);
+			const nextMeal = previous?.completedAt
+				? { ...entry.meal, completedAt: previous.completedAt }
+				: { ...entry.meal, completedAt: undefined };
+			meals = previous
+				? meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
+				: [...meals, nextMeal];
+			break;
+		}
+		case 'meal.delete':
+			meals = meals.filter((item) => item.id !== entry.id);
+			break;
+		case 'meal.complete': {
+			const targetMeal = meals.find((item) => item.id === entry.id);
+			if (targetMeal && !targetMeal.completedAt) {
+				meals = meals.map((item) =>
+					item.id === entry.id ? { ...item, completedAt: now.toISOString() } : item
+				);
+				if (entry.deductPantry) {
+					const mealRecipe = recipes.find((item) => item.id === targetMeal.recipeId);
+					if (mealRecipe) {
+						pantry = consumePantry(pantry, mealRecipe, targetMeal.servings, now);
+					}
+				}
+			}
+			break;
+		}
+		case 'recipe.complete': {
+			if (entry.deductPantry) {
+				const entryRecipe = recipes.find((item) => item.id === entry.id);
+				if (entryRecipe) {
+					pantry = consumePantry(
+						pantry,
+						entryRecipe,
+						resolvedRecipeCompleteServings(entry.servings, entryRecipe.servings),
+						now
+					);
+				}
+			}
+			break;
+		}
+	}
+	return { recipes, meals, pantry };
+}
+
+function dependentPantryIndicesForCompletion(
 	commands: ButlerCommand[],
 	completionIndex: number,
 	kitchen: AppState,
-	now: Date
+	now: Date,
+	find: (index: number) => number,
+	groupHasCompletion: (root: number) => boolean
 ): number[] {
 	const completion = commands[completionIndex];
-	if (completion?.type !== 'recipe.complete' || !completion.deductPantry) return [];
+	if (!completion || !isCompletionCommand(completion) || !completion.deductPantry) return [];
 
-	const precedingByPantryId = new Map<string, number[]>();
-	for (let i = 0; i < completionIndex; i++) {
-		const candidate = commands[i];
-		if (candidate.type === 'pantry.upsert') {
-			precedingByPantryId.set(candidate.item.id, [
-				...(precedingByPantryId.get(candidate.item.id) ?? []),
-				i
-			]);
-		} else if (candidate.type === 'pantry.delete') {
-			precedingByPantryId.set(candidate.id, [...(precedingByPantryId.get(candidate.id) ?? []), i]);
-		}
-	}
-	if (precedingByPantryId.size === 0) return [];
-
-	const simulateBefore = (excludedPantryId?: string) => {
-		let recipes = kitchen.recipes;
-		let meals = kitchen.meals;
-		let pantry = kitchen.pantry;
+	const simulateBefore = (excludedIndices?: ReadonlySet<number>): SimulatedKitchen => {
+		let state: SimulatedKitchen = {
+			recipes: kitchen.recipes,
+			meals: kitchen.meals,
+			pantry: kitchen.pantry
+		};
 		for (let i = 0; i < completionIndex; i++) {
-			const entry = commands[i];
-			switch (entry.type) {
-				case 'recipe.upsert':
-					recipes = recipes.some((item) => item.id === entry.recipe.id)
-						? recipes.map((item) => (item.id === entry.recipe.id ? entry.recipe : item))
-						: [...recipes, entry.recipe];
-					break;
-				case 'recipe.delete':
-					recipes = recipes.filter((item) => item.id !== entry.id);
-					meals = meals.filter((item) => item.recipeId !== entry.id);
-					break;
-				case 'pantry.upsert': {
-					if (entry.item.id === excludedPantryId) break;
-					const promoted = promoteSampleIngredient(entry.item);
-					pantry = pantry.some((item) => item.id === promoted.id)
-						? pantry.map((item) => (item.id === promoted.id ? promoted : item))
-						: [...pantry, promoted];
-					break;
-				}
-				case 'pantry.delete':
-					if (entry.id === excludedPantryId) break;
-					pantry = pantry.filter((item) => item.id !== entry.id);
-					break;
-				case 'meal.upsert': {
-					const previous = meals.find((item) => item.id === entry.meal.id);
-					const nextMeal = previous?.completedAt
-						? { ...entry.meal, completedAt: previous.completedAt }
-						: { ...entry.meal, completedAt: undefined };
-					meals = previous
-						? meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
-						: [...meals, nextMeal];
-					break;
-				}
-				case 'meal.delete':
-					meals = meals.filter((item) => item.id !== entry.id);
-					break;
-				case 'meal.complete': {
-					const targetMeal = meals.find((item) => item.id === entry.id);
-					if (targetMeal && !targetMeal.completedAt) {
-						meals = meals.map((item) =>
-							item.id === entry.id ? { ...item, completedAt: now.toISOString() } : item
-						);
-						if (entry.deductPantry) {
-							const mealRecipe = recipes.find((item) => item.id === targetMeal.recipeId);
-							if (mealRecipe) {
-								pantry = consumePantry(pantry, mealRecipe, targetMeal.servings, now);
-							}
-						}
-					}
-					break;
-				}
-				case 'recipe.complete': {
-					if (entry.deductPantry) {
-						const entryRecipe = recipes.find((item) => item.id === entry.id);
-						if (entryRecipe) {
-							pantry = consumePantry(
-								pantry,
-								entryRecipe,
-								resolvedRecipeCompleteServings(entry.servings, entryRecipe.servings),
-								now
-							);
-						}
-					}
-					break;
-				}
-			}
+			if (excludedIndices?.has(i)) continue;
+			state = stepSimulatedKitchen(state, commands[i], now);
 		}
-		return { recipes, pantry };
+		return state;
 	};
 
 	const baseline = simulateBefore();
-	const targetRecipe = baseline.recipes.find((item) => item.id === completion.id);
-	if (!targetRecipe) return [];
-	const servings = resolvedRecipeCompleteServings(completion.servings, targetRecipe.servings);
-	const baselineDeductions = deductedPantryAmounts(baseline.pantry, targetRecipe, servings, now);
+	let targetRecipe: AppState['recipes'][number] | undefined;
+	let servings: number;
+	if (completion.type === 'recipe.complete') {
+		targetRecipe = baseline.recipes.find((item) => item.id === completion.id);
+		if (!targetRecipe) return [];
+		servings = resolvedRecipeCompleteServings(completion.servings, targetRecipe.servings);
+	} else {
+		const targetMeal = baseline.meals.find((item) => item.id === completion.id);
+		if (!targetMeal || targetMeal.completedAt) return [];
+		targetRecipe = baseline.recipes.find((item) => item.id === targetMeal.recipeId);
+		if (!targetRecipe) return [];
+		servings = targetMeal.servings;
+	}
 
+	const recipeIngredientNames = new Set(
+		targetRecipe.ingredients
+			.filter(
+				(ing) => Number.isFinite(ing.quantity) && ing.quantity > 0 && Boolean(ing.unit.trim())
+			)
+			.map((ing) => normalizeName(ing.name))
+	);
+	if (recipeIngredientNames.size === 0) return [];
+
+	const completionRoot = find(completionIndex);
+	const lockedAfterDeduction = new Set<string>();
+	const candidatesByPantryId = new Map<string, number[]>();
+	let stepState: SimulatedKitchen = {
+		recipes: kitchen.recipes,
+		meals: kitchen.meals,
+		pantry: kitchen.pantry
+	};
+
+	for (let i = 0; i < completionIndex; i++) {
+		const entry = commands[i];
+		if (entry.type === 'pantry.upsert') {
+			const promoted = promoteSampleIngredient(entry.item);
+			const currentItem = kitchen.pantry.find((item) => item.id === promoted.id);
+			const stepItem = stepState.pantry.find((item) => item.id === promoted.id);
+			const touchesRecipeIngredient =
+				(currentItem !== undefined && recipeIngredientNames.has(normalizeName(currentItem.name))) ||
+				(stepItem !== undefined && recipeIngredientNames.has(normalizeName(stepItem.name))) ||
+				recipeIngredientNames.has(normalizeName(promoted.name));
+			if (
+				!lockedAfterDeduction.has(promoted.id) &&
+				touchesRecipeIngredient &&
+				!reducesIngredientStock(currentItem, promoted)
+			) {
+				const existingIndices = candidatesByPantryId.get(promoted.id) ?? [];
+				const resetChain =
+					(stepItem !== undefined && reducesIngredientStock(stepItem, promoted)) ||
+					existingIndices.some((idx) => {
+						const root = find(idx);
+						return groupHasCompletion(root) && root !== completionRoot;
+					});
+				candidatesByPantryId.set(promoted.id, resetChain ? [i] : [...existingIndices, i]);
+			} else if (reducesIngredientStock(currentItem, promoted)) {
+				candidatesByPantryId.delete(promoted.id);
+			}
+		} else if (entry.type === 'pantry.delete') {
+			candidatesByPantryId.delete(entry.id);
+		} else if (entry.type === 'meal.complete' && entry.deductPantry && find(i) === completionRoot) {
+			const mealTarget = stepState.meals.find((item) => item.id === entry.id);
+			const mealRecipe =
+				mealTarget && !mealTarget.completedAt
+					? stepState.recipes.find((item) => item.id === mealTarget.recipeId)
+					: undefined;
+			if (mealTarget && mealRecipe) {
+				for (const id of deductedPantryAmounts(
+					stepState.pantry,
+					mealRecipe,
+					mealTarget.servings,
+					now
+				).keys()) {
+					lockedAfterDeduction.add(id);
+				}
+			}
+		} else if (
+			entry.type === 'recipe.complete' &&
+			entry.deductPantry &&
+			find(i) === completionRoot
+		) {
+			const entryRecipe = stepState.recipes.find((item) => item.id === entry.id);
+			if (entryRecipe) {
+				for (const id of deductedPantryAmounts(
+					stepState.pantry,
+					entryRecipe,
+					resolvedRecipeCompleteServings(entry.servings, entryRecipe.servings),
+					now
+				).keys()) {
+					lockedAfterDeduction.add(id);
+				}
+			}
+		}
+		stepState = stepSimulatedKitchen(stepState, entry, now);
+	}
+	if (candidatesByPantryId.size === 0) return [];
+
+	const baselineDeductions = deductedPantryAmounts(baseline.pantry, targetRecipe, servings, now);
 	const dependent: number[] = [];
-	for (const [pantryId, indices] of precedingByPantryId) {
+	for (const [pantryId, indices] of candidatesByPantryId) {
 		if (baselineDeductions.has(pantryId)) {
 			dependent.push(...indices);
 			continue;
 		}
-		const withoutItem = simulateBefore(pantryId);
+		const withoutItem = simulateBefore(new Set(indices));
 		const withoutDeductions = deductedPantryAmounts(
 			withoutItem.pantry,
 			targetRecipe,
