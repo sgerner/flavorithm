@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { globSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { Warning } from 'svelte/compiler';
+import { resolveConfig, type Plugin } from 'vite';
+
+const currentFile = fileURLToPath(import.meta.url);
+const repoRoot = resolve(dirname(currentFile), '..');
+const packageJsonPath = resolve(repoRoot, 'package.json');
+const viteConfigPath = resolve(repoRoot, 'vite.config.ts');
+
+type SvelteOnWarn = (warning: Warning, defaultHandler: (warning: Warning) => void) => void;
+
+type SvelteConfigPlugin = Plugin & {
+	api?: {
+		options?: {
+			onwarn?: SvelteOnWarn;
+		};
+	};
+};
+
+async function resolveSvelteOnWarn(command: 'build' | 'serve'): Promise<SvelteOnWarn> {
+	const resolved = await resolveConfig(
+		{
+			root: repoRoot,
+			configFile: viteConfigPath,
+			logLevel: 'silent'
+		},
+		command
+	);
+	const plugin = resolved.plugins.find(
+		(candidate): candidate is SvelteConfigPlugin => candidate.name === 'vite-plugin-svelte:config'
+	);
+	assert.ok(plugin, 'Expected vite-plugin-svelte:config in resolved Vite plugins');
+	const onwarn = plugin.api?.options?.onwarn;
+	assert.equal(typeof onwarn, 'function', 'Expected sveltekit() to configure an onwarn handler');
+	return onwarn;
+}
+
+function makeWarning(overrides: Partial<Warning> = {}): Warning {
+	return {
+		code: 'a11y_click_events_have_key_events',
+		message:
+			'Visible, non-interactive elements with a click event must be accompanied by a keyboard event handler',
+		filename: 'src/routes/+page.svelte',
+		start: {
+			line: 42,
+			column: 8,
+			character: 1024
+		},
+		end: {
+			line: 42,
+			column: 35,
+			character: 1051
+		},
+		...overrides
+	};
+}
+
+test('package.json fails svelte-check on warnings and runs svelte-warning-gates tests', () => {
+	const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+		scripts?: Record<string, string>;
+	};
+	const checkScript = pkg.scripts?.check ?? '';
+	const testScript = pkg.scripts?.test ?? '';
+
+	assert.match(
+		checkScript,
+		/\bsvelte-check\s+--tsconfig\s+\.\/tsconfig\.json\s+--fail-on-warnings\b/
+	);
+	assert.equal(testScript, 'node --test tests/*.test.ts');
+
+	const matchedTests = globSync('tests/*.test.ts', { cwd: repoRoot }).map((entry) =>
+		entry.replaceAll('\\', '/')
+	);
+	assert.ok(
+		matchedTests.includes('tests/svelte-warning-gates.test.ts'),
+		'Expected tests/*.test.ts to include tests/svelte-warning-gates.test.ts'
+	);
+});
+
+test('vite build onwarn delegates to defaultHandler and throws on application Svelte warnings', async () => {
+	const onwarn = await resolveSvelteOnWarn('build');
+	const delegated: Warning[] = [];
+	const appWarning = makeWarning();
+
+	assert.throws(
+		() => {
+			onwarn(appWarning, (warning) => {
+				delegated.push(warning);
+			});
+		},
+		(error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.match(error.message, /src\/routes\/\+page\.svelte/);
+			assert.match(error.message, /:42:8\b/);
+			assert.match(error.message, /\ba11y_click_events_have_key_events\b/);
+			assert.match(error.message, /accompanied by a keyboard event handler/);
+			return true;
+		}
+	);
+	assert.deepEqual(delegated, [appWarning]);
+
+	const locationlessDelegated: Warning[] = [];
+	const locationlessWarning = makeWarning({
+		filename: undefined,
+		start: undefined,
+		end: undefined
+	});
+	assert.throws(
+		() => {
+			onwarn(locationlessWarning, (warning) => {
+				locationlessDelegated.push(warning);
+			});
+		},
+		(error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.match(error.message, /<unknown>/);
+			assert.match(error.message, /\ba11y_click_events_have_key_events\b/);
+			return true;
+		}
+	);
+	assert.deepEqual(locationlessDelegated, [locationlessWarning]);
+});
+
+test('vite onwarn delegates node_modules build warnings and serve warnings without throwing', async () => {
+	const buildOnWarn = await resolveSvelteOnWarn('build');
+	const buildDelegated: Warning[] = [];
+	const thirdPartyWarning = makeWarning({
+		filename: 'node_modules/@lucide/svelte/dist/icons/check.svelte'
+	});
+
+	buildOnWarn(thirdPartyWarning, (warning) => {
+		buildDelegated.push(warning);
+	});
+	assert.deepEqual(buildDelegated, [thirdPartyWarning]);
+
+	const serveOnWarn = await resolveSvelteOnWarn('serve');
+	const serveDelegated: Warning[] = [];
+	const appWarning = makeWarning();
+
+	serveOnWarn(appWarning, (warning) => {
+		serveDelegated.push(warning);
+	});
+	assert.deepEqual(serveDelegated, [appWarning]);
+});
