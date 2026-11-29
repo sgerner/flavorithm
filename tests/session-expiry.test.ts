@@ -101,6 +101,16 @@ function injectPageHook(svelteSource: string): string {
 		set email(value: string) { email = value; },
 		set password(value: string) { password = value; },
 		set deletePassword(value: string) { deletePassword = value; },
+		get profileName() { return profileName; },
+		set profileName(value: string) { profileName = value; },
+		get profileEmail() { return profileEmail; },
+		set profileEmail(value: string) { profileEmail = value; },
+		set profileCurrentPassword(value: string) { profileCurrentPassword = value; },
+		get profileError() { return profileError; },
+		set currentPassword(value: string) { currentPassword = value; },
+		set newPassword(value: string) { newPassword = value; },
+		set confirmNewPassword(value: string) { confirmNewPassword = value; },
+		get passwordError() { return passwordError; },
 		request,
 		ai,
 		loadModelCatalog,
@@ -111,6 +121,8 @@ function injectPageHook(svelteSource: string): string {
 		authenticate,
 		logout,
 		deleteAccount,
+		saveAccountProfile,
+		submitPasswordChange,
 		exportKitchen
 	});
 `;
@@ -145,6 +157,14 @@ type SessionPageApi = {
 	email: string;
 	password: string;
 	deletePassword: string;
+	profileName: string;
+	profileEmail: string;
+	profileCurrentPassword: string;
+	readonly profileError: string;
+	currentPassword: string;
+	newPassword: string;
+	confirmNewPassword: string;
+	readonly passwordError: string;
 	request: (url: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<any>;
 	ai: (action: string, extra?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>;
 	loadModelCatalog: (connectionsTask?: Promise<void>) => Promise<void>;
@@ -155,6 +175,8 @@ type SessionPageApi = {
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	logout: () => Promise<void>;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
+	saveAccountProfile: (event: SubmitEvent) => Promise<void>;
+	submitPasswordChange: (event: SubmitEvent) => Promise<void>;
 	exportKitchen: () => Promise<void>;
 };
 
@@ -590,6 +612,21 @@ function createPageInstance(
 		get toastVersion() {
 			return api.toastVersion;
 		},
+		get modal() {
+			return api.modal;
+		},
+		get profileName() {
+			return api.profileName;
+		},
+		get profileEmail() {
+			return api.profileEmail;
+		},
+		get profileError() {
+			return api.profileError;
+		},
+		get passwordError() {
+			return api.passwordError;
+		},
 		get autoSyncCount() {
 			return autoSyncCount;
 		},
@@ -671,6 +708,24 @@ function createPageInstance(
 		},
 		async exportKitchen() {
 			await api.exportKitchen();
+			await settleAsyncWork();
+		},
+		async saveAccountProfile(args: { name: string; email: string; currentPassword?: string }) {
+			api.profileName = args.name;
+			api.profileEmail = args.email;
+			api.profileCurrentPassword = args.currentPassword ?? '';
+			await api.saveAccountProfile({ preventDefault: () => {} } as SubmitEvent);
+			await settleAsyncWork();
+		},
+		async submitPasswordChange(args: {
+			currentPassword: string;
+			newPassword: string;
+			confirmNewPassword?: string;
+		}) {
+			api.currentPassword = args.currentPassword;
+			api.newPassword = args.newPassword;
+			api.confirmNewPassword = args.confirmNewPassword ?? args.newPassword;
+			await api.submitPasswordChange({ preventDefault: () => {} } as SubmitEvent);
 			await settleAsyncWork();
 		}
 	};
@@ -1299,6 +1354,86 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 		assert.equal(exported.hasPendingChanges, true);
 		assert.equal(exported.state.pantry[0].quantity, 3);
 		assert.match(app.toast, /session expired/i);
+	} finally {
+		app.dispose();
+	}
+});
+
+test('real +page.svelte account profile and password controls keep sync active on wrong-password 401s, pause on session_expired 401s, and rotate sessions cleanly', async () => {
+	const server = createServerClient();
+	const app = createPageInstance(server);
+	try {
+		await app.mount();
+		await app.authenticate({
+			action: 'register',
+			name: 'Chef Avery',
+			email: 'avery-account-controls@example.com',
+			password: 'very-secure-password',
+			ip: '10.0.0.14'
+		});
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.profileName, 'Chef Avery');
+		assert.equal(app.profileEmail, 'avery-account-controls@example.com');
+
+		// 1. Incorrect current password on email update or password change returns 401 without code: 'session_expired', keeping sessionExpired false and sync active.
+		await app.saveAccountProfile({
+			name: 'Chef Avery',
+			email: 'avery-wrong-pw@example.com',
+			currentPassword: 'incorrect-current-password'
+		});
+		assert.equal(app.profileError, 'Current password is incorrect');
+		assert.equal(app.sessionExpired, false);
+
+		await app.submitPasswordChange({
+			currentPassword: 'incorrect-current-password',
+			newPassword: 'rotated-secure-password'
+		});
+		assert.equal(app.passwordError, 'Current password is incorrect');
+		assert.equal(app.sessionExpired, false);
+
+		// 2. Expiring the server session causes /api/auth updateAccountProfile to return 401 code: 'session_expired', marking sessionExpired true and pausing auto-sync.
+		server.expireSession();
+		await app.saveAccountProfile({
+			name: 'Chef Avery Updated',
+			email: 'avery-account-controls@example.com'
+		});
+		assert.equal(app.sessionExpired, true);
+		assert.equal(app.profileError, 'Authentication required');
+
+		// 3. While sessionExpired is true, saveAccountProfile and submitPasswordChange redirect to sign-in.
+		await app.submitPasswordChange({
+			currentPassword: 'very-secure-password',
+			newPassword: 'rotated-secure-password'
+		});
+		assert.equal(app.modal, 'auth');
+		assert.match(app.toast, /Sign in again to change your password/i);
+
+		// 4. Re-authenticating clears sessionExpired and lets profile updates and password rotation succeed while resetting forms on logout.
+		await app.authenticate({
+			action: 'login',
+			email: 'avery-account-controls@example.com',
+			password: 'very-secure-password',
+			ip: '10.0.0.15'
+		});
+		assert.equal(app.sessionExpired, false);
+		await app.saveAccountProfile({
+			name: 'Chef Avery Renamed',
+			email: 'avery-renamed@example.com',
+			currentPassword: 'very-secure-password'
+		});
+		assert.equal(app.user?.name, 'Chef Avery Renamed');
+		assert.equal(app.user?.email, 'avery-renamed@example.com');
+		await app.submitPasswordChange({
+			currentPassword: 'very-secure-password',
+			newPassword: 'rotated-secure-password'
+		});
+		assert.equal(app.sessionExpired, false);
+		assert.equal(app.passwordError, '');
+
+		await app.logout();
+		assert.equal(app.user, null);
+		assert.equal(app.profileName, '');
+		assert.equal(app.profileEmail, '');
 	} finally {
 		app.dispose();
 	}
