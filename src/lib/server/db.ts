@@ -546,6 +546,50 @@ async function verifyPassword(password: string, encoded: string): Promise<boolea
 	}
 }
 
+function provisionUserAccount(input: {
+	name: string;
+	email: string;
+	passwordHash: string;
+	emailVerifiedAt: number | null;
+	ssoOnly: 0 | 1;
+	now: number;
+}): User {
+	const userId = id();
+	const householdId = id();
+	const { preferences, ...initialSharedState } = createNewUserState();
+	db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
+		householdId,
+		`${input.name}’s household`,
+		userId,
+		input.now
+	);
+	db.prepare(
+		'INSERT INTO users(id, name, email, password_hash, household_id, email_verified_at, sso_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+	).run(
+		userId,
+		input.name,
+		input.email,
+		input.passwordHash,
+		householdId,
+		input.emailVerifiedAt,
+		input.ssoOnly,
+		input.now
+	);
+	db.prepare(
+		'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
+	).run(householdId, JSON.stringify(initialSharedState), input.now);
+	db.prepare(
+		'INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)'
+	).run(userId, JSON.stringify(preferences), input.now);
+	return toUser({
+		id: userId,
+		name: input.name,
+		email: input.email,
+		household_id: householdId,
+		email_verified_at: input.emailVerifiedAt
+	});
+}
+
 export async function registerUser(
 	name: string,
 	rawEmail: string,
@@ -557,34 +601,17 @@ export async function registerUser(
 	if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email))
 		throw new ApiError(409, 'An account with that email already exists');
 	const passwordHash = await passwordDigest(password);
-	const userId = id();
-	const householdId = id();
 	const now = Date.now();
-	const user = toUser({
-		id: userId,
-		name: name.trim(),
-		email,
-		household_id: householdId,
-		email_verified_at: null
-	});
-	const { preferences, ...initialSharedState } = createNewUserState();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
-			householdId,
-			`${name.trim()}’s household`,
-			userId,
+		const user = provisionUserAccount({
+			name: name.trim(),
+			email,
+			passwordHash,
+			emailVerifiedAt: null,
+			ssoOnly: 0,
 			now
-		);
-		db.prepare(
-			'INSERT INTO users(id, name, email, password_hash, household_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-		).run(userId, name.trim(), email, passwordHash, householdId, now);
-		db.prepare(
-			'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
-		).run(householdId, JSON.stringify(initialSharedState), now);
-		db.prepare(
-			'INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)'
-		).run(userId, JSON.stringify(preferences), now);
+		});
 		const session = createSession(user);
 		db.exec('COMMIT');
 		return { user, ...session };
@@ -684,34 +711,17 @@ export function resolveExternalIdentity(input: {
 		if (db.prepare('SELECT 1 FROM users WHERE email = ? COLLATE NOCASE').get(email)) {
 			throw new ApiError(409, 'This identity cannot be linked to the account');
 		}
-		const userId = id();
-		const householdId = id();
-		const user = toUser({
-			id: userId,
+		const user = provisionUserAccount({
 			name,
 			email,
-			household_id: householdId,
-			email_verified_at: input.emailVerified ? now : null
-		});
-		const { preferences, ...initialSharedState } = createNewUserState();
-		db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
-			householdId,
-			`${name}’s household`,
-			userId,
+			passwordHash: '',
+			emailVerifiedAt: input.emailVerified ? now : null,
+			ssoOnly: 1,
 			now
-		);
-		db.prepare(
-			'INSERT INTO users(id, name, email, password_hash, household_id, email_verified_at, sso_only, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
-		).run(userId, name, email, '', householdId, user.emailVerified ? now : null, now);
-		db.prepare(
-			'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
-		).run(householdId, JSON.stringify(initialSharedState), now);
-		db.prepare(
-			'INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)'
-		).run(userId, JSON.stringify(preferences), now);
+		});
 		db.prepare(
 			'INSERT INTO external_identities(issuer, subject, user_id, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-		).run(issuer, subject, userId, email, now, now);
+		).run(issuer, subject, user.id, email, now, now);
 		db.exec('COMMIT');
 		return user;
 	} catch (error) {
@@ -773,28 +783,8 @@ export async function deleteUserAccount(userId: string, password: string): Promi
 		const current = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
 			{ household_id: string } | undefined;
 		if (!current) throw new ApiError(401, 'Current password is incorrect');
-		const household = db
-			.prepare('SELECT owner_id FROM households WHERE id = ?')
-			.get(current.household_id) as { owner_id: string | null } | undefined;
-		const nextOwner =
-			household?.owner_id === userId
-				? (db
-						.prepare(
-							'SELECT id FROM users WHERE household_id = ? AND id <> ? ORDER BY created_at, id LIMIT 1'
-						)
-						.get(current.household_id, userId) as { id: string } | undefined)
-				: undefined;
-
-		if (nextOwner) {
-			db.prepare('UPDATE households SET owner_id = ? WHERE id = ?').run(
-				nextOwner.id,
-				current.household_id
-			);
-		}
 		db.prepare('DELETE FROM users WHERE id = ?').run(userId);
-		if (household?.owner_id === userId && !nextOwner) {
-			db.prepare('DELETE FROM households WHERE id = ?').run(current.household_id);
-		}
+		removeUserFromOldHousehold({ id: userId }, current.household_id);
 		db.exec('COMMIT');
 	} catch (error) {
 		db.exec('ROLLBACK');
@@ -1318,7 +1308,7 @@ function makePersonalHousehold(user: Pick<User, 'id' | 'name'>): string {
 	return householdId;
 }
 
-function removeUserFromOldHousehold(user: User, oldHouseholdId: string): void {
+function removeUserFromOldHousehold(user: Pick<User, 'id'>, oldHouseholdId: string): void {
 	const house = db.prepare('SELECT owner_id FROM households WHERE id = ?').get(oldHouseholdId) as
 		{ owner_id: string | null } | undefined;
 	if (!house || house.owner_id !== user.id) return;
@@ -1420,22 +1410,7 @@ export function removeHouseholdMember(owner: User, memberId: string): User {
 		if (member.household_id !== owner.householdId)
 			throw new ApiError(403, 'That user is not a member of your household');
 
-		const personalHouseholdId = id();
-		const now = Date.now();
-		const { preferences: _preferences, ...initialSharedState } = createNewUserState();
-		db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
-			personalHouseholdId,
-			`${member.name}’s household`,
-			member.id,
-			now
-		);
-		db.prepare('UPDATE users SET household_id = ? WHERE id = ?').run(
-			personalHouseholdId,
-			member.id
-		);
-		db.prepare(
-			'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
-		).run(personalHouseholdId, JSON.stringify(initialSharedState), now);
+		makePersonalHousehold(member);
 		const currentMember = getCurrentUser(member.id);
 		if (!currentMember) throw new ApiError(404, 'Household member not found');
 		db.exec('COMMIT');
