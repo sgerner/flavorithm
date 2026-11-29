@@ -526,15 +526,17 @@ test('invalid pantry draft causes commitInlineEdits to return false and stops mo
 		api.kitchen = base;
 		api.page = 'pantry';
 
+		const currentDraft = () => api.pantryDraft;
+
 		// Open inline edit on Olive oil (qty 2) and introduce an invalid draft value
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.pantryDraft!.name = '   ';
-		api.pantryDraft!.quantity = 2;
+		currentDraft()!.name = '   ';
+		currentDraft()!.quantity = 2;
 
 		// commitInlineEdits reports false and leaves the draft open with submitted validation state
 		assert.equal(api.commitInlineEdits(), false);
 		assert.equal(api.pantryEditSubmitted, true);
-		assert.equal(api.pantryDraft?.id, 'olive-oil');
+		assert.equal(currentDraft()?.id, 'olive-oil');
 
 		// Navigation away from pantry is blocked while the draft is invalid
 		api.navigate('shopping');
@@ -551,7 +553,7 @@ test('invalid pantry draft causes commitInlineEdits to return false and stops mo
 		assert.equal(api.kitchen.shopping[0]!.id, 'shop-oil');
 		assert.equal(api.kitchen.shopping[0]!.checked, true);
 		assert.equal(api.kitchen.shopping[0]!.quantity, 4);
-		assert.equal(api.pantryDraft?.id, 'olive-oil');
+		assert.equal(currentDraft()?.id, 'olive-oil');
 		assert.equal(api.pantryEditSubmitted, true);
 		assert.equal(api.page, 'pantry');
 		assert.match(
@@ -561,11 +563,11 @@ test('invalid pantry draft causes commitInlineEdits to return false and stops mo
 		assert.ok(focusedSelectors.includes('.pantry-row.editing [aria-invalid="true"]'));
 
 		// Resolution 1: fixing and saving the draft (qty -> 3), then moving purchased (+4) yields 7, never overwritten to 2
-		api.pantryDraft!.name = 'Olive oil';
-		api.pantryDraft!.quantity = 3;
+		currentDraft()!.name = 'Olive oil';
+		currentDraft()!.quantity = 3;
 		const saved = await api.savePantryEdit();
 		assert.equal(saved, true);
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
 		api.movePurchasedToPantry();
@@ -584,20 +586,20 @@ test('invalid pantry draft causes commitInlineEdits to return false and stops mo
 			}
 		];
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.pantryDraft!.quantity = 1;
-		api.pantryDraft!.expires = '2026-02-30'; // invalid calendar date
+		currentDraft()!.quantity = 1;
+		currentDraft()!.expires = '2026-02-30'; // invalid calendar date
 
 		api.movePurchasedToPantry();
 		assert.equal(api.kitchen.pantry[0]!.quantity, 7);
 		assert.equal(api.kitchen.shopping.length, 1);
-		assert.equal(api.pantryDraft?.id, 'olive-oil');
+		assert.equal(currentDraft()?.id, 'olive-oil');
 
 		await api.cancelPantryEdit();
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 		api.movePurchasedToPantry();
 		assert.equal(api.kitchen.pantry[0]!.quantity, 12);
 		assert.equal(api.kitchen.shopping.length, 0);
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 	} finally {
 		harness.dispose();
 	}
@@ -662,10 +664,12 @@ test('invalid pantry draft blocks restockPantryItems and other state-changing ca
 		api.kitchen = base;
 		api.page = 'pantry';
 
+		const currentDraft = () => api.pantryDraft;
+
 		// Start editing depleted Milk (0 -> 2 qt) with an invalid Best before date
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.pantryDraft!.quantity = 2;
-		api.pantryDraft!.expires = '2026-02-30';
+		currentDraft()!.quantity = 2;
+		currentDraft()!.expires = '2026-02-30';
 
 		// Single-row and bulk restockPantryItems both stop without mutating pantry or shopping
 		focusedSelectors.length = 0;
@@ -673,7 +677,7 @@ test('invalid pantry draft blocks restockPantryItems and other state-changing ca
 		assert.equal(api.kitchen.pantry.length, 3);
 		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
 		assert.equal(api.kitchen.shopping.length, 0);
-		assert.equal(api.pantryDraft?.id, 'milk');
+		assert.equal(currentDraft()?.id, 'milk');
 		assert.equal(api.pantryEditSubmitted, true);
 		assert.match(api.toast, /fix or cancel your unsaved pantry edit before restocking items/i);
 
@@ -719,10 +723,10 @@ test('invalid pantry draft blocks restockPantryItems and other state-changing ca
 		);
 
 		// Fix the invalid date and save Milk (qty 2, promoted from sample); now restock only moves genuinely depleted Flour
-		api.pantryDraft!.expires = '';
+		currentDraft()!.expires = '';
 		const savedMilk = await api.savePantryEdit();
 		assert.equal(savedMilk, true);
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry.find((item) => item.id === 'milk')?.quantity, 2);
 		assert.equal(api.kitchen.pantry.find((item) => item.id === 'milk')?.sample, undefined);
 
@@ -747,7 +751,7 @@ test('invalid pantry draft blocks restockPantryItems and other state-changing ca
 		// Even when editing stocked Milk with an invalid negative quantity, restocked Flour marked purchased cannot be moved and later overwritten
 		api.kitchen.shopping[0]!.checked = true;
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.pantryDraft!.quantity = -3;
+		currentDraft()!.quantity = -3;
 		api.movePurchasedToPantry();
 		assert.equal(api.kitchen.shopping.length, 1);
 		assert.equal(
