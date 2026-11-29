@@ -167,7 +167,7 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 		const cacheKey = identityKey(identity);
 		const hit = confirmedParseCache.get(cacheKey);
 		if (hit && hit.raw === raw) {
-			return hit.parsed;
+			return clone(hit.parsed);
 		}
 		const value = JSON.parse(raw);
 		if (
