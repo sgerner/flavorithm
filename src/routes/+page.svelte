@@ -365,7 +365,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -1830,7 +1831,9 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
@@ -3661,7 +3664,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -8020,6 +8024,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -8041,7 +8085,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -8066,7 +8111,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {

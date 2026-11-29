@@ -935,6 +935,17 @@
 			font-size: 16px;
 		}
 	}
+	@media (pointer: coarse) {
+		textarea {
+			font-size: 16px;
+		}
+		.butler-send {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
+	}
 	@media (max-height: 420px) {
 		.butler-panel {
 			bottom: calc(var(--chat-viewport-bottom, 0px) + 8px + env(safe-area-inset-bottom));
