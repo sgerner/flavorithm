@@ -1268,4 +1268,76 @@ test('structured URL imports retain prepTime, cookTime (including PT0M), and tot
 		'https://recipes.example.com/risotto'
 	);
 	assert.equal(activeRoast.recipe.difficulty, 'Hard');
+
+	// Structured scraper normalizes 60,000 + 50,000 within the 100,000 total bound.
+	const clampedStructured = buildStructuredRecipeDraft(
+		{
+			title: 'Long Cure & Smoke',
+			description: 'Multi-week cure.',
+			image: '',
+			yield: '8 servings',
+			prepTime: 60_000,
+			cookTime: 50_000,
+			time: 90_000,
+			ingredients: ['5 lb pork belly', '0.25 cup sea salt'],
+			steps: ['Cure and smoke.']
+		},
+		'https://recipes.example.com/cure'
+	);
+	assert.equal(clampedStructured.recipe.prepTime, 60_000);
+	assert.equal(clampedStructured.recipe.cookTime, 40_000);
+	assert.equal(clampedStructured.recipe.time, 100_000);
+
+	// AI fallback in importRecipeFromUrl rejects provider drafts with 60,000 + 50,000 > 100,000.
+	const unstructuredHtml = `<!doctype html><html><body><main><h1>Aged Broth</h1><p>Simmer ingredients slowly.</p></main></body></html>`;
+	await assert.rejects(
+		importRecipeFromUrl(
+			{
+				url: 'https://recipes.example.com/aged-broth',
+				authenticated: true,
+				resolveFallback: async () => ({
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'sk-test',
+					fetcher: async () =>
+						Response.json({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											title: 'Aged Broth',
+											description: '',
+											image: '',
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000,
+											servings: 4,
+											difficulty: 'Medium',
+											cuisine: 'Japanese',
+											tags: ['Soup'],
+											ingredients: [{ name: 'kombu', quantity: 2, unit: 'piece' }],
+											steps: ['Steep and simmer.'],
+											nutrition: {
+												calories: 80,
+												fat: 1,
+												saturatedFat: 0,
+												sodium: 300,
+												carbs: 10,
+												fiber: 1,
+												sugar: 1,
+												protein: 6
+											},
+											assumptions: []
+										})
+									}
+								}
+							]
+						})
+				})
+			},
+			async () =>
+				new Response(unstructuredHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		),
+		/did not match the expected format/i
+	);
 });

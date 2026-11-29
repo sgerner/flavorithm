@@ -1241,6 +1241,26 @@ test('mergeKitchenStates merges disjoint prepTime and cookTime edits and reports
 		'kitchen.recipes[chili].prepTime',
 		'kitchen.recipes[chili].time'
 	]);
+
+	// 3. Disjoint high-duration edits (60,000 + 50,000) normalize within 100,000 so merged state stays valid.
+	const localHigh = structuredClone(base);
+	localHigh.recipes[0].prepTime = 60_000;
+	localHigh.recipes[0].time = 60_000;
+	const remoteHigh = structuredClone(base);
+	remoteHigh.recipes[0].cookTime = 50_000;
+	remoteHigh.recipes[0].time = 50_000;
+
+	const mergedHighLocal = mergeKitchenStates(base, localHigh, remoteHigh, 'local');
+	assert.equal(isKitchenState(mergedHighLocal.state), true);
+	assert.equal(mergedHighLocal.state.recipes[0].prepTime, 60_000);
+	assert.equal(mergedHighLocal.state.recipes[0].cookTime, 40_000);
+	assert.equal(mergedHighLocal.state.recipes[0].time, 100_000);
+
+	const mergedHighRemote = mergeKitchenStates(base, localHigh, remoteHigh, 'remote');
+	assert.equal(isKitchenState(mergedHighRemote.state), true);
+	assert.equal(mergedHighRemote.state.recipes[0].prepTime, 50_000);
+	assert.equal(mergedHighRemote.state.recipes[0].cookTime, 50_000);
+	assert.equal(mergedHighRemote.state.recipes[0].time, 100_000);
 });
 
 test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {

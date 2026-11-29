@@ -1824,6 +1824,18 @@ test('validateRecipeDraftFields, RecipeEditor, and RecipeImport validate prepTim
 	assert.equal(mismatch.cookTime, '');
 	assert.match(mismatch.time, /at least 35 minutes/);
 
+	// Rejects prepTime + cookTime > 100,000 on prep/cook fields instead of asking for > 100,000 total time.
+	const combinedOverflow = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 60_000,
+		cookTime: 50_000,
+		time: 100_000
+	});
+	assert.equal(combinedOverflow.hasErrors, true);
+	assert.match(combinedOverflow.prepTime, /under 100,000 minutes/);
+	assert.match(combinedOverflow.cookTime, /under 100,000 minutes/);
+	assert.equal(combinedOverflow.time, '');
+
 	// Rendered RecipeEditor and RecipeImport expose accessible prep/cook/total error states.
 	const formFieldMod = compileServerModule(
 		'src/lib/components/FormField.svelte',

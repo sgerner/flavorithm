@@ -463,12 +463,27 @@ test('hasRecipeEditorChanges and validateRecipeDraft handle optional prepTime an
 		assert.ok(validateAppState({ ...createNewUserState(), recipes: [strippedNulls.recipe] }));
 	}
 
-	// Rejects time < (prepTime ?? 0) + (cookTime ?? 0) and non-integer or out-of-range sub-times.
+	// Rejects time < (prepTime ?? 0) + (cookTime ?? 0), prepTime + cookTime > 100,000, and non-integer or out-of-range sub-times.
 	const tooShortTotal = validateRecipeDraft(sampleDraft({ prepTime: 20, cookTime: 15, time: 30 }));
 	assert.equal(tooShortTotal.ok, false);
 	if (!tooShortTotal.ok) {
 		assert.match(tooShortTotal.error, /35 minutes/);
 	}
+
+	const overflowSubTimes = validateRecipeDraft(
+		sampleDraft({ prepTime: 60_000, cookTime: 50_000, time: 100_000 })
+	);
+	assert.equal(overflowSubTimes.ok, false);
+	if (!overflowSubTimes.ok) {
+		assert.match(overflowSubTimes.error, /cannot exceed 100,000 minutes/i);
+	}
+	assert.equal(
+		validateAppState({
+			...createNewUserState(),
+			recipes: [sampleDraft({ prepTime: 60_000, cookTime: 50_000, time: 100_000 })]
+		}),
+		null
+	);
 
 	for (const badSubTime of [-1, 2.5, 100_001, Number.NaN]) {
 		assert.equal(validateRecipeDraft(sampleDraft({ prepTime: badSubTime, time: 60 })).ok, false);

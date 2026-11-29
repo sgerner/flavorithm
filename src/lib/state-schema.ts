@@ -35,30 +35,37 @@ export const recipeIngredientSchema = z.object({
 	unit: z.string().max(40)
 });
 
-export const recipeSchema = z.object({
-	id: z.string().min(1).max(100),
-	title: z.string().trim().min(1).max(200),
-	description: z.string().max(10_000),
-	image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
-	time: z.number().min(0).max(100_000),
-	prepTime: z.number().int().min(0).max(100_000).optional(),
-	cookTime: z.number().int().min(0).max(100_000).optional(),
-	servings: z.number().min(1).max(10_000),
-	difficulty: z.string().max(80),
-	cuisine: z.string().max(100),
-	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z.array(recipeIngredientSchema).max(250),
-	steps: z.array(z.string().max(10_000)).max(200),
-	nutrition: nutritionSchema,
-	source: publicUrlSchema.optional(),
-	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
-	nutritionStale: z.boolean().optional(),
-	rating: z.number().min(0).max(5).optional(),
-	saved: z.boolean().optional(),
-	sampleSaved: z.boolean().optional(),
-	hidden: z.boolean().optional()
-});
+export const recipeSchema = z
+	.object({
+		id: z.string().min(1).max(100),
+		title: z.string().trim().min(1).max(200),
+		description: z.string().max(10_000),
+		image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
+		time: z.number().min(0).max(100_000),
+		prepTime: z.number().int().min(0).max(100_000).optional(),
+		cookTime: z.number().int().min(0).max(100_000).optional(),
+		servings: z.number().min(1).max(10_000),
+		difficulty: z.string().max(80),
+		cuisine: z.string().max(100),
+		tags: z.array(z.string().max(100)).max(100),
+		ingredients: z.array(recipeIngredientSchema).max(250),
+		steps: z.array(z.string().max(10_000)).max(200),
+		nutrition: nutritionSchema,
+		source: publicUrlSchema.optional(),
+		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
+		importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
+		nutritionStale: z.boolean().optional(),
+		rating: z.number().min(0).max(5).optional(),
+		saved: z.boolean().optional(),
+		sampleSaved: z.boolean().optional(),
+		hidden: z.boolean().optional()
+	})
+	.refine(
+		(recipe) =>
+			(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) <= 100_000 &&
+			recipe.time >= (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0),
+		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 
 export const preferencesSchema = z.object({
 	diet: z.string().max(200),

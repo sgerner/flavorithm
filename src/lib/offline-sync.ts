@@ -664,6 +664,33 @@ function reconcileOrphanedMeals(
 	state.meals = state.meals.filter((meal) => recipeIds.has(meal.recipeId));
 }
 
+function isValidRecipeDurationRecord(record: Record<string, unknown>): boolean {
+	if (
+		typeof record.time !== 'number' ||
+		!Number.isFinite(record.time) ||
+		record.time < 0 ||
+		record.time > 100_000
+	) {
+		return false;
+	}
+	const prep = record.prepTime;
+	if (
+		prep !== undefined &&
+		(typeof prep !== 'number' || !Number.isInteger(prep) || prep < 0 || prep > 100_000)
+	) {
+		return false;
+	}
+	const cook = record.cookTime;
+	if (
+		cook !== undefined &&
+		(typeof cook !== 'number' || !Number.isInteger(cook) || cook < 0 || cook > 100_000)
+	) {
+		return false;
+	}
+	const combined = (prep ?? 0) + (cook ?? 0);
+	return combined <= 100_000 && record.time >= combined;
+}
+
 function mergeKitchenStatesDetailed(
 	base: AppState,
 	local: AppState,
@@ -734,11 +761,26 @@ function mergeKitchenStatesDetailed(
 				path.endsWith(']') &&
 				typeof result.time === 'number' &&
 				(typeof result.prepTime === 'number' || typeof result.cookTime === 'number') &&
-				!conflicts.some((entry) => entry.path === `${path}.time`)
+				isValidRecipeDurationRecord(mine) &&
+				isValidRecipeDurationRecord(theirs)
 			) {
-				const combined =
-					(typeof result.prepTime === 'number' ? result.prepTime : 0) +
-					(typeof result.cookTime === 'number' ? result.cookTime : 0);
+				let prep = typeof result.prepTime === 'number' ? result.prepTime : 0;
+				let cook = typeof result.cookTime === 'number' ? result.cookTime : 0;
+				if (prep + cook > 100_000) {
+					const oldRec = old as Record<string, unknown> | undefined;
+					const preferLocal =
+						prefer === 'local'
+							? !equal(mine.prepTime, oldRec?.prepTime)
+							: equal(theirs.cookTime, oldRec?.cookTime);
+					if (preferLocal && typeof result.cookTime === 'number') {
+						cook = Math.max(0, 100_000 - prep);
+						result.cookTime = cook;
+					} else if (typeof result.prepTime === 'number') {
+						prep = Math.max(0, 100_000 - cook);
+						result.prepTime = prep;
+					}
+				}
+				const combined = prep + cook;
 				if (combined > result.time) {
 					result.time = Math.min(100_000, combined);
 				}

@@ -542,6 +542,13 @@ test('sanitizeKitchenState preserves and clamps optional integer prepTime and co
 			prepTime: 'not-a-number' as unknown as number,
 			cookTime: null as unknown as number,
 			time: 30
+		},
+		{
+			...base,
+			id: 'combined-overflow-subtimes',
+			prepTime: 60_000,
+			cookTime: 50_000,
+			time: 30
 		}
 	];
 
@@ -565,4 +572,9 @@ test('sanitizeKitchenState preserves and clamps optional integer prepTime and co
 	const invalid = sanitized.recipes.find((r) => r.id === 'invalid-subtimes')!;
 	assert.equal('prepTime' in invalid, false);
 	assert.equal('cookTime' in invalid, false);
+
+	const combinedOverflow = sanitized.recipes.find((r) => r.id === 'combined-overflow-subtimes')!;
+	assert.equal(combinedOverflow.prepTime, 60_000);
+	assert.equal(combinedOverflow.cookTime, 40_000);
+	assert.equal(combinedOverflow.time, 100_000);
 });

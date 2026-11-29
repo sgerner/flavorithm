@@ -7,6 +7,7 @@ import {
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	normalizeDraftDurations,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -2494,4 +2495,189 @@ test('AI schemas support nullable prepTime and cookTime in Anthropic json_schema
 	assert.match(observedCapturePrompt, /"prepTime":10\b/);
 	assert.match(observedCapturePrompt, /"cookTime":0\b/);
 	assert.match(observedCapturePrompt, /"time":490\b/);
+});
+
+test('normalizeDraftDurations and AI draft/input/chat schemas reject prepTime + cookTime > 100,000 (e.g. 60,000 + 50,000) and clamp JSON-LD sub-times within 100,000', async () => {
+	// Boundary sum 60,000 + 40,000 === 100,000 normalizes total time up to 100,000.
+	const atBound = normalizeDraftDurations({
+		time: 80_000,
+		prepTime: 60_000,
+		cookTime: 40_000
+	});
+	assert.deepEqual(atBound, { time: 100_000, prepTime: 60_000, cookTime: 40_000 });
+
+	// Above-bound sum 60,000 + 50,000 = 110,000 > 100,000 is rejected instead of capping time at 100,000.
+	assert.throws(
+		() => normalizeDraftDurations({ time: 100_000, prepTime: 60_000, cookTime: 50_000 }),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+	assert.throws(
+		() => normalizeDraftDurations({ time: 90_000, prepTime: 60_000, cookTime: 50_000 }),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// Generate rejects provider drafts where prepTime + cookTime > 100,000.
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'gen-key',
+				pantry: [],
+				preferences: {
+					diet: 'None',
+					allergies: '',
+					maxTime: 30,
+					complexity: 'Easy',
+					cuisines: [],
+					theme: 'sage',
+					dark: false,
+					provider: 'openai',
+					model: 'gpt-4.1-mini'
+				}
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									recipes: [
+										{
+											...generatedRecipe,
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000
+										}
+									]
+								})
+							}
+						}
+					]
+				})
+		),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// Capture rejects provider drafts where prepTime + cookTime > 100,000.
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				prompt: 'Fermented broth'
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									...capturedRecipe,
+									prepTime: 60_000,
+									cookTime: 50_000,
+									time: 100_000
+								})
+							}
+						}
+					]
+				})
+		),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// RecipeInputSchema rejects request payloads where prepTime + cookTime > 100,000 or > time.
+	await assert.rejects(
+		runAIRequest({
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'nut-key',
+			recipe: {
+				...generatedRecipe,
+				prepTime: 60_000,
+				cookTime: 50_000,
+				time: 100_000
+			}
+		}),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+
+	// Butler chat isolates and drops recipe.upsert commands with 60,000 + 50,000 > 100,000.
+	const chatResult = (await runAIRequest(
+		{
+			action: 'chat',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'chat-key',
+			context: '{}',
+			messages: [{ role: 'user', content: 'Add an aged miso recipe.' }]
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								reply: 'Prepared a draft.',
+								commands: [
+									{
+										type: 'recipe.upsert',
+										recipe: {
+											id: 'bad-aged-miso',
+											...generatedRecipe,
+											image: '',
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000
+										}
+									}
+								]
+							})
+						}
+					}
+				]
+			})
+	)) as any;
+	assert.equal(chatResult.commands.length, 0);
+	assert.equal(chatResult.droppedCommands, 1);
+
+	// JSON-LD extraction clamps prepTime + cookTime within 100,000 so structured prompt data stays valid.
+	let observedJsonLdPrompt = '';
+	const longJsonLdHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Aged Ferment',
+		description: 'Long ferment.',
+		recipeYield: '4 servings',
+		prepTime: 'P42D',
+		cookTime: 'P35D',
+		totalTime: 'P77D',
+		recipeIngredient: ['2 lb soybeans'],
+		recipeInstructions: ['Ferment carefully.']
+	})}</script>`;
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/aged-ferment'
+		},
+		async (_input, init) => {
+			observedJsonLdPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(longJsonLdHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedJsonLdPrompt, /"prepTime":60480\b/);
+	assert.match(observedJsonLdPrompt, /"cookTime":39520\b/);
+	assert.match(observedJsonLdPrompt, /"time":100000\b/);
 });

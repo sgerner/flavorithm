@@ -36,6 +36,26 @@ export function isValidOptionalMinutes(value: unknown): value is number | undefi
 	return Number.isInteger(normalized) && normalized >= 0 && normalized <= MAX_COOKING_TIME;
 }
 
+export function clampSubTimesWithinMax(
+	prepTime: number | undefined,
+	cookTime: number | undefined,
+	maxTotal = MAX_COOKING_TIME
+): { prepTime?: number; cookTime?: number } {
+	const prep =
+		typeof prepTime === 'number' && Number.isFinite(prepTime) && prepTime >= 0
+			? Math.min(maxTotal, Math.round(prepTime))
+			: undefined;
+	const remaining = maxTotal - (prep ?? 0);
+	const cook =
+		typeof cookTime === 'number' && Number.isFinite(cookTime) && cookTime >= 0
+			? Math.min(remaining, Math.round(cookTime))
+			: undefined;
+	return {
+		...(prep !== undefined ? { prepTime: prep } : {}),
+		...(cook !== undefined ? { cookTime: cook } : {})
+	};
+}
+
 export function isPassiveApplianceCook(
 	cookTime: number,
 	context?: Partial<Pick<Recipe, 'title' | 'description' | 'tags' | 'steps'>>,
@@ -366,8 +386,11 @@ export function validateRecipeDraft(
 	const combinedSubTimes =
 		(typeof prepTime === 'number' && Number.isInteger(prepTime) ? prepTime : 0) +
 		(typeof cookTime === 'number' && Number.isInteger(cookTime) ? cookTime : 0);
+	const subTimesWithinMax = !optionalDurationsValid || combinedSubTimes <= MAX_COOKING_TIME;
 	const totalCoversSubTimes =
-		!optionalDurationsValid || (typeof draft.time === 'number' && draft.time >= combinedSubTimes);
+		!optionalDurationsValid ||
+		!subTimesWithinMax ||
+		(typeof draft.time === 'number' && draft.time >= combinedSubTimes);
 	const coreValid =
 		title.length >= 1 &&
 		title.length <= 200 &&
@@ -382,6 +405,7 @@ export function validateRecipeDraft(
 		draft.time >= 1 &&
 		draft.time <= MAX_COOKING_TIME &&
 		optionalDurationsValid &&
+		subTimesWithinMax &&
 		totalCoversSubTimes &&
 		isValidServings(draft.servings) &&
 		ingredients.length >= 1 &&
@@ -407,9 +431,11 @@ export function validateRecipeDraft(
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: !totalCoversSubTimes
-						? `Total cooking time must be at least ${combinedSubTimes} minutes to cover prep and cook time.`
-						: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: !subTimesWithinMax
+						? 'Combined prep and cook time cannot exceed 100,000 minutes.'
+						: !totalCoversSubTimes
+							? `Total cooking time must be at least ${combinedSubTimes} minutes to cover prep and cook time.`
+							: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,

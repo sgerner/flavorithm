@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
+import { clampSubTimesWithinMax, MAX_COOKING_TIME } from '#lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -82,47 +83,68 @@ const PreferencesInputSchema = z.object({
 	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
 });
 
-const RecipeInputSchema = z.object({
-	id: z.string().min(1).max(100).optional(),
-	title: z.string().trim().min(1).max(200),
-	description: z.string().max(10_000),
-	image: z.string().max(4_000).optional().default(''),
-	time: z.number().nonnegative().max(100_000),
-	prepTime: z.number().int().nonnegative().max(100_000).optional(),
-	cookTime: z.number().int().nonnegative().max(100_000).optional(),
-	servings: z.number().min(1).max(10_000),
-	difficulty: z.string().max(80),
-	cuisine: z.string().max(100),
-	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z
-		.array(
-			z.object({
-				name: z.string().trim().min(1).max(200),
-				quantity: z.number().nonnegative().max(1_000_000),
-				unit: z.string().max(40)
-			})
-		)
-		.max(250),
-	steps: z.array(z.string().max(10_000)).max(200),
-	nutrition: z.object({
-		calories: z.number().nonnegative().max(1_000_000),
-		fat: z.number().nonnegative().max(1_000_000),
-		saturatedFat: z.number().nonnegative().max(1_000_000),
-		sodium: z.number().nonnegative().max(1_000_000),
-		carbs: z.number().nonnegative().max(1_000_000),
-		fiber: z.number().nonnegative().max(1_000_000),
-		sugar: z.number().nonnegative().max(1_000_000),
-		protein: z.number().nonnegative().max(1_000_000)
-	}),
-	source: z.string().max(4_000).optional(),
-	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
-	nutritionStale: z.boolean().optional(),
-	rating: z.number().min(0).max(5).optional(),
-	saved: z.boolean().optional(),
-	sampleSaved: z.boolean().optional(),
-	hidden: z.boolean().optional()
-});
+function hasValidRecipeDurations(value: {
+	time: number;
+	prepTime?: number | null;
+	cookTime?: number | null;
+}): boolean {
+	const combined = (value.prepTime ?? 0) + (value.cookTime ?? 0);
+	return combined <= MAX_COOKING_TIME && value.time >= combined;
+}
+
+function hasValidDraftSubTimes(value: {
+	prepTime?: number | null;
+	cookTime?: number | null;
+}): boolean {
+	return (value.prepTime ?? 0) + (value.cookTime ?? 0) <= MAX_COOKING_TIME;
+}
+
+const RecipeInputSchema = z
+	.object({
+		id: z.string().min(1).max(100).optional(),
+		title: z.string().trim().min(1).max(200),
+		description: z.string().max(10_000),
+		image: z.string().max(4_000).optional().default(''),
+		time: z.number().nonnegative().max(100_000),
+		prepTime: z.number().int().nonnegative().max(100_000).optional(),
+		cookTime: z.number().int().nonnegative().max(100_000).optional(),
+		servings: z.number().min(1).max(10_000),
+		difficulty: z.string().max(80),
+		cuisine: z.string().max(100),
+		tags: z.array(z.string().max(100)).max(100),
+		ingredients: z
+			.array(
+				z.object({
+					name: z.string().trim().min(1).max(200),
+					quantity: z.number().nonnegative().max(1_000_000),
+					unit: z.string().max(40)
+				})
+			)
+			.max(250),
+		steps: z.array(z.string().max(10_000)).max(200),
+		nutrition: z.object({
+			calories: z.number().nonnegative().max(1_000_000),
+			fat: z.number().nonnegative().max(1_000_000),
+			saturatedFat: z.number().nonnegative().max(1_000_000),
+			sodium: z.number().nonnegative().max(1_000_000),
+			carbs: z.number().nonnegative().max(1_000_000),
+			fiber: z.number().nonnegative().max(1_000_000),
+			sugar: z.number().nonnegative().max(1_000_000),
+			protein: z.number().nonnegative().max(1_000_000)
+		}),
+		source: z.string().max(4_000).optional(),
+		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
+		importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
+		nutritionStale: z.boolean().optional(),
+		rating: z.number().min(0).max(5).optional(),
+		saved: z.boolean().optional(),
+		sampleSaved: z.boolean().optional(),
+		hidden: z.boolean().optional()
+	})
+	.refine(
+		hasValidRecipeDurations,
+		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 
 const AIRequestSchema = z
 	.object({
@@ -191,7 +213,7 @@ const NonnegativeDraftIngredientSchema = DraftIngredientSchema.extend({
 	quantity: z.number().nonnegative().max(1_000_000)
 });
 
-const RecipeDraftSchema = z.object({
+const RecipeDraftBaseSchema = z.object({
 	title: z.string().trim().min(1).max(200),
 	description: z.string().trim().max(10_000),
 	image: z.string().trim().max(4_000),
@@ -214,12 +236,17 @@ const RecipeDraftSchema = z.object({
 	nutrition: NutritionSchema
 });
 
+const RecipeDraftSchema = RecipeDraftBaseSchema.refine(
+	hasValidDraftSubTimes,
+	'Combined prep and cook time cannot exceed 100,000 minutes.'
+);
+
 const GeneratedRecipesSchema = z.object({ recipes: z.array(RecipeDraftSchema).min(1).max(8) });
 
-const CapturedRecipeDraftSchema = RecipeDraftSchema.extend({
+const CapturedRecipeDraftSchema = RecipeDraftBaseSchema.extend({
 	ingredients: z.array(NonnegativeDraftIngredientSchema).min(1).max(60),
 	assumptions: z.array(z.string().trim().min(1).max(300)).max(30)
-});
+}).refine(hasValidDraftSubTimes, 'Combined prep and cook time cannot exceed 100,000 minutes.');
 
 function captureRecipeJsonSchema() {
 	const recipe = recipeDraftJsonSchema({ allowZeroQuantity: true });
@@ -1294,14 +1321,27 @@ function isolateButlerChatResult(value: unknown) {
 		: { reply: envelope.data.reply, commands };
 }
 
-function normalizeDraftDurations<
+export function normalizeDraftDurations<
 	T extends { time: number; prepTime?: number | null; cookTime?: number | null }
 >(draft: T): Omit<T, 'prepTime' | 'cookTime'> & { prepTime?: number; cookTime?: number } {
 	const { prepTime: rawPrep, cookTime: rawCook, ...rest } = draft;
 	const prepTime = typeof rawPrep === 'number' ? rawPrep : undefined;
 	const cookTime = typeof rawCook === 'number' ? rawCook : undefined;
+	if (
+		typeof rest.time !== 'number' ||
+		!Number.isInteger(rest.time) ||
+		rest.time < 1 ||
+		rest.time > MAX_COOKING_TIME ||
+		(prepTime !== undefined && (!Number.isInteger(prepTime) || prepTime < 0)) ||
+		(cookTime !== undefined && (!Number.isInteger(cookTime) || cookTime < 0))
+	) {
+		throw invalidProviderResult();
+	}
 	const combined = (prepTime ?? 0) + (cookTime ?? 0);
-	const time = Math.min(100_000, Math.max(rest.time, combined));
+	if (combined > MAX_COOKING_TIME) {
+		throw invalidProviderResult();
+	}
+	const time = Math.max(rest.time, combined);
 	return {
 		...rest,
 		time,
@@ -2598,12 +2638,11 @@ function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedReci
 	const servingSize = nutritionRecord ? normalizeServingSize(nutritionRecord.servingSize) : '';
 	const nutrition = parseStructuredNutrition(value.nutrition, yieldText);
 	const totalTime = parseRecipeDuration(value.totalTime);
-	const prepTime = parseRecipeDuration(value.prepTime, { allowZero: true });
-	const cookTime = parseRecipeDuration(value.cookTime, { allowZero: true });
+	const rawPrepTime = parseRecipeDuration(value.prepTime, { allowZero: true });
+	const rawCookTime = parseRecipeDuration(value.cookTime, { allowZero: true });
+	const { prepTime, cookTime } = clampSubTimesWithinMax(rawPrepTime, rawCookTime);
 	const combinedTime =
-		prepTime !== undefined || cookTime !== undefined
-			? Math.min(100_000, (prepTime ?? 0) + (cookTime ?? 0))
-			: 0;
+		prepTime !== undefined || cookTime !== undefined ? (prepTime ?? 0) + (cookTime ?? 0) : 0;
 	const resolvedTime = totalTime !== undefined ? Math.max(totalTime, combinedTime) : combinedTime;
 	const normalized: ImportedRecipeData = {
 		title: title.slice(0, 200),

@@ -166,9 +166,12 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			(typeof raw.title === 'string' ? raw.title.trim().slice(0, 200) : '') || 'Untitled recipe';
 		const description = clampString(raw.description, 10_000);
 		const image = sanitizeImage(raw.image);
-		const time = clampNumber(raw.time, 0, 100_000, 0);
 		const prepTime = sanitizeOptionalMinutes(raw.prepTime);
-		const cookTime = sanitizeOptionalMinutes(raw.cookTime);
+		const rawCookTime = sanitizeOptionalMinutes(raw.cookTime);
+		const cookTime =
+			rawCookTime !== undefined ? Math.min(100_000 - (prepTime ?? 0), rawCookTime) : undefined;
+		const combinedSubTimes = (prepTime ?? 0) + (cookTime ?? 0);
+		const time = Math.max(clampNumber(raw.time, 0, 100_000, 0), combinedSubTimes);
 		const servings = clampNumber(raw.servings, 1, 10_000, 2);
 		const difficulty = clampString(raw.difficulty, 80);
 		const cuisine = clampString(raw.cuisine, 100);

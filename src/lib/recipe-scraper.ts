@@ -1,5 +1,5 @@
 import { unitInfo } from './domain.ts';
-import { recipeHandsOnTime } from './recipe-draft.ts';
+import { clampSubTimesWithinMax, recipeHandsOnTime } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -651,18 +651,9 @@ export function buildStructuredRecipeDraft(
 
 	const notes: string[] = [];
 
-	const prepTime =
-		typeof source.prepTime === 'number' && Number.isFinite(source.prepTime) && source.prepTime >= 0
-			? Math.min(100_000, Math.round(source.prepTime))
-			: undefined;
-	const cookTime =
-		typeof source.cookTime === 'number' && Number.isFinite(source.cookTime) && source.cookTime >= 0
-			? Math.min(100_000, Math.round(source.cookTime))
-			: undefined;
+	const { prepTime, cookTime } = clampSubTimesWithinMax(source.prepTime, source.cookTime);
 	const combinedSubTimes =
-		prepTime !== undefined || cookTime !== undefined
-			? Math.min(100_000, (prepTime ?? 0) + (cookTime ?? 0))
-			: 0;
+		prepTime !== undefined || cookTime !== undefined ? (prepTime ?? 0) + (cookTime ?? 0) : 0;
 	const rawTime = Number.isFinite(source.time) ? Math.round(source.time) : 0;
 	const effectiveRawTime = Math.max(rawTime, combinedSubTimes);
 	const time = effectiveRawTime > 0 ? Math.min(100_000, effectiveRawTime) : DEFAULT_TIME_MINUTES;

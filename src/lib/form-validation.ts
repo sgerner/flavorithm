@@ -316,6 +316,17 @@ export function validateRecipeDraftFields(
 	}
 
 	const combinedSubTimes = validPrep + validCook;
+	if (!result.prepTime && !result.cookTime && combinedSubTimes > MAX_COOKING_TIME) {
+		const combinedError = 'Keep combined prep and cook time at or under 100,000 minutes.';
+		if (hasPrep) {
+			result.prepTime = combinedError;
+			record('Prep time (minutes)');
+		}
+		if (hasCook) {
+			result.cookTime = combinedError;
+			record('Cook time (minutes)');
+		}
+	}
 	if (
 		typeof draft.time !== 'number' ||
 		!Number.isInteger(draft.time) ||
