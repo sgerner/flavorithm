@@ -379,8 +379,11 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
+const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
+const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
 
-const baseModMap: Record<string, unknown> = {
+const coreModMap: Record<string, unknown> = {
 	svelte,
 	'svelte/animate': svelteAnimate,
 	'svelte/internal/client': svelteClient,
@@ -400,12 +403,31 @@ const baseModMap: Record<string, unknown> = {
 
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(toggleSource, 'ToggleButton.svelte'),
-	baseModMap
+	coreModMap
 );
 const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
-	baseModMap
+	coreModMap
 );
+const ModalDialogServer = loadServerComponent(
+	compileServerComponent(modalDialogSource, 'ModalDialog.svelte'),
+	coreModMap
+);
+const MobileDrawerServer = loadServerComponent(
+	compileServerComponent(mobileDrawerSource, 'MobileDrawer.svelte'),
+	coreModMap
+);
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(formFieldSource, 'FormField.svelte'),
+	coreModMap
+);
+
+const baseModMap: Record<string, unknown> = {
+	...coreModMap,
+	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+};
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -638,70 +660,81 @@ test('focusTrap focuses visible [data-autofocus] control before controls()[0] an
 	const { focusTrap } = await import('../src/lib/focus.ts');
 	const prevDoc = (globalThis as any).document;
 	try {
-		let focused: unknown = null;
-		const trigger = {
-			id: 'trigger',
+		const mockDoc: any = {
+			activeElement: null,
+			body: { style: { overflow: '' } },
+			documentElement: {},
+			addEventListener: () => {},
+			removeEventListener: () => {},
+			querySelector: () => null
+		};
+		const makeControl = (id: string, visible: boolean, autofocus: boolean, parent?: any) => {
+			const el: any = {
+				id,
+				tagName: 'BUTTON',
+				isConnected: true,
+				hidden: false,
+				inert: false,
+				disabled: false,
+				offsetParent: visible ? {} : null,
+				parentElement: parent ?? null,
+				ownerDocument: mockDoc,
+				contains: (other: unknown) => other === el,
+				closest: () => null,
+				hasAttribute: (attr: string) => autofocus && attr === 'data-autofocus',
+				getAttribute: (attr: string) => (autofocus && attr === 'data-autofocus' ? '' : null),
+				focus: () => {
+					mockDoc.activeElement = el;
+				},
+				blur: () => {
+					if (mockDoc.activeElement === el) mockDoc.activeElement = mockDoc.body;
+				}
+			};
+			return el;
+		};
+		let controlsList: any[] = [];
+		const dialogNode: any = {
+			tagName: 'DIV',
 			isConnected: true,
-			closest: () => null,
-			focus: () => {
-				focused = trigger;
-			}
-		};
-		const closeBtn = {
-			id: 'close',
+			hidden: false,
+			inert: false,
 			offsetParent: {},
-			hasAttribute: () => false,
-			getAttribute: () => null,
-			focus: () => {
-				focused = closeBtn;
-			}
-		};
-		const hiddenAutofocus = {
-			id: 'hidden-star',
-			offsetParent: null,
-			hasAttribute: (attr: string) => attr === 'data-autofocus',
-			getAttribute: (attr: string) => (attr === 'data-autofocus' ? '' : null),
-			focus: () => {
-				focused = hiddenAutofocus;
-			}
-		};
-		const activeStar = {
-			id: 'star-4',
-			offsetParent: {},
-			hasAttribute: (attr: string) => attr === 'data-autofocus',
-			getAttribute: (attr: string) => (attr === 'data-autofocus' ? '' : null),
-			focus: () => {
-				focused = activeStar;
-			}
-		};
-		let controlsList = [closeBtn, hiddenAutofocus, activeStar];
-		(globalThis as any).document = {
-			activeElement: trigger,
-			body: { style: { overflow: '' } }
-		};
-		const dialogNode = {
+			parentElement: mockDoc.body,
+			ownerDocument: mockDoc,
 			querySelectorAll: () => controlsList,
+			contains: (other: unknown) => other === dialogNode || controlsList.includes(other),
+			closest: () => null,
+			removeAttribute: () => {},
 			addEventListener: () => {},
 			removeEventListener: () => {},
 			focus: () => {
-				focused = dialogNode;
+				mockDoc.activeElement = dialogNode;
 			}
-		} as unknown as HTMLElement;
+		};
+		const trigger = makeControl('trigger', true, false, mockDoc.body);
+		const closeBtn = makeControl('close', true, false, dialogNode);
+		const hiddenAutofocus = makeControl('hidden-star', false, true, dialogNode);
+		const activeStar = makeControl('star-4', true, true, dialogNode);
+		controlsList = [closeBtn, hiddenAutofocus, activeStar];
+		mockDoc.activeElement = trigger;
+		(globalThis as any).document = mockDoc;
 
-		const handle = focusTrap(dialogNode);
+		const handle = focusTrap(dialogNode as unknown as HTMLElement);
 		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(focused, activeStar);
+		assert.equal(mockDoc.activeElement, activeStar);
 		handle.destroy();
 		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(focused, trigger);
+		assert.equal(mockDoc.activeElement, trigger);
 
 		// Without visible [data-autofocus], focusTrap focuses controls()[0] (Close recipe).
 		controlsList = [closeBtn, hiddenAutofocus];
-		const fallbackHandle = focusTrap(dialogNode);
+		mockDoc.activeElement = trigger;
+		const fallbackHandle = focusTrap(dialogNode as unknown as HTMLElement);
 		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(focused, closeBtn);
+		assert.equal(mockDoc.activeElement, closeBtn);
 		fallbackHandle.destroy();
 		await new Promise<void>((resolve) => queueMicrotask(resolve));
+		assert.equal(mockDoc.activeElement, trigger);
 	} finally {
 		(globalThis as any).document = prevDoc;
 	}
