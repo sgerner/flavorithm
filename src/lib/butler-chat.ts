@@ -112,6 +112,7 @@ export function createButlerChat(options: {
 		recipeDrafts?: Recipe[]
 	) => Promise<ButlerChatResult | null>;
 	timeoutMs?: number;
+	commitInlineEdits?: () => void;
 	onSpeak?: (duration: number) => void;
 	onResetReaction?: () => void;
 	onScroll?: () => void;
@@ -135,6 +136,7 @@ export function createButlerChat(options: {
 
 	async function send(prompt = options.getDraft().trim()) {
 		if (!prompt || options.isWorking() || !options.getOwner()) return;
+		options.commitInlineEdits?.();
 		options.onResetReaction?.();
 		const token = ++generation;
 		const currentMessages = options.getMessages();

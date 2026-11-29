@@ -38,7 +38,8 @@
 		capture,
 		save,
 		dictate,
-		voiceBusy = false
+		voiceBusy = false,
+		scanBusy = false
 	}: {
 		session: ImportSession;
 		capture: (
@@ -48,6 +49,7 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		voiceBusy?: boolean;
+		scanBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -472,7 +474,7 @@
 					class="secondary"
 					type="button"
 					onclick={dictate}
-					disabled={busy || reading || voiceBusy}><Mic size={18} />Use voice</button
+					disabled={busy || reading || voiceBusy || scanBusy}><Mic size={18} />Use voice</button
 				>
 				{#if session.url || session.text || session.photo}<button
 						type="button"

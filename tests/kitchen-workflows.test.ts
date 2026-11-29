@@ -1544,6 +1544,60 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.category.length, 100);
 });
 
+test('normalizePantryDraft keeps stocked currentQuantity on blank inputs while zero marks depleted', () => {
+	for (const blank of [null, undefined, '', '   '] as const) {
+		assert.equal(
+			normalizePantryDraft(
+				{
+					quantity: blank as number | string | null,
+					unit: 'cups',
+					category: 'Grains',
+					expires: ''
+				},
+				3.5
+			).quantity,
+			3.5
+		);
+	}
+	for (const zero of [0, -0, '0', ' 0 ', '-0'] as const) {
+		const normalized = normalizePantryDraft(
+			{
+				quantity: zero,
+				unit: 'cups',
+				category: 'Grains',
+				expires: ''
+			},
+			3.5
+		);
+		assert.equal(normalized.quantity, 0);
+		assert.equal(Object.is(normalized.quantity, -0), false);
+	}
+	assert.equal(
+		normalizePantryDraft({ quantity: -4, unit: 'cups', category: 'Grains', expires: '' }, 3.5)
+			.quantity,
+		0
+	);
+	assert.equal(
+		normalizePantryDraft({ quantity: null, unit: 'cups', category: 'Grains', expires: '' }, -0)
+			.quantity,
+		0
+	);
+	assert.equal(
+		normalizePantryDraft(
+			{ quantity: null, unit: 'cups', category: 'Grains', expires: '' },
+			Number.NaN
+		).quantity,
+		0
+	);
+	assert.equal(
+		normalizePantryDraft(
+			{ quantity: null, unit: 'cups', category: 'Grains', expires: '' },
+			2_000_000
+		).quantity,
+		0
+	);
+});
+
 test('filterPantryItems and listPantryCategories combine search text, category, and expiry filters', () => {
 	const now = new Date(2026, 10, 21, 12, 0);
 	const items: Ingredient[] = [

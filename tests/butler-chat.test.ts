@@ -28,6 +28,7 @@ function deferred<T>() {
 function createHarness(options: {
 	owner?: string;
 	timeoutMs?: number;
+	commitInlineEdits?: () => void;
 	request: (
 		prompt: string,
 		history: ButlerTurn[],
@@ -72,7 +73,8 @@ function createHarness(options: {
 			failedPrompt = value;
 		},
 		request: options.request,
-		timeoutMs: options.timeoutMs
+		timeoutMs: options.timeoutMs,
+		commitInlineEdits: options.commitInlineEdits
 	});
 
 	return {
@@ -421,4 +423,61 @@ test('null request result from AI setup detour rolls back unanswered turn, resto
 	assert.equal(harness.draft, 'Plan dinners for the week using my pantry.');
 	assert.equal(harness.messages.length, 2);
 	assert.equal(harness.messages[1].actions?.[0]?.status, 'pending');
+});
+
+test('createButlerChat commits inline edits before capturing kitchen snapshot on send', async () => {
+	let pendingInlineQuantity: number | null = 5;
+	let requestObservedQuantity = -1;
+	const harness = createHarness({
+		commitInlineEdits: () => {
+			if (pendingInlineQuantity !== null) {
+				harness.kitchen.pantry = [
+					{
+						id: 'olive-oil',
+						name: 'olive oil',
+						quantity: pendingInlineQuantity,
+						unit: 'tbsp',
+						category: 'Pantry'
+					}
+				];
+				pendingInlineQuantity = null;
+			}
+		},
+		request: async () => {
+			requestObservedQuantity = harness.kitchen.pantry[0]?.quantity ?? -1;
+			return {
+				reply: 'Updated your olive oil plan.',
+				commands: [
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'olive-oil',
+							name: 'olive oil',
+							quantity: 3,
+							unit: 'tbsp',
+							category: 'Pantry'
+						}
+					}
+				]
+			};
+		}
+	});
+	harness.kitchen.pantry = [
+		{
+			id: 'olive-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'tbsp',
+			category: 'Pantry'
+		}
+	];
+
+	harness.draft = 'Use two tablespoons of olive oil';
+	await harness.chat.send();
+
+	assert.equal(pendingInlineQuantity, null);
+	assert.equal(requestObservedQuantity, 5);
+	assert.equal(harness.kitchen.pantry[0]?.quantity, 5);
+	assert.equal(harness.messages.length, 2);
+	assert.equal(harness.messages[1].snapshot, JSON.stringify(harness.kitchen));
 });

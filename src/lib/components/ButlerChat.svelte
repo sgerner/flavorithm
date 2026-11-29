@@ -35,7 +35,8 @@
 		userName = '',
 		syncing = false,
 		pendingSync = false,
-		open = $bindable(false)
+		open = $bindable(false),
+		commitInlineEdits
 	}: {
 		kitchen: AppState;
 		owner: string;
@@ -43,6 +44,7 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
+		commitInlineEdits?: () => void;
 		request: (
 			prompt: string,
 			history: Turn[],
@@ -171,6 +173,7 @@
 			failedPrompt = value;
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		commitInlineEdits: () => commitInlineEdits?.(),
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
@@ -218,6 +221,7 @@
 		if (!launcher?.closest('[inert]')) launcher?.focus();
 	}
 	export async function reopen(fallbackPrompt = '') {
+		commitInlineEdits?.();
 		await tick();
 		if (fallbackPrompt && !draft.trim()) draft = fallbackPrompt;
 		open = true;
@@ -225,6 +229,7 @@
 		input?.focus();
 	}
 	async function toggle() {
+		if (!open) commitInlineEdits?.();
 		open = !open;
 		if (open) {
 			await tick();
@@ -248,6 +253,7 @@
 	}
 	async function applyAction(message: Message, action: Action) {
 		if (working || action.status !== 'pending' || !message.snapshot) return;
+		commitInlineEdits?.();
 		const token = chat.generation;
 		const activeOwner = owner;
 		applying = `${message.id}:${action.id}`;
@@ -255,6 +261,7 @@
 		await tick();
 		if (!chat.alive || token !== chat.generation || activeOwner !== owner) return;
 		try {
+			commitInlineEdits?.();
 			if (message.snapshot !== JSON.stringify(kitchen))
 				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
 			const snapshot = await apply(action.commands, message.snapshot);

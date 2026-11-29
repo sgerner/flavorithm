@@ -168,7 +168,7 @@
 				?.focus({ preventScroll: true });
 		}
 	}
-	async function requestCancel() {
+	export async function requestCancel() {
 		if (
 			!hasRecipeEditorChanges(
 				{ draft: initialDraft, tagsText: initialTagsText },

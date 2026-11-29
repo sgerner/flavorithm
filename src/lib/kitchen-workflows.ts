@@ -87,17 +87,27 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>,
+	currentQuantity?: number
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
-	const rawQuantity =
+	const parsed =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
-		(typeof draft.quantity === 'string' && draft.quantity.trim() === '')
-			? 0
+		(typeof draft.quantity === 'string' && !draft.quantity.trim())
+			? Number.NaN
 			: Number(draft.quantity);
-	const clampedQuantity = Number.isFinite(rawQuantity)
-		? Math.max(0, Math.min(rawQuantity, 1_000_000))
-		: 0;
+	const fallbackQuantity =
+		typeof currentQuantity === 'number' &&
+		Number.isFinite(currentQuantity) &&
+		currentQuantity >= 0 &&
+		currentQuantity <= 1_000_000
+			? Object.is(currentQuantity, -0)
+				? 0
+				: currentQuantity
+			: 0;
+	const clampedQuantity = Number.isFinite(parsed)
+		? Math.max(0, Math.min(parsed, 1_000_000))
+		: fallbackQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';

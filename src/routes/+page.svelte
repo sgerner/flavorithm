@@ -101,6 +101,7 @@
 		isSupportedScanPhotoType,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
+		shouldOpenPantryOnScanSuccess,
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
 	import {
@@ -518,6 +519,7 @@
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
+	let recipeEditor = $state<RecipeEditor>();
 	let recipeToDelete = $state<Recipe | null>(null);
 	let pantryInput = $state('');
 	let authMode = $state('register');
@@ -921,9 +923,9 @@
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
+			const normalized = normalizePantryDraft(draft, item.quantity);
 			const currentCategory = item.category.trim() || 'Pantry';
 			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 			const changed =
@@ -1659,7 +1661,7 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (voiceBusy || busy) return;
+		if (scanBusy || voiceBusy || busy) return;
 		if (validatePantryInput(pantryInput)) {
 			formSubmitted = true;
 			await tick();
@@ -1742,6 +1744,7 @@
 				) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
+					if (!pantryInput.trim()) pantryInput = boundedInput;
 					if (
 						editingShoppingId &&
 						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
@@ -2584,6 +2587,7 @@
 		signal?: AbortSignal,
 		recipeDrafts: Recipe[] = []
 	) {
+		commitInlineEdits();
 		if (!(await needAI())) {
 			if (recordAIContinuation({ kind: 'butler', prompt: message })) {
 				void butlerChat?.close();
@@ -2627,6 +2631,7 @@
 		return result as ButlerChatResult;
 	}
 	function applyButler(commands: unknown[], expectedSnapshot: string) {
+		commitInlineEdits();
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
@@ -2672,6 +2677,7 @@
 		return appliedSnapshot;
 	}
 	function openButlerControl(target: string) {
+		commitInlineEdits();
 		switch (target) {
 			case 'settings':
 				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
@@ -2748,6 +2754,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		commitInlineEdits();
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -2843,8 +2850,18 @@
 				.join('\n');
 			pantryInput = [pantryInput.trim(), recognized].filter(Boolean).join('\n').slice(0, 20000);
 			if (stagedScanFile === file) stagedScanFile = null;
-			modal = 'pantry';
-			notify('Review what we spotted before adding it.');
+			if (
+				shouldOpenPantryOnScanSuccess({
+					modal,
+					hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
+					hasUndoToast: Boolean(toastUndo)
+				})
+			) {
+				modal = 'pantry';
+			}
+			if (!toastUndo) {
+				notify('Review what we spotted before adding it.');
+			}
 		} catch (e) {
 			if (generation === scanGeneration) {
 				if (
@@ -2940,7 +2957,7 @@
 		clearVoiceSession();
 	}
 	async function retryVoiceTranscription() {
-		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		if (scanBusy || voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
 		const plan = planVoiceRetry({
 			modal,
 			voiceTarget,
@@ -2980,19 +2997,19 @@
 		});
 	}
 	function dictate() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('pantry');
 	}
 	function dictateRecipe() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('import');
 	}
 	function dictateShopping() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('shopping');
 	}
 	async function startDictation(target: VoiceTarget) {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		const plan = planVoiceStart({
 			target,
 			modal,
@@ -4371,8 +4388,12 @@
 		mobileNav = false;
 		if (modal) closeDialog();
 		else if (editingRecipe) {
-			editingRecipe = null;
-			editingRecipeMode = 'edit';
+			if (recipeEditor?.requestCancel) {
+				void recipeEditor.requestCancel();
+			} else {
+				editingRecipe = null;
+				editingRecipeMode = 'edit';
+			}
 		} else if (selected) {
 			selected = null;
 			selectedMealServings = undefined;
@@ -4423,6 +4444,7 @@
 					bind:this={voiceRetryButton}
 					class="primary"
 					type="button"
+					disabled={scanBusy}
 					onclick={() => {
 						void retryVoiceTranscription();
 					}}><RefreshCw size={16} /> Retry transcription</button
@@ -4444,6 +4466,7 @@
 			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 			request={askButler}
 			apply={applyButler}
+			{commitInlineEdits}
 			userName={user?.name ?? ''}
 			syncing={sendingSync}
 			{pendingSync}
@@ -4585,6 +4608,15 @@
 						}}><X size={13} /></button
 					>
 				</div>{/if}
+			{#if scanBusy && modal !== 'pantry'}<div
+					class="scan-status"
+					role="status"
+					aria-live="polite"
+					in:revealMotion
+				>
+					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
+					<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
 				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
 					<div>
@@ -4620,7 +4652,7 @@
 							class="secondary"
 							type="button"
 							aria-label="Dictate ingredients"
-							disabled={busy || voiceBusy}
+							disabled={scanBusy || busy || voiceBusy}
 							onclick={dictate}><Mic size={19} /></button
 						>
 					</div>{/if}
@@ -4645,7 +4677,7 @@
 									class="banner-icon"
 									type="button"
 									aria-label="Dictate ingredients"
-									disabled={busy || voiceBusy}
+									disabled={scanBusy || busy || voiceBusy}
 									onclick={dictate}><Mic size={20} /></button
 								>
 							</div>
@@ -4656,11 +4688,7 @@
 								alt="A colorful bowl of fresh vegetables and greens"
 							/><span class="visual-spark">✳</span>
 						</div>
-					</section>
-					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-						</div>{/if}{/if}
+					</section>{/if}
 				<section class="recipe-section">
 					<div class="section-heading">
 						<div>
@@ -4904,15 +4932,14 @@
 							disabled={scanBusy || busy || voiceBusy}
 							onclick={() => imageInput.click()}
 							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
-						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
-							><Mic size={17} /> Tell us what you have</button
+						><button
+							class="secondary"
+							type="button"
+							disabled={scanBusy || busy || voiceBusy}
+							onclick={dictate}><Mic size={17} /> Tell us what you have</button
 						>
 					</div>
 				</div>
-				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-						<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
 						<label class="search-box pantry-search">
@@ -5376,7 +5403,8 @@
 								type="button"
 								class="icon-button"
 								aria-label="Dictate shopping items"
-								aria-disabled={voiceBusy || undefined}
+								disabled={scanBusy}
+								aria-disabled={scanBusy || voiceBusy || undefined}
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button type="submit" class="text-button">Add</button>
 						</form>
@@ -5558,6 +5586,7 @@
 		}}
 	/>{/if}
 {#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
+			bind:this={recipeEditor}
 			recipe={editingRecipe}
 			mode={editingRecipeMode}
 			canUploadCover={Boolean(user) && online}
@@ -5601,6 +5630,7 @@
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
 						{voiceBusy}
+						{scanBusy}
 					/>{:else if modal === 'onboarding'}
 					<span class="dialog-spark">✷</span>
 					<h2>Recipe preferences</h2>
@@ -5728,8 +5758,11 @@
 								</div>
 							</div>{/if}
 						<div class="dialog-actions">
-							<button type="button" class="secondary" disabled={voiceBusy || busy} onclick={dictate}
-								><Mic size={17} /> Use voice</button
+							<button
+								type="button"
+								class="secondary"
+								disabled={scanBusy || voiceBusy || busy}
+								onclick={dictate}><Mic size={17} /> Use voice</button
 							><button
 								type="button"
 								class="secondary"
@@ -5737,7 +5770,7 @@
 								onclick={() => imageInput.click()}
 								disabled={scanBusy || busy || voiceBusy}
 								><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
-							><button type="submit" class="primary" disabled={voiceBusy || busy}
+							><button type="submit" class="primary" disabled={scanBusy || voiceBusy || busy}
 								>Add ingredients <ArrowRight size={17} /></button
 							>
 						</div>

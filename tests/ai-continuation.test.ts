@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
@@ -18,9 +19,11 @@ import {
 	isSupportedScanPhotoType,
 	resolvePostSetupAction,
 	shouldOpenPantryOnScanError,
+	shouldOpenPantryOnScanSuccess,
 	transitionButlerOwner,
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -405,7 +408,20 @@ function injectContinuationHook(svelteSource: string): string {
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(value: boolean) { butlerOpen = value; },
+		get scanBusy() { return scanBusy; },
+		set scanBusy(value: boolean) { scanBusy = value; },
+		get voiceBusy() { return voiceBusy; },
+		get voiceStarting() { return voiceStarting; },
+		get voiceTarget() { return voiceTarget; },
+		get voiceRetained() { return voiceRetained; },
+		set voiceRetained(value: boolean) { voiceRetained = value; },
+		setVoiceCapture(value: any) { voiceCapture = value; },
+		get toastUndo() { return toastUndo; },
+		get editingShoppingId() { return editingShoppingId; },
+		get editingShoppingDraft() { return editingShoppingDraft; },
+		set editingShoppingDraft(value: any) { editingShoppingDraft = value; },
 		setButlerChat(value: any) { butlerChat = value; },
+		setRecipeEditor(value: any) { recipeEditor = value; },
 		setImageInput(value: any) { imageInput = value; },
 		get runtimeAuthMode() { return runtimeAuthMode; },
 		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
@@ -426,6 +442,19 @@ function injectContinuationHook(svelteSource: string): string {
 		scanPantryPhoto,
 		cancelScan,
 		addIngredients,
+		savePantryEdit,
+		startPantryEdit,
+		navigate,
+		restockPantryItems,
+		applyButler,
+		openButlerControl,
+		commitInlineEdits,
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		startDictation,
+		retryVoiceTranscription,
+		startEditingShoppingItem,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -477,10 +506,25 @@ type PageContinuationApi = {
 	editingRecipe: Recipe | null;
 	editingRecipeMode: 'create' | 'edit';
 	butlerOpen: boolean;
+	scanBusy: boolean;
+	readonly voiceBusy: boolean;
+	readonly voiceStarting: boolean;
+	readonly voiceTarget: string;
+	voiceRetained: boolean;
+	setVoiceCapture: (value: unknown) => void;
+	readonly toastUndo: (() => void) | null;
+	readonly editingShoppingId: string;
+	editingShoppingDraft: {
+		id: string;
+		name: string;
+		quantity: number | null;
+		unit: string;
+	} | null;
 	setButlerChat: (value: {
 		close?: () => Promise<void>;
 		reopen?: (prompt?: string) => Promise<void>;
 	}) => void;
+	setRecipeEditor: (value: { requestCancel?: () => Promise<void> } | undefined) => void;
 	setImageInput: (value: { value: string; files?: File[]; click?: () => void }) => void;
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
@@ -506,6 +550,19 @@ type PageContinuationApi = {
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	navigate: (id: string) => void;
+	restockPantryItems: (selectedIds?: string[]) => void;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	openButlerControl: (target: string) => void;
+	commitInlineEdits: () => void;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	startDictation: (target: 'pantry' | 'import' | 'shopping') => Promise<void>;
+	retryVoiceTranscription: () => Promise<void>;
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -1335,6 +1392,997 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+const serverPageJs = ts.transpileModule(
+	compile(hookedPageSource, {
+		filename: 'src/routes/+page.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
+function compileSvelteServerComponent(
+	filename: string,
+	source: string,
+	extraMods: Record<string, unknown> = {}
+) {
+	const code = ts.transpileModule(compile(source, { filename, generate: 'server' }).js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		...extraMods
+	};
+	const exports: Record<string, any> = {};
+	const sandbox: Record<string, any> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if ((id.startsWith('#lib/components/') || id.startsWith('./')) && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected server component dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: makeMemoryStorage(),
+		window: { location: { assign: () => {}, reload: () => {} } },
+		navigator: { onLine: true }
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(code, sandbox);
+	return { exports, sandbox };
+}
+
+function renderContinuationPage(setup: (api: PageContinuationApi) => void): string {
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, any> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected page SSR dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: makeMemoryStorage(),
+		window: { location: { assign: () => {}, reload: () => {} } },
+		navigator: { onLine: true }
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPageContinuationInit = (api: PageContinuationApi) => {
+		setup(api);
+	};
+	runInNewContext(serverPageJs, sandbox);
+	return render(exports.default, {
+		props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+	}).body;
+}
+
+test('shouldOpenPantryOnScanSuccess gates pantry dialog opening against overlays, other modals, and undo toasts', () => {
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: '', hasOverlay: false, hasUndoToast: false }),
+		true
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: 'pantry', hasOverlay: false, hasUndoToast: false }),
+		true
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: 'import', hasOverlay: false, hasUndoToast: false }),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: 'settings', hasOverlay: false, hasUndoToast: false }),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: '', hasOverlay: true, hasUndoToast: false }),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: '', hasOverlay: false, hasUndoToast: true }),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({ modal: 'pantry', hasOverlay: false, hasUndoToast: true }),
+		false
+	);
+});
+
+test('shared .scan-status banner renders across all five views while modal !== pantry and scanBusy disables dictation and submit buttons', () => {
+	for (const view of ['discover', 'pantry', 'planner', 'shopping', 'saved'] as const) {
+		const html = renderContinuationPage((api) => {
+			api.page = view;
+			api.scanBusy = true;
+			api.modal = '';
+		});
+		const mainStart = html.indexOf('<div class="main-content"');
+		const mainEnd = html.indexOf('</main>', mainStart);
+		assert.notEqual(mainStart, -1, `expected .main-content on ${view}`);
+		const mainHtml = html.slice(mainStart, mainEnd);
+		const bannerMatches = mainHtml.match(/class="scan-status\b/g) ?? [];
+		assert.equal(
+			bannerMatches.length,
+			1,
+			`expected exactly one .scan-status banner in .main-content on ${view}`
+		);
+		assert.match(mainHtml, /Scanning photo for ingredients…/);
+		assert.match(mainHtml, />Cancel<\/button>/);
+
+		if (view === 'discover') {
+			const dictateButtons = [
+				...mainHtml.matchAll(/<button[^>]*aria-label="Dictate ingredients"[^>]*>/g)
+			];
+			assert.equal(dictateButtons.length, 2);
+			for (const [tag] of dictateButtons) {
+				assert.match(tag, /\bdisabled\b/);
+			}
+		}
+		if (view === 'pantry') {
+			assert.match(
+				mainHtml,
+				/<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Tell us what you have<\/button>/
+			);
+		}
+		if (view === 'shopping') {
+			const [shoppingMicTag] =
+				mainHtml.match(/<button[^>]*aria-label="Dictate shopping items"[^>]*>/) ?? [];
+			assert.ok(shoppingMicTag, 'expected shopping mic button');
+			assert.match(shoppingMicTag, /\bdisabled\b/);
+			assert.match(shoppingMicTag, /aria-disabled="true"/);
+		}
+	}
+
+	// When modal === 'pantry', .main-content omits .scan-status while the dialog renders one and disables Use voice + Add ingredients
+	const pantryModalHtml = renderContinuationPage((api) => {
+		api.page = 'discover';
+		api.scanBusy = true;
+		api.modal = 'pantry';
+	});
+	const mainStart = pantryModalHtml.indexOf('<div class="main-content"');
+	const mainEnd = pantryModalHtml.indexOf('</main>', mainStart);
+	const mainHtml = pantryModalHtml.slice(mainStart, mainEnd);
+	assert.equal(
+		(mainHtml.match(/class="scan-status\b/g) ?? []).length,
+		0,
+		'expected zero .scan-status banners in .main-content when modal === pantry'
+	);
+	const dialogHtml = pantryModalHtml.slice(mainEnd);
+	assert.equal((dialogHtml.match(/class="scan-status\b/g) ?? []).length, 1);
+	assert.match(dialogHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Use voice<\/button>/);
+	assert.match(
+		dialogHtml,
+		/<button[^>]*type="submit"[^>]*\bdisabled\b[^>]*>[\s\S]*?Add ingredients[\s\S]*?<\/button>/
+	);
+
+	// RecipeImport disables Use voice when scanBusy is true and enables it when false
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const importMod = compileSvelteServerComponent(
+		'src/lib/components/RecipeImport.svelte',
+		rawImport
+	);
+	const importScanBusyHtml = render(importMod.exports.default, {
+		props: {
+			session: importMod.exports.emptyImportSession(),
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			scanBusy: true
+		}
+	}).body;
+	assert.match(importScanBusyHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Use voice<\/button>/);
+
+	const importIdleHtml = render(importMod.exports.default, {
+		props: {
+			session: importMod.exports.emptyImportSession(),
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			scanBusy: false
+		}
+	}).body;
+	const [idleUseVoice] = importIdleHtml.match(/<button[^>]*>[\s\S]*?Use voice<\/button>/) ?? [];
+	assert.ok(idleUseVoice);
+	assert.doesNotMatch(idleUseVoice, /\bdisabled\b/);
+});
+
+test('scanBusy blocks addIngredients and dictation entry points, and Undo restores pantryInput only when no newer text exists', async () => {
+	const harness = createReactivePage();
+	try {
+		const { api } = harness;
+		api.kitchen.pantry = [];
+		api.kitchen.shopping = [];
+		api.pantryInput = '3 roma tomatoes, 200 g feta';
+		api.modal = 'pantry';
+		api.scanBusy = true;
+
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.pantryInput, '3 roma tomatoes, 200 g feta');
+		assert.equal(api.modal, 'pantry');
+
+		api.modal = '';
+		api.dictate();
+		api.dictateRecipe();
+		api.dictateShopping();
+		await api.startDictation('pantry');
+		assert.equal(api.voiceStarting, false);
+		assert.equal(api.voiceTarget, '');
+		assert.equal(api.modal, '');
+
+		// Retained voice retry is also blocked while scanBusy is true
+		let retried = false;
+		api.voiceRetained = true;
+		api.setVoiceCapture({
+			hasRetainedAudio: true,
+			retry: async () => {
+				retried = true;
+			}
+		});
+		await api.retryVoiceTranscription();
+		assert.equal(retried, false);
+		api.voiceRetained = false;
+		api.setVoiceCapture(undefined);
+
+		// Once scan finishes, manual addIngredients succeeds and Undo restores pantry, shopping, and pantryInput
+		api.scanBusy = false;
+		api.modal = 'pantry';
+		api.kitchen.shopping = [
+			{
+				id: 'shop-tomato',
+				name: 'roma tomatoes',
+				quantity: 2,
+				unit: 'each',
+				category: 'Produce',
+				checked: true
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 2);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.modal, '');
+		assert.ok(api.toastUndo, 'expected Undo callback after addIngredients');
+
+		api.toastUndo();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.pantryInput, '3 roma tomatoes, 200 g feta');
+
+		// If newer text was entered before Undo, Undo restores pantry and shopping without overwriting newer text
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 2);
+		assert.equal(api.pantryInput, '');
+		api.pantryInput = '1 bunch cilantro';
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.pantryInput, '1 bunch cilantro');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('scanPantryPhoto stages recognized ingredients without opening pantry dialog over RecipeEditor, RecipeDetail, ButlerChat, other modals, or active toastUndo', async () => {
+	let detectedName = 'avocado';
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				return Response.json({
+					ingredients: [{ name: detectedName, quantity: 2, unit: 'each', category: 'Produce' }]
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		const recipe = makeRecipe('squash-soup', 'Squash Soup');
+		api.kitchen.recipes = [recipe];
+
+		const makePhoto = (name: string) => new File(['photo'], name, { type: 'image/jpeg' });
+
+		// 1. RecipeEditor active -> stages pantryInput, keeps modal closed
+		api.pantryInput = '';
+		api.editingRecipe = recipe;
+		detectedName = 'butternut squash';
+		await api.scanPantryPhoto(makePhoto('editor.jpg'));
+		assert.equal(api.modal, '');
+		assert.equal(api.stagedScanFile, null);
+		assert.match(api.pantryInput, /2 each butternut squash \[Produce\]/);
+		api.editingRecipe = null;
+
+		// 2. RecipeDetail active -> stages pantryInput, keeps modal closed
+		api.pantryInput = '';
+		api.selected = recipe;
+		detectedName = 'fresh sage';
+		await api.scanPantryPhoto(makePhoto('detail.jpg'));
+		assert.equal(api.modal, '');
+		assert.match(api.pantryInput, /2 each fresh sage \[Produce\]/);
+		api.selected = null;
+
+		// 3. ButlerChat active -> stages pantryInput, keeps modal closed
+		api.pantryInput = '';
+		api.butlerOpen = true;
+		detectedName = 'shallots';
+		await api.scanPantryPhoto(makePhoto('butler.jpg'));
+		assert.equal(api.modal, '');
+		assert.match(api.pantryInput, /2 each shallots \[Produce\]/);
+		api.butlerOpen = false;
+
+		// 4. Another modal active -> stages pantryInput, keeps active modal untouched
+		api.pantryInput = '';
+		api.modal = 'settings';
+		detectedName = 'lemons';
+		await api.scanPantryPhoto(makePhoto('settings.jpg'));
+		assert.equal(api.modal, 'settings');
+		assert.match(api.pantryInput, /2 each lemons \[Produce\]/);
+		api.modal = '';
+
+		// 5. Active toastUndo -> stages pantryInput, keeps modal closed, and preserves toastUndo + undo toast message
+		api.kitchen.pantry = [];
+		api.pantryInput = '4 garlic cloves';
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.modal, '');
+		const undoBeforeScan = api.toastUndo;
+		const toastBeforeScan = api.toastMessage;
+		assert.ok(undoBeforeScan);
+		detectedName = 'flat-leaf parsley';
+		await api.scanPantryPhoto(makePhoto('undo.jpg'));
+		assert.equal(api.modal, '');
+		assert.match(api.pantryInput, /2 each flat-leaf parsley \[Produce\]/);
+		assert.equal(api.toastUndo, undoBeforeScan);
+		assert.equal(api.toastMessage, toastBeforeScan);
+		api.toastUndo?.();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.match(api.pantryInput, /flat-leaf parsley/);
+
+		// 6. No overlay, modal, or undo toast -> opens modal = 'pantry'
+		api.pantryInput = '';
+		detectedName = 'cherry tomatoes';
+		await api.scanPantryPhoto(makePhoto('idle.jpg'));
+		assert.equal(api.modal, 'pantry');
+		assert.match(api.pantryInput, /2 each cherry tomatoes \[Produce\]/);
+		assert.equal(api.toastMessage, 'Review what we spotted before adding it.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('handleWindowKeydown Escape invokes RecipeEditor.requestCancel so unsaved drafts open the discard prompt', async () => {
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const scriptEndIndex =
+		rawEditor.indexOf('</script>', rawEditor.indexOf('<script lang="ts">')) + '</script>'.length;
+	const editorScriptOnly = rawEditor.slice(0, scriptEndIndex).replace(
+		'</script>',
+		`
+	(globalThis as any).__onRecipeEditorClientInit?.({
+		get draft() { return draft; },
+		get confirmingDiscard() { return confirmingDiscard; },
+		requestCancel
+	});
+</script>`
+	);
+	const editorClientJs = ts.transpileModule(
+		compile(editorScriptOnly, {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const harness = createReactivePage();
+	let disposeEditor: (() => void) | undefined;
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('herb-gnocchi', 'Herb Gnocchi');
+		api.editingRecipe = recipe;
+		api.editingRecipeMode = 'edit';
+
+		const mountEditor = () => {
+			disposeEditor?.();
+			const exports: { default?: any } = {};
+			let internal!: {
+				draft: Recipe;
+				confirmingDiscard: boolean;
+				requestCancel: () => Promise<void>;
+			};
+			const sandbox: Record<string, any> = {
+				exports,
+				require: (id: string) => {
+					if (id === 'svelte') return svelte;
+					if (id === 'svelte/internal/client') return svelteClient;
+					if (id === 'svelte/internal/disclose-version') return {};
+					if (id === '@lucide/svelte') return iconProxy;
+					if (id === '#lib/cover-upload.ts') return coverUploadMod;
+					if (id === '#lib/focus.ts') return { focusTrap: () => ({}) };
+					if (id === '#lib/form-validation.ts') return formValidationMod;
+					if (id === '#lib/motion.ts')
+						return {
+							backdropMotion: () => ({}),
+							dialogMotion: () => ({}),
+							revealMotion: () => ({})
+						};
+					if (id === '#lib/recipe-collection.ts') return recipeCollectionMod;
+					if (id === '#lib/recipe-cover.ts') return coverMod;
+					if (id === '#lib/recipe-draft.ts') return recipeDraftMod;
+					if (id === './FormField.svelte') return { default: noopComponent };
+					throw new Error(`Unexpected RecipeEditor client dependency ${id}`);
+				},
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				Error,
+				Promise,
+				crypto,
+				console
+			};
+			sandbox.globalThis = sandbox;
+			sandbox.__onRecipeEditorClientInit = (value: typeof internal) => {
+				internal = value;
+			};
+			runInNewContext(editorClientJs, sandbox);
+			let exportedInstance: { requestCancel: () => Promise<void> } | undefined;
+			disposeEditor = svelteClient.effect_root(() => {
+				exportedInstance = exports.default(null, {
+					recipe,
+					mode: 'edit',
+					canUploadCover: false,
+					cancel: () => {
+						api.editingRecipe = null;
+						api.editingRecipeMode = 'edit';
+					},
+					save: () => {}
+				});
+			});
+			assert.equal(typeof exportedInstance?.requestCancel, 'function');
+			api.setRecipeEditor(exportedInstance);
+			return internal;
+		};
+
+		// 1. Clean RecipeEditor closes immediately on Escape
+		const cleanEditor = mountEditor();
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(cleanEditor.confirmingDiscard, false);
+		assert.equal(api.editingRecipe, null);
+
+		// 2. Dirty RecipeEditor keeps editingRecipe open and opens discard prompt on Escape
+		api.editingRecipe = recipe;
+		api.editingRecipeMode = 'create';
+		const dirtyEditor = mountEditor();
+		dirtyEditor.draft.title = 'Brown Butter Herb Gnocchi';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(dirtyEditor.confirmingDiscard, true);
+		assert.equal(api.editingRecipe?.id, 'herb-gnocchi');
+		assert.equal(api.editingRecipeMode, 'create');
+	} finally {
+		disposeEditor?.();
+		harness.dispose();
+	}
+});
+
+test('editing pantryDraft commits before ButlerChat, askButler, applyButler, openButlerControl, and generate while preserving undo', async () => {
+	const rawButler = readFileSync('src/lib/components/ButlerChat.svelte', 'utf8');
+	const butlerScriptEnd =
+		rawButler.indexOf('</script>', rawButler.indexOf('<script lang="ts">')) + '</script>'.length;
+	const butlerScriptOnly = rawButler.slice(0, butlerScriptEnd).replace(
+		'</script>',
+		`
+	(globalThis as any).__onButlerChatClientInit?.({
+		get messages() { return messages; },
+		send,
+		applyAction,
+		toggle
+	});
+</script>`
+	);
+	const butlerClientJs = ts.transpileModule(
+		compile(butlerScriptOnly, {
+			filename: 'src/lib/components/ButlerChat.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const aiCalls: Array<{ action: string; body: Record<string, any> }> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				aiCalls.push({ action: body.action, body });
+				if (body.action === 'chat') {
+					return Response.json({
+						reply: 'Using olive oil and opening your meal plan.',
+						commands: [
+							{
+								type: 'pantry.upsert',
+								item: {
+									id: 'p-oil',
+									name: 'olive oil',
+									quantity: 2,
+									unit: 'tbsp',
+									category: 'Pantry',
+									expires: '2026-12-15'
+								}
+							},
+							{ type: 'navigate', page: 'planner' }
+						]
+					});
+				}
+				if (body.action === 'generate') {
+					return Response.json({ recipes: [makeRecipe('gen-pasta', 'Lemon Olive Pasta')] });
+				}
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	let disposeButler: (() => void) | undefined;
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		api.page = 'pantry';
+		api.kitchen.pantry = [
+			{
+				id: 'p-oil',
+				name: 'olive oil',
+				quantity: 1,
+				unit: 'tbsp',
+				category: 'Pantry'
+			}
+		];
+
+		// Mount ButlerChat.svelte bound to api.kitchen, api.askButler, api.applyButler, and api.commitInlineEdits
+		const butlerExports: { default?: any } = {};
+		let butlerInternal!: {
+			messages: Array<{ id: number; role: string; snapshot?: string; actions?: any[] }>;
+			send: (prompt?: string) => Promise<void>;
+			applyAction: (message: any, action: any) => Promise<void>;
+			toggle: () => Promise<void>;
+		};
+		const butlerSandbox: Record<string, any> = {
+			exports: butlerExports,
+			require: (id: string) => {
+				if (id === 'svelte') return { ...svelte, onDestroy: () => {} };
+				if (id === 'svelte/internal/client') return svelteClient;
+				if (id === 'svelte/internal/disclose-version') return {};
+				if (id === '@lucide/svelte') return iconProxy;
+				if (id === './BasilAvatar.svelte' || id === './ChatMarkdown.svelte')
+					return { default: noopComponent };
+				if (id === '#lib/ai-continuation.ts') return aiContinuationMod;
+				if (id === '#lib/butler-actions.ts') return butlerActionsMod;
+				if (id === '#lib/butler-chat.ts') return butlerChatMod;
+				if (id === '#lib/focus.ts') return { focusTrap: () => ({}) };
+				throw new Error(`Unexpected ButlerChat client dependency ${id}`);
+			},
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			Error,
+			AbortController,
+			Promise,
+			setTimeout,
+			clearTimeout,
+			localStorage: makeMemoryStorage(),
+			window: { matchMedia: () => ({ matches: true }) },
+			console
+		};
+		butlerSandbox.globalThis = butlerSandbox;
+		butlerSandbox.__onButlerChatClientInit = (value: typeof butlerInternal) => {
+			butlerInternal = value;
+		};
+		runInNewContext(butlerClientJs, butlerSandbox);
+		disposeButler = svelteClient.effect_root(() => {
+			const props = {
+				get kitchen() {
+					return api.kitchen;
+				},
+				get owner() {
+					return `${api.user?.id ?? 'guest'}:${api.user?.householdId ?? ''}`;
+				},
+				request: api.askButler,
+				apply: api.applyButler,
+				commitInlineEdits: api.commitInlineEdits
+			};
+			butlerExports.default(null, props);
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// 1. ButlerChat.send + applyAction commits pantryDraft before snapshot and preserves Basil Undo
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.pantryDraft = {
+			id: 'p-oil',
+			quantity: 6,
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '2026-12-15'
+		};
+		await butlerInternal.send('Use 4 tbsp of olive oil and open my meal plan');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].quantity, 6);
+		assert.equal(api.kitchen.pantry[0].expires, '2026-12-15');
+		const sentContext = JSON.parse(aiCalls.at(-1)!.body.context);
+		assert.equal(sentContext.pantry[0].quantity, 6);
+
+		const assistantMsg = butlerInternal.messages.find((m) => m.role === 'assistant');
+		assert.equal(assistantMsg?.actions?.length, 2);
+		await butlerInternal.applyAction(assistantMsg, assistantMsg!.actions[0]);
+		assert.equal(assistantMsg!.actions[0].status, 'applied');
+		assert.equal(api.kitchen.pantry[0].quantity, 2);
+		assert.ok(api.toastUndo, 'expected Basil undo callback');
+		api.toastUndo();
+		assert.equal(api.kitchen.pantry[0].quantity, 6);
+		assert.equal(api.kitchen.pantry[0].expires, '2026-12-15');
+
+		// Combined applyButler with pantry.upsert + navigate effect also preserves Basil's pantry update and Undo
+		const combinedSnapshot = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'p-oil',
+						name: 'olive oil',
+						quantity: 3,
+						unit: 'tbsp',
+						category: 'Pantry',
+						expires: '2026-12-15'
+					}
+				},
+				{ type: 'navigate', page: 'planner' }
+			],
+			combinedSnapshot
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(
+			api.kitchen.pantry[0].quantity,
+			3,
+			'navigate inside applyButler must not overwrite Basil pantry update'
+		);
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		assert.equal(api.kitchen.pantry[0].quantity, 6);
+		assert.equal(api.kitchen.pantry[0].expires, '2026-12-15');
+
+		// 2. Intervening pantryDraft edit after snapshot is committed first so conservative snapshot check rejects stale applyButler
+		const snapshotAtSix = JSON.stringify(api.kitchen);
+		api.pantryDraft = {
+			id: 'p-oil',
+			quantity: 9,
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '2026-12-15'
+		};
+		assert.throws(
+			() =>
+				api.applyButler(
+					[
+						{
+							type: 'pantry.upsert',
+							item: {
+								id: 'p-oil',
+								name: 'olive oil',
+								quantity: 1,
+								unit: 'tbsp',
+								category: 'Pantry'
+							}
+						}
+					],
+					snapshotAtSix
+				),
+			/Your kitchen changed since this proposal/
+		);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].quantity, 9);
+
+		// 3. Direct askButler commits pantryDraft first
+		api.pantryDraft = {
+			id: 'p-oil',
+			quantity: 11,
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '2026-12-20'
+		};
+		await api.askButler('What can I cook?', []);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(JSON.parse(aiCalls.at(-1)!.body.context).pantry[0].quantity, 11);
+
+		// 4. openButlerControl commits pantryDraft first
+		api.pantryDraft = {
+			id: 'p-oil',
+			quantity: 12,
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '2026-12-20'
+		};
+		api.openButlerControl('generate');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].quantity, 12);
+		assert.equal(api.modal, 'generate');
+
+		// 5. generate commits both pantryDraft and inline shopping edits before sending inventory to AI
+		api.kitchen.shopping = [
+			{
+				id: 's-lemon',
+				name: 'lemons',
+				quantity: 2,
+				unit: 'each',
+				category: 'Produce',
+				checked: false
+			}
+		];
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		api.editingShoppingDraft = {
+			id: 's-lemon',
+			name: 'meyer lemons',
+			quantity: 5,
+			unit: 'each'
+		};
+		api.pantryDraft = {
+			id: 'p-oil',
+			quantity: 14,
+			unit: 'tbsp',
+			category: 'Pantry',
+			expires: '2026-12-22'
+		};
+		await api.generate();
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.kitchen.pantry[0].quantity, 14);
+		assert.equal(api.kitchen.shopping[0].name, 'meyer lemons');
+		assert.equal(api.kitchen.shopping[0].quantity, 5);
+		assert.equal(aiCalls.at(-1)!.action, 'generate');
+		assert.equal(aiCalls.at(-1)!.body.pantry[0].quantity, 14);
+	} finally {
+		disposeButler?.();
+		harness.dispose();
+	}
+});
+
+test('clearing pantryDraft.quantity keeps stocked item.quantity across savePantryEdit, navigate, Clear depleted items, and restockPantryItems while zero marks depleted', async () => {
+	const harness = createReactivePage();
+	try {
+		const { api } = harness;
+		api.page = 'pantry';
+		api.kitchen.shopping = [];
+		api.kitchen.pantry = [
+			{
+				id: 'rice',
+				name: 'jasmine rice',
+				quantity: 4,
+				unit: 'cups',
+				category: 'Grains'
+			},
+			{
+				id: 'milk',
+				name: 'whole milk',
+				quantity: 0,
+				unit: 'qt',
+				category: 'Dairy & eggs'
+			}
+		];
+
+		// 1. savePantryEdit with blank quantity keeps 4
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.ok(api.pantryDraft);
+		api.pantryDraft = { ...api.pantryDraft, quantity: null };
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry[0].quantity, 4);
+
+		// 2. navigate with blank string quantity keeps 4
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.ok(api.pantryDraft);
+		api.pantryDraft = { ...api.pantryDraft, quantity: '   ' };
+		api.navigate('planner');
+		assert.equal(api.page, 'planner');
+		assert.equal(Boolean(api.pantryDraft), false);
+		assert.equal(api.kitchen.pantry[0].quantity, 4);
+
+		// 3. Clear depleted items commits blank quantity as 4 and removes only actual zero-stock milk
+		api.navigate('pantry');
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.ok(api.pantryDraft);
+		api.pantryDraft = { ...api.pantryDraft, quantity: '' };
+		api.commitInlineEdits();
+		api.kitchen.pantry = api.kitchen.pantry.filter(
+			(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
+		);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
+			[{ id: 'rice', quantity: 4 }]
+		);
+
+		// 4. restockPantryItems commits blank quantity on stocked rice as 4 and restocks only depleted broth
+		api.kitchen.pantry.push({
+			id: 'broth',
+			name: 'vegetable broth',
+			quantity: 0,
+			unit: 'cups',
+			category: 'Pantry'
+		});
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.ok(api.pantryDraft);
+		api.pantryDraft = { ...api.pantryDraft, quantity: null };
+		api.restockPantryItems();
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'rice')?.quantity, 4);
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => item.name),
+			['vegetable broth']
+		);
+
+		// 5. Entering 0 marks stock depleted and makes it eligible for restockPantryItems
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.ok(api.pantryDraft);
+		api.pantryDraft = { ...api.pantryDraft, quantity: 0 };
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'rice')?.quantity, 0);
+		api.restockPantryItems(['rice']);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'jasmine rice'),
+			true
+		);
 	} finally {
 		harness.dispose();
 	}
