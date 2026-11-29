@@ -638,6 +638,50 @@ export function retireCheckedShoppingItems(
 	});
 }
 
+function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
+	return !item.sample && !item.expires?.trim();
+}
+
+/**
+ * Gate incoming pantry items against the 1,000-lot ceiling while normalizing name,
+ * unit (with optional fallback), and quantity bounds. Mergeable unexpired non-sample
+ * buckets pass even at full capacity; new buckets reserve remaining capacity slots.
+ */
+export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity' | 'unit'>>(
+	pantry: readonly Ingredient[],
+	items: readonly T[],
+	options?: { fallbackUnit?: string }
+): { accepted: T[]; skippedCapacity: number } {
+	const existingKeys = new Set(
+		pantry.filter(isMergeablePantryLot).map((item) => bucketKey(item.name, item.unit))
+	);
+	const fallbackUnit = options?.fallbackUnit?.trim().slice(0, 40) ?? '';
+	let lotCount = pantry.length;
+	let skippedCapacity = 0;
+	const accepted: T[] = [];
+	for (const item of items) {
+		const name = item.name.trim().slice(0, 200);
+		const unit = item.unit.trim().slice(0, 40) || fallbackUnit;
+		if (!name || !unit || !Number.isFinite(item.quantity) || !(item.quantity > 0)) continue;
+		const key = bucketKey(name, unit);
+		if (!existingKeys.has(key)) {
+			if (lotCount >= 1_000) {
+				skippedCapacity += 1;
+				continue;
+			}
+			existingKeys.add(key);
+			lotCount += 1;
+		}
+		accepted.push({
+			...item,
+			name,
+			unit,
+			quantity: Math.min(1_000_000, item.quantity)
+		});
+	}
+	return { accepted, skippedCapacity };
+}
+
 /** Move checked purchases into pantry stock, merging aliases and compatible units safely. */
 export function transferPurchasedItemsToPantry(
 	pantry: Ingredient[],
@@ -658,9 +702,8 @@ export function transferPurchasedItemsToPantry(
 			!item.unit.trim()
 		)
 			continue;
-		const normalizedName = normalizeName(item.name);
 		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const key = bucketKey(item.name, item.unit);
 		const bucket = buckets.get(key) ?? {
 			name: item.name.trim().slice(0, 200),
 			unit,
@@ -676,13 +719,8 @@ export function transferPurchasedItemsToPantry(
 
 	const usedIds = new Set(result.map((item) => item.id));
 	for (const [key, bucket] of buckets) {
-		const [normalizedName] = key.split('\u0000');
 		const destination = result.find(
-			(item) =>
-				!item.sample &&
-				normalizeName(item.name) === normalizedName &&
-				unitInfo(item.unit).dimension === bucket.unit.dimension &&
-				!item.expires?.trim()
+			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
 		);
 		if (destination) {
 			const baseline = Number.isFinite(destination.quantity)
@@ -740,32 +778,8 @@ export function movePurchasesToPantry(
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const checked = state.shopping.filter((item) => item.checked);
-	const existingKeys = new Set(
-		state.pantry
-			.filter((item) => !item.sample && !item.expires?.trim())
-			.map((item) => bucketKey(item.name, item.unit))
-	);
-	let lotCount = state.pantry.length;
-	const accepted: ShoppingItem[] = [];
-	const acceptedIds = new Set<string>();
-	for (const item of checked) {
-		const name = item.name.trim().slice(0, 200);
-		const unit = item.unit.trim().slice(0, 40);
-		if (!name || !unit || !Number.isFinite(item.quantity) || !(item.quantity > 0)) continue;
-		const key = bucketKey(name, unit);
-		if (!existingKeys.has(key)) {
-			if (lotCount >= 1_000) continue;
-			existingKeys.add(key);
-			lotCount += 1;
-		}
-		accepted.push({
-			...item,
-			name,
-			unit,
-			quantity: Math.min(1_000_000, item.quantity)
-		});
-		acceptedIds.add(item.id);
-	}
+	const { accepted } = gatePantryIntake(state.pantry, checked);
+	const acceptedIds = new Set(accepted.map((item) => item.id));
 	const weeks = activeWeeklyScopes(state.shopping);
 	const pantry = transferPurchasedItemsToPantry(state.pantry, accepted, createId);
 	const shopping = state.shopping.filter((item) => !acceptedIds.has(item.id));

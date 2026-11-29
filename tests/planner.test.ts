@@ -107,8 +107,17 @@ function injectPlannerHook(svelteSource: string): string {
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
+		get pantryInput() { return pantryInput; },
+		set pantryInput(value: string) { pantryInput = value; },
+		get stagedScanFile() { return stagedScanFile; },
+		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		addIngredients,
+		movePurchasedToPantry,
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get toastUndo() { return toastUndo; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -199,8 +208,14 @@ type PlannerHarnessApi = {
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
+	pantryInput: string;
+	stagedScanFile: File | null;
+	modal: string;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	movePurchasedToPantry: () => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	readonly toastUndo: (() => void) | null;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -1221,6 +1236,151 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot capacity toasts and restore undo snapshots', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const readToastUndo = () => api.toastUndo;
+		const makeFullPantry = (): AppState['pantry'] => [
+			...Array.from({ length: 998 }, (_, index) => ({
+				id: `lot-${index}`,
+				name: `staple-${index}`,
+				quantity: 1,
+				unit: 'each',
+				category: 'Pantry'
+			})),
+			{
+				id: 'lot-sample',
+				name: 'olive oil',
+				quantity: 1,
+				unit: 'cup',
+				category: 'Pantry',
+				sample: true
+			},
+			{
+				id: 'lot-expiring',
+				name: 'milk',
+				quantity: 1,
+				unit: 'cup',
+				category: 'Dairy',
+				expires: '2026-12-05'
+			}
+		];
+
+		// 1. addIngredients full overflow: shows capacity toast without mutating kitchen, pantryInput, stagedScanFile, or modal.
+		const stagedFile = { name: 'receipt.jpg' } as File;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: makeFullPantry(),
+			shopping: [{ id: 's-oil', name: 'olive oil', quantity: 1, unit: 'tbsp', checked: true }]
+		};
+		api.modal = 'pantry';
+		api.stagedScanFile = stagedFile;
+		api.pantryInput = '1 tbsp extra virgin olive oil, 1 cup milk, 2 avocados';
+		await api.addIngredients();
+
+		assert.equal(api.toast, 'Your pantry can hold up to 1,000 ingredients.');
+		assert.equal(readToastUndo(), null);
+		assert.equal(api.kitchen.pantry.length, 1_000);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-sample')?.quantity, 1);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-expiring')?.quantity, 1);
+		assert.equal(api.pantryInput, '1 tbsp extra virgin olive oil, 1 cup milk, 2 avocados');
+		assert.equal(api.stagedScanFile?.name, 'receipt.jpg');
+		assert.equal(api.modal, 'pantry');
+
+		// 2. addIngredients partial acceptance at 1,000 lots: merges unexpired non-sample lot, slices 100-char category,
+		// retires matching checked shopping row, clears modal/input/stagedScanFile, and Undo restores both pantry & shopping.
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: makeFullPantry().slice(0, 999),
+			shopping: [
+				{ id: 'checked-avocado', name: 'avocado', quantity: 2, unit: 'each', checked: true }
+			]
+		};
+		const longBracketCategory = 'Produce'.padEnd(60, 'x');
+		api.pantryInput = `2 avocados [${longBracketCategory}], 3 staple-0, 1 tbsp olive oil`;
+		await api.addIngredients();
+
+		assert.equal(api.toast, '2 ingredients added to your pantry (1,000-ingredient limit reached).');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.pantry.length, 1_000);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 4);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.name === 'avocados')?.category,
+			longBracketCategory
+		);
+		assert.equal(api.kitchen.shopping.length, 0);
+		const undoAdd = readToastUndo();
+		assert.ok(undoAdd);
+
+		undoAdd();
+		assert.equal(api.kitchen.pantry.length, 999);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0].id, 'checked-avocado');
+
+		// 3. movePurchasedToPantry full overflow vs zero-quantity early returns, then partial move + Undo snapshot restoration.
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: makeFullPantry(),
+			shopping: [
+				{
+					id: 'buy-sample-oil',
+					name: 'extra virgin olive oil',
+					quantity: 2,
+					unit: 'tbsp',
+					checked: true
+				},
+				{ id: 'buy-expiring-milk', name: 'milk', quantity: 1, unit: 'cup', checked: true }
+			]
+		};
+		api.movePurchasedToPantry();
+		assert.equal(api.toast, 'Your pantry can hold up to 1,000 ingredients.');
+		assert.equal(readToastUndo(), null);
+		assert.equal(api.kitchen.shopping.length, 2);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [],
+			shopping: [{ id: 'buy-zero', name: 'garlic', quantity: 0, unit: 'clove', checked: true }]
+		};
+		api.movePurchasedToPantry();
+		assert.equal(api.toast, 'Enter a quantity above zero before moving purchased items.');
+		assert.equal(readToastUndo(), null);
+		assert.equal(api.kitchen.shopping.length, 1);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: makeFullPantry(),
+			shopping: [
+				{ id: 'buy-staple', name: 'staple-0', quantity: 5, unit: 'pieces', checked: true },
+				{ id: 'buy-overflow', name: 'fresh basil', quantity: 1, unit: 'bunch', checked: true },
+				{ id: 'keep-unchecked', name: 'lemon', quantity: 2, unit: 'each', checked: false }
+			]
+		};
+		api.movePurchasedToPantry();
+		assert.equal(api.toast, '1 purchased item moved to your pantry.');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 6);
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => item.id),
+			['buy-overflow', 'keep-unchecked']
+		);
+		const undoMove = readToastUndo();
+		assert.ok(undoMove);
+
+		undoMove();
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1);
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => item.id),
+			['buy-staple', 'buy-overflow', 'keep-unchecked']
+		);
 	} finally {
 		harness.dispose();
 	}
