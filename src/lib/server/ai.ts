@@ -96,34 +96,65 @@ const RecipeInputSchema = z.object({
 	saved: z.boolean().optional()
 });
 
-const AIRequestSchema = z
-	.object({
-		action: z.enum(['generate', 'vision', 'nutrition', 'search', 'import', 'capture', 'chat']),
-		provider: z
-			.string()
-			.regex(/^[a-z0-9-]{1,100}$/)
-			.optional(),
-		model: z.string().trim().max(200).optional(),
-		reasoning: z
-			.object({
-				effort: z
-					.string()
-					.regex(/^[a-z_]{1,24}$/)
-					.optional(),
-				enabled: z.boolean().optional(),
-				budgetTokens: z.number().int().min(0).max(32_768).optional()
-			})
-			.optional(),
-		apiKey: z.string().max(1_000).optional(),
-		connectionId: z.string().max(100).optional(),
-		usePersonalAI: z.boolean().optional(),
+const ProviderFields = {
+	provider: z
+		.string()
+		.regex(/^[a-z0-9-]{1,100}$/)
+		.optional(),
+	model: z.string().trim().max(200).optional(),
+	reasoning: z
+		.object({
+			effort: z
+				.string()
+				.regex(/^[a-z_]{1,24}$/)
+				.optional(),
+			enabled: z.boolean().optional(),
+			budgetTokens: z.number().int().min(0).max(32_768).optional()
+		})
+		.optional(),
+	apiKey: z.string().max(1_000).optional(),
+	connectionId: z.string().max(100).optional(),
+	usePersonalAI: z.boolean().optional()
+};
+
+const AIRequestSchema = z.discriminatedUnion('action', [
+	z.object({
+		action: z.literal('generate'),
+		...ProviderFields,
 		pantry: z.array(IngredientInputSchema).max(300).optional().default([]),
 		preferences: PreferencesInputSchema.optional(),
 		recipes: z.array(RecipeInputSchema).max(250).optional().default([]),
+		prompt: z.string().trim().max(2_000).optional()
+	}),
+	z.object({
+		action: z.literal('vision'),
+		...ProviderFields,
+		image: z.string().max(MAX_IMAGE_DATA_LENGTH).optional()
+	}),
+	z.object({
+		action: z.literal('nutrition'),
+		...ProviderFields,
+		recipe: RecipeInputSchema.optional()
+	}),
+	z.object({
+		action: z.literal('search'),
+		prompt: z.string().trim().max(2_000).optional()
+	}),
+	z.object({
+		action: z.literal('import'),
+		...ProviderFields,
+		url: z.string().trim().max(2_048).optional()
+	}),
+	z.object({
+		action: z.literal('capture'),
+		...ProviderFields,
 		prompt: z.string().trim().max(20_000).optional(),
 		image: z.string().max(MAX_IMAGE_DATA_LENGTH).optional(),
-		recipe: RecipeInputSchema.optional(),
-		url: z.string().trim().max(2_048).optional(),
+		url: z.string().trim().max(2_048).optional()
+	}),
+	z.object({
+		action: z.literal('chat'),
+		...ProviderFields,
 		messages: z
 			.array(
 				z.object({
@@ -136,11 +167,7 @@ const AIRequestSchema = z
 			.optional(),
 		context: z.string().max(300_000).optional()
 	})
-	.superRefine((request, context) => {
-		if (request.action !== 'capture' && request.prompt && request.prompt.length > 2_000) {
-			context.addIssue({ code: 'custom', path: ['prompt'], message: 'Prompt is too long.' });
-		}
-	});
+]);
 
 const NutritionSchema = z.object({
 	calories: z.number().nonnegative().max(1_000_000),
@@ -1465,7 +1492,7 @@ type ImportedRecipeData = {
 const skippedStructuredNutrition = new WeakSet<ImportedRecipeData>();
 
 async function captureRecipe(
-	request: AIRequest,
+	request: Extract<AIRequest, { action: 'capture' }>,
 	provider: AIProvider,
 	model: string,
 	apiKey: string,

@@ -30,6 +30,14 @@
 
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
+	import {
+		AI_PROMPT_MAX_LENGTH,
+		buildCookFromPantryPrompt,
+		buildUseFirstPrompt,
+		hasOversizedGenerateAllergies,
+		normalizeGenerateContext,
+		normalizeSearchPrompt
+	} from '#lib/ai-requests.ts';
 	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -631,7 +639,11 @@
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
-	let prompt = $state('');
+	let generationPrompt = $state('');
+	let searchQuery = $state('');
+	let generateAllergiesTruncated = $derived(
+		hasOversizedGenerateAllergies(kitchen.preferences.allergies)
+	);
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
@@ -2399,7 +2411,7 @@
 				modal = 'import';
 				break;
 			case 'generate':
-				prompt = continuation.prompt;
+				generationPrompt = continuation.prompt.slice(0, AI_PROMPT_MAX_LENGTH);
 				modal = 'generate';
 				break;
 			case 'butler':
@@ -2434,7 +2446,7 @@
 				modal = 'import';
 				break;
 			case 'generate':
-				prompt = continuation.prompt;
+				generationPrompt = continuation.prompt.slice(0, AI_PROMPT_MAX_LENGTH);
 				modal = '';
 				break;
 			case 'butler':
@@ -2514,16 +2526,9 @@
 							model: kitchen.preferences.model,
 							reasoning: kitchen.preferences.reasoning
 						}),
-			...(action === 'capture' || action === 'chat' || isSearch
-				? {}
-				: {
-						pantry: kitchen.pantry.filter(
-							(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-						),
-						preferences: kitchen.preferences,
-						recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
-						prompt
-					}),
+			...(action === 'generate'
+				? normalizeGenerateContext(kitchen, generationPrompt, priorityPantryIds)
+				: {}),
 			...extra
 		});
 		try {
@@ -2609,7 +2614,6 @@
 		const result = await ai(
 			'chat',
 			{
-				prompt: message,
 				messages: [
 					...pairButlerHistory(
 						history,
@@ -2748,7 +2752,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
-		const currentPrompt = prompt;
+		const currentPrompt = generationPrompt.slice(0, AI_PROMPT_MAX_LENGTH);
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
 			: undefined;
@@ -3633,7 +3637,7 @@
 		);
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
-		prompt = `Use these ingredients first, prioritizing them because they are expiring: ${names.join(', ')}. Build a practical recipe that uses as much of them as possible while following my preferences.`;
+		generationPrompt = buildUseFirstPrompt(names);
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		lastActivePill = 'filter';
@@ -3652,9 +3656,7 @@
 					item.name.trim()
 			)
 			.map((item) => item.name.trim());
-		prompt = stockedNames.length
-			? `Build practical recipes around what is currently in my pantry: ${stockedNames.slice(0, 12).join(', ')}.`
-			: '';
+		generationPrompt = buildCookFromPantryPrompt(stockedNames);
 		priorityPantryIds = [];
 		query = '';
 		lastActivePill = 'filter';
@@ -4352,8 +4354,7 @@
 		busy = true;
 		error = '';
 		try {
-			searchResults = (await ai('search', { prompt: prompt || 'seasonal weeknight recipes' }))
-				.results;
+			searchResults = (await ai('search', { prompt: normalizeSearchPrompt(searchQuery) })).results;
 		} catch (e) {
 			error = (e as Error).message;
 			await tick();
@@ -5845,7 +5846,8 @@
 							{#snippet children(field)}
 								<textarea
 									rows="3"
-									bind:value={prompt}
+									maxlength="2000"
+									bind:value={generationPrompt}
 									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 									{...field}></textarea>
 							{/snippet}
@@ -5874,6 +5876,7 @@
 							id="generate-allergies"
 							label="Allergies & ingredients to avoid"
 							help="Check all ingredients and substitutions against your allergies before cooking."
+							helpIds={[generateAllergiesTruncated ? 'generate-allergies-warning' : undefined]}
 						>
 							{#snippet children(field)}
 								<input
@@ -5884,6 +5887,16 @@
 								/>
 							{/snippet}
 						</FormField>
+						{#if generateAllergiesTruncated}<p
+								class="warning-note"
+								id="generate-allergies-warning"
+								role="status"
+							>
+								Your saved allergy notes are {kitchen.preferences.allergies.length.toLocaleString(
+									'en-US'
+								)} characters. Only the first 500 characters are sent when generating recipes—keep critical
+								allergies near the start or shorten this list.
+							</p>{/if}
 						{#if error}<p class="error" id="generate-form-error" role="alert">
 								{error}
 							</p>{/if}<button type="submit" class="primary full" disabled={busy}
@@ -6502,7 +6515,12 @@
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
-								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+								<input
+									bind:value={searchQuery}
+									maxlength="2000"
+									placeholder="Lemony weeknight pasta…"
+									{...field}
+								/>
 							{/snippet}
 						</FormField>
 						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}

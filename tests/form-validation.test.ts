@@ -10,6 +10,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -310,6 +311,7 @@ function compileServerModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -917,6 +919,10 @@ const pageHookCode = `
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get generationPrompt() { return generationPrompt; },
+		set generationPrompt(value: string) { generationPrompt = value; },
+		get searchQuery() { return searchQuery; },
+		set searchQuery(value: string) { searchQuery = value; },
 		get authMode() { return authMode; },
 		set authMode(value: string) { authMode = value; },
 		get name() { return name; },
@@ -983,6 +989,8 @@ type PageFormApi = {
 	kitchen: AppState;
 	user: User | null;
 	modal: string;
+	generationPrompt: string;
+	searchQuery: string;
 	authMode: string;
 	name: string;
 	email: string;
@@ -1189,6 +1197,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -1368,4 +1377,63 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	} finally {
 		dispose();
 	}
+});
+
+test('Generate recipes and Find recipes online modals enforce maxlength="2000", bind separate prompts, and render an accessible inline allergy truncation warning above 500 chars', () => {
+	// 1. Generate recipes with <=500-char allergies has maxlength="2000" and no truncation warning
+	const generateNormalHtml = renderPageModal((api) => {
+		api.modal = 'generate';
+		api.generationPrompt = 'Use expiring spinach first';
+		api.searchQuery = '';
+		api.kitchen.preferences.allergies = 'peanuts, shellfish';
+	});
+	const generateNormalTags = assertValidRenderedAccessibility(
+		generateNormalHtml,
+		'+page generate normal allergies'
+	);
+	assert.equal(getTagById(generateNormalTags, 'generate-prompt')?.attrs.maxlength, '2000');
+	assert.match(
+		findElementTextById(generateNormalHtml, 'generate-prompt') ?? '',
+		/Use expiring spinach first/
+	);
+	assert.equal(getTagById(generateNormalTags, 'generate-allergies-warning'), undefined);
+	assert.equal(
+		getTagById(generateNormalTags, 'generate-allergies')?.attrs['aria-describedby'],
+		'generate-allergies-help'
+	);
+
+	// 2. Generate recipes with 1,500-char allergies renders accessible #generate-allergies-warning
+	const generateOversizedHtml = renderPageModal((api) => {
+		api.modal = 'generate';
+		api.generationPrompt = 'Use expiring spinach first';
+		api.kitchen.preferences.allergies = 'tree nuts, sesame, '.repeat(85).slice(0, 1_500);
+	});
+	const generateOversizedTags = assertValidRenderedAccessibility(
+		generateOversizedHtml,
+		'+page generate oversized allergies'
+	);
+	assert.equal(
+		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-describedby'],
+		'generate-allergies-help generate-allergies-warning'
+	);
+	assert.equal(
+		getTagById(generateOversizedTags, 'generate-allergies-warning')?.attrs.role,
+		'status'
+	);
+	assert.match(
+		findElementTextById(generateOversizedHtml, 'generate-allergies-warning') ?? '',
+		/1,500 characters.*Only the first 500 characters/
+	);
+
+	// 3. Find recipes online binds #search-query (maxlength="2000") independently from generationPrompt
+	const searchHtml = renderPageModal((api) => {
+		api.capabilities = { emailDelivery: true, recipeSearch: true };
+		api.modal = 'search';
+		api.generationPrompt = 'Use expiring spinach first';
+		api.searchQuery = '';
+	});
+	const searchTags = assertValidRenderedAccessibility(searchHtml, '+page search independent query');
+	const searchInput = getTagById(searchTags, 'search-query');
+	assert.equal(searchInput?.attrs.maxlength, '2000');
+	assert.equal(searchInput?.attrs.value ?? '', '');
 });

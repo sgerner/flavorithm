@@ -9,6 +9,7 @@ import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -377,8 +378,14 @@ function injectContinuationHook(svelteSource: string): string {
 		set modal(value: string) { modal = value; },
 		get mobileNav() { return mobileNav; },
 		set mobileNav(value: boolean) { mobileNav = value; },
-		get prompt() { return prompt; },
-		set prompt(value: string) { prompt = value; },
+		get prompt() { return generationPrompt; },
+		set prompt(value: string) { generationPrompt = value; },
+		get generationPrompt() { return generationPrompt; },
+		set generationPrompt(value: string) { generationPrompt = value; },
+		get searchQuery() { return searchQuery; },
+		set searchQuery(value: string) { searchQuery = value; },
+		get capabilities() { return capabilities; },
+		set capabilities(value: { recipeSearch: boolean }) { capabilities = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
@@ -419,6 +426,9 @@ function injectContinuationHook(svelteSource: string): string {
 		dismissAIContinuation,
 		closeDialog,
 		generate,
+		useFirstIngredients,
+		cookFromPantry,
+		internetSearch,
 		askButler,
 		captureImport,
 		refreshNutrition,
@@ -456,6 +466,9 @@ type PageContinuationApi = {
 	modal: string;
 	mobileNav: boolean;
 	prompt: string;
+	generationPrompt: string;
+	searchQuery: string;
+	capabilities: { recipeSearch: boolean };
 	apiKey: string;
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
@@ -491,6 +504,9 @@ type PageContinuationApi = {
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
 	generate: () => Promise<void>;
+	useFirstIngredients: (items: AppState['pantry']) => void;
+	cookFromPantry: () => void;
+	internetSearch: () => Promise<void>;
 	askButler: (
 		message: string,
 		history: { role: 'user' | 'assistant'; content: string }[],
@@ -600,6 +616,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -1335,6 +1352,140 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte scopes vision, nutrition, search, and generate payloads and keeps searchQuery separate from generationPrompt', async () => {
+	const aiPayloads: Array<Record<string, unknown>> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (url, init) => {
+			if (url === '/api/ai') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				aiPayloads.push(body);
+				if (body.action === 'vision') {
+					return Response.json({
+						ingredients: [{ name: 'Spinach', quantity: 1, unit: 'bunch', category: 'Produce' }]
+					});
+				}
+				if (body.action === 'nutrition') {
+					return Response.json({
+						nutrition: {
+							calories: 290,
+							fat: 10,
+							saturatedFat: 2,
+							sodium: 310,
+							carbs: 34,
+							fiber: 5,
+							sugar: 3,
+							protein: 13
+						}
+					});
+				}
+				if (body.action === 'search') {
+					return Response.json({
+						results: [
+							{
+								title: 'Weeknight Greens',
+								url: 'https://recipes.example/greens',
+								description: 'Fast greens.'
+							}
+						]
+					});
+				}
+				if (body.action === 'generate') {
+					return Response.json({ recipes: [makeRecipe('gen-1', 'Spinach Bowl')] });
+				}
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.apiKey = 'sk-personal-test';
+		api.capabilities = { recipeSearch: true };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4.1-mini';
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.allergies = 'peanuts, shellfish, sesame, '.repeat(60).slice(0, 1_500);
+
+		const soonDate = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+		const freshDate = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+		const longCategory = 'Produce & Farmers Market Specials '.repeat(3).slice(0, 90);
+		api.kitchen.pantry = Array.from({ length: 500 }, (_, index) => ({
+			id: index === 0 ? 'expiring-spinach' : `item-${index}`,
+			name: index === 0 ? 'Baby Spinach' : `Pantry Item ${index} ${'X'.repeat(130)}`.slice(0, 160),
+			quantity: 1,
+			unit: 'pack',
+			category: longCategory,
+			expires: index === 0 ? soonDate : freshDate
+		}));
+		const targetRecipe = makeRecipe('lentil-stew', 'Lentil Stew');
+		api.kitchen.recipes = [targetRecipe];
+
+		// 1. Use first populates generationPrompt ONLY; searchQuery remains empty
+		api.useFirstIngredients([api.kitchen.pantry[0]]);
+		assert.match(api.generationPrompt, /Baby Spinach/);
+		assert.equal(api.searchQuery, '');
+
+		// 2. Web search sends only { action: 'search', prompt } with default query since searchQuery is ''
+		await api.internetSearch();
+		assert.deepEqual(aiPayloads.at(-1), {
+			action: 'search',
+			prompt: 'seasonal weeknight recipes'
+		});
+
+		// 3. Cook from pantry updates generationPrompt without touching searchQuery
+		api.searchQuery = 'lemon risotto';
+		api.cookFromPantry();
+		assert.match(
+			api.generationPrompt,
+			/Build practical recipes around what is currently in my pantry/
+		);
+		assert.equal(api.searchQuery, 'lemon risotto');
+
+		await api.internetSearch();
+		assert.deepEqual(aiPayloads.at(-1), {
+			action: 'search',
+			prompt: 'lemon risotto'
+		});
+
+		// 4. Vision sends only image + provider fields (no pantry, preferences, recipes, or prompt)
+		const file = new File([new Uint8Array([1, 2, 3])], 'groceries.jpg', { type: 'image/jpeg' });
+		await api.scanPantryPhoto(file);
+		const visionPayload = aiPayloads.at(-1)!;
+		assert.equal(visionPayload.action, 'vision');
+		assert.equal(visionPayload.image, 'data:image/jpeg;base64,dGVzdA==');
+		assert.equal('pantry' in visionPayload, false);
+		assert.equal('preferences' in visionPayload, false);
+		assert.equal('recipes' in visionPayload, false);
+		assert.equal('prompt' in visionPayload, false);
+
+		// 5. Nutrition sends only recipe + provider fields (no pantry, preferences, recipes, or prompt)
+		api.selected = targetRecipe;
+		await api.refreshNutrition();
+		const nutritionPayload = aiPayloads.at(-1)!;
+		assert.equal(nutritionPayload.action, 'nutrition');
+		assert.ok(nutritionPayload.recipe);
+		assert.equal('pantry' in nutritionPayload, false);
+		assert.equal('preferences' in nutritionPayload, false);
+		assert.equal('recipes' in nutritionPayload, false);
+		assert.equal('prompt' in nutritionPayload, false);
+
+		// 6. Generate sends bounded pantry (<=300, category <=60, name <=100) and clamped allergies (<=500)
+		//    while keeping full 1,500-char allergies in kitchen.preferences
+		await api.generate();
+		const generatePayload = aiPayloads.at(-1)!;
+		assert.equal(generatePayload.action, 'generate');
+		const sentPantry = generatePayload.pantry as Array<{ name: string; category: string }>;
+		const sentPrefs = generatePayload.preferences as { allergies: string };
+		assert.equal(sentPantry.length, 300);
+		assert.ok(sentPantry.every((item) => item.category.length <= 60 && item.name.length <= 100));
+		assert.equal(sentPrefs.allergies.length, 500);
+		assert.equal(api.kitchen.preferences.allergies.length, 1_500);
 	} finally {
 		harness.dispose();
 	}
