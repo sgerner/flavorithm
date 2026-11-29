@@ -374,7 +374,7 @@ test('shorthand-aware shadow analysis catches full overwrites while preserving p
 	);
 });
 
-test('src/app.css preserves responsive cascade order and partial shorthand edge cases across all 96 media states', () => {
+test('src/app.css preserves responsive cascade order and partial shorthand edge cases across all 384 media states', () => {
 	const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
 	const rules = extractTopLevelRuleBlocks(appCss).map((rule, index) => ({
 		...rule,
@@ -385,6 +385,8 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 	const mediaQueries = new Set(rules.map((rule) => rule.media).filter(Boolean));
 	assert.deepEqual([...mediaQueries].sort(), [
 		'@media (forced-colors: active)',
+		'@media (max-height: 500px)',
+		'@media (max-height: 500px) and (orientation: landscape)',
 		'@media (max-height: 800px)',
 		'@media (max-width: 1200px)',
 		'@media (max-width: 420px)',
@@ -392,54 +394,70 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 		'@media (max-width: 900px)',
 		'@media (min-width: 1550px)',
 		'@media (min-width: 901px)',
+		'@media (pointer: coarse)',
 		'@media (prefers-contrast: more)',
 		'@media (prefers-reduced-motion: reduce)'
 	]);
 
 	// 6 width buckets (<=420, 421..650, 651..900, 901..1200, 1201..1549, >=1550)
-	// x 2 height x 2 reduced-motion x 2 prefers-contrast x 2 forced-colors = 96 states
+	// x 4 height/orientation states (>800, 501..800, <=500 portrait, <=500 landscape)
+	// x 2 coarse-pointer x 2 reduced-motion x 2 prefers-contrast x 2 forced-colors = 384 states
 	const widths = [390, 500, 800, 1000, 1300, 1600];
+	const heightStates = [
+		{ height: 900, landscape: false },
+		{ height: 700, landscape: false },
+		{ height: 450, landscape: false },
+		{ height: 450, landscape: true }
+	];
 	let stateCount = 0;
 	for (const width of widths) {
-		for (const shortHeight of [false, true]) {
-			for (const reducedMotion of [false, true]) {
-				for (const contrastMore of [false, true]) {
-					for (const forcedColors of [false, true]) {
-						stateCount++;
-						const activeRules = rules.filter((rule) => {
-							if (!rule.media) return true;
-							switch (rule.media) {
-								case '@media (min-width: 1550px)':
-									return width >= 1550;
-								case '@media (max-width: 1200px)':
-									return width <= 1200;
-								case '@media (min-width: 901px)':
-									return width >= 901;
-								case '@media (max-width: 900px)':
-									return width <= 900;
-								case '@media (max-width: 650px)':
-									return width <= 650;
-								case '@media (max-width: 420px)':
-									return width <= 420;
-								case '@media (max-height: 800px)':
-									return shortHeight;
-								case '@media (prefers-reduced-motion: reduce)':
-									return reducedMotion;
-								case '@media (prefers-contrast: more)':
-									return contrastMore;
-								case '@media (forced-colors: active)':
-									return forcedColors;
-								default:
-									return false;
-							}
-						});
-						assert.ok(activeRules.length > 0);
+		for (const { height, landscape } of heightStates) {
+			for (const coarsePointer of [false, true]) {
+				for (const reducedMotion of [false, true]) {
+					for (const contrastMore of [false, true]) {
+						for (const forcedColors of [false, true]) {
+							stateCount++;
+							const activeRules = rules.filter((rule) => {
+								if (!rule.media) return true;
+								switch (rule.media) {
+									case '@media (min-width: 1550px)':
+										return width >= 1550;
+									case '@media (max-width: 1200px)':
+										return width <= 1200;
+									case '@media (min-width: 901px)':
+										return width >= 901;
+									case '@media (max-width: 900px)':
+										return width <= 900;
+									case '@media (max-width: 650px)':
+										return width <= 650;
+									case '@media (max-width: 420px)':
+										return width <= 420;
+									case '@media (max-height: 800px)':
+										return height <= 800;
+									case '@media (max-height: 500px)':
+										return height <= 500;
+									case '@media (max-height: 500px) and (orientation: landscape)':
+										return height <= 500 && landscape;
+									case '@media (pointer: coarse)':
+										return coarsePointer;
+									case '@media (prefers-reduced-motion: reduce)':
+										return reducedMotion;
+									case '@media (prefers-contrast: more)':
+										return contrastMore;
+									case '@media (forced-colors: active)':
+										return forcedColors;
+									default:
+										return false;
+								}
+							});
+							assert.ok(activeRules.length > 0);
+						}
 					}
 				}
 			}
 		}
 	}
-	assert.equal(stateCount, 96);
+	assert.equal(stateCount, 384);
 
 	// Source-order invariant around @media (max-width: 420px)
 	const narrow420Indices = rules
@@ -489,13 +507,24 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 		'8px 20px'
 	);
 
-	const mobileMainContentPadding = rules.find(
-		(rule) =>
-			rule.media === '@media (max-width: 650px)' &&
-			rule.selector === '.main-content' &&
-			rule.declarations.some((d) => d.prop === 'padding')
+	const mobileMainContentRules = rules.filter(
+		(rule) => rule.media === '@media (max-width: 650px)' && rule.selector === '.main-content'
 	);
-	assert.ok(mobileMainContentPadding, 'Expected partial padding shorthand on mobile .main-content');
+	assert.equal(mobileMainContentRules.length, 2);
+	assert.deepEqual(
+		mobileMainContentRules[0].declarations.map((d) => d.prop),
+		['padding-right', 'padding-bottom', 'padding-left']
+	);
+	assert.deepEqual(
+		mobileMainContentRules[1].declarations.map((d) => `${d.prop}: ${d.value}`),
+		['padding-top: 16px']
+	);
+
+	const reducedMotionSidebar = rules.filter(
+		(rule) =>
+			rule.media === '@media (prefers-reduced-motion: reduce)' && rule.selector === '.sidebar'
+	);
+	assert.equal(reducedMotionSidebar.length, 1);
 
 	// Preserved edge-case selectors and properties
 	const starterNoteSpan = rules.find(
