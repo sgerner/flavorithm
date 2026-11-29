@@ -145,6 +145,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let capture: VoiceCaptureLike | undefined;
 	let returnFocus: HTMLElement | null = null;
 	let shoppingMicButton: HTMLButtonElement | null = null;
+	let pantryVoiceButton: HTMLButtonElement | null = null;
 	let bannerElements: VoiceBannerElements = {
 		sessionEl: null,
 		stopButton: null,
@@ -195,22 +196,48 @@ export function createVoiceController(host: VoiceControllerHost) {
 		);
 	}
 
+	function isInteractiveFocusElement(el: HTMLElement | null | undefined): el is HTMLElement {
+		return Boolean(
+			el &&
+			el.isConnected &&
+			!(el as HTMLButtonElement).disabled &&
+			!el.closest?.('[inert], [hidden]')
+		);
+	}
+
 	function scheduleIdleFocus(endedTarget: VoiceTarget | '', restoreEl: HTMLElement | null) {
-		if (!endedTarget || !restoreEl) return;
+		if (!endedTarget) return;
 		void nextTick().then(() => {
 			if (
-				!getBusy() &&
-				!retained &&
-				isVoiceTargetActive(endedTarget, {
+				getBusy() ||
+				retained ||
+				!isVoiceTargetActive(endedTarget, {
 					modal: host.getModal(),
 					page: host.getPage(),
 					overlay: host.getOverlay(),
 					reviewingDraft: isReviewingImportDraft(host.getImportSession())
-				}) &&
-				restoreEl.isConnected &&
-				!(restoreEl as HTMLButtonElement).disabled
+				})
 			) {
-				restoreEl.focus();
+				return;
+			}
+			if (isInteractiveFocusElement(restoreEl)) {
+				restoreEl.focus({ preventScroll: true });
+				return;
+			}
+			if (endedTarget === 'pantry' && isInteractiveFocusElement(pantryVoiceButton)) {
+				pantryVoiceButton.focus({ preventScroll: true });
+				return;
+			}
+			if (typeof document !== 'undefined') {
+				const activeDialog = document.querySelector?.<HTMLElement>('[aria-modal="true"]');
+				if (activeDialog && !activeDialog.contains?.(document.activeElement)) {
+					const dialogControl = activeDialog.querySelector?.<HTMLElement>(
+						'button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"])'
+					);
+					(isInteractiveFocusElement(dialogControl) ? dialogControl : activeDialog).focus({
+						preventScroll: true
+					});
+				}
 			}
 		});
 	}
@@ -867,6 +894,29 @@ export function createVoiceController(host: VoiceControllerHost) {
 		},
 		setShoppingMicButton(el: HTMLButtonElement | null | undefined) {
 			shoppingMicButton = el ?? null;
+		},
+		setPantryVoiceButton(el: HTMLButtonElement | null | undefined) {
+			pantryVoiceButton = el ?? null;
+		},
+		scheduleIdleFocus,
+		setStateForTest(next: { target?: VoiceTarget | ''; starting?: boolean; retained?: boolean }) {
+			if (next.target !== undefined) {
+				if (next.target === '') {
+					binding = null;
+				} else {
+					const currentUser = host.getUser();
+					binding = {
+						ownerId: currentUser?.id ?? '',
+						householdId: currentUser?.householdId ?? '',
+						sessionIdentity: formatVoiceSessionIdentity(currentUser),
+						target: next.target,
+						importSession: next.target === 'import' ? host.getImportSession() : null
+					};
+				}
+			}
+			if (next.starting !== undefined) starting = next.starting;
+			if (next.retained !== undefined) retained = next.retained;
+			emit();
 		},
 		registerBannerElements(elements: VoiceBannerElements) {
 			bannerElements = elements;
