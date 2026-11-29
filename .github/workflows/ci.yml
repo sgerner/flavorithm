@@ -28,6 +28,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Verify pull request base freshness
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-pr-freshness.mjs
       - name: Install dependencies
         run: npm ci
       - name: Check formatting

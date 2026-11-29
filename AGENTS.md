@@ -10,11 +10,15 @@
 
 ## CI and security verification
 
+`main` is protected by strict up-to-date repository rulesets requiring `verify`, `codeql`, and `audit` with no bypass actors, and `pull_request` CI runs `node scripts/verify-pr-freshness.mjs` to ensure `HEAD`'s first parent matches live `refs/heads/main`. Before running verification or opening/updating a pull request, confirm your branch includes the latest `origin/main` commit (and rebase onto `origin/main` if `main` has advanced):
+
+0. `git fetch origin main && git merge-base --is-ancestor origin/main HEAD` — verify the branch is up to date with `origin/main` (if this fails, run `git rebase origin/main` and re-run the checks below).
+
 Run checks in this order so build artifacts exist and stay current before smoke tests execute:
 
 1. `npm run format:check` — check Prettier formatting without changing files.
 2. `npm run check` — sync SvelteKit types, run `svelte-check`, and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types.
-3. `npm test` — run unit and integration tests.
+3. `npm test` — run unit and integration tests (including `tests/pr-freshness.test.ts`).
 4. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`).
 5. `npm run test:smoke` — start `server.mjs` against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test production HTTP routes (requires `npm run build` first when starting locally because `server.mjs` imports `./build/handler.js`).
 6. `npm run test:sso` — start `server.mjs` (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test SSO and trusted-proxy authentication (requires `npm run build` first when starting locally).
@@ -23,6 +27,7 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 
 ### Notes and edge cases
 
+- Rebase after `main` advances: because open pull requests are not queued via `merge_group`, each `main` merge requires rebasing or updating remaining pull-request branches and re-running checks against the updated base.
 - Rebuild after edits: editing source files after `npm run build` leaves stale output in `build/`, so re-run `npm run build` before re-running `npm run test:smoke` or `npm run test:sso`.
 - Docker availability: environments without a running Docker daemon cannot run `docker build --tag flavorithm:ci .`.
-- Network availability: offline environments cannot reach the npm registry during `npm audit --omit=dev --audit-level=high`.
+- Network and GitHub credentials: offline or credential-less sandboxes cannot run `git fetch origin main`, reach the npm registry during `npm audit --omit=dev --audit-level=high`, or query live GitHub refs via `scripts/verify-pr-freshness.mjs` without `GITHUB_TOKEN` (`tests/pr-freshness.test.ts` exercises freshness checks locally against a mock HTTP server).

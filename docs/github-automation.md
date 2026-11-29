@@ -3,9 +3,31 @@
 CI checks Svelte/TypeScript types (including the service worker, `server.mjs`,
 and `scripts/*.mjs`), unit tests, the production build, the container build, and
 both HTTP and SSO smoke tests against the hardened `flavorithm:ci` container on
-pushes and pull requests. Runs use Ubuntu 24.04 and Node 24, have a 20-minute
-timeout, and cancel superseded pull-request runs while letting `main`, manual,
-and scheduled runs finish.
+pushes and pull requests. On `pull_request` runs, CI first executes
+`scripts/verify-pr-freshness.mjs` with read-only `GITHUB_TOKEN` access and
+`persist-credentials: false` to compare the first parent of `HEAD`
+(`git cat-file -p HEAD` on `refs/pull/<number>/merge`) against live
+`refs/heads/main` via the GitHub API, failing fast if `main` has advanced since
+the merge ref was created or re-run. Runs use Ubuntu 24.04 and Node 24, have a
+20-minute timeout, isolate concurrency groups by `github.event_name`, and cancel
+superseded pull-request runs while letting `main`, manual, and scheduled runs
+finish.
+
+To block stale merges on personal or organization GitHub accounts without
+requiring GitHub Merge Queue (`merge_group`), configure an active repository
+branch ruleset targeting `refs/heads/main` with an empty bypass list (so rules
+apply to administrators as well):
+
+- Restrict branch deletions and block force pushes.
+- Require a pull request before merging.
+- Enable **Require status checks to pass before merging** and **Require branches
+  to be up to date before merging** (strict status checks), requiring the
+  GitHub Actions `verify`, `codeql`, and `audit` checks.
+
+Because this setup enforces strict base freshness without a merge queue, merging
+one pull request into `main` marks other open pull requests out of date; update
+or rebase each remaining pull request onto `main` so checks run against the new
+base before merging.
 
 Dependabot checks npm packages, GitHub Actions, the Dockerfile, and
 `deploy/skynet/compose.override.yml` weekly. Minor and patch npm updates are
@@ -16,7 +38,9 @@ be enabled in repository settings. GitGuardian already checks this repository
 for secrets.
 
 The Security workflow runs CodeQL for JavaScript/TypeScript and Actions, plus
-a production dependency audit, on pull requests, main pushes, and weekly.
+a production dependency audit, on pull requests, main pushes, and weekly, using
+`github.event_name`-scoped concurrency keys so scheduled or pull-request runs
+never cancel `main` push checks.
 CodeQL results appear under GitHub's Security tab. The audit fails for high
 or critical production dependency vulnerabilities.
 
@@ -28,13 +52,15 @@ Registry, checks out that exact verified commit, and publishes:
 ghcr.io/sgerner/flavorithm:sha-<full-commit-sha>
 ```
 
-A read-only gate job checks workflow status and existing registry manifests
-first; only the publish job receives package write permission. Pull-request,
-scheduled, and manual runs cannot trigger publication. Per-commit concurrency
-and commit tags avoid duplicate pushes or a delayed run overwriting a newer
-release tag. The workflow uses the built-in GITHUB_TOKEN, so no registry
-password needs to be configured. Package visibility and access are controlled
-separately in GitHub Packages; publishing does not make a package public.
+A read-only gate job skips non-`push`, non-`main`, failed, and fork
+`workflow_run` completions up front and verifies workflow status and existing
+registry manifests before continuing; only the publish job receives package
+write permission. Pull-request, scheduled, and manual runs cannot trigger
+publication. Per-commit concurrency and commit tags avoid duplicate pushes or a
+delayed run overwriting a newer release tag. The workflow uses the built-in
+GITHUB_TOKEN, so no registry password needs to be configured. Package visibility
+and access are controlled separately in GitHub Packages; publishing does not
+make a package public.
 
 The Skynet deployment continues to use its existing source updater and health
 check rollback described in [Docker deployment](docker-deployment.md).
