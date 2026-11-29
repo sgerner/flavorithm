@@ -2305,3 +2305,142 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		harness.dispose();
 	}
 });
+
+test('text-only model vision guards and mid-flight 401 expiry preserve continuations and reset busy state', async () => {
+	let sessionValid = true;
+	let aiCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: sessionValid ? userA : null,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [
+									{ id: 'o3-mini', name: 'o3-mini', vision: false },
+									{ id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true }
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({ configured: false, mode: 'unavailable', host: null, accounts: [] }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				aiCalls += 1;
+				if (!sessionValid) {
+					return new Response(
+						JSON.stringify({ error: 'Authentication required', code: 'session_expired' }),
+						{ status: 401, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'vision') {
+					return new Response(
+						JSON.stringify({
+							ingredients: [{ name: 'Fennel', quantity: 2, unit: 'whole', category: 'Produce' }]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response(JSON.stringify({ recipes: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ state: harness.api?.kitchen ?? null }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'o3-mini';
+		api.apiKey = 'sk-vision-guard';
+
+		// 1. Pantry scan with text-only model redirects to Settings with continuation; Escape keeps photo without calling /api/ai
+		const photo = new File([new Uint8Array([1, 2, 3])], 'fennel.png', { type: 'image/png' });
+		await api.scanPantryPhoto(photo);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(aiCalls, 0);
+		assert.equal(api.stagedScanFile, photo);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, photo);
+		assert.equal(aiCalls, 0);
+
+		// Re-attempt scan -> Settings -> switch to vision model -> Done resumes scan
+		await api.scanPantryPhoto(photo);
+		assert.equal(api.modal, 'settings');
+		api.kitchen.preferences.model = 'gpt-4.1-mini';
+		api.finishSettings();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(aiCalls, 1);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, null);
+		assert.match(api.pantryInput, /2 each Fennel \[Produce\]/);
+
+		// 2. Photo import with text-only model redirects to Settings and restores import modal on Done
+		api.kitchen.preferences.model = 'o3-mini';
+		api.modal = 'import';
+		api.importSession = { ...api.importSession, photo: 'data:image/png;base64,aGVsbG8=' };
+		const captureRes = await api.captureImport(
+			{ prompt: '', image: 'data:image/png;base64,aGVsbG8=' },
+			new AbortController().signal
+		);
+		assert.equal(captureRes, null);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		api.kitchen.preferences.model = 'gpt-4.1-mini';
+		api.finishSettings();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.photo, 'data:image/png;base64,aGVsbG8=');
+
+		// 3. Mid-flight 401 session expiry during generate clears aiController and resets busy to false
+		sessionValid = false;
+		api.openGenerate();
+		api.prompt = 'Crispy roasted fennel';
+		await api.generate();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+		assert.equal(api.busy, false, 'busy must reset to false so Sign in form is interactive');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: 'Crispy roasted fennel'
+		});
+	} finally {
+		harness.dispose();
+	}
+});
