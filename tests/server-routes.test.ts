@@ -572,6 +572,26 @@ test('/api/auth completes logout without clientAddress and returns 403 for other
 	assert.match(loggedOut.response.headers.get('cache-control') ?? '', /no-store/);
 });
 
+function assertAuthHtmlError(
+	response: Response,
+	body: string,
+	expected: { status: number; title: string; heading: string; message: RegExp }
+) {
+	assert.equal(response.status, expected.status);
+	assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+	assert.equal(response.headers.get('cache-control'), 'no-store');
+	assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+	assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+	assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+	assert.match(body, /^<!doctype html><html lang="en">/i);
+	const titles = [...body.matchAll(/<title>([^<]*)<\/title>/g)];
+	assert.equal(titles.length, 1);
+	assert.equal(titles[0]?.[1], expected.title);
+	assert.match(body, new RegExp(`<main><h1>${expected.heading}</h1><p>`));
+	assert.match(body, expected.message);
+	assert.match(body, /<a href="\/">Return to Flavorithm<\/a><\/main>/);
+}
+
 test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across local, oidc, and proxy modes', async () => {
 	// 1. Local mode
 	configureMode('local');
@@ -591,15 +611,23 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 		path: '/auth/login',
 		handler: authLoginRoute.GET
 	});
-	assert.equal(localLogin.response.status, 404);
-	assert.equal(localLogin.response.headers.get('cache-control'), 'no-store');
+	assertAuthHtmlError(localLogin.response, await localLogin.response.text(), {
+		status: 404,
+		title: 'Sign-in unavailable · Flavorithm',
+		heading: 'Sign-in unavailable',
+		message: /Organization sign-in is not enabled\./
+	});
 
 	const localCallback = await invokeHookedRoute({
 		path: '/auth/callback?code=abc&state=xyz',
 		handler: authCallbackRoute.GET
 	});
-	assert.equal(localCallback.response.status, 404);
-	assert.equal(localCallback.response.headers.get('cache-control'), 'no-store');
+	assertAuthHtmlError(localCallback.response, await localCallback.response.text(), {
+		status: 404,
+		title: 'Sign-in unavailable · Flavorithm',
+		heading: 'Sign-in unavailable',
+		message: /Organization sign-in is not enabled\./
+	});
 
 	const localAccount = await backend.registerUser(
 		'Local Logout User',
@@ -624,9 +652,13 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 	const jwk = await exportJWK(publicKey);
 	Object.assign(jwk, { kid: 'route-oidc-key', alg: 'RS256', use: 'sig' });
 	let lastAuthorizeUrl: URL | null = null;
+	let failDiscovery = false;
 	sso.setSsoFetchForTests(async (input, init) => {
 		const url = new URL(input.toString());
 		if (url.pathname.endsWith('/.well-known/openid-configuration')) {
+			if (failDiscovery) {
+				return new Response('upstream unavailable', { status: 503 });
+			}
 			return Response.json({
 				issuer: oidcIssuer,
 				authorization_endpoint: 'https://idp.example.test/authorize',
@@ -689,9 +721,41 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 			handler: authLoginRoute.GET,
 			clientIp: null
 		});
-		assert.equal(oidcLoginNoIp.response.status, 403);
-		assert.equal(oidcLoginNoIp.response.headers.get('cache-control'), 'no-store');
-		assert.match(await oidcLoginNoIp.response.text(), /The request source could not be verified\./);
+		assertAuthHtmlError(oidcLoginNoIp.response, await oidcLoginNoIp.response.text(), {
+			status: 403,
+			title: 'Unable to start sign-in · Flavorithm',
+			heading: 'Unable to start sign-in',
+			message: /The request source could not be verified\./
+		});
+
+		failDiscovery = true;
+		const oidcLoginUnavailable = await invokeHookedRoute({
+			path: '/auth/login',
+			handler: authLoginRoute.GET,
+			clientIp: '198.51.100.41'
+		});
+		assertAuthHtmlError(oidcLoginUnavailable.response, await oidcLoginUnavailable.response.text(), {
+			status: 503,
+			title: 'Sign-in unavailable · Flavorithm',
+			heading: 'Sign-in unavailable',
+			message: /Organization sign-in is temporarily unavailable\./
+		});
+		failDiscovery = false;
+
+		for (let i = 0; i < 100; i++) {
+			backend.consumeRateLimit('oidc-login:198.51.100.42', 100, 10 * 60 * 1000);
+		}
+		const oidcLoginRateLimited = await invokeHookedRoute({
+			path: '/auth/login',
+			handler: authLoginRoute.GET,
+			clientIp: '198.51.100.42'
+		});
+		assertAuthHtmlError(oidcLoginRateLimited.response, await oidcLoginRateLimited.response.text(), {
+			status: 429,
+			title: 'Too many sign-in attempts · Flavorithm',
+			heading: 'Too many sign-in attempts',
+			message: /Too many sign-in attempts\. Please wait before trying again\./
+		});
 
 		const oidcJar = cookieJar();
 		const oidcLogin = await invokeHookedRoute({
@@ -711,8 +775,12 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 			handler: authCallbackRoute.GET,
 			jar: oidcJar
 		});
-		assert.equal(badStateCallback.response.status, 400);
-		assert.equal(badStateCallback.response.headers.get('cache-control'), 'no-store');
+		assertAuthHtmlError(badStateCallback.response, await badStateCallback.response.text(), {
+			status: 400,
+			title: 'Sign-in failed · Flavorithm',
+			heading: 'Sign-in failed',
+			message: /Sign-in could not be completed\. Please return to the app and try again\./
+		});
 
 		const completeCallback = await invokeHookedRoute({
 			path: `/auth/callback?code=oidc-code&state=${encodeURIComponent(state)}`,
@@ -741,8 +809,12 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 			handler: authCallbackRoute.GET,
 			jar: errorJar
 		});
-		assert.equal(errorCallback.response.status, 401);
-		assert.equal(errorCallback.response.headers.get('cache-control'), 'no-store');
+		assertAuthHtmlError(errorCallback.response, await errorCallback.response.text(), {
+			status: 401,
+			title: 'Sign-in failed · Flavorithm',
+			heading: 'Sign-in failed',
+			message: /Sign-in could not be completed\. Please return to the app and try again\./
+		});
 
 		const oidcLogout = await invokeHookedRoute({
 			path: '/auth/logout',
@@ -792,16 +864,24 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 		handler: authLoginRoute.GET,
 		headers: proxyHeaders('proxy-route-user')
 	});
-	assert.equal(proxyLogin.response.status, 404);
-	assert.equal(proxyLogin.response.headers.get('cache-control'), 'no-store');
+	assertAuthHtmlError(proxyLogin.response, await proxyLogin.response.text(), {
+		status: 404,
+		title: 'Sign-in unavailable · Flavorithm',
+		heading: 'Sign-in unavailable',
+		message: /Organization sign-in is not enabled\./
+	});
 
 	const proxyCallback = await invokeHookedRoute({
 		path: '/auth/callback',
 		handler: authCallbackRoute.GET,
 		headers: proxyHeaders('proxy-route-user')
 	});
-	assert.equal(proxyCallback.response.status, 404);
-	assert.equal(proxyCallback.response.headers.get('cache-control'), 'no-store');
+	assertAuthHtmlError(proxyCallback.response, await proxyCallback.response.text(), {
+		status: 404,
+		title: 'Sign-in unavailable · Flavorithm',
+		heading: 'Sign-in unavailable',
+		message: /Organization sign-in is not enabled\./
+	});
 
 	// Establish a proxy binding cookie via an authenticated request, then verify /auth/logout revokes it.
 	const proxySessionJar = cookieJar();
