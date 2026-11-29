@@ -7,7 +7,7 @@ import {
 	getState,
 	getStateEtag,
 	readJson,
-	saveState,
+	saveStateWithEtag,
 	validateAppState
 } from '#lib/server/db.ts';
 
@@ -36,11 +36,11 @@ export const PUT: RequestHandler = async ({ request, locals, url }) => {
 		assertIdentityPreconditions(locals.user, { body });
 		const state = validateAppState(body.state);
 		if (!state) throw new ApiError(400, 'State data is invalid or too large');
-		const saved = saveState(locals.user, state, {
+		const { state: saved, etag } = saveStateWithEtag(locals.user, state, {
 			ifMatch: request.headers.get('if-match'),
 			ifNoneMatch: request.headers.get('if-none-match')
 		});
-		return Response.json({ state: saved }, { headers: { ETag: getStateEtag(locals.user) } });
+		return Response.json({ state: saved }, { headers: { ETag: etag } });
 	} catch (error) {
 		return errorResponse(error);
 	}
