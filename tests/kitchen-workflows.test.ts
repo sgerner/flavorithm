@@ -2384,31 +2384,28 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
-	const loadShoppingServerPrimitive = (filename: string) => {
-		const code = ts.transpileModule(
+
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
 			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
 			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 		).outputText;
-		const primitiveExports: { default?: any } = {};
-		runInNewContext(code, {
-			exports: primitiveExports,
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
 			require: (id: string) => {
 				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected primitive SSR dependency ${id}`);
-			},
-			Object,
-			String,
-			Boolean
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
 		});
-		return { __esModule: true, default: primitiveExports.default };
+		return childExports;
 	};
-	const ssrDialogPrimitives: Record<string, unknown> = {
-		'#lib/components/MobileDrawer.svelte': loadShoppingServerPrimitive(
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
 			'src/lib/components/MobileDrawer.svelte'
 		),
-		'#lib/components/ModalDialog.svelte': loadShoppingServerPrimitive(
-			'src/lib/components/ModalDialog.svelte'
-		)
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
 	};
 
 	const makeStorage = () => {
@@ -2427,8 +2424,7 @@ function createShoppingPageHarness() {
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id in ssrDialogPrimitives) return ssrDialogPrimitives[id];
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
