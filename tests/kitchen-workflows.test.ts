@@ -2333,7 +2333,7 @@ function createShoppingPageHarness() {
 
 	const noopComponent = () => {};
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
-	const baseModMap: Record<string, unknown> = {
+	const modMap: Record<string, unknown> = {
 		svelte,
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': shoppingSvelteClient,
@@ -2352,25 +2352,7 @@ function createShoppingPageHarness() {
 			fadeMotion: () => ({}),
 			motionDuration: () => 0,
 			prefersReducedMotion: () => true
-		}
-	};
-	const compileShoppingSsrComponent = (filePath: string) => {
-		const code = ts.transpileModule(
-			compile(readFileSync(filePath, 'utf8'), { filename: filePath, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const compExports: { __esModule?: boolean; default?: unknown } = {};
-		runInNewContext(code, {
-			exports: compExports,
-			require: (id: string) => {
-				if (id in baseModMap) return baseModMap[id];
-				throw new Error(`Unexpected SSR primitive dependency ${id} in ${filePath}`);
-			}
-		});
-		return compExports;
-	};
-	const modMap: Record<string, unknown> = {
-		...baseModMap,
+		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
@@ -2393,12 +2375,6 @@ function createShoppingPageHarness() {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': compileShoppingSsrComponent(
-			'src/lib/components/ModalDialog.svelte'
-		),
-		'#lib/components/MobileDrawer.svelte': compileShoppingSsrComponent(
-			'src/lib/components/MobileDrawer.svelte'
-		),
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -2410,6 +2386,29 @@ function createShoppingPageHarness() {
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
+	};
+
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
 	};
 
 	const makeStorage = () => {
@@ -2428,7 +2427,7 @@ function createShoppingPageHarness() {
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}

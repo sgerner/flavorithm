@@ -279,21 +279,21 @@ Give the process a persistent writable volume for `FLAVORITHM_DB_PATH`; the defa
 
 ## Commands and checks
 
-| Command                       | Description                                                                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `npm run dev`                 | Start the Vite development server.                                                                                             |
-| `npm run check`               | Sync SvelteKit types and run `svelte-check`.                                                                                   |
-| `npm test`                    | Run the Node test suite.                                                                                                       |
-| `npm run test:sso`            | Run the SSO and trusted-proxy integration tests. Build first.                                                                  |
-| `npm run build`               | Build the SvelteKit Node adapter app.                                                                                          |
-| `npm start`                   | Run the built app with `server.mjs`.                                                                                           |
-| `npm run test:smoke`          | Start the built app with an isolated in-memory database and exercise production HTTP routes. Build first.                      |
-| `npm run test:voice-browser`  | Opt-in local Chromium check for voice capture recovery, Settings/sign-in handoffs, and shopping/pantry dictation. Build first. |
-| `npm run seed:dev`            | Create a disposable prefilled local demo account; see [development fixtures](docs/dev-fixtures.md).                            |
-| `npm run auth:reset-password` | Reset a local account password from the terminal and revoke active sessions.                                                   |
-| `npm run readiness`           | Check deployment configuration without printing credentials.                                                                   |
-| `npm run format:check`        | Check Prettier formatting without changing files.                                                                              |
-| `npm run format`              | Format the repository with Prettier.                                                                                           |
+| Command                       | Description                                                                                                                                                    |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`                 | Start the Vite development server.                                                                                                                             |
+| `npm run check`               | Sync SvelteKit types and run `svelte-check`.                                                                                                                   |
+| `npm test`                    | Run `tests/**/*.test.ts` recursively with a 30-second timeout (`npm test -- tests/<file>.test.ts` or `npm test -- --test-name-pattern="<pattern>"` to filter). |
+| `npm run test:sso`            | Run the SSO and trusted-proxy integration tests. Build first.                                                                                                  |
+| `npm run build`               | Build the SvelteKit Node adapter app.                                                                                                                          |
+| `npm start`                   | Run the built app with `server.mjs`.                                                                                                                           |
+| `npm run test:smoke`          | Start the built app with an isolated in-memory database and exercise production HTTP routes. Build first.                                                      |
+| `npm run test:voice-browser`  | Opt-in local Chromium check for voice capture recovery, Settings/sign-in handoffs, and shopping/pantry dictation. Build first.                                 |
+| `npm run seed:dev`            | Create a disposable prefilled local demo account; see [development fixtures](docs/dev-fixtures.md).                                                            |
+| `npm run auth:reset-password` | Reset a local account password from the terminal and revoke active sessions.                                                                                   |
+| `npm run readiness`           | Check deployment configuration without printing credentials.                                                                                                   |
+| `npm run format:check`        | Check Prettier formatting without changing files.                                                                                                              |
+| `npm run format`              | Format the repository with Prettier.                                                                                                                           |
 
 The automated `npm test` suite covers application logic and uses mocked provider/network responses without launching a browser or making live AI, Brave Search, Resend, or ChatGPT requests. Run `npm run test:voice-browser` locally after `npm run build` (with a local Chrome/Chromium binary) to verify end-to-end voice capture recovery and dictation UI flows; live camera selection, speech recognition services, installation prompts, and real reverse-proxy behavior still depend on the user's browser and hosting environment.
 

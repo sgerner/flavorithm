@@ -153,6 +153,13 @@ function createCdpClient(socket) {
 		}
 	});
 
+	socket.addEventListener('close', () => {
+		for (const waiter of pending.values()) {
+			waiter.reject(new Error('Chrome DevTools WebSocket closed'));
+		}
+		pending.clear();
+	});
+
 	/**
 	 * @param {string} method
 	 * @param {Record<string, unknown>} [params]
@@ -161,7 +168,22 @@ function createCdpClient(socket) {
 	async function send(method, params = {}) {
 		const id = ++seq;
 		const promise = new Promise((resolveCmd, rejectCmd) => {
-			pending.set(id, { resolve: resolveCmd, reject: rejectCmd });
+			const timer = setTimeout(() => {
+				if (pending.delete(id)) {
+					rejectCmd(new Error(`Timed out waiting for CDP response to ${method}`));
+				}
+			}, 15_000);
+			timer.unref();
+			pending.set(id, {
+				resolve: (value) => {
+					clearTimeout(timer);
+					resolveCmd(value);
+				},
+				reject: (reason) => {
+					clearTimeout(timer);
+					rejectCmd(reason);
+				}
+			});
 		});
 		socket.send(JSON.stringify({ id, method, params }));
 		return await promise;
@@ -243,6 +265,8 @@ try {
 			'--disable-dev-shm-usage',
 			'--no-first-run',
 			'--no-default-browser-check',
+			'--disable-background-networking',
+			'--disable-component-update',
 			'--use-fake-ui-for-media-stream',
 			'--use-fake-device-for-media-stream',
 			'--window-size=1280,900',
@@ -673,8 +697,16 @@ try {
 	}
 	if (server.exitCode === null && server.signalCode === null) {
 		server.kill('SIGTERM');
-		await new Promise((resolveExit) => server.once('exit', resolveExit));
+		await Promise.race([
+			new Promise((resolveExit) => server.once('exit', resolveExit)),
+			pause(3_000).then(() => {
+				if (server.exitCode === null && server.signalCode === null) {
+					server.kill('SIGKILL');
+				}
+			})
+		]);
 	}
+	whisperServer.closeAllConnections();
 	await new Promise((resolveClose) => whisperServer.close(() => resolveClose(undefined)));
 	rmSync(userDataDir, { recursive: true, force: true });
 }
