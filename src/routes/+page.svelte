@@ -118,13 +118,13 @@
 		filterPantryItems,
 		filterShoppingItems,
 		formatShoppingExportText,
+		gatePantryIntake,
 		hasSampleData,
 		indexUsablePantry,
 		listPantryCategories,
 		matchRecipePantry,
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
-		normalizeIngredientName,
 		normalizePantryDraft,
 		normalizeShoppingItem,
 		normalizeStagedScanDraft,
@@ -140,7 +140,6 @@
 		shopForScope,
 		snapshotShoppingItem,
 		stageScannedIngredients,
-		unitInfo,
 		upsertMeal,
 		weekStartForDate,
 		type PantryDraft,
@@ -2117,46 +2116,18 @@
 			category: item.category.trim().slice(0, 100) || 'Pantry'
 		}));
 		const validScanned = scannedRaw.filter(
-			(item) => item.name && Number.isFinite(item.quantity) && item.quantity > 0
+			(item) => item.name && Number.isFinite(item.quantity) && item.quantity >= 0.000001
 		);
 		const rejectedInput =
 			Math.max(0, segments.length - parsedManual.length) +
 			Math.max(0, scannedRaw.length - validScanned.length);
 		commitInlineEdits();
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
-		const existingKeys = new Set(
-			kitchen.pantry
-				.filter((item) => !item.sample && !item.expires?.trim())
-				.map(
-					(item) => `${normalizeIngredientName(item.name)}\u0000${unitInfo(item.unit).dimension}`
-				)
+		const { accepted, skippedCapacity } = gatePantryIntake(
+			kitchen.pantry,
+			[...validScanned, ...parsedManual],
+			{ fallbackUnit: 'each' }
 		);
-		let lotCount = kitchen.pantry.length;
-		let skippedCapacity = 0;
-		const additions: Array<{ name: string; quantity: number; unit: string; category: string }> = [];
-		for (const item of [...validScanned, ...parsedManual]) {
-			const name = item.name.trim().slice(0, 200);
-			const unit = item.unit.trim().slice(0, 40) || 'each';
-			const normalized = normalizeIngredientName(name);
-			if (!normalized) continue;
-			const key = `${normalized}\u0000${unitInfo(unit).dimension}`;
-			if (!existingKeys.has(key)) {
-				if (lotCount >= 1_000) {
-					skippedCapacity += 1;
-					continue;
-				}
-				existingKeys.add(key);
-				lotCount += 1;
-			}
-			additions.push({
-				name,
-				quantity: Math.min(1_000_000, item.quantity),
-				unit,
-				category: item.category.trim().slice(0, 100) || 'Pantry'
-			});
-		}
-		if (!additions.length) {
+		if (!accepted.length) {
 			notify(
 				skippedCapacity > 0 && rejectedInput === 0
 					? 'Your pantry can hold up to 1,000 ingredients.'
@@ -2164,6 +2135,14 @@
 			);
 			return;
 		}
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		const additions = accepted.map((item) => ({
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category.trim().slice(0, 100) || 'Pantry'
+		}));
 		const updated = addPantryItems(kitchen, additions, currentCalendarNow());
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
@@ -3941,37 +3920,10 @@
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
 		}
-		const existingKeys = new Set(
-			kitchen.pantry
-				.filter((item) => !item.sample && !item.expires?.trim())
-				.map(
-					(item) => `${normalizeIngredientName(item.name)}\u0000${unitInfo(item.unit).dimension}`
-				)
-		);
-		let lotCount = kitchen.pantry.length;
-		const accepted: AppState['shopping'] = [];
-		for (const item of checked) {
-			const name = item.name.trim().slice(0, 200);
-			const unit = item.unit.trim().slice(0, 40);
-			if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity <= 0) continue;
-			const normalized = normalizeIngredientName(name);
-			if (!normalized) continue;
-			const key = `${normalized}\u0000${unitInfo(unit).dimension}`;
-			if (!existingKeys.has(key)) {
-				if (lotCount >= 1_000) continue;
-				existingKeys.add(key);
-				lotCount += 1;
-			}
-			accepted.push({
-				...item,
-				name,
-				unit,
-				quantity: Math.min(1_000_000, item.quantity)
-			});
-		}
+		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, checked);
 		if (!accepted.length) {
 			notify(
-				kitchen.pantry.length >= 1_000
+				skippedCapacity > 0
 					? 'Your pantry can hold up to 1,000 ingredients.'
 					: 'Enter a quantity above zero before moving purchased items.'
 			);

@@ -811,6 +811,55 @@ export function retireCheckedShoppingItems(
 	});
 }
 
+const MAX_PANTRY_ITEMS = 1_000;
+
+function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
+	return !item.sample && !item.expires?.trim();
+}
+
+/**
+ * Gate incoming pantry items against the 1,000-lot ceiling while normalizing name,
+ * unit (with optional fallback), and 6-decimal quantity bounds. Mergeable unexpired
+ * non-sample buckets pass even at full capacity; new buckets reserve remaining slots.
+ */
+export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity' | 'unit'>>(
+	pantry: readonly Ingredient[],
+	items: readonly T[],
+	options?: { fallbackUnit?: string }
+): { accepted: T[]; skippedCapacity: number } {
+	const existingKeys = new Set(
+		pantry.filter(isMergeablePantryLot).map((item) => bucketKey(item.name, item.unit))
+	);
+	const fallbackUnit = options?.fallbackUnit?.trim().slice(0, 40) ?? '';
+	let lotCount = pantry.length;
+	let skippedCapacity = 0;
+	const accepted: T[] = [];
+	for (const item of items) {
+		const name = item.name.trim().slice(0, 200);
+		const unit = item.unit.trim().slice(0, 40) || fallbackUnit;
+		if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity < MIN_SHOPPING_QUANTITY)
+			continue;
+		if (!normalizeName(name)) continue;
+		const hasExpiry = Boolean((item as { expires?: string }).expires?.trim());
+		const key = bucketKey(name, unit);
+		if (hasExpiry || !existingKeys.has(key)) {
+			if (lotCount >= MAX_PANTRY_ITEMS) {
+				skippedCapacity += 1;
+				continue;
+			}
+			if (!hasExpiry) existingKeys.add(key);
+			lotCount += 1;
+		}
+		accepted.push({
+			...item,
+			name,
+			unit,
+			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
+		});
+	}
+	return { accepted, skippedCapacity };
+}
+
 /** Merge structured or manual additions into pantry stock while preserving recognized categories. */
 export function mergePantryAdditions(
 	pantry: Ingredient[],
@@ -833,7 +882,13 @@ export function mergePantryAdditions(
 		const trimmedName = item.name.trim().slice(0, 200);
 		const quantity = Number(item.quantity);
 		const trimmedUnit = item.unit.trim();
-		if (!trimmedName || !Number.isFinite(quantity) || !(quantity > 0) || !trimmedUnit) continue;
+		if (
+			!trimmedName ||
+			!Number.isFinite(quantity) ||
+			quantity < MIN_SHOPPING_QUANTITY ||
+			!trimmedUnit
+		)
+			continue;
 		const normalizedName = normalizeName(trimmedName);
 		if (!normalizedName) continue;
 		const unit = unitInfo(trimmedUnit);
@@ -874,20 +929,15 @@ export function mergePantryAdditions(
 	};
 
 	for (const [key, bucket] of buckets) {
-		const [normalizedName] = key.split('\u0000');
 		const destination = result.find(
-			(item) =>
-				!item.sample &&
-				normalizeName(item.name) === normalizedName &&
-				unitInfo(item.unit).dimension === bucket.unit.dimension &&
-				!item.expires?.trim()
+			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
 		);
 		if (destination) {
 			const baseline = Number.isFinite(destination.quantity)
 				? Math.max(0, destination.quantity)
 				: 0;
 			destination.quantity = Math.min(
-				1_000_000,
+				MAX_SHOPPING_QUANTITY,
 				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
 			);
 			if (!destination.category?.trim()) {
@@ -895,23 +945,33 @@ export function mergePantryAdditions(
 			}
 			continue;
 		}
-		if (result.length >= 1_000) continue;
+		if (result.length >= MAX_PANTRY_ITEMS) continue;
+		const quantity = Math.min(
+			MAX_SHOPPING_QUANTITY,
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
+		);
+		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
 		result.push({
 			id: allocateId(),
 			name: bucket.name,
-			quantity: Math.min(1_000_000, roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)),
+			quantity,
 			unit: bucket.unit.display.slice(0, 40),
 			category: bucket.category.slice(0, 100) || 'Pantry'
 		});
 	}
 
 	for (const item of datedAdditions) {
-		if (result.length >= 1_000) break;
+		if (result.length >= MAX_PANTRY_ITEMS) break;
+		const quantity = Math.min(
+			MAX_SHOPPING_QUANTITY,
+			roundPantryQuantity(item.quantityBase / item.unit.factor)
+		);
+		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 		result.push({
 			id: allocateId(),
 			name: item.name,
-			quantity: Math.min(1_000_000, roundPantryQuantity(item.quantityBase / item.unit.factor)),
+			quantity,
 			unit: item.unit.display.slice(0, 40),
 			category: item.category.slice(0, 100) || 'Pantry',
 			expires: item.expires
@@ -952,47 +1012,19 @@ export function addPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const existingKeys = new Set(
-		state.pantry
-			.filter((item) => !item.sample && !item.expires?.trim())
-			.map((item) => bucketKey(item.name, item.unit))
-	);
-	let lotCount = state.pantry.length;
-	const accepted: PantryAddition[] = [];
-	for (const item of additions) {
-		const name = item.name.trim().slice(0, 200);
-		const quantity = Number(item.quantity);
-		const unit = item.unit.trim().slice(0, 40);
-		if (!name || !unit || !Number.isFinite(quantity) || !(quantity > 0)) continue;
-		const normalized = normalizeName(name);
-		if (!normalized) continue;
-		const hasExpiry = Boolean(item.expires?.trim());
-		const key = `${normalized}\u0000${unitInfo(unit).dimension}`;
-		if (hasExpiry || !existingKeys.has(key)) {
-			if (lotCount >= 1_000) continue;
-			if (!hasExpiry) existingKeys.add(key);
-			lotCount += 1;
-		}
-		accepted.push({
-			name,
-			quantity: Math.min(1_000_000, quantity),
-			unit,
-			category: item.category,
-			expires: item.expires
-		});
-	}
+	const normalized = additions.map((item) => ({
+		...item,
+		quantity:
+			item.quantity === null ||
+			item.quantity === undefined ||
+			(typeof item.quantity === 'string' && item.quantity.trim() === '')
+				? Number.NaN
+				: Number(item.quantity)
+	}));
+	const { accepted } = gatePantryIntake(state.pantry, normalized);
 	const weeks = activeWeeklyScopes(state.shopping);
 	const pantry = mergePantryAdditions(state.pantry, accepted, createId);
-	const shopping = retireCheckedShoppingItems(
-		state.shopping,
-		accepted.map((item) => ({
-			name: item.name,
-			quantity: Number(item.quantity),
-			unit: item.unit,
-			expires: item.expires
-		})),
-		safeNow
-	);
+	const shopping = retireCheckedShoppingItems(state.shopping, accepted, safeNow);
 	return refreshWeeks({ ...state, pantry, shopping }, weeks, safeNow);
 }
 
@@ -1007,34 +1039,8 @@ export function movePurchasesToPantry(
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const checked = state.shopping.filter((item) => item.checked);
-	const existingKeys = new Set(
-		state.pantry
-			.filter((item) => !item.sample && !item.expires?.trim())
-			.map((item) => bucketKey(item.name, item.unit))
-	);
-	let lotCount = state.pantry.length;
-	const accepted: ShoppingItem[] = [];
-	const acceptedIds = new Set<string>();
-	for (const item of checked) {
-		const name = item.name.trim().slice(0, 200);
-		const unit = item.unit.trim().slice(0, 40);
-		if (!name || !unit || !Number.isFinite(item.quantity) || !(item.quantity > 0)) continue;
-		const normalized = normalizeName(name);
-		if (!normalized) continue;
-		const key = `${normalized}\u0000${unitInfo(unit).dimension}`;
-		if (!existingKeys.has(key)) {
-			if (lotCount >= 1_000) continue;
-			existingKeys.add(key);
-			lotCount += 1;
-		}
-		accepted.push({
-			...item,
-			name,
-			unit,
-			quantity: Math.min(1_000_000, item.quantity)
-		});
-		acceptedIds.add(item.id);
-	}
+	const { accepted } = gatePantryIntake(state.pantry, checked);
+	const acceptedIds = new Set(accepted.map((item) => item.id));
 	const weeks = activeWeeklyScopes(state.shopping);
 	const pantry = transferPurchasedItemsToPantry(state.pantry, accepted, createId);
 	const shopping = state.shopping.filter((item) => !acceptedIds.has(item.id));
