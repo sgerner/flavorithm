@@ -158,7 +158,7 @@ export async function runConcurrentModelCatalog(options: {
 export async function runOpenSettingsWorkflow(options: {
 	initialUserId: string | null;
 	getCurrentUserId: () => string | null;
-	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean; sessionExpired?: boolean }>;
 	loadConnectionsAndCatalog: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
 	onAuthError?: (error: unknown) => void;
@@ -179,6 +179,7 @@ export async function runOpenSettingsWorkflow(options: {
 	}
 	const currentUserId = options.getCurrentUserId();
 	if (!currentUserId) return;
+	if (authResult.status === 'fulfilled' && Boolean(authResult.value.sessionExpired)) return;
 
 	const authReloadedState =
 		authResult.status === 'fulfilled' && Boolean(authResult.value.stateLoaded);
@@ -235,7 +236,7 @@ export async function runHouseholdTransition<
  */
 export async function runReconnectWorkflow<TState = { state?: AppState | null }>(options: {
 	hadPreviousUser: boolean;
-	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean; sessionExpired?: boolean }>;
 	getCurrentUser: () => User | null;
 	onSignedOut: () => void;
 	restoreContext: (user: User) => void;
@@ -245,6 +246,7 @@ export async function runReconnectWorkflow<TState = { state?: AppState | null }>
 	retrySync: () => Promise<void>;
 }): Promise<void> {
 	const auth = await options.refreshAuth();
+	if (auth.sessionExpired) return;
 	const currentUser = options.getCurrentUser();
 	if (!currentUser) {
 		options.onSignedOut();

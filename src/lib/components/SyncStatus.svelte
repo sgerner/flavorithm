@@ -14,7 +14,9 @@
 		retry,
 		resolve,
 		exportPending,
-		error = ''
+		error = '',
+		sessionExpired = false,
+		signIn = undefined
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -26,10 +28,12 @@
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
 		error?: string;
+		sessionExpired?: boolean;
+		signIn?: () => void;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
-	let reviewOpen = $derived(review && conflicts.length > 0);
+	let reviewOpen = $derived(review && conflicts.length > 0 && !sessionExpired);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -114,13 +118,18 @@
 	}
 </script>
 
-{#if online && ready && !pending && !syncing && !conflicts.length && !error}
+{#if online && ready && !pending && !syncing && !conflicts.length && !error && !sessionExpired}
 	<p class="muted" role="status">Kitchen saved</p>
 {:else}
 	<section class="sync-notice" aria-label="Kitchen synchronization" in:revealMotion|global>
 		<div role="status">
 			{#if !online}<CloudOff size={18} /><span
 					>Offline{pending ? ' · Changes pending on this device' : ''}</span
+				>
+			{:else if sessionExpired}<span
+					>{pending
+						? 'Session expired · Changes saved on this device'
+						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 			{:else if syncing}<RefreshCw size={18} /><span>Syncing your kitchen…</span>
@@ -139,7 +148,9 @@
 			{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
 		</div>
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
-		{#if conflicts.length}
+		{#if sessionExpired && signIn}
+			<button class="primary" type="button" onclick={signIn}>Sign in to sync</button>
+		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
 				expanded={reviewOpen}
@@ -149,7 +160,7 @@
 		{:else if online && !syncing}<button class="secondary" type="button" onclick={retry}
 				>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if (pending || sessionExpired || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>

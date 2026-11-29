@@ -3,17 +3,21 @@ import { type Cookies } from '@sveltejs/kit';
 import * as oidc from 'openid-client';
 import {
 	ApiError,
+	OIDC_MAX_SESSION_AGE_MS,
 	consumeOidcLoginTransaction,
 	createOidcLoginTransaction,
 	createOidcSession,
 	deleteSession,
 	ensureProxyBindingSession,
 	getUserFromOidcSession,
+	refreshOidcSession,
 	revokeProxyBindingSession,
 	revokeOidcSession as revokeOidcSessionRecord,
 	resolveExternalIdentity
 } from '#lib/server/db.ts';
 import type { User } from '#lib/types.ts';
+
+export { OIDC_MAX_SESSION_AGE_MS };
 
 export type AuthMode = 'local' | 'oidc' | 'proxy';
 export type RuntimeAuthMode = AuthMode | 'invalid';
@@ -318,9 +322,16 @@ export async function completeOidcLogin(input: { callbackUrl: URL; cookies: Cook
 		emailVerified
 	});
 	const tokenExpiresAt = typeof claims.exp === 'number' ? claims.exp * 1000 : 0;
-	const ttlMs = Math.min(settings.sessionTtlMs, tokenExpiresAt - Date.now());
-	if (ttlMs <= 0) throw new ApiError(401, 'The identity provider returned an expired identity');
-	const session = createOidcSession(user, settings.issuer, subject, settings.clientId, ttlMs);
+	if (tokenExpiresAt <= Date.now()) {
+		throw new ApiError(401, 'The identity provider returned an expired identity');
+	}
+	const session = createOidcSession(
+		user,
+		settings.issuer,
+		subject,
+		settings.clientId,
+		settings.sessionTtlMs
+	);
 	return { user, ...session, returnTo: safeReturnTo(transaction.returnTo, settings.origin) };
 }
 
@@ -470,7 +481,25 @@ export function revokeOidcSession(token: string | undefined): void {
 	revokeOidcSessionRecord(token);
 }
 
+export function authenticateOidcSession(
+	token: string | undefined,
+	options?: { renew?: boolean }
+): { user: User; token: string; expiresAt: number; setCookie: boolean } | null {
+	const settings = oidcSettings();
+	if (!settings) return null;
+	return refreshOidcSession(
+		token,
+		settings.issuer,
+		settings.clientId,
+		settings.sessionTtlMs,
+		OIDC_MAX_SESSION_AGE_MS,
+		options?.renew !== false
+	);
+}
+
 export function getSsoUserFromSession(token: string | undefined): User | null {
 	const settings = oidcSettings();
-	return settings ? getUserFromOidcSession(token, settings.issuer, settings.clientId) : null;
+	return settings
+		? getUserFromOidcSession(token, settings.issuer, settings.clientId, OIDC_MAX_SESSION_AGE_MS)
+		: null;
 }

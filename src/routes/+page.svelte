@@ -238,11 +238,13 @@
 	let runtimeLogoutUrl = $state<string | null>(null);
 	let providerLoginUrl = $derived(authMetadataLoaded ? runtimeLoginUrl : data.loginUrl);
 	let providerLogoutUrl = $derived(authMetadataLoaded ? runtimeLogoutUrl : data.logoutUrl);
+	const SESSION_EXPIRED_MESSAGE = 'Your session expired. Sign in again to sync your changes.';
 	let online = $state(true);
 	let syncReady = $state(false);
 	let pendingSync = $state(false);
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
+	let sessionExpired = $state(false);
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
 	let kitchenSync: ReturnType<typeof createKitchenSync> | undefined;
@@ -462,6 +464,7 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
+		sessionExpired = false;
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		kitchenLoaded = false;
@@ -477,6 +480,78 @@
 		currentInviteId = '';
 		joinCode = '';
 		resetPantryFilters();
+	}
+	function clearExpiredLocalIdentity() {
+		cancelScan(true);
+		clearVoiceSession();
+		pantryInput = '';
+		importSession = emptyImportSession();
+		resumeDialog = '';
+		clearPendingAIState();
+		clearAIConnectionState();
+		clearHouseholdViewState();
+		kitchenSync?.clearContext();
+		user = null;
+		sessionExpired = false;
+		inviteCode = '';
+		currentInviteId = '';
+		joinCode = '';
+		members = [];
+		householdInvites = [];
+		canManageHousehold = false;
+		resetPantryFilters();
+		stateEtag = null;
+		kitchen = createInitialState();
+		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+		kitchenLoaded = true;
+		try {
+			safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
+		} catch {
+			// Ignore blocked browser storage.
+		}
+	}
+	function handleExpiredSession(message = SESSION_EXPIRED_MESSAGE) {
+		clearTimeout(saveTimer);
+		if (!user) {
+			if (managedAuth) {
+				clearManagedIdentity();
+				renewManagedSession({ status: 401 });
+			}
+			return;
+		}
+		if (ready && (!managedAuth || kitchenLoaded)) {
+			kitchenSync?.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+		}
+		const nextMessage = message.trim() || SESSION_EXPIRED_MESSAGE;
+		sessionExpired = true;
+		kitchenSync?.reportError(nextMessage);
+		syncErrors = nextMessage;
+	}
+	function startSessionRenewal() {
+		if (user) {
+			commitInlineEdits();
+			if (ready && (!managedAuth || kitchenLoaded)) {
+				kitchenSync?.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+			}
+		}
+		sessionExpired = false;
+		if (installationAuthMode === 'oidc') {
+			clearManagedIdentity();
+			window.location.assign(providerLoginUrl ?? '/auth/login');
+			return;
+		}
+		if (installationAuthMode === 'proxy') {
+			clearManagedIdentity();
+			window.location.reload();
+			return;
+		}
+		if (installationAuthMode === 'invalid') {
+			notify('Sign-in is unavailable because authentication is misconfigured.');
+			return;
+		}
+		if (user) clearExpiredLocalIdentity();
+		authMode = 'login';
+		modal = 'auth';
 	}
 	function renewManagedSession(error: unknown) {
 		if (!navigator.onLine || (error as { status?: number })?.status !== 401) return;
@@ -736,6 +811,11 @@
 		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
+		if (managedAuth && previousUser && !nextUser && !modeChanged) {
+			handleExpiredSession();
+			return { ...data, stateLoaded: false, sessionExpired: true };
+		}
+		sessionExpired = false;
 		const changedIdentity =
 			Boolean(previousUser) !== Boolean(nextUser) ||
 			Boolean(
@@ -779,7 +859,7 @@
 					stateLoaded = true;
 					if (online && kitchenSync?.snapshot()) await retrySync();
 				} catch (e) {
-					kitchenSync?.failLoad((e as Error).message);
+					if (!sessionExpired) kitchenSync?.failLoad((e as Error).message);
 					throw e;
 				}
 			} else if (managedAuth) {
@@ -802,11 +882,11 @@
 				stateLoaded = true;
 				if (online && kitchenSync?.snapshot()) await retrySync();
 			} catch (e) {
-				kitchenSync?.failLoad((e as Error).message);
+				if (!sessionExpired) kitchenSync?.failLoad((e as Error).message);
 				throw e;
 			}
 		}
-		return { ...data, stateLoaded };
+		return { ...data, stateLoaded, sessionExpired: false };
 	}
 	const nav = [
 		{ id: 'discover', name: 'Discover', icon: LayoutGrid },
@@ -1183,6 +1263,50 @@
 			}
 		});
 	}
+	async function readResponsePayload(
+		response: Response
+	): Promise<{ parsed: boolean; data: any; text: string }> {
+		const contentType = response.headers?.get?.('content-type') ?? '';
+		if (
+			typeof response.text === 'function' &&
+			contentType &&
+			!contentType.toLowerCase().includes('json')
+		) {
+			try {
+				return { parsed: false, data: null, text: (await response.text()).trim() };
+			} catch {
+				return { parsed: false, data: null, text: '' };
+			}
+		}
+		try {
+			return { parsed: true, data: await response.json(), text: '' };
+		} catch {
+			return { parsed: false, data: null, text: '' };
+		}
+	}
+	function isSessionExpiredResponse(
+		response: Response,
+		payload: { parsed: boolean; data: any }
+	): boolean {
+		if (managedAuth && response.status === 403 && !payload.parsed) return true;
+		if (response.status !== 401) return false;
+		if (!payload.parsed) return true;
+		return (
+			payload.data?.code === 'session_expired' || payload.data?.error === 'Authentication required'
+		);
+	}
+	function extractResponseErrorMessage(
+		payload: { parsed: boolean; data: any; text: string },
+		fallback: string
+	): string {
+		if (typeof payload.data?.error === 'string' && payload.data.error.trim()) {
+			return payload.data.error.trim();
+		}
+		if (payload.text && !payload.text.startsWith('<')) {
+			return payload.text.slice(0, 200);
+		}
+		return fallback;
+	}
 	async function request(url: string, body?: unknown, method = 'POST', signal?: AbortSignal) {
 		const headers: Record<string, string> =
 			body === undefined ? {} : { 'Content-Type': 'application/json' };
@@ -1197,39 +1321,34 @@
 			body: body === undefined ? undefined : JSON.stringify(body)
 		});
 		if (managedAuth && response.redirected) {
-			clearManagedIdentity();
-			renewManagedSession({ status: 401 });
-			throw new Error('Your organization session needs to be renewed.');
+			handleExpiredSession('Your organization session needs to be renewed.');
+			throw Object.assign(new Error('Your organization session needs to be renewed.'), {
+				status: 401
+			});
 		}
-		let data: any;
-		try {
-			data = await response.json();
-		} catch (error) {
-			if (managedAuth && (response.status === 401 || response.status === 403)) {
-				clearManagedIdentity();
-				renewManagedSession({ status: 401 });
-			}
-			throw error;
-		}
+		const payload = await readResponsePayload(response);
 		if (!response.ok) {
-			if (
-				response.status === 401 &&
-				managedAuth &&
-				(data?.code === 'session_expired' || data?.error === 'Authentication required')
-			) {
-				clearManagedIdentity();
-				renewManagedSession({ status: 401 });
+			if (isSessionExpiredResponse(response, payload)) {
+				handleExpiredSession();
 			}
 			if (response.status === 412 || response.status === 428) {
 				clearTimeout(saveTimer);
 				void reconnectKitchen();
 				notify('Your household changed in another tab. Checking for updates.');
 			}
-			throw Object.assign(new Error(data.error || 'Something went wrong. Please try again.'), {
+			const message = extractResponseErrorMessage(
+				payload,
+				'Something went wrong. Please try again.'
+			);
+			throw Object.assign(new Error(message), {
 				status: response.status,
-				...(typeof data?.code === 'string' ? { code: data.code } : {})
+				...(typeof payload.data?.code === 'string' ? { code: payload.data.code } : {})
 			});
 		}
+		if (!payload.parsed) {
+			throw new Error('Something went wrong. Please try again.');
+		}
+		const data = payload.data;
 		if (url === '/api/state') stateEtag = data.state ? response.headers.get('etag') : null;
 		return data;
 	}
@@ -1277,7 +1396,7 @@
 		}
 		if (user) kitchenSync?.stage(sanitized);
 		clearTimeout(saveTimer);
-		if (user && pendingSync && !syncing && !syncErrors && online)
+		if (user && pendingSync && !syncing && !syncErrors && !sessionExpired && online)
 			saveTimer = setTimeout(() => {
 				void retrySync();
 			}, 500);
@@ -1323,11 +1442,33 @@
 				identity: { userId: owner.id, householdId: owner.householdId },
 				get: async () => {
 					const response = await fetch('/api/state');
-					const data = await response.json();
-					if (!response.ok)
-						throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
-							status: response.status
+					if (managedAuth && response.redirected) {
+						handleExpiredSession('Your organization session needs to be renewed.');
+						throw Object.assign(new Error('Your organization session needs to be renewed.'), {
+							status: 401
 						});
+					}
+					const payload = await readResponsePayload(response);
+					if (!response.ok) {
+						if (isSessionExpiredResponse(response, payload)) {
+							handleExpiredSession();
+							throw Object.assign(new Error(SESSION_EXPIRED_MESSAGE), { status: 401 });
+						}
+						throw Object.assign(
+							new Error(extractResponseErrorMessage(payload, 'Could not load your kitchen.')),
+							{ status: response.status }
+						);
+					}
+					if (!payload.parsed || !payload.data || typeof payload.data !== 'object') {
+						throw new Error('Could not load your kitchen.');
+					}
+					const data = payload.data;
+					if (
+						(typeof data.userId === 'string' && data.userId !== owner.id) ||
+						(typeof data.householdId === 'string' && data.householdId !== owner.householdId)
+					) {
+						void refreshAuth().catch(() => {});
+					}
 					return {
 						state: data.state || createNewUserState(),
 						etag: response.headers.get('etag') || '',
@@ -1348,11 +1489,30 @@
 							expectedHouseholdId: owner.householdId
 						})
 					});
-					const data = await response.json();
-					if (!response.ok)
-						throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
-							status: response.status
+					if (managedAuth && response.redirected) {
+						handleExpiredSession('Your organization session needs to be renewed.');
+						throw Object.assign(new Error('Your organization session needs to be renewed.'), {
+							status: 401
 						});
+					}
+					const payload = await readResponsePayload(response);
+					if (!response.ok) {
+						if (isSessionExpiredResponse(response, payload)) {
+							handleExpiredSession();
+							throw Object.assign(new Error(SESSION_EXPIRED_MESSAGE), { status: 401 });
+						}
+						if (response.status === 409) {
+							void refreshAuth().catch(() => {});
+						}
+						throw Object.assign(
+							new Error(extractResponseErrorMessage(payload, 'Could not sync your kitchen.')),
+							{ status: response.status }
+						);
+					}
+					if (!payload.parsed || !payload.data || typeof payload.data !== 'object') {
+						throw new Error('Could not sync your kitchen.');
+					}
+					const data = payload.data;
 					return { state: data.state, etag: response.headers.get('etag') || '' };
 				}
 			})
@@ -1463,11 +1623,12 @@
 						}
 					} catch (stateError) {
 						syncing = false;
-						kitchenSync?.failLoad((stateError as Error).message);
-						if (managedAuth) renewManagedSession(stateError);
-						notify(
-							'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
-						);
+						if (!sessionExpired) {
+							kitchenSync?.failLoad((stateError as Error).message);
+							notify(
+								'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
+							);
+						}
 					}
 				}
 				if (verificationToken && !managedAuth) {
@@ -1526,7 +1687,6 @@
 		const connectionChanged = () => {
 			online = navigator.onLine;
 			if (online) void reconnectKitchen();
-			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
 			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
@@ -1563,11 +1723,13 @@
 		try {
 			await kitchenSync.sync(prefer, prefer ? (expectedEtag ?? reviewedEtag) : undefined);
 		} catch (e) {
-			syncErrors = (e as Error).message;
-			if (managedAuth) {
-				clearManagedIdentity();
-				renewManagedSession(e);
+			if ((e as { status?: number })?.status === 401) {
+				handleExpiredSession((e as Error).message);
+				return;
 			}
+			const message = (e as Error).message || 'Could not sync your kitchen.';
+			kitchenSync.reportError(message);
+			syncErrors = message;
 		}
 	}
 	async function reconnectKitchen() {
@@ -1596,12 +1758,11 @@
 				retrySync: () => retrySync()
 			});
 		} catch (e) {
-			kitchenSync?.failLoad((e as Error).message);
-			syncErrors = (e as Error).message;
-			if (managedAuth) {
-				clearManagedIdentity();
-				renewManagedSession(e);
-			}
+			if ((e as { status?: number })?.status === 401 && sessionExpired) return;
+			const message = (e as Error).message || 'Could not reconnect your kitchen.';
+			if (syncReady) kitchenSync?.reportError(message);
+			else kitchenSync?.failLoad(message);
+			syncErrors = message;
 		}
 	}
 	function exportPendingChanges() {
@@ -1786,6 +1947,7 @@
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
 					password = '';
+					sessionExpired = false;
 					showStarter = false;
 					clearHouseholdViewState();
 					stateEtag = null;
@@ -1878,6 +2040,7 @@
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			sessionExpired = false;
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -4177,6 +4340,7 @@
 				// Ignore blocked browser storage.
 			}
 			user = null;
+			sessionExpired = false;
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -4565,7 +4729,9 @@
 					pending={pendingSync}
 					syncing={sendingSync}
 					{conflicts}
-					error={syncErrors}
+					error={syncErrors || (sessionExpired ? SESSION_EXPIRED_MESSAGE : '')}
+					{sessionExpired}
+					signIn={startSessionRenewal}
 					retry={() => {
 						void reconnectKitchen();
 					}}

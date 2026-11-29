@@ -2,13 +2,13 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { getUserFromSession } from '#lib/server/db.ts';
 import {
 	SESSION_COOKIE,
+	authenticateOidcSession,
 	authenticateProxyRequest,
 	ensureProxyRequestBinding,
 	getAuthMode,
 	isAuthModeConfigured,
 	requestOriginIsSecure,
 	setOidcSessionCookie,
-	getSsoUserFromSession,
 	revokeProxyRequestBinding
 } from '#lib/server/sso.ts';
 
@@ -143,9 +143,24 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (mode === 'local') {
 			event.locals.user = getUserFromSession(event.cookies.get(SESSION_COOKIE));
 		} else if (mode === 'oidc') {
-			// The cookie name is shared for compatibility with the existing app, but
-			// only a session created for this configured issuer and client is accepted.
-			event.locals.user = getSsoUserFromSession(event.cookies.get(SESSION_COOKIE));
+			if (isFrameworkAsset(path)) {
+				event.locals.user = null;
+			} else {
+				// The cookie name is shared for compatibility with the existing app, but
+				// only a session created for this configured issuer and client is accepted.
+				const session = authenticateOidcSession(event.cookies.get(SESSION_COOKIE), {
+					renew: path !== '/auth/logout'
+				});
+				event.locals.user = session?.user ?? null;
+				if (session?.setCookie) {
+					setOidcSessionCookie(
+						event.cookies,
+						session.token,
+						session.expiresAt,
+						requestOriginIsSecure(event.url, event.request)
+					);
+				}
+			}
 		} else if (isFrameworkAsset(path)) {
 			event.locals.user = null;
 		} else {

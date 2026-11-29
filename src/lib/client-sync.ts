@@ -541,6 +541,16 @@ export function createKitchenSync(options: {
 		emitStatus(context);
 	}
 
+	function reportError(message = 'Could not sync your kitchen.'): void {
+		const context = active;
+		if (!context || !isActive(context)) return;
+		context.loading = false;
+		const nextError = message.trim() || 'Could not sync your kitchen.';
+		if (!context.confirmed) context.loadError = nextError;
+		context.error = nextError;
+		emitStatus(context);
+	}
+
 	function initialize(user: User, remoteState: AppState, etag: string): void {
 		const previous = active;
 		const context = activate(user);
@@ -1049,6 +1059,7 @@ export function createKitchenSync(options: {
 	return {
 		prepare,
 		failLoad,
+		reportError,
 		initialize,
 		restore,
 		stage,
