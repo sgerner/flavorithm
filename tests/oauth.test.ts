@@ -27,6 +27,7 @@ type CodeData = {
 	scopes: string[];
 	challenge: string;
 	wrongNonce?: boolean;
+	onExchange?: () => void;
 };
 
 const codeData = new Map<string, CodeData>();
@@ -106,6 +107,7 @@ globalThis.fetch = async (input, init) => {
 			const verifier = form.get('code_verifier') ?? '';
 			const challenge = createHash('sha256').update(verifier).digest('base64url');
 			assert.equal(challenge, data.challenge, 'the original PKCE verifier is used at exchange');
+			data.onExchange?.();
 			return responseJson({
 				access_token: `access-${data.clientId}`,
 				refresh_token: `refresh-${data.clientId}`,
@@ -203,6 +205,7 @@ async function callbackFor(
 		wrongNonce?: boolean;
 		issuedClientId?: string;
 		includeClientId?: boolean;
+		onExchange?: () => void;
 	} = {}
 ): Promise<{ response: Response; code: string; clientId: string }> {
 	const clientId = options.issuedClientId ?? `oaiapp_test_${nextClientNumber++}`;
@@ -216,7 +219,8 @@ async function callbackFor(
 		clientId,
 		subject: options.subject ?? 'openai-subject-shared',
 		scopes: options.scopes ?? [...requestedScopes],
-		wrongNonce: options.wrongNonce
+		wrongNonce: options.wrongNonce,
+		onExchange: options.onExchange
 	});
 	const callback = new URL(authorizationUrl.searchParams.get('redirect_uri')!);
 	callback.searchParams.set('code', code);
@@ -234,6 +238,52 @@ test('callback validates state and nonce, consumes state once, and keeps a decli
 	callback.searchParams.set('state', 'wrong-state-value');
 	const badStateResponse = await nativeFetch(callback);
 	assert.equal(badStateResponse.status, 400);
+	assert.match(await badStateResponse.text(), /This ChatGPT connection could not be verified\./);
+
+	process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+	process.env.OPENAI_OAUTH_CLIENT_ID = 'flavorithm-hosted-state-check';
+	process.env.OPENAI_OAUTH_REDIRECT_URI =
+		'https://flavorithm.example/api/connections/chatgpt/callback';
+	try {
+		const binding = backend.getSessionBinding(user.token)!;
+		const hostedStart = await oauth.startChatGPTOAuth({
+			userId: user.user.id,
+			sessionBinding: binding,
+			appUrl: new URL('https://flavorithm.example/settings'),
+			mode: 'hosted'
+		});
+		const hostedState = new URL(hostedStart.authorizationUrl).searchParams.get('state')!;
+		const oversizedHostedCallback = new URL(process.env.OPENAI_OAUTH_REDIRECT_URI);
+		oversizedHostedCallback.searchParams.set('code', randomUUID());
+		oversizedHostedCallback.searchParams.set('state', 's'.repeat(257));
+		const oversizedHosted = await oauth.handleHostedChatGPTCallback(oversizedHostedCallback, {
+			userId: user.user.id,
+			sessionBinding: binding
+		});
+		assert.equal(oversizedHosted.status, 400);
+		assert.match(await oversizedHosted.text(), /This ChatGPT connection could not be verified\./);
+		const pendingCount = backend
+			.getDatabase()
+			.prepare('SELECT COUNT(*) AS count FROM chatgpt_oauth_pending WHERE user_id = ?')
+			.get(user.user.id) as { count: number };
+		assert.equal(
+			pendingCount.count,
+			1,
+			'oversized hosted state fails before consuming pending hosted transactions'
+		);
+		const validHostedCallback = new URL(process.env.OPENAI_OAUTH_REDIRECT_URI);
+		validHostedCallback.searchParams.set('state', hostedState);
+		validHostedCallback.searchParams.set('error', 'access_denied');
+		const validHosted = await oauth.handleHostedChatGPTCallback(validHostedCallback, {
+			userId: user.user.id,
+			sessionBinding: binding
+		});
+		assert.equal(validHosted.status, 200);
+	} finally {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		delete process.env.OPENAI_OAUTH_CLIENT_ID;
+		delete process.env.OPENAI_OAUTH_REDIRECT_URI;
+	}
 
 	const declined = await callbackFor(authorizationUrl, {
 		scopes: requestedScopes.filter((scope) => scope !== 'chatgpt.tokens.use.direct')
@@ -271,6 +321,36 @@ test('callback validates state and nonce, consumes state once, and keeps a decli
 	const wrongNonceUrl = await beginFlow(user);
 	const invalidIdentity = await callbackFor(wrongNonceUrl, { wrongNonce: true });
 	assert.equal(invalidIdentity.response.status, 401);
+	assert.match(
+		await invalidIdentity.response.text(),
+		/ChatGPT identity could not be verified\. Return to Flavorithm and start again\./
+	);
+
+	const mismatchUrl = await beginFlow(user, { accountId: account.id });
+	const mismatchedAccount = await callbackFor(mismatchUrl, {
+		issuedClientId: declined.clientId,
+		includeClientId: false,
+		subject: 'different-openai-subject'
+	});
+	assert.equal(mismatchedAccount.response.status, 401);
+	assert.match(
+		await mismatchedAccount.response.text(),
+		/The signed-in ChatGPT account does not match the selected connection\./
+	);
+
+	const secondLogin = await backend.loginUser(
+		'oauth-state@example.com',
+		'correct horse battery staple'
+	);
+	const expiringSessionUrl = await beginFlow({ ...user, token: secondLogin.token });
+	const expiredMidExchange = await callbackFor(expiringSessionUrl, {
+		onExchange: () => backend.deleteSession(secondLogin.token)
+	});
+	assert.equal(expiredMidExchange.response.status, 401);
+	assert.match(
+		await expiredMidExchange.response.text(),
+		/Your Flavorithm session expired\. Return to the app and sign in again\./
+	);
 	assert.equal(oauth.listChatGPTAccounts(user.user.id).length, 1);
 });
 
@@ -1784,6 +1864,63 @@ test('mapSignedInAIRouteError enforces one signed-in 401/409/503 error contract 
 	assert.equal(rateLimited.status, 429);
 	assert.equal(rateLimited.headers.get('retry-after'), '9');
 	assert.equal((await rateLimited.json()).code, 'rate_limited');
+
+	const personalAccount = storage.saveChatGPTAccount({
+		userId: hostOwner.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_personal_cleaner',
+		subject: 'personal-cleaner-sub',
+		email: 'personal-cleaner@example.com',
+		scopes: [...requestedScopes],
+		credentials: {
+			accessToken: 'personal-current-access',
+			refreshToken: 'personal-current-refresh',
+			idToken: 'personal-current-id'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	const staleTokenSharingError = mapSignedInAIRouteError(
+		Object.assign(
+			new ChatGPTInferenceError('Invalid sharing user.', 403, 'subscription_sharing_invalid_user'),
+			{ rejectedAccessToken: 'personal-stale-access' }
+		),
+		{
+			userId: hostOwner.user.id,
+			isChatGPTProvider: true,
+			personalAccountId: personalAccount.id,
+			fallbackMessage: 'AI failed'
+		}
+	);
+	assert.equal(staleTokenSharingError.status, 409);
+	assert.equal((await staleTokenSharingError.json()).code, 'chatgpt_reauth_required');
+	assert.ok(
+		storage.getChatGPTAccount(hostOwner.user.id, personalAccount.id)?.credentialEnvelope,
+		'mismatched rejectedAccessToken retains rotated personal credentials'
+	);
+
+	const matchingTokenSharingError = mapSignedInAIRouteError(
+		Object.assign(
+			new ChatGPTInferenceError('Invalid sharing user.', 403, 'subscription_sharing_invalid_user'),
+			{ rejectedAccessToken: 'personal-current-access' }
+		),
+		{
+			userId: hostOwner.user.id,
+			isChatGPTProvider: true,
+			personalAccountId: personalAccount.id,
+			fallbackMessage: 'AI failed'
+		}
+	);
+	assert.equal(matchingTokenSharingError.status, 409);
+	assert.equal((await matchingTokenSharingError.json()).code, 'chatgpt_reauth_required');
+	const clearedPersonal = storage.getChatGPTAccount(hostOwner.user.id, personalAccount.id)!;
+	assert.equal(
+		clearedPersonal.credentialEnvelope,
+		null,
+		'matching rejectedAccessToken clears personal credentials under lease'
+	);
+	assert.equal(clearedPersonal.refreshLockToken, null);
 });
 
 test('local OAuth key cache isolates FLAVORITHM_DB_PATH, preserves oauth.key precedence and 0o600 permissions, invalidates env fallback, and deduplicates connection decrypts', async (t) => {
