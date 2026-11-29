@@ -1572,6 +1572,19 @@ function compileSvelteServerComponent(
 	return { exports, sandbox };
 }
 
+const modalDialogServer = compileSvelteServerComponent(
+	'src/lib/components/ModalDialog.svelte',
+	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8')
+).exports.default;
+const mobileDrawerServer = compileSvelteServerComponent(
+	'src/lib/components/MobileDrawer.svelte',
+	readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8')
+).exports.default;
+const formFieldServer = compileSvelteServerComponent(
+	'src/lib/components/FormField.svelte',
+	readFileSync('src/lib/components/FormField.svelte', 'utf8')
+).exports.default;
+
 function renderContinuationPage(setup: (api: PageContinuationApi) => void): string {
 	const modMap: Record<string, unknown> = {
 		svelte,
@@ -1612,6 +1625,9 @@ function renderContinuationPage(setup: (api: PageContinuationApi) => void): stri
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: modalDialogServer },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: mobileDrawerServer },
+		'#lib/components/FormField.svelte': { __esModule: true, default: formFieldServer },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -2036,7 +2052,8 @@ test('handleWindowKeydown Escape invokes RecipeEditor.requestCancel so unsaved d
 					if (id === '#lib/recipe-collection.ts') return recipeCollectionMod;
 					if (id === '#lib/recipe-cover.ts') return coverMod;
 					if (id === '#lib/recipe-draft.ts') return recipeDraftMod;
-					if (id === './FormField.svelte') return { default: noopComponent };
+					if (id === './FormField.svelte' || id === '#lib/components/ModalDialog.svelte')
+						return { default: noopComponent };
 					throw new Error(`Unexpected RecipeEditor client dependency ${id}`);
 				},
 				Number,
