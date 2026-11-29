@@ -1047,6 +1047,10 @@ const pageHookCode = `
 		get editingRecipe() { return editingRecipe; },
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
 		get editingRecipeMode() { return editingRecipeMode; },
+		set recipeEditor(value: unknown) { recipeEditor = value as never; },
+		get importSession() { return importSession; },
+		set importSession(value: ImportSession) { importSession = value; },
+		get toastUndo() { return toastUndo; },
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
@@ -1110,6 +1114,9 @@ type PageFormApi = {
 	readonly authPasswordError: string;
 	editingRecipe: Recipe | null;
 	readonly editingRecipeMode: 'create' | 'edit';
+	recipeEditor: unknown;
+	importSession: importSessionMod.ImportSession;
+	readonly toastUndo: (() => void) | null;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (recipe: Recipe) => void;
@@ -1980,10 +1987,11 @@ test('RecipeEditor and +page Escape handling guard unsaved drafts, parse multi-l
 			disposeEditExisting();
 		}
 
-		// Verify second Escape confirms discard when confirmingDiscard is active.
+		// Verify window-level Escape (focus outside dialog) delegates through recipeEditor.handleEscape,
+		// and second Escape confirms discard when confirmingDiscard is active.
 		pageApi.openNewRecipe();
 		const disposeConfirmEsc = svelteClient.effect_root(() => {
-			editorCompiled.exports.default(
+			pageApi.recipeEditor = editorCompiled.exports.default(
 				{},
 				{
 					recipe: pageApi.editingRecipe!,
@@ -1999,19 +2007,19 @@ test('RecipeEditor and +page Escape handling guard unsaved drafts, parse multi-l
 		try {
 			editorApi.draft.title = 'Unsaved Sketch';
 			const first = makeEscapeEvent();
-			editorApi.handleDialogKeydown(first);
 			pageApi.handleWindowKeydown(first);
 			await svelteClient.tick();
 			await Promise.resolve();
+			assert.equal(first.defaultPrevented, true);
 			assert.equal(editorApi.confirmingDiscard, true);
 			assert.notEqual(pageApi.editingRecipe, null);
 
 			const second = makeEscapeEvent();
-			editorApi.handleDialogKeydown(second);
 			pageApi.handleWindowKeydown(second);
 			assert.equal(second.defaultPrevented, true);
 			assert.equal(pageApi.editingRecipe, null);
 		} finally {
+			pageApi.recipeEditor = undefined;
 			disposeConfirmEsc();
 		}
 	} finally {
@@ -2153,6 +2161,59 @@ test('RecipeImport review parses multi-line pastes and fractions and saves tags,
 			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
 			{ name: 'garlic', quantity: 2, unit: 'clove' }
 		]);
+
+		// #93 preservation: source Clear keeps reviewed draft & edited metadata intact on source view,
+		// and returning to review + saving + Undo restores the full importSession for further editing.
+		session.url = 'https://example.com/olive-oil-garlic';
+		session.text = 'Original notes';
+		importSessionMod.clearImportSourceInPlace(session);
+		assert.equal(session.url, '');
+		assert.equal(session.text, '');
+		assert.equal(session.reviewingDraft, false);
+		assert.ok(session.draft);
+		assert.deepEqual(session.draft?.tags, ['mediterranean', 'quick']);
+		assert.equal(session.draft?.image, uploadedCoverPath);
+		assert.equal(session.draft?.source, 'https://example.com/olive-oil-garlic');
+		session.reviewingDraft = true;
+
+		let pageUndoApi!: PageFormApi;
+		const pageForImport = compileClientScriptModule(
+			'src/routes/+page.svelte',
+			rawPageSource,
+			pageHookCode
+		);
+		pageForImport.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+			pageUndoApi = captured;
+		};
+		const disposePageUndo = svelteClient.effect_root(() => {
+			pageForImport.exports.default(
+				{},
+				{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			);
+		});
+		try {
+			pageUndoApi.modal = 'import';
+			pageUndoApi.importSession = importSessionMod.cloneImportSession(session);
+			pageUndoApi.saveImportedRecipe(savedRecipe);
+			assert.equal(pageUndoApi.modal, '');
+			assert.equal(pageUndoApi.importSession.draft, null);
+			assert.ok(pageUndoApi.toastUndo);
+
+			pageUndoApi.toastUndo();
+			const restoredSession: importSessionMod.ImportSession = pageUndoApi.importSession;
+			assert.equal(pageUndoApi.modal, 'import');
+			assert.equal(restoredSession.reviewingDraft, true);
+			assert.deepEqual(restoredSession.draft?.tags, ['mediterranean', 'quick']);
+			assert.equal(restoredSession.draft?.image, uploadedCoverPath);
+			assert.equal(restoredSession.draft?.source, 'https://example.com/olive-oil-garlic');
+			assert.deepEqual(restoredSession.draft?.ingredients, [
+				{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+				{ name: 'garlic', quantity: 2, unit: 'clove' }
+			]);
+		} finally {
+			disposePageUndo();
+			pageForImport.clearTimers();
+		}
 	} finally {
 		dispose();
 		importClientCompiled.clearTimers();

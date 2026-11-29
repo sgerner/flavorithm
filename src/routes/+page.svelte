@@ -529,6 +529,7 @@
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
+	let recipeEditor = $state<RecipeEditor>();
 	let recipeToDelete = $state<Recipe | null>(null);
 	let pantryInput = $state('');
 	let authMode = $state('register');
@@ -4970,7 +4971,8 @@
 		mobileNav = false;
 		if (modal) closeDialog();
 		else if (editingRecipe) {
-			if (!e.defaultPrevented) {
+			if (recipeEditor?.handleEscape) recipeEditor.handleEscape(e);
+			else {
 				editingRecipe = null;
 				editingRecipeMode = 'edit';
 			}
@@ -6192,6 +6194,7 @@
 		}}
 	/>{/if}
 {#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
+			bind:this={recipeEditor}
 			recipe={editingRecipe}
 			mode={editingRecipeMode}
 			canUploadCover={Boolean(user) && online}

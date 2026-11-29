@@ -247,15 +247,19 @@
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
 	}
-	function handleDialogKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Escape' || event.defaultPrevented) return;
-		event.preventDefault();
-		if (event.repeat) return;
+	export function handleEscape(event?: KeyboardEvent) {
+		if (event?.defaultPrevented) return;
+		event?.preventDefault?.();
+		if (event?.repeat) return;
 		if (confirmingDiscard) {
 			cancel();
 			return;
 		}
 		void requestCancel();
+	}
+	function handleDialogKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.defaultPrevented) return;
+		handleEscape(event);
 	}
 	async function keepEditing() {
 		confirmingDiscard = false;
@@ -294,8 +298,14 @@
 		if (pasteIngredientsText.trim()) {
 			const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
 			if (!applied.ok) {
+				const check = validateRecipeDraftFields(draft, {
+					tagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				});
 				pasteIngredientsError = applied.error;
 				pasteIngredientsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
 				submitted = true;
 				await tick();
 				if (!focusFirstInvalid(formEl)) {

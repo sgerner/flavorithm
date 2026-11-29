@@ -20,7 +20,7 @@
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
-	import { recipeImageError, recipePlaceholder } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import {
 		applyPastedIngredientLines,
 		createDraftBaseline,
@@ -540,8 +540,15 @@
 		if (pasteIngredientsText.trim()) {
 			const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
 			if (!applied.ok) {
+				const check = validateRecipeDraftFields(draft, {
+					tagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				});
 				pasteIngredientsError = applied.error;
 				pasteIngredientsOpen = true;
+				if (check.hasDetailErrors) moreDetailsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
 				draftSubmitted = true;
 				await tick();
 				if (alive && !focusFirstInvalid(draftFormEl)) {
@@ -1013,12 +1020,16 @@
 					/>
 				{/snippet}
 			</FormField>
-			<div class="cover-picker">
-				<img
-					src={draft.image || recipePlaceholder(draft)}
-					alt="Recipe cover preview"
-					onerror={(event) => recipeImageError(event, draft)}
-				/>
+			<div
+				class="cover-picker"
+				use:recipeCover={{
+					id: draft.id,
+					title: draft.title,
+					tags: draft.tags,
+					image: draft.image
+				}}
+			>
+				<img src={draft.image || recipePlaceholder(draft)} alt="Recipe cover preview" />
 				{#if canUploadCover}<input
 						hidden
 						type="file"
