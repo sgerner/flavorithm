@@ -4,19 +4,24 @@ import {
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
+import { parseIngredientLines } from '#lib/domain.ts';
 import {
 	validateLeftoverServings,
 	validateMealDate,
+	validatePantryInput,
 	validatePlannedServings
 } from '#lib/form-validation.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { emptyImportSession, type ImportSession } from '#lib/import-session.ts';
 import {
+	addPantryItems,
 	clearSampleData,
 	completeMeal,
 	deleteMeal,
 	deleteShoppingItem,
+	gatePantryIntake,
 	hasSampleData,
+	movePurchasesToPantry,
 	refreshWeekShopping,
 	restoreShoppingItem,
 	upsertMeal,
@@ -1269,4 +1274,141 @@ export function runEscapeKeydownWorkflow(options: {
 		options.preventDefault?.();
 		options.dismissToast?.(false, true);
 	}
+}
+
+export async function runAddIngredientsWorkflow(options: {
+	voiceBusy?: boolean;
+	busy?: boolean;
+	pantryInput: string;
+	setFormSubmitted: (submitted: boolean) => void;
+	focusInvalidField: () => Promise<void> | void;
+	commitInlineEdits: () => void;
+	getKitchen: () => AppState;
+	setPantryAndShopping: (pantry: AppState['pantry'], shopping: AppState['shopping']) => void;
+	pruneEditingShoppingState: () => void;
+	onAccepted: () => void;
+	notify: (message: string, undo?: () => void) => void;
+	createId?: () => string;
+}): Promise<boolean> {
+	if (options.voiceBusy || options.busy) return false;
+	if (validatePantryInput(options.pantryInput)) {
+		options.setFormSubmitted(true);
+		await options.focusInvalidField();
+		return false;
+	}
+	options.setFormSubmitted(false);
+	const boundedInput = options.pantryInput.slice(0, 20_000);
+	const segments = boundedInput
+		.split(/[,;\r\n]+(?![^\[\]]*\])/)
+		.map((value) => value.trim())
+		.filter(Boolean);
+	const parsed = parseIngredientLines(boundedInput);
+	const rejectedInput = Math.max(0, segments.length - parsed.length);
+	options.commitInlineEdits();
+	const currentKitchen = options.getKitchen();
+	const { accepted, skippedCapacity } = gatePantryIntake(currentKitchen.pantry, parsed, {
+		fallbackUnit: 'each'
+	});
+	if (!accepted.length) {
+		options.notify(
+			skippedCapacity > 0 && rejectedInput === 0
+				? 'Your pantry can hold up to 1,000 ingredients.'
+				: 'Enter at least one valid ingredient.'
+		);
+		return false;
+	}
+	const previousPantry = JSON.parse(JSON.stringify(currentKitchen.pantry)) as AppState['pantry'];
+	const previousShopping = JSON.parse(
+		JSON.stringify(currentKitchen.shopping)
+	) as AppState['shopping'];
+	const createId = options.createId ?? (() => globalThis.crypto.randomUUID());
+	const additions: AppState['shopping'] = accepted.map((item) => ({
+		id: createId(),
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit,
+		category: item.category.slice(0, 100),
+		checked: true
+	}));
+	const updated = addPantryItems(currentKitchen, additions);
+	options.setPantryAndShopping(updated.pantry, updated.shopping);
+	options.pruneEditingShoppingState();
+	const afterUpdate = options.getKitchen();
+	const appliedPantry = JSON.stringify(afterUpdate.pantry);
+	const appliedShopping = JSON.stringify(afterUpdate.shopping);
+	options.onAccepted();
+	const acceptedCount = additions.length;
+	const suffix =
+		skippedCapacity > 0
+			? ' (1,000-ingredient limit reached)'
+			: rejectedInput > 0
+				? ` (${rejectedInput} invalid ${rejectedInput === 1 ? 'entry' : 'entries'} skipped)`
+				: '';
+	options.notify(
+		`${acceptedCount} ingredient${acceptedCount === 1 ? '' : 's'} added to your pantry${suffix}.`,
+		() => {
+			const latest = options.getKitchen();
+			if (
+				JSON.stringify(latest.pantry) === appliedPantry &&
+				JSON.stringify(latest.shopping) === appliedShopping
+			) {
+				options.setPantryAndShopping(previousPantry, previousShopping);
+				options.pruneEditingShoppingState();
+			} else {
+				options.notify('Your pantry changed again. Review the current quantities before editing.');
+			}
+		}
+	);
+	return true;
+}
+
+export function runMovePurchasedToPantryWorkflow(options: {
+	commitInlineEdits: () => void;
+	getKitchen: () => AppState;
+	setPantryAndShopping: (pantry: AppState['pantry'], shopping: AppState['shopping']) => void;
+	pruneEditingShoppingState: () => void;
+	notify: (message: string, undo?: () => void) => void;
+}): boolean {
+	options.commitInlineEdits();
+	const currentKitchen = options.getKitchen();
+	const checked = currentKitchen.shopping.filter((item) => item.checked);
+	if (!checked.length) {
+		options.notify('Mark items purchased first to move them to your pantry.');
+		return false;
+	}
+	const { accepted, skippedCapacity } = gatePantryIntake(currentKitchen.pantry, checked);
+	if (!accepted.length) {
+		options.notify(
+			skippedCapacity > 0
+				? 'Your pantry can hold up to 1,000 ingredients.'
+				: 'Enter a quantity above zero before moving purchased items.'
+		);
+		return false;
+	}
+	const previousPantry = JSON.parse(JSON.stringify(currentKitchen.pantry)) as AppState['pantry'];
+	const previousShopping = JSON.parse(
+		JSON.stringify(currentKitchen.shopping)
+	) as AppState['shopping'];
+	const updated = movePurchasesToPantry(currentKitchen);
+	options.setPantryAndShopping(updated.pantry, updated.shopping);
+	options.pruneEditingShoppingState();
+	const afterUpdate = options.getKitchen();
+	const appliedPantry = JSON.stringify(afterUpdate.pantry);
+	const appliedShopping = JSON.stringify(afterUpdate.shopping);
+	options.notify(
+		`${accepted.length} purchased item${accepted.length === 1 ? '' : 's'} moved to your pantry.`,
+		() => {
+			const latest = options.getKitchen();
+			if (
+				JSON.stringify(latest.pantry) === appliedPantry &&
+				JSON.stringify(latest.shopping) === appliedShopping
+			) {
+				options.setPantryAndShopping(previousPantry, previousShopping);
+				options.pruneEditingShoppingState();
+			} else {
+				options.notify('Your kitchen changed again. Review the current values before editing.');
+			}
+		}
+	);
+	return true;
 }

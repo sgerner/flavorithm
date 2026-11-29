@@ -4,13 +4,16 @@ import test from 'node:test';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
 	applyOnboardingPreferences,
+	createToastController,
 	hasValidMealForm,
+	runAddIngredientsWorkflow,
 	runAddPlannedMealWorkflow,
 	runChoosePickedRecipeWorkflow,
 	runClearMealLeftoversWorkflow,
 	runConsumeLeftoverWorkflow,
 	runIdentityResetWorkflow,
 	runMarkMealCookedWorkflow,
+	runMovePurchasedToPantryWorkflow,
 	runRemovePlannedMealWorkflow,
 	runRemoveShoppingItemWorkflow,
 	runSaveMealChangesWorkflow
@@ -2198,4 +2201,218 @@ test('handleWindowKeydown dismisses one Escape layer at a time in strict precede
 	} finally {
 		dispose();
 	}
+});
+
+test('runAddIngredientsWorkflow and runMovePurchasedToPantryWorkflow enforce 1,000-lot capacity toasts and restore undo snapshots', async () => {
+	let kitchen = dataMod.createNewUserState();
+	let modal = '';
+	let pantryInput = '';
+	let stagedScanFile: File | null = null;
+	let formSubmitted = false;
+	let toast = '';
+	let toastActionLabel = 'Undo';
+	let toastUndo: (() => void) | null = null;
+	const getToastUndo = () => toastUndo;
+
+	const toastController = createToastController({
+		getToast: () => toast,
+		setToast: (value) => {
+			toast = value;
+		},
+		setToastUndo: (value) => {
+			toastUndo = value;
+		},
+		setToastActionLabel: (value) => {
+			toastActionLabel = value;
+		},
+		getDocument: () => undefined,
+		scheduleTimeout: () => 0
+	});
+
+	const addIngredients = async () => {
+		await runAddIngredientsWorkflow({
+			pantryInput,
+			setFormSubmitted: (submitted) => {
+				formSubmitted = submitted;
+			},
+			focusInvalidField: () => {},
+			commitInlineEdits: () => {},
+			getKitchen: () => kitchen,
+			setPantryAndShopping: (pantry, shopping) => {
+				kitchen.pantry = pantry;
+				kitchen.shopping = shopping;
+			},
+			pruneEditingShoppingState: () => {},
+			onAccepted: () => {
+				pantryInput = '';
+				stagedScanFile = null;
+				modal = '';
+			},
+			notify: toastController.notify
+		});
+	};
+
+	const movePurchasedToPantry = () => {
+		runMovePurchasedToPantryWorkflow({
+			commitInlineEdits: () => {},
+			getKitchen: () => kitchen,
+			setPantryAndShopping: (pantry, shopping) => {
+				kitchen.pantry = pantry;
+				kitchen.shopping = shopping;
+			},
+			pruneEditingShoppingState: () => {},
+			notify: toastController.notify
+		});
+	};
+
+	const makeFullPantry = (): AppState['pantry'] => [
+		...Array.from({ length: 998 }, (_, index) => ({
+			id: `lot-${index}`,
+			name: `staple-${index}`,
+			quantity: 1,
+			unit: 'each',
+			category: 'Pantry'
+		})),
+		{
+			id: 'lot-sample',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Pantry',
+			sample: true
+		},
+		{
+			id: 'lot-expiring',
+			name: 'milk',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Dairy',
+			expires: '2026-12-05'
+		}
+	];
+
+	// 1. addIngredients full overflow: shows capacity toast without mutating kitchen, pantryInput, stagedScanFile, or modal.
+	const stagedFile = { name: 'receipt.jpg' } as File;
+	kitchen = {
+		...dataMod.createNewUserState(),
+		pantry: makeFullPantry(),
+		shopping: [{ id: 's-oil', name: 'olive oil', quantity: 1, unit: 'tbsp', checked: true }]
+	};
+	modal = 'pantry';
+	stagedScanFile = stagedFile;
+	pantryInput = '1 tbsp extra virgin olive oil, 1 cup milk, 2 avocados';
+	await addIngredients();
+
+	assert.equal(formSubmitted, false);
+	assert.equal(toastActionLabel, 'Undo');
+	assert.equal(toast, 'Your pantry can hold up to 1,000 ingredients.');
+	assert.equal(toastUndo, null);
+	assert.equal(kitchen.pantry.length, 1_000);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-sample')?.quantity, 1);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-expiring')?.quantity, 1);
+	assert.equal(pantryInput, '1 tbsp extra virgin olive oil, 1 cup milk, 2 avocados');
+	assert.equal(stagedScanFile?.name, 'receipt.jpg');
+	assert.equal(modal, 'pantry');
+
+	// 2. addIngredients partial acceptance at 1,000 lots: preserves sub-0.01 quantities (0.005 tsp), merges
+	// unexpired non-sample lot with 6-decimal precision, slices 100-char category, retires matching checked
+	// shopping row, clears modal/input/stagedScanFile, and Undo restores both pantry & shopping.
+	kitchen = {
+		...dataMod.createNewUserState(),
+		pantry: makeFullPantry().slice(0, 999),
+		shopping: [
+			{ id: 'checked-saffron', name: 'saffron', quantity: 0.005, unit: 'tsp', checked: true }
+		]
+	};
+	const longBracketCategory = 'Spices'.padEnd(60, 'x');
+	pantryInput = `0.005 tsp saffron [${longBracketCategory}], 0.5773246 staple-0, 1 tbsp olive oil`;
+	await addIngredients();
+
+	assert.equal(toast, '2 ingredients added to your pantry (1,000-ingredient limit reached).');
+	assert.equal(pantryInput, '');
+	assert.equal(stagedScanFile, null);
+	assert.equal(modal, '');
+	assert.equal(kitchen.pantry.length, 1_000);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1.577325);
+	const addedSaffron = kitchen.pantry.find((item) => item.name === 'saffron');
+	assert.ok(addedSaffron);
+	assert.equal(addedSaffron.quantity, 0.005);
+	assert.equal(addedSaffron.unit, 'tsp');
+	assert.equal(addedSaffron.category, longBracketCategory);
+	assert.equal(kitchen.shopping.length, 0);
+	const undoAdd = getToastUndo();
+	assert.ok(undoAdd);
+
+	undoAdd();
+	assert.equal(kitchen.pantry.length, 999);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1);
+	assert.equal(kitchen.shopping.length, 1);
+	assert.equal(kitchen.shopping[0]!.id, 'checked-saffron');
+
+	// 3. movePurchasedToPantry full overflow vs zero/sub-minimum quantity early returns (even at 1,000 lots),
+	// then partial move with 0.005 / 6-decimal precision + Undo snapshot restoration.
+	kitchen = {
+		...dataMod.createNewUserState(),
+		pantry: makeFullPantry(),
+		shopping: [
+			{
+				id: 'buy-sample-oil',
+				name: 'extra virgin olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				checked: true
+			},
+			{ id: 'buy-expiring-milk', name: 'milk', quantity: 1, unit: 'cup', checked: true }
+		]
+	};
+	movePurchasedToPantry();
+	assert.equal(toast, 'Your pantry can hold up to 1,000 ingredients.');
+	assert.equal(toastUndo, null);
+	assert.equal(kitchen.shopping.length, 2);
+
+	kitchen = {
+		...dataMod.createNewUserState(),
+		pantry: makeFullPantry(),
+		shopping: [{ id: 'buy-zero', name: 'staple-0', quantity: 0, unit: 'each', checked: true }]
+	};
+	movePurchasedToPantry();
+	assert.equal(toast, 'Enter a quantity above zero before moving purchased items.');
+	assert.equal(toastUndo, null);
+	assert.equal(kitchen.shopping.length, 1);
+
+	kitchen = {
+		...dataMod.createNewUserState(),
+		pantry: makeFullPantry().slice(0, 999),
+		shopping: [
+			{ id: 'buy-saffron', name: 'saffron', quantity: 0.005, unit: 'tsp', checked: true },
+			{
+				id: 'buy-staple',
+				name: 'staple-0',
+				quantity: 0.5773246,
+				unit: 'pieces',
+				checked: true
+			},
+			{ id: 'buy-overflow', name: 'fresh basil', quantity: 1, unit: 'bunch', checked: true },
+			{ id: 'keep-unchecked', name: 'lemon', quantity: 2, unit: 'each', checked: false }
+		]
+	};
+	movePurchasedToPantry();
+	assert.equal(toast, '2 purchased items moved to your pantry.');
+	assert.equal(kitchen.pantry.length, 1_000);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1.577325);
+	assert.equal(kitchen.pantry.find((item) => item.name === 'saffron')?.quantity, 0.005);
+	assert.deepEqual(
+		kitchen.shopping.map((item) => item.id),
+		['buy-overflow', 'keep-unchecked']
+	);
+	const undoMove = getToastUndo();
+	assert.ok(undoMove);
+
+	undoMove();
+	assert.equal(kitchen.pantry.length, 999);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1);
+	assert.deepEqual(
+		kitchen.shopping.map((item) => item.id),
+		['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
+	);
 });
