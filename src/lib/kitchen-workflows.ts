@@ -693,14 +693,16 @@ export function retireCheckedShoppingItems(
 	});
 }
 
+const MAX_PANTRY_ITEMS = 1_000;
+
 function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
 	return !item.sample && !item.expires?.trim();
 }
 
 /**
  * Gate incoming pantry items against the 1,000-lot ceiling while normalizing name,
- * unit (with optional fallback), and quantity bounds. Mergeable unexpired non-sample
- * buckets pass even at full capacity; new buckets reserve remaining capacity slots.
+ * unit (with optional fallback), and 6-decimal quantity bounds. Mergeable unexpired
+ * non-sample buckets pass even at full capacity; new buckets reserve remaining slots.
  */
 export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity' | 'unit'>>(
 	pantry: readonly Ingredient[],
@@ -717,10 +719,11 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 	for (const item of items) {
 		const name = item.name.trim().slice(0, 200);
 		const unit = item.unit.trim().slice(0, 40) || fallbackUnit;
-		if (!name || !unit || !Number.isFinite(item.quantity) || !(item.quantity > 0)) continue;
+		if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity < MIN_SHOPPING_QUANTITY)
+			continue;
 		const key = bucketKey(name, unit);
 		if (!existingKeys.has(key)) {
-			if (lotCount >= 1_000) {
+			if (lotCount >= MAX_PANTRY_ITEMS) {
 				skippedCapacity += 1;
 				continue;
 			}
@@ -731,7 +734,7 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 			...item,
 			name,
 			unit,
-			quantity: Math.min(1_000_000, item.quantity)
+			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
 		});
 	}
 	return { accepted, skippedCapacity };
@@ -752,7 +755,7 @@ export function transferPurchasedItemsToPantry(
 		if (
 			!item.checked ||
 			!Number.isFinite(item.quantity) ||
-			!(item.quantity > 0) ||
+			item.quantity < MIN_SHOPPING_QUANTITY ||
 			!item.name.trim() ||
 			!item.unit.trim()
 		)
@@ -782,12 +785,17 @@ export function transferPurchasedItemsToPantry(
 				? Math.max(0, destination.quantity)
 				: 0;
 			destination.quantity = Math.min(
-				1_000_000,
+				MAX_SHOPPING_QUANTITY,
 				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
 			);
 			continue;
 		}
-		if (result.length >= 1_000) continue;
+		if (result.length >= MAX_PANTRY_ITEMS) continue;
+		const quantity = Math.min(
+			MAX_SHOPPING_QUANTITY,
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
+		);
+		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
 		const baseId = createId();
 		let id = baseId;
@@ -797,7 +805,7 @@ export function transferPurchasedItemsToPantry(
 		result.push({
 			id,
 			name: bucket.name,
-			quantity: Math.min(1_000_000, roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)),
+			quantity,
 			unit: bucket.unit.display.slice(0, 40),
 			category: bucket.category?.slice(0, 100) || 'Pantry'
 		});

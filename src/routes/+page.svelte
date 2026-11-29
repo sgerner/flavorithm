@@ -3777,10 +3777,10 @@
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
 		}
-		const { accepted } = gatePantryIntake(kitchen.pantry, checked);
+		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, checked);
 		if (!accepted.length) {
 			notify(
-				kitchen.pantry.length >= 1_000
+				skippedCapacity > 0
 					? 'Your pantry can hold up to 1,000 ingredients.'
 					: 'Enter a quantity above zero before moving purchased items.'
 			);

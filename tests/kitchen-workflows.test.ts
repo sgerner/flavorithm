@@ -593,9 +593,10 @@ test('pantry transfers clamp negative or null baseline stock, cap quantities at 
 			// Sample and expiring lots cannot merge, so both exceed the 1,000-lot limit
 			{ name: 'extra virgin olive oil', quantity: 1, unit: 'tbsp', category: 'Pantry' },
 			{ name: 'milk', quantity: 2, unit: 'cups', category: 'Dairy' },
-			// Invalid entries do not increment skippedCapacity
+			// Invalid or sub-0.000001 entries do not reserve capacity or increment skippedCapacity
 			{ name: '   ', quantity: 2, unit: '', category: 'Pantry' },
-			{ name: 'pepper', quantity: 0, unit: 'tsp', category: 'Spices' }
+			{ name: 'pepper', quantity: 0, unit: 'tsp', category: 'Spices' },
+			{ name: 'nutmeg', quantity: 1e-7, unit: 'tsp', category: 'Spices' }
 		],
 		{ fallbackUnit: 'each' }
 	);
@@ -605,6 +606,25 @@ test('pantry transfers clamp negative or null baseline stock, cap quantities at 
 	assert.equal(gated.accepted[0].unit, 'u'.repeat(40));
 	assert.equal(gated.accepted[0].quantity, 1_000_000);
 	assert.equal(gated.accepted[0].category, rawCategory);
+
+	// Sub-0.01 remainders (0.005, 0.000001) and 6-decimal rounding from #160 pass through cleanly
+	const preciseIntake = gatePantryIntake(
+		[],
+		[
+			{ name: ' saffron ', quantity: 0.005, unit: ' tsp ' },
+			{ name: ' vanilla ', quantity: 0.000001, unit: ' tsp ' },
+			{ name: ' milk ', quantity: 0.5773246, unit: ' cup ' },
+			{ name: ' trace ', quantity: 0.0000004, unit: ' tsp ' }
+		]
+	);
+	assert.deepEqual(preciseIntake, {
+		accepted: [
+			{ name: 'saffron', quantity: 0.005, unit: 'tsp' },
+			{ name: 'vanilla', quantity: 0.000001, unit: 'tsp' },
+			{ name: 'milk', quantity: 0.577325, unit: 'cup' }
+		],
+		skippedCapacity: 0
+	});
 
 	const withFallback = gatePantryIntake(
 		[],
@@ -852,11 +872,12 @@ test('adding non-expired pantry stock retires checked rows once per scope and re
 		state({
 			pantry: capacityPantry,
 			shopping: [
+				shopping('sub-min-skip', 'saffron', 1e-7, 'tsp', true),
 				{
-					...shopping('new-avocado', 'avocados', 3, 'items', true),
+					...shopping('new-avocado', 'avocados', 0.005, 'tsp', true),
 					category: paddedCategory
 				},
-				shopping('merge-staple', 'staple-0', 2, 'piece', true),
+				shopping('merge-staple', 'staple-0', 0.5773246, 'piece', true),
 				shopping('overflow-sample-match', 'garbanzo beans', 1, 'can', true),
 				shopping('overflow-expiring-match', 'baby spinach', 1, 'cup', true),
 				shopping('unchecked-keep', 'lemon', 2, 'each', false)
@@ -866,14 +887,15 @@ test('adding non-expired pantry stock retires checked rows once per scope and re
 		() => 'moved-avocado'
 	);
 	assert.equal(cappedMove.pantry.length, 1_000);
-	assert.equal(cappedMove.pantry.find((item) => item.id === 'staple-0-each')?.quantity, 3);
+	assert.equal(cappedMove.pantry.find((item) => item.id === 'staple-0-each')?.quantity, 1.577325);
 	const movedAvocado = cappedMove.pantry.find((item) => item.id === 'moved-avocado');
 	assert.ok(movedAvocado);
+	assert.equal(movedAvocado.quantity, 0.005);
 	assert.equal(movedAvocado.category, paddedCategory.trim().slice(0, 100));
 	assert.equal(movedAvocado.category.length, 100);
 	assert.deepEqual(
 		cappedMove.shopping.map((item) => item.id),
-		['overflow-sample-match', 'overflow-expiring-match', 'unchecked-keep']
+		['sub-min-skip', 'overflow-sample-match', 'overflow-expiring-match', 'unchecked-keep']
 	);
 });
 
