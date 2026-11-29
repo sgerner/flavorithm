@@ -2627,6 +2627,29 @@ function createShoppingPageHarness() {
 		}
 	};
 
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
+	};
+
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2637,52 +2660,13 @@ function createShoppingPageHarness() {
 		};
 	};
 
-	const compileShoppingServerComponent = (relativePath: string) => {
-		const source = readFileSync(relativePath, 'utf8');
-		const js = ts.transpileModule(
-			compile(source, { filename: relativePath, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const componentExports: { default?: any } = {};
-		const componentSandbox: Record<string, unknown> = {
-			exports: componentExports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected component SSR dependency ${id} in ${relativePath}`);
-			},
-			Date,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			Error
-		};
-		componentSandbox.globalThis = componentSandbox;
-		runInNewContext(js, componentSandbox);
-		return { __esModule: true, default: componentExports.default };
-	};
-	const serverModMap: Record<string, unknown> = {
-		...modMap,
-		'#lib/components/MobileDrawer.svelte': compileShoppingServerComponent(
-			'src/lib/components/MobileDrawer.svelte'
-		),
-		'#lib/components/ModalDialog.svelte': compileShoppingServerComponent(
-			'src/lib/components/ModalDialog.svelte'
-		)
-	};
-
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id in serverModMap) return serverModMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
