@@ -255,6 +255,10 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		appCss,
 		/@media \(max-width: 650px\)\s*\{[\s\S]*?\.calendar-meal img\s*\{\s*display:\s*none;\s*\}/
 	);
+	assert.match(
+		appCss,
+		/@media \(max-height: 500px\) and \(orientation: landscape\)\s*\{[\s\S]*?\.calendar-meal img\s*\{\s*display:\s*none;\s*\}/
+	);
 
 	// 4. .recipe-grid (.recipe-card) keeps eager loading for the first row.
 	const gridCardImg = findCoverInContainer('recipe-card');
@@ -301,7 +305,7 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 	assert.equal(withoutMatchMedia.mobileCalendar, false);
 	noopCleanup();
 
-	// Suppresses below/at 650px, mounts immediately when resized past 650px, and cleans up on unmount.
+	// Suppresses below/at 650px or short-height landscape, mounts immediately when resized out, and cleans up on unmount.
 	let matches = true;
 	const listeners = new Set<() => void>();
 	const queries: string[] = [];
@@ -323,7 +327,11 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 	});
 	assert.equal(withMatchMedia.mobileCalendar, true);
 	const cleanup = withMatchMedia.mount();
-	assert.ok(queries.every((q) => q === '(max-width: 650px)'));
+	assert.ok(
+		queries.every(
+			(q) => q === '(max-width: 650px), (max-height: 500px) and (orientation: landscape)'
+		)
+	);
 	assert.equal(listeners.size, 1);
 	assert.equal(withMatchMedia.mobileCalendar, true);
 
