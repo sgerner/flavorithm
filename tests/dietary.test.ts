@@ -216,6 +216,11 @@ test('DietaryStyleSelect renders native <select>/<option> markup across onboardi
 		readFileSync('src/lib/components/FormField.svelte', 'utf8'),
 		baseModMap
 	);
+	const { Component: ModalDialogServer } = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte',
+		readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+		baseModMap
+	);
 
 	// Verify zero custom ARIA combobox overrides on DietaryStyleSelect
 	const standaloneMarkup = render(DietarySelectServer, {
@@ -240,6 +245,10 @@ test('DietaryStyleSelect renders native <select>/<option> markup across onboardi
 
 	const pageCompiled = compileSsrComponent('src/routes/+page.svelte', hookedPageSource, {
 		...baseModMap,
+		'#lib/components/ModalDialog.svelte': {
+			__esModule: true,
+			default: ModalDialogServer
+		},
 		'#lib/components/DietaryStyleSelect.svelte': {
 			__esModule: true,
 			default: DietarySelectServer
