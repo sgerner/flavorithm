@@ -22,6 +22,22 @@ function dateInWeek(date: string | undefined, weekStart: string): boolean {
 	return date >= weekStart && date <= endKey;
 }
 
+function isOptOutCompletion(command: { type: string; deductPantry?: boolean }): boolean {
+	return (
+		(command.type === 'meal.complete' || command.type === 'recipe.complete') &&
+		command.deductPantry === false
+	);
+}
+
+function isOptInRecipeCompletion(
+	command: { type: string; id?: string; deductPantry?: boolean },
+	recipeId: string
+): boolean {
+	return (
+		command.type === 'recipe.complete' && command.id === recipeId && command.deductPantry === true
+	);
+}
+
 /** Turn validated Butler commands into stable, readable action cards. */
 export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerAction[] {
 	const commands = z.array(ButlerCommandSchema).max(50).parse(input);
@@ -130,26 +146,28 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 		}
 	}
 
-	const allowPantryMealBridge =
-		planIndex !== undefined ||
-		commands.some((candidate) => candidate.type === 'meal.complete' && candidate.deductPantry);
-	const componentHas = (root: number, predicate: (command: ButlerCommand) => boolean) =>
-		commands.some((candidate, idx) => find(idx) === root && predicate(candidate));
+	const directRoots = commands.map((_, index) => find(index));
+	const isPantryMutation = (candidate: ButlerCommand) =>
+		candidate.type === 'pantry.upsert' || candidate.type === 'pantry.delete';
+	const directPantryRoots = new Set<number>();
+	commands.forEach((candidate, index) => {
+		if (isPantryMutation(candidate)) directPantryRoots.add(directRoots[index]);
+	});
+	const componentHas = (
+		root: number,
+		predicate: (command: ButlerCommand, index: number) => boolean
+	) => commands.some((candidate, idx) => find(idx) === root && predicate(candidate, idx));
+	const isUnbridgedOptOut = (candidate: ButlerCommand, index: number) =>
+		isOptOutCompletion(candidate) && !directPantryRoots.has(directRoots[index]);
 	const joinDependent = (left: number, right: number) => {
 		const a = find(left);
 		const b = find(right);
 		if (a === b) return;
-		if (!allowPantryMealBridge) {
-			const isOptOutMeal = (candidate: ButlerCommand) =>
-				candidate.type === 'meal.complete' && !candidate.deductPantry;
-			const isPantry = (candidate: ButlerCommand) =>
-				candidate.type === 'pantry.upsert' || candidate.type === 'pantry.delete';
-			if (
-				(componentHas(a, isOptOutMeal) && componentHas(b, isPantry)) ||
-				(componentHas(b, isOptOutMeal) && componentHas(a, isPantry))
-			) {
-				return;
-			}
+		if (
+			(componentHas(a, isUnbridgedOptOut) && componentHas(b, isPantryMutation)) ||
+			(componentHas(b, isUnbridgedOptOut) && componentHas(a, isPantryMutation))
+		) {
+			return;
 		}
 		join(a, b);
 	};
@@ -161,6 +179,35 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 		const sourceKey = shoppingItem?.sourceKey?.trim();
 		if (!shoppingItem || !sourceKey) return;
 		const normalizedTarget = normalizeName(shoppingItem.name);
+		const recipeTouchesIngredient = (recipeId: string | undefined): boolean => {
+			if (!recipeId) return false;
+			const existingRecipe = kitchen.recipes.find((recipe) => recipe.id === recipeId);
+			const upsertedRecipe = findRecipe(recipeId, kitchen, commands);
+			const recipes = [existingRecipe, upsertedRecipe].filter(
+				(entry): entry is NonNullable<typeof entry> => Boolean(entry)
+			);
+			if (recipes.length === 0) return false;
+			return recipes.some((recipe) =>
+				recipe.ingredients.some((ingredient) => normalizeName(ingredient.name) === normalizedTarget)
+			);
+		};
+		const dependentIndices: number[] = [];
+		const addDependent = (candidateIndex: number) => {
+			if (candidateIndex !== index && !dependentIndices.includes(candidateIndex)) {
+				dependentIndices.push(candidateIndex);
+			}
+		};
+		const flushDependentTargets = () => {
+			const nonPantryTargets = dependentIndices.filter(
+				(targetIndex) => !componentHas(find(targetIndex), isPantryMutation)
+			);
+			const pantryTargets = dependentIndices.filter((targetIndex) =>
+				componentHas(find(targetIndex), isPantryMutation)
+			);
+			for (const targetIndex of [...nonPantryTargets, ...pantryTargets]) {
+				joinDependent(index, targetIndex);
+			}
+		};
 
 		if (shoppingItem.checked) {
 			if (sourceKey.startsWith('week:')) {
@@ -169,15 +216,19 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 					if (candidate.type !== 'meal.complete' || !candidate.deductPantry) return;
 					const existing = findMeal(candidate.id, kitchen, commands);
 					if (!dateInWeek(existing?.date, weekStart)) return;
-					const recipe = findRecipe(existing?.recipeId, kitchen, commands);
-					if (
-						recipe?.ingredients.some(
-							(ingredient) => normalizeName(ingredient.name) === normalizedTarget
-						)
-					) {
-						joinDependent(index, candidateIndex);
+					if (recipeTouchesIngredient(existing?.recipeId)) {
+						addDependent(candidateIndex);
 					}
 				});
+			} else if (sourceKey.startsWith('recipe:')) {
+				const recipeId = sourceKey.slice('recipe:'.length);
+				if (recipeTouchesIngredient(recipeId)) {
+					commands.forEach((candidate, candidateIndex) => {
+						if (isOptInRecipeCompletion(candidate, recipeId)) {
+							addDependent(candidateIndex);
+						}
+					});
+				}
 			}
 			commands.forEach((candidate, candidateIndex) => {
 				if (
@@ -205,19 +256,19 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 					normalizeName(candidate.item.name) === normalizedTarget ||
 					(existingPantry && normalizeName(existingPantry.name) === normalizedTarget)
 				) {
-					joinDependent(index, candidateIndex);
+					addDependent(candidateIndex);
 				}
 			});
+			flushDependentTargets();
 			return;
 		}
 
 		if (sourceKey.startsWith('recipe:')) {
 			const recipeId = sourceKey.slice('recipe:'.length);
-			for (const recipeIndex of recipeChanges.get(recipeId) ?? [])
-				joinDependent(index, recipeIndex);
+			for (const recipeIndex of recipeChanges.get(recipeId) ?? []) addDependent(recipeIndex);
 			commands.forEach((candidate, candidateIndex) => {
 				if (candidate.type === 'meal.upsert' && candidate.meal.recipeId === recipeId) {
-					joinDependent(index, candidateIndex);
+					addDependent(candidateIndex);
 				} else if (
 					candidate.type === 'meal.upsert' ||
 					candidate.type === 'meal.delete' ||
@@ -225,7 +276,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 				) {
 					const mealId = candidate.type === 'meal.upsert' ? candidate.meal.id : candidate.id;
 					if (kitchen.meals.find((meal) => meal.id === mealId)?.recipeId === recipeId)
-						joinDependent(index, candidateIndex);
+						addDependent(candidateIndex);
 				}
 			});
 		} else if (sourceKey.startsWith('week:')) {
@@ -238,30 +289,39 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 				if (candidate.type === 'meal.upsert') {
 					const existing = kitchen.meals.find((meal) => meal.id === candidate.meal.id);
 					if (dateInWeek(candidate.meal.date, weekStart) || dateInWeek(existing?.date, weekStart)) {
-						joinDependent(index, candidateIndex);
 						weekRecipeIds.add(candidate.meal.recipeId);
 						if (existing) weekRecipeIds.add(existing.recipeId);
+						if (
+							recipeTouchesIngredient(candidate.meal.recipeId) ||
+							recipeTouchesIngredient(existing?.recipeId)
+						) {
+							addDependent(candidateIndex);
+						}
 					}
 				} else if (candidate.type === 'meal.delete' || candidate.type === 'meal.complete') {
 					const existing = kitchen.meals.find((meal) => meal.id === candidate.id);
 					if (dateInWeek(existing?.date, weekStart)) {
-						joinDependent(index, candidateIndex);
 						if (existing) weekRecipeIds.add(existing.recipeId);
+						if (recipeTouchesIngredient(existing?.recipeId)) {
+							addDependent(candidateIndex);
+						}
 					}
 				}
 			});
 			for (const [recipeId, indices] of recipeChanges) {
-				const existingRecipe = kitchen.recipes.find((recipe) => recipe.id === recipeId);
-				const upsertedRecipe = commands.find(
-					(c): c is Extract<ButlerCommand, { type: 'recipe.upsert' }> =>
-						c.type === 'recipe.upsert' && c.recipe.id === recipeId
-				)?.recipe;
-				const touchesIngredient = [
-					...(existingRecipe?.ingredients ?? []),
-					...(upsertedRecipe?.ingredients ?? [])
-				].some((ingredient) => normalizeName(ingredient.name) === normalizedTarget);
-				if (weekRecipeIds.has(recipeId) || touchesIngredient) {
-					for (const recipeIndex of indices) joinDependent(index, recipeIndex);
+				if (!recipeTouchesIngredient(recipeId)) continue;
+				for (const recipeIndex of indices) {
+					const recipeCommand = commands[recipeIndex] as {
+						type: string;
+						deductPantry?: boolean;
+					};
+					if (
+						recipeCommand.type === 'recipe.complete'
+							? recipeCommand.deductPantry === true
+							: weekRecipeIds.has(recipeId)
+					) {
+						addDependent(recipeIndex);
+					}
 				}
 			}
 		} else if (sourceKey.startsWith('meal:')) {
@@ -269,7 +329,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			const existingMeal = kitchen.meals.find((meal) => meal.id === mealId);
 			if (existingMeal) {
 				for (const recipeIndex of recipeChanges.get(existingMeal.recipeId) ?? [])
-					joinDependent(index, recipeIndex);
+					addDependent(recipeIndex);
 			}
 			commands.forEach((candidate, candidateIndex) => {
 				if (
@@ -277,7 +337,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 					((candidate.type === 'meal.delete' || candidate.type === 'meal.complete') &&
 						candidate.id === mealId)
 				) {
-					joinDependent(index, candidateIndex);
+					addDependent(candidateIndex);
 				}
 			});
 		}
@@ -289,15 +349,16 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 					normalizeName(candidate.item.name) === normalizedTarget ||
 					(existingPantry && normalizeName(existingPantry.name) === normalizedTarget)
 				) {
-					joinDependent(index, candidateIndex);
+					addDependent(candidateIndex);
 				}
 			} else if (candidate.type === 'pantry.delete') {
 				const existingPantry = kitchen.pantry.find((item) => item.id === candidate.id);
 				if (existingPantry && normalizeName(existingPantry.name) === normalizedTarget) {
-					joinDependent(index, candidateIndex);
+					addDependent(candidateIndex);
 				}
 			}
 		});
+		flushDependentTargets();
 	});
 
 	const groups = new Map<number, { index: number; command: ButlerCommand }[]>();

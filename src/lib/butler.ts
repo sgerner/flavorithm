@@ -308,9 +308,13 @@ function orderBatchCommands(
 			if (!seenRecipeUpserts.has(command.meal.recipeId)) {
 				referencedBeforeUpsert.add(command.meal.recipeId);
 			}
-		} else if (command.type === 'recipe.open') {
-			if (!seenRecipeUpserts.has(command.id)) {
-				referencedBeforeUpsert.add(command.id);
+		} else if (
+			command.type === 'recipe.open' ||
+			(command as { type: string; id?: string }).type === 'recipe.complete'
+		) {
+			const targetRecipeId = (command as { id: string }).id;
+			if (!seenRecipeUpserts.has(targetRecipeId)) {
+				referencedBeforeUpsert.add(targetRecipeId);
 			}
 		} else if (command.type === 'meal.complete') {
 			referencedBeforeUpsert.add('*');
