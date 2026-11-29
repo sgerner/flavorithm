@@ -7,7 +7,7 @@ import {
 } from './codex-device.ts';
 import { ChatGPTInferenceError } from './chatgpt-inference.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import type { CompanionConfig } from './chatgpt-companion.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from 'jose';
@@ -142,12 +142,8 @@ function randomValue(bytes = 32): string {
 	return randomBytes(bytes).toString('base64url');
 }
 
-function sha256(value: string): Buffer {
-	return createHash('sha256').update(value).digest();
-}
-
 function sha256Base64Url(value: string): string {
-	return sha256(value).toString('base64url');
+	return hash('sha256', value, 'base64url');
 }
 
 function isLoopbackHostname(hostname: string): boolean {

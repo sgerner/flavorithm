@@ -252,7 +252,6 @@ test('callback validates state and nonce, consumes state once, and keeps a decli
 			mode: 'hosted'
 		});
 		const hostedState = new URL(hostedStart.authorizationUrl).searchParams.get('state')!;
-		const hostedStateHash = createHash('sha256').update(hostedState).digest('base64url');
 		const oversizedHostedCallback = new URL(process.env.OPENAI_OAUTH_REDIRECT_URI);
 		oversizedHostedCallback.searchParams.set('code', randomUUID());
 		oversizedHostedCallback.searchParams.set('state', 's'.repeat(257));
@@ -262,17 +261,23 @@ test('callback validates state and nonce, consumes state once, and keeps a decli
 		});
 		assert.equal(oversizedHosted.status, 400);
 		assert.match(await oversizedHosted.text(), /This ChatGPT connection could not be verified\./);
-		assert.ok(
-			backend
-				.getDatabase()
-				.prepare('SELECT 1 AS present FROM chatgpt_oauth_pending WHERE state_hash = ?')
-				.get(hostedStateHash),
+		const pendingCount = backend
+			.getDatabase()
+			.prepare('SELECT COUNT(*) AS count FROM chatgpt_oauth_pending WHERE user_id = ?')
+			.get(user.user.id) as { count: number };
+		assert.equal(
+			pendingCount.count,
+			1,
 			'oversized hosted state fails before consuming pending hosted transactions'
 		);
-		backend
-			.getDatabase()
-			.prepare('DELETE FROM chatgpt_oauth_pending WHERE state_hash = ?')
-			.run(hostedStateHash);
+		const validHostedCallback = new URL(process.env.OPENAI_OAUTH_REDIRECT_URI);
+		validHostedCallback.searchParams.set('state', hostedState);
+		validHostedCallback.searchParams.set('error', 'access_denied');
+		const validHosted = await oauth.handleHostedChatGPTCallback(validHostedCallback, {
+			userId: user.user.id,
+			sessionBinding: binding
+		});
+		assert.equal(validHosted.status, 200);
 	} finally {
 		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
 		delete process.env.OPENAI_OAUTH_CLIENT_ID;
