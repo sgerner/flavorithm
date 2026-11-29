@@ -30,7 +30,7 @@
 
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
@@ -106,6 +106,7 @@
 	} from '#lib/ai-continuation.ts';
 	import {
 		buildShoppingList,
+		formatRecipeQuantity,
 		normalizeName,
 		parseCalendarDate,
 		parseIngredientLines,
@@ -344,6 +345,8 @@
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
 	let toastVersion = 0;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -364,7 +367,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -556,6 +560,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -566,6 +576,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -581,14 +592,31 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -1025,9 +1053,10 @@
 	$effect(() => {
 		const currentPage = page;
 		const selectedKey = pantryCategory.trim().toLowerCase() || 'all';
-		const categoryCount = pantryCategories.length;
+		const _categories = pantryCategories;
 		const container = pantryCategoryTabs;
-		if (currentPage !== 'pantry' || !container || !categoryCount) return;
+		if (currentPage !== 'pantry' || !container) return;
+		void _categories;
 		let cancelled = false;
 		void tick().then(() => {
 			if (cancelled || pantryCategoryTabs !== container) return;
@@ -1058,7 +1087,10 @@
 	});
 	$effect(() => {
 		const container = pantryCategoryTabs;
-		if (!container || typeof window === 'undefined') return;
+		if (!container || typeof window === 'undefined') {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
 		syncPantryCategoryOverflow();
 		const observer =
 			typeof ResizeObserver !== 'undefined'
@@ -1150,18 +1182,21 @@
 			const saved = await savePantryEdit({ restoreFocus: false, focusInvalid: true });
 			if (!saved) return;
 		}
+		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
 		pantryEditSubmitted = false;
 		pantryDraft = {
-			id: item.id,
-			name: item.name,
-			quantity: item.quantity,
-			unit: item.unit,
-			category: (item.category.trim() || 'Pantry').slice(0, 60),
-			expires: item.expires ?? ''
+			id: target.id,
+			name: target.name,
+			fallbackQuantity: target.quantity,
+			quantity: target.quantity,
+			unit: target.unit,
+			category: (target.category.trim() || 'Pantry').slice(0, 60),
+			expires: target.expires ?? ''
 		};
 		await tick();
 		if (typeof document !== 'undefined') {
 			(
+				document.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-input') ??
 				document.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-field input') ??
 				document.querySelector<HTMLInputElement>('.pantry-row.editing input')
 			)?.focus();
@@ -1196,7 +1231,10 @@
 				...draft,
 				name: draft.name ?? currentItem?.name ?? ''
 			},
-			currentItem?.name
+			{
+				name: currentItem?.name,
+				quantity: currentItem?.quantity
+			}
 		);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
@@ -1346,25 +1384,130 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideToast(active);
+	}
+	function rememberToastReturnFocus(candidate: unknown) {
+		if (!candidate || typeof candidate !== 'object') return;
+		if (typeof document !== 'undefined') {
+			if (candidate === document.body || candidate === document.documentElement) return;
+		}
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		const shouldRestoreFocus =
+			Boolean(toast) &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					typeof document !== 'undefined' &&
+					(active === document.body || active === document.documentElement)));
+		const returnTarget = toastReturnFocus;
+		toast = '';
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		toastReturnFocus = null;
+		toastVersion++;
+		if (!activeToastNode && typeof document !== 'undefined') {
+			document.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
+	}
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			if (activeToastNode !== node || typeof document === 'undefined') return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const computedBottom =
+				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+					? Number.parseFloat(window.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			document.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const observer =
+			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					if (typeof document !== 'undefined') {
+						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+					}
+				}
+			}
+		};
+	}
 	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
+		if (typeof document !== 'undefined') {
+			rememberToastReturnFocus(document.activeElement);
+		}
 		toast = message;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
 			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
+					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+					dismissToast();
 					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
+					if (!toast && canRestoreFocus(restoreTarget)) {
+						restoreTarget.focus({ preventScroll: true });
+					}
 				}
 			: null;
 		const version = ++toastVersion;
 		setTimeout(
 			() => {
 				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
+					dismissToast();
 				}
 			},
 			undo ? 10000 : 4200
@@ -1840,7 +1983,9 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
@@ -3675,7 +3820,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -4860,7 +5006,9 @@
 	async function exportList() {
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+			.map(
+				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -4923,11 +5071,33 @@
 			}
 		}
 	}
+	function handleWindowFocusIn(e: FocusEvent) {
+		if (toast) rememberToastReturnFocus(e.target);
+	}
 	function handleWindowKeydown(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
+		if (e.key !== 'Escape' || e.defaultPrevented) return;
+		if (toast && isFocusInToast(e.target)) {
+			e.preventDefault?.();
+			dismissToast(true);
+			return;
+		}
 		const overlayOpen = Boolean(modal || selected || editingRecipe || butlerOpen || mobileNav);
-		if (!overlayOpen && pantryDraft) {
-			void cancelPantryEdit();
+		if (!overlayOpen) {
+			if (pantryDraft) {
+				e.preventDefault?.();
+				void cancelPantryEdit();
+				return;
+			}
+			if (page === 'shopping' && editingShoppingId) {
+				e.preventDefault?.();
+				void cancelEditingShoppingItem();
+				return;
+			}
+			if (toast) {
+				e.preventDefault?.();
+				dismissToast(false, true);
+			}
+			return;
 		}
 		mobileNav = false;
 		if (modal) closeDialog();
@@ -4939,10 +5109,9 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
-		}
-		if (!overlayOpen && !e.defaultPrevented && page === 'shopping' && editingShoppingId) {
-			e.preventDefault();
-			void cancelEditingShoppingItem();
+		} else if (butlerOpen) {
+			if (butlerChat?.close) void butlerChat.close();
+			else butlerOpen = false;
 		}
 	}
 </script>
@@ -5017,7 +5186,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <input
 	class="visually-hidden"
 	tabindex="-1"
@@ -5212,7 +5381,7 @@
 								>
 							</div>
 						</div>
-						<div class="banner-visual">
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
 							<img
 								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 								alt="A colorful bowl of fresh vegetables and greens"
@@ -5338,6 +5507,7 @@
 								<div class="recipe-image">
 									<button
 										class="image-open"
+										use:recipeCover={recipe}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -5346,7 +5516,6 @@
 										aria-label={`Open ${recipe.title}`}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt={recipe.title}
 											loading={i > 2 ? 'lazy' : 'eager'}
 										/></button
@@ -5490,7 +5659,7 @@
 							/>{#if pantryQuery}<button
 									type="button"
 									class="search-clear"
-									aria-label="Clear pantry search"
+									aria-label="Clear search"
 									onclick={() => {
 										pantryQuery = '';
 										pantrySearchInput?.focus();
@@ -5535,7 +5704,12 @@
 										onclick={() =>
 											(pantryCategory =
 												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-										>{category.label}</ToggleButton
+										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+											class="category-count"
+											>{category.count}<span class="visually-hidden"
+												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+											></span
+										></ToggleButton
 									>{/each}
 							</div>
 						</div>{/if}
@@ -5574,7 +5748,7 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(item.name)}</span
+														>{ingredientEmoji(activeDraft.name || item.name)}</span
 													><span class="ingredient-title-line"
 														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
 														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
@@ -5586,109 +5760,115 @@
 												role="group"
 												aria-labelledby={`pantry-item-${itemDomId}`}
 											>
-												<FormField
-													id={`pantry-name-${itemDomId}`}
-													class="pantry-field pantry-name-field"
-													label="Name"
-													labelClass="pantry-field-label"
-													labelSuffix={` for ${item.name}`}
-													error={pantryDraftErrors?.name ?? ''}
-													alert
-												>
-													{#snippet children(field)}
-														<input
-															{...field}
-															type="text"
-															required
-															maxlength="200"
-															bind:value={
-																() => activeDraft.name ?? item.name,
-																(v) => {
-																	activeDraft.name = v;
+												<div class="pantry-field pantry-name-field">
+													<FormField
+														id={`pantry-name-${itemDomId}`}
+														label="Name"
+														labelClass="pantry-field-label"
+														labelSuffix={` for ${item.name}`}
+														error={pantryDraftErrors?.name ?? ''}
+														alert
+													>
+														{#snippet children(field)}
+															<input
+																{...field}
+																class="pantry-name-input"
+																type="text"
+																required
+																maxlength="200"
+																bind:value={
+																	() => activeDraft.name ?? item.name,
+																	(v) => {
+																		activeDraft.name = v;
+																	}
 																}
-															}
-															onkeydown={handlePantryInputKeydown}
-														/>
-													{/snippet}
-												</FormField>
-												<FormField
-													id={`pantry-amount-${itemDomId}`}
-													class="pantry-field"
-													label="Amount"
-													labelClass="pantry-field-label"
-													labelSuffix={` of ${item.name}`}
-													error={pantryDraftErrors?.quantity ?? ''}
-													alert
-												>
-													{#snippet children(field)}
-														<input
-															{...field}
-															type="number"
-															min="0"
-															max="1000000"
-															step="any"
-															bind:value={activeDraft.quantity}
-															onkeydown={handlePantryInputKeydown}
-														/>
-													{/snippet}
-												</FormField>
-												<FormField
-													id={`pantry-unit-${itemDomId}`}
-													class="pantry-field"
-													label="Unit"
-													labelClass="pantry-field-label"
-													labelSuffix={` for ${item.name}`}
-													error={pantryDraftErrors?.unit ?? ''}
-													alert
-												>
-													{#snippet children(field)}
-														<input
-															{...field}
-															type="text"
-															maxlength="40"
-															bind:value={activeDraft.unit}
-															onkeydown={handlePantryInputKeydown}
-														/>
-													{/snippet}
-												</FormField>
-												<FormField
-													id={`pantry-category-${itemDomId}`}
-													class="pantry-field"
-													label="Category"
-													labelClass="pantry-field-label"
-													labelSuffix={` for ${item.name}`}
-													error={pantryDraftErrors?.category ?? ''}
-													alert
-												>
-													{#snippet children(field)}
-														<input
-															{...field}
-															type="text"
-															maxlength="60"
-															list="pantry-category-suggestions"
-															bind:value={activeDraft.category}
-															onkeydown={handlePantryInputKeydown}
-														/>
-													{/snippet}
-												</FormField>
-												<FormField
-													id={`pantry-expiry-${itemDomId}`}
-													class="pantry-field"
-													label="Best before"
-													labelClass="pantry-field-label"
-													labelSuffix={` for ${item.name}`}
-													error={pantryDraftErrors?.expires ?? ''}
-													alert
-												>
-													{#snippet children(field)}
-														<input
-															{...field}
-															type="date"
-															bind:value={activeDraft.expires}
-															onkeydown={handlePantryInputKeydown}
-														/>
-													{/snippet}
-												</FormField>
+																onkeydown={handlePantryInputKeydown}
+															/>
+														{/snippet}
+													</FormField>
+												</div>
+												<div class="pantry-field">
+													<FormField
+														id={`pantry-amount-${itemDomId}`}
+														label="Amount"
+														labelClass="pantry-field-label"
+														labelSuffix={` of ${item.name}`}
+														error={pantryDraftErrors?.quantity ?? ''}
+														alert
+													>
+														{#snippet children(field)}
+															<input
+																{...field}
+																type="number"
+																min="0"
+																max="1000000"
+																step="any"
+																bind:value={activeDraft.quantity}
+																onkeydown={handlePantryInputKeydown}
+															/>
+														{/snippet}
+													</FormField>
+												</div>
+												<div class="pantry-field">
+													<FormField
+														id={`pantry-unit-${itemDomId}`}
+														label="Unit"
+														labelClass="pantry-field-label"
+														labelSuffix={` for ${item.name}`}
+														error={pantryDraftErrors?.unit ?? ''}
+														alert
+													>
+														{#snippet children(field)}
+															<input
+																{...field}
+																type="text"
+																maxlength="40"
+																bind:value={activeDraft.unit}
+																onkeydown={handlePantryInputKeydown}
+															/>
+														{/snippet}
+													</FormField>
+												</div>
+												<div class="pantry-field">
+													<FormField
+														id={`pantry-category-${itemDomId}`}
+														label="Category"
+														labelClass="pantry-field-label"
+														labelSuffix={` for ${item.name}`}
+														error={pantryDraftErrors?.category ?? ''}
+														alert
+													>
+														{#snippet children(field)}
+															<input
+																{...field}
+																type="text"
+																maxlength="60"
+																list="pantry-category-suggestions"
+																bind:value={activeDraft.category}
+																onkeydown={handlePantryInputKeydown}
+															/>
+														{/snippet}
+													</FormField>
+												</div>
+												<div class="pantry-field">
+													<FormField
+														id={`pantry-expiry-${itemDomId}`}
+														label="Best before"
+														labelClass="pantry-field-label"
+														labelSuffix={` for ${item.name}`}
+														error={pantryDraftErrors?.expires ?? ''}
+														alert
+													>
+														{#snippet children(field)}
+															<input
+																{...field}
+																type="date"
+																bind:value={activeDraft.expires}
+																onkeydown={handlePantryInputKeydown}
+															/>
+														{/snippet}
+													</FormField>
+												</div>
 											</div>
 											<div class="pantry-edit-actions">
 												<button type="submit" class="primary pantry-done-button">Done</button
@@ -5844,6 +6024,7 @@
 												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
 													<button
 														class="meal-open"
+														use:recipeCover={recipe}
 														onclick={() => {
 															selectedMealServings = meal.servings;
 															selectedDetailTab = 'recipe';
@@ -5851,7 +6032,6 @@
 														}}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
-																onerror={(event) => recipeImageError(event, recipe)}
 																alt=""
 																width="180"
 																height="65"
@@ -5897,10 +6077,9 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row">
+								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt=""
 											width="54"
 											height="48"
@@ -6072,9 +6251,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -6100,7 +6279,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
+										>{formatRecipeQuantity(item.quantity)}
 										{item.unit}<button
 											type="button"
 											class="text-button"
@@ -6146,16 +6325,15 @@
 <div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
-{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+{#if toast}<div
+		class="toast"
+		use:trackToastClearance={toast}
+		transition:revealMotion|global={{ y: 25, duration: 250 }}
+	>
 		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
 				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
+			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
+			><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
@@ -7342,10 +7520,10 @@
 					<div class="pick-list">
 						{#each kitchen.recipes as recipe}<button
 								type="button"
+								use:recipeCover={recipe}
 								onclick={() => choosePickedRecipe(recipe)}
 								><img
 									src={recipe.image || recipePlaceholder(recipe)}
-									onerror={(event) => recipeImageError(event, recipe)}
 									alt=""
 									width="75"
 									height="60"
@@ -7501,6 +7679,7 @@
 		flex-direction: column;
 		gap: 10px;
 		margin: 18px 0 10px;
+		min-width: 0;
 	}
 	.pantry-filter-bar {
 		display: flex;
@@ -7515,14 +7694,26 @@
 		min-height: 44px;
 	}
 	.pantry-search input {
-		flex: 1 1 0%;
-		width: auto;
+		flex: 1 1 auto;
+		width: 100%;
 		min-width: 0;
 		font-size: 14px;
 		padding: 9px 10px;
 	}
 	.pantry-categories {
+		position: relative;
 		padding-bottom: 4px;
+	}
+	.pantry-categories :global(button) {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.pantry-categories .category-count,
+	.expiry-filters .expiry-count {
+		min-width: 22px;
+		padding: 2px 5px;
+		background: color-mix(in srgb, currentColor 12%, transparent);
+		text-align: center;
 	}
 	.expiry-filters {
 		display: flex;
@@ -7546,12 +7737,6 @@
 		color: var(--ink);
 		border: 2px solid var(--chip-active-border);
 		font-weight: 700;
-	}
-	.expiry-filters .expiry-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -7717,7 +7902,10 @@
 		gap: 10px;
 		align-items: start;
 	}
-	.pantry-edit-fields :global(.field.pantry-field) {
+	.pantry-field {
+		min-width: 0;
+	}
+	.pantry-field :global(.field) {
 		display: flex;
 		flex-direction: column;
 		align-items: stretch;
@@ -8012,7 +8200,7 @@
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
 		}
-		.pantry-edit-fields :global(.field.pantry-name-field) {
+		.pantry-name-field {
 			grid-column: 1 / -1;
 		}
 		.pantry-edit-fields input {
@@ -8044,6 +8232,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -8065,7 +8293,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -8090,7 +8319,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {

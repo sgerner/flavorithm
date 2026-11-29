@@ -562,7 +562,14 @@ test('all foreign keys have unconditional leading indexes and auth/household que
 		'DELETE FROM sessions WHERE expires_at <= ?',
 		'DELETE FROM password_reset_tokens WHERE expires_at <= ?',
 		'DELETE FROM email_verification_tokens WHERE expires_at <= ?',
-		'DELETE FROM oidc_login_transactions WHERE expires_at <= ?'
+		'DELETE FROM oidc_login_transactions WHERE expires_at <= ?',
+		`SELECT users.household_id,
+		        household_state.version AS household_version,
+		        user_preferences.version AS preferences_version
+		 FROM users
+		 LEFT JOIN household_state ON household_state.household_id = users.household_id
+		 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
+		 WHERE users.id = ?`
 	];
 
 	for (const sql of queries) {
