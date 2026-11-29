@@ -37,7 +37,10 @@ export function readScanPhotoDataUrl(file: File, signal?: AbortSignal): Promise<
 			}
 			signal?.addEventListener('abort', onAbort, { once: true });
 			reader.onload = () => {
-				if (typeof reader?.result === 'string' && reader.result.startsWith('data:image/')) {
+				if (
+					typeof reader?.result === 'string' &&
+					/^data:image\/(?:jpeg|png|webp);base64,/i.test(reader.result)
+				) {
 					cleanup();
 					resolve(reader.result);
 				} else {
@@ -65,7 +68,7 @@ export function readScanPhotoDataUrl(file: File, signal?: AbortSignal): Promise<
 			if (signal?.aborted) {
 				throw new DOMException('Photo staging aborted.', 'AbortError');
 			}
-			const mime = file.type.toLowerCase() || 'image/jpeg';
+			const mime = isSupportedScanPhotoType(file.type) ? file.type.toLowerCase() : 'image/jpeg';
 			return `data:${mime};base64,${Buffer.from(buffer).toString('base64')}`;
 		},
 		() => {

@@ -751,7 +751,9 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
-		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
+		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; },
+		openOnboarding,
+		openGenerate
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -772,6 +774,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			category: string;
 			expires: string;
 		} | null;
+		openOnboarding: () => void;
+		openGenerate: () => void;
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
@@ -1059,4 +1063,40 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
+
+	// 3. Onboarding and Generate modals: ModalDialog + FormField + DietaryStyleSelect render labeled native <select> with all 7 standard options
+	for (const [modalKind, legacyDiet, expectedValue, selectId] of [
+		['onboarding', 'Dairy-free', 'dairy-free', 'onboarding-diet'],
+		['generate', 'Low-carb', 'low-carb', 'generate-diet']
+	] as const) {
+		const modalDoc = renderPage((api) => {
+			api.kitchen.preferences.diet = legacyDiet;
+			if (modalKind === 'onboarding') api.openOnboarding();
+			else api.openGenerate();
+		});
+		const modalIds = assertUniqueIds(modalDoc);
+		const dialogEl = queryAll(modalDoc, (el) => el.attrs.get('role') === 'dialog')[0];
+		assert.ok(dialogEl, `expected role="dialog" from ModalDialog in ${modalKind}`);
+		assert.equal(dialogEl.attrs.get('aria-modal'), 'true');
+		assert.notEqual(accessibleName(dialogEl, modalIds), '');
+
+		const selectEl = modalIds.get(selectId);
+		assert.ok(selectEl, `expected #${selectId} in ${modalKind}`);
+		assert.equal(selectEl.tag, 'select');
+		const selectLabels = queryAll(
+			modalDoc,
+			(el) => el.tag === 'label' && el.attrs.get('for') === selectId
+		);
+		assert.equal(selectLabels.length, 1);
+		assert.equal(accessibleText(selectLabels[0]!), 'Dietary style');
+
+		const options = queryAll(selectEl, (el) => el.tag === 'option');
+		assert.deepEqual(
+			options.map((opt) => opt.attrs.get('value')),
+			dietaryMod.DIETARY_STYLE_OPTIONS.map((opt) => opt.value)
+		);
+		const selectedOptions = options.filter((opt) => opt.attrs.has('selected'));
+		assert.equal(selectedOptions.length, 1);
+		assert.equal(selectedOptions[0]!.attrs.get('value'), expectedValue);
+	}
 });

@@ -14,20 +14,20 @@ const STANDARD_DIETARY_STYLE_SET = new Set<string>(
 	DIETARY_STYLE_OPTIONS.map((option) => option.value)
 );
 
-const LEGACY_DIETARY_STYLE_MAP: Record<string, DietaryStyleId> = {
-	none: 'none',
-	'no dietary restriction': 'none',
-	'a bit of everything': 'none',
-	vegetarian: 'vegetarian',
-	vegan: 'vegan',
-	pescatarian: 'pescatarian',
-	'gluten-free': 'gluten-free',
-	'gluten free': 'gluten-free',
-	'dairy-free': 'dairy-free',
-	'dairy free': 'dairy-free',
-	'low-carb': 'low-carb',
-	'low carb': 'low-carb'
-};
+const LEGACY_DIETARY_STYLE_MAP = new Map<string, DietaryStyleId>([
+	['none', 'none'],
+	['no dietary restriction', 'none'],
+	['a bit of everything', 'none'],
+	['vegetarian', 'vegetarian'],
+	['vegan', 'vegan'],
+	['pescatarian', 'pescatarian'],
+	['gluten-free', 'gluten-free'],
+	['gluten free', 'gluten-free'],
+	['dairy-free', 'dairy-free'],
+	['dairy free', 'dairy-free'],
+	['low-carb', 'low-carb'],
+	['low carb', 'low-carb']
+]);
 
 export function isStandardDietaryStyle(value: string): value is DietaryStyleId {
 	return STANDARD_DIETARY_STYLE_SET.has(value);
@@ -39,8 +39,9 @@ export function normalizeDietaryStyle(value: unknown, fallback = 'none'): string
 	const trimmed = clamped.trim();
 	if (!trimmed) return 'none';
 	const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
-	if (key in LEGACY_DIETARY_STYLE_MAP) {
-		return LEGACY_DIETARY_STYLE_MAP[key];
+	const mapped = LEGACY_DIETARY_STYLE_MAP.get(key);
+	if (mapped !== undefined) {
+		return mapped;
 	}
 	return trimmed;
 }

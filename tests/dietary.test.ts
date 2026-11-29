@@ -156,6 +156,11 @@ test('DIETARY_STYLE_OPTIONS and normalizeDietaryStyle canonicalize legacy labels
 	assert.equal(normalizeDietaryStyle(null), 'none');
 	assert.equal(normalizeDietaryStyle('Mediterranean'), 'Mediterranean');
 	assert.equal(isStandardDietaryStyle('Mediterranean'), false);
+	for (const protoKey of ['__proto__', 'constructor', 'toString']) {
+		const normalized = normalizeDietaryStyle(protoKey);
+		assert.equal(typeof normalized, 'string');
+		assert.equal(normalized, protoKey);
+	}
 });
 
 test('DietaryStyleSelect renders native <select>/<option> markup across onboarding and generate with selectedIndex >= 0 for all 7 standard options and custom Basil diets', () => {
