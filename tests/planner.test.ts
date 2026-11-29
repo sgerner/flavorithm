@@ -257,6 +257,7 @@ function createModuleMap() {
 			}
 		},
 		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
@@ -277,7 +278,6 @@ function createModuleMap() {
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -383,6 +383,8 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -484,8 +486,6 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		TypeError,
 		RangeError,
 		DOMException,
-		AbortController,
-		AbortSignal,
 		File,
 		Blob: RecordedBlob,
 		CSS: { escape: (value: string) => value },
@@ -493,6 +493,8 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		URL: customUrl,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
@@ -1293,6 +1295,10 @@ test('+page.svelte renders shared .scan-status across all five primary views and
 		);
 	}
 
+	let markVisionStarted!: () => void;
+	const visionStarted = new Promise<void>((resolve) => {
+		markVisionStarted = resolve;
+	});
 	let releaseVision!: () => void;
 	const visionPromise = new Promise<void>((resolve) => {
 		releaseVision = resolve;
@@ -1300,6 +1306,7 @@ test('+page.svelte renders shared .scan-status across all five primary views and
 	const harness = createReactivePlanner({
 		fetch: (async (input) => {
 			if (String(input).endsWith('/api/ai')) {
+				markVisionStarted();
 				await visionPromise;
 				return Response.json({
 					ingredients: [
@@ -1328,7 +1335,7 @@ test('+page.svelte renders shared .scan-status across all five primary views and
 
 		const photo = new File([new Uint8Array([1, 2, 3])], 'shelf.png', { type: 'image/png' });
 		const task = api.scanPantryPhoto(photo);
-		await Promise.resolve();
+		await visionStarted;
 		assert.equal(api.scanBusy, true);
 
 		// Navigate to Meal planner before vision completes

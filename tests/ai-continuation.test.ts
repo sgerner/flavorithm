@@ -1221,6 +1221,10 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 });
 
 test('completing scanPantryPhoto while off-screen stages recognized text without opening modal until Review ingredients', async () => {
+	let markVisionStarted!: () => void;
+	const visionStarted = new Promise<void>((resolve) => {
+		markVisionStarted = resolve;
+	});
 	let resolveVision!: () => void;
 	const visionGate = new Promise<void>((resolve) => {
 		resolveVision = resolve;
@@ -1228,6 +1232,7 @@ test('completing scanPantryPhoto while off-screen stages recognized text without
 	const harness = createReactivePage({
 		fetchImpl: async (input) => {
 			if (String(input).endsWith('/api/ai')) {
+				markVisionStarted();
 				await visionGate;
 				return new Response(
 					JSON.stringify({
@@ -1265,7 +1270,7 @@ test('completing scanPantryPhoto while off-screen stages recognized text without
 			type: 'image/jpeg'
 		});
 		const scanPromise = api.scanPantryPhoto(photo);
-		await Promise.resolve();
+		await visionStarted;
 		assert.equal(api.scanBusy, true);
 
 		// User navigates to Shopping list while scan is in flight
