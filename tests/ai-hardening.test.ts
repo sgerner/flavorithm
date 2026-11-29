@@ -298,6 +298,16 @@ test('/api/ai consumes rate-limit quota only after local validation and returns 
 		},
 		{
 			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'secret-key',
+				url: 'https://127.0.0.1/private-recipe'
+			},
+			expectedStatus: 400
+		},
+		{
+			body: {
 				action: 'nutrition',
 				provider: 'openai',
 				model: 'o3-mini',
