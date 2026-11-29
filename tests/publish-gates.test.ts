@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
+const workflowsDirectory = resolve('.github/workflows');
 const ciWorkflowPath = resolve('.github/workflows/ci.yml');
 const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
@@ -543,6 +544,73 @@ test('container workflow triggers on CI and Security with non-cancelling per-SHA
 	assert.match(
 		workflow,
 		/publish:\s[\s\S]*?needs:\s*gate[\s\S]*?needs\.gate\.outputs\.ready == 'true'/
+	);
+});
+
+function isAllowedWorkflowUsesSpec(rawSpec: string): boolean {
+	const trimmed = rawSpec.trim();
+	const withoutComment = trimmed.replace(/\s+#.*$/, '').trim();
+	const unquotedTarget = withoutComment.replace(/^(['"])(.*)\1$/, '$2');
+	if (unquotedTarget.startsWith('./') && !unquotedTarget.includes('@')) {
+		return true;
+	}
+	return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}\s+#\s*v\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?$/.test(
+		trimmed
+	);
+}
+
+test('all GitHub Actions workflows pin external uses steps to 40-character commit SHAs with version comments', () => {
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'),
+		true
+	);
+	assert.equal(isAllowedWorkflowUsesSpec('./.github/actions/local-helper'), true);
+	assert.equal(isAllowedWorkflowUsesSpec('actions/checkout@v7'), false);
+	assert.equal(isAllowedWorkflowUsesSpec('actions/checkout@v7.0.1'), false);
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1 # v7.0.1'),
+		false
+	);
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'),
+		false
+	);
+
+	const workflowFiles = readdirSync(workflowsDirectory)
+		.filter((file) => /\.ya?ml$/.test(file))
+		.sort();
+	assert.ok(workflowFiles.length >= 3, 'expected workflow YAML files in .github/workflows');
+
+	let externalStepCount = 0;
+	for (const file of workflowFiles) {
+		const content = readFileSync(join(workflowsDirectory, file), 'utf8');
+		const codeqlShas = new Set<string>();
+		for (const [index, line] of content.split(/\r?\n/).entries()) {
+			const match = line.match(/^\s*(?:-\s*)?uses:\s*(.+)$/);
+			if (!match) continue;
+			const spec = match[1]!;
+			assert.ok(
+				isAllowedWorkflowUsesSpec(spec),
+				`${file}:${index + 1} must pin external action to 40-char lowercase commit SHA with "# v..." comment (got: ${spec.trim()})`
+			);
+			if (!spec.trim().startsWith('./')) {
+				externalStepCount += 1;
+			}
+			const codeqlMatch = spec
+				.trim()
+				.match(/^github\/codeql-action\/[A-Za-z0-9_.-]+@([0-9a-f]{40})\b/);
+			if (codeqlMatch) {
+				codeqlShas.add(codeqlMatch[1]!);
+			}
+		}
+		assert.ok(
+			codeqlShas.size <= 1,
+			`${file} must pin all github/codeql-action steps to the same commit SHA`
+		);
+	}
+	assert.ok(
+		externalStepCount >= 10,
+		`expected at least 10 pinned external uses steps, got ${externalStepCount}`
 	);
 });
 
