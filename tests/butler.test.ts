@@ -1400,7 +1400,11 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 	assert.match(pinnedChatHtml, />Clear context<\/button>/);
 	assert.match(
 		chatSource,
-		/@media\s*\(max-width:\s*640px\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-height:\s*44px;/
+		/@media\s*\(max-width:\s*640px\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
+	);
+	assert.match(
+		chatSource,
+		/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
 	);
 
 	const unpinnedChatHtml = render(ButlerChatServer, {
@@ -1456,6 +1460,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get selectedDetailTab() { return selectedDetailTab; },
 		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
 		get editingRecipe() { return editingRecipe; },
+		get busy() { return busy; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(v: boolean) { butlerOpen = v; },
 		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
@@ -1469,6 +1474,8 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		askBasilFromRecipe,
 		restorePinnedButlerRecipe,
 		clearPinnedButlerRecipe,
+		refreshNutrition,
+		handleWindowKeydown,
 		askButler,
 		applyButler,
 		closeDialog,
@@ -1492,6 +1499,8 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 	).outputText;
 
 	const aiPayloads: Array<Record<string, any>> = [];
+	let abortedSignals = 0;
+	let holdNextNutritionRequest = false;
 	let api: any;
 	const store = new Map<string, string>();
 	const storage = new Proxy(store, {
@@ -1590,11 +1599,32 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		localStorage: storage,
 		navigator: { onLine: true },
 		document: { getElementById: () => null, querySelector: () => null },
-		window: { location: { assign: () => {}, reload: () => {} }, scrollTo: () => {} },
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			})
+		},
 		fetch: async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			if (url.endsWith('/api/ai')) {
 				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
+					holdNextNutritionRequest = false;
+					return await new Promise<Response>((_, reject) => {
+						init?.signal?.addEventListener(
+							'abort',
+							() => {
+								abortedSignals += 1;
+								reject(new DOMException('Aborted', 'AbortError'));
+							},
+							{ once: true }
+						);
+					});
+				}
 				aiPayloads.push(parsed);
 				return new Response(
 					JSON.stringify({
@@ -1715,6 +1745,28 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.ok(api.selected?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
 		assert.equal(api.selectedMealServings, 6);
 		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
+
+		// 1b. In-flight RecipeDetail nutrition AI request (#127) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
+		holdNextNutritionRequest = true;
+		const pendingNutrition = api.refreshNutrition();
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(api.busy, true);
+		api.askBasilFromRecipe(api.selected, 6);
+		await pendingNutrition;
+		assert.equal(abortedSignals, 1);
+		assert.equal(api.busy, false);
+		assert.equal(api.selected, null);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+
+		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
+		await Promise.resolve();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		api.selectedDetailTab = 'recipe';
 
 		// 2. Clear context control unpins recipe so askButler omits selectedRecipeId and closing does not reopen RecipeDetail
 		api.askBasilFromRecipe(api.selected, 6);

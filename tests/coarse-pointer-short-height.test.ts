@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+interface CssRule {
+	media: string | null;
+	selector: string;
+	declarations: Map<string, string>;
+}
+
+function parseCssRules(source: string): CssRule[] {
+	const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, '');
+	const rules: CssRule[] = [];
+	const parseBlock = (block: string, media: string | null) => {
+		let index = 0;
+		while (index < block.length) {
+			while (index < block.length && /\s/.test(block[index])) index += 1;
+			if (index >= block.length) break;
+
+			const openBrace = block.indexOf('{', index);
+			const semicolon = block.indexOf(';', index);
+			if (semicolon !== -1 && (openBrace === -1 || semicolon < openBrace)) {
+				index = semicolon + 1;
+				continue;
+			}
+			if (openBrace === -1) break;
+
+			const header = block.slice(index, openBrace).trim();
+			let depth = 1;
+			let cursor = openBrace + 1;
+			while (cursor < block.length && depth > 0) {
+				if (block[cursor] === '{') depth += 1;
+				else if (block[cursor] === '}') depth -= 1;
+				cursor += 1;
+			}
+			const body = block.slice(openBrace + 1, cursor - 1);
+
+			if (header.startsWith('@media')) {
+				parseBlock(body, header.replace(/\s+/g, ' '));
+			} else if (!header.startsWith('@')) {
+				const declarations = new Map<string, string>();
+				for (const entry of body.split(';')) {
+					const colon = entry.indexOf(':');
+					if (colon === -1) continue;
+					const prop = entry.slice(0, colon).trim();
+					const value = entry
+						.slice(colon + 1)
+						.trim()
+						.replace(/\s+/g, ' ');
+					if (prop) declarations.set(prop, value);
+				}
+				rules.push({
+					media,
+					selector: header.replace(/\s+/g, ' '),
+					declarations
+				});
+			}
+			index = cursor;
+		}
+	};
+	parseBlock(cleaned, null);
+	return rules;
+}
+
+function extractSvelteStyle(source: string): string {
+	const start = source.indexOf('<style>');
+	const end = source.lastIndexOf('</style>');
+	assert.ok(start !== -1 && end !== -1 && end > start, 'Expected <style> block');
+	return source.slice(start + '<style>'.length, end);
+}
+
+function splitSelectors(selector: string): string[] {
+	return selector.split(',').map((part) => part.trim());
+}
+
+function mergedMediaDeclarations(
+	rules: CssRule[],
+	media: string | null,
+	targetSelector: string
+): Map<string, string> {
+	const merged = new Map<string, string>();
+	for (const rule of rules) {
+		if (rule.media !== media) continue;
+		if (!splitSelectors(rule.selector).includes(targetSelector)) continue;
+		for (const [prop, value] of rule.declarations) {
+			merged.set(prop, value);
+		}
+	}
+	return merged;
+}
+
+function parsePx(value: string | undefined): number {
+	assert.ok(value, 'Expected pixel declaration');
+	const match = value.match(/^(\d+)px$/);
+	assert.ok(match, `Expected pixel value, got "${value}"`);
+	return Number(match[1]);
+}
+
+test('manifest retains orientation: any for standalone kitchen rotation', () => {
+	const manifest = JSON.parse(readFileSync('static/manifest.webmanifest', 'utf8'));
+	assert.equal(manifest.display, 'standalone');
+	assert.equal(manifest.orientation, 'any');
+});
+
+test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxes across app and page styles', () => {
+	const appRules = parseCssRules(readFileSync('src/app.css', 'utf8'));
+	const pageRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
+	);
+	const pickerRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/SearchPicker.svelte', 'utf8'))
+	);
+
+	const pickerInput = mergedMediaDeclarations(pickerRules, null, '.search-control input');
+	assert.equal(pickerInput.get('font-size'), '16px');
+	assert.ok(parsePx(pickerInput.get('min-height')) >= 44);
+
+	const coarseAppInputs = [
+		'.search-box input',
+		'.inline-add input',
+		'.field input',
+		'.field select',
+		'.field textarea',
+		'.flavor-dialog .field input',
+		'.flavor-dialog .field select',
+		'.flavor-dialog .field textarea',
+		'.draft-summary .field input',
+		'.draft-summary .field select',
+		'.draft-ingredient input',
+		'.draft-step textarea'
+	];
+	for (const selector of coarseAppInputs) {
+		const decls = mergedMediaDeclarations(appRules, '@media (pointer: coarse)', selector);
+		assert.equal(
+			decls.get('font-size'),
+			'16px',
+			`Expected 16px font-size on "${selector}" under @media (pointer: coarse)`
+		);
+	}
+
+	const coarsePageInputs = ['.pantry-search input', '.pantry-field input'];
+	for (const selector of coarsePageInputs) {
+		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		assert.equal(
+			decls.get('font-size'),
+			'16px',
+			`Expected 16px font-size on "${selector}" under @media (pointer: coarse)`
+		);
+	}
+
+	const coarseSquareTargets = [
+		'.check-box',
+		'.steps-list li button',
+		'.stars button',
+		'.top-avatar',
+		'.save-recipe',
+		'.add-meal',
+		'.remove-meal',
+		'.dialog-close',
+		'.close-detail',
+		'.use-first',
+		'.restock-item',
+		'.icon-button',
+		'.primary',
+		'.secondary',
+		'.cream-button',
+		'.text-button'
+	];
+	for (const selector of coarseSquareTargets) {
+		const decls = mergedMediaDeclarations(appRules, '@media (pointer: coarse)', selector);
+		const minW = decls.get('min-width') ?? decls.get('width');
+		const minH = decls.get('min-height') ?? decls.get('height');
+		assert.ok(
+			parsePx(minW) >= 44,
+			`Expected >= 44px width/min-width on "${selector}" under @media (pointer: coarse)`
+		);
+		assert.ok(
+			parsePx(minH) >= 44,
+			`Expected >= 44px height/min-height on "${selector}" under @media (pointer: coarse)`
+		);
+	}
+
+	const coarsePageTargets = [
+		'.pantry-edit-button',
+		'.pantry-done-button',
+		'.pantry-cancel-button',
+		'.pantry-remove-button',
+		'.use-first',
+		'.restock-item',
+		'.calendar-meal-actions .text-button',
+		'.calendar-meal-actions .remove-meal'
+	];
+	for (const selector of coarsePageTargets) {
+		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		assert.ok(parsePx(decls.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
+		assert.ok(
+			parsePx(decls.get('min-height')) >= 44,
+			`Expected >= 44px min-height on "${selector}"`
+		);
+	}
+
+	// Ensure @media (pointer: coarse) appears after the last @media (max-width: 650px) rule in src/app.css
+	let lastMaxWidth650Index = -1;
+	let firstCoarseIndex = -1;
+	appRules.forEach((rule, idx) => {
+		if (rule.media === '@media (max-width: 650px)') lastMaxWidth650Index = idx;
+		if (rule.media === '@media (pointer: coarse)' && firstCoarseIndex === -1)
+			firstCoarseIndex = idx;
+	});
+	assert.ok(
+		firstCoarseIndex > lastMaxWidth650Index,
+		'Expected @media (pointer: coarse) rules to follow @media (max-width: 650px) blocks'
+	);
+});
+
+test('.taste-note remains visible with 44x44px minimum across 651px to 900px', () => {
+	const appRules = parseCssRules(readFileSync('src/app.css', 'utf8'));
+
+	for (const rule of appRules) {
+		if (!rule.selector.includes('.taste-note')) continue;
+		assert.notEqual(
+			rule.declarations.get('display'),
+			'none',
+			`Unexpected display: none on "${rule.selector}" in ${rule.media ?? 'base'}`
+		);
+	}
+
+	const baseTasteNote = mergedMediaDeclarations(appRules, null, '.taste-note');
+	assert.ok(parsePx(baseTasteNote.get('min-width')) >= 44);
+	assert.ok(parsePx(baseTasteNote.get('min-height')) >= 44);
+
+	const tabletTasteNote = mergedMediaDeclarations(
+		appRules,
+		'@media (max-width: 900px)',
+		'.taste-note'
+	);
+	assert.notEqual(tabletTasteNote.get('display'), 'none');
+	assert.ok(parsePx(tabletTasteNote.get('min-width')) >= 44);
+	assert.ok(parsePx(tabletTasteNote.get('min-height')) >= 44);
+});
+
+test('short-height landscape collapses sidebar, hides inspiration banner, stacks calendar, and clamps detail photo', () => {
+	const appCss = readFileSync('src/app.css', 'utf8');
+	const appRules = parseCssRules(appCss);
+	const editorRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8'))
+	);
+	const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+
+	const landscapeMedia = '@media (max-height: 500px) and (orientation: landscape)';
+	const sidebar = mergedMediaDeclarations(appRules, landscapeMedia, '.sidebar');
+	const sidebarOpen = mergedMediaDeclarations(appRules, landscapeMedia, '.sidebar.mobile-open');
+	const mobileMenu = mergedMediaDeclarations(appRules, landscapeMedia, '.mobile-menu');
+	const main = mergedMediaDeclarations(appRules, landscapeMedia, 'main');
+	const banner = mergedMediaDeclarations(appRules, landscapeMedia, '.inspiration-banner');
+	const calendarGrid = mergedMediaDeclarations(appRules, landscapeMedia, '.calendar-grid');
+	const calendarDay = mergedMediaDeclarations(appRules, landscapeMedia, '.calendar-day');
+
+	assert.equal(sidebar.get('visibility'), 'hidden');
+	assert.equal(sidebar.get('transform'), 'translateX(-110%)');
+	assert.equal(sidebarOpen.get('visibility'), 'visible');
+	assert.equal(sidebarOpen.get('transform'), 'translateX(0)');
+	assert.equal(mobileMenu.get('display'), 'flex');
+	assert.equal(main.get('margin'), '0');
+	assert.equal(main.get('width'), '100%');
+	assert.equal(banner.get('display'), 'none');
+	assert.equal(calendarGrid.get('display'), 'grid');
+	assert.equal(calendarGrid.get('grid-template-columns'), 'minmax(0, 1fr)');
+	assert.equal(calendarDay.get('grid-template-columns'), 'repeat(3, minmax(0, 1fr))');
+
+	// Ensure short-height landscape calendar rules follow @media (min-width: 901px)
+	const minWidth901Index = appRules.findIndex((rule) => rule.media === '@media (min-width: 901px)');
+	const shortLandscapeCalendarIndex = appRules.findIndex(
+		(rule) => rule.media === landscapeMedia && rule.selector === '.calendar-grid'
+	);
+	assert.ok(minWidth901Index !== -1 && shortLandscapeCalendarIndex > minWidth901Index);
+
+	const shortMedia = '@media (max-height: 500px)';
+	const shortDialog = mergedMediaDeclarations(appRules, shortMedia, '.flavor-dialog');
+	const shortFooter = mergedMediaDeclarations(appRules, shortMedia, '.draft-footer');
+	const shortPhoto = mergedMediaDeclarations(appRules, shortMedia, '.detail-photo');
+	const shortBody = mergedMediaDeclarations(appRules, shortMedia, '.detail-body');
+	const shortEditor = mergedMediaDeclarations(editorRules, shortMedia, '.recipe-editor-dialog');
+
+	assert.equal(
+		shortDialog.get('scroll-padding-bottom'),
+		'calc(5.5rem + env(safe-area-inset-bottom))'
+	);
+	assert.ok(shortDialog.get('padding')?.startsWith('24px 16px'));
+	assert.equal(shortFooter.get('bottom'), '-20px');
+	assert.equal(shortPhoto.get('height'), 'clamp(96px, 28dvh, 132px)');
+	assert.equal(shortBody.get('padding'), '18px 20px');
+	assert.equal(shortEditor.get('padding'), '20px 16px 20px');
+
+	assert.match(
+		pageSource,
+		/window\.matchMedia\('\(max-width: 650px\), \(max-height: 500px\) and \(orientation: landscape\)'\)/
+	);
+});
+
+test('portrait, household, and settings controls reach 44x44px minimums', () => {
+	const appRules = parseCssRules(readFileSync('src/app.css', 'utf8'));
+	const pageRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
+	);
+	const voiceRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8'))
+	);
+	const aiRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/AIConnection.svelte', 'utf8'))
+	);
+
+	for (const selector of ['.brand', '.web-result .secondary', '.starter-note button']) {
+		const base = mergedMediaDeclarations(appRules, null, selector);
+		assert.ok(parsePx(base.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
+		assert.ok(
+			parsePx(base.get('min-height')) >= 44,
+			`Expected >= 44px min-height on "${selector}"`
+		);
+	}
+
+	const mobileStarterBtn = mergedMediaDeclarations(
+		appRules,
+		'@media (max-width: 650px)',
+		'.starter-note button'
+	);
+	assert.ok(parsePx(mobileStarterBtn.get('min-width')) >= 44);
+	assert.ok(parsePx(mobileStarterBtn.get('min-height')) >= 44);
+
+	for (const selector of ['.member-remove', '.invite-row button']) {
+		const decls = mergedMediaDeclarations(pageRules, null, selector);
+		assert.ok(parsePx(decls.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
+		assert.ok(
+			parsePx(decls.get('min-height')) >= 44,
+			`Expected >= 44px min-height on "${selector}"`
+		);
+	}
+
+	for (const [name, rules] of [
+		['VoiceSettings.svelte', voiceRules],
+		['AIConnection.svelte', aiRules]
+	] as const) {
+		const linkDecls = mergedMediaDeclarations(rules, null, 'a');
+		assert.equal(linkDecls.get('display'), 'inline-flex', `Expected inline-flex links in ${name}`);
+		assert.ok(parsePx(linkDecls.get('min-width')) >= 44, `Expected >= 44px min-width in ${name}`);
+		assert.ok(parsePx(linkDecls.get('min-height')) >= 44, `Expected >= 44px min-height in ${name}`);
+	}
+});
