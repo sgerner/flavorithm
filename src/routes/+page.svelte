@@ -924,7 +924,7 @@
 				if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 				try {
 					const latest =
-						hydrate && 'state' in data && data.state
+						hydrate && 'state' in data
 							? { state: data.state, etag: data.etag ?? stateEtag }
 							: await request('/api/state');
 					adoptKitchen(latest.state || createNewUserState(), latest.etag);
@@ -950,7 +950,7 @@
 			if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 			try {
 				const latest =
-					hydrate && 'state' in data && data.state
+					hydrate && 'state' in data
 						? { state: data.state, etag: data.etag ?? stateEtag }
 						: await request('/api/state');
 				adoptKitchen(latest.state || createNewUserState(), latest.etag);
@@ -1826,9 +1826,9 @@
 						await runSignedInHydration({
 							returnFromChatGPT,
 							bundledState:
-								'state' in data && data.state
+								'state' in data
 									? {
-											state: data.state as AppState,
+											state: (data.state as AppState | null) ?? null,
 											etag: (data.etag as string | null) ?? stateEtag
 										}
 									: null,

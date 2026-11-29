@@ -1,4 +1,4 @@
-import { createUnhydratedState } from '#lib/data.ts';
+import { createNewUserState, createUnhydratedState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import type { AppState, User } from '#lib/types.ts';
 import {
@@ -618,7 +618,7 @@ export function createKitchenSync(options: {
 		return {
 			userId: context.identity.userId,
 			householdId: context.identity.householdId,
-			base: clone(baseline?.state || first.base),
+			base: clone(baseline?.state || first.base || createNewUserState()),
 			local: clone(local),
 			etag: baseline?.etag ?? first.etag ?? null,
 			updatedAt: Math.max(...records.map((record) => record.pending.updatedAt))
@@ -799,8 +799,9 @@ export function createKitchenSync(options: {
 		const loaded = loadJournal(context);
 		syncInitialOwnDurable(context, loaded);
 		const firstPending = firstActivePending(loaded.records) ?? loaded.records[0]?.pending;
-		const seed =
-			baseline?.state || firstPending?.base || context.provisionalBase || createUnhydratedState();
+		const seed = loaded.records.length
+			? baseline?.state || firstPending?.base || context.provisionalBase || createNewUserState()
+			: baseline?.state || context.provisionalBase || createUnhydratedState();
 		if (loaded.records.length) {
 			const merged = updateAggregate(context, loaded, seed, undefined, true);
 			context.reviewedEtag = merged.conflicts.length ? (baseline?.etag ?? null) : null;
@@ -825,7 +826,10 @@ export function createKitchenSync(options: {
 		context.confirmed = false;
 		const nextError = message.trim() || 'Could not load your kitchen.';
 		context.loadError = nextError;
-		context.error = nextError;
+		context.error =
+			context.storageAlert && !nextError.includes(context.storageAlert)
+				? `${context.storageAlert} ${nextError}`
+				: nextError;
 		emitStatus(context);
 	}
 
@@ -894,7 +898,7 @@ export function createKitchenSync(options: {
 		context.storageAlert = loaded.error;
 		if (loaded.records.length) {
 			const first = firstActivePending(loaded.records) ?? loaded.records[0].pending;
-			const seed = baseline?.state || first.base;
+			const seed = baseline?.state || first.base || createNewUserState();
 			const seedEtag = baseline?.etag ?? first.etag ?? null;
 			const merged = updateAggregate(context, loaded, seed, undefined, true);
 			context.reviewedEtag = merged.conflicts.length ? seedEtag : null;
@@ -1327,8 +1331,9 @@ export function createKitchenSync(options: {
 				unacknowledgedVanishedBase ||
 				context.viewState ||
 				baseline?.state ||
+				firstPending?.base ||
 				context.provisionalBase ||
-				createUnhydratedState()
+				createNewUserState()
 		);
 		const base = isKitchenState(rawBase) ? rawBase : sanitizeKitchenState(rawBase);
 		const conflictSeed = context.reviewedState || baseline?.state || firstPending?.base || base;
@@ -1609,7 +1614,11 @@ export function createKitchenSync(options: {
 			context.conflicts = [];
 			context.reviewedEtag = null;
 			context.reviewedState = null;
-			if (!context.confirmed && !loaded.error && !context.storageAlert) {
+			if (
+				!context.confirmed &&
+				!loaded.error &&
+				(!context.storageAlert || context.storageAlert.includes('quarantined'))
+			) {
 				context.syncing = true;
 				context.error = '';
 				emitStatus(context);
@@ -1648,7 +1657,10 @@ export function createKitchenSync(options: {
 						context.syncing = false;
 						context.loading = false;
 						context.loadError = message;
-						context.error = message;
+						context.error =
+							context.storageAlert && !message.includes(context.storageAlert)
+								? `${context.storageAlert} ${message}`
+								: message;
 						emitStatus(context);
 					}
 					return;
@@ -1660,7 +1672,7 @@ export function createKitchenSync(options: {
 			return;
 		}
 		const firstPending = firstActivePending(loaded.records) ?? loaded.records[0].pending;
-		const seed = baseline?.state || firstPending.base;
+		const seed = baseline?.state || firstPending.base || createNewUserState();
 		context.pending = aggregatePending(
 			context,
 			loaded.records,
@@ -1854,7 +1866,7 @@ export function createKitchenSync(options: {
 		const loaded = loadJournal(active);
 		if (!loaded.records.length) return null;
 		const firstPending = firstActivePending(loaded.records) ?? loaded.records[0].pending;
-		const seed = baseline?.state || firstPending.base;
+		const seed = baseline?.state || firstPending.base || createNewUserState();
 		const merged = mergePendingKitchenJournal(loaded.records, seed, 'local');
 		return aggregatePending(active, loaded.records, merged.state);
 	}

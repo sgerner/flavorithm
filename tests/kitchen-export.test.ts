@@ -990,4 +990,51 @@ test('exportKitchenArchive blocks unhydrated zero-pantry offline fallback downlo
 	assert.equal(signupBackup.envelope.source, 'offline');
 	assert.equal(signupBackup.envelope.hasPendingChanges, true);
 	assert.equal(signupBackup.envelope.state.pantry[0]?.id, 'signup-chickpeas');
+
+	// 5. Hydrated session whose user cleared all collections and updated preferences exports live activeState (not stale confirmedBaseline).
+	const clearedHydratedState = createUnhydratedState();
+	clearedHydratedState.preferences.diet = 'Vegan';
+	const hydratedClearedBackup = await exportKitchenArchive({
+		user,
+		state: clearedHydratedState,
+		online: false,
+		confirmed: true,
+		hasPendingSync: false,
+		storage: confirmedStorage,
+		now: fixedNow
+	});
+	assert.equal(hydratedClearedBackup.envelope.state.pantry.length, 0);
+	assert.equal(hydratedClearedBackup.envelope.state.preferences.diet, 'Vegan');
+
+	// 6. Online export with in-memory hasPendingSync (no stored baseline or journal) still merges local edits onto serverState (#126/#121).
+	const memoryPendingLocal = createNewUserState();
+	memoryPendingLocal.shopping.push({
+		id: 'memory-lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	const serverForMerge = createNewUserState();
+	serverForMerge.pantry.push({
+		id: 'server-tahini',
+		name: 'Tahini',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Condiments'
+	});
+	const mergedMemoryExport = await exportKitchenArchive({
+		user,
+		state: memoryPendingLocal,
+		online: true,
+		confirmed: false,
+		hasPendingSync: true,
+		storage: emptyStorage,
+		now: fixedNow,
+		fetchAccountExport: async () => ({ user, state: serverForMerge })
+	});
+	assert.equal(mergedMemoryExport.envelope.source, 'account');
+	assert.equal(mergedMemoryExport.envelope.hasPendingChanges, true);
+	assert.equal(mergedMemoryExport.envelope.state.pantry[0]?.id, 'server-tahini');
+	assert.equal(mergedMemoryExport.envelope.state.shopping[0]?.id, 'memory-lemons');
 });

@@ -1,4 +1,5 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
+import { createNewUserState } from '#lib/data.ts';
 import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
@@ -260,6 +261,7 @@ export function resolveClientKitchenState(options: {
 	user?: User | null;
 	pendingSnapshot?: PendingKitchen | null;
 	hasPendingSync?: boolean;
+	confirmed?: boolean;
 	storage?: StorageReader | null;
 }): {
 	state: AppState;
@@ -314,7 +316,8 @@ export function resolveClientKitchenState(options: {
 	const mergedLocal =
 		baseState && queuedState
 			? sanitizeKitchenState(mergeKitchenStates(baseState, activeState, queuedState, 'local').state)
-			: confirmedBaseline &&
+			: options.confirmed === false &&
+				  confirmedBaseline &&
 				  activeState.pantry.length === 0 &&
 				  activeState.recipes.length === 0 &&
 				  activeState.meals.length === 0 &&
@@ -553,6 +556,7 @@ export async function exportKitchenArchive(
 		user: clientUser,
 		pendingSnapshot: options.pendingSnapshot,
 		hasPendingSync: options.hasPendingSync,
+		confirmed: options.confirmed,
 		storage: options.storage
 	});
 	const quarantinedEntries = collectQuarantinedEntries(
@@ -659,7 +663,8 @@ export async function exportKitchenArchive(
 		}
 		const serverState = sanitizeKitchenState(serverPayload.state);
 
-		const mergeBase = resolved.baseline;
+		const mergeBase =
+			resolved.baseline ?? (resolved.hasQueuedChanges ? createNewUserState() : null);
 		const mergedState = mergeBase
 			? sanitizeKitchenState(
 					mergeKitchenStates(mergeBase, resolved.state, serverState, 'local').state

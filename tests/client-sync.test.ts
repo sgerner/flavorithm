@@ -3016,6 +3016,87 @@ test('returning offline device with cached confirmed baseline restores editable 
 	assert.equal(otherReload.controller.hasConfirmedBaseline(), true);
 });
 
+test('unhydrated sessions preserve #129 quarantined journal alerts across failLoad/sync and #121 offline base across reloads', async () => {
+	const user = makeUser('user-quarantine-unhydrated', 'home-quarantine-unhydrated');
+	const corruptStorage = memoryStorage();
+	corruptStorage.setItem(
+		`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:corrupt-writer`,
+		'{not-valid-json'
+	);
+
+	let serverAvailable = false;
+	const recoveredRemote = createNewUserState();
+	recoveredRemote.pantry.push({
+		id: 'server-lentils',
+		name: 'Red lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	const unhydratedTab = harness({
+		user,
+		storage: corruptStorage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				if (!serverAvailable) throw new Error('503 Service Unavailable');
+				return {
+					state: structuredClone(recoveredRemote),
+					etag: 'etag-recovered-1',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async () => {
+				throw new Error('Unexpected put');
+			}
+		})
+	});
+
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.equal(unhydratedTab.controller.canEdit(), false);
+	assert.equal(unhydratedTab.controller.quarantined().length, 1);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+
+	unhydratedTab.controller.failLoad('Could not load your kitchen.');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Could not load your kitchen\./);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	await unhydratedTab.controller.sync();
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /503 Service Unavailable/);
+
+	serverAvailable = true;
+	await unhydratedTab.controller.sync();
+	assert.equal(unhydratedTab.statuses.at(-1)?.ready, true);
+	assert.equal(unhydratedTab.controller.canEdit(), true);
+	assert.equal(unhydratedTab.state.pantry[0]?.id, 'server-lentils');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	// Verify #121 offline base is preserved when pending records exist without a stored confirmed baseline.
+	const signupStorage = memoryStorage();
+	const signupTab = harness({ user, storage: signupStorage });
+	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	const guestEdit = createNewUserState();
+	guestEdit.pantry.push({
+		id: 'guest-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	signupTab.state = guestEdit;
+	signupTab.controller.stage(guestEdit);
+	signupTab.controller.releaseLease();
+
+	const reloadedTab = harness({ user, storage: signupStorage });
+	assert.equal(reloadedTab.controller.restore(user), true);
+	assert.equal(reloadedTab.controller.canEdit(), true);
+	assert.deepEqual(reloadedTab.controller.snapshot()?.base, createNewUserState());
+});
+
 function createReloadRng(seed: number): () => number {
 	let state = seed >>> 0;
 	return () => {

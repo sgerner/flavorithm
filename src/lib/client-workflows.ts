@@ -234,10 +234,10 @@ export async function runHouseholdTransition<
 	const roster = await options.mutateHousehold();
 	options.onMutated(roster);
 	options.applyRoster(roster);
-	if (roster.user && roster.state && options.adoptBundledTransition) {
+	if (roster.user && 'state' in roster && options.adoptBundledTransition) {
 		options.adoptBundledTransition({
 			user: roster.user,
-			state: roster.state,
+			state: roster.state || createNewUserState(),
 			etag: typeof roster.etag === 'string' && roster.etag ? roster.etag : null
 		});
 		return;
