@@ -7,6 +7,8 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+export const MAX_INGREDIENT_NOTE_LENGTH = 200;
+export const MAX_RECIPE_SECTION_LENGTH = 100;
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
@@ -46,6 +48,108 @@ export function moveDraftItem<T>(
 	return { items: next, index: targetIndex };
 }
 
+function padStepSections(stepSections: readonly string[] | undefined, stepCount: number): string[] {
+	return Array.from({ length: stepCount }, (_, i) =>
+		typeof stepSections?.[i] === 'string' ? stepSections[i] : ''
+	);
+}
+
+export function setDraftStepSection(
+	stepSections: readonly string[] | undefined,
+	stepCount: number,
+	index: number,
+	value: string
+): string[] | undefined {
+	if (index < 0 || index >= stepCount) return stepSections ? [...stepSections] : undefined;
+	const next = padStepSections(stepSections, stepCount);
+	next[index] = value;
+	return next.some((entry) => entry.length > 0) ? next : undefined;
+}
+
+export function insertDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	afterIndex: number,
+	limit = MAX_DRAFT_STEPS
+): { steps: string[]; stepSections?: string[]; index: number } | null {
+	const inserted = insertDraftItem(steps, afterIndex, '', limit);
+	if (!inserted) return null;
+	if (!stepSections?.some((entry) => entry.length > 0)) {
+		return { steps: inserted.items, index: inserted.index };
+	}
+	const nextSections = padStepSections(stepSections, steps.length);
+	nextSections.splice(inserted.index, 0, '');
+	return { steps: inserted.items, stepSections: nextSections, index: inserted.index };
+}
+
+export function moveDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	index: number,
+	direction: -1 | 1
+): { steps: string[]; stepSections?: string[]; index: number } | null {
+	const moved = moveDraftItem(steps, index, direction);
+	if (!moved) return null;
+	if (!stepSections?.some((entry) => entry.length > 0)) {
+		return { steps: moved.items, index: moved.index };
+	}
+	const nextSections = padStepSections(stepSections, steps.length);
+	[nextSections[index], nextSections[moved.index]] = [
+		nextSections[moved.index],
+		nextSections[index]
+	];
+	return { steps: moved.items, stepSections: nextSections, index: moved.index };
+}
+
+export function removeDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	index: number
+): { steps: string[]; stepSections?: string[] } {
+	const nextSteps = steps.filter((_, i) => i !== index);
+	if (!stepSections?.length) return { steps: nextSteps };
+	const nextSections = padStepSections(stepSections, steps.length).filter((_, i) => i !== index);
+	return {
+		steps: nextSteps,
+		...(nextSections.some((entry) => entry.length > 0) ? { stepSections: nextSections } : {})
+	};
+}
+
+export function normalizeDraftIngredients(
+	ingredients: readonly RecipeIngredient[]
+): RecipeIngredient[] {
+	return ingredients.map(({ note, section, ...item }) => {
+		const cleanNote = typeof note === 'string' ? note.trim() : '';
+		const cleanSection = typeof section === 'string' ? section.trim() : '';
+		return {
+			...item,
+			name: typeof item.name === 'string' ? item.name.trim() : '',
+			unit: typeof item.unit === 'string' ? item.unit.trim() : '',
+			...(cleanNote ? { note: cleanNote } : {}),
+			...(cleanSection ? { section: cleanSection } : {})
+		};
+	});
+}
+
+export function normalizeDraftStepsAndSections(
+	rawSteps: readonly string[],
+	rawStepSections?: readonly string[]
+): { steps: string[]; stepSections?: string[] } {
+	const steps: string[] = [];
+	const sections: string[] = [];
+	for (let i = 0; i < rawSteps.length; i += 1) {
+		const step = typeof rawSteps[i] === 'string' ? rawSteps[i].trim() : '';
+		if (!step) continue;
+		steps.push(step);
+		const section = typeof rawStepSections?.[i] === 'string' ? rawStepSections[i].trim() : '';
+		sections.push(section);
+	}
+	return {
+		steps,
+		...(sections.some(Boolean) ? { stepSections: sections } : {})
+	};
+}
+
 export type RecipeEditorSnapshot = {
 	draft: Recipe;
 	tagsText: string;
@@ -77,13 +181,22 @@ export function hasRecipeEditorChanges(
 		if (
 			left.name !== right.name ||
 			!Object.is(left.quantity, right.quantity) ||
-			left.unit !== right.unit
+			left.unit !== right.unit ||
+			(left.note ?? '') !== (right.note ?? '') ||
+			(left.section ?? '') !== (right.section ?? '')
 		) {
 			return true;
 		}
 	}
-	for (let i = 0; i < a.steps.length; i++) {
-		if (a.steps[i] !== b.steps[i]) return true;
+	const stepSectionSlots = Math.max(
+		a.steps.length,
+		b.steps.length,
+		a.stepSections?.length ?? 0,
+		b.stepSections?.length ?? 0
+	);
+	for (let i = 0; i < stepSectionSlots; i++) {
+		if (i < a.steps.length && a.steps[i] !== b.steps[i]) return true;
+		if ((a.stepSections?.[i] ?? '') !== (b.stepSections?.[i] ?? '')) return true;
 	}
 	for (const [key] of NUTRITION_FIELDS) {
 		if (!Object.is(a.nutrition[key], b.nutrition[key])) return true;
@@ -260,15 +373,20 @@ export function validateRecipeDraft(
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
 	const ingredients = Array.isArray(draft.ingredients)
-		? draft.ingredients.map((item) => ({
-				...item,
-				name: typeof item.name === 'string' ? item.name.trim() : '',
-				unit: typeof item.unit === 'string' ? item.unit.trim() : ''
-			}))
+		? normalizeDraftIngredients(draft.ingredients)
 		: [];
-	const steps = Array.isArray(draft.steps)
-		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
-		: [];
+	const rawSteps = Array.isArray(draft.steps) ? draft.steps : [];
+	const rawStepSections = Array.isArray(draft.stepSections) ? draft.stepSections : undefined;
+	const { steps, stepSections } = normalizeDraftStepsAndSections(rawSteps, rawStepSections);
+	const rawStepSectionsValid =
+		rawStepSections === undefined ||
+		rawSteps.every((_, index) => {
+			const entry = rawStepSections[index];
+			return (
+				entry === undefined ||
+				(typeof entry === 'string' && entry.trim().length <= MAX_RECIPE_SECTION_LENGTH)
+			);
+		});
 	const nutritionValid = isValidNutrition(draft.nutrition);
 	const coreValid =
 		title.length >= 1 &&
@@ -292,6 +410,8 @@ export function validateRecipeDraft(
 				item.name.length <= 100 &&
 				item.unit.length >= 1 &&
 				item.unit.length <= 40 &&
+				(item.note === undefined || item.note.length <= MAX_INGREDIENT_NOTE_LENGTH) &&
+				(item.section === undefined || item.section.length <= MAX_RECIPE_SECTION_LENGTH) &&
 				typeof item.quantity === 'number' &&
 				Number.isFinite(item.quantity) &&
 				item.quantity > 0 &&
@@ -299,7 +419,8 @@ export function validateRecipeDraft(
 		) &&
 		steps.length >= 1 &&
 		steps.length <= MAX_DRAFT_STEPS &&
-		steps.every((step) => step.length <= 10_000);
+		steps.every((step) => step.length <= 10_000) &&
+		rawStepSectionsValid;
 
 	if (!coreValid || !nutritionValid) {
 		const error =
@@ -316,16 +437,18 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const { stepSections: _ignoredStepSections, ...draftWithoutStepSections } = draft;
 	return {
 		ok: true,
 		recipe: {
-			...draft,
+			...draftWithoutStepSections,
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			cuisine: draft.cuisine.trim().slice(0, 100),
 			difficulty: draft.difficulty.trim().slice(0, 80),
 			ingredients,
 			steps,
+			...(stepSections ? { stepSections } : {}),
 			nutrition: { ...draft.nutrition },
 			...(options?.assumptions !== undefined
 				? {

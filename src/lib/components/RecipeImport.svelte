@@ -23,12 +23,16 @@
 	import {
 		createDraftBaseline,
 		insertDraftItem,
+		insertDraftStep,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
 		moveDraftItem,
+		moveDraftStep,
 		NUTRITION_FIELDS,
+		removeDraftStep,
+		setDraftStepSection,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import type { Recipe } from '#lib/types.ts';
@@ -137,14 +141,15 @@
 	async function addStep(afterIndex?: number) {
 		const draft = session.draft;
 		if (!draft) return;
-		const inserted = insertDraftItem(
+		const inserted = insertDraftStep(
 			draft.steps,
+			draft.stepSections,
 			afterIndex ?? draft.steps.length - 1,
-			'',
 			MAX_DRAFT_STEPS
 		);
 		if (!inserted) return;
-		draft.steps = inserted.items;
+		draft.steps = inserted.steps;
+		draft.stepSections = inserted.stepSections;
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[inserted.index];
@@ -153,9 +158,10 @@
 	async function moveStep(index: number, direction: -1 | 1) {
 		const draft = session.draft;
 		if (!draft) return;
-		const moved = moveDraftItem(draft.steps, index, direction);
+		const moved = moveDraftStep(draft.steps, draft.stepSections, index, direction);
 		if (!moved) return;
-		draft.steps = moved.items;
+		draft.steps = moved.steps;
+		draft.stepSections = moved.stepSections;
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[moved.index];
@@ -174,7 +180,9 @@
 	async function removeStep(index: number) {
 		const draft = session.draft;
 		if (!draft) return;
-		draft.steps = draft.steps.filter((_, i) => i !== index);
+		const removed = removeDraftStep(draft.steps, draft.stepSections, index);
+		draft.steps = removed.steps;
+		draft.stepSections = removed.stepSections;
 		await tick();
 		if (!alive) return;
 		const rows = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step');
@@ -186,6 +194,23 @@
 				?.querySelectorAll<HTMLButtonElement>('.draft-list-add')[1]
 				?.focus({ preventScroll: true });
 		}
+	}
+	function updateIngredientNote(index: number, value: string) {
+		const item = session.draft?.ingredients[index];
+		if (!item) return;
+		if (value) item.note = value;
+		else delete item.note;
+	}
+	function updateIngredientSection(index: number, value: string) {
+		const item = session.draft?.ingredients[index];
+		if (!item) return;
+		if (value) item.section = value;
+		else delete item.section;
+	}
+	function updateStepSection(index: number, value: string) {
+		const draft = session.draft;
+		if (!draft) return;
+		draft.stepSections = setDraftStepSection(draft.stepSections, draft.steps.length, index, value);
 	}
 	let controller: AbortController | undefined;
 	let captureGeneration = 0;
@@ -602,6 +627,10 @@
 					error: rowError?.quantity
 				})}{@const unitAria = fieldAria(`import-ingredient-${i}-unit`, {
 					error: rowError?.unit
+				})}{@const noteAria = fieldAria(`import-ingredient-${i}-note`, {
+					error: rowError?.note
+				})}{@const sectionAria = fieldAria(`import-ingredient-${i}-section`, {
+					error: rowError?.section
 				})}
 				<div class="draft-ingredient">
 					<input
@@ -629,6 +658,24 @@
 						maxlength="40"
 						placeholder="Unit"
 						{...unitAria.props}
+					/>
+					<input
+						class="ingredient-note"
+						aria-label={`Note for ingredient ${i + 1}`}
+						value={item.note ?? ''}
+						oninput={(e) => updateIngredientNote(i, e.currentTarget.value)}
+						maxlength="200"
+						placeholder="Note (optional, e.g. 15-ounce, drained)"
+						{...noteAria.props}
+					/>
+					<input
+						class="ingredient-section"
+						aria-label={`Section for ingredient ${i + 1}`}
+						value={item.section ?? ''}
+						oninput={(e) => updateIngredientSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Section (optional, e.g. Dough)"
+						{...sectionAria.props}
 					/>
 					<div class="draft-row-actions">
 						<button
@@ -666,6 +713,10 @@
 						{rowError.quantity}
 					</p>{/if}{#if rowError?.unit}<p class="error draft-row-error" id={unitAria.errorId}>
 						{rowError.unit}
+					</p>{/if}{#if rowError?.note}<p class="error draft-row-error" id={noteAria.errorId}>
+						{rowError.note}
+					</p>{/if}{#if rowError?.section}<p class="error draft-row-error" id={sectionAria.errorId}>
+						{rowError.section}
 					</p>{/if}{/each}
 		</div>
 		<button
@@ -690,9 +741,21 @@
 			{#each draft.steps as _, i}{@const stepError =
 					draftValidation.steps[i] || ''}{@const stepAria = fieldAria(`import-step-${i}`, {
 					error: stepError
-				})}
+				})}{@const stepSectionError =
+					draftValidation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
+					`import-step-${i}-section`,
+					{ error: stepSectionError }
+				)}
 				<div class="draft-step">
-					<span>{i + 1}</span><textarea
+					<span>{i + 1}</span><input
+						class="step-section"
+						aria-label={`Section for step ${i + 1}`}
+						value={draft.stepSections?.[i] ?? ''}
+						oninput={(e) => updateStepSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Step section (optional, e.g. Simmer)"
+						{...stepSectionAria.props}
+					/><textarea
 						aria-label={`Step ${i + 1}`}
 						bind:value={draft.steps[i]}
 						maxlength="10000"
@@ -728,7 +791,9 @@
 						>
 					</div>
 				</div>
-				{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
+				{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
+						{stepSectionError}
+					</p>{/if}{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
 						{stepError}
 					</p>{/if}{/each}
 		</div>

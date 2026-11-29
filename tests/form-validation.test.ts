@@ -1369,3 +1369,317 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		dispose();
 	}
 });
+
+test('RecipeEditor and RecipeImport validate note/section caps, wire aria-describedby, track dirty edits, and persist normalized optional fields', async () => {
+	const base = structuredClone(createInitialState().recipes[0]);
+	base.ingredients[0] = {
+		...base.ingredients[0],
+		note: 'n'.repeat(201),
+		section: 's'.repeat(101)
+	};
+	base.stepSections = ['h'.repeat(101)];
+
+	const overLimit = validateRecipeDraftFields(base, {
+		tagsText: base.tags.join(', '),
+		checkImage: true,
+		coverPathPattern: COVER_PATH
+	});
+	assert.equal(overLimit.hasErrors, true);
+	assert.match(overLimit.ingredients[0].note ?? '', /200 characters/i);
+	assert.match(overLimit.ingredients[0].section ?? '', /100 characters/i);
+	assert.match(overLimit.stepSections[0] ?? '', /100 characters/i);
+
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditorSsr = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorNoteTest?.({ markSubmitted() { submitted = true; } });`
+	);
+	const editorSsr = compileServerModule('src/lib/components/RecipeEditor.svelte', hookedEditorSsr, {
+		'./FormField.svelte': formFieldMod
+	});
+	editorSsr.sandbox.__onEditorNoteTest = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const editorInvalidHtml = render(editorSsr.exports.default, {
+		props: {
+			recipe: base,
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorInvalidTags = assertValidRenderedAccessibility(
+		editorInvalidHtml,
+		'RecipeEditor note/section caps'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-note')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-note')?.attrs['aria-describedby'],
+		'editor-ingredient-0-note-error'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-section')?.attrs['aria-describedby'],
+		'editor-ingredient-0-section-error'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-step-0-section')?.attrs['aria-describedby'],
+		'editor-step-0-section-error'
+	);
+
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImportSsr = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportNoteTest?.({ markSubmitted() { draftSubmitted = true; } });`
+	);
+	const importSsr = compileServerModule('src/lib/components/RecipeImport.svelte', hookedImportSsr, {
+		'./FormField.svelte': formFieldMod
+	});
+	importSsr.sandbox.__onImportNoteTest = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const importInvalidHtml = render(importSsr.exports.default, {
+		props: {
+			session: {
+				...importSsr.exports.emptyImportSession(),
+				draft: structuredClone(base),
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importInvalidTags = assertValidRenderedAccessibility(
+		importInvalidHtml,
+		'RecipeImport note/section caps'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-note')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-note')?.attrs['aria-describedby'],
+		'import-ingredient-0-note-error'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-section')?.attrs['aria-describedby'],
+		'import-ingredient-0-section-error'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-step-0-section')?.attrs['aria-describedby'],
+		'import-step-0-section-error'
+	);
+
+	// Client reactivity check for RecipeEditor dirty-state tracking, step synchronization, and save
+	const hookedEditorClientSource = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorClientInit?.({
+			get draft() { return draft; },
+			get hasChanges() {
+				return hasRecipeEditorChanges(
+					{ draft: initialDraft, tagsText: initialTagsText },
+					{ draft, tagsText }
+				);
+			},
+			get confirmingDiscard() { return confirmingDiscard; },
+			updateStepSection,
+			addStep,
+			moveStep,
+			removeStep,
+			requestCancel,
+			saveDraft
+		});`
+	);
+	const editorScriptEnd =
+		hookedEditorClientSource.indexOf(
+			'</script>',
+			hookedEditorClientSource.indexOf('<script lang="ts">')
+		) + '</script>'.length;
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditorClientSource.slice(0, editorScriptEnd), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const clientModMap: Record<string, unknown> = {
+		svelte: { ...svelte, onDestroy: () => {} },
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'./FormField.svelte': { default: noopComponent },
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/recipe-draft.ts': recipeDraftMod
+	};
+
+	let editorApi: any;
+	let savedEditorRecipe: Recipe | null = null;
+	let editorCancelled = 0;
+	const editorExports: { default?: any } = {};
+	const editorSandbox: Record<string, unknown> = {
+		exports: editorExports,
+		require: (id: string) => {
+			if (id in clientModMap) return clientModMap[id];
+			throw new Error(`Unexpected editor module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout
+	};
+	editorSandbox.globalThis = editorSandbox;
+	editorSandbox.__onEditorClientInit = (captured: any) => {
+		editorApi = captured;
+	};
+	runInNewContext(editorClientJs, editorSandbox);
+
+	const initialRecipe = structuredClone(createInitialState().recipes[0]);
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorExports.default(
+			{},
+			{
+				recipe: initialRecipe,
+				mode: 'edit',
+				canUploadCover: true,
+				cancel: () => {
+					editorCancelled += 1;
+				},
+				save: (next: Recipe) => {
+					savedEditorRecipe = next;
+				}
+			}
+		);
+	});
+	try {
+		assert.equal(editorApi.hasChanges, false);
+		editorApi.draft.ingredients[0].note = '  finely grated  ';
+		await svelte.tick();
+		assert.equal(editorApi.hasChanges, true);
+
+		editorApi.requestCancel();
+		await svelte.tick();
+		assert.equal(editorCancelled, 0);
+		assert.equal(editorApi.confirmingDiscard, true);
+
+		editorApi.draft.ingredients[0].section = '  For the sauce  ';
+		editorApi.updateStepSection(0, '  Prep  ');
+		editorApi.addStep();
+		editorApi.draft.steps[editorApi.draft.steps.length - 1] = 'Garnish before serving.';
+		editorApi.updateStepSection(editorApi.draft.steps.length - 1, '  Finish  ');
+		await svelte.tick();
+
+		editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.ok(savedEditorRecipe);
+		const persisted = savedEditorRecipe as Recipe;
+		assert.equal(persisted.ingredients[0].note, 'finely grated');
+		assert.equal(persisted.ingredients[0].section, 'For the sauce');
+		assert.equal('note' in persisted.ingredients[1], false);
+		assert.equal(persisted.stepSections?.[0], 'Prep');
+		assert.equal(persisted.stepSections?.[persisted.steps.length - 1], 'Finish');
+	} finally {
+		disposeEditor();
+	}
+
+	// Client reactivity check for RecipeImport draft review persistence
+	const hookedImportClientSource = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportClientInit?.({
+			get session() { return session; },
+			updateStepSection,
+			addStep,
+			saveDraft
+		});`
+	);
+	const importScriptEnd =
+		hookedImportClientSource.indexOf(
+			'</script>',
+			hookedImportClientSource.indexOf('<script lang="ts">')
+		) + '</script>'.length;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImportClientSource.slice(0, importScriptEnd), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let importApi: any;
+	let savedImportRecipe: Recipe | null = null;
+	const importExports: { default?: any } = {};
+	const importSandbox: Record<string, unknown> = {
+		...editorSandbox,
+		exports: importExports
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onImportClientInit = (captured: any) => {
+		importApi = captured;
+	};
+	runInNewContext(importClientJs, importSandbox);
+
+	const importSession = {
+		...importSessionMod.emptyImportSession(),
+		draft: structuredClone(createInitialState().recipes[0]),
+		reviewingDraft: true
+	};
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(
+			{},
+			{
+				session: importSession,
+				capture: async () => null,
+				save: (next: Recipe) => {
+					savedImportRecipe = next;
+				},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		importApi.session.draft.ingredients[0].note = '  15-ounce, rinsed  ';
+		importApi.session.draft.ingredients[0].section = '  For the filling  ';
+		importApi.updateStepSection(0, '  Make the filling  ');
+		await svelte.tick();
+		importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.ok(savedImportRecipe);
+		const persistedImport = savedImportRecipe as Recipe;
+		assert.equal(persistedImport.ingredients[0].note, '15-ounce, rinsed');
+		assert.equal(persistedImport.ingredients[0].section, 'For the filling');
+		assert.equal('note' in persistedImport.ingredients[1], false);
+		assert.equal(persistedImport.stepSections?.[0], 'Make the filling');
+	} finally {
+		disposeImport();
+	}
+});

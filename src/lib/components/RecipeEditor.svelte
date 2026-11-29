@@ -14,10 +14,16 @@
 	import {
 		hasRecipeEditorChanges,
 		insertDraftItem,
+		insertDraftStep,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
-		moveDraftItem
+		moveDraftItem,
+		moveDraftStep,
+		normalizeDraftIngredients,
+		normalizeDraftStepsAndSections,
+		removeDraftStep,
+		setDraftStepSection
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
@@ -40,6 +46,7 @@
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
+		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
 		nutrition: { ...recipe.nutrition }
 	}));
 	const initialTagsText = initialDraft.tags.join(', ');
@@ -48,6 +55,7 @@
 		tags: [...initialDraft.tags],
 		ingredients: initialDraft.ingredients.map((item) => ({ ...item })),
 		steps: [...initialDraft.steps],
+		...(initialDraft.stepSections ? { stepSections: [...initialDraft.stepSections] } : {}),
 		nutrition: { ...initialDraft.nutrition }
 	});
 	let tagsText = $state(initialTagsText);
@@ -122,24 +130,26 @@
 		}
 	}
 	async function addStep(afterIndex?: number) {
-		const inserted = insertDraftItem(
+		const inserted = insertDraftStep(
 			draft.steps,
+			draft.stepSections,
 			afterIndex ?? draft.steps.length - 1,
-			'',
 			MAX_DRAFT_STEPS
 		);
 		if (!inserted) return;
 		confirmingDiscard = false;
-		draft.steps = inserted.items;
+		draft.steps = inserted.steps;
+		draft.stepSections = inserted.stepSections;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[inserted.index];
 		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function moveStep(index: number, direction: -1 | 1) {
-		const moved = moveDraftItem(draft.steps, index, direction);
+		const moved = moveDraftStep(draft.steps, draft.stepSections, index, direction);
 		if (!moved) return;
 		confirmingDiscard = false;
-		draft.steps = moved.items;
+		draft.steps = moved.steps;
+		draft.stepSections = moved.stepSections;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[moved.index];
 		const buttons = row?.querySelectorAll<HTMLButtonElement>('.draft-row-actions > button');
@@ -156,7 +166,9 @@
 	}
 	async function removeStep(index: number) {
 		confirmingDiscard = false;
-		draft.steps = draft.steps.filter((_, i) => i !== index);
+		const removed = removeDraftStep(draft.steps, draft.stepSections, index);
+		draft.steps = removed.steps;
+		draft.stepSections = removed.stepSections;
 		await tick();
 		const rows = formEl?.querySelectorAll<HTMLElement>('.draft-step');
 		if (rows?.length) {
@@ -167,6 +179,24 @@
 				?.querySelectorAll<HTMLButtonElement>('.draft-list-add')[1]
 				?.focus({ preventScroll: true });
 		}
+	}
+	function updateIngredientNote(index: number, value: string) {
+		confirmingDiscard = false;
+		const item = draft.ingredients[index];
+		if (!item) return;
+		if (value) item.note = value;
+		else delete item.note;
+	}
+	function updateIngredientSection(index: number, value: string) {
+		confirmingDiscard = false;
+		const item = draft.ingredients[index];
+		if (!item) return;
+		if (value) item.section = value;
+		else delete item.section;
+	}
+	function updateStepSection(index: number, value: string) {
+		confirmingDiscard = false;
+		draft.stepSections = setDraftStepSection(draft.stepSections, draft.steps.length, index, value);
 	}
 	async function requestCancel() {
 		if (
@@ -243,16 +273,13 @@
 					.filter(Boolean)
 			)
 		];
-		const ingredients = draft.ingredients.map((item) => ({
-			...item,
-			name: item.name.trim(),
-			unit: item.unit.trim()
-		}));
-		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
+		const ingredients = normalizeDraftIngredients(draft.ingredients);
+		const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 		const image = draft.image.trim();
+		const { stepSections: _ignoredStepSections, ...draftWithoutStepSections } = draft;
 		try {
 			save({
-				...draft,
+				...draftWithoutStepSections,
 				title,
 				description: draft.description.trim().slice(0, 10000),
 				image,
@@ -260,7 +287,8 @@
 				difficulty: draft.difficulty.trim().slice(0, 80),
 				tags,
 				ingredients,
-				steps
+				steps,
+				...(stepSections ? { stepSections } : {})
 			});
 		} catch (cause) {
 			uploadError = cause instanceof Error ? cause.message : 'Could not save this recipe.';
@@ -428,6 +456,10 @@
 						error: rowError?.quantity
 					})}{@const unitAria = fieldAria(`editor-ingredient-${i}-unit`, {
 						error: rowError?.unit
+					})}{@const noteAria = fieldAria(`editor-ingredient-${i}-note`, {
+						error: rowError?.note
+					})}{@const sectionAria = fieldAria(`editor-ingredient-${i}-section`, {
+						error: rowError?.section
 					})}
 					<div class="draft-ingredient">
 						<input
@@ -455,6 +487,24 @@
 							maxlength="40"
 							placeholder="Unit"
 							{...unitAria.props}
+						/>
+						<input
+							class="ingredient-note"
+							aria-label={`Note for ingredient ${i + 1}`}
+							value={item.note ?? ''}
+							oninput={(e) => updateIngredientNote(i, e.currentTarget.value)}
+							maxlength="200"
+							placeholder="Note (optional, e.g. 15-ounce, drained)"
+							{...noteAria.props}
+						/>
+						<input
+							class="ingredient-section"
+							aria-label={`Section for ingredient ${i + 1}`}
+							value={item.section ?? ''}
+							oninput={(e) => updateIngredientSection(i, e.currentTarget.value)}
+							maxlength="100"
+							placeholder="Section (optional, e.g. Dough)"
+							{...sectionAria.props}
 						/>
 						<div class="draft-row-actions">
 							<button
@@ -492,6 +542,13 @@
 							{rowError.quantity}
 						</p>{/if}{#if rowError?.unit}<p class="error draft-row-error" id={unitAria.errorId}>
 							{rowError.unit}
+						</p>{/if}{#if rowError?.note}<p class="error draft-row-error" id={noteAria.errorId}>
+							{rowError.note}
+						</p>{/if}{#if rowError?.section}<p
+							class="error draft-row-error"
+							id={sectionAria.errorId}
+						>
+							{rowError.section}
 						</p>{/if}{/each}
 			</div>
 			<button
@@ -514,9 +571,21 @@
 				</p>{/if}
 			<div class="draft-steps">
 				{#each draft.steps as _, i}{@const stepError = validation.steps[i] || ''}{@const stepAria =
-						fieldAria(`editor-step-${i}`, { error: stepError })}
+						fieldAria(`editor-step-${i}`, { error: stepError })}{@const stepSectionError =
+						validation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
+						`editor-step-${i}-section`,
+						{ error: stepSectionError }
+					)}
 					<div class="draft-step">
-						<span>{i + 1}</span><textarea
+						<span>{i + 1}</span><input
+							class="step-section"
+							aria-label={`Section for step ${i + 1}`}
+							value={draft.stepSections?.[i] ?? ''}
+							oninput={(e) => updateStepSection(i, e.currentTarget.value)}
+							maxlength="100"
+							placeholder="Step section (optional, e.g. Simmer)"
+							{...stepSectionAria.props}
+						/><textarea
 							aria-label={`Step ${i + 1}`}
 							bind:value={draft.steps[i]}
 							maxlength="10000"
@@ -552,7 +621,9 @@
 							>
 						</div>
 					</div>
-					{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
+					{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
+							{stepSectionError}
+						</p>{/if}{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
 							{stepError}
 						</p>{/if}{/each}
 			</div>

@@ -8,6 +8,7 @@ import {
 	fetchRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	importRecipeFromUrl,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -2405,4 +2406,249 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+});
+
+test('generate, capture, and import preserve optional ingredient notes, ingredient sections, and HowToSection stepSections', async () => {
+	// 1. generate preserves note, section, and stepSections while omitting blank optional fields
+	let generateSystemPrompt = '';
+	const generateResult = (await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'gen-key',
+			pantry: [{ name: 'black beans', quantity: 2, unit: 'can', category: 'Pantry' }],
+			preferences
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			generateSystemPrompt = body.messages[0].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								recipes: [
+									{
+										...generatedRecipe,
+										ingredients: [
+											{
+												name: 'black beans',
+												quantity: 1,
+												unit: 'can',
+												note: '15-ounce, drained and rinsed',
+												section: 'For the filling'
+											},
+											{
+												name: 'lime juice',
+												quantity: 2,
+												unit: 'tbsp',
+												note: '   ',
+												section: ''
+											}
+										],
+										steps: ['Warm the filling.', 'Spoon into warm tortillas.'],
+										stepSections: ['Make the filling', '   ']
+									}
+								]
+							})
+						}
+					}
+				]
+			});
+		}
+	)) as any;
+
+	assert.match(generateSystemPrompt, /note/);
+	assert.match(generateSystemPrompt, /stepSections/);
+	assert.deepEqual(generateResult.recipes[0].ingredients, [
+		{
+			name: 'black beans',
+			quantity: 1,
+			unit: 'can',
+			note: '15-ounce, drained and rinsed',
+			section: 'For the filling'
+		},
+		{ name: 'lime juice', quantity: 2, unit: 'tbsp' }
+	]);
+	assert.deepEqual(generateResult.recipes[0].stepSections, ['Make the filling', '']);
+
+	// 2. capture exposes note/section/stepSections in JSON schema and retains note/section when coercing zero-quantity items
+	let captureSchema: any;
+	const captureResult = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'cap-key',
+			prompt: 'For the dough: 2 cups flour, sifted. Pinch of salt, flaky. Mix and bake.'
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			captureSchema = body.output_config?.format?.schema;
+			return jsonResponse({
+				content: [
+					{
+						type: 'text',
+						text: JSON.stringify({
+							...capturedRecipe,
+							ingredients: [
+								{
+									name: 'all-purpose flour',
+									quantity: 2,
+									unit: 'cups',
+									note: 'sifted',
+									section: 'For the dough'
+								},
+								{
+									name: 'sea salt',
+									quantity: 0,
+									unit: 'pinch',
+									note: 'flaky, to taste',
+									section: 'For the topping'
+								}
+							],
+							steps: ['Mix the dough.', 'Sprinkle flaky salt and bake.'],
+							stepSections: ['Make the dough', 'Bake']
+						})
+					}
+				]
+			});
+		}
+	)) as any;
+
+	assert.ok(captureSchema?.properties?.stepSections);
+	assert.ok(captureSchema?.properties?.ingredients?.items?.properties?.note);
+	assert.ok(captureSchema?.properties?.ingredients?.items?.properties?.section);
+	assert.deepEqual(captureResult.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 2,
+			unit: 'cups',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'sea salt',
+			quantity: 1,
+			unit: 'pinch',
+			note: 'flaky, to taste',
+			section: 'For the topping'
+		}
+	]);
+	assert.deepEqual(captureResult.recipe.stepSections, ['Make the dough', 'Bake']);
+
+	// 3. structured URL import preserves HowToSection titles and ingredient notes/sections without hitting an LLM
+	const structuredHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Layered Cinnamon Rolls',
+		description: 'Warm bakery-style rolls.',
+		image: 'https://images.example/rolls.jpg',
+		recipeYield: '8 rolls',
+		totalTime: 'PT90M',
+		recipeCuisine: 'Nordic',
+		recipeIngredient: [
+			'For the dough:',
+			'2 cups all-purpose flour, sifted',
+			'Frosting:',
+			'4 oz cream cheese (softened)'
+		],
+		recipeInstructions: [
+			{
+				'@type': 'HowToSection',
+				name: 'Make the dough',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Combine the flour and yeast.' },
+					{ '@type': 'HowToStep', text: 'Knead until smooth.' }
+				]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Frost the rolls',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Beat cream cheese and spread over rolls.' }
+				]
+			}
+		],
+		nutrition: {
+			calories: '410 kcal',
+			fatContent: '14 g',
+			saturatedFatContent: '8 g',
+			sodiumContent: '290 mg',
+			carbohydrateContent: '62 g',
+			fiberContent: '2 g',
+			sugarContent: '24 g',
+			proteinContent: '7 g'
+		}
+	})}</script>`;
+
+	const structuredImport = await importRecipeFromUrl(
+		{ url: 'https://www.seriouseats.com/cinnamon-rolls' },
+		async () => new Response(structuredHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.deepEqual(structuredImport.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 2,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'cream cheese',
+			quantity: 4,
+			unit: 'oz',
+			note: 'softened',
+			section: 'Frosting'
+		}
+	]);
+	assert.deepEqual(structuredImport.recipe.steps, [
+		'Combine the flour and yeast.',
+		'Knead until smooth.',
+		'Beat cream cheese and spread over rolls.'
+	]);
+	assert.deepEqual(structuredImport.recipe.stepSections, [
+		'Make the dough',
+		'Make the dough',
+		'Frost the rolls'
+	]);
+
+	// 4. AI import action forwards HowToSection stepSections in prompt and normalizes returned notes/sections
+	let importUserPrompt = '';
+	const aiImportResult = (await runAIRequest(
+		{
+			action: 'import',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'imp-key',
+			url: 'https://www.seriouseats.com/cinnamon-rolls'
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			importUserPrompt = body.messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...generatedRecipe,
+								title: 'Layered Cinnamon Rolls',
+								servings: 8,
+								ingredients: structuredImport.recipe.ingredients,
+								steps: structuredImport.recipe.steps,
+								stepSections: structuredImport.recipe.stepSections
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(structuredHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(importUserPrompt, /Make the dough/);
+	assert.deepEqual(aiImportResult.recipes[0].ingredients, structuredImport.recipe.ingredients);
+	assert.deepEqual(aiImportResult.recipes[0].stepSections, structuredImport.recipe.stepSections);
 });

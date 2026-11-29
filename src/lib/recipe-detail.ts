@@ -1,6 +1,6 @@
 import { formatRecipeQuantity } from './domain.ts';
 import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
-import type { Recipe } from './types.ts';
+import type { Recipe, RecipeIngredient } from './types.ts';
 
 export { isValidServings };
 
@@ -168,4 +168,63 @@ export function applyRecipeRating(
 	}
 	recipe.rating = nextRating;
 	return { ...(ratings ?? {}), [recipe.id]: nextRating };
+}
+
+export type IngredientSectionGroup = {
+	heading?: string;
+	items: RecipeIngredient[];
+};
+
+export function groupRecipeIngredients(
+	ingredients: readonly RecipeIngredient[]
+): IngredientSectionGroup[] {
+	if (!ingredients.length) return [];
+	const groups: IngredientSectionGroup[] = [];
+	let activeHeading = '';
+	for (const item of ingredients) {
+		const rawSection = item.section?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				items: [item]
+			});
+		} else {
+			last.items.push(item);
+		}
+	}
+	return groups;
+}
+
+export type StepSectionGroup = {
+	heading?: string;
+	startIndex: number;
+	steps: Array<{ index: number; text: string }>;
+};
+
+export function groupRecipeSteps(
+	steps: readonly string[],
+	stepSections?: readonly string[]
+): StepSectionGroup[] {
+	if (!steps.length) return [];
+	const groups: StepSectionGroup[] = [];
+	let activeHeading = '';
+	for (let index = 0; index < steps.length; index += 1) {
+		const rawSection = stepSections?.[index]?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
+				steps: [{ index, text: steps[index] }]
+			});
+		} else {
+			last.steps.push({ index, text: steps[index] });
+		}
+	}
+	return groups;
 }

@@ -1256,3 +1256,92 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('Butler recipe.upsert preserves ingredient notes and sections and deducts clean pantry names on meal.complete', () => {
+	const now = new Date('2026-11-28T18:00:00Z');
+	const current = createInitialState();
+	current.pantry = [
+		{ id: 'p-beans', name: 'Black Beans', quantity: 3, unit: 'can', category: 'Pantry' }
+	];
+	current.meals = [];
+	current.shopping = [];
+
+	const schema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
+	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.note.maxLength,
+		200
+	);
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.section.maxLength,
+		100
+	);
+	assert.equal(recipeUpsert.properties.recipe.properties.stepSections.items.maxLength, 100);
+
+	const response = ButlerResponseSchema.parse({
+		reply: 'I have prepared the black bean tacos with component headings.',
+		commands: [
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					id: 'bean-tacos',
+					title: 'Spiced Black Bean Tacos',
+					description: 'Crisp tacos with seasoned beans and crema.',
+					image: '',
+					time: 20,
+					servings: 2,
+					difficulty: 'Easy',
+					cuisine: 'Mexican',
+					tags: ['Dinner'],
+					ingredients: [
+						{
+							name: 'black beans',
+							quantity: 1,
+							unit: 'can',
+							note: '15-ounce, drained and rinsed',
+							section: 'Filling'
+						}
+					],
+					steps: ['Warm spiced beans.', 'Assemble tacos.'],
+					stepSections: ['Cook filling', 'Assemble'],
+					nutrition: {
+						calories: 340,
+						fat: 8,
+						saturatedFat: 2,
+						sodium: 410,
+						carbs: 52,
+						fiber: 11,
+						sugar: 3,
+						protein: 14
+					},
+					provenance: 'ai-generated',
+					saved: true
+				}
+			},
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'meal-tacos',
+					date: '2026-11-28',
+					slot: 'Dinner',
+					recipeId: 'bean-tacos',
+					servings: 2
+				}
+			},
+			{
+				type: 'meal.complete',
+				id: 'meal-tacos',
+				deductPantry: true,
+				leftoverServings: 0
+			}
+		]
+	});
+
+	const applied = applyButlerCommands(current, response.commands, now).state;
+	const saved = applied.recipes.find((r) => r.id === 'bean-tacos')!;
+	assert.equal(saved.ingredients[0].note, '15-ounce, drained and rinsed');
+	assert.equal(saved.ingredients[0].section, 'Filling');
+	assert.deepEqual(saved.stepSections, ['Cook filling', 'Assemble']);
+	assert.equal(applied.pantry[0].quantity, 2);
+});

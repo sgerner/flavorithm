@@ -10,6 +10,8 @@ import {
 	bookmarkLabel,
 	clampServings,
 	formatScaledIngredientQuantity,
+	groupRecipeIngredients,
+	groupRecipeSteps,
 	isValidServings,
 	nextRatingStarForKey,
 	nextRecipeTabForKey,
@@ -285,4 +287,48 @@ test('clearing a rating deletes keys across recipe, preferences, discovery, offl
 	assert.equal(target.id in (afterClear.preferences.ratings ?? {}), false);
 	assert.equal(afterClear.recipes[1]?.rating, 3);
 	assert.equal(afterClear.preferences.ratings?.[secondary.id], 3);
+});
+
+test('groupRecipeIngredients and groupRecipeSteps group consecutive sections and carry sparse headings forward', () => {
+	const ingredientGroups = groupRecipeIngredients([
+		{ name: 'Salt', quantity: 1, unit: 'tsp' },
+		{ name: 'Flour', quantity: 3, unit: 'cup', note: 'sifted', section: 'For the dough' },
+		{ name: 'Butter', quantity: 0.5, unit: 'cup', note: 'softened' },
+		{ name: 'Cinnamon', quantity: 2, unit: 'tbsp', section: 'For the filling' },
+		{ name: 'Cream cheese', quantity: 4, unit: 'oz', note: 'room temperature', section: 'Frosting' }
+	]);
+	assert.deepEqual(
+		ingredientGroups.map((g) => ({
+			heading: g.heading,
+			names: g.items.map((item) => item.name),
+			notes: g.items.map((item) => item.note)
+		})),
+		[
+			{ heading: undefined, names: ['Salt'], notes: [undefined] },
+			{
+				heading: 'For the dough',
+				names: ['Flour', 'Butter'],
+				notes: ['sifted', 'softened']
+			},
+			{ heading: 'For the filling', names: ['Cinnamon'], notes: [undefined] },
+			{ heading: 'Frosting', names: ['Cream cheese'], notes: ['room temperature'] }
+		]
+	);
+
+	const stepGroups = groupRecipeSteps(
+		['Preheat oven.', 'Mix dough.', 'Let rise.', 'Bake rolls.'],
+		['', 'Make the dough', '', 'Bake']
+	);
+	assert.deepEqual(stepGroups, [
+		{ startIndex: 0, steps: [{ index: 0, text: 'Preheat oven.' }] },
+		{
+			heading: 'Make the dough',
+			startIndex: 1,
+			steps: [
+				{ index: 1, text: 'Mix dough.' },
+				{ index: 2, text: 'Let rise.' }
+			]
+		},
+		{ heading: 'Bake', startIndex: 3, steps: [{ index: 3, text: 'Bake rolls.' }] }
+	]);
 });

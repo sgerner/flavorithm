@@ -54,10 +54,17 @@ const recipe = z.object({
 	tags: z.array(z.string().max(100)).max(100),
 	ingredients: z
 		.array(
-			z.object({ name: z.string().trim().min(1).max(200), quantity, unit: z.string().max(40) })
+			z.object({
+				name: z.string().trim().min(1).max(200),
+				quantity,
+				unit: z.string().max(40),
+				note: z.string().max(200).optional(),
+				section: z.string().max(100).optional()
+			})
 		)
 		.max(250),
 	steps: z.array(text).max(200),
+	stepSections: z.array(z.string().max(100)).max(200).optional(),
 	nutrition,
 	source: z.string().max(4000).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),

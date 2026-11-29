@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { buildShoppingList } from '#lib/domain.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { exportKitchenArchive } from '#lib/kitchen-export.ts';
 import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
+import { mergeKitchenStates } from '#lib/offline-sync.ts';
 import {
 	createDraftBaseline,
 	describeInvalidControl,
@@ -10,6 +13,7 @@ import {
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
 	insertDraftItem,
+	insertDraftStep,
 	isDraftNutritionStale,
 	isValidNutrition,
 	isValidServings,
@@ -18,8 +22,11 @@ import {
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
+	moveDraftStep,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
+	removeDraftStep,
+	setDraftStepSection,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -381,4 +388,132 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 			shopping
 		})
 	);
+});
+
+test('notes and sections track dirty edits, synchronize across step edits, and round-trip through guest storage, offline sync, and exports', async () => {
+	const base = structuredClone(seedRecipes[0]);
+	const initial = { draft: structuredClone(base), tagsText: base.tags.join(', ') };
+
+	// Empty string vs undefined optional note/section/stepSections stays clean
+	const withBlankOptionals = structuredClone(base);
+	withBlankOptionals.ingredients[0].note = '';
+	withBlankOptionals.ingredients[0].section = '';
+	withBlankOptionals.stepSections = withBlankOptionals.steps.map(() => '');
+	assert.equal(
+		hasRecipeEditorChanges(initial, { draft: withBlankOptionals, tagsText: initial.tagsText }),
+		false
+	);
+
+	// Editing ingredient.note, ingredient.section, or stepSections marks editor dirty
+	const withNote = structuredClone(base);
+	withNote.ingredients[0].note = '15-ounce, drained and rinsed';
+	assert.equal(
+		hasRecipeEditorChanges(initial, { draft: withNote, tagsText: initial.tagsText }),
+		true
+	);
+
+	const withIngSection = structuredClone(base);
+	withIngSection.ingredients[0].section = 'For the sauce';
+	assert.equal(
+		hasRecipeEditorChanges(initial, { draft: withIngSection, tagsText: initial.tagsText }),
+		true
+	);
+
+	const withStepSection = structuredClone(base);
+	withStepSection.stepSections = setDraftStepSection(
+		undefined,
+		withStepSection.steps.length,
+		0,
+		'Prep & sear'
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, { draft: withStepSection, tagsText: initial.tagsText }),
+		true
+	);
+
+	// Step insert, move, and remove keep stepSections aligned
+	const inserted = insertDraftStep(['Mix dough.', 'Bake.'], ['Dough', 'Bake'], 0)!;
+	assert.deepEqual(inserted.steps, ['Mix dough.', '', 'Bake.']);
+	assert.deepEqual(inserted.stepSections, ['Dough', '', 'Bake']);
+
+	const moved = moveDraftStep(inserted.steps, inserted.stepSections, 2, -1)!;
+	assert.deepEqual(moved.steps, ['Mix dough.', 'Bake.', '']);
+	assert.deepEqual(moved.stepSections, ['Dough', 'Bake', '']);
+
+	const removed = removeDraftStep(moved.steps, moved.stepSections, 1);
+	assert.deepEqual(removed.steps, ['Mix dough.', '']);
+	assert.deepEqual(removed.stepSections, ['Dough', '']);
+
+	// Editing notes/sections alone does not mark nutritionStale
+	const baseline = createDraftBaseline(base);
+	const richDraft: Recipe = {
+		...structuredClone(base),
+		ingredients: base.ingredients.map((item, idx) => ({
+			...item,
+			...(idx === 0 ? { note: '  finely diced  ', section: '  Base  ' } : { note: '   ' })
+		})),
+		steps: [base.steps[0], '   ', ...base.steps.slice(1)],
+		stepSections: ['  Sear  ', 'Ignored empty step', ...base.steps.slice(1).map(() => 'Simmer')]
+	};
+	const validated = validateRecipeDraft(richDraft, { baseline });
+	assert.equal(validated.ok, true);
+	if (!validated.ok) return;
+	assert.equal(validated.recipe.nutritionStale, false);
+	assert.equal(validated.recipe.ingredients[0].note, 'finely diced');
+	assert.equal(validated.recipe.ingredients[0].section, 'Base');
+	assert.equal('note' in validated.recipe.ingredients[1], false);
+	assert.deepEqual(validated.recipe.stepSections, [
+		'Sear',
+		...base.steps.slice(1).map(() => 'Simmer')
+	]);
+
+	// Enforce 200-char note and 100-char section caps in validateRecipeDraft
+	const overlongNote = structuredClone(base);
+	overlongNote.ingredients[0].note = 'x'.repeat(201);
+	assert.equal(validateRecipeDraft(overlongNote).ok, false);
+
+	const overlongSection = structuredClone(base);
+	overlongSection.ingredients[0].section = 's'.repeat(101);
+	assert.equal(validateRecipeDraft(overlongSection).ok, false);
+
+	const overlongStepSection = structuredClone(base);
+	overlongStepSection.stepSections = ['h'.repeat(101)];
+	assert.equal(validateRecipeDraft(overlongStepSection).ok, false);
+
+	// Guest storage, offline sync, and kitchen export round-trip preservation + legacy compatibility
+	const stateWithSections = createNewUserState();
+	stateWithSections.recipes = [validated.recipe, structuredClone(seedRecipes[1])];
+	assert.ok(validateAppState(stateWithSections));
+
+	const restoredGuest = sanitizeKitchenState(JSON.parse(JSON.stringify(stateWithSections)));
+	assert.deepEqual(restoredGuest.recipes[0].ingredients[0], validated.recipe.ingredients[0]);
+	assert.deepEqual(restoredGuest.recipes[0].stepSections, validated.recipe.stepSections);
+	assert.equal('stepSections' in restoredGuest.recipes[1], false);
+
+	const legacyBase = createNewUserState();
+	legacyBase.recipes = [structuredClone(seedRecipes[0])];
+	const localEdited = structuredClone(legacyBase);
+	localEdited.recipes[0] = { ...validated.recipe, id: legacyBase.recipes[0].id };
+	const remoteEdited = structuredClone(legacyBase);
+	remoteEdited.pantry.push({
+		id: 'p-salt',
+		name: 'Kosher salt',
+		quantity: 1,
+		unit: 'box',
+		category: 'Pantry'
+	});
+	const merged = mergeKitchenStates(legacyBase, localEdited, remoteEdited);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(merged.state.recipes[0].ingredients[0].note, 'finely diced');
+	assert.equal(merged.state.recipes[0].ingredients[0].section, 'Base');
+	assert.deepEqual(merged.state.recipes[0].stepSections, validated.recipe.stepSections);
+
+	const exported = await exportKitchenArchive({
+		state: merged.state,
+		now: new Date('2026-11-29T00:00:00.000Z')
+	});
+	const parsedExport = JSON.parse(exported.json) as { state: typeof merged.state };
+	const rehydrated = sanitizeKitchenState(parsedExport.state);
+	assert.deepEqual(rehydrated.recipes[0].ingredients[0], merged.state.recipes[0].ingredients[0]);
+	assert.deepEqual(rehydrated.recipes[0].stepSections, merged.state.recipes[0].stepSections);
 });

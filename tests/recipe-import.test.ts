@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
+import { rankPantryRecipes } from '../src/lib/discovery.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
 import {
@@ -99,7 +100,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	const cases = [
 		{
 			line: '1½ cups all-purpose flour, sifted',
-			expected: { quantity: 1.5, unit: 'cup', name: 'all-purpose flour' },
+			expected: { quantity: 1.5, unit: 'cup', name: 'all-purpose flour', note: 'sifted' },
 			inferred: false
 		},
 		{
@@ -114,7 +115,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '400g chopped tomatoes, drained',
-			expected: { quantity: 400, unit: 'g', name: 'chopped tomatoes' },
+			expected: { quantity: 400, unit: 'g', name: 'chopped tomatoes', note: 'drained' },
 			inferred: false
 		},
 		{
@@ -129,17 +130,27 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '1 (15-ounce) can chickpeas, drained and rinsed',
-			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			expected: {
+				quantity: 1,
+				unit: 'can',
+				name: 'chickpeas',
+				note: '15-ounce, drained and rinsed'
+			},
+			inferred: false
+		},
+		{
+			line: '1 15-ounce can black beans',
+			expected: { quantity: 1, unit: 'can', name: 'black beans', note: '15-ounce' },
 			inferred: false
 		},
 		{
 			line: '1 (14 oz) firm tofu, cubed',
-			expected: { quantity: 14, unit: 'oz', name: 'firm tofu' },
+			expected: { quantity: 14, unit: 'oz', name: 'firm tofu', note: 'cubed' },
 			inferred: false
 		},
 		{
 			line: '3 large cloves garlic, finely minced',
-			expected: { quantity: 3, unit: 'clove', name: 'garlic' },
+			expected: { quantity: 3, unit: 'clove', name: 'garlic', note: 'finely minced' },
 			inferred: false
 		},
 		{
@@ -149,18 +160,48 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '2-3 carrots, peeled',
-			expected: { quantity: 2, unit: 'each', name: 'carrots' },
+			expected: { quantity: 2, unit: 'each', name: 'carrots', note: 'peeled' },
 			inferred: true
 		},
 		{
 			line: 'Kosher salt, to taste',
-			expected: { quantity: 1, unit: 'pinch', name: 'Kosher salt' },
+			expected: { quantity: 1, unit: 'pinch', name: 'Kosher salt', note: 'to taste' },
 			inferred: true
 		},
 		{
 			line: 'Fresh basil leaves',
 			expected: { quantity: 1, unit: 'each', name: 'Fresh basil leaves' },
 			inferred: true
+		},
+		{
+			line: '1/2 cup buttermilk (or whole milk + 1 tsp lemon juice)',
+			expected: {
+				quantity: 0.5,
+				unit: 'cup',
+				name: 'buttermilk',
+				note: 'or whole milk + 1 tsp lemon juice'
+			},
+			inferred: false
+		},
+		{
+			line: '2 tbsp unsalted butter, softened, or coconut oil',
+			expected: {
+				quantity: 2,
+				unit: 'tbsp',
+				name: 'unsalted butter',
+				note: 'softened, or coconut oil'
+			},
+			inferred: false
+		},
+		{
+			line: '1 lb boneless, skinless chicken breasts, cut into bite-sized pieces',
+			expected: {
+				quantity: 1,
+				unit: 'lb',
+				name: 'boneless, skinless chicken breasts',
+				note: 'cut into bite-sized pieces'
+			},
+			inferred: false
 		}
 	];
 
@@ -324,12 +365,13 @@ test('importRecipeFromUrl extracts schema.org/Recipe deterministically without c
 		'Warm olive oil in a Dutch oven.',
 		'Simmer broth and orzo until tender.'
 	]);
+	assert.deepEqual(result.recipe.stepSections, ['Simmer', 'Simmer']);
 	assert.deepEqual(result.recipe.ingredients, [
-		{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
-		{ name: 'dry orzo', quantity: 1.5, unit: 'cup' },
-		{ name: 'vegetable broth', quantity: 6, unit: 'cup' },
-		{ name: 'lemons', quantity: 2, unit: 'each' },
-		{ name: 'Sea salt', quantity: 1, unit: 'pinch' }
+		{ name: 'olive oil', quantity: 2, unit: 'tbsp', section: 'For the soup' },
+		{ name: 'dry orzo', quantity: 1.5, unit: 'cup', section: 'For the soup' },
+		{ name: 'vegetable broth', quantity: 6, unit: 'cup', section: 'For the soup' },
+		{ name: 'lemons', quantity: 2, unit: 'each', section: 'For the soup' },
+		{ name: 'Sea salt', quantity: 1, unit: 'pinch', note: 'to taste', section: 'For the soup' }
 	]);
 	assert.equal(result.assumptions.length, 2);
 	assert.match(result.assumptions[0], /lemons/);
@@ -1178,4 +1220,174 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('importing colon headings and HowToSection instructions sets sections without bogus Frosting rows and matches pantry stock', async () => {
+	const cinnamonRollsHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sunday Cinnamon Rolls',
+		description: 'Soft brioche rolls with brown-sugar cinnamon swirl and cream cheese frosting.',
+		recipeYield: '12 rolls',
+		totalTime: 'PT2H',
+		recipeIngredient: [
+			'For the dough:',
+			'3½ cups all-purpose flour, sifted',
+			'1/4 cup unsalted butter, softened',
+			'For the filling:',
+			'3/4 cup brown sugar, packed',
+			'2 tbsp ground cinnamon',
+			'Frosting:',
+			'4 oz cream cheese (at room temperature)',
+			'1 cup powdered sugar, sifted'
+		],
+		recipeInstructions: [
+			{
+				'@type': 'HowToSection',
+				name: 'Make the dough:',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Knead flour and butter into a smooth dough.' },
+					{ '@type': 'HowToStep', text: 'Let rise until doubled.' }
+				]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Fill and bake',
+				itemListElement: [{ '@type': 'HowToStep', text: 'Roll out, spread filling, and bake.' }]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Frosting',
+				itemListElement: [{ '@type': 'HowToStep', text: 'Beat cream cheese frosting and spread.' }]
+			}
+		]
+	});
+
+	const imported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/sunday-cinnamon-rolls' },
+		async () =>
+			new Response(cinnamonRollsHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.equal(
+		imported.recipe.ingredients.some((item) => /frosting|dough|filling/i.test(item.name)),
+		false,
+		'colon section headings must not create bogus ingredient rows'
+	);
+	assert.deepEqual(imported.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 3.5,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'unsalted butter',
+			quantity: 0.25,
+			unit: 'cup',
+			note: 'softened',
+			section: 'For the dough'
+		},
+		{
+			name: 'brown sugar',
+			quantity: 0.75,
+			unit: 'cup',
+			note: 'packed',
+			section: 'For the filling'
+		},
+		{ name: 'ground cinnamon', quantity: 2, unit: 'tbsp', section: 'For the filling' },
+		{
+			name: 'cream cheese',
+			quantity: 4,
+			unit: 'oz',
+			note: 'at room temperature',
+			section: 'Frosting'
+		},
+		{
+			name: 'powdered sugar',
+			quantity: 1,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'Frosting'
+		}
+	]);
+	assert.deepEqual(imported.recipe.stepSections, [
+		'Make the dough',
+		'Make the dough',
+		'Fill and bake',
+		'Frosting'
+	]);
+
+	// Pantry ranking, shopping generation, and meal deductions match clean names despite notes and sections
+	const beanChili = buildStructuredRecipeDraft(
+		{
+			title: 'Weeknight Black Bean Chili',
+			description: 'Hearty pantry chili.',
+			image: '',
+			yield: '4 servings',
+			time: 30,
+			ingredients: [
+				'For the base:',
+				'1 15-ounce can black beans, drained and rinsed',
+				'2 tbsp olive oil (or avocado oil)',
+				'For the finish:',
+				'1 lime, cut into wedges'
+			],
+			steps: ['Simmer beans with spices.', 'Serve with lime wedges.'],
+			stepSections: ['Simmer', 'Serve']
+		},
+		'https://recipes.example.com/black-bean-chili'
+	).recipe;
+
+	assert.deepEqual(beanChili.ingredients[0], {
+		name: 'black beans',
+		quantity: 1,
+		unit: 'can',
+		note: '15-ounce, drained and rinsed',
+		section: 'For the base'
+	});
+
+	const kitchen = createNewUserState();
+	kitchen.recipes = [{ ...beanChili, saved: true }];
+	kitchen.pantry = [
+		{ id: 'p-beans', name: 'Black Beans', quantity: 2, unit: 'can', category: 'Pantry' },
+		{ id: 'p-oil', name: 'Olive Oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }
+	];
+	kitchen.meals = [
+		{ id: 'm-chili', date: '2026-11-24', slot: 'Dinner', recipeId: beanChili.id, servings: 4 }
+	];
+
+	const ranked = rankPantryRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences);
+	assert.equal(ranked.length, 1);
+	assert.equal(ranked[0]?.id, beanChili.id);
+
+	const shopping = buildShoppingList(
+		kitchen.recipes,
+		kitchen.pantry,
+		kitchen.meals,
+		new Date('2026-11-24T12:00:00Z')
+	);
+	assert.deepEqual(
+		shopping.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
+		[{ name: 'lime', quantity: 1, unit: 'each' }]
+	);
+
+	const completed = completeMeal(
+		kitchen,
+		'm-chili',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-24T18:30:00Z')
+	);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-beans')?.quantity, 1);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-oil')?.quantity, 2);
+
+	// Linear-time scanning safety check on pathological inputs
+	const adversarial = `1 cup flour${', finely sifted'.repeat(400)} (${'or substitute '.repeat(200)})`;
+	const start = performance.now();
+	const parsedAdversarial = parseRecipeIngredientLine(adversarial);
+	const elapsedMs = performance.now() - start;
+	assert.ok(elapsedMs < 100, `expected linear-time parse (<100ms), took ${elapsedMs}ms`);
+	assert.equal(parsedAdversarial.ingredient.name, 'flour');
+	assert.ok((parsedAdversarial.ingredient.note?.length ?? 0) <= 200);
 });

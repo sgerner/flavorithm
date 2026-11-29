@@ -948,13 +948,26 @@ export function refreshRecipeShopping(
 }
 
 function cloneRecipe(recipe: Recipe): Recipe {
+	const { stepSections, importNotes, ...rest } = recipe;
+	const normalizedStepSections = stepSections
+		? stepSections.slice(0, recipe.steps.length).map((entry) => entry.trim().slice(0, 100))
+		: undefined;
 	return {
-		...recipe,
+		...rest,
 		tags: [...recipe.tags],
-		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		ingredients: recipe.ingredients.map(({ note, section, ...item }) => {
+			const trimmedNote = note?.trim();
+			const trimmedSection = section?.trim();
+			return {
+				...item,
+				...(trimmedNote ? { note: trimmedNote } : {}),
+				...(trimmedSection ? { section: trimmedSection } : {})
+			};
+		}),
 		steps: [...recipe.steps],
+		...(normalizedStepSections?.some(Boolean) ? { stepSections: normalizedStepSections } : {}),
 		nutrition: { ...recipe.nutrition },
-		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+		...(importNotes ? { importNotes: [...importNotes] } : {})
 	};
 }
 

@@ -32,7 +32,9 @@ export const nutritionSchema = z.object({
 export const recipeIngredientSchema = z.object({
 	name: z.string().trim().min(1).max(200),
 	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
+	unit: z.string().max(40),
+	note: z.string().max(200).optional(),
+	section: z.string().max(100).optional()
 });
 
 export const recipeSchema = z.object({
@@ -47,6 +49,7 @@ export const recipeSchema = z.object({
 	tags: z.array(z.string().max(100)).max(100),
 	ingredients: z.array(recipeIngredientSchema).max(250),
 	steps: z.array(z.string().max(10_000)).max(200),
+	stepSections: z.array(z.string().max(100)).max(200).optional(),
 	nutrition: nutritionSchema,
 	source: publicUrlSchema.optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
