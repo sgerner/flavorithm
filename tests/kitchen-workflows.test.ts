@@ -2387,23 +2387,32 @@ function createShoppingPageHarness() {
 		}
 	};
 
-	const mobileDrawerServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8'), {
-			filename: 'src/lib/components/MobileDrawer.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const mobileDrawerExports: { default?: any } = {};
-	runInNewContext(mobileDrawerServerJs, {
-		exports: mobileDrawerExports,
-		require: (id: string) => modMap[id],
-		Boolean
-	});
-	modMap['#lib/components/MobileDrawer.svelte'] = {
-		__esModule: true,
-		default: mobileDrawerExports.default
+	const ssrModMap: Record<string, unknown> = { ...modMap };
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			Boolean,
+			require: (id: string) => {
+				if (id in ssrModMap) return ssrModMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
 	};
+	ssrModMap['#lib/components/DialogCloseButton.svelte'] = compileSsrChild(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	ssrModMap['#lib/components/MobileDrawer.svelte'] = compileSsrChild(
+		'src/lib/components/MobileDrawer.svelte'
+	);
+	ssrModMap['#lib/components/ModalDialog.svelte'] = compileSsrChild(
+		'src/lib/components/ModalDialog.svelte'
+	);
 
 	const makeStorage = () => {
 		const store = new Map<string, string>();
@@ -2421,7 +2430,7 @@ function createShoppingPageHarness() {
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
