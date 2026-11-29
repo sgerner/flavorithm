@@ -1,11 +1,14 @@
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { listChatGPTModels } from '#lib/server/chatgpt-inference.ts';
 import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 import { ApiError } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
-import { AIRequestError, getPublicModelCatalog } from '#lib/server/ai.ts';
+import {
+	AIRequestError,
+	getPublicModelCatalog,
+	resolveChatGPTModelCatalog
+} from '#lib/server/ai.ts';
 
 export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 	if (!locals.user) return sessionExpiredResponse();
@@ -48,26 +51,22 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 			const catalogPromise = getPublicModelCatalog(globalThis.fetch, request?.signal).catch(
 				() => null
 			);
-			const [result, catalogData] = await Promise.all([
-				withChatGPTConnection(
-					targetUserId,
-					targetAccountId,
-					fetch,
-					(connection) => listChatGPTModels(connection.accessToken, connection.fetcher),
-					{ sharedHost: usingHostAI }
-				),
-				catalogPromise
-			]);
+			const result = await withChatGPTConnection(
+				targetUserId,
+				targetAccountId,
+				fetch,
+				(connection) =>
+					resolveChatGPTModelCatalog(
+						connection.accessToken,
+						connection.fetcher,
+						() => catalogPromise
+					),
+				{ sharedHost: usingHostAI }
+			);
 			if (request?.signal?.aborted) {
 				throw new AIRequestError('The AI request was cancelled.', 499, {
 					code: 'request_cancelled'
 				});
-			}
-			const openai = catalogData?.providers.find((provider) => provider.id === 'openai');
-			for (const model of result.providers[0].models) {
-				const metadata = openai?.models.find((candidate) => candidate.id === model.id);
-				if (metadata?.reasoning && !model.reasoning)
-					Object.assign(model, { reasoning: metadata.reasoning });
 			}
 			return Response.json(result, {
 				headers: { 'cache-control': 'no-store' }

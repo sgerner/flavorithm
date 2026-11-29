@@ -6,6 +6,8 @@ const ai = await import('../src/lib/server/ai.ts');
 const db = await import('../src/lib/server/db.ts');
 const storage = await import('../src/lib/server/oauth-storage.ts');
 const modelsRoute = await import('../src/routes/api/models/+server.ts');
+const aiRoute = await import('../src/routes/api/ai/+server.ts');
+const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
 
 beforeEach(() => ai.resetPublicModelCatalogCache());
 
@@ -161,6 +163,7 @@ test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog 
 					slug: 'gpt-5-codex',
 					display_name: 'GPT-5 Codex',
 					visibility: 'list',
+					supported_reasoning_levels: [],
 					input_modalities: ['text', 'image']
 				}
 			]
@@ -308,4 +311,274 @@ test('GET /api/models rejects unowned ChatGPT accountId before starting publicCa
 	const survivingResponse = await survivingCall;
 	assert.equal(survivingResponse.status, 200);
 	assert.equal(catalogCalls, 1);
+});
+
+test('GET /api/models, POST /api/ai, and POST /api/recipe-import share ChatGPT reasoning enrichment and publicCatalogCache for Codex and SIWC accounts', async (t) => {
+	ai.resetPublicModelCatalogCache();
+	const { seedRecipes } = await import('../src/lib/data.ts');
+	const owner = await db.registerUser(
+		'Shared Enrichment User',
+		'shared-enrichment@example.com',
+		'correct horse battery'
+	);
+
+	const codexGrant = storage.saveChatGPTAccount({
+		userId: owner.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'codex-subject:acct-codex-shared',
+		email: 'codex-shared@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'codex-shared-token',
+			refreshToken: 'codex-shared-refresh',
+			idToken: 'codex-shared-id',
+			codexAccountId: 'acct-codex-shared'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	const siwcGrant = storage.saveChatGPTAccount({
+		userId: owner.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_siwc_client',
+		subject: 'siwc-subject-shared',
+		email: 'siwc-shared@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'siwc-shared-token',
+			refreshToken: 'siwc-shared-refresh',
+			idToken: 'siwc-shared-id'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	let publicCatalogFetches = 0;
+	const nutritionPayload = {
+		calories: 410,
+		fat: 12,
+		saturatedFat: 3,
+		sodium: 480,
+		carbs: 44,
+		fiber: 7,
+		sugar: 5,
+		protein: 24
+	};
+	const capturedDraftPayload = {
+		title: 'Sheet-Pan Chickpeas',
+		description: 'Crispy roasted chickpeas.',
+		image: '',
+		time: 30,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Mediterranean',
+		tags: ['dinner'],
+		ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'can' }],
+		steps: ['Roast at 425F for 25 minutes.'],
+		nutrition: nutritionPayload,
+		assumptions: []
+	};
+
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		assert.equal(url, 'https://models.dev/api.json');
+		publicCatalogFetches += 1;
+		return Response.json({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-5-codex': {
+						name: 'GPT-5 Codex',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					},
+					'gpt-5': {
+						name: 'GPT-5',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['minimal', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					}
+				}
+			}
+		});
+	});
+
+	const sharedEventFetch: typeof fetch = async (input, init) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		if (url === 'https://models.dev/api.json') {
+			throw new Error('Route catalog reads must use globalThis.fetch instead of event.fetch');
+		}
+		if (url.startsWith('https://chatgpt.com/backend-api/codex/models')) {
+			return Response.json({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: 'GPT-5 Codex',
+						visibility: 'list',
+						supported_reasoning_levels: []
+					}
+				]
+			});
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			return Response.json({
+				models: [
+					{
+						slug: 'gpt-5',
+						display_name: 'GPT-5',
+						visibility: 'list',
+						supported_reasoning_levels: []
+					},
+					{
+						slug: 'gpt-5-pro-account',
+						display_name: 'GPT-5 Pro Account',
+						visibility: 'list',
+						supported_reasoning_levels: ['low', { effort: 'xhigh' }]
+					}
+				]
+			});
+		}
+		if (
+			url === 'https://chatgpt.com/backend-api/codex/responses' ||
+			url === 'https://api.openai.com/v1/responses'
+		) {
+			const reqBody = JSON.parse(String(init?.body));
+			const isCapture = String(reqBody.instructions).includes('assumptions');
+			const ssePayload = isCapture ? capturedDraftPayload : nutritionPayload;
+			return new Response(
+				`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(ssePayload) })}\n\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\n\n`,
+				{ headers: { 'content-type': 'text/event-stream' } }
+			);
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	// 1. Codex account: /api/models enriches empty supported_reasoning_levels, then /api/ai and /api/recipe-import accept 'high' without 400.
+	const codexModelsRes = await modelsRoute.GET({
+		locals: { user: owner.user },
+		fetch: makeUnnamedEventFetch(sharedEventFetch),
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(codexGrant.id)}`
+		)
+	} as never);
+	assert.equal(codexModelsRes.status, 200);
+	const codexModels = await codexModelsRes.json();
+	assert.deepEqual(codexModels.providers[0].models[0].reasoning, {
+		efforts: ['low', 'medium', 'high'],
+		toggle: false
+	});
+
+	const codexAiRes = await aiRoute.POST({
+		locals: { user: owner.user },
+		fetch: makeUnnamedEventFetch(sharedEventFetch),
+		request: new Request('https://flavorithm.example/api/ai', {
+			method: 'POST',
+			headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+			body: JSON.stringify({
+				action: 'nutrition',
+				provider: 'chatgpt',
+				connectionId: codexGrant.id,
+				model: 'gpt-5-codex',
+				reasoning: { effort: 'high' },
+				recipe: seedRecipes[0]
+			})
+		})
+	} as never);
+	assert.equal(codexAiRes.status, 200);
+	assert.deepEqual(await codexAiRes.json(), nutritionPayload);
+
+	const codexImportRes = await recipeImportRoute.POST(
+		{
+			locals: { user: owner.user },
+			fetch: makeUnnamedEventFetch(sharedEventFetch),
+			getClientAddress: () => '203.0.113.10',
+			request: new Request('https://flavorithm.example/api/recipe-import', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					url: 'https://recipes.example/sheet-pan-chickpeas',
+					provider: 'chatgpt',
+					connectionId: codexGrant.id,
+					model: 'gpt-5-codex',
+					reasoning: { effort: 'high' }
+				})
+			})
+		} as never,
+		{
+			pageFetcher: async () =>
+				new Response(
+					'<!doctype html><html><body><article><h1>Sheet-Pan Chickpeas</h1><p>Roast 1 can chickpeas at 425F for 25 minutes.</p></article></body></html>',
+					{ headers: { 'content-type': 'text/html; charset=utf-8' } }
+				)
+		}
+	);
+	assert.equal(codexImportRes.status, 200);
+
+	// 2. SIWC account: accepts both models.dev-enriched ('high' on gpt-5) and account-native ('xhigh' on gpt-5-pro-account) efforts.
+	const siwcModelsRes = await modelsRoute.GET({
+		locals: { user: owner.user },
+		fetch: makeUnnamedEventFetch(sharedEventFetch),
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(siwcGrant.id)}`
+		)
+	} as never);
+	assert.equal(siwcModelsRes.status, 200);
+	const siwcModels = await siwcModelsRes.json();
+	assert.deepEqual(siwcModels.providers[0].models[0].reasoning, {
+		efforts: ['minimal', 'medium', 'high'],
+		toggle: false
+	});
+	assert.deepEqual(siwcModels.providers[0].models[1].reasoning, {
+		efforts: ['low', 'xhigh'],
+		toggle: false
+	});
+
+	for (const [modelId, effort] of [
+		['gpt-5', 'high'],
+		['gpt-5-pro-account', 'xhigh']
+	] as const) {
+		const siwcAiRes = await aiRoute.POST({
+			locals: { user: owner.user },
+			fetch: makeUnnamedEventFetch(sharedEventFetch),
+			request: new Request('https://flavorithm.example/api/ai', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					action: 'nutrition',
+					provider: 'chatgpt',
+					connectionId: siwcGrant.id,
+					model: modelId,
+					reasoning: { effort },
+					recipe: seedRecipes[0]
+				})
+			})
+		} as never);
+		assert.equal(siwcAiRes.status, 200);
+	}
+
+	// Unsupported effort is still rejected with HTTP 400.
+	const invalidEffortRes = await aiRoute.POST({
+		locals: { user: owner.user },
+		fetch: makeUnnamedEventFetch(sharedEventFetch),
+		request: new Request('https://flavorithm.example/api/ai', {
+			method: 'POST',
+			headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+			body: JSON.stringify({
+				action: 'nutrition',
+				provider: 'chatgpt',
+				connectionId: codexGrant.id,
+				model: 'gpt-5-codex',
+				reasoning: { effort: 'xhigh' },
+				recipe: seedRecipes[0]
+			})
+		})
+	} as never);
+	assert.equal(invalidEffortRes.status, 400);
+
+	// globalThis.fetch reused publicCatalogCache across /api/models, /api/ai, and /api/recipe-import despite distinct unnamed event.fetch closures.
+	assert.equal(publicCatalogFetches, 1);
 });

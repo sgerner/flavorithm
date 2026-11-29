@@ -130,7 +130,11 @@ export const POST: RequestHandler = async (event) => {
 						body,
 						resolved.fetcher,
 						undefined,
-						{ accessToken: resolved.accessToken, codex: resolved.codex },
+						{
+							accessToken: resolved.accessToken,
+							codex: resolved.codex,
+							catalogFetcher: globalThis.fetch
+						},
 						event.request.signal,
 						globalThis.fetch,
 						consumeQuotaOnce

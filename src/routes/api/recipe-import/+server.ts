@@ -149,7 +149,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 										operation({
 											connection: {
 												accessToken: resolved.accessToken,
-												codex: resolved.codex
+												codex: resolved.codex,
+												catalogFetcher: globalThis.fetch
 											},
 											fetcher: resolved.fetcher
 										}),
@@ -212,7 +213,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 										operation({
 											connection: {
 												accessToken: resolved.accessToken,
-												codex: resolved.codex
+												codex: resolved.codex,
+												catalogFetcher: globalThis.fetch
 											},
 											fetcher: resolved.fetcher
 										}),
