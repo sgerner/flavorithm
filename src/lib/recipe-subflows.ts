@@ -35,6 +35,8 @@ export type EscapeLayerState<
 	editingRecipeMode?: 'create' | 'edit';
 	butlerOpen?: boolean;
 	mobileNav: boolean;
+	shoppingVoiceActive?: boolean;
+	shoppingEditActive?: boolean;
 	pantryDraft?: TPantryDraft | null;
 };
 
@@ -328,7 +330,15 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 	state: EscapeLayerState<TMember, TPantryDraft>
 ): {
 	dismissed:
-		'none' | 'modal' | 'editingRecipe' | 'selected' | 'butler' | 'mobileNav' | 'pantryDraft';
+		| 'none'
+		| 'modal'
+		| 'editingRecipe'
+		| 'selected'
+		| 'butler'
+		| 'mobileNav'
+		| 'shoppingVoice'
+		| 'shoppingEdit'
+		| 'pantryDraft';
 	state: EscapeLayerState<TMember, TPantryDraft>;
 } {
 	if (event.key !== 'Escape' || event.defaultPrevented) {
@@ -378,6 +388,24 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 			state: {
 				...state,
 				mobileNav: false
+			}
+		};
+	}
+	if (state.shoppingVoiceActive) {
+		return {
+			dismissed: 'shoppingVoice',
+			state: {
+				...state,
+				shoppingVoiceActive: false
+			}
+		};
+	}
+	if (state.shoppingEditActive) {
+		return {
+			dismissed: 'shoppingEdit',
+			state: {
+				...state,
+				shoppingEditActive: false
 			}
 		};
 	}
