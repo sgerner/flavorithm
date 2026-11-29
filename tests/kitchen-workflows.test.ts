@@ -2508,29 +2508,27 @@ function createShoppingPageHarness() {
 		}
 	};
 
-	const compileSsrPrimitive = (filename: string) => {
-		const primitiveJs = ts.transpileModule(
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
 			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
 			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 		).outputText;
-		const primitiveExports: Record<string, unknown> = {};
-		runInNewContext(primitiveJs, {
-			exports: primitiveExports,
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
 			require: (id: string) => {
 				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected primitive SSR dependency ${id}`);
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
 			}
 		});
-		return primitiveExports;
+		return childExports;
 	};
 	const ssrModMap: Record<string, unknown> = {
 		...modMap,
-		'#lib/components/MobileDrawer.svelte': compileSsrPrimitive(
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
 			'src/lib/components/MobileDrawer.svelte'
 		),
-		'#lib/components/ModalDialog.svelte': compileSsrPrimitive(
-			'src/lib/components/ModalDialog.svelte'
-		)
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
 	};
 
 	const makeStorage = () => {
