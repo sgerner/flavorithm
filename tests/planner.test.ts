@@ -559,7 +559,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 			},
 			scrollTo: () => {},
 			matchMedia: (query: string) => ({
-				matches: mobileViewport && query === '(max-width: 900px)'
+				matches: mobileViewport && query.includes('(max-width: 900px)')
 			}),
 			getComputedStyle: () => ({
 				scrollPaddingInlineStart: '16px',
@@ -1025,13 +1025,20 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 	try {
 		const { api, setMobileViewport } = harness;
 		const recipe = makeRecipe('r-schedule', 'Roasted Squash');
+		recipe.servings = 2;
+		recipe.ingredients = [{ name: 'butternut squash', quantity: 2, unit: 'each' }];
 		const otherRecipe = makeRecipe('r-other', 'Herb Focaccia');
 		const monday = api.dateKey(api.week[0]);
 		const friday = api.dateKey(api.week[4]);
+		const nextWeekMondayDate = new Date(api.week[0]);
+		nextWeekMondayDate.setDate(nextWeekMondayDate.getDate() + 7);
+		const nextMonday = api.dateKey(nextWeekMondayDate);
 		api.kitchen = {
 			...dataMod.createNewUserState(),
+			pantry: [],
 			recipes: [recipe, otherRecipe],
-			meals: []
+			meals: [],
+			shopping: []
 		};
 
 		let focusedCount = 0;
@@ -1107,11 +1114,15 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		api.plannedServings = 3;
 
 		const addPromise = api.addMeal();
-		// Synchronous state updates happen before any microtask yield.
+		// Synchronous state updates happen before any microtask yield, including #97's weekly shopping scope creation.
 		assert.equal(api.kitchen.meals.length, 1);
 		assert.equal(api.kitchen.meals[0].date, targetScrollDate);
 		assert.equal(api.kitchen.meals[0].slot, 'Breakfast');
 		assert.equal(api.kitchen.meals[0].servings, 3);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
+			[{ name: 'butternut squash', quantity: 3, sourceKey: `week:${monday}` }]
+		);
 		assert.equal(api.formSubmitted, false);
 		assert.equal(api.editingShoppingId, '');
 		assert.equal(api.selected, null);
@@ -1128,15 +1139,17 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		await svelte.tick();
 		assert.deepEqual(scrolledLefts, [1044]);
 
-		// 5. saveMealChanges enforces slot guard + invalid-field focus, resets dialog state on valid save,
-		// and preserves selected recipe and current page without navigating away.
+		// 5. saveMealChanges enforces slot guard + invalid-field focus, promotes sample meals and refreshes
+		// both vacated and target weeks (#97), resets dialog state on valid save, and preserves selected/page.
+		api.kitchen.meals[0].sample = true;
 		const scheduledMeal = api.kitchen.meals[0];
+		api.editingShoppingId = api.kitchen.shopping[0].id;
 		api.page = 'recipes';
 		api.selected = otherRecipe;
 		api.selectedMealServings = 5;
 		api.selectedDetailTab = 'nutrition';
 		api.editPlannedMeal(scheduledMeal);
-		api.setPlannedDraft(monday, 'Midnight', 4);
+		api.setPlannedDraft(nextMonday, 'Midnight', 4);
 		await api.saveMealChanges();
 		assert.equal(api.kitchen.meals[0].slot, 'Breakfast');
 		assert.equal(api.modal, 'editMeal');
@@ -1147,11 +1160,17 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		assert.equal(focusedCount, 2);
 		assert.equal(api.modal, 'editMeal');
 
-		api.setPlannedDraft(monday, 'Lunch', 5);
+		api.setPlannedDraft(nextMonday, 'Lunch', 5);
 		void api.saveMealChanges();
-		assert.equal(api.kitchen.meals[0].date, monday);
+		assert.equal(api.kitchen.meals[0].date, nextMonday);
 		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
 		assert.equal(api.kitchen.meals[0].servings, 5);
+		assert.equal(api.kitchen.meals[0].sample, undefined);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
+			[{ name: 'butternut squash', quantity: 5, sourceKey: `week:${nextMonday}` }]
+		);
+		assert.equal(api.editingShoppingId, '');
 		assert.equal(api.editingMealId, '');
 		assert.equal(api.mealDate, '');
 		assert.equal(api.mealSlot, 'Dinner');
@@ -1162,12 +1181,17 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		assert.equal(api.selectedMealServings, 5);
 		assert.equal(api.selectedDetailTab, 'nutrition');
 
-		// 6. choosePickedRecipe resets dialog/selection state, navigates to planner, and supports Undo.
+		// 6. choosePickedRecipe resets dialog/selection state, navigates to planner, populates target week
+		// shopping (#97), and supports Undo (reconciling weekly shopping even if the meal was moved).
 		api.openRecipePicker({ date: friday, slot: 'Dinner' });
 		api.page = 'recipes';
 		api.selected = otherRecipe;
 		api.choosePickedRecipe(recipe);
 		assert.equal(api.kitchen.meals.length, 2);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.sourceKey === `week:${monday}`)?.quantity,
+			2
+		);
 		assert.equal(api.pickingForSlot, false);
 		assert.equal(api.mealDate, '');
 		assert.equal(api.mealSlot, 'Dinner');
@@ -1179,6 +1203,10 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		assert.equal(typeof api.toastUndo, 'function');
 		api.toastUndo?.();
 		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === `week:${monday}`),
+			false
+		);
 	} finally {
 		harness.dispose();
 	}
