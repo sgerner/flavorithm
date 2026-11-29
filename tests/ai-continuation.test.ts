@@ -1288,6 +1288,92 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 	} finally {
 		harness.dispose();
 	}
+
+	// 5. Text-only model (vision === false) opens Settings instead of file picker and does not trap on closeDialog
+	let currentVisionUser: User | null = { ...userA };
+	const visionGuardHarness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: currentVisionUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: visionGuardHarness?.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [
+									{ id: 'o3-mini', name: 'o3-mini', vision: false },
+									{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+	try {
+		const { api, imageInputStub } = visionGuardHarness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'o3-mini';
+		api.apiKey = 'sk-ready';
+		const photo = new File([new Uint8Array([1, 2, 3])], 'shelf.jpg', { type: 'image/jpeg' });
+		api.modal = 'pantry';
+		await api.scanPantryPhoto(photo);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: true
+		});
+
+		// Closing Settings without switching away from o3-mini returns to Add ingredients without looping
+		api.closeDialog();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, photo);
+		assert.equal(api.pendingAIContinuation, null);
+
+		// Once catalog is loaded with vision: false, openPhotoScan also redirects to Settings without clicking file input
+		api.modal = '';
+		await api.openPhotoScan();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(imageInputStub.clickCalls, 0);
+	} finally {
+		visionGuardHarness.dispose();
+	}
 });
 
 test('readScanPhotoDataUrl uses FileReader when available and supports AbortSignal cancellation', async () => {
