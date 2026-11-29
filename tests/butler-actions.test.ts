@@ -1,8 +1,174 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import * as svelte from 'svelte';
+import { compile, parse } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import ts from 'typescript';
 import { createInitialState } from '../src/lib/data.ts';
 import { applyButlerCommands } from '../src/lib/butler.ts';
 import { buildButlerActions, previewButlerCommand } from '../src/lib/butler-actions.ts';
+import type { ButlerChatMessage } from '../src/lib/butler-chat.ts';
+import type { AppState } from '../src/lib/types.ts';
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const nodeRequire = createRequire(import.meta.url);
+const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+
+function walkSvelteAst(node: unknown, visit: (entry: Record<string, any>) => void) {
+	if (!node || typeof node !== 'object') return;
+	if (Array.isArray(node)) {
+		for (const item of node) walkSvelteAst(item, visit);
+		return;
+	}
+	const record = node as Record<string, any>;
+	if (typeof record.type === 'string') visit(record);
+	for (const value of Object.values(record)) {
+		if (value && typeof value === 'object') walkSvelteAst(value, visit);
+	}
+}
+
+function renderButlerChatHtml(options: {
+	kitchen: AppState;
+	messages: ButlerChatMessage[];
+	applying?: string;
+}): string {
+	const rawButlerSource = readFileSync(
+		path.join(repoRoot, 'src/lib/components/ButlerChat.svelte'),
+		'utf8'
+	);
+	const scriptEnd = rawButlerSource.indexOf(
+		'</script>',
+		rawButlerSource.indexOf('<script lang="ts">')
+	);
+	assert.notEqual(scriptEnd, -1, 'expected <script lang="ts"> in ButlerChat.svelte');
+	const hookedButlerSource =
+		rawButlerSource.slice(0, scriptEnd) +
+		`\n\t(globalThis as any).__onButlerChatInit?.({ setMessages: (next: Message[]) => { messages = next; }, setApplying: (next: string) => { applying = next; } });\n` +
+		rawButlerSource.slice(scriptEnd);
+
+	const compiledCache = new Map<string, Record<string, any>>();
+	const compileServerModule = (filePath: string, sourceOverride?: string): Record<string, any> => {
+		if (!sourceOverride && compiledCache.has(filePath)) return compiledCache.get(filePath)!;
+		const source = sourceOverride ?? readFileSync(filePath, 'utf8');
+		const compiled = compile(source, { filename: filePath, generate: 'server' });
+		assert.equal(
+			compiled.warnings.length,
+			0,
+			`expected 0 Svelte compiler warnings for ${filePath}, got: ${JSON.stringify(compiled.warnings)}`
+		);
+		const jsCode = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const mod: { exports: Record<string, any> } = { exports: {} };
+		if (!sourceOverride) compiledCache.set(filePath, mod.exports);
+		const sandbox: Record<string, unknown> = {
+			exports: mod.exports,
+			module: mod,
+			require: (spec: string) => resolveSpec(spec, path.dirname(filePath)),
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			localStorage: {
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {}
+			},
+			window: { matchMedia: () => ({ matches: false }) },
+			__onButlerChatInit: (api: {
+				setMessages: (next: ButlerChatMessage[]) => void;
+				setApplying: (next: string) => void;
+			}) => {
+				api.setMessages(options.messages);
+				if (options.applying) api.setApplying(options.applying);
+			}
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(jsCode, sandbox);
+		return mod.exports;
+	};
+
+	const canonicalLucideProxy = new Proxy(
+		{},
+		{
+			get(_, prop) {
+				if (prop === '__esModule') return true;
+				const kebab = String(prop)
+					.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+					.replace(/([a-zA-Z])([0-9]+)/g, '$1-$2')
+					.toLowerCase();
+				const canonicalIconPath = path.join(
+					repoRoot,
+					'node_modules/@lucide/svelte/dist/icons',
+					`${kebab}.svelte`
+				);
+				assert.equal(
+					existsSync(canonicalIconPath),
+					true,
+					`expected canonical non-alias @lucide/svelte icon component at ${canonicalIconPath} for ${String(prop)}`
+				);
+				return compileServerModule(canonicalIconPath).default;
+			}
+		}
+	);
+
+	function resolveSpec(spec: string, fromDir: string): unknown {
+		if (spec === 'svelte') return svelte;
+		if (spec === 'svelte/internal/client') return svelteClient;
+		if (spec === 'svelte/internal/disclose-version') return {};
+		if (spec === 'svelte/internal/server') return svelteServer;
+		if (spec === '@lucide/svelte') return canonicalLucideProxy;
+		if (spec.startsWith('#lib/')) {
+			const target = path.join(repoRoot, 'src/lib', spec.slice('#lib/'.length));
+			return target.endsWith('.svelte') ? compileServerModule(target) : nodeRequire(target);
+		}
+		if (spec.startsWith('.')) {
+			const target = path.resolve(fromDir, spec);
+			return target.endsWith('.svelte') ? compileServerModule(target) : nodeRequire(target);
+		}
+		return nodeRequire(spec);
+	}
+
+	const ButlerChatServer = compileServerModule(
+		path.join(repoRoot, 'src/lib/components/ButlerChat.svelte'),
+		hookedButlerSource
+	).default;
+	const snapshot = JSON.stringify(options.kitchen);
+	return render(ButlerChatServer, {
+		props: {
+			kitchen: options.kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			request: async () => null,
+			apply: () => snapshot
+		}
+	}).body;
+}
 
 test('independent recipe and pantry changes become readable individual cards', () => {
 	const kitchen = createInitialState();
@@ -72,6 +238,198 @@ test('recipe deletion uses the existing recipe name and is marked destructive', 
 	assert.equal(action.label, 'Remove recipe');
 	assert.equal(action.title, recipe.title);
 	assert.equal(action.destructive, true);
+
+	// Verify ButlerChat.svelte imports zero @deprecated @lucide/svelte icons and triggers zero TS6385 diagnostics
+	const butlerChatPath = path.join(repoRoot, 'src/lib/components/ButlerChat.svelte');
+	const butlerChatSource = readFileSync(butlerChatPath, 'utf8');
+	const butlerAst = parse(butlerChatSource, { modern: true });
+
+	const aliasesSource = readFileSync(
+		path.join(repoRoot, 'node_modules/@lucide/svelte/dist/aliases/aliases.d.ts'),
+		'utf8'
+	);
+	const deprecatedLucideExports = new Set<string>();
+	for (const match of aliasesSource.matchAll(
+		/\/\*\*[\s\S]*?@deprecated[\s\S]*?\*\/\s*default as (\w+)/g
+	)) {
+		deprecatedLucideExports.add(match[1]);
+	}
+	assert.equal(deprecatedLucideExports.has('Trash2'), true);
+	assert.equal(deprecatedLucideExports.has('Trash'), false);
+
+	const lucideImportedNames: string[] = [];
+	const lucideLocalNames: string[] = [];
+	const lucideImportStatements: string[] = [];
+	walkSvelteAst(butlerAst.instance, (node) => {
+		if (node.type === 'ImportDeclaration' && node.source?.value === '@lucide/svelte') {
+			lucideImportStatements.push(butlerChatSource.slice(node.start, node.end));
+			for (const spec of node.specifiers ?? []) {
+				if (spec.type === 'ImportSpecifier') {
+					const importedName =
+						spec.imported.type === 'Identifier' ? spec.imported.name : String(spec.imported.value);
+					lucideImportedNames.push(importedName);
+					lucideLocalNames.push(spec.local.name);
+				}
+			}
+		}
+	});
+	assert.ok(
+		lucideImportStatements.length > 0,
+		'expected @lucide/svelte import in ButlerChat.svelte'
+	);
+	assert.equal(lucideImportedNames.includes('Trash'), true);
+	assert.equal(lucideImportedNames.includes('Trash2'), false);
+	assert.deepEqual(
+		lucideImportedNames.filter((name) => deprecatedLucideExports.has(name)),
+		[]
+	);
+
+	const configPath = path.join(repoRoot, 'tsconfig.json');
+	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
+	const checkOptions: ts.CompilerOptions = { ...parsedConfig.options, types: [] };
+	const virtualCheckPath = path.join(repoRoot, 'src/lib/components/__butler_lucide_check__.ts');
+	const virtualCheckSource = `${lucideImportStatements.join('\n')}\nexport const butlerIcons = [${lucideLocalNames.join(', ')}];\n`;
+	const languageService = ts.createLanguageService({
+		getScriptFileNames: () => [virtualCheckPath],
+		getScriptVersion: () => '1',
+		getScriptSnapshot: (fileName) => {
+			if (path.resolve(fileName) === virtualCheckPath) {
+				return ts.ScriptSnapshot.fromString(virtualCheckSource);
+			}
+			const text = ts.sys.readFile(fileName);
+			return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+		},
+		getCurrentDirectory: () => repoRoot,
+		getCompilationSettings: () => checkOptions,
+		getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
+		fileExists: (fileName) =>
+			path.resolve(fileName) === virtualCheckPath || ts.sys.fileExists(fileName),
+		readFile: (fileName) =>
+			path.resolve(fileName) === virtualCheckPath ? virtualCheckSource : ts.sys.readFile(fileName),
+		readDirectory: ts.sys.readDirectory,
+		directoryExists: ts.sys.directoryExists,
+		getDirectories: ts.sys.getDirectories
+	});
+	const ts6385Diagnostics = languageService
+		.getSuggestionDiagnostics(virtualCheckPath)
+		.filter((diag) => diag.code === 6385);
+	languageService.dispose();
+	assert.deepEqual(ts6385Diagnostics, []);
+
+	// Verify Svelte template AST renders <Trash size={14} /> in the action.destructive branch
+	const renderedComponentNames: string[] = [];
+	let destructiveBranchTrashSize: unknown = null;
+	walkSvelteAst(butlerAst.fragment, (node) => {
+		if (node.type === 'Component') {
+			renderedComponentNames.push(node.name);
+		}
+		if (
+			node.type === 'IfBlock' &&
+			node.test?.type === 'MemberExpression' &&
+			node.test.object?.name === 'action' &&
+			node.test.property?.name === 'destructive'
+		) {
+			walkSvelteAst(node.consequent, (child) => {
+				if (child.type === 'Component' && child.name === 'Trash') {
+					const sizeAttr = (child.attributes ?? []).find(
+						(attr: Record<string, any>) => attr.type === 'Attribute' && attr.name === 'size'
+					);
+					const exprTag = Array.isArray(sizeAttr?.value)
+						? sizeAttr.value.find((part: Record<string, any>) => part.type === 'ExpressionTag')
+						: sizeAttr?.value;
+					destructiveBranchTrashSize = exprTag?.expression?.value;
+				}
+			});
+		}
+	});
+	assert.equal(renderedComponentNames.includes('Trash2'), false);
+	assert.equal(renderedComponentNames.includes('Trash'), true);
+	assert.equal(destructiveBranchTrashSize, 14);
+
+	// Verify SSR output renders <Trash size={14} /> with canonical 24x24 SVG paths and preserves branch priority
+	const trashIconSource = readFileSync(
+		path.join(repoRoot, 'node_modules/@lucide/svelte/dist/icons/trash.svelte'),
+		'utf8'
+	);
+	const expectedTrashPaths = [
+		...trashIconSource.matchAll(/\["path",\s*\{\s*"d":\s*"([^"]+)"\s*\}\]/g)
+	].map((match) => match[1]);
+	assert.equal(expectedTrashPaths.length, 5);
+
+	const snapshot = JSON.stringify(kitchen);
+	const [addAction] = buildButlerActions(
+		[{ type: 'recipe.upsert', recipe: { ...recipe, id: 'fresh-soup', title: 'Fresh Soup' } }],
+		kitchen
+	);
+	const [updateAction] = buildButlerActions(
+		[{ type: 'recipe.upsert', recipe: { ...recipe, title: 'Updated Title' } }],
+		kitchen
+	);
+	const [completeAction] = buildButlerActions(
+		[{ type: 'meal.complete', id: kitchen.meals[0].id, deductPantry: false }],
+		kitchen
+	);
+
+	const html = renderButlerChatHtml({
+		kitchen,
+		messages: [
+			{
+				id: 1,
+				role: 'assistant',
+				content: 'Review your proposed kitchen actions.',
+				snapshot,
+				actions: [
+					{ ...action, id: 'act-delete', status: 'pending' },
+					{ ...addAction, id: 'act-add', status: 'pending' },
+					{ ...updateAction, id: 'act-update', status: 'pending' },
+					{ ...completeAction, id: 'act-complete', status: 'pending' }
+				]
+			}
+		]
+	});
+
+	const actionButtons = [
+		...html.matchAll(/<button[^>]*class="([^"]*action-button[^"]*)"[^>]*>([\s\S]*?)<\/button>/g)
+	];
+	assert.equal(actionButtons.length, 4);
+
+	const [deleteButtonClasses, deleteButtonInner] = [actionButtons[0][1], actionButtons[0][2]];
+	assert.match(deleteButtonClasses, /\bdestructive\b/);
+	assert.match(deleteButtonInner, /width="14"/);
+	assert.match(deleteButtonInner, /height="14"/);
+	assert.match(deleteButtonInner, /viewBox="0 0 24 24"/);
+	assert.match(deleteButtonInner, /\blucide-trash\b/);
+	assert.match(deleteButtonInner, /Remove recipe\s*$/);
+	const renderedDeletePaths = [...deleteButtonInner.matchAll(/<path d="([^"]+)">/g)].map(
+		(match) => match[1]
+	);
+	assert.deepEqual(renderedDeletePaths, expectedTrashPaths);
+
+	assert.match(actionButtons[1][2], /\blucide-plus\b/);
+	assert.match(actionButtons[2][2], /\blucide-pencil\b/);
+	assert.match(actionButtons[3][2], /\blucide-check\b/);
+
+	const applyingHtml = renderButlerChatHtml({
+		kitchen,
+		applying: '1:act-delete',
+		messages: [
+			{
+				id: 1,
+				role: 'assistant',
+				content: 'Removing recipe…',
+				snapshot,
+				actions: [{ ...action, id: 'act-delete', status: 'pending' }]
+			}
+		]
+	});
+	const applyingButton = applyingHtml.match(
+		/<button[^>]*class="[^"]*action-button[^"]*"[^>]*>([\s\S]*?)<\/button>/
+	);
+	assert.ok(applyingButton);
+	assert.match(applyingButton[1], /\blucide-loader-circle\b/);
+	assert.match(applyingButton[1], /width="15"/);
+	assert.doesNotMatch(applyingButton[1], /\blucide-trash\b/);
 });
 
 test('commands targeting the same resource are grouped in their original order', () => {

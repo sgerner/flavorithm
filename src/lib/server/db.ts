@@ -173,6 +173,10 @@ if (!sessionColumns.some((column) => column.name === 'client_id')) {
 
 const id = () => randomBytes(16).toString('hex');
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+const PASSWORD_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
+async function hashPasswordResetToken(token: string): Promise<string> {
+	return (await deriveScrypt(token, PASSWORD_RESET_TOKEN_SALT, 32)).toString('hex');
+}
 
 function deriveScrypt(password: string, salt: Buffer, length: number): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
@@ -211,24 +215,49 @@ export async function readJson(request: Request): Promise<unknown> {
 export class ApiError extends Error {
 	readonly status: number;
 	readonly code?: string;
+	readonly retryAfter?: number;
 
-	constructor(status: number, message: string, code?: string) {
+	constructor(
+		status: number,
+		message: string,
+		meta?: string | number | { code?: string; retryAfter?: number }
+	) {
 		super(message);
 		this.name = 'ApiError';
 		this.status = status;
-		if (code) this.code = code;
+		if (typeof meta === 'string') {
+			if (meta) this.code = meta;
+		} else if (typeof meta === 'number') {
+			this.retryAfter = meta;
+		} else if (meta) {
+			if (meta.code) this.code = meta.code;
+			if (meta.retryAfter !== undefined) this.retryAfter = meta.retryAfter;
+		}
 	}
+}
+
+export function formatRetryWait(seconds: number): string {
+	const safeSeconds = Math.max(1, Math.ceil(seconds));
+	if (safeSeconds >= 60) {
+		const minutes = Math.ceil(safeSeconds / 60);
+		return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+	}
+	return `${safeSeconds} second${safeSeconds === 1 ? '' : 's'}`;
 }
 
 export function errorResponse(error: unknown): Response {
 	const status = error instanceof ApiError ? error.status : 500;
 	const message = error instanceof ApiError ? error.message : 'An unexpected server error occurred';
+	const headers =
+		error instanceof ApiError && error.retryAfter
+			? { 'Retry-After': String(Math.max(1, Math.ceil(error.retryAfter))) }
+			: undefined;
 	if (status === 500) console.error('API request failed:', error);
 	return Response.json(
 		error instanceof ApiError && error.code
 			? { error: message, code: error.code }
 			: { error: message },
-		{ status }
+		{ status, ...(headers ? { headers } : {}) }
 	);
 }
 
@@ -792,9 +821,12 @@ export async function deleteUserAccount(userId: string, password: string): Promi
 	}
 }
 
-export function issuePasswordReset(emailInput: string): { email: string; token: string } | null {
+export async function issuePasswordReset(
+	emailInput: string
+): Promise<{ email: string; token: string } | null> {
 	const email = emailInput.trim().toLowerCase();
 	const token = randomBytes(32).toString('base64url');
+	const tokenHash = await hashPasswordResetToken(token);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -808,7 +840,7 @@ export function issuePasswordReset(emailInput: string): { email: string; token: 
 		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(user.id);
 		db.prepare(
 			'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
-		).run(hashToken(token), user.id, now + PASSWORD_RESET_TTL_MS, now);
+		).run(tokenHash, user.id, now + PASSWORD_RESET_TTL_MS, now);
 		db.exec('COMMIT');
 		return { email: user.email, token };
 	} catch (error) {
@@ -821,7 +853,7 @@ export async function resetUserPassword(token: string, password: string): Promis
 	if (token.length < 20 || token.length > 200 || password.length < 10 || password.length > 128) {
 		throw new ApiError(400, 'Reset link is invalid or expired. Request a new one.');
 	}
-	const tokenHash = hashToken(token);
+	const tokenHash = await hashPasswordResetToken(token);
 	const now = Date.now();
 	const existing = db
 		.prepare(
@@ -849,6 +881,189 @@ export async function resetUserPassword(token: string, password: string): Promis
 		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(current.user_id);
 		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(current.user_id);
 		db.exec('COMMIT');
+	} catch (error) {
+		db.exec('ROLLBACK');
+		throw error;
+	}
+}
+
+export async function rotateUserCredentials(
+	userId: string,
+	currentPassword: string,
+	newPassword: string
+): Promise<{ user: User; token: string; expiresAt: number }> {
+	if (newPassword.length < 10 || newPassword.length > 128) {
+		throw new ApiError(400, 'Password must be at least 10 characters long');
+	}
+	const row = db
+		.prepare(
+			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+		)
+		.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.sso_only) {
+		throw new ApiError(403, 'Local password authentication is disabled for this account.');
+	}
+	if (
+		!currentPassword ||
+		currentPassword.length > 128 ||
+		!(await verifyPassword(currentPassword, row.password_hash))
+	) {
+		throw new ApiError(401, 'Current password is incorrect');
+	}
+	const passwordHash = await passwordDigest(newPassword);
+
+	db.exec('BEGIN IMMEDIATE');
+	try {
+		const current = db
+			.prepare(
+				'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+			)
+			.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
+		if (!current) throw new ApiError(401, 'Authentication required');
+		if (current.sso_only) {
+			throw new ApiError(403, 'Local password authentication is disabled for this account.');
+		}
+		if (current.password_hash !== row.password_hash) {
+			throw new ApiError(409, 'Your password changed. Try again.');
+		}
+		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+		const user = toUser(current);
+		const session = createSession(user);
+		db.exec('COMMIT');
+		return { user, ...session };
+	} catch (error) {
+		db.exec('ROLLBACK');
+		throw error;
+	}
+}
+
+export async function updateAccountProfile(
+	userId: string,
+	input: { name?: string; email?: string; currentPassword?: string }
+): Promise<{ user: User; token?: string; expiresAt?: number }> {
+	if (input.name === undefined && input.email === undefined) {
+		throw new ApiError(400, 'Provide a display name or email address to update');
+	}
+	const row = db
+		.prepare(
+			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+		)
+		.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.sso_only) {
+		throw new ApiError(403, 'Local account profile controls are disabled for this account.');
+	}
+
+	const nextName = input.name !== undefined ? input.name.trim() : row.name;
+	if (nextName.length < 2 || nextName.length > 80) {
+		throw new ApiError(400, 'Display name must be between 2 and 80 characters');
+	}
+	const nextEmail =
+		input.email !== undefined ? input.email.trim().toLowerCase() : row.email.toLowerCase();
+	if (nextEmail.length > 254 || !z.email().safeParse(nextEmail).success) {
+		throw new ApiError(400, 'Please provide a valid email address');
+	}
+	const emailChanged = nextEmail !== row.email.toLowerCase();
+	if (emailChanged) {
+		if (
+			!input.currentPassword ||
+			input.currentPassword.length > 128 ||
+			!(await verifyPassword(input.currentPassword, row.password_hash))
+		) {
+			throw new ApiError(401, 'Current password is incorrect');
+		}
+	}
+
+	db.exec('BEGIN IMMEDIATE');
+	try {
+		const current = db
+			.prepare(
+				'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+			)
+			.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
+		if (!current) throw new ApiError(401, 'Authentication required');
+		if (current.sso_only) {
+			throw new ApiError(403, 'Local account profile controls are disabled for this account.');
+		}
+		if (emailChanged && current.password_hash !== row.password_hash) {
+			throw new ApiError(409, 'Your password changed. Try again.');
+		}
+		if (current.email.toLowerCase() !== row.email.toLowerCase()) {
+			throw new ApiError(409, 'Your account changed. Reload Settings and try again.');
+		}
+		if (emailChanged) {
+			const collision = db
+				.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id <> ?')
+				.get(nextEmail, userId) as { id: string } | undefined;
+			if (collision) {
+				throw new ApiError(409, 'An account with that email already exists');
+			}
+			db.prepare('UPDATE users SET name = ?, email = ?, email_verified_at = NULL WHERE id = ?').run(
+				nextName,
+				nextEmail,
+				userId
+			);
+			db.prepare('DELETE FROM email_verification_tokens WHERE user_id = ?').run(userId);
+			db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+			db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+			const updated = getCurrentUser(userId);
+			if (!updated) throw new ApiError(401, 'Authentication required');
+			const user = toUser(updated);
+			const session = createSession(user);
+			db.exec('COMMIT');
+			return { user, ...session };
+		}
+		db.prepare('UPDATE users SET name = ? WHERE id = ?').run(nextName, userId);
+		const updated = getCurrentUser(userId);
+		if (!updated) throw new ApiError(401, 'Authentication required');
+		db.exec('COMMIT');
+		return { user: toUser(updated) };
+	} catch (error) {
+		db.exec('ROLLBACK');
+		if (String(error).includes('UNIQUE constraint failed: users.email')) {
+			throw new ApiError(409, 'An account with that email already exists');
+		}
+		throw error;
+	}
+}
+
+export async function resetLocalUserPassword(
+	emailInput: string,
+	password: string
+): Promise<{ email: string }> {
+	if (password.length < 10 || password.length > 128) {
+		throw new ApiError(400, 'Password must be between 10 and 128 characters long');
+	}
+	const email = emailInput.trim().toLowerCase();
+	if (!email || email.length > 254 || !z.email().safeParse(email).success) {
+		throw new ApiError(400, 'Please provide a valid email address');
+	}
+	const existing = db
+		.prepare('SELECT id, email, sso_only FROM users WHERE email = ? COLLATE NOCASE')
+		.get(email) as { id: string; email: string; sso_only: number } | undefined;
+	if (!existing) throw new ApiError(404, `No account found for ${email}`);
+	if (existing.sso_only) {
+		throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
+	}
+	const passwordHash = await passwordDigest(password);
+
+	db.exec('BEGIN IMMEDIATE');
+	try {
+		const current = db
+			.prepare('SELECT id, email, sso_only FROM users WHERE id = ?')
+			.get(existing.id) as { id: string; email: string; sso_only: number } | undefined;
+		if (!current) throw new ApiError(404, `No account found for ${email}`);
+		if (current.sso_only) {
+			throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
+		}
+		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, current.id);
+		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(current.id);
+		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(current.id);
+		db.exec('COMMIT');
+		return { email: current.email };
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
@@ -1001,7 +1216,14 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
 		return;
 	}
-	if (current.count >= limit) throw new ApiError(429, 'Too many attempts. Please try again later.');
+	if (current.count >= limit) {
+		const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+		const wait = formatRetryWait(retryAfter);
+		const message = key.startsWith('ai-user:')
+			? `Hourly AI limit reached (${limit} requests per hour). Try again in ${wait}.`
+			: `Too many attempts. Try again in ${wait}.`;
+		throw new ApiError(429, message, retryAfter);
+	}
 	current.count += 1;
 }
 
@@ -1042,48 +1264,121 @@ export function getState(user: User): AppState | null {
 	}
 }
 
-export function getStateEtag(user: User): string {
-	assertCurrentHousehold(user);
-	const household = db
-		.prepare('SELECT version FROM household_state WHERE household_id = ?')
-		.get(user.householdId) as { version: number } | undefined;
-	const preferences = db
-		.prepare('SELECT version FROM user_preferences WHERE user_id = ?')
-		.get(user.id) as { version: number } | undefined;
-	return `"${hashToken(`${user.householdId}:${user.id}:${household?.version ?? 0}:${preferences?.version ?? 0}`)}"`;
+type StateVersionRow = {
+	household_id: string;
+	household_version: number | null;
+	preferences_version: number | null;
+};
+
+function formatStateEtag(
+	householdId: string,
+	userId: string,
+	householdVersion: number,
+	preferencesVersion: number
+): string {
+	return `"${hashToken(`${householdId}:${userId}:${householdVersion}:${preferencesVersion}`)}"`;
 }
 
-export function saveState(
+function readStateVersions(user: User): StateVersionRow {
+	const row = db
+		.prepare(
+			`SELECT users.household_id,
+			        household_state.version AS household_version,
+			        user_preferences.version AS preferences_version
+			 FROM users
+			 LEFT JOIN household_state ON household_state.household_id = users.household_id
+			 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
+			 WHERE users.id = ?`
+		)
+		.get(user.id) as StateVersionRow | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.household_id !== user.householdId)
+		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
+	return row;
+}
+
+export function getStateEtag(user: User): string {
+	const snapshot = readStateVersions(user);
+	return formatStateEtag(
+		user.householdId,
+		user.id,
+		snapshot.household_version ?? 0,
+		snapshot.preferences_version ?? 0
+	);
+}
+
+export function matchesStateEtag(ifMatchHeader: string, currentEtag: string): boolean {
+	if (
+		currentEtag.length < 2 ||
+		currentEtag.startsWith('W/') ||
+		!currentEtag.startsWith('"') ||
+		!currentEtag.endsWith('"')
+	) {
+		return false;
+	}
+	return ifMatchHeader.split(',').some((rawCandidate) => {
+		const candidate = rawCandidate.trim();
+		if (candidate.startsWith('W/')) return false;
+		return candidate === currentEtag;
+	});
+}
+
+type StateSaveSnapshotRow = StateVersionRow & {
+	preferences_json: string | null;
+};
+
+function readStateSaveSnapshot(user: User): StateSaveSnapshotRow {
+	const row = db
+		.prepare(
+			`SELECT users.household_id,
+			        household_state.version AS household_version,
+			        user_preferences.version AS preferences_version,
+			        user_preferences.preferences_json AS preferences_json
+			 FROM users
+			 LEFT JOIN household_state ON household_state.household_id = users.household_id
+			 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
+			 WHERE users.id = ?`
+		)
+		.get(user.id) as StateSaveSnapshotRow | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.household_id !== user.householdId)
+		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
+	return row;
+}
+
+export function saveStateWithEtag(
 	user: User,
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
-): AppState {
-	const { preferences, ...stateWithoutPreferences } = value;
-	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
+): { state: AppState; etag: string } {
+	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		assertCurrentHousehold(user);
-		const existing = db
-			.prepare('SELECT state_json FROM household_state WHERE household_id = ?')
-			.get(user.householdId) as { state_json: string } | undefined;
-		if (existing) {
+		const snapshot = readStateSaveSnapshot(user);
+		if (snapshot.household_version !== null) {
 			if (conditions.ifNoneMatch?.trim() === '*') {
 				throw new ApiError(
 					412,
 					'This kitchen has already been initialized. Reload its latest state and try again.'
 				);
 			}
-			if (!conditions.ifMatch)
-				throw new ApiError(428, 'If-Match is required to update this kitchen.');
-			if (conditions.ifMatch !== getStateEtag(user)) {
+			const ifMatch = conditions.ifMatch?.trim() || '';
+			if (!ifMatch) throw new ApiError(428, 'If-Match is required to update this kitchen.');
+			const currentEtag = formatStateEtag(
+				user.householdId,
+				user.id,
+				snapshot.household_version,
+				snapshot.preferences_version ?? 0
+			);
+			if (!matchesStateEtag(ifMatch, currentEtag)) {
 				throw new ApiError(
 					412,
 					'This kitchen changed in another session. Reload its latest state and try again.'
 				);
 			}
 		} else {
-			if (conditions.ifMatch)
+			if (conditions.ifMatch?.trim())
 				throw new ApiError(
 					412,
 					'This kitchen no longer has the state you loaded. Reload before saving.'
@@ -1091,26 +1386,10 @@ export function saveState(
 			if (conditions.ifNoneMatch?.trim() !== '*')
 				throw new ApiError(428, 'If-None-Match: * is required to initialize this kitchen.');
 		}
-		const prevSharedRecipeIds = new Set<string>();
-		if (existing) {
-			try {
-				const parsedShared = JSON.parse(existing.state_json) as {
-					recipes?: Array<{ id?: string }>;
-				};
-				for (const item of parsedShared.recipes ?? []) {
-					if (typeof item?.id === 'string') prevSharedRecipeIds.add(item.id);
-				}
-			} catch {
-				// Ignore unreadable legacy shared state when resolving deleted recipe IDs.
-			}
-		}
-		const existingPreferenceRow = db
-			.prepare('SELECT preferences_json FROM user_preferences WHERE user_id = ?')
-			.get(user.id) as { preferences_json: string } | undefined;
 		let prevRatings: Record<string, number> = {};
-		if (existingPreferenceRow) {
+		if (snapshot.preferences_json !== null) {
 			try {
-				const parsedPreferences = JSON.parse(existingPreferenceRow.preferences_json) as Preferences;
+				const parsedPreferences = JSON.parse(snapshot.preferences_json) as Preferences;
 				if (parsedPreferences.ratings && typeof parsedPreferences.ratings === 'object') {
 					prevRatings = parsedPreferences.ratings;
 				}
@@ -1120,9 +1399,10 @@ export function saveState(
 		}
 		const hasIncomingPrefRatings = sanitizedPreferences.ratings !== undefined;
 		const incomingPrefRatings = sanitizedPreferences.ratings ?? {};
+		let hasRatings = false;
 		const ratings: Record<string, number> = {};
 		const currentRecipeIds = new Set<string>();
-		const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
+		const sharedRecipes = value.recipes.map((recipe) => {
 			currentRecipeIds.add(recipe.id);
 			const { rating: recipeRating, ...sharedRecipe } = recipe;
 			const prev = prevRatings[recipe.id];
@@ -1143,21 +1423,46 @@ export function saveState(
 			} else {
 				resolved = prefRating ?? recipeRating;
 			}
-			if (resolved !== undefined) ratings[recipe.id] = resolved;
+			if (resolved !== undefined) {
+				ratings[recipe.id] = resolved;
+				hasRatings = true;
+			}
 			return sharedRecipe;
 		});
 		if (hasIncomingPrefRatings) {
-			for (const [recipeId, score] of Object.entries(incomingPrefRatings)) {
-				if (!currentRecipeIds.has(recipeId) && !prevSharedRecipeIds.has(recipeId)) {
-					ratings[recipeId] = score;
+			const orphanRecipeIds = Object.keys(incomingPrefRatings).filter(
+				(recipeId) => !currentRecipeIds.has(recipeId)
+			);
+			if (orphanRecipeIds.length > 0) {
+				const prevSharedRecipeIds = new Set<string>();
+				if (snapshot.household_version !== null) {
+					const existingShared = db
+						.prepare('SELECT state_json FROM household_state WHERE household_id = ?')
+						.get(user.householdId) as { state_json: string } | undefined;
+					if (existingShared) {
+						try {
+							const parsedShared = JSON.parse(existingShared.state_json) as {
+								recipes?: Array<{ id?: string }>;
+							};
+							for (const item of parsedShared.recipes ?? []) {
+								if (typeof item?.id === 'string') prevSharedRecipeIds.add(item.id);
+							}
+						} catch {
+							// Ignore unreadable legacy shared state when resolving deleted recipe IDs.
+						}
+					}
+				}
+				for (const recipeId of orphanRecipeIds) {
+					if (!prevSharedRecipeIds.has(recipeId)) {
+						ratings[recipeId] = incomingPrefRatings[recipeId]!;
+						hasRatings = true;
+					}
 				}
 			}
 		}
-		const recipesChanged = stateWithoutPreferences.recipes.some(
-			(recipe) => recipe.rating !== ratings[recipe.id]
-		);
+		const recipesChanged = value.recipes.some((recipe) => recipe.rating !== ratings[recipe.id]);
 		const syncedRecipes = recipesChanged
-			? stateWithoutPreferences.recipes.map((recipe, index) => {
+			? value.recipes.map((recipe, index) => {
 					const personalRating = ratings[recipe.id];
 					if (recipe.rating === personalRating) return recipe;
 					const sharedRecipe = sharedRecipes[index]!;
@@ -1165,30 +1470,73 @@ export function saveState(
 						? sharedRecipe
 						: { ...sharedRecipe, rating: personalRating };
 				})
-			: stateWithoutPreferences.recipes;
-		const shared = { ...stateWithoutPreferences, recipes: sharedRecipes };
-		const existingPrefRatings = sanitizedPreferences.ratings;
+			: value.recipes;
+		const shared = {
+			pantry: value.pantry,
+			recipes: sharedRecipes,
+			meals: value.meals,
+			shopping: value.shopping
+		};
+		const { ratings: existingPrefRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
 		const prefRatingsUnchanged =
+			hasRatings &&
 			existingPrefRatings !== undefined &&
 			Object.keys(existingPrefRatings).length === Object.keys(ratings).length &&
 			Object.entries(ratings).every(([key, score]) => existingPrefRatings[key] === score);
-		const personalPreferences: Preferences = prefRatingsUnchanged
-			? sanitizedPreferences
-			: { ...sanitizedPreferences, ratings };
-		db.prepare(
-			`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
-      ON CONFLICT(household_id) DO UPDATE SET state_json = excluded.state_json, version = household_state.version + 1, updated_at = excluded.updated_at`
-		).run(user.householdId, JSON.stringify(shared), now);
-		db.prepare(
-			`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
-      ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1, updated_at = excluded.updated_at`
-		).run(user.id, JSON.stringify(personalPreferences), now);
+		const personalPreferences: Preferences = hasRatings
+			? prefRatingsUnchanged
+				? sanitizedPreferences
+				: { ...preferencesWithoutRatings, ratings }
+			: 'ratings' in sanitizedPreferences
+				? preferencesWithoutRatings
+				: sanitizedPreferences;
+		const sharedJson = JSON.stringify(shared);
+		const personalPreferencesJson = JSON.stringify(personalPreferences);
+		const householdResult = db
+			.prepare(
+				`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
+				 ON CONFLICT(household_id) DO UPDATE SET
+				   state_json = excluded.state_json,
+				   version = household_state.version + 1,
+				   updated_at = excluded.updated_at
+				 WHERE household_state.state_json <> excluded.state_json`
+			)
+			.run(user.householdId, sharedJson, now);
+		const preferencesResult = db
+			.prepare(
+				`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
+				 ON CONFLICT(user_id) DO UPDATE SET
+				   preferences_json = excluded.preferences_json,
+				   version = user_preferences.version + 1,
+				   updated_at = excluded.updated_at
+				 WHERE user_preferences.preferences_json <> excluded.preferences_json`
+			)
+			.run(user.id, personalPreferencesJson, now);
+		const nextHouseholdVersion =
+			snapshot.household_version === null
+				? 1
+				: snapshot.household_version + (Number(householdResult.changes) > 0 ? 1 : 0);
+		const nextPreferencesVersion =
+			snapshot.preferences_version === null
+				? 1
+				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
-		return { ...value, recipes: syncedRecipes, preferences: personalPreferences };
+		return {
+			state: { ...value, recipes: syncedRecipes, preferences: personalPreferences },
+			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
+		};
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
 	}
+}
+
+export function saveState(
+	user: User,
+	value: AppState,
+	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
+): AppState {
+	return saveStateWithEtag(user, value, conditions).state;
 }
 
 export type HouseholdMember = Pick<User, 'id' | 'name' | 'email'> & { role: 'owner' | 'member' };
