@@ -525,15 +525,18 @@ function createReactivePlanner(options?: {
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
 		clearTimeout,
-		setInterval,
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
 		clearInterval,
 		localStorage: storage,
 		navigator: navigatorState,
 		document: {
+			visibilityState: 'visible',
 			documentElement: {
 				dataset: {},
 				classList: { toggle: () => {} }
 			},
+			addEventListener: () => {},
+			removeEventListener: () => {},
 			querySelector: (selector: string) => {
 				if (
 					selector.startsWith('[data-pantry-edit=') ||
@@ -578,6 +581,7 @@ function createReactivePlanner(options?: {
 			}
 		},
 		window: {
+			localStorage: storage,
 			location: {
 				href: 'https://flavorithm.example/',
 				pathname: '/',
@@ -590,6 +594,8 @@ function createReactivePlanner(options?: {
 				replaceState: () => {}
 			},
 			scrollTo: () => {},
+			setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+			clearInterval,
 			addEventListener: (type: string, handler: (...args: unknown[]) => void) => {
 				const set = windowListeners.get(type) ?? new Set();
 				set.add(handler);
@@ -1576,6 +1582,82 @@ test('+page.svelte overlays valid pantryDraft during guest persistence and pageh
 		harness.dispose();
 	}
 	assert.equal(harness.hasWindowListener('pagehide'), false);
+});
+
+test('+page.svelte stages valid signed-in pantryDraft on pagehide before releasing the sync writer lease', async () => {
+	const initialState = {
+		...dataMod.createNewUserState(),
+		pantry: [{ id: 'oats-1', name: 'Rolled oats', quantity: 2, unit: 'cups', category: 'Grains' }]
+	};
+	const harness = createReactivePlanner({
+		mount: true,
+		fetch: (async (input) => {
+			if (input === '/api/auth') {
+				return Response.json({
+					user: {
+						id: 'chef-1',
+						name: 'Chef',
+						email: 'chef@example.test',
+						householdId: 'home-1',
+						emailVerified: true
+					},
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (input === '/api/state') {
+				return new Response(
+					JSON.stringify({
+						state: initialState,
+						userId: 'chef-1',
+						householdId: 'home-1'
+					}),
+					{
+						status: 200,
+						headers: { 'Content-Type': 'application/json', etag: '"etag-1"' }
+					}
+				);
+			}
+			if (input === '/api/connections/chatgpt') {
+				return Response.json({ connected: false, accounts: [] });
+			}
+			return Response.json({ providers: [] });
+		}) as typeof fetch
+	});
+	try {
+		const { api, storage, dispatchWindowEvent, navigatorState } = harness;
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		svelte.flushSync();
+
+		const leaseKeys = () =>
+			Object.keys(storage).filter((key) => key.startsWith('flavorithm-writer-lease:v1:'));
+		assert.equal(leaseKeys().length, 1, 'active writer lease held after hydration');
+		assert.equal(storage.getItem('flavorithm-pending:chef-1:home-1'), null);
+
+		// Unmodified signed-in pagehide treats state as sync echo and releases the writer lease
+		dispatchWindowEvent('pagehide');
+		assert.equal(storage.getItem('flavorithm-pending:chef-1:home-1'), null);
+		assert.equal(leaseKeys().length, 0, 'writer lease released on pagehide');
+
+		// Restoring tab and editing a valid pantryDraft stages the draft on pagehide and still releases lease
+		dispatchWindowEvent('pageshow');
+		assert.equal(leaseKeys().length, 1);
+		navigatorState.onLine = false;
+		dispatchWindowEvent('offline');
+
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('4.5');
+		dispatchWindowEvent('pagehide');
+
+		const pending = JSON.parse(storage.getItem('flavorithm-pending:chef-1:home-1') ?? 'null');
+		assert.equal(pending?.local?.pantry?.[0]?.quantity, 4.5);
+		assert.equal(leaseKeys().length, 0, 'writer lease released after staging draft on pagehide');
+	} finally {
+		harness.dispose();
+	}
 });
 
 test('+page.svelte commits valid pantryDraft before askButler and reconciles open pantryDraft across applyButler and Undo', async () => {
