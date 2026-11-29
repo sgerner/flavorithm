@@ -20,6 +20,7 @@ import {
 	clearSampleData,
 	completeMeal,
 	convertCompatibleQuantity,
+	reconcileShoppingList,
 	transferPurchasedItemsToPantry
 } from '../src/lib/kitchen-workflows.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
@@ -848,6 +849,63 @@ test('pinch and dash convert as 1/16 and 1/8 tsp volume without downscaling tsp 
 	assert.equal(tspOffsetByPinches.length, 1);
 	assert.equal(tspOffsetByPinches[0].unit, 'tsp');
 	assert.equal(tspOffsetByPinches[0].quantity, 0.0375);
+
+	// Mixed standard volume + pinch/dash demand downscales into culinary spoons instead of multi-pinch/dash totals (#160).
+	const mixedTbspAndPinch = buildShoppingList(
+		[
+			recipe({
+				id: 'r-tbsp',
+				ingredients: [{ name: 'smoked paprika', quantity: 1, unit: 'tbsp' }]
+			}),
+			recipe({
+				id: 'r-pinch',
+				ingredients: [{ name: 'smoked paprika', quantity: 1, unit: 'pinch' }]
+			})
+		],
+		[pantry('smoked paprika', 0.6, 'tbsp')]
+	);
+	assert.equal(mixedTbspAndPinch.length, 1);
+	assert.equal(mixedTbspAndPinch[0].unit, 'tsp');
+	assert.equal(mixedTbspAndPinch[0].quantity, 1.2625);
+
+	const mixedCupAndDash = buildShoppingList(
+		[
+			recipe({ id: 'r-cup', ingredients: [{ name: 'vegetable broth', quantity: 1, unit: 'cup' }] }),
+			recipe({
+				id: 'r-dash',
+				ingredients: [{ name: 'vegetable broth', quantity: 1, unit: 'dash' }]
+			})
+		],
+		[pantry('vegetable broth', 0.8, 'cup')]
+	);
+	assert.equal(mixedCupAndDash.length, 1);
+	assert.equal(mixedCupAndDash[0].unit, 'tbsp');
+	assert.equal(mixedCupAndDash[0].quantity, 3.241667);
+
+	const reconciledWithCheckedPinch = reconcileShoppingList(
+		[
+			{
+				id: 'chk-pinch',
+				name: 'cayenne',
+				quantity: 1,
+				unit: 'pinch',
+				checked: true,
+				sourceKey: 'week:2026-11-23'
+			}
+		],
+		[{ id: 'add-tsp', name: 'cayenne', quantity: 0.1, unit: 'tsp', checked: false }],
+		'week:2026-11-23'
+	);
+	const uncheckedCayenne = reconciledWithCheckedPinch.find((item) => !item.checked);
+	assert.ok(uncheckedCayenne);
+	assert.equal(uncheckedCayenne.unit, 'tsp');
+	assert.equal(uncheckedCayenne.quantity, 0.0375);
+
+	// Dash-only floor remainders stay in dash rather than downscaling into pinches.
+	const tinyDashDeficit = resolveShoppingQuantity(0.04 * dash.factor, [dash]);
+	assert.ok(tinyDashDeficit);
+	assert.equal(tinyDashDeficit.unit.display, 'dash');
+	assert.equal(tinyDashDeficit.quantity, 0.04);
 });
 
 test('coerceRecipeIngredient strips qualifiers, maps staple categories and 0 g defaults, and matches stocked staples', () => {
@@ -950,4 +1008,84 @@ test('coerceRecipeIngredient strips qualifiers, maps staple categories and 0 g d
 	assert.equal(massSaltOnly.length, 1);
 	assert.equal(massSaltOnly[0].unit, 'tsp');
 	assert.equal(massSaltOnly[0].quantity, 0.25);
+
+	// Pantry deduction scales coerced qualifier quantities, prioritizes soonest non-expired lots across aliases,
+	// skips expired or incompatible lots, and leaves stock untouched when deductPantry is false.
+	const deductionPantry: Ingredient[] = [
+		{
+			id: 'butter-expired',
+			name: 'butter',
+			quantity: 50,
+			unit: 'g',
+			category: 'Dairy',
+			expires: '2026-11-20'
+		},
+		{
+			id: 'butter-soon',
+			name: 'butter',
+			quantity: 3,
+			unit: 'g',
+			category: 'Dairy',
+			expires: '2026-11-29'
+		},
+		{
+			id: 'butter-fresh',
+			name: 'butter',
+			quantity: 20,
+			unit: 'g',
+			category: 'Dairy',
+			expires: '2026-12-10'
+		},
+		{ id: 'butter-volume', name: 'butter', quantity: 4, unit: 'tbsp', category: 'Dairy' },
+		{ id: 'flour-mass', name: 'flour', quantity: 100, unit: 'g', category: 'Pantry' },
+		{ id: 'salt-mass', name: 'salt', quantity: 200, unit: 'g', category: 'Spices' },
+		{ id: 'salt-volume', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' },
+		{ id: 'oil-volume', name: 'olive oil', quantity: 0.5, unit: 'cup', category: 'Pantry' }
+	];
+	const cookNow = new Date('2026-11-28T18:00:00Z');
+	const cookBase = {
+		...createNewUserState(),
+		pantry: deductionPantry,
+		recipes: [pastry],
+		meals: [
+			{
+				id: 'm-optout',
+				date: '2026-11-28',
+				slot: 'Lunch' as const,
+				recipeId: 'pastry',
+				servings: 2
+			},
+			{
+				id: 'm-deduct',
+				date: '2026-11-28',
+				slot: 'Dinner' as const,
+				recipeId: 'pastry',
+				servings: 2
+			}
+		]
+	};
+
+	const afterOptOut = completeMeal(
+		cookBase,
+		'm-optout',
+		{ deductPantry: false, leftoverServings: 0 },
+		cookNow
+	);
+	assert.deepEqual(afterOptOut.pantry, deductionPantry);
+
+	// 2 of 4 servings => 5 g butter, 5 g flour, 0.125 tsp salt, 0.5 tbsp (0.03125 cup) olive oil.
+	const afterDeduct = completeMeal(
+		afterOptOut,
+		'm-deduct',
+		{ deductPantry: true, leftoverServings: 0 },
+		cookNow
+	);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'butter-expired')?.quantity, 50);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'butter-soon')?.quantity, 0);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'butter-fresh')?.quantity, 18);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'butter-volume')?.quantity, 4);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'flour-mass')?.quantity, 95);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'salt-mass')?.quantity, 200);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'salt-volume')?.quantity, 0.875);
+	assert.equal(afterDeduct.pantry.find((i) => i.id === 'oil-volume')?.quantity, 0.46875);
 });

@@ -453,7 +453,7 @@ const MIN_READABLE_BY_DISPLAY: Record<string, number> = {
 	pt: 0.5,
 	tbsp: 0.5
 };
-const SKIPPED_DOWNSCALE_UNITS = new Set(['pt', 'fl oz']);
+const SKIPPED_DOWNSCALE_UNITS = new Set(['pt', 'fl oz', 'pinch', 'dash']);
 
 function minReadableShoppingQuantity(unit: UnitInfo): number {
 	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
@@ -589,18 +589,19 @@ function selectShoppingUnit(
 	demandUnits: Iterable<UnitInfo>,
 	offsetUnits: Iterable<UnitInfo> = []
 ): UnitInfo | undefined {
+	const demandList = [...demandUnits];
+	const hasStandardDemand = demandList.some((unit) => unit.system !== 'count');
 	const seenByDisplay = new Map<string, UnitInfo>();
 	let maxDemandFactor = -Infinity;
-	let hasCountDemand = false;
-	for (const unit of demandUnits) {
+	for (const unit of demandList) {
+		if (hasStandardDemand && unit.system === 'count') continue;
 		seenByDisplay.set(unit.display, unit);
 		if (unit.factor > maxDemandFactor) maxDemandFactor = unit.factor;
-		if (unit.system === 'count') hasCountDemand = true;
 	}
 	if (seenByDisplay.size === 0) return undefined;
 
 	for (const unit of offsetUnits) {
-		if (unit.factor <= maxDemandFactor && (unit.system !== 'count' || hasCountDemand)) {
+		if (unit.factor <= maxDemandFactor && (!hasStandardDemand || unit.system !== 'count')) {
 			seenByDisplay.set(unit.display, unit);
 		}
 	}
