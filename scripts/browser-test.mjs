@@ -1133,7 +1133,14 @@ try {
 	cdp?.close();
 	if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
 		chrome.kill('SIGTERM');
+		const forceKill = setTimeout(() => {
+			if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+				chrome.kill('SIGKILL');
+			}
+		}, 2_000);
+		forceKill.unref();
 		await new Promise((resolveExit) => chrome?.once('exit', resolveExit));
+		clearTimeout(forceKill);
 	}
 	if (server.exitCode === null && server.signalCode === null) {
 		server.kill('SIGTERM');
