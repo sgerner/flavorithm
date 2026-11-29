@@ -626,7 +626,7 @@ async function validateProviderAndReasoning(
 		onBeforeCatalogFetch?.();
 		const catalog = connection?.codex
 			? await listChatGPTModels(connection.accessToken, requestFetcher)
-			: await raceWithRequestSignal(getPublicModelCatalog(catalogFetcher), requestSignal);
+			: await getPublicModelCatalog(catalogFetcher, requestSignal);
 		assertRequestActive(requestSignal);
 		const metadata: ConnectionModel['reasoning'] = catalog.providers
 			.find(
@@ -1843,6 +1843,13 @@ export type RecipeUrlImportFallback = {
 	connection?: { accessToken: string; codex?: boolean };
 	fetcher?: Fetcher;
 	catalogFetcher?: Fetcher;
+	onValidated?: () => void;
+	execute?: <T>(
+		operation: (resolved: {
+			connection: { accessToken: string; codex?: boolean };
+			fetcher: Fetcher;
+		}) => Promise<T>
+	) => Promise<T>;
 };
 
 function extractHtmlCharset(rawBytes: Uint8Array, contentType: string): string {
@@ -1955,40 +1962,58 @@ export async function importRecipeFromUrl(
 	}
 
 	assertRequestActive(requestSignal);
-	const fallbackFetcher = fallback.fetcher ?? fetch;
-	const requestFetcher = withRequestSignal(fallbackFetcher, requestSignal);
-	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
-		await validateProviderAndReasoning(
-			{
-				provider: fallback.provider,
-				model: fallback.model,
-				apiKey: fallback.apiKey,
-				reasoning: fallback.reasoning
-			},
-			fallback.connection,
-			requestFetcher,
-			requestSignal,
-			fallback.catalogFetcher ?? fallbackFetcher
-		);
-
 	const prompt = buildCapturePrompt({
 		userText: '',
 		pageText,
 		sourceUrl
 	});
-	assertRequestActive(requestSignal);
-	const modelResult = await callProvider(
-		provider,
-		selectedModel,
-		selectedApiKey,
-		'capture',
-		prompt,
-		undefined,
-		requestFetcher,
-		reasoning,
-		reasoningActive,
-		requestSignal
-	);
+	let validatedNotified = false;
+	const notifyValidated = () => {
+		if (validatedNotified) return;
+		validatedNotified = true;
+		fallback.onValidated?.();
+	};
+	const runFallbackCapture = async (
+		connectionOverride?: { accessToken: string; codex?: boolean },
+		fetcherOverride?: Fetcher
+	) => {
+		assertRequestActive(requestSignal);
+		const fallbackFetcher = fetcherOverride ?? fallback.fetcher ?? fetch;
+		const requestFetcher = withRequestSignal(fallbackFetcher, requestSignal);
+		const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
+			await validateProviderAndReasoning(
+				{
+					provider: fallback.provider,
+					model: fallback.model,
+					apiKey: fallback.apiKey,
+					reasoning: fallback.reasoning
+				},
+				connectionOverride ?? fallback.connection,
+				requestFetcher,
+				requestSignal,
+				fallback.catalogFetcher ?? fallbackFetcher,
+				notifyValidated
+			);
+		assertRequestActive(requestSignal);
+		notifyValidated();
+		return callProvider(
+			provider,
+			selectedModel,
+			selectedApiKey,
+			'capture',
+			prompt,
+			undefined,
+			requestFetcher,
+			reasoning,
+			reasoningActive,
+			requestSignal
+		);
+	};
+	const modelResult = fallback.execute
+		? await fallback.execute((resolved) =>
+				runFallbackCapture(resolved.connection, resolved.fetcher)
+			)
+		: await runFallbackCapture();
 	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
 	if (!parsed.success) throw invalidProviderResult();
 	const { assumptions: modelAssumptions, ...draft } = parsed.data;
@@ -3511,23 +3536,37 @@ export async function getSupportedModels(
 	return transformModelCatalog(body);
 }
 
-export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
+function isSvelteKitServerFetch(fetcher: Fetcher): boolean {
+	if (fetcher.name === 'server_fetch') return true;
+	if (fetcher.name !== '') return false;
+	const source = Function.prototype.toString.call(fetcher);
+	return source.includes('server_fetch(input, init)') && source.includes('.catch(noop)');
+}
+
+export function getPublicModelCatalog(
+	fetcher: Fetcher = fetch,
+	requestSignal?: AbortSignal
+): Promise<SupportedModelResponse> {
+	assertRequestActive(requestSignal);
 	const cache = publicCatalogCache;
-	const baseFetcher = underlyingFetchers.get(fetcher) ?? fetcher;
+	const unwrapped = underlyingFetchers.get(fetcher) ?? fetcher;
+	const baseFetcher = isSvelteKitServerFetch(unwrapped) ? globalThis.fetch : unwrapped;
 	const cached = cache.get(baseFetcher);
 	const now = Date.now();
-	if (cached && now < cached.expiresAt) return cached.pending;
+	if (cached && now < cached.expiresAt) {
+		return raceWithRequestSignal(cached.pending, requestSignal);
+	}
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
 	const pending = getSupportedModels(baseFetcher).catch((error) => {
-		if (cache.get(baseFetcher)?.pending === pending) {
+		if (publicCatalogCache === cache && cache.get(baseFetcher)?.pending === pending) {
 			cache.delete(baseFetcher);
 		}
 		throw error;
 	});
 	pending.catch(() => undefined);
 	cache.set(baseFetcher, { pending, expiresAt });
-	return pending;
+	return raceWithRequestSignal(pending, requestSignal);
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */

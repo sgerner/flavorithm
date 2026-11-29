@@ -203,3 +203,109 @@ test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog 
 	assert.equal(response3.headers.get('cache-control'), 'private, max-age=3600');
 	assert.equal(catalogAttempt, 2);
 });
+
+test('GET /api/models rejects unowned ChatGPT accountId before starting publicCatalog and isolates per-request signal aborts', async (t) => {
+	ai.resetPublicModelCatalogCache();
+	const owner = await db.registerUser(
+		'Catalog Owner',
+		'catalog-owner@example.com',
+		'correct horse battery'
+	);
+	const other = await db.registerUser(
+		'Catalog Other',
+		'catalog-other@example.com',
+		'correct horse battery'
+	);
+	const otherGrant = storage.saveChatGPTAccount({
+		userId: other.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_catalog_other',
+		subject: 'subject-other',
+		email: 'catalog-other@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'other-plan-token',
+			refreshToken: 'other-refresh-token',
+			idToken: 'other-id-token'
+		},
+		expiresAt: Date.now() + 3600_000,
+		earliestRefreshAt: 0
+	});
+
+	let catalogCalls = 0;
+	let catalogSignalAborted = false;
+	const catalogGate = deferred<Response>();
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
+		catalogCalls += 1;
+		init?.signal?.addEventListener('abort', () => {
+			catalogSignalAborted = true;
+		});
+		return catalogGate.promise;
+	});
+
+	const unownedResponse = await modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(otherGrant.id)}`
+		),
+		fetch: makeUnnamedEventFetch(async () => {
+			throw new Error('OpenAI models must not be queried for unowned accountId');
+		}),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(otherGrant.id)}`
+		)
+	} as never);
+	assert.equal(unownedResponse.status, 404);
+	assert.deepEqual(await unownedResponse.json(), {
+		error: 'ChatGPT account was not found.',
+		code: 'chatgpt_account_not_found'
+	});
+	assert.equal(catalogCalls, 0);
+
+	// Aborting one GET /api/models request returns 499 request_cancelled without aborting the shared catalog fetch for a concurrent caller.
+	const abortController = new AbortController();
+	const abortedCall = modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: makeUnnamedEventFetch(globalThis.fetch),
+		request: new Request('https://flavorithm.example/api/models', {
+			signal: abortController.signal
+		})
+	} as never);
+	const survivingCall = modelsRoute.GET({
+		locals: { user: other.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: makeUnnamedEventFetch(globalThis.fetch),
+		request: new Request('https://flavorithm.example/api/models')
+	} as never);
+
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(catalogCalls, 1);
+
+	abortController.abort();
+	const abortedResponse = await abortedCall;
+	assert.equal(abortedResponse.status, 499);
+	assert.deepEqual(await abortedResponse.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+	assert.equal(catalogSignalAborted, false);
+
+	catalogGate.resolve(
+		Response.json({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-4o-mini': {
+						name: 'GPT-4o mini',
+						modalities: { input: ['text'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+	const survivingResponse = await survivingCall;
+	assert.equal(survivingResponse.status, 200);
+	assert.equal(catalogCalls, 1);
+});

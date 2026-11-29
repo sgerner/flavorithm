@@ -71,7 +71,9 @@ const server = externalUrl
 				// Keep this smoke entirely offline; device endpoints are exercised with signed mocks.
 				FLAVORITHM_CHATGPT_AUTH_FLOW: 'local',
 				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: ''
+				BRAVE_SEARCH_API_KEY: '',
+				WHISPER_TRANSCRIPTION_URL: '',
+				WHISPER_API_KEY: ''
 			},
 			stdio: ['ignore', 'pipe', 'pipe']
 		});
@@ -190,7 +192,9 @@ try {
 				FLAVORITHM_AUTH_MODE: 'proxy',
 				FLAVORITHM_PROXY_SHARED_SECRET: '',
 				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: ''
+				BRAVE_SEARCH_API_KEY: '',
+				WHISPER_TRANSCRIPTION_URL: '',
+				WHISPER_API_KEY: ''
 			},
 			stdio: ['ignore', 'pipe', 'pipe']
 		});
@@ -232,11 +236,21 @@ try {
 			const realFetch = globalThis.fetch;
 			let catalogFetches = 0;
 			let providerFetches = 0;
+			let whisperProbes = 0;
+			let releaseWhisperProbe;
+			const whisperProbeGate = new Promise((resolve) => {
+				releaseWhisperProbe = resolve;
+			});
 
 			globalThis.fetch = async (input, init) => {
 				const url = input instanceof Request ? input.url : String(input);
 				if (url.startsWith('http://127.0.0.1:')) {
 					return realFetch(input, init);
+				}
+				if (url === 'http://whisper.smoke.local:8080/health') {
+					whisperProbes += 1;
+					await whisperProbeGate;
+					return new Response('ok', { status: 200 });
 				}
 				if (url === 'https://models.dev/api.json') {
 					catalogFetches += 1;
@@ -375,6 +389,20 @@ try {
 				});
 				assert.equal(reg.status, 201);
 
+				// Unowned ChatGPT accountId fails fast with 404 before starting any models.dev fetch (#100/#127).
+				const unownedModels = await call('/api/models?connection=chatgpt&accountId=not-owned');
+				assert.equal(unownedModels.status, 404);
+				assert.equal(catalogFetches, 0);
+
+				const unownedImport = await call('/api/recipe-import', {
+					url: 'https://93.184.216.34/smoke-chili',
+					provider: 'chatgpt',
+					model: 'gpt-smoke',
+					connectionId: 'not-owned'
+				});
+				assert.equal(unownedImport.status, 404);
+				assert.equal(catalogFetches, 0);
+
 				const models1 = await call('/api/models');
 				assert.equal(models1.status, 200);
 				assert.equal(models1.headers.get('cache-control'), 'private, max-age=3600');
@@ -406,6 +434,23 @@ try {
 				assert.equal((await importRes.json()).recipe.title, 'Smoke Chili');
 				assert.equal(catalogFetches, 1);
 				assert.equal(providerFetches, 2);
+
+				// Concurrent GET /api/voice probes coalesce across SvelteKit's unnamed event.fetch closures (#179).
+				process.env.WHISPER_TRANSCRIPTION_URL =
+					'http://whisper.smoke.local:8080/v1/audio/transcriptions';
+				const voice1Promise = call('/api/voice');
+				const voice2Promise = call('/api/voice');
+				for (let i = 0; i < 50 && whisperProbes === 0; i++) {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assert.equal(whisperProbes, 1);
+				releaseWhisperProbe();
+				const [voice1, voice2] = await Promise.all([voice1Promise, voice2Promise]);
+				assert.equal(voice1.status, 200);
+				assert.equal(voice2.status, 200);
+				assert.equal((await voice1.json()).localAvailable, true);
+				assert.equal((await voice2.json()).localAvailable, true);
+				assert.equal(whisperProbes, 1);
 			} finally {
 				await new Promise((resolve) => srv.close(resolve));
 			}
@@ -417,7 +462,9 @@ try {
 				env: {
 					...process.env,
 					RESEND_API_KEY: '',
-					BRAVE_SEARCH_API_KEY: ''
+					BRAVE_SEARCH_API_KEY: '',
+					WHISPER_TRANSCRIPTION_URL: '',
+					WHISPER_API_KEY: ''
 				},
 				stdio: ['ignore', 'pipe', 'pipe']
 			}

@@ -4469,12 +4469,11 @@
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-			const connected = !useHost && hasPersonalAIReady();
-			return request(
-				'/api/recipe-import',
-				{
+			const buildImportPayload = (hostMode: boolean) => {
+				const connected = !hostMode && hasPersonalAIReady();
+				return {
 					url: standaloneUrl,
-					...(useHost && chatGPT.host
+					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
 								provider: 'chatgpt',
@@ -4492,10 +4491,39 @@
 									reasoning: kitchen.preferences.reasoning
 								}
 							: { usePersonalAI: true })
-				},
-				'POST',
-				signal
-			);
+				};
+			};
+			try {
+				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+			} catch (err) {
+				const status = (err as { status?: number })?.status;
+				const code = (err as { code?: string })?.code;
+				if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
+					await refreshConnections().catch(() => {});
+					if (!chatGPT.host) {
+						if (hasPersonalAIReady()) {
+							return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+						}
+						if (modal === 'import') {
+							resumeDialog = 'import';
+							recordAIContinuation({ kind: 'import' });
+						}
+						void openSettings(true);
+						notify(
+							(err as Error)?.message ||
+								'Host AI is not enabled. Connect a personal model in Settings.'
+						);
+						return null;
+					}
+				} else if (
+					code === 'chatgpt_reauth_required' ||
+					code === 'provider_auth' ||
+					code === 'host_ai_unavailable'
+				) {
+					await refreshConnections().catch(() => {});
+				}
+				throw err;
+			}
 		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });
