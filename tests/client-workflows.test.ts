@@ -215,6 +215,25 @@ test('openSettings dispatches refreshAuth, refreshConnections, and loadModelCata
 		accountModels.map((m) => m.id),
 		['gpt-5']
 	);
+
+	let expiredNotified = 0;
+	let activeUserId: string | null = 'user-1';
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => activeUserId,
+		refreshAuth: async () => {
+			activeUserId = null;
+			return { stateLoaded: false };
+		},
+		loadConnectionsAndCatalog: async () => {},
+		onSessionExpired: () => {
+			expiredNotified++;
+		},
+		onError: (err) => {
+			throw err;
+		}
+	});
+	assert.equal(expiredNotified, 1);
 });
 
 test('refreshAISettings and changeConnection fetch entitled ChatGPT models when refreshConnections changes chatgptAccountId or enables an unqueried account', async () => {

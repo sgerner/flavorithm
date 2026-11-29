@@ -14,11 +14,21 @@ import {
 	SCAN_PHOTO_MIME_TYPES,
 	applyGenerateGuestFilters,
 	captureGenerateGuestFilters,
+	createGenerateDraftFilters,
 	hasAIConnection,
+	isHostAIFallbackError,
+	isSessionExpiredError,
 	isSupportedScanPhotoType,
+	mergeGeneratePreferences,
+	resolveButlerOwner,
+	resolveContinuationDialogExit,
+	resolveDismissedScanModal,
+	resolveIdentityDraftDisposition,
 	resolvePostSetupAction,
+	resolveRestoredGenerateFilters,
 	shouldOpenPantryOnScanError,
 	transitionButlerOwner,
+	type GenerateDraftFilters,
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -250,12 +260,152 @@ test('guest dietary filter overrides in Generate recipes preserve customized fie
 		diet: 'none',
 		allergies: 'shellfish, peanuts'
 	};
-	applyGenerateGuestFilters(savedAccountPreferences, captured);
-	assert.deepEqual(savedAccountPreferences, {
+	const restoredDraft = resolveRestoredGenerateFilters(savedAccountPreferences, {
+		kind: 'generate',
+		prompt: 'Quick stir-fry',
+		guestFilters: captured
+	});
+	assert.deepEqual(restoredDraft, {
 		maxTime: 30,
 		diet: 'Vegan',
 		allergies: 'shellfish, peanuts'
 	});
+	// Saved account preferences remain completely unmutated
+	assert.deepEqual(savedAccountPreferences, {
+		maxTime: 60,
+		diet: 'none',
+		allergies: 'shellfish, peanuts'
+	});
+
+	const mergedPayloadPrefs = mergeGeneratePreferences(savedAccountPreferences, restoredDraft);
+	assert.deepEqual(mergedPayloadPrefs, {
+		maxTime: 30,
+		diet: 'Vegan',
+		allergies: 'shellfish, peanuts'
+	});
+	assert.deepEqual(savedAccountPreferences, {
+		maxTime: 60,
+		diet: 'none',
+		allergies: 'shellfish, peanuts'
+	});
+
+	const copy = { ...savedAccountPreferences };
+	applyGenerateGuestFilters(copy, captured);
+	assert.deepEqual(copy, {
+		maxTime: 30,
+		diet: 'Vegan',
+		allergies: 'shellfish, peanuts'
+	});
+	assert.deepEqual(
+		createGenerateDraftFilters({ maxTime: 45, diet: 'vegan', allergies: 'sesame' }),
+		{ maxTime: 45, diet: 'Vegan', allergies: 'sesame' }
+	);
+});
+
+test('explicit continuation dialog exit and identity disposition state machine rules', () => {
+	const scanContinuation: PendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
+
+	// Settings Done confirms and resumes when AI is ready, or dismisses when unready
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'confirm',
+			continuation: scanContinuation,
+			aiReady: true
+		}),
+		{ action: 'resume' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'confirm',
+			continuation: scanContinuation,
+			aiReady: false
+		}),
+		{ action: 'dismiss' }
+	);
+
+	// Settings or Auth Escape/Close NEVER resumes even when AI is ready
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'dismiss',
+			continuation: scanContinuation,
+			aiReady: true
+		}),
+		{ action: 'dismiss' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'auth',
+			intent: 'dismiss',
+			continuation: scanContinuation,
+			aiReady: true
+		}),
+		{ action: 'dismiss' }
+	);
+
+	// Closing recover returns to Sign in while keeping continuation intact
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'recover',
+			intent: 'dismiss',
+			continuation: scanContinuation,
+			aiReady: false
+		}),
+		{ action: 'return-to-login' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'recover',
+			intent: 'dismiss',
+			continuation: null,
+			aiReady: false
+		}),
+		{ action: 'return-to-login' }
+	);
+
+	// Dismissing scan keeps photo staged in Add ingredients whenever a file is staged
+	assert.equal(resolveDismissedScanModal(true, false), 'pantry');
+	assert.equal(resolveDismissedScanModal(true, true), 'pantry');
+	assert.equal(resolveDismissedScanModal(false, true), 'pantry');
+	assert.equal(resolveDismissedScanModal(false, false), '');
+
+	// Identity disposition retains drafts for passively expired local user and wipes for another user
+	assert.deepEqual(
+		resolveIdentityDraftDisposition({
+			previousUser: userA,
+			nextUser: null,
+			retainedDraftOwnerId: null,
+			managedAuth: false
+		}),
+		{ action: 'retain-for-expired-user', retainedDraftOwnerId: 'user-a' }
+	);
+	assert.deepEqual(
+		resolveIdentityDraftDisposition({
+			previousUser: null,
+			nextUser: userA,
+			retainedDraftOwnerId: 'user-a',
+			managedAuth: false
+		}),
+		{ action: 'restore-retained-owner', retainedDraftOwnerId: null }
+	);
+	assert.deepEqual(
+		resolveIdentityDraftDisposition({
+			previousUser: null,
+			nextUser: userB,
+			retainedDraftOwnerId: 'user-a',
+			managedAuth: false
+		}),
+		{ action: 'wipe-all', retainedDraftOwnerId: null }
+	);
+
+	// Error classifiers
+	assert.equal(isHostAIFallbackError({ status: 400 }), true);
+	assert.equal(isHostAIFallbackError({ status: 503 }), true);
+	assert.equal(isHostAIFallbackError({ status: 502, code: 'host_ai_unavailable' }), true);
+	assert.equal(isHostAIFallbackError({ status: 502, code: 'provider_error' }), false);
+	assert.equal(isSessionExpiredError({ status: 401, code: 'session_expired' }), true);
 });
 
 test('transitionButlerOwner preserves only pending prompt from guest to signed-in owner and clears transcripts', () => {
@@ -346,6 +496,59 @@ test('transitionButlerOwner wipes messages, draft, failedPrompt, and recipeDraft
 		failedPrompt: '',
 		applying: ''
 	});
+
+	// Passive expiry for user-a retains only pending prompt for user-a and wipes for user-b or explicit sign-out
+	assert.equal(resolveButlerOwner(userA, null), 'user-a:house-a');
+	assert.equal(resolveButlerOwner(null, 'user-a'), 'guest:user-a');
+	assert.equal(resolveButlerOwner(null, null), 'guest:');
+
+	const passivelyExpired = transitionButlerOwner('user-a:house-a', 'guest:user-a', populated);
+	assert.deepEqual(passivelyExpired, {
+		messages: [],
+		recipeDrafts: [],
+		draft: 'Unfinished private prompt',
+		error: '',
+		failedPrompt: '',
+		applying: ''
+	});
+
+	const restoredSameUser = transitionButlerOwner(
+		'guest:user-a',
+		'user-a:house-a',
+		passivelyExpired
+	);
+	assert.deepEqual(restoredSameUser, {
+		messages: [],
+		recipeDrafts: [],
+		draft: 'Unfinished private prompt',
+		error: '',
+		failedPrompt: '',
+		applying: ''
+	});
+
+	const wipedForDifferentUser = transitionButlerOwner(
+		'guest:user-a',
+		'user-b:house-b',
+		passivelyExpired
+	);
+	assert.deepEqual(wipedForDifferentUser, {
+		messages: [],
+		recipeDrafts: [],
+		draft: '',
+		error: '',
+		failedPrompt: '',
+		applying: ''
+	});
+
+	const wipedOnExplicitLogout = transitionButlerOwner('guest:user-a', 'guest:', passivelyExpired);
+	assert.deepEqual(wipedOnExplicitLogout, {
+		messages: [],
+		recipeDrafts: [],
+		draft: '',
+		error: '',
+		failedPrompt: '',
+		applying: ''
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -379,6 +582,29 @@ function injectContinuationHook(svelteSource: string): string {
 		set mobileNav(value: boolean) { mobileNav = value; },
 		get prompt() { return prompt; },
 		set prompt(value: string) { prompt = value; },
+		get generateFilters() { return generateFilters; },
+		set generateFilters(value: GenerateDraftFilters) { generateFilters = value; },
+		get butlerDraft() { return butlerDraft; },
+		set butlerDraft(value: string) { butlerDraft = value; },
+		get butlerOwner() { return butlerOwner; },
+		get retainedDraftOwnerId() { return retainedDraftOwnerId; },
+		set retainedDraftOwnerId(value: string | null) { retainedDraftOwnerId = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
+		get busy() { return busy; },
+		get pendingSync() { return pendingSync; },
+		get authMode() { return authMode; },
+		set authMode(value: string) { authMode = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get capabilities() { return capabilities; },
+		set capabilities(value: any) { capabilities = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
@@ -415,9 +641,14 @@ function injectContinuationHook(svelteSource: string): string {
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
 		get toastMessage() { return toast; },
 		isAIReady,
+		openGenerate,
+		openSettings,
+		finishSettings,
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
+		authenticate,
+		reconnectKitchen,
 		generate,
 		askButler,
 		captureImport,
@@ -456,6 +687,34 @@ type PageContinuationApi = {
 	modal: string;
 	mobileNav: boolean;
 	prompt: string;
+	generateFilters: GenerateDraftFilters;
+	butlerDraft: string;
+	readonly butlerOwner: string;
+	retainedDraftOwnerId: string | null;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: Array<{
+			id: string;
+			label: string;
+			email?: string;
+			subject?: string;
+			planEnabled: boolean;
+			connected: boolean;
+			updatedAt?: number;
+		}>;
+	};
+	error: string;
+	readonly busy: boolean;
+	readonly pendingSync: boolean;
+	authMode: string;
+	name: string;
+	email: string;
+	password: string;
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	apiKey: string;
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
@@ -487,9 +746,14 @@ type PageContinuationApi = {
 	authMetadataLoaded: boolean;
 	readonly toastMessage: string;
 	isAIReady: () => boolean;
-	restoreAIContinuation: () => void;
+	openGenerate: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	finishSettings: () => void;
+	restoreAIContinuation: () => Promise<void>;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	reconnectKitchen: () => Promise<void>;
 	generate: () => Promise<void>;
 	askButler: (
 		message: string,
@@ -760,7 +1024,7 @@ test('+page.svelte file input binds accept to SCAN_PHOTO_ACCEPT', () => {
 	assert.match(rawPageSource, /type="file"\s+accept=\{SCAN_PHOTO_ACCEPT\}/);
 });
 
-test('restoreAIContinuation and closeDialog resume all five workflows when AI is ready', async () => {
+test('finishSettings resumes all five workflows on Done when AI is ready while Escape/Close sends zero /api/ai requests and preserves staged photos', async () => {
 	let aiCalls = 0;
 	const harness = createReactivePage({
 		fetchImpl: async (input) => {
@@ -799,7 +1063,32 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		api.apiKey = 'sk-ready-key';
 		assert.equal(api.isAIReady(), true);
 
-		// 1. import continuation
+		// Pressing Escape or clicking Close in Settings with a valid API key sends ZERO /api/ai requests
+		// and keeps staged photo in Add ingredients (modal === 'pantry').
+		const stagedMarketPhoto = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
+			type: 'image/jpeg'
+		});
+		api.stagedScanFile = stagedMarketPhoto;
+		api.pantryInput = '';
+		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
+		api.modal = 'settings';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(aiCalls, 0);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, stagedMarketPhoto);
+		assert.equal(api.pendingAIContinuation, null);
+
+		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: true };
+		api.modal = 'settings';
+		api.closeDialog();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(aiCalls, 0);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, stagedMarketPhoto);
+		assert.equal(api.pendingAIContinuation, null);
+
+		// 1. import continuation resumes on Settings Done
 		api.importSession = {
 			...api.importSession,
 			url: 'https://example.test/pasta',
@@ -807,25 +1096,25 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		};
 		api.pendingAIContinuation = { kind: 'import' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'import');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://example.test/pasta');
 
-		// 2. generate continuation
+		// 2. generate continuation resumes on Settings Done
 		api.prompt = '';
 		api.pendingAIContinuation = { kind: 'generate', prompt: 'Smoky lentil tacos' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.prompt, 'Smoky lentil tacos');
 		assert.equal(api.pendingAIContinuation, null);
 
-		// 3. butler continuation
+		// 3. butler continuation resumes on Settings Done
 		api.butlerOpen = false;
 		api.pendingAIContinuation = { kind: 'butler', prompt: 'Plan three quick dinners.' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		await Promise.resolve();
 		assert.equal(api.modal, '');
 		assert.equal(api.butlerOpen, true);
@@ -833,15 +1122,12 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.pendingAIContinuation, null);
 		api.butlerOpen = false;
 
-		// 4. scan continuation auto-runs vision recognition and populates pantryInput
-		const photo = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
-			type: 'image/jpeg'
-		});
-		api.stagedScanFile = photo;
+		// 4. scan continuation auto-runs vision recognition on Settings Done and populates pantryInput
+		api.stagedScanFile = stagedMarketPhoto;
 		api.pantryInput = '';
 		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(aiCalls, 1);
 		assert.equal(api.modal, 'pantry');
@@ -849,13 +1135,13 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.pendingAIContinuation, null);
 		assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
 
-		// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab
+		// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab on Settings Done
 		api.selected = null;
 		api.selectedMealServings = undefined;
 		api.selectedDetailTab = 'recipe';
 		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'herb-pasta', servings: 6 };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, '');
 		assert.equal((api.selected as Recipe | null)?.id, 'herb-pasta');
 		assert.equal(api.selectedMealServings, 6);
@@ -865,7 +1151,7 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		// Missing recipe ID falls back safely
 		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'deleted-recipe', servings: 3 };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, '');
 		assert.equal(api.selected, null);
 		assert.equal(api.selectedMealServings, undefined);
@@ -913,7 +1199,7 @@ test('closeDialog guards pending continuations when Settings or Auth closes with
 		assert.deepEqual(reopenedPrompts, []);
 		assert.equal(api.pendingAIContinuation, null);
 
-		// scan initiated outside pantry modal: clears stagedScanFile and closes to ''
+		// scan initiated outside pantry modal: keeps stagedScanFile in Add ingredients on Escape/Close
 		const inlinePhoto = new File([new Uint8Array([9, 8, 7])], 'counter.png', { type: 'image/png' });
 		api.page = 'pantry';
 		api.modal = '';
@@ -921,9 +1207,10 @@ test('closeDialog guards pending continuations when Settings or Auth closes with
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.stagedScanFile, inlinePhoto);
 		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, inlinePhoto);
 		assert.equal(api.pendingAIContinuation, null);
+		api.stagedScanFile = null;
 
 		// scan initiated from inside Add ingredients modal: returns to pantry modal with staged file intact
 		const dialogPhoto = new File([new Uint8Array([4, 5, 6])], 'fridge.webp', {
@@ -1266,12 +1553,691 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.user?.householdId, 'house-shared');
 		assertClearedSessionState(api, imageInputStub);
 
-		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
+		// 6. refreshAuth() passive session expiry (signed-in -> null): clears synced household state & credentials
+		//    while retaining active drafts & continuations for the expiring user, then wipes them for another user
+		api.user = { ...userA };
 		seedSensitiveSessionState(api, imageInputStub);
+		api.butlerDraft = 'Plan dinners around my shallots.';
 		currentAuthUser = null;
 		await api.refreshAuth();
 		assert.equal(api.user, null);
+		assert.equal(api.retainedDraftOwnerId, 'user-a');
+		assert.equal(api.butlerOwner, 'guest:user-a');
+		assert.equal(api.apiKey, '');
+		assert.equal(api.selected, null);
+		assert.equal(api.editingRecipe, null);
+		// Drafts and continuations stay retained in memory for user-a
+		assert.equal(api.pantryInput, '3 shallots');
+		assert.equal(api.importSession.url, 'https://private.example/recipe');
+		assert.equal(api.stagedScanFile?.name, 'private-receipt.jpg');
+		assert.equal(api.butlerDraft, 'Plan dinners around my shallots.');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: 'Secret family recipe'
+		});
+
+		// Signing in as a DIFFERENT user (userB) immediately wipes retained user-a drafts and continuations
+		currentAuthUser = { ...userB };
+		await api.refreshAuth();
+		assert.equal((api.user as User | null)?.id, 'user-b');
+		assert.equal(api.retainedDraftOwnerId, null);
+		assert.equal(api.butlerOwner, 'user-b:house-b');
+		assert.equal(api.butlerDraft, '');
 		assertClearedSessionState(api, imageInputStub);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('signing into an AI-ready account with a staged pantry photo runs scanPantryPhoto after busy resets and appends recognized items', async () => {
+	let aiCalls = 0;
+	let busyDuringVision: boolean | null = null;
+	const serverState = dataMod.createNewUserState();
+	serverState.preferences.provider = 'chatgpt';
+	serverState.preferences.model = 'gpt-5';
+	serverState.preferences.chatgptAccountId = 'acct-ada';
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						capabilities: { emailDelivery: true, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"v1"' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'popup',
+						host: { model: 'gpt-5' },
+						accounts: [
+							{
+								id: 'acct-ada',
+								label: 'Ada ChatGPT',
+								connected: true,
+								planEnabled: true
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				aiCalls++;
+				busyDuringVision = harness.api.busy;
+				return new Response(
+					JSON.stringify({
+						ingredients: [
+							{ name: 'Baby spinach', quantity: 200, unit: 'g', category: 'Produce' },
+							{ name: 'Feta cheese', quantity: 1, unit: 'pack', category: 'Dairy' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, providers: [], accounts: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = null;
+		api.pantryInput = '2 lemons';
+		const photo = new File([new Uint8Array([1, 2, 3])], 'produce-bag.jpg', {
+			type: 'image/jpeg'
+		});
+
+		await api.scanPantryPhoto(photo);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.stagedScanFile, photo);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal(busyDuringVision, false, 'busy must reset to false before scanPantryPhoto runs');
+		assert.equal(aiCalls, 1);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.pendingAIContinuation, null);
+		assert.match(
+			api.pantryInput,
+			/^2 lemons\n200 g Baby spinach \[Produce\]\n1 pack Feta cheese \[Dairy\]$/
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('passive and reconnect session expiry preserve import, pantry, scan, and Basil drafts for the same user and wipe them for others', async () => {
+	let serverUser: User | null = { ...userA };
+	const serverStateA = dataMod.createNewUserState();
+	serverStateA.pantry = [
+		{ id: 'p-1', name: 'Chickpeas', quantity: 2, unit: 'can', category: 'Pantry' }
+	];
+	const serverStateB = dataMod.createNewUserState();
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						user: serverUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: true, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						user: serverUser,
+						authMode: 'local',
+						capabilities: { emailDelivery: true, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+				const state = serverUser?.id === 'user-a' ? serverStateA : serverStateB;
+				return new Response(JSON.stringify({ state }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"v1"' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					host: serverUser ? { model: 'gpt-5' } : null,
+					configured: true,
+					mode: 'popup'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		await api.refreshAuth();
+		assert.equal(api.user?.id, 'user-a');
+		assert.equal(api.kitchen.pantry[0]?.name, 'Chickpeas');
+
+		const scanPhoto = new File([new Uint8Array([4, 5, 6])], 'pantry-shelf.webp', {
+			type: 'image/webp'
+		});
+		api.importSession = {
+			...api.importSession,
+			url: 'https://recipes.example.test/shakshuka',
+			text: '6 eggs, crushed tomatoes'
+		};
+		api.pantryInput = '1 bunch cilantro';
+		api.stagedScanFile = scanPhoto;
+		api.butlerDraft = 'What can I make with chickpeas and cilantro?';
+		api.pendingAIContinuation = { kind: 'import' };
+
+		// 1. Reconnect expiry (userA -> null via reconnectKitchen) clears synced kitchen state
+		//    while preserving all four drafts and continuation for userA.
+		serverUser = null;
+		await api.reconnectKitchen();
+		assert.equal(api.user, null);
+		assert.equal(api.retainedDraftOwnerId, 'user-a');
+		assert.equal(api.butlerOwner, 'guest:user-a');
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.name === 'Chickpeas' && !item.sample),
+			false
+		);
+		assert.equal(api.importSession.url, 'https://recipes.example.test/shakshuka');
+		assert.equal(api.importSession.text, '6 eggs, crushed tomatoes');
+		assert.equal(api.pantryInput, '1 bunch cilantro');
+		assert.equal(api.stagedScanFile, scanPhoto);
+		assert.equal(api.butlerDraft, 'What can I make with chickpeas and cilantro?');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+
+		// 2. Same user (userA) authenticates: all drafts and continuation survive and resume!
+		serverUser = { ...userA };
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal((api.user as User | null)?.id, 'user-a');
+		assert.equal(api.retainedDraftOwnerId, null);
+		assert.equal(api.butlerOwner, 'user-a:house-a');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://recipes.example.test/shakshuka');
+		assert.equal(api.importSession.text, '6 eggs, crushed tomatoes');
+		assert.equal(api.pantryInput, '1 bunch cilantro');
+		assert.equal(api.stagedScanFile, scanPhoto);
+		assert.equal(api.butlerDraft, 'What can I make with chickpeas and cilantro?');
+
+		// 3. Passive expiry again, followed by sign-in as a DIFFERENT user (userB) via authenticate():
+		//    retained drafts and continuations are wiped immediately.
+		api.pendingAIContinuation = { kind: 'import' };
+		serverUser = null;
+		await api.refreshAuth();
+		assert.equal(api.retainedDraftOwnerId, 'user-a');
+
+		serverUser = { ...userB };
+		api.authMode = 'login';
+		api.email = userB.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal((api.user as User | null)?.id, 'user-b');
+		assert.equal(api.retainedDraftOwnerId, null);
+		assert.equal(api.importSession.url, '');
+		assert.equal(api.importSession.text, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.butlerDraft, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.modal, '');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('signing in from Generate recipes keeps ephemeral guest filters for that request without mutating saved preferences or staging writes on cancel', async () => {
+	let putStateCalls = 0;
+	let sentGeneratePayload = null as Record<string, any> | null;
+	const savedState = dataMod.createNewUserState();
+	savedState.preferences.maxTime = 60;
+	savedState.preferences.diet = 'none';
+	savedState.preferences.allergies = 'shellfish, peanuts';
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						capabilities: { emailDelivery: true, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				if (init?.method === 'PUT') {
+					putStateCalls++;
+				}
+				return new Response(JSON.stringify({ state: savedState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"saved-v1"' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'popup',
+						host: { model: 'gpt-5' },
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				sentGeneratePayload = JSON.parse(String(init?.body ?? '{}'));
+				return new Response(
+					JSON.stringify({ recipes: [makeRecipe('vegan-bowl', 'Sesame Tofu Bowl')] }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, providers: [], accounts: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = null;
+		api.openGenerate();
+		api.prompt = 'Quick crispy tofu bowl';
+		api.generateFilters.maxTime = 30;
+		api.generateFilters.diet = 'Vegan';
+		// Leave allergies at guest default ('') so saved account allergies are inherited into draft
+
+		await api.generate();
+		assert.equal(api.modal, 'auth');
+		// Guest preferences were never mutated
+		assert.equal(api.kitchen.preferences.maxTime, defaultPreferences.maxTime);
+		assert.equal(api.kitchen.preferences.diet, defaultPreferences.diet);
+
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, 'Quick crispy tofu bowl');
+		// Ephemeral draft filters merge guest overrides with saved allergies
+		assert.deepEqual(api.generateFilters, {
+			maxTime: 30,
+			diet: 'Vegan',
+			allergies: 'shellfish, peanuts'
+		});
+		// Saved account preferences remain completely untouched and zero writes are staged
+		assert.equal(api.kitchen.preferences.maxTime, 60);
+		assert.equal(api.kitchen.preferences.diet, 'none');
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish, peanuts');
+		assert.equal(api.pendingSync, false);
+		assert.equal(putStateCalls, 0);
+
+		// Submitting Generate recipes sends ephemeral draft filters in request payload without mutating saved preferences
+		await api.generate();
+		assert.equal(sentGeneratePayload?.preferences?.maxTime, 30);
+		assert.equal(sentGeneratePayload?.preferences?.diet, 'Vegan');
+		assert.equal(sentGeneratePayload?.preferences?.allergies, 'shellfish, peanuts');
+		assert.equal(api.kitchen.preferences.maxTime, 60);
+		assert.equal(api.kitchen.preferences.diet, 'none');
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish, peanuts');
+
+		// Signed-in user editing filters in Generate recipes and cancelling stages zero writes
+		api.openGenerate();
+		api.generateFilters.maxTime = 15;
+		api.generateFilters.diet = 'Pescatarian';
+		api.generateFilters.allergies = 'tree nuts';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.preferences.maxTime, 60);
+		assert.equal(api.kitchen.preferences.diet, 'none');
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish, peanuts');
+		assert.equal(api.pendingSync, false);
+		assert.equal(putStateCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('closing Forgot your password returns to Sign in and keeps pendingAIContinuation and stagedScanFile intact', async () => {
+	const harness = createReactivePage();
+	try {
+		const { api } = harness;
+		api.user = null;
+		api.capabilities = { emailDelivery: true, recipeSearch: false };
+		const stagedPhoto = new File([new Uint8Array([7, 8, 9])], 'herbs.png', { type: 'image/png' });
+
+		await api.scanPantryPhoto(stagedPhoto);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.stagedScanFile, stagedPhoto);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+
+		// Navigate from Sign in -> Forgot your password? -> Close button
+		api.authMode = 'login';
+		api.modal = 'recover';
+		api.closeDialog();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+		assert.equal(api.stagedScanFile, stagedPhoto);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+
+		// Navigate from Sign in -> Forgot your password? -> Escape key
+		api.modal = 'recover';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+		assert.equal(api.stagedScanFile, stagedPhoto);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Host AI 400 and 503 fallbacks record the active continuation, open Settings cleanly without alert errors, and resume on Done', async () => {
+	let hostFailureStatus: 400 | 503 | null = 503;
+	let hostAdvertisement: { model: string } | null = { model: 'gpt-5' };
+	const aiPayloads: Array<Record<string, any>> = [];
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'popup',
+						host: hostAdvertisement,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				aiPayloads.push(body);
+				if (!body.usePersonalAI && hostFailureStatus) {
+					return new Response(
+						JSON.stringify({
+							error:
+								hostFailureStatus === 503
+									? 'Shared host AI is temporarily unavailable.'
+									: 'The configured host AI model rejected this request.',
+							...(hostFailureStatus === 503 ? { code: 'host_ai_unavailable' } : {})
+						}),
+						{ status: hostFailureStatus, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'vision') {
+					return new Response(
+						JSON.stringify({
+							ingredients: [{ name: 'Shallots', quantity: 3, unit: 'whole', category: 'Produce' }]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response(
+					JSON.stringify({ recipes: [makeRecipe('fallback-chili', 'Smoky Bean Chili')] }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: harness.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.chatGPT = {
+			configured: true,
+			mode: 'popup',
+			host: { model: 'gpt-5' },
+			accounts: []
+		};
+
+		// 1. Non-terminal Host AI 503 fallback during Generate recipes (host remains advertised)
+		api.openGenerate();
+		api.prompt = 'Weeknight smoky bean chili';
+		api.generateFilters.maxTime = 30;
+		await api.generate();
+
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '', 'workflow error alert must be suppressed inside Settings');
+		assert.equal(api.toastMessage, 'Shared host AI is temporarily unavailable.');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: 'Weeknight smoky bean chili',
+			draftFilters: { maxTime: 30, diet: 'none', allergies: '' }
+		});
+		// Personal AI override was unlocked so Settings shows personal model setup and isAIReady is false until configured
+		assert.equal(api.isAIReady(), false);
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-fallback';
+		assert.equal(api.isAIReady(), true);
+
+		api.finishSettings();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, 'Weeknight smoky bean chili');
+		assert.equal(api.generateFilters.maxTime, 30);
+
+		await api.generate();
+		assert.equal(aiPayloads.at(-1)?.usePersonalAI, true);
+		assert.equal(api.kitchen.recipes[0]?.id, 'fallback-chili');
+
+		// 2. Host AI 400 fallback during pantry photo scan records scan continuation and resumes scan on Settings Done
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.kitchen.preferences.model = '';
+		api.apiKey = '';
+		hostFailureStatus = 400;
+		hostAdvertisement = null;
+		api.chatGPT = {
+			configured: true,
+			mode: 'popup',
+			host: { model: 'gpt-5' },
+			accounts: []
+		};
+
+		const scanFile = new File([new Uint8Array([3, 2, 1])], 'shallots.jpg', {
+			type: 'image/jpeg'
+		});
+		api.pantryInput = '';
+		await api.scanPantryPhoto(scanFile);
+
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.stagedScanFile, scanFile);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: false
+		});
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-vision';
+		api.finishSettings();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.pendingAIContinuation, null);
+		assert.match(api.pantryInput, /3 each Shallots \[Produce\]/);
+
+		// 3. Host AI 503 fallback during import, Ask Basil, and Refresh nutrition
+		hostFailureStatus = 503;
+		hostAdvertisement = { model: 'gpt-5' };
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.kitchen.preferences.model = '';
+		api.apiKey = '';
+		api.chatGPT = {
+			configured: true,
+			mode: 'popup',
+			host: { model: 'gpt-5' },
+			accounts: []
+		};
+		api.modal = 'import';
+		api.importSession = { ...api.importSession, text: '2 cups cooked rice' };
+		const importFallback = await api.captureImport(
+			{ prompt: '2 cups cooked rice' },
+			new AbortController().signal
+		);
+		assert.equal(importFallback, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-import';
+		api.finishSettings();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.text, '2 cups cooked rice');
+
+		// Ask Basil Host AI fallback closes Basil cleanly, suppresses Settings alert, and reopens on Done
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.kitchen.preferences.model = '';
+		api.apiKey = '';
+		api.chatGPT = {
+			configured: true,
+			mode: 'popup',
+			host: { model: 'gpt-5' },
+			accounts: []
+		};
+		api.modal = '';
+		api.butlerOpen = true;
+		const butlerFallback = await api.askButler('Suggest a quick side salad.', []);
+		assert.equal(butlerFallback, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.butlerOpen, false);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'butler',
+			prompt: 'Suggest a quick side salad.'
+		});
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-butler';
+		api.finishSettings();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, true);
+		assert.equal(harness.reopenedPrompts.at(-1), 'Suggest a quick side salad.');
+		api.butlerOpen = false;
+
+		// Refresh nutrition Host AI fallback records recipe/servings and restores RecipeDetail on Done
+		const targetRecipe = makeRecipe('lentil-soup', 'Lentil Soup');
+		api.kitchen.recipes = [targetRecipe];
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.kitchen.preferences.model = '';
+		api.apiKey = '';
+		api.chatGPT = {
+			configured: true,
+			mode: 'popup',
+			host: { model: 'gpt-5' },
+			accounts: []
+		};
+		api.selected = targetRecipe;
+		api.selectedMealServings = 5;
+		await api.refreshNutrition();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'nutrition',
+			recipeId: 'lentil-soup',
+			servings: 5
+		});
+		api.selected = null;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-nutrition';
+		api.finishSettings();
+		assert.equal(api.modal, '');
+		assert.equal((api.selected as Recipe | null)?.id, 'lentil-soup');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
 	} finally {
 		harness.dispose();
 	}

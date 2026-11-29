@@ -35,7 +35,8 @@
 		userName = '',
 		syncing = false,
 		pendingSync = false,
-		open = $bindable(false)
+		open = $bindable(false),
+		draft = $bindable('')
 	}: {
 		kitchen: AppState;
 		owner: string;
@@ -43,6 +44,7 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
+		draft?: string;
 		request: (
 			prompt: string,
 			history: Turn[],
@@ -70,7 +72,6 @@
 			window.removeEventListener('resize', update);
 		};
 	});
-	let draft = $state('');
 	let messages = $state<Message[]>([]);
 	let busy = $state(false);
 	let applying = $state('');
