@@ -33,15 +33,27 @@ export function normalizeEntityId(
 	return candidate;
 }
 
+const URL_VALIDATION_CACHE_LIMIT = 512;
+const publicHttpsUrlCache = new Map<string, boolean>();
+
 function isPublicHttpsUrl(value: string): boolean {
 	const trimmed = value.trim();
 	if (!trimmed) return true;
+	const cached = publicHttpsUrlCache.get(trimmed);
+	if (cached !== undefined) return cached;
+	let valid = false;
 	try {
 		const url = new URL(trimmed);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		valid = url.protocol === 'https:' && !url.username && !url.password;
 	} catch {
-		return false;
+		valid = false;
 	}
+	if (publicHttpsUrlCache.size >= URL_VALIDATION_CACHE_LIMIT) {
+		const oldestKey = publicHttpsUrlCache.keys().next().value;
+		if (oldestKey !== undefined) publicHttpsUrlCache.delete(oldestKey);
+	}
+	publicHttpsUrlCache.set(trimmed, valid);
+	return valid;
 }
 
 function isValidRecipeImage(value: string): boolean {
@@ -319,7 +331,7 @@ export const appStateSchema = z
 		};
 	});
 
-function isCanonicallyEqual(left: unknown, right: unknown): boolean {
+export function isCanonicallyEqual(left: unknown, right: unknown): boolean {
 	if (Object.is(left, right)) return true;
 	if (typeof left !== typeof right || left === null || right === null) return false;
 	if (Array.isArray(left) || Array.isArray(right)) {
