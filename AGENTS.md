@@ -3,8 +3,8 @@
 ## Environment and dependencies
 
 - Requires Node.js 24 or newer (`>=24.0.0`, matching `package.json` and CI).
-- Run `npm ci` for clean, reproducible installs matching CI, or `npm install` when adding or updating dependencies.
-- Outside `NODE_ENV=production`, the `prepare` script initializes Husky hooks automatically.
+- Run `npm ci` locally for clean, reproducible installs, or `npm install` when adding or updating dependencies; CI and Docker builds run `npm ci --ignore-scripts` to skip lifecycle scripts.
+- Local `npm ci` (outside `NODE_ENV=production`) runs the `prepare` script to initialize Husky hooks automatically.
 - `.husky/pre-commit` runs `npx lint-staged` to format staged files with Prettier only; it intentionally skips static and test checks to keep commits fast, so run the verification commands below before pushing.
 - Run `npm run format` to format the repository with Prettier, or `npm run format:check` to check formatting without modifying files.
 
@@ -17,13 +17,13 @@
 Run checks in this order so build artifacts exist and stay current before smoke tests execute:
 
 1. `npm run format:check` — check Prettier formatting without changing files.
-2. `npm run check` — sync SvelteKit types, run `svelte-check`, and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types.
+2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types.
 3. `npm test` — run unit and integration tests (including `tests/pr-freshness.test.ts`).
-4. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`).
+4. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`); fails on application Svelte warnings.
 5. `npm run test:smoke` — start `server.mjs` against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test production HTTP routes (requires `npm run build` first when starting locally because `server.mjs` imports `./build/handler.js`).
 6. `npm run test:sso` — start `server.mjs` (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test SSO and trusted-proxy authentication (requires `npm run build` first when starting locally).
 7. `docker build --tag flavorithm:ci .` — verify the production container image build (requires a running Docker daemon); CI also runs `npm run readiness` and runs `npm run test:smoke` and `npm run test:sso` against hardened `flavorithm:ci` containers via `FLAVORITHM_SMOKE_URL`.
-8. `npm audit --omit=dev --audit-level=high` — audit production dependencies for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; CI runs this after `npm ci --ignore-scripts`).
+8. `npm audit --omit=dev --audit-level=high` — audit production dependencies for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; both the CI and Security workflows run `npm ci --ignore-scripts`).
 
 ### Notes and edge cases
 
