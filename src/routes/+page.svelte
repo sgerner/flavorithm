@@ -848,15 +848,27 @@
 			!managedAuth &&
 			((previousUser !== null &&
 				nextUser === null &&
-				voiceController.hasRetainedForOwner(previousUser.id)) ||
+				voiceController.hasRetainedForSession(previousUser)) ||
 				(previousUser === null &&
 					nextUser !== null &&
-					voiceController.hasRetainedForOwner(nextUser.id)));
+					voiceController.hasRetainedForSession(nextUser)));
+		const sameAccountHouseholdSwitch = Boolean(
+			previousUser &&
+			nextUser &&
+			previousUser.id === nextUser.id &&
+			previousUser.householdId !== nextUser.householdId &&
+			!(modeChanged && managedAuth)
+		);
 		if (changedIdentity) {
 			cancelScan(true);
 			kitchenSync?.clearContext();
 			if (!preserveVoiceRecovery) {
-				voiceController.signOut();
+				if (sameAccountHouseholdSwitch) {
+					voiceController.clearSession(false);
+					voiceController.resetShoppingDraft();
+				} else {
+					voiceController.signOut();
+				}
 				pantryInput = '';
 				importSession = emptyImportSession();
 				shoppingText = '';
@@ -2137,19 +2149,19 @@
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
-					const voiceTransition = voiceController.syncUser(nextUser);
-					if (voiceTransition.switchedAccount) {
-						pantryInput = '';
-						importSession = emptyImportSession();
-						shoppingText = '';
-						resumeDialog = '';
-					}
 					password = '';
 					showStarter = false;
 					clearHouseholdViewState();
 					stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
+					const voiceTransition = voiceController.syncUser(nextUser);
+					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
+						pantryInput = '';
+						importSession = emptyImportSession();
+						shoppingText = '';
+						resumeDialog = '';
+					}
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
@@ -4006,6 +4018,12 @@
 				onMutated: () => {
 					joinedHousehold = true;
 					kitchenSync?.clearContext();
+					voiceController.clearSession(false);
+					voiceController.resetShoppingDraft();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					shoppingText = '';
+					resumeDialog = '';
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -4558,6 +4576,12 @@
 				onMutated: () => {
 					leftHousehold = true;
 					kitchenSync?.clearContext();
+					voiceController.clearSession(false);
+					voiceController.resetShoppingDraft();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					shoppingText = '';
+					resumeDialog = '';
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();

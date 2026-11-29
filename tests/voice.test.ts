@@ -2642,3 +2642,139 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 		harness.dispose();
 	}
 });
+
+test('binds voice sessions to userId:householdId identity so household switches isolate drafts/recordings while preserving user voice settings', async () => {
+	const house1User: User = {
+		id: 'user-hh',
+		householdId: 'house-1',
+		name: 'Chef One',
+		email: 'hh@example.test',
+		emailVerified: true
+	};
+	const house2User: User = {
+		...house1User,
+		householdId: 'house-2'
+	};
+	let serverUser: User | null = house1User;
+	let voiceProbeCalls = 0;
+	const harness = createVoicePageHarness(async (input, init) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth')) {
+			if (init?.method === 'POST') {
+				const body = JSON.parse(String(init.body || '{}'));
+				if (body.action === 'login') {
+					serverUser = house2User;
+					return Response.json({ user: serverUser });
+				}
+			}
+			return Response.json({
+				user: serverUser,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/voice')) {
+			voiceProbeCalls++;
+			return Response.json({ localAvailable: true });
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	});
+
+	try {
+		const { api, captures } = harness;
+		svelteClient.flush(() => {
+			api.user = { ...house1User };
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(voiceProbeCalls, 1);
+		assert.equal(api.localVoiceAvailable, true);
+
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = 'gsk_household_owner_key';
+		api.pantryInput = '2 cans chickpeas';
+		api.shoppingText = 'chicken, boneless thighs';
+		api.voiceController.onShoppingInput(api.shoppingText);
+		api.modal = 'pantry';
+
+		// 1. Active capture in house-1 carries sessionIdentity 'user-hh:house-1'; switching to house-2 cancels capture & clears drafts without wiping user-hh's API key
+		const activeTask = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const activeCap = captures.at(-1)!;
+		assert.equal(api.voice.busy, true);
+		assert.equal(api.voice.ownerId, 'user-hh');
+		assert.equal(api.voice.householdId, 'house-1');
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+
+		serverUser = house2User;
+		await api.refreshAuth();
+		assert.equal((api.user as User | null)?.householdId, 'house-2');
+		assert.equal(activeCap.cancelled, true);
+		assert.equal(api.voice.busy, false);
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.sessionIdentity, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.shoppingText, '');
+		assert.equal(api.voice.apiKey, 'gsk_household_owner_key');
+		assert.equal(api.voice.provider, 'groq');
+		assert.equal(api.voice.model, 'whisper-large-v3-turbo');
+		assert.equal(api.localVoiceAvailable, true);
+		assert.equal(voiceProbeCalls, 1);
+		await activeTask;
+
+		// 2. Retained WAV bound to house-1 after passive 401 is cleared if same user re-authenticates into house-2, while preserving user's voice API key
+		serverUser = house1User;
+		await api.refreshAuth();
+		api.voiceApiKey = 'gsk_household_owner_key';
+		api.pantryInput = 'house-1 secret herbs';
+		api.modal = 'pantry';
+
+		const retainedTask = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const retainedCap = captures.at(-1)!;
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+
+		serverUser = null;
+		retainedCap.hasRetained = true;
+		retainedCap.callbacks.retained?.(true);
+		retainedCap.callbacks.error('Sign in to use voice transcription.', 401);
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await retainedTask;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		assert.equal(api.user, null);
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+		assert.equal(api.pantryInput, 'house-1 secret herbs');
+
+		// User joined house-2 in another session before signing back in here
+		api.modal = 'auth';
+		api.authMode = 'login';
+		api.email = house1User.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal((api.user as User | null)?.id, 'user-hh');
+		assert.equal((api.user as User | null)?.householdId, 'house-2');
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.sessionIdentity, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.voice.apiKey, 'gsk_household_owner_key');
+	} finally {
+		harness.dispose();
+	}
+});

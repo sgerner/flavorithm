@@ -43,6 +43,8 @@ export type VoiceCaptureLike = {
 
 export type VoiceRecordingBinding = {
 	ownerId: string;
+	householdId: string;
+	sessionIdentity: string;
 	target: VoiceTarget;
 	importSession: ImportSession | null;
 };
@@ -58,10 +60,18 @@ export type VoiceControllerSnapshot = {
 	error: string;
 	target: VoiceTarget | '';
 	ownerId: string;
+	householdId: string;
+	sessionIdentity: string;
 	busy: boolean;
 	shoppingTypedPrefix: string;
 	shoppingDictated: boolean;
 };
+
+export function formatVoiceSessionIdentity(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): string {
+	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
+}
 
 export type VoiceControllerHost = {
 	getUser: () => User | null;
@@ -105,6 +115,8 @@ export function createInitialVoiceSnapshot(): VoiceControllerSnapshot {
 		error: '',
 		target: '',
 		ownerId: '',
+		householdId: '',
+		sessionIdentity: '',
 		busy: false,
 		shoppingTypedPrefix: '',
 		shoppingDictated: false
@@ -124,6 +136,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let shoppingTypedPrefix = '';
 	let shoppingDictated = false;
 	let activeAccountId = '';
+	let activeHouseholdId = '';
 	let availabilityRequestId = 0;
 	let probedOwnerId = '';
 	let activeProbeOwnerId = '';
@@ -143,6 +156,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 	const getBusy = () => starting || state !== 'idle';
 	const getTarget = (): VoiceTarget | '' => binding?.target ?? '';
 	const getOwnerId = (): string => binding?.ownerId ?? '';
+	const getHouseholdId = (): string => binding?.householdId ?? '';
+	const getSessionIdentity = (): string => binding?.sessionIdentity ?? '';
 
 	function snapshot(): VoiceControllerSnapshot {
 		return {
@@ -156,6 +171,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 			error,
 			target: getTarget(),
 			ownerId: getOwnerId(),
+			householdId: getHouseholdId(),
+			sessionIdentity: getSessionIdentity(),
 			busy: getBusy(),
 			shoppingTypedPrefix,
 			shoppingDictated
@@ -330,15 +347,34 @@ export function createVoiceController(host: VoiceControllerHost) {
 		return Boolean(retained && capture?.hasRetainedAudio && binding?.ownerId === userId);
 	}
 
-	function syncUser(user: User | null): { preservedRetained: boolean; switchedAccount: boolean } {
+	function hasRetainedForSession(
+		user: Pick<User, 'id' | 'householdId'> | null | undefined
+	): boolean {
+		if (!user?.id) return false;
+		return Boolean(
+			retained &&
+			capture?.hasRetainedAudio &&
+			binding?.ownerId === user.id &&
+			binding.sessionIdentity === formatVoiceSessionIdentity(user)
+		);
+	}
+
+	function syncUser(user: User | null): {
+		preservedRetained: boolean;
+		switchedAccount: boolean;
+		switchedHousehold: boolean;
+	} {
 		const nextId = user?.id ?? '';
+		const nextHouseholdId = user?.householdId ?? '';
+		const nextSessionIdentity = formatVoiceSessionIdentity(user);
 		if (!nextId) {
 			const hadLocalAvailable = localAvailable;
 			resetAvailabilityProbe();
 			if (retained && capture?.hasRetainedAudio && binding?.ownerId) {
 				activeAccountId = binding.ownerId;
+				activeHouseholdId = binding.householdId;
 				emit();
-				return { preservedRetained: true, switchedAccount: false };
+				return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
 			}
 			if (activeAccountId) {
 				clearSession(false);
@@ -348,11 +384,12 @@ export function createVoiceController(host: VoiceControllerHost) {
 				provider = 'auto';
 				model = '';
 				activeAccountId = '';
+				activeHouseholdId = '';
 				emit();
 			} else if (hadLocalAvailable) {
 				emit();
 			}
-			return { preservedRetained: false, switchedAccount: false };
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
 		}
 
 		const foreignRetained = Boolean(binding?.ownerId && binding.ownerId !== nextId);
@@ -366,33 +403,59 @@ export function createVoiceController(host: VoiceControllerHost) {
 			shoppingDictated = false;
 			apiKey = '';
 			activeAccountId = nextId;
+			activeHouseholdId = nextHouseholdId;
 			loadSavedPreferences(nextId);
 			emit();
 			syncAvailability();
-			return { preservedRetained: false, switchedAccount: true };
+			return { preservedRetained: false, switchedAccount: true, switchedHousehold: false };
 		}
 
-		if (hasRetainedForOwner(nextId)) {
+		const foreignHouseholdRetained = Boolean(
+			binding?.ownerId === nextId && binding.sessionIdentity !== nextSessionIdentity
+		);
+		const switchedHousehold = Boolean(
+			(activeAccountId === nextId && activeHouseholdId && activeHouseholdId !== nextHouseholdId) ||
+			foreignHouseholdRetained
+		);
+		if (switchedHousehold) {
+			clearSession(false);
+			shoppingTypedPrefix = '';
+			shoppingDictated = false;
 			activeAccountId = nextId;
+			activeHouseholdId = nextHouseholdId;
 			emit();
 			syncAvailability();
-			return { preservedRetained: true, switchedAccount: false };
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: true };
+		}
+
+		if (hasRetainedForSession(user)) {
+			activeAccountId = nextId;
+			activeHouseholdId = nextHouseholdId;
+			emit();
+			syncAvailability();
+			return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
 		}
 
 		if (activeAccountId !== nextId) {
 			resetAvailabilityProbe();
-			if (getBusy() && (!binding?.ownerId || binding.ownerId !== nextId)) {
+			if (getBusy() && (!binding?.ownerId || binding.sessionIdentity !== nextSessionIdentity)) {
 				clearSession(false);
 			}
 			activeAccountId = nextId;
+			activeHouseholdId = nextHouseholdId;
 			loadSavedPreferences(nextId);
 			emit();
 			syncAvailability();
-			return { preservedRetained: false, switchedAccount: false };
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
 		}
 
+		activeHouseholdId = nextHouseholdId;
 		syncAvailability();
-		return { preservedRetained: Boolean(retained), switchedAccount: false };
+		return {
+			preservedRetained: Boolean(retained),
+			switchedAccount: false,
+			switchedHousehold: false
+		};
 	}
 
 	function signOut() {
@@ -404,6 +467,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		provider = 'auto';
 		model = '';
 		activeAccountId = '';
+		activeHouseholdId = '';
 		emit();
 	}
 
@@ -450,10 +514,18 @@ export function createVoiceController(host: VoiceControllerHost) {
 		const target = getTarget();
 		if (getBusy() || !capture?.hasRetainedAudio || !target || !binding) return;
 		const currentUser = host.getUser();
-		if (binding.ownerId && currentUser && currentUser.id !== binding.ownerId) {
-			signOut();
-			syncUser(currentUser);
-			return;
+		if (binding.ownerId && currentUser) {
+			if (currentUser.id !== binding.ownerId) {
+				signOut();
+				syncUser(currentUser);
+				return;
+			}
+			if (formatVoiceSessionIdentity(currentUser) !== binding.sessionIdentity) {
+				clearSession(false);
+				resetShoppingDraft();
+				syncUser(currentUser);
+				return;
+			}
 		}
 		if (target === 'import') {
 			const currentSession = host.getImportSession();
@@ -606,11 +678,16 @@ export function createVoiceController(host: VoiceControllerHost) {
 			if (host.getPage() !== 'shopping') host.navigate('shopping');
 		}
 
-		const startedOwner = host.getUser()?.id ?? '';
+		const startedUser = host.getUser();
+		const startedOwner = startedUser?.id ?? '';
+		const startedHouseholdId = startedUser?.householdId ?? '';
+		const startedSessionIdentity = formatVoiceSessionIdentity(startedUser);
 		const startedImportSession = target === 'import' ? host.getImportSession() : null;
 		starting = true;
 		binding = {
 			ownerId: startedOwner,
+			householdId: startedHouseholdId,
+			sessionIdentity: startedSessionIdentity,
 			target,
 			importSession: startedImportSession
 		};
@@ -684,7 +761,11 @@ export function createVoiceController(host: VoiceControllerHost) {
 				) {
 					return;
 				}
-				const liveUserId = host.getUser()?.id ?? '';
+				const liveUser = host.getUser();
+				const liveUserId = liveUser?.id ?? '';
+				if (formatVoiceSessionIdentity(liveUser) !== startedSessionIdentity) {
+					return;
+				}
 				if (target === 'import') {
 					const liveSession = host.getImportSession();
 					if (
@@ -703,7 +784,6 @@ export function createVoiceController(host: VoiceControllerHost) {
 					liveSession.text = appendDictatedText('import', liveSession.text, text);
 					emit();
 				} else if (target === 'pantry') {
-					if (liveUserId !== startedOwner) return;
 					error = '';
 					host.setPantryInput(
 						appendDictatedText('pantry', host.getPantryInput(), text).slice(0, 20000)
@@ -711,7 +791,6 @@ export function createVoiceController(host: VoiceControllerHost) {
 					emit();
 					host.notify('Review your ingredients, then add them.');
 				} else {
-					if (liveUserId !== startedOwner) return;
 					error = '';
 					applyShoppingTranscript(text);
 					emit();
@@ -793,6 +872,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			bannerElements = elements;
 		},
 		hasRetainedForOwner,
+		hasRetainedForSession,
 		syncUser,
 		signOut,
 		syncView,
