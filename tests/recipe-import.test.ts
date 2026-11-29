@@ -204,7 +204,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	assert.deepEqual(
 		shopping.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
 		[
-			{ name: 'canned tomatoes', quantity: 0.25, unit: 'kg' },
+			{ name: 'canned tomatoes', quantity: 250, unit: 'g' },
 			{ name: 'chickpeas', quantity: 1, unit: 'can' },
 			{ name: 'garlic', quantity: 3, unit: 'clove' },
 			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }

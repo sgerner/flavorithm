@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { generateKeyPair } from 'jose';
 import { exportJWK, SignJWT } from 'jose';
 import { test } from 'node:test';
+import * as svelte from 'svelte';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import ts from 'typescript';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.ORIGIN = 'https://kitchen.example.test';
@@ -533,6 +539,257 @@ test('OIDC ignores local cookies, redirects HTML to login, and returns JSON 401 
 	const invalidProbe = await runHook({ url: 'https://kitchen.example.test/api/auth' });
 	assert.equal(invalidProbe.response.status, 503);
 	assert.equal(invalidProbe.event.locals.authMode, 'invalid');
+});
+
+test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallback title, and recovers boundary titles', async () => {
+	// 1. HTML character escaping and headers in ssoErrorHtmlResponse
+	const escapedResponse = sso.ssoErrorHtmlResponse({
+		status: 400,
+		title: '<script>alert("title")</script> & \'bad\'',
+		heading: '<img src=x onerror="alert(1)"> & \'heading\'',
+		message: 'Could not complete <login> & "callback" \'attempt\'.'
+	});
+	assert.equal(escapedResponse.status, 400);
+	assert.equal(escapedResponse.headers.get('content-type'), 'text/html; charset=utf-8');
+	assert.equal(escapedResponse.headers.get('cache-control'), 'no-store');
+	assert.equal(escapedResponse.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(escapedResponse.headers.get('referrer-policy'), 'no-referrer');
+	assert.match(escapedResponse.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+	assert.match(
+		escapedResponse.headers.get('content-security-policy') ?? '',
+		/frame-ancestors 'none'/
+	);
+	const escapedHtml = await escapedResponse.text();
+	assert.match(escapedHtml, /^<!doctype html><html lang="en">/i);
+	assert.equal(escapedHtml.includes('<script>'), false);
+	assert.equal(escapedHtml.includes('<img'), false);
+	assert.equal(escapedHtml.includes('<login>'), false);
+	assert.match(
+		escapedHtml,
+		/<title>&lt;script&gt;alert\(&quot;title&quot;\)&lt;\/script&gt; &amp; &#39;bad&#39; · Flavorithm<\/title>/
+	);
+	assert.match(
+		escapedHtml,
+		/<main><h1>&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; &amp; &#39;heading&#39;<\/h1><p>Could not complete &lt;login&gt; &amp; &quot;callback&quot; &#39;attempt&#39;\.<\/p><a href="\/">Return to Flavorithm<\/a><\/main>/
+	);
+
+	// 2. Deduplicated fallback <title> in src/app.html via hooks.server.ts transformPageChunk
+	process.env.ORIGIN = 'https://kitchen.example.test';
+	process.env.FLAVORITHM_AUTH_MODE = 'local';
+	const appTemplate = readFileSync(new URL('../src/app.html', import.meta.url), 'utf8');
+	assert.match(appTemplate, /%sveltekit\.head%\s*<title>Flavorithm<\/title>\s*<\/head>/);
+
+	async function renderThroughAppShell(headHtml: string, bodyHtml = '<main>Body</main>') {
+		const rawHtml = appTemplate
+			.replace('%sveltekit.head%', headHtml)
+			.replace('%sveltekit.body%', bodyHtml);
+		const jar = cookieJar();
+		const request = new Request('https://kitchen.example.test/', {
+			headers: { Accept: 'text/html' }
+		});
+		const event = {
+			request,
+			url: new URL(request.url),
+			cookies: jar.cookies,
+			locals: { user: null as unknown, authMode: 'invalid' }
+		};
+		const response = await handle({
+			event,
+			resolve: async (
+				_resolvedEvent: typeof event,
+				options?: {
+					transformPageChunk?: (input: {
+						html: string;
+						done: boolean;
+					}) => Promise<string | undefined> | string | undefined;
+				}
+			) => {
+				const transformed = options?.transformPageChunk
+					? ((await options.transformPageChunk({ html: rawHtml, done: true })) ?? '')
+					: rawHtml;
+				return new Response(transformed, {
+					status: 200,
+					headers: { 'Content-Type': 'text/html; charset=utf-8' }
+				});
+			}
+		} as never);
+		return response.text();
+	}
+
+	function extractHeadTitles(documentHtml: string): string[] {
+		const headEnd = documentHtml.indexOf('</head>');
+		assert.notEqual(headEnd, -1);
+		const headSlice = documentHtml.slice(0, headEnd);
+		return [...headSlice.matchAll(/<title>([^<]*)<\/title>/g)].map((match) => match[1]!);
+	}
+
+	const untitledShell = await renderThroughAppShell(
+		'',
+		'<main><svg aria-hidden="true"><title>Decorative icon</title></svg></main>'
+	);
+	assert.deepEqual(extractHeadTitles(untitledShell), ['Flavorithm']);
+
+	const routeTitledShell = await renderThroughAppShell('<title>Discover · Flavorithm</title>');
+	assert.deepEqual(extractHeadTitles(routeTitledShell), ['Discover · Flavorithm']);
+
+	const identicalRouteTitledShell = await renderThroughAppShell('<title>Flavorithm</title>');
+	assert.deepEqual(extractHeadTitles(identicalRouteTitledShell), ['Flavorithm']);
+
+	// 3. Layout <svelte:boundary> SSR fallback title/link and client boundary title recovery
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void | (() => void)) => () => void;
+		flush_sync?: (fn?: () => void) => void;
+		user_effect: (fn: () => void | (() => void)) => void;
+	};
+	const boundarySource = readFileSync(
+		new URL('../src/lib/components/BoundaryFallback.svelte', import.meta.url),
+		'utf8'
+	);
+	const layoutSource = readFileSync(
+		new URL('../src/routes/+layout.svelte', import.meta.url),
+		'utf8'
+	);
+
+	function loadSsrComponent(
+		source: string,
+		filename: string,
+		extraModules: Record<string, unknown> = {}
+	) {
+		const compiled = compile(source, { filename, generate: 'server' });
+		assert.equal(compiled.warnings.length, 0);
+		const transpiled = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const exports: { default?: unknown } = {};
+		const modMap: Record<string, unknown> = {
+			svelte,
+			'svelte/internal/server': svelteServer,
+			'svelte/internal/disclose-version': {},
+			'../app.css': {},
+			...extraModules
+		};
+		runInNewContext(transpiled, {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR import ${id}`);
+			}
+		});
+		return exports.default as Parameters<typeof render>[0];
+	}
+
+	const BoundaryFallbackServer = loadSsrComponent(
+		boundarySource,
+		'src/lib/components/BoundaryFallback.svelte'
+	);
+	const LayoutServer = loadSsrComponent(layoutSource, 'src/routes/+layout.svelte', {
+		'#lib/components/BoundaryFallback.svelte': {
+			__esModule: true,
+			default: BoundaryFallbackServer
+		}
+	});
+
+	const ssrBoundaryRendered = render(LayoutServer, {
+		props: {
+			children: () => {
+				throw new Error('simulated render crash');
+			}
+		},
+		transformError: () => ({ message: 'Internal Error' })
+	} as Parameters<typeof render>[1]);
+	assert.match(ssrBoundaryRendered.head, /<title>Kitchen unavailable · Flavorithm<\/title>/);
+	assert.match(ssrBoundaryRendered.body, /<h1>Your kitchen needs a fresh start<\/h1>/);
+	assert.match(ssrBoundaryRendered.body, /Try again/);
+	assert.match(ssrBoundaryRendered.body, /Reload kitchen/);
+	assert.match(ssrBoundaryRendered.body, /<a href="\/">Return to kitchen<\/a>/);
+	const boundaryShellHtml = await renderThroughAppShell(
+		ssrBoundaryRendered.head,
+		ssrBoundaryRendered.body
+	);
+	assert.deepEqual(extractHeadTitles(boundaryShellHtml), ['Kitchen unavailable · Flavorithm']);
+
+	// Client-side boundary mount syncs document.title and unmounting via Try again (reset) restores active view title
+	const compiledClientBoundary = compile(boundarySource, {
+		filename: 'src/lib/components/BoundaryFallback.svelte',
+		generate: 'client'
+	});
+	assert.equal(compiledClientBoundary.warnings.length, 0);
+	const clientBoundaryJs = ts.transpileModule(compiledClientBoundary.js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+	const mockDoc = { title: 'My pantry · Flavorithm' };
+	let resetCalls = 0;
+	let boundaryCleanup: (() => void) | undefined;
+	let onTryAgainClick: (() => void) | undefined;
+	const tryAgainButton = {};
+	const reloadButton = {};
+	const domStub = {
+		firstChild: { nextSibling: tryAgainButton }
+	};
+	const clientStub = new Proxy(svelteClient as Record<string, unknown>, {
+		get(target, prop) {
+			if (prop === 'document') return mockDoc;
+			if (prop === 'from_html') return () => () => domStub;
+			if (prop === 'child') return () => domStub.firstChild;
+			if (prop === 'sibling') {
+				return (el: unknown) => (el === tryAgainButton ? reloadButton : tryAgainButton);
+			}
+			if (prop === 'delegated') {
+				return (_eventName: string, el: unknown, handler: () => void) => {
+					if (el === tryAgainButton) onTryAgainClick = handler;
+				};
+			}
+			if (prop === 'next' || prop === 'reset' || prop === 'append' || prop === 'delegate') {
+				return () => {};
+			}
+			if (prop === 'head') {
+				return (_hash: string, fn: (anchor: unknown) => void) => fn(domStub);
+			}
+			if (prop === 'effect' || prop === 'user_effect') {
+				return (fn: () => void | (() => void)) => {
+					const teardown = fn();
+					if (typeof teardown === 'function') {
+						const prev = boundaryCleanup;
+						boundaryCleanup = () => {
+							teardown();
+							prev?.();
+						};
+					}
+				};
+			}
+			return target[prop as string];
+		}
+	});
+	const clientExports: { default?: (anchor: unknown, props: { reset: () => void }) => void } = {};
+	runInNewContext(clientBoundaryJs, {
+		exports: clientExports,
+		require: (id: string) => {
+			if (id === 'svelte/internal/client') return clientStub;
+			if (id === 'svelte/internal/disclose-version') return {};
+			throw new Error(`Unexpected client import ${id}`);
+		},
+		document: mockDoc,
+		window: { location: { reload: () => {} } }
+	});
+	const disposeBoundaryRoot = svelteClient.effect_root(() => {
+		clientExports.default!(domStub, {
+			reset: () => {
+				resetCalls += 1;
+				boundaryCleanup?.();
+			}
+		});
+	});
+	try {
+		assert.equal(mockDoc.title, 'Kitchen unavailable · Flavorithm');
+		assert.ok(onTryAgainClick, 'Try again button registers delegated click handler');
+		onTryAgainClick();
+		assert.equal(resetCalls, 1);
+		assert.equal(mockDoc.title, 'My pantry · Flavorithm');
+	} finally {
+		disposeBoundaryRoot();
+	}
 });
 
 test('SSO configuration fails closed for missing secrets, insecure origins, and invalid bounds', () => {

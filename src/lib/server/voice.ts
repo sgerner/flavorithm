@@ -2,6 +2,143 @@ import { ApiError } from './db.ts';
 import { MAX_WAV_BYTES, voiceProviders } from '../voice-config.ts';
 
 const WHISPER_PROBE_TIMEOUT_MS = 2_500;
+const WHISPER_PROBE_POSITIVE_TTL_MS = 30_000;
+const WHISPER_PROBE_NEGATIVE_TTL_MS = 5_000;
+const WHISPER_PROBE_CACHE_MAX_ENTRIES = 16;
+
+type WhisperProbeMode = 'health' | 'direct';
+
+type LocalWhisperProbeEntry = {
+	value?: boolean;
+	expiresAt: number;
+	pending?: Promise<boolean>;
+	mode: WhisperProbeMode;
+};
+
+let whisperProbeCache = new WeakMap<typeof fetch, Map<string, LocalWhisperProbeEntry>>();
+
+function isSvelteKitServerFetch(fetcher: typeof fetch): boolean {
+	if (fetcher.name === 'server_fetch') return true;
+	if (fetcher.name !== '') return false;
+	const source = Function.prototype.toString.call(fetcher);
+	return source.includes('server_fetch(input, init)') && source.includes('.catch(noop)');
+}
+
+function whisperProbeFetcherKey(fetcher: typeof fetch): typeof fetch {
+	return isSvelteKitServerFetch(fetcher) ? globalThis.fetch : fetcher;
+}
+
+function setBoundedProbeEntry(
+	entries: Map<string, LocalWhisperProbeEntry>,
+	key: string,
+	entry: LocalWhisperProbeEntry,
+	now: number
+): void {
+	if (entries.has(key)) {
+		entries.delete(key);
+		entries.set(key, entry);
+		return;
+	}
+	if (entries.size >= WHISPER_PROBE_CACHE_MAX_ENTRIES) {
+		for (const [candidateKey, candidate] of entries) {
+			if (!candidate.pending && now >= candidate.expiresAt) {
+				entries.delete(candidateKey);
+				if (entries.size < WHISPER_PROBE_CACHE_MAX_ENTRIES) break;
+			}
+		}
+	}
+	while (entries.size >= WHISPER_PROBE_CACHE_MAX_ENTRIES) {
+		const oldest = entries.keys().next().value;
+		if (oldest === undefined) break;
+		entries.delete(oldest);
+	}
+	entries.set(key, entry);
+}
+
+function isDirectEndpointReachable(response: Response): boolean {
+	return (
+		response.ok ||
+		(response.status >= 400 && response.status < 500 && ![401, 403, 404].includes(response.status))
+	);
+}
+
+async function runLocalWhisperProbe(
+	fetcher: typeof fetch,
+	url: URL,
+	sanitizedToken: string,
+	initialMode: WhisperProbeMode
+): Promise<{ available: boolean; mode: WhisperProbeMode }> {
+	const headers = new Headers();
+	if (sanitizedToken) headers.set('Authorization', `Bearer ${sanitizedToken}`);
+	const init: RequestInit = {
+		method: 'GET',
+		headers,
+		redirect: 'error',
+		signal: AbortSignal.timeout(WHISPER_PROBE_TIMEOUT_MS)
+	};
+	const healthUrl = new URL('/health', url);
+	const hasDistinctHealthUrl = healthUrl.href !== url.href;
+	let currentMode = initialMode;
+	try {
+		if (currentMode === 'direct' && hasDistinctHealthUrl) {
+			const directResponse = await fetcher(url, init);
+			void directResponse.body?.cancel().catch(() => {});
+			if (directResponse.status === 404) {
+				currentMode = 'health';
+				const health = await fetcher(healthUrl, init);
+				void health.body?.cancel().catch(() => {});
+				return { available: health.ok, mode: 'health' };
+			}
+			return {
+				available: isDirectEndpointReachable(directResponse),
+				mode: 'direct'
+			};
+		}
+
+		let fellBackFromMissingHealth = false;
+		if (hasDistinctHealthUrl) {
+			const health = await fetcher(healthUrl, init);
+			void health.body?.cancel().catch(() => {});
+			if (health.ok) return { available: true, mode: 'health' };
+			if (health.status !== 404 && health.status !== 405) {
+				return { available: false, mode: 'health' };
+			}
+			fellBackFromMissingHealth = true;
+		}
+		const response = await fetcher(url, init);
+		void response.body?.cancel().catch(() => {});
+		const available = isDirectEndpointReachable(response);
+		return {
+			available,
+			mode: available && fellBackFromMissingHealth ? 'direct' : 'health'
+		};
+	} catch {
+		return { available: false, mode: currentMode };
+	}
+}
+
+async function awaitProbeWithSignal(
+	pending: Promise<boolean>,
+	signal?: AbortSignal
+): Promise<boolean> {
+	if (!signal) return pending;
+	if (signal.aborted) return false;
+	let onAbort: (() => void) | undefined;
+	const abortedPromise = new Promise<boolean>((resolve) => {
+		onAbort = () => resolve(false);
+		signal.addEventListener('abort', onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([pending, abortedPromise]);
+	} finally {
+		if (onAbort) signal.removeEventListener('abort', onAbort);
+	}
+}
+
+/** Clear the shared Whisper availability probe cache so injected-fetch tests remain isolated. */
+export function resetLocalWhisperProbeCache(): void {
+	whisperProbeCache = new WeakMap();
+}
 
 export function localWhisperUrl(): URL | null {
 	try {
@@ -19,43 +156,47 @@ export async function probeLocalWhisper(
 	signal?: AbortSignal
 ): Promise<boolean> {
 	const url = localWhisperUrl();
-	if (!url) return false;
-	const headers = new Headers();
-	const token = process.env.WHISPER_API_KEY?.trim();
-	if (token && !/[\r\n]/.test(token)) headers.set('Authorization', `Bearer ${token}`);
-	const probeSignal = AbortSignal.any([
-		AbortSignal.timeout(WHISPER_PROBE_TIMEOUT_MS),
-		...(signal ? [signal] : [])
-	]);
-	const healthUrl = new URL('/health', url);
-	try {
-		if (healthUrl.href !== url.href) {
-			const health = await fetcher(healthUrl, {
-				method: 'GET',
-				headers,
-				redirect: 'error',
-				signal: probeSignal
-			});
-			void health.body?.cancel().catch(() => {});
-			if (health.ok) return true;
-			if (health.status !== 404 && health.status !== 405) return false;
-		}
-		const response = await fetcher(url, {
-			method: 'GET',
-			headers,
-			redirect: 'error',
-			signal: probeSignal
-		});
-		void response.body?.cancel().catch(() => {});
-		return (
-			response.ok ||
-			(response.status >= 400 &&
-				response.status < 500 &&
-				![401, 403, 404].includes(response.status))
-		);
-	} catch {
-		return false;
+	if (!url || signal?.aborted) return false;
+	const rawToken = process.env.WHISPER_API_KEY?.trim() ?? '';
+	const sanitizedToken = rawToken && !/[\r\n]/.test(rawToken) ? rawToken : '';
+	const cacheKey = `${url.href}\n${sanitizedToken}`;
+	const cache = whisperProbeCache;
+	const fetcherKey = whisperProbeFetcherKey(fetcher);
+	let entries = cache.get(fetcherKey);
+	if (!entries) {
+		entries = new Map();
+		cache.set(fetcherKey, entries);
 	}
+	const existing = entries.get(cacheKey);
+	if (existing?.pending) {
+		setBoundedProbeEntry(entries, cacheKey, existing, Date.now());
+		return awaitProbeWithSignal(existing.pending, signal);
+	}
+	const now = Date.now();
+	if (existing && existing.value !== undefined && now < existing.expiresAt) {
+		setBoundedProbeEntry(entries, cacheKey, existing, now);
+		return existing.value;
+	}
+	const entry: LocalWhisperProbeEntry = existing ?? {
+		expiresAt: 0,
+		mode: 'health'
+	};
+	const pending = runLocalWhisperProbe(fetcher, url, sanitizedToken, entry.mode).then((result) => {
+		const settledAt = Date.now();
+		entry.pending = undefined;
+		entry.value = result.available;
+		entry.mode = result.mode;
+		entry.expiresAt =
+			settledAt +
+			(result.available ? WHISPER_PROBE_POSITIVE_TTL_MS : WHISPER_PROBE_NEGATIVE_TTL_MS);
+		if (whisperProbeCache === cache && entries.get(cacheKey) === entry) {
+			setBoundedProbeEntry(entries, cacheKey, entry, settledAt);
+		}
+		return result.available;
+	});
+	entry.pending = pending;
+	setBoundedProbeEntry(entries, cacheKey, entry, now);
+	return awaitProbeWithSignal(pending, signal);
 }
 
 // Accept only the bounded canonical PCM WAV produced by our recorder. No remote file URLs.
