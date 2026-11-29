@@ -289,6 +289,28 @@ test('account deletion confirms the password and preserves a shared household fo
 	assert.equal(backend.listHouseholdMembers(memberAfterJoin).length, 1);
 	assert.equal(backend.getState(memberAfterJoin)?.pantry[0]?.name, 'Oats');
 	assert.equal(backend.getState(memberAfterJoin)?.preferences.diet, data.defaultPreferences.diet);
+
+	const db = backend.getDatabase();
+	assert.equal(
+		(
+			db
+				.prepare('SELECT owner_id FROM households WHERE id = ?')
+				.get(memberAfterJoin.householdId) as { owner_id: string | null } | undefined
+		)?.owner_id,
+		memberAfterJoin.id
+	);
+	await backend.deleteUserAccount(memberAfterJoin.id, 'another secure password');
+	assert.equal(backend.getUserFromSession(member.token), null);
+	assert.equal(
+		db.prepare('SELECT 1 FROM households WHERE id = ?').get(memberAfterJoin.householdId),
+		undefined
+	);
+	assert.equal(
+		db
+			.prepare('SELECT 1 FROM household_state WHERE household_id = ?')
+			.get(memberAfterJoin.householdId),
+		undefined
+	);
 });
 
 test('recipe ratings stay private to each user in a shared household', async () => {
