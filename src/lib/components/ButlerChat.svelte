@@ -8,7 +8,7 @@
 		LoaderCircle,
 		Square,
 		Plus,
-		Trash2,
+		Trash,
 		Pencil,
 		ArrowRight,
 		Pause
@@ -171,6 +171,7 @@
 			failedPrompt = value;
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		timeoutMs: 100_000,
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
@@ -211,11 +212,16 @@
 					: 'smooth'
 		});
 	}
+	function focusLauncherIfInteractive() {
+		if (launcher?.isConnected && !launcher.closest('[inert], [hidden]')) {
+			launcher.focus({ preventScroll: true });
+		}
+	}
 	export async function close() {
 		resetReaction();
 		open = false;
 		await tick();
-		if (!launcher?.closest('[inert]')) launcher?.focus();
+		focusLauncherIfInteractive();
 	}
 	export async function reopen(fallbackPrompt = '') {
 		await tick();
@@ -231,7 +237,7 @@
 			input?.focus();
 		} else {
 			await tick();
-			launcher?.focus();
+			focusLauncherIfInteractive();
 		}
 	}
 	function clear() {
@@ -299,16 +305,16 @@
 		class:motion-paused={paused}
 		style={viewportStyle}
 		id="butler-panel"
-		use:focusTrap
+		use:focusTrap={{ returnFocus: () => launcher }}
 		role="dialog"
 		aria-modal="true"
 		tabindex="-1"
 		aria-label="Chat with Basil"
 		onkeydown={(event) => {
-			if (event.key === 'Escape') {
+			if (event.key === 'Escape' && !event.defaultPrevented) {
 				event.stopPropagation();
 				event.preventDefault();
-				close();
+				void close();
 			}
 		}}
 	>
@@ -407,7 +413,7 @@
 												{#if applying === `${message.id}:${action.id}`}<LoaderCircle
 														size={15}
 														class="spin"
-													/>{:else if action.destructive}<Trash2
+													/>{:else if action.destructive}<Trash
 														size={14}
 													/>{:else if action.label.startsWith('Add')}<Plus
 														size={14}
@@ -932,6 +938,17 @@
 		}
 		textarea {
 			font-size: 16px;
+		}
+	}
+	@media (pointer: coarse) {
+		textarea {
+			font-size: 16px;
+		}
+		.butler-send {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
 		}
 	}
 	@media (max-height: 420px) {

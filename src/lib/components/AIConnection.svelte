@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { ArrowUpRight, RefreshCw, Check, Copy } from '@lucide/svelte';
 	import FormField from './FormField.svelte';
+	import HostAIDefault from './HostAIDefault.svelte';
 	import SearchPicker from './SearchPicker.svelte';
 	import { describeBy } from '#lib/form-validation.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import type { Preferences } from '#lib/types.ts';
 	import {
 		HOST_CONNECTION_ID,
+		resolveConnectionModel,
 		searchConnections,
 		type ConnectionModel,
 		type ConnectionProvider
@@ -86,13 +88,20 @@
 	}
 	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
 	let usingHost = $derived(Boolean(chatGPT.host && !preferences.usePersonalAI));
-	let provider = $derived(providers.find((p) => p.id === preferences.provider));
 	let subscription = $derived(preferences.provider === 'chatgpt');
-	let models = $derived(subscription ? accountModels : provider?.models || []);
-	let selectedModel = $derived(models.find((m) => m.id === preferences.model));
+	let resolved = $derived(resolveConnectionModel(preferences, providers, accountModels));
+	let provider = $derived(resolved.provider);
+	let models = $derived(resolved.models);
+	let selectedModel = $derived(resolved.selectedModel);
+	let catalogOutage = $derived(
+		!subscription && !providers.length && !loading && Boolean(preferences.provider)
+	);
+	let providerOmitted = $derived(
+		!subscription && providers.length > 0 && Boolean(preferences.provider) && !provider
+	);
 	let reasoning = $derived(selectedModel?.reasoning);
 	function togglePersonalOverride(enabled: boolean) {
-		preferences.usePersonalAI = enabled ? true : undefined;
+		preferences.usePersonalAI = enabled;
 		onoverride?.(enabled);
 	}
 	let options = $derived([
@@ -145,8 +154,8 @@
 	<div class="device-login">
 		<h4>Host AI administration</h4>
 		<p class="muted">
-			Use one Codex connection and model for every signed-in account on this host, across
-			households.
+			Use one Codex connection and model for this admin account, or for every signed-in account when
+			<code>FLAVORITHM_HOST_AI_SHARED=true</code>.
 		</p>
 		{#if chatGPT.host}<p>Host connection enabled · {chatGPT.host.model}</p>
 			<button class="secondary" onclick={() => setHost(false)}>Disable host connection</button>
@@ -165,60 +174,15 @@
 		{#if hostError}<p class="error" role="alert">{hostError}</p>{/if}
 	</div>
 {/if}
-{#if chatGPT.host}
-	<div class="host-default-banner">
-		<div class="plan-status">
-			<span class="connection-status" class:connected={usingHost}>
-				{#if usingHost}<Check size={16} /> Host ChatGPT connection active by default{:else}Personal
-					AI override active{/if}
-			</span>
-		</div>
-		<p class="field-help" id="ai-host-help">
-			{#if usingHost}
-				AI is provided by this host by default. Your saved personal connection and reasoning
-				settings remain unchanged.
-			{:else}
-				Requests use your personal connection below instead of shared host AI ({chatGPT.host
-					.model}).
-			{/if}
-		</p>
-		{#if signedIn}
-			<label class="host-override" for="ai-host-override">
-				<input
-					id="ai-host-override"
-					type="checkbox"
-					aria-describedby="ai-host-override-help"
-					aria-invalid="false"
-					checked={Boolean(preferences.usePersonalAI)}
-					onchange={(event) => togglePersonalOverride(event.currentTarget.checked)}
-				/>
-				<span>
-					<b>Use a personal AI connection instead</b>
-					<small id="ai-host-override-help"
-						>Unlock your own API key or ChatGPT subscription without changing shared host settings.</small
-					>
-				</span>
-			</label>
-		{/if}
-	</div>
-{/if}
-{#if usingHost}
-	<FormField
-		id="ai-host-connection"
-		label="Connection"
-		helpIds={[!signedIn ? 'ai-signin-help' : undefined, 'ai-host-help']}
-	>
-		{#snippet children(field)}
-			<input
-				type="text"
-				class="readonly-input"
-				value="Host ChatGPT connection"
-				readonly
-				{...field}
-			/>
-		{/snippet}
-	</FormField>
-{:else}
+<HostAIDefault
+	host={chatGPT.host}
+	{signedIn}
+	{usingHost}
+	usePersonalAI={Boolean(preferences.usePersonalAI)}
+	signinHelpId={!signedIn ? 'ai-signin-help' : undefined}
+	ontoggle={togglePersonalOverride}
+/>
+{#if !usingHost}
 	<SearchPicker
 		label="Connection"
 		placeholder={loading ? 'Loading connections…' : 'Search providers or models…'}
@@ -234,7 +198,8 @@
 			subscription && chatGPT.mode !== 'local' && !chatGPT.configured && signedIn
 				? 'ai-unconfigured-help'
 				: undefined,
-			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined
+			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined,
+			providerOmitted ? 'ai-omitted-provider-error' : undefined
 		)}
 		{onselect}
 	/>
@@ -363,14 +328,17 @@
 						>
 					</div>
 				{/if}
-			{:else if provider?.supported}
-				<FormField id="ai-provider-api-key" label={`${provider.name} API key`}>
+			{:else if provider?.supported || catalogOutage}
+				<FormField
+					id="ai-provider-api-key"
+					label={`${provider?.name || preferences.provider} API key`}
+				>
 					{#snippet children(field)}
 						<input
 							type="password"
 							autocomplete="off"
 							spellcheck="false"
-							placeholder={provider.apiKeyHint || 'Your provider API key'}
+							placeholder={provider?.apiKeyHint || 'Your provider API key'}
 							bind:value={apiKey}
 							disabled={!signedIn}
 							{...field}
@@ -378,13 +346,17 @@
 					{/snippet}
 					{#snippet helpSnippet(helpId)}
 						<p class="field-help" id={helpId}>
-							Kept in memory for this tab. Uses {provider.name} API billing.{#if provider.documentation}
+							Kept in memory for this tab. Uses {provider?.name || preferences.provider} API billing.{#if provider?.documentation}
 								<a href={provider.documentation} target="_blank" rel="noreferrer"
 									>Provider setup <ArrowUpRight size={13} /></a
 								>{/if}
 						</p>
 					{/snippet}
 				</FormField>
+			{:else if providerOmitted}<p class="error" id="ai-omitted-provider-error" role="status">
+					Provider “{preferences.provider}” is not in the loaded catalog. Choose a supported
+					connection above, or retry the catalog.
+				</p>
 			{:else if provider}<p class="field-help" id="ai-unsupported-provider-help">
 					This provider requires an integration Flavorithm does not support yet. Choose another
 					connection.
@@ -393,34 +365,50 @@
 	{/key}
 {/if}
 
-{#if usingHost}
-	<FormField
-		id="ai-host-model"
-		label="Model"
-		help="Managed by the host administrator. Turn on a personal AI connection above to choose your own model or reasoning settings."
-	>
-		{#snippet children(field)}
-			<input type="text" class="readonly-input" value={chatGPT.host!.model} readonly {...field} />
-		{/snippet}
-	</FormField>
-{:else if (subscription && activeAccount?.connected && activeAccount.planEnabled && models.length > 0) || (!subscription && provider?.supported)}
-	<SearchPicker
-		label="Model"
-		placeholder="Search this provider’s models…"
-		options={models.map((model) => ({
-			id: model.id,
-			label: model.name,
-			detail: `${model.id}${model.vision ? ' · image input' : ''}${model.reasoning ? ' · reasoning' : ''}`
-		}))}
-		value={preferences.model}
-		fallback={preferences.model}
-		describedBy={selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined}
-		onselect={selectModel}
-		disabled={!signedIn || !models.length}
-	/>
+{#if !usingHost && ((subscription && activeAccount?.connected && activeAccount.planEnabled && models.length > 0) || (!subscription && (provider?.supported || catalogOutage)))}
+	{#if models.length || loading}
+		<SearchPicker
+			label="Model"
+			placeholder="Search this provider’s models…"
+			options={models.map((model) => ({
+				id: model.id,
+				label: model.name,
+				detail: `${model.id}${model.vision ? ' · image input' : ''}${model.reasoning ? ' · reasoning' : ''}`
+			}))}
+			value={preferences.model}
+			fallback={preferences.model}
+			describedBy={describeBy(
+				!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined,
+				selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined
+			)}
+			onselect={selectModel}
+			disabled={!signedIn || !models.length}
+		/>
+	{:else}
+		<FormField
+			id="ai-manual-model"
+			label="Model"
+			errorId={!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined}
+			invalid={Boolean(!loading && resolved.modelOmitted)}
+		>
+			{#snippet children(field)}
+				<input
+					bind:value={preferences.model}
+					placeholder="Enter model ID…"
+					disabled={!signedIn}
+					onchange={() => (preferences.reasoning = undefined)}
+					{...field}
+				/>
+			{/snippet}
+		</FormField>
+	{/if}
 	{#if subscription}<button class="text-button" disabled={loading || busy} onclick={onrefresh}
 			><RefreshCw size={15} /> Refresh account models</button
 		>{/if}
+	{#if !loading && resolved.modelOmitted}<p class="error" id="ai-model-omitted-error" role="status">
+			Model “{preferences.model}” is not in the loaded catalog and may be retired or lack image
+			support. Choose an available model above, or test a live request.
+		</p>{/if}
 	{#if selectedModel && !selectedModel.vision}<p class="field-help" id="ai-model-vision-help">
 			This model accepts text only. Choose a model with image input to import photos.
 		</p>{/if}
@@ -478,7 +466,7 @@
 				</FormField>{/if}
 		</div>
 	{/if}
-{:else if subscription && activeAccount?.connected && activeAccount.planEnabled && !catalogError}
+{:else if !usingHost && subscription && activeAccount?.connected && activeAccount.planEnabled && !catalogError}
 	<button class="text-button" disabled={loading || busy} onclick={onrefresh}
 		><RefreshCw size={15} /> Refresh account models</button
 	>
@@ -494,58 +482,27 @@
 		min-width: 0;
 	}
 	.plan-status {
+		min-width: 0;
 		margin-top: 8px;
 	}
 	.connection-status {
 		display: inline-flex;
 		gap: 7px;
-		align-items: center;
+		align-items: flex-start;
+		max-width: 100%;
+		min-width: 0;
 		font-size: 15px;
+		line-height: 1.4;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	.connection-status :global(svg) {
+		flex-shrink: 0;
+		margin-top: 0.18em;
 	}
 	.connection-status.connected {
 		color: var(--green);
 		font-weight: 600;
-	}
-	.host-default-banner {
-		margin-block: 16px;
-		padding: 14px 16px;
-		background: var(--wash);
-		border-left: 3px solid var(--green);
-	}
-	.host-default-banner .plan-status {
-		margin-top: 0;
-	}
-	.host-default-banner .field-help {
-		margin: 6px 0 0;
-	}
-	.host-override {
-		display: flex;
-		align-items: flex-start;
-		gap: 12px;
-		margin-top: 14px;
-		font-size: 14px;
-		cursor: pointer;
-	}
-	.host-override input {
-		width: 20px;
-		height: 20px;
-		flex: 0 0 20px;
-		margin-top: 2px;
-		accent-color: var(--green);
-	}
-	.host-override span {
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.host-override small {
-		color: var(--muted);
-		line-height: 1.5;
-	}
-	.readonly-input {
-		background: var(--wash);
-		color: var(--muted);
-		cursor: default;
 	}
 	.device-login {
 		margin-block: 20px;
@@ -565,10 +522,19 @@
 		user-select: all;
 		overflow-wrap: anywhere;
 	}
+	a {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 44px;
+		min-height: 44px;
+	}
 	.device-login .primary {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
+		min-width: 44px;
+		min-height: 44px;
 		text-decoration: none;
 	}
 	.reasoning-fields {
