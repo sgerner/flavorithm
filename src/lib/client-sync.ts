@@ -122,6 +122,9 @@ type ActiveContext = {
 	blockedByStorage: boolean;
 	syncing: boolean;
 	activeRun: Promise<void> | null;
+	passSeq: number;
+	burstSavedPasses: number;
+	lastPassFailed: boolean;
 	initializedOnline: boolean;
 	conflicts: SyncConflict[];
 	displaced: DisplacedHouseholdSnapshot[];
@@ -732,6 +735,9 @@ export function createKitchenSync(options: {
 			blockedByStorage: false,
 			syncing: false,
 			activeRun: null,
+			passSeq: 0,
+			burstSavedPasses: 0,
+			lastPassFailed: false,
 			initializedOnline: false,
 			conflicts: [],
 			displaced: [],
@@ -1789,6 +1795,8 @@ export function createKitchenSync(options: {
 		expectedEtag?: string | null,
 		continuationDepth = 0
 	): Promise<void> {
+		if (!isActive(context)) return Promise.resolve();
+		if (context.syncing && context.activeRun !== null) return context.activeRun;
 		let settled = false;
 		let chainedPass: Promise<void> | null = null;
 		let currentPass: Promise<void> | null = null;
@@ -1816,6 +1824,8 @@ export function createKitchenSync(options: {
 					emitStatus(context);
 					return;
 				}
+				context.passSeq += 1;
+				context.lastPassFailed = false;
 				const firstPending = firstActivePending(loaded.records) ?? loaded.records[0].pending;
 				const seed = baseline?.state || firstPending.base || createNewUserState();
 				context.pending = aggregatePending(
@@ -1870,6 +1880,7 @@ export function createKitchenSync(options: {
 					if (!isActive(context)) return;
 					if (!result.saved) {
 						shouldContinue = false;
+						context.lastPassFailed = true;
 						context.conflicts = clone(result.conflicts);
 						context.reviewedEtag = result.conflicts.length ? result.etag : null;
 						context.reviewedState =
@@ -1888,6 +1899,7 @@ export function createKitchenSync(options: {
 					context.loading = false;
 					context.loadError = '';
 					saved = true;
+					context.burstSavedPasses += 1;
 					savedEtag = result.etag;
 					savedState = clone(result.state);
 					// Failure ordering after server acknowledgement:
@@ -1952,11 +1964,12 @@ export function createKitchenSync(options: {
 										done.writerId === record.writerId && sameVersion(done.pending, record.pending)
 								)
 						);
+						const nextDepth = Math.max(continuationDepth + 1, context.burstSavedPasses);
 						if (merged.conflicts.length) {
 							shouldContinue = false;
 							context.error =
 								'Newer offline edits overlap saved changes. Review the conflicts before syncing.';
-						} else if (hasNewerRecords && continuationDepth < MAX_SYNC_CONTINUATIONS) {
+						} else if (hasNewerRecords && nextDepth <= MAX_SYNC_CONTINUATIONS) {
 							shouldContinue = true;
 						} else if (hasNewerRecords) {
 							shouldContinue = false;
@@ -1974,6 +1987,7 @@ export function createKitchenSync(options: {
 					}
 				} catch (error) {
 					shouldContinue = false;
+					context.lastPassFailed = true;
 					if (isActive(context)) {
 						context.error =
 							error instanceof Error ? error.message : 'Could not sync offline changes.';
@@ -1988,7 +2002,12 @@ export function createKitchenSync(options: {
 						context.syncing = false;
 						emitStatus(context);
 						if (shouldContinue && context.pending && !context.conflicts.length) {
-							chainedPass = startSyncPass(context, undefined, undefined, continuationDepth + 1);
+							chainedPass = startSyncPass(
+								context,
+								undefined,
+								undefined,
+								Math.max(continuationDepth + 1, context.burstSavedPasses)
+							);
 						} else if (currentPass !== null && context.activeRun === currentPass) {
 							context.activeRun = null;
 						}
@@ -2013,22 +2032,37 @@ export function createKitchenSync(options: {
 		const context = active;
 		if (!context || !isActive(context)) return;
 		if (context.activeRun === null) {
+			context.burstSavedPasses = 0;
 			return startSyncPass(context, prefer, expectedEtag, 0);
 		}
+		const seqAtEntry = context.passSeq;
 		while (context.activeRun !== null && isActive(context)) {
 			await context.activeRun;
 		}
 		if (!isActive(context)) return;
 		if (prefer !== undefined) {
+			context.burstSavedPasses = 0;
 			await startSyncPass(context, prefer, expectedEtag, 0);
-			return;
-		}
-		const loaded = loadJournal(context);
-		if (loaded.records.length && !context.conflicts.length && !context.error) {
-			await startSyncPass(context, undefined, undefined, 0);
 			while (context.activeRun !== null && isActive(context)) {
 				await context.activeRun;
 			}
+			return;
+		}
+		if (context.conflicts.length) return;
+		const loaded = loadJournal(context);
+		if (!loaded.records.length) return;
+		if (context.burstSavedPasses > MAX_SYNC_CONTINUATIONS) {
+			if (!context.error) {
+				context.error = 'Kitchen changes are updating rapidly. Retry sync to finish saving.';
+				emitStatus(context);
+			}
+			return;
+		}
+		const ranPassSinceEntry = context.passSeq > seqAtEntry;
+		if (ranPassSinceEntry && context.lastPassFailed) return;
+		await startSyncPass(context, undefined, undefined, context.burstSavedPasses);
+		while (context.activeRun !== null && isActive(context)) {
+			await context.activeRun;
 		}
 	}
 

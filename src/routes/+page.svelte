@@ -2002,7 +2002,7 @@
 			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
 			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 			await kitchenSync.sync();
-			if (kitchenSync.snapshot() && !conflicts.length && !syncErrors) {
+			if (sendingSync || (kitchenSync.snapshot() && !conflicts.length && !syncErrors)) {
 				await kitchenSync.sync();
 			}
 			if (kitchenSync.snapshot())

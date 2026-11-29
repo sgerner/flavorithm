@@ -3264,6 +3264,180 @@ test('calling sync() during an active save awaits the in-flight PUT and drains m
 	);
 });
 
+test('queued sync calls preserve MAX_SYNC_CONTINUATIONS bounds during rapid mutations and retry after a transient in-flight failure without duplicating failed passes', async () => {
+	const user = makeUser('bounded-user', 'bounded-home');
+	const base = createNewUserState();
+	let serverState = structuredClone(base);
+	let version = 1;
+	let puts = 0;
+	let mutateInFlight = false;
+	let currentState = structuredClone(base);
+	const statuses: SyncStatus[] = [];
+
+	const controller = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => user,
+		getState: () => currentState,
+		setState: (state) => {
+			currentState = structuredClone(state);
+		},
+		onStatus: (status) => statuses.push(status),
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: `v${version}`,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				puts += 1;
+				version += 1;
+				serverState = requireValidState(state);
+				if (mutateInFlight) {
+					const next = structuredClone(serverState);
+					next.preferences.maxTime = serverState.preferences.maxTime + 1;
+					currentState = next;
+					controller.stage(next);
+				}
+				return { state: structuredClone(serverState), etag: `v${version}` };
+			}
+		})
+	});
+
+	controller.initialize(user, base, 'v1');
+	mutateInFlight = true;
+	const first = structuredClone(base);
+	first.preferences.maxTime = 50;
+	controller.stage(first);
+
+	const initialSync = controller.sync();
+	const overlappingSyncA = controller.sync();
+	const overlappingSyncB = controller.sync();
+	await Promise.all([initialSync, overlappingSyncA, overlappingSyncB]);
+	mutateInFlight = false;
+
+	assert.equal(
+		puts,
+		MAX_SYNC_CONTINUATIONS + 1,
+		'overlapping sync() calls must not reset continuation depth past MAX_SYNC_CONTINUATIONS'
+	);
+	assert.equal(statuses.at(-1)?.pending, true);
+	assert.equal(
+		statuses.at(-1)?.error,
+		'Kitchen changes are updating rapidly. Retry sync to finish saving.'
+	);
+
+	// Explicit retry from idle clears the rapid-update error and saves the remaining edit.
+	await controller.sync();
+	assert.equal(puts, MAX_SYNC_CONTINUATIONS + 2);
+	assert.equal(statuses.at(-1)?.pending, false);
+	assert.equal(statuses.at(-1)?.error, '');
+
+	// Now verify an explicit sync() queued behind a transiently failing in-flight PUT runs its own pass
+	// instead of silently dropping, while two concurrent waiters do not duplicate a still-failing endpoint.
+	const failGate = deferred<{ state: AppState; etag: string }>();
+	let transientMode: 'hold-fail' | 'recover' | 'persistent-fail' = 'hold-fail';
+	let retryPuts = 0;
+	let retryServer = structuredClone(base);
+	const retryHarness = harness({
+		user,
+		storage: memoryStorage(),
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(retryServer),
+				etag: 'r1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				retryPuts += 1;
+				if (transientMode === 'hold-fail' && retryPuts === 1) {
+					return failGate.promise;
+				}
+				if (transientMode === 'persistent-fail') {
+					throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+				}
+				retryServer = requireValidState(state);
+				return { state: structuredClone(retryServer), etag: `r${retryPuts + 1}` };
+			}
+		})
+	});
+
+	retryHarness.controller.initialize(user, base, 'r1');
+	const initialEdit = structuredClone(base);
+	initialEdit.preferences.allergies = 'sesame';
+	retryHarness.controller.stage(initialEdit);
+
+	const failingBackground = retryHarness.controller.sync();
+	for (let i = 0; i < 10 && retryPuts < 1; i += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(retryPuts, 1);
+
+	const midFlightEdit = structuredClone(initialEdit);
+	midFlightEdit.pantry.push({
+		id: 'lentils',
+		name: 'Red lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	retryHarness.controller.stage(midFlightEdit);
+	const queuedExitSync = retryHarness.controller.sync();
+
+	transientMode = 'recover';
+	failGate.reject(Object.assign(new Error('Temporary 503'), { status: 503 }));
+	await Promise.all([failingBackground, queuedExitSync]);
+
+	assert.equal(retryPuts, 2, 'queued sync must attempt its pass after transient in-flight failure');
+	assert.equal(retryHarness.controller.snapshot(), null);
+	assert.equal(retryHarness.statuses.at(-1)?.error, '');
+	assert.deepEqual(
+		retryServer.pantry.map((item) => item.id),
+		['lentils']
+	);
+
+	// If the endpoint continues failing, two concurrent waiters coalesce into a single retry pass.
+	const secondFailGate = deferred<{ state: AppState; etag: string }>();
+	let persistentPuts = 0;
+	const persistentHarness = harness({
+		user,
+		storage: memoryStorage(),
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(base),
+				etag: 'p1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async () => {
+				persistentPuts += 1;
+				if (persistentPuts === 1) return secondFailGate.promise;
+				throw Object.assign(new Error('Offline gateway timeout'), { status: 504 });
+			}
+		})
+	});
+	persistentHarness.controller.initialize(user, base, 'p1');
+	const editP = structuredClone(base);
+	editP.preferences.allergies = 'soy';
+	persistentHarness.controller.stage(editP);
+	const bgFail = persistentHarness.controller.sync();
+	for (let i = 0; i < 10 && persistentPuts < 1; i += 1) {
+		await Promise.resolve();
+	}
+	const waiter1 = persistentHarness.controller.sync();
+	const waiter2 = persistentHarness.controller.sync();
+	secondFailGate.reject(Object.assign(new Error('Offline gateway timeout'), { status: 504 }));
+	await Promise.all([bgFail, waiter1, waiter2]);
+
+	assert.equal(persistentPuts, 2, 'concurrent waiters must not duplicate a failing retry pass');
+	assert.equal(persistentHarness.statuses.at(-1)?.pending, true);
+	assert.equal(persistentHarness.statuses.at(-1)?.error, 'Offline gateway timeout');
+});
+
 function createReloadRng(seed: number): () => number {
 	let state = seed >>> 0;
 	return () => {
