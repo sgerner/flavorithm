@@ -1514,6 +1514,32 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 					'/api/ai must not be called when photo-free URL import routes to /api/recipe-import'
 				);
 			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								models: [
+									{
+										id: 'gpt-4o-mini',
+										name: 'GPT-4o mini',
+										reasoning: { efforts: [], toggle: false }
+									},
+									{
+										id: 'o3-mini',
+										name: 'o3-mini',
+										reasoning: { efforts: ['low', 'medium', 'high'], toggle: false }
+									}
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
 			return new Response(
 				JSON.stringify({
 					ok: true,
@@ -1813,6 +1839,19 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		};
 		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
 		assert.equal(importApi.showSettingsRecovery, true);
+
+		// 6. Reasoning-capable models under Model default attach reasoning: {}, whereas empty-controls models omit reasoning.
+		api.kitchen.preferences.model = 'o3-mini';
+		api.kitchen.preferences.reasoning = undefined;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.deepEqual(recipeImportBodies.at(-1), {
+			url: 'https://blog.example.test/unstructured-chili',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'o3-mini',
+			apiKey: 'sk-connected-after-422',
+			reasoning: {}
+		});
 	} finally {
 		disposeImport();
 		harness.dispose();

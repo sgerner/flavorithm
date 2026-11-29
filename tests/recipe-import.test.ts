@@ -1571,6 +1571,12 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 					reasoning: true,
 					reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
 					modalities: { input: ['text'], output: ['text'] }
+				},
+				'gpt-5-codex': {
+					name: 'GPT-5 Codex',
+					reasoning: true,
+					reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+					modalities: { input: ['text', 'image'], output: ['text'] }
 				}
 			}
 		}
@@ -1758,23 +1764,49 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 		earliestRefreshAt: 0
 	});
 	let chatgptAttempts = 0;
+	let observedCodexInstructions = '';
 	const retriedImportRes = await recipeImportRoute.POST(
 		createRouteEvent({
 			ip: '198.51.100.56',
 			user: quotaUser.user,
 			body: {
 				url: 'https://recipes.example.com/unstructured-polenta',
+				notes: 'Finish with smoked paprika',
 				provider: 'chatgpt',
 				model: 'gpt-5-codex',
-				connectionId: retryGrant.id
+				connectionId: retryGrant.id,
+				reasoning: { effort: 'high' }
 			},
-			fetcher: async () => {
+			fetcher: async (input, init) => {
+				const reqUrl = String(input);
+				if (reqUrl.includes('models.dev/api.json')) {
+					return Response.json(modelCatalog);
+				}
+				if (reqUrl.includes('/codex/models')) {
+					return Response.json({
+						models: [
+							{
+								slug: 'gpt-5-codex',
+								display_name: 'GPT-5 Codex',
+								visibility: 'list',
+								supported_reasoning_levels: []
+							}
+						]
+					});
+				}
 				chatgptAttempts += 1;
 				if (chatgptAttempts === 1) {
 					return Response.json({ error: { message: 'Token revoked' } }, { status: 401 });
 				}
+				const payloadBody = JSON.parse(String(init?.body ?? '{}')) as {
+					input?: Array<{ content?: Array<{ text?: string }> }>;
+					reasoning?: { effort?: string };
+				};
+				assert.equal(payloadBody.reasoning?.effort, 'high');
+				observedCodexInstructions = payloadBody.input?.[0]?.content?.[0]?.text ?? '';
+				const wrappedDraft = `<think>Extracting polenta draft with paprika note.</think>\n${JSON.stringify(polentaDraft)}`;
 				const sse =
-					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(polentaDraft) })}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: wrappedDraft })}\r\n\r\n` +
 					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
 					'data: [DONE]\r\n\r\n';
 				return new Response(sse, {
@@ -1788,6 +1820,7 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 	assert.equal(retriedImportRes.status, 200);
 	assert.equal(chatgptAttempts, 2);
 	assert.equal(oauthRefreshCalls, 1);
+	assert.match(observedCodexInstructions, /Finish with smoked paprika/);
 
 	// Invalid reasoning failed before consuming ai-user quota, and the retried ChatGPT import consumed only 1 ai-user slot,
 	// so 29 ai-user slots remain (verified via 28 catalog-validated calls on /api/recipe-import before recipe-import-user cap).
