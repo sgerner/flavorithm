@@ -223,6 +223,53 @@ export function previewButlerCommand(
 	kitchen: AppState,
 	batch: unknown[] = []
 ): string {
+	let batchRecipes: Map<string, AppState['recipes'][number]> | undefined;
+	let batchMeals: Map<string, AppState['meals'][number]> | undefined;
+	let kitchenRecipesById: Map<string, AppState['recipes'][number]> | undefined;
+	let recipeMissCount = 0;
+
+	function ensureBatchIndex() {
+		if (batchRecipes && batchMeals) return;
+		batchRecipes = new Map();
+		batchMeals = new Map();
+		for (const raw of batch) {
+			const entry = raw as Record<string, unknown> | undefined;
+			if (entry?.type === 'recipe.upsert') {
+				const recipe = entry.recipe as AppState['recipes'][number] | undefined;
+				if (recipe?.id) batchRecipes.set(recipe.id, recipe);
+			} else if (entry?.type === 'meal.upsert') {
+				const meal = entry.meal as AppState['meals'][number] | undefined;
+				if (meal?.id) batchMeals.set(meal.id, meal);
+			}
+		}
+	}
+
+	function lookupRecipe(id: string | undefined) {
+		if (!id) return undefined;
+		if (batch.length > 0) {
+			ensureBatchIndex();
+			const fromBatch = batchRecipes!.get(id);
+			if (fromBatch) return fromBatch;
+		}
+		if (kitchenRecipesById) return kitchenRecipesById.get(id);
+		if (recipeMissCount > 0) {
+			kitchenRecipesById = new Map(kitchen.recipes.map((item) => [item.id, item]));
+			return kitchenRecipesById.get(id);
+		}
+		recipeMissCount += 1;
+		return kitchen.recipes.find((item) => item.id === id);
+	}
+
+	function lookupMeal(id: string | undefined) {
+		if (!id) return undefined;
+		if (batch.length > 0) {
+			ensureBatchIndex();
+			const fromBatch = batchMeals!.get(id);
+			if (fromBatch) return fromBatch;
+		}
+		return kitchen.meals.find((item) => item.id === id);
+	}
+
 	function format(value: unknown, depth = 0): string {
 		if (Array.isArray(value))
 			return value.map((item, i) => `${i + 1}. ${format(item, depth)}`).join('\n');
@@ -230,8 +277,11 @@ export function previewButlerCommand(
 			return Object.entries(value)
 				.filter(([key]) => key !== 'type' && key !== 'id' && key !== 'image')
 				.map(([key, item]) => {
-					if (key === 'recipeId')
-						return `Recipe: ${findRecipe(String(item), kitchen, batch)?.title ?? String(item)}`;
+					if (key === 'recipeId') {
+						const recipeKey =
+							typeof item === 'string' ? item : item == null ? undefined : String(item);
+						return `Recipe: ${lookupRecipe(recipeKey)?.title ?? String(item)}`;
+					}
 					return `${words(key)}: ${typeof item === 'object' ? '\n' : ''}${format(item, depth + 1)}`;
 				})
 				.join('\n');
@@ -242,8 +292,8 @@ export function previewButlerCommand(
 	const type = record?.type;
 	if (type === 'meal.complete') {
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = findMeal(mealId, kitchen, batch);
-		const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+		const meal = lookupMeal(mealId);
+		const title = lookupRecipe(meal?.recipeId)?.title ?? 'Meal';
 		const deductPantry = record?.deductPantry === true;
 		const leftovers =
 			clampLeftovers(
@@ -262,11 +312,11 @@ export function previewButlerCommand(
 	if (type === 'meal.upsert' && record?.meal && typeof record.meal === 'object') {
 		const mealData = record.meal as Record<string, unknown>;
 		const existing =
-			typeof mealData.id === 'string'
+			typeof mealData.id === 'string' && mealData.id
 				? kitchen.meals.find((item) => item.id === mealData.id)
 				: undefined;
 		const recipeId = typeof mealData.recipeId === 'string' ? mealData.recipeId : undefined;
-		const title = findRecipe(recipeId, kitchen, batch)?.title ?? 'Meal';
+		const title = lookupRecipe(recipeId)?.title ?? 'Meal';
 		const servings = typeof mealData.servings === 'number' ? mealData.servings : undefined;
 		const requestedLeftovers =
 			typeof mealData.leftoverServings === 'number' ? mealData.leftoverServings : undefined;
@@ -283,20 +333,25 @@ export function previewButlerCommand(
 	}
 	if (type === 'meal.delete') {
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = findMeal(mealId, kitchen, batch);
-		const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+		const meal = lookupMeal(mealId);
+		const title = lookupRecipe(meal?.recipeId)?.title ?? 'Meal';
 		return [title, meal ? `Meal: ${meal.slot} · ${meal.date}` : 'Remove from meal plan']
 			.filter(Boolean)
 			.join('\n');
 	}
 
-	const target = typeof record?.id === 'string' ? record.id : undefined;
-	const mealTarget = findMeal(target, kitchen, batch);
-	const name =
-		findRecipe(target, kitchen, batch)?.title ??
-		(mealTarget ? findRecipe(mealTarget.recipeId, kitchen, batch)?.title : undefined) ??
-		kitchen.pantry.find((item) => item.id === target)?.name ??
-		kitchen.shopping.find((item) => item.id === target)?.name;
+	const target = typeof record?.id === 'string' && record.id ? record.id : undefined;
+	let name: string | undefined;
+	if (target) {
+		name = lookupRecipe(target)?.title;
+		if (!name) {
+			const mealTarget = lookupMeal(target);
+			name =
+				(mealTarget ? lookupRecipe(mealTarget.recipeId)?.title : undefined) ??
+				kitchen.pantry.find((item) => item.id === target)?.name ??
+				kitchen.shopping.find((item) => item.id === target)?.name;
+		}
+	}
 	return [name, format(command)].filter(Boolean).join('\n') || 'Kitchen update';
 }
 

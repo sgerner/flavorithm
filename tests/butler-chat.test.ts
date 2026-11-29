@@ -422,3 +422,64 @@ test('null request result from AI setup detour rolls back unanswered turn, resto
 	assert.equal(harness.messages.length, 2);
 	assert.equal(harness.messages[1].actions?.[0]?.status, 'pending');
 });
+
+test('createButlerChat reuses non-empty getSnapshot and forwards snapshot to request', async () => {
+	const kitchen = createInitialState();
+	const memoizedSnapshot = JSON.stringify(kitchen);
+	let getKitchenCalls = 0;
+	let currentOpenSnapshot = memoizedSnapshot;
+	const forwardedSnapshots: Array<string | undefined> = [];
+	let messages: ButlerChatMessage[] = [];
+	let draft = '';
+	let recipeDrafts: Recipe[] = [];
+	let busy = false;
+	let error = '';
+	let failedPrompt = '';
+
+	const chat = createButlerChat({
+		getKitchen: () => {
+			getKitchenCalls += 1;
+			return kitchen;
+		},
+		getSnapshot: () => currentOpenSnapshot,
+		getOwner: () => 'user-1:house-1',
+		isWorking: () => busy,
+		getDraft: () => draft,
+		setDraft: (value) => {
+			draft = value;
+		},
+		getMessages: () => messages,
+		setMessages: (value) => {
+			messages = value;
+		},
+		getRecipeDrafts: () => recipeDrafts,
+		setRecipeDrafts: (value) => {
+			recipeDrafts = value;
+		},
+		setBusy: (value) => {
+			busy = value;
+		},
+		setError: (value) => {
+			error = value;
+		},
+		getFailedPrompt: () => failedPrompt,
+		setFailedPrompt: (value) => {
+			failedPrompt = value;
+		},
+		request: async (_prompt, _history, _signal, _drafts, snapshot) => {
+			forwardedSnapshots.push(snapshot);
+			return { reply: 'Right away.', commands: [] };
+		}
+	});
+
+	await chat.send('Check pantry');
+	assert.equal(getKitchenCalls, 0);
+	assert.deepEqual(forwardedSnapshots, [memoizedSnapshot]);
+	assert.equal(messages[1]?.snapshot, memoizedSnapshot);
+
+	// Empty getSnapshot (e.g. closed panel) falls back to JSON.stringify(getKitchen())
+	currentOpenSnapshot = '';
+	await chat.send('Check meals');
+	assert.equal(getKitchenCalls, 1);
+	assert.equal(forwardedSnapshots[1], memoizedSnapshot);
+});

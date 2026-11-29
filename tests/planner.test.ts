@@ -40,6 +40,7 @@ const { MAX_RECIPES } = recipeCollectionMod;
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	flush: (fn?: () => void) => void;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -107,6 +108,13 @@ function injectPlannerHook(svelteSource: string): string {
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
+		navigate,
+		askButler,
+		applyButler,
+		get apiKey() { return apiKey; },
+		set apiKey(value: string) { apiKey = value; },
+		setChatGPT: (value: typeof chatGPT) => { chatGPT = value; },
+		triggerToastUndo: () => { toastUndo?.(); },
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
 		get online() { return online; },
@@ -199,6 +207,32 @@ type PlannerHarnessApi = {
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
+	navigate: (id: string) => void;
+	askButler: (
+		message: string,
+		history: { role: 'user' | 'assistant'; content: string }[],
+		signal?: AbortSignal,
+		recipeDrafts?: Recipe[],
+		initialSnapshot?: string
+	) => Promise<{ reply: string; commands: unknown[]; droppedCommands?: number } | null>;
+	applyButler: (commands: unknown[], expectedSnapshot: string, currentSnapshot?: string) => string;
+	apiKey: string;
+	setChatGPT: (value: {
+		available: boolean;
+		mode: 'hosted' | 'local' | 'device' | 'unavailable';
+		accounts: Array<{
+			id: string;
+			email?: string;
+			planType?: string;
+			connected: boolean;
+			planEnabled: boolean;
+			needsReauth: boolean;
+			updatedAt: string;
+		}>;
+		host: { enabled: boolean; model: string } | null;
+		canManageHost: boolean;
+	}) => void;
+	triggerToastUndo: () => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
 	online: boolean;
@@ -369,7 +403,12 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 	return { html: rendered.body, api: captured };
 }
 
-function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolean }) {
+function createReactivePlanner(options?: {
+	fetch?: typeof fetch;
+	onLine?: boolean;
+	onJsonStringify?: (value: unknown) => void;
+	onJsonParse?: (text: string) => void;
+}) {
 	const modMap = createModuleMap();
 	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
@@ -441,7 +480,20 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		Array,
 		Object,
 		Math,
-		JSON,
+		JSON: {
+			stringify: (
+				value: unknown,
+				replacer?: Parameters<typeof JSON.stringify>[1],
+				space?: Parameters<typeof JSON.stringify>[2]
+			) => {
+				options?.onJsonStringify?.(value);
+				return JSON.stringify(value, replacer as never, space);
+			},
+			parse: (text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+				options?.onJsonParse?.(text);
+				return JSON.parse(text, reviver);
+			}
+		},
 		RegExp,
 		Error,
 		TypeError,
@@ -1221,6 +1273,229 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('askButler and applyButler reuse verified snapshots, recompute on connection refresh or inline edit commit, and preserve stale checks and undo', async () => {
+	const stringifyTargets: unknown[] = [];
+	let parseCount = 0;
+	const aiPayloads: Array<Record<string, unknown>> = [];
+
+	const harness = createReactivePlanner({
+		onJsonStringify: (value) => {
+			stringifyTargets.push(value);
+		},
+		onJsonParse: () => {
+			parseCount += 1;
+		},
+		fetch: (async (input, init) => {
+			if (input === '/api/ai') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				aiPayloads.push(body);
+				return Response.json({ reply: 'Order restored.', commands: [] });
+			}
+			if (input === '/api/connections/chatgpt') {
+				// Simulate async connection refresh enabling host AI and mutating kitchen in the meantime
+				harness.api.kitchen.pantry = [
+					...harness.api.kitchen.pantry,
+					{ id: 'async-shallot', name: 'Shallot', quantity: 4, unit: 'each', category: 'Produce' }
+				];
+				return Response.json({
+					available: true,
+					mode: 'device',
+					accounts: [],
+					host: { enabled: true, model: 'gpt-5.2-codex' },
+					canManageHost: false
+				});
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch
+	});
+
+	try {
+		const { api } = harness;
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		api.user = {
+			id: 'butler-cook',
+			name: 'Ada Lovelace',
+			email: 'ada@example.test',
+			householdId: 'house-butler'
+		};
+		const initial = dataMod.createInitialState();
+		initial.preferences.provider = 'openai';
+		initial.preferences.model = 'gpt-4.1';
+		initial.preferences.usePersonalAI = true;
+		initial.pantry = [
+			{
+				id: 'garlic-1',
+				name: 'Garlic',
+				quantity: 4,
+				unit: 'clove',
+				category: 'Produce',
+				expires: undefined
+			}
+		];
+		api.kitchen = initial;
+		api.apiKey = 'sk-test-key';
+		svelteClient.flush();
+
+		// 1. Ready personal AI path: askButler reuses caller-provided snapshot without re-stringifying kitchen
+		const verifiedSnapshot = JSON.stringify(api.kitchen);
+		stringifyTargets.length = 0;
+		parseCount = 0;
+
+		const reply = await api.askButler('Plan dinner', [], undefined, [], verifiedSnapshot);
+		assert.equal(reply?.reply, 'Order restored.');
+		assert.equal(
+			stringifyTargets.some((target) => target === api.kitchen),
+			false,
+			'askButler should not re-stringify reactive kitchen when initialSnapshot is valid'
+		);
+		// Only context object + fetch request body should be stringified
+		assert.equal(stringifyTargets.length, 2);
+		assert.equal(parseCount, 1);
+		const sentContext = JSON.parse(String(aiPayloads[0]?.context ?? '{}')) as AppState;
+		assert.equal(sentContext.recipes.length, initial.recipes.length);
+		assert.equal(sentContext.pantry[0]?.id, 'garlic-1');
+
+		// Direct askButler caller without snapshot parameter still works unchanged
+		stringifyTargets.length = 0;
+		await api.askButler('Second question', []);
+		assert.equal(
+			stringifyTargets.filter((target) => target === api.kitchen).length,
+			1,
+			'direct askButler without snapshot should stringify kitchen once'
+		);
+
+		// 2. Async needAI connection refresh path: askButler recomputes JSON.stringify(kitchen) instead of reusing stale snapshot
+		api.apiKey = '';
+		api.kitchen.preferences.usePersonalAI = false;
+		api.setChatGPT({
+			available: true,
+			mode: 'device',
+			accounts: [],
+			host: null,
+			canManageHost: false
+		});
+		svelteClient.flush();
+		const preRefreshSnapshot = JSON.stringify(api.kitchen);
+		stringifyTargets.length = 0;
+
+		await api.askButler('Use host AI', [], undefined, [], preRefreshSnapshot);
+		svelteClient.flush();
+		assert.ok(
+			stringifyTargets.filter((target) => target === api.kitchen).length >= 1,
+			'askButler must recompute JSON.stringify(kitchen) when needAI refreshes connections'
+		);
+		const refreshedContext = JSON.parse(String(aiPayloads.at(-1)?.context ?? '{}')) as AppState;
+		assert.equal(
+			refreshedContext.pantry.some((item) => item.id === 'async-shallot'),
+			true
+		);
+
+		// 3. applyButler reuses verified currentSnapshot, parses expectedSnapshot once, and serializes result.state before proxy assignment
+		const beforeApplySnapshot = JSON.stringify(api.kitchen);
+		stringifyTargets.length = 0;
+		parseCount = 0;
+
+		const appliedSnapshot = api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: { id: 'thyme-1', name: 'Thyme', quantity: 2, unit: 'bunch', category: 'Produce' }
+				}
+			],
+			beforeApplySnapshot,
+			beforeApplySnapshot
+		);
+
+		assert.equal(
+			stringifyTargets.some((target) => target === api.kitchen),
+			false,
+			'applyButler should serialize plain result.state before proxy assignment instead of reactive kitchen'
+		);
+		assert.equal(stringifyTargets.length, 1);
+		assert.equal(parseCount, 1);
+		svelteClient.flush();
+		assert.equal(appliedSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'thyme-1'),
+			true
+		);
+
+		// Stale snapshot check rejects mismatched proposals
+		assert.throws(
+			() =>
+				api.applyButler(
+					[{ type: 'pantry.delete', id: 'thyme-1' }],
+					beforeApplySnapshot,
+					appliedSnapshot
+				),
+			/kitchen changed since this proposal/i
+		);
+		assert.throws(
+			() => api.applyButler([{ type: 'pantry.delete', id: 'thyme-1' }], beforeApplySnapshot),
+			/kitchen changed since this proposal/i
+		);
+
+		// Undo restores previousKitchen with undefined fields stripped identically to JSON.parse
+		api.triggerToastUndo();
+		svelteClient.flush();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'thyme-1'),
+			false
+		);
+		assert.equal('expires' in api.kitchen.pantry[0]!, false);
+		assert.equal(JSON.stringify(api.kitchen), beforeApplySnapshot);
+
+		// 4. Undo guard refuses to overwrite intervening kitchen edits after applyButler
+		const secondApplied = api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: { id: 'basil-1', name: 'Basil', quantity: 1, unit: 'bunch', category: 'Produce' }
+				}
+			],
+			beforeApplySnapshot
+		);
+		svelteClient.flush();
+		assert.equal(secondApplied, JSON.stringify(api.kitchen));
+		api.kitchen.pantry = [
+			...api.kitchen.pantry,
+			{ id: 'intervening', name: 'Lemon', quantity: 3, unit: 'each', category: 'Produce' }
+		];
+		svelteClient.flush();
+		api.triggerToastUndo();
+		assert.match(api.toast, /kitchen changed again/i);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'intervening'),
+			true
+		);
+
+		// 5. Inline pantry edit committed by navigate effect recomputes appliedSnapshot from post-commit kitchen
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('11');
+		svelteClient.flush();
+		const beforeNavigateSnapshot = JSON.stringify(api.kitchen);
+		stringifyTargets.length = 0;
+
+		const navAppliedSnapshot = api.applyButler(
+			[{ type: 'navigate', page: 'pantry' }],
+			beforeNavigateSnapshot,
+			beforeNavigateSnapshot
+		);
+		assert.equal(
+			stringifyTargets.filter((target) => target === api.kitchen).length,
+			1,
+			'applyButler must recompute JSON.stringify(kitchen) when navigate commits inline edits'
+		);
+		svelteClient.flush();
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 11);
+		assert.equal(navAppliedSnapshot, JSON.stringify(api.kitchen));
 	} finally {
 		harness.dispose();
 	}

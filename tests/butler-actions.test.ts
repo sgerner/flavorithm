@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as svelte from 'svelte';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import { applyButlerCommands } from '../src/lib/butler.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import { buildButlerActions, previewButlerCommand } from '../src/lib/butler-actions.ts';
+import type { AppState, Recipe } from '../src/lib/types.ts';
 
 test('independent recipe and pantry changes become readable individual cards', () => {
 	const kitchen = createInitialState();
@@ -340,4 +351,520 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	const deletePreview = previewButlerCommand({ type: 'meal.delete', id: meal.id }, kitchen);
 	assert.match(deletePreview, new RegExp(recipe.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 	assert.doesNotMatch(deletePreview, /Kitchen update/);
+});
+
+test('previewButlerCommand skips collection scans when target id is undefined and indexes batch lookups', () => {
+	const baseKitchen = createInitialState();
+	let recipeReads = 0;
+	let mealReads = 0;
+	let pantryReads = 0;
+	let shoppingReads = 0;
+
+	const wrapCollection = <T>(items: T[], onRead: () => void): T[] =>
+		new Proxy(items, {
+			get(target, prop, receiver) {
+				if (typeof prop === 'string' && /^\d+$/.test(prop)) onRead();
+				return Reflect.get(target, prop, receiver);
+			}
+		});
+
+	const countedKitchen: AppState = {
+		...baseKitchen,
+		recipes: wrapCollection(baseKitchen.recipes, () => {
+			recipeReads += 1;
+		}),
+		meals: wrapCollection(baseKitchen.meals, () => {
+			mealReads += 1;
+		}),
+		pantry: wrapCollection(baseKitchen.pantry, () => {
+			pantryReads += 1;
+		}),
+		shopping: wrapCollection(baseKitchen.shopping, () => {
+			shoppingReads += 1;
+		})
+	};
+
+	// Commands without a top-level target id must not scan recipes, meals, pantry, or shopping
+	const idFreeCommands: unknown[] = [
+		{
+			type: 'pantry.upsert',
+			item: { id: 'herb-1', name: 'Chives', quantity: 1, unit: 'bunch', category: 'Produce' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseKitchen.recipes[0], id: 'new-stew', title: 'Chickpea Stew' }
+		},
+		{
+			type: 'shopping.upsert',
+			item: { id: 'shop-1', name: 'Olive oil', quantity: 1, unit: 'bottle', checked: false }
+		},
+		{ type: 'shopping.generate', weekStart: '2026-10-19' },
+		{ type: 'preferences.update', preferences: { diet: 'Vegetarian' } },
+		{ type: 'navigate', page: 'planner' },
+		{ type: 'ui', action: 'settings' }
+	];
+	for (const cmd of idFreeCommands) {
+		const text = previewButlerCommand(cmd, countedKitchen, idFreeCommands);
+		assert.ok(text.length > 0);
+	}
+	assert.equal(recipeReads, 0);
+	assert.equal(mealReads, 0);
+	assert.equal(pantryReads, 0);
+	assert.equal(shoppingReads, 0);
+
+	// Batch lookups index recipe.upsert and meal.upsert in a single pass with last-write-wins precedence
+	let batchReads = 0;
+	const rawBatch: unknown[] = [
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseKitchen.recipes[0], id: 'batch-recipe', title: 'Draft Broth' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseKitchen.recipes[0], id: 'batch-recipe', title: 'Refined Golden Broth' }
+		},
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'batch-meal',
+				date: '2026-10-25',
+				slot: 'Dinner',
+				recipeId: 'batch-recipe',
+				servings: 4
+			}
+		}
+	];
+	const countedBatch = wrapCollection(rawBatch, () => {
+		batchReads += 1;
+	});
+
+	const completePreview = previewButlerCommand(
+		{ type: 'meal.complete', id: 'batch-meal', deductPantry: true, leftoverServings: 1 },
+		countedKitchen,
+		countedBatch
+	);
+	assert.match(completePreview, /^Refined Golden Broth/m);
+	assert.match(completePreview, /Meal: Dinner · 2026-10-25 · 4 servings/);
+	assert.equal(
+		batchReads,
+		rawBatch.length,
+		'batch should be indexed once across meal + recipe lookup'
+	);
+	assert.equal(mealReads, 0, 'batch meal hit should skip kitchen.meals scan');
+	assert.equal(recipeReads, 0, 'batch recipe hit should skip kitchen.recipes scan');
+
+	// Multiple nested recipeId lookups within a single command index batch once and kitchen.recipes at most once per item
+	batchReads = 0;
+	recipeReads = 0;
+	const multiRefPreview = previewButlerCommand(
+		{
+			type: 'custom',
+			items: [
+				{ recipeId: 'batch-recipe' },
+				{ recipeId: baseKitchen.recipes.at(-1)!.id },
+				{ recipeId: 'missing-1' },
+				{ recipeId: 'missing-2' },
+				{ recipeId: baseKitchen.recipes[0]!.id }
+			]
+		},
+		countedKitchen,
+		countedBatch
+	);
+	assert.match(multiRefPreview, /Recipe: Refined Golden Broth/);
+	assert.match(multiRefPreview, new RegExp(`Recipe: ${baseKitchen.recipes[0]!.title}`));
+	assert.equal(batchReads, rawBatch.length);
+	assert.ok(
+		recipeReads <= baseKitchen.recipes.length * 2,
+		`expected indexed kitchen.recipes fallback instead of repeated linear scans, got ${recipeReads}`
+	);
+});
+
+test('ButlerChat memoizes one open-gated snapshot per state change and defers details previews until expanded', async () => {
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+		flush: (fn?: () => void) => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	const rawButlerSource = readFileSync('src/lib/components/ButlerChat.svelte', 'utf8');
+	const scriptStart = rawButlerSource.indexOf('<script lang="ts">');
+	const scriptClose = rawButlerSource.indexOf('</script>', scriptStart);
+	assert.notEqual(scriptStart, -1);
+	assert.notEqual(scriptClose, -1);
+
+	const hookSnippet = `
+	(globalThis as any).__onButlerInit?.({
+		get currentSnapshot() { return currentSnapshot; },
+		get messages() { return messages; },
+		set messages(value: Message[]) { messages = value; },
+		get expandedDetails() { return expandedDetails; },
+		setDetailOpen: (key: string, isOpen: boolean) => {
+			expandedDetails[key] = isOpen;
+		},
+		send,
+		clear,
+		applyAction,
+		preview
+	});
+`;
+	const hookedButlerSource =
+		rawButlerSource.slice(0, scriptClose) + hookSnippet + rawButlerSource.slice(scriptClose);
+
+	const serverJs = ts.transpileModule(
+		compile(hookedButlerSource, {
+			filename: 'src/lib/components/ButlerChat.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let previewCalls = 0;
+	let stringifyKitchenCalls = 0;
+	let trackedKitchenRef: unknown;
+
+	const makeSandbox = (onInit?: (api: any) => void, clientMode = false) => {
+		const exports: { default?: any } = {};
+		const modMap: Record<string, unknown> = {
+			svelte: clientMode ? { ...svelte, onDestroy: () => {} } : svelte,
+			'svelte/internal/client': svelteClient,
+			'svelte/internal/disclose-version': {},
+			'svelte/internal/server': svelteServer,
+			'@lucide/svelte': iconProxy,
+			'./BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+			'./ChatMarkdown.svelte': { __esModule: true, default: noopComponent },
+			'#lib/ai-continuation.ts': aiContinuationMod,
+			'#lib/butler-actions.ts': {
+				...butlerActionsMod,
+				previewButlerCommand: (command: unknown, kitchen: AppState, batch?: unknown[]) => {
+					previewCalls += 1;
+					return butlerActionsMod.previewButlerCommand(command, kitchen, batch);
+				}
+			},
+			'#lib/butler-chat.ts': butlerChatMod,
+			'#lib/focus.ts': { focusTrap: () => ({}) }
+		};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected ButlerChat dependency ${id}`);
+			},
+			Date,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON: {
+				stringify: (value: unknown) => {
+					if (value === trackedKitchenRef) stringifyKitchenCalls += 1;
+					return JSON.stringify(value);
+				},
+				parse: JSON.parse
+			},
+			Error,
+			DOMException,
+			AbortController,
+			Promise,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			window: {
+				innerHeight: 900,
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				matchMedia: () => ({ matches: true })
+			}
+		};
+		sandbox.globalThis = sandbox;
+		sandbox.__onButlerInit = onInit;
+		return { sandbox, exports };
+	};
+
+	const sampleKitchen = createInitialState();
+	trackedKitchenRef = sampleKitchen;
+	const baselineSnapshot = JSON.stringify(sampleKitchen);
+	const fiveActions = buildButlerActions(
+		Array.from({ length: 5 }, (_, index) => ({
+			type: 'pantry.upsert',
+			item: {
+				id: `card-${index}`,
+				name: `Herb ${index}`,
+				quantity: index + 1,
+				unit: 'bunch',
+				category: 'Produce'
+			}
+		})),
+		sampleKitchen
+	).map((action) => ({ ...action, status: 'pending' as const }));
+
+	// 1. SSR with open=false: zero JSON.stringify(kitchen) calls and zero previewButlerCommand calls
+	previewCalls = 0;
+	stringifyKitchenCalls = 0;
+	{
+		const { sandbox, exports } = makeSandbox((api) => {
+			api.messages = [
+				{
+					id: 1,
+					role: 'assistant',
+					content: 'Proposed herbs.',
+					actions: fiveActions,
+					snapshot: baselineSnapshot
+				}
+			];
+		});
+		runInNewContext(serverJs, sandbox);
+		const closedHtml = render(exports.default, {
+			props: {
+				kitchen: sampleKitchen,
+				owner: 'u1:h1',
+				open: false,
+				request: async () => null,
+				apply: () => baselineSnapshot
+			}
+		}).body;
+		assert.equal(stringifyKitchenCalls, 0);
+		assert.equal(previewCalls, 0);
+		assert.doesNotMatch(closedHtml, /action-details/);
+	}
+
+	// 2. SSR with open=true and 5 pending cards (all <details> closed): single JSON.stringify(kitchen), zero previews
+	previewCalls = 0;
+	stringifyKitchenCalls = 0;
+	{
+		const { sandbox, exports } = makeSandbox((api) => {
+			api.messages = [
+				{
+					id: 1,
+					role: 'assistant',
+					content: 'Proposed herbs.',
+					actions: structuredClone(fiveActions),
+					snapshot: baselineSnapshot
+				}
+			];
+		});
+		runInNewContext(serverJs, sandbox);
+		const openClosedDetailsHtml = render(exports.default, {
+			props: {
+				kitchen: sampleKitchen,
+				owner: 'u1:h1',
+				open: true,
+				request: async () => null,
+				apply: () => baselineSnapshot
+			}
+		}).body;
+		assert.equal(
+			stringifyKitchenCalls,
+			1,
+			'expected exactly one JSON.stringify(kitchen) across 5 pending cards'
+		);
+		assert.equal(previewCalls, 0, 'closed <details> must not run previewButlerCommand');
+		assert.match(openClosedDetailsHtml, /<summary[^>]*>Details<\/summary>/);
+		assert.doesNotMatch(openClosedDetailsHtml, /class="action-details/);
+		assert.doesNotMatch(openClosedDetailsHtml, /stale-proposal/);
+	}
+
+	// 3. SSR with one <details> expanded + stale snapshot: renders .action-details with ARIA region only for expanded card, and shows stale notice once
+	previewCalls = 0;
+	stringifyKitchenCalls = 0;
+	{
+		const { sandbox, exports } = makeSandbox((api) => {
+			api.messages = [
+				{
+					id: 1,
+					role: 'assistant',
+					content: 'Proposed herbs.',
+					actions: structuredClone(fiveActions),
+					snapshot: '{"stale":true}'
+				}
+			];
+			api.setDetailOpen(`1:${fiveActions[0]!.id}`, true);
+		});
+		runInNewContext(serverJs, sandbox);
+		const expandedHtml = render(exports.default, {
+			props: {
+				kitchen: sampleKitchen,
+				owner: 'u1:h1',
+				open: true,
+				request: async () => null,
+				apply: () => baselineSnapshot
+			}
+		}).body;
+		assert.equal(stringifyKitchenCalls, 1);
+		assert.equal(
+			previewCalls,
+			1,
+			'only the single expanded disclosure should run previewButlerCommand'
+		);
+		assert.match(
+			expandedHtml,
+			/class="action-details[^"]*"[^>]*role="region"[^>]*aria-label="Herb 0 details"/
+		);
+		assert.match(expandedHtml, /stale-proposal/);
+	}
+
+	// 4. Client reactive harness: open-gated $derived memoization, snapshot forwarding in send/applyAction, and clear/owner resets
+	const scriptOnlyButler = hookedButlerSource.slice(
+		0,
+		hookedButlerSource.indexOf('</script>', scriptStart) + '</script>'.length
+	);
+	const clientButlerJs = ts.transpileModule(
+		compile(scriptOnlyButler, {
+			filename: 'src/lib/components/ButlerChat.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const hostScript = `<script lang="ts">
+		let kitchen = $state((globalThis as any).__initialKitchen);
+		let open = $state(false);
+		let owner = $state('user-1:house-1');
+		(globalThis as any).__onHostInit({
+			get kitchen() { return kitchen; },
+			set kitchen(v: any) { kitchen = v; },
+			mutatePantryName(name: string) { kitchen.pantry[0].name = name; },
+			get open() { return open; },
+			set open(v: boolean) { open = v; },
+			get owner() { return owner; },
+			set owner(v: string) { owner = v; }
+		});
+	</script>`;
+	const clientHostJs = ts.transpileModule(
+		compile(hostScript, { filename: 'ButlerHost.svelte', generate: 'client' }).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let butlerApi: any;
+	let hostApi: any;
+	const requestSnapshots: Array<string | undefined> = [];
+	const applyCalls: Array<{ expected: string; current?: string }> = [];
+
+	const { sandbox: clientSandbox, exports: butlerClientExports } = makeSandbox((api) => {
+		butlerApi = api;
+	}, true);
+	const hostExports: { default?: any } = {};
+	const hostSandbox: Record<string, unknown> = { ...clientSandbox, exports: hostExports };
+	hostSandbox.globalThis = hostSandbox;
+	clientSandbox.__initialKitchen = createInitialState();
+	hostSandbox.__initialKitchen = clientSandbox.__initialKitchen;
+	hostSandbox.__onHostInit = (api: any) => {
+		hostApi = api;
+	};
+
+	runInNewContext(clientButlerJs, clientSandbox);
+	runInNewContext(clientHostJs, hostSandbox);
+
+	const dispose = svelteClient.effect_root(() => {
+		hostExports.default(null, {});
+		trackedKitchenRef = hostApi.kitchen;
+		butlerClientExports.default(null, {
+			get kitchen() {
+				return hostApi.kitchen;
+			},
+			get owner() {
+				return hostApi.owner;
+			},
+			get open() {
+				return hostApi.open;
+			},
+			set open(value: boolean) {
+				hostApi.open = value;
+			},
+			request: async (
+				_prompt: string,
+				_history: unknown[],
+				_signal?: AbortSignal,
+				_drafts?: Recipe[],
+				snapshot?: string
+			) => {
+				requestSnapshots.push(snapshot);
+				return {
+					reply: 'Prepared two pantry updates.',
+					commands: [
+						{
+							type: 'pantry.upsert',
+							item: { id: 'item-a', name: 'Capers', quantity: 1, unit: 'jar', category: 'Pantry' }
+						},
+						{
+							type: 'pantry.upsert',
+							item: { id: 'item-b', name: 'Olives', quantity: 1, unit: 'jar', category: 'Pantry' }
+						}
+					]
+				};
+			},
+			apply: (commands: unknown[], expectedSnapshot: string, currentSnapshot?: string) => {
+				applyCalls.push({ expected: expectedSnapshot, current: currentSnapshot });
+				const next = applyButlerCommands(JSON.parse(expectedSnapshot), commands).state;
+				const serialized = JSON.stringify(next);
+				hostApi.kitchen = next;
+				trackedKitchenRef = hostApi.kitchen;
+				return serialized;
+			}
+		});
+	});
+
+	try {
+		svelteClient.flush();
+		stringifyKitchenCalls = 0;
+
+		// Closed panel: mutating reactive kitchen does not serialize kitchen
+		hostApi.mutatePantryName('Shallots');
+		svelteClient.flush();
+		assert.equal(butlerApi.currentSnapshot, '');
+		assert.equal(stringifyKitchenCalls, 0);
+
+		// Opening panel computes currentSnapshot once and reuses it across repeated reads, send(), and applyAction()
+		hostApi.open = true;
+		svelteClient.flush();
+		const snap1 = butlerApi.currentSnapshot;
+		const snap2 = butlerApi.currentSnapshot;
+		assert.equal(snap1, snap2);
+		assert.equal(stringifyKitchenCalls, 1);
+
+		await butlerApi.send('Add capers and olives');
+		svelteClient.flush();
+		assert.equal(
+			stringifyKitchenCalls,
+			1,
+			'send() should reuse memoized currentSnapshot without re-stringifying kitchen'
+		);
+		assert.deepEqual(requestSnapshots, [snap1]);
+		assert.equal(butlerApi.messages.length, 2);
+		assert.equal(butlerApi.messages[1].actions.length, 2);
+
+		const assistantMsg = butlerApi.messages[1];
+		const firstAction = assistantMsg.actions[0];
+		await butlerApi.applyAction(assistantMsg, firstAction);
+		svelteClient.flush();
+		assert.equal(applyCalls.length, 1);
+		assert.equal(applyCalls[0]?.expected, snap1);
+		assert.equal(applyCalls[0]?.current, snap1);
+		assert.equal(firstAction.status, 'applied');
+
+		// Expanding a <details> disclosure tracks its key and resets on clear() and owner change
+		const detailKey = `${assistantMsg.id}:${firstAction.id}`;
+		butlerApi.setDetailOpen(detailKey, true);
+		svelteClient.flush();
+		assert.equal(butlerApi.expandedDetails[detailKey], true);
+
+		butlerApi.clear();
+		svelteClient.flush();
+		assert.deepEqual(Object.keys(butlerApi.expandedDetails), []);
+
+		butlerApi.setDetailOpen('99:butler-action-0', true);
+		svelteClient.flush();
+		assert.equal(butlerApi.expandedDetails['99:butler-action-0'], true);
+
+		hostApi.owner = 'user-2:house-2';
+		svelteClient.flush();
+		assert.deepEqual(Object.keys(butlerApi.expandedDetails), []);
+	} finally {
+		dispose();
+	}
 });

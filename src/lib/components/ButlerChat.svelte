@@ -47,9 +47,14 @@
 			prompt: string,
 			history: Turn[],
 			signal?: AbortSignal,
-			recipeDrafts?: Recipe[]
+			recipeDrafts?: Recipe[],
+			snapshot?: string
 		) => Promise<ButlerChatResult | null>;
-		apply: (commands: unknown[], expectedSnapshot: string) => string | Promise<string>;
+		apply: (
+			commands: unknown[],
+			expectedSnapshot: string,
+			currentSnapshot?: string
+		) => string | Promise<string>;
 	} = $props();
 	let recipeDrafts = $state<Recipe[]>([]);
 	let viewportStyle = $state('');
@@ -74,6 +79,7 @@
 	let messages = $state<Message[]>([]);
 	let busy = $state(false);
 	let applying = $state('');
+	let expandedDetails = $state<Record<string, boolean>>({});
 	let error = $state('');
 	let failedPrompt = $state('');
 	let input = $state<HTMLTextAreaElement>();
@@ -94,6 +100,7 @@
 	let reaction = $state<'idle' | 'speaking' | 'pleased'>('idle');
 	let reactionTimer: ReturnType<typeof setTimeout> | undefined;
 	const working = $derived(busy || !!applying);
+	const currentSnapshot = $derived(open ? JSON.stringify(kitchen) : '');
 	const mood = $derived(working ? 'thinking' : error ? 'concerned' : reaction);
 	const actionLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
@@ -146,6 +153,7 @@
 	];
 	const chat = createButlerChat({
 		getKitchen: () => kitchen,
+		getSnapshot: () => (open ? currentSnapshot : ''),
 		getOwner: () => owner,
 		isWorking: () => working,
 		getDraft: () => draft,
@@ -170,7 +178,8 @@
 		setFailedPrompt: (value) => {
 			failedPrompt = value;
 		},
-		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		request: (prompt, history, signal, drafts, snapshot) =>
+			request(prompt, history, signal, drafts, snapshot),
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
@@ -195,6 +204,7 @@
 			error = next.error;
 			failedPrompt = next.failedPrompt;
 			applying = next.applying;
+			expandedDetails = {};
 			open = false;
 		}
 	});
@@ -235,6 +245,7 @@
 		}
 	}
 	function clear() {
+		expandedDetails = {};
 		chat.clear();
 		input?.focus();
 	}
@@ -255,9 +266,10 @@
 		await tick();
 		if (!chat.alive || token !== chat.generation || activeOwner !== owner) return;
 		try {
-			if (message.snapshot !== JSON.stringify(kitchen))
+			const snapshotNow = open ? currentSnapshot : JSON.stringify(kitchen);
+			if (message.snapshot !== snapshotNow)
 				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
-			const snapshot = await apply(action.commands, message.snapshot);
+			const snapshot = await apply(action.commands, message.snapshot, snapshotNow);
 			if (!chat.alive || token !== chat.generation) return;
 			message.snapshot = snapshot;
 			const savedIds = action.commands.flatMap((command) =>
@@ -367,10 +379,13 @@
 							{message.content}
 						</p>{/if}
 					{#if message.actions?.length}
+						{@const hasPendingActions = message.actions.some(
+							(action) => action.status === 'pending'
+						)}
+						{@const staleProposal = hasPendingActions && message.snapshot !== currentSnapshot}
 						<div class="butler-actions">
-							{#each message.actions as action (action.id)}{@const labels = actionLabels.get(
-									`${message.id}:${action.id}`
-								)}
+							{#each message.actions as action (action.id)}{@const actionKey = `${message.id}:${action.id}`}{@const labels =
+									actionLabels.get(actionKey)}
 								<section
 									class="action-card"
 									class:action-applied={action.status === 'applied'}
@@ -381,20 +396,27 @@
 										<strong>{action.title}</strong>
 										<p>{action.summary}</p>
 									</div>
-									<details>
+									<details
+										open={Boolean(expandedDetails[actionKey])}
+										ontoggle={(event) => {
+											expandedDetails[actionKey] = event.currentTarget.open;
+										}}
+									>
 										<summary>Details</summary>
-										<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable command preview needs keyboard focus.) -->
-										<div
-											class="action-details"
-											tabindex="0"
-											role="region"
-											aria-label={labels?.details ?? `${action.title} details`}
-										>
-											{#each action.commands as command}<pre>{preview(
-														command,
-														action.commands
-													)}</pre>{/each}
-										</div>
+										{#if expandedDetails[actionKey]}
+											<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable command preview needs keyboard focus.) -->
+											<div
+												class="action-details"
+												tabindex="0"
+												role="region"
+												aria-label={labels?.details ?? `${action.title} details`}
+											>
+												{#each action.commands as command}<pre>{preview(
+															command,
+															action.commands
+														)}</pre>{/each}
+											</div>
+										{/if}
 									</details>
 									{#if action.status === 'pending'}
 										<div class="action-controls">
@@ -402,9 +424,9 @@
 												class="butler-primary action-button"
 												class:destructive={action.destructive}
 												onclick={() => applyAction(message, action)}
-												disabled={working || message.snapshot !== JSON.stringify(kitchen)}
+												disabled={working || staleProposal}
 											>
-												{#if applying === `${message.id}:${action.id}`}<LoaderCircle
+												{#if applying === actionKey}<LoaderCircle
 														size={15}
 														class="spin"
 													/>{:else if action.destructive}<Trash2
@@ -435,9 +457,7 @@
 										>{/if}
 								</section>
 							{/each}
-							{#if message.actions.some((action) => action.status === 'pending') && message.snapshot !== JSON.stringify(kitchen)}<p
-									class="stale-proposal"
-								>
+							{#if staleProposal}<p class="stale-proposal">
 									Kitchen changed. Ask Basil to update these actions.
 								</p>{/if}
 						</div>

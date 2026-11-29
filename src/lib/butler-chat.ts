@@ -93,6 +93,7 @@ export function shouldRestoreDraft(currentDraft: string, pendingPrompt: string):
 
 export function createButlerChat(options: {
 	getKitchen: () => AppState;
+	getSnapshot?: () => string;
 	getOwner: () => string;
 	isWorking: () => boolean;
 	getDraft: () => string;
@@ -109,7 +110,8 @@ export function createButlerChat(options: {
 		prompt: string,
 		history: ButlerTurn[],
 		signal?: AbortSignal,
-		recipeDrafts?: Recipe[]
+		recipeDrafts?: Recipe[],
+		snapshot?: string
 	) => Promise<ButlerChatResult | null>;
 	timeoutMs?: number;
 	onSpeak?: (duration: number) => void;
@@ -148,7 +150,7 @@ export function createButlerChat(options: {
 		options.setError('');
 		options.setFailedPrompt('');
 		options.setBusy(true);
-		const snapshot = JSON.stringify(options.getKitchen());
+		const snapshot = options.getSnapshot?.() || JSON.stringify(options.getKitchen());
 		const currentController = new AbortController();
 		controller = currentController;
 		requestTimer = setTimeout(
@@ -161,7 +163,8 @@ export function createButlerChat(options: {
 				prompt,
 				history,
 				currentController.signal,
-				options.getRecipeDrafts()
+				options.getRecipeDrafts(),
+				snapshot
 			);
 			currentController.signal.throwIfAborted();
 			if (!alive || token !== generation) return;

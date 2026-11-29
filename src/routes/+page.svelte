@@ -2582,8 +2582,11 @@
 		message: string,
 		history: { role: 'user' | 'assistant'; content: string }[],
 		signal?: AbortSignal,
-		recipeDrafts: Recipe[] = []
+		recipeDrafts: Recipe[] = [],
+		initialSnapshot?: string
 	) {
+		const refreshesConnections =
+			Boolean(user) && !usingHostAI && !kitchen.preferences.usePersonalAI && !hasPersonalAIReady();
 		if (!(await needAI())) {
 			if (recordAIContinuation({ kind: 'butler', prompt: message })) {
 				void butlerChat?.close();
@@ -2593,10 +2596,13 @@
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
-		const snapshot = JSON.stringify(kitchen);
-		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
+		const snapshot =
+			!refreshesConnections && initialSnapshot ? initialSnapshot : JSON.stringify(kitchen);
+		const parsedKitchen = JSON.parse(snapshot) as AppState;
+		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } =
+			parsedKitchen.preferences;
 		const context = JSON.stringify({
-			...JSON.parse(snapshot),
+			...parsedKitchen,
 			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark },
 			today: dateKey(new Date()),
 			availableThemes: themes,
@@ -2626,14 +2632,24 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+	function applyButler(commands: unknown[], expectedSnapshot: string, currentSnapshot?: string) {
+		const snapshotNow = currentSnapshot || JSON.stringify(kitchen);
+		if (snapshotNow !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
 			);
 		}
-		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const previousKitchen = JSON.parse(expectedSnapshot) as AppState;
+		const result = applyButlerCommands(previousKitchen, commands);
+		const commitsInlineEdits =
+			Boolean(pantryDraft || editingShoppingId) &&
+			result.effects.some(
+				(effect) =>
+					effect.type === 'navigate' ||
+					(effect.type === 'ui' &&
+						(effect.action === 'export-kitchen' || effect.action === 'export-pending'))
+			);
+		const preassignedSnapshot = commitsInlineEdits ? '' : JSON.stringify(result.state);
 		kitchen = result.state;
 		pruneEditingShoppingState();
 		for (const effect of result.effects) {
@@ -2662,7 +2678,7 @@
 				openButlerControl(effect.action);
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
+		const appliedSnapshot = preassignedSnapshot || JSON.stringify(kitchen);
 		notify('Basil’s changes applied.', () => {
 			if (JSON.stringify(kitchen) === appliedSnapshot) {
 				kitchen = previousKitchen;
