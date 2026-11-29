@@ -316,6 +316,12 @@ try {
 	const cdp = createCdpClient(ws);
 	await cdp.send('Page.enable');
 	await cdp.send('Runtime.enable');
+	await cdp.send('Emulation.setDeviceMetricsOverride', {
+		width: 1280,
+		height: 900,
+		deviceScaleFactor: 1,
+		mobile: false
+	});
 
 	// Install DOM helpers inside the page for clean, readable interactions.
 	await cdp.waitFor('app shell to mount', `Boolean(document.querySelector('.profile-button'))`);
@@ -368,8 +374,12 @@ try {
 		'hydrated auth registration form',
 		`(() => {
 			if (document.readyState !== 'complete') return false;
-			if (!document.querySelector('#auth-name')) {
-				document.querySelector('.profile-button')?.click();
+			if (!document.querySelector('#auth-name') && !document.querySelector('.flavor-dialog:not([inert])')) {
+				const trigger =
+					[...document.querySelectorAll('.profile-button, .top-avatar')].find(
+						(node) => !node.closest('[inert]')
+					) ?? null;
+				trigger?.click();
 			}
 			return Boolean(document.querySelector('#auth-name'));
 		})()`
