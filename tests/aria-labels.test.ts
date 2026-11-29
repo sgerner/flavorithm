@@ -1,0 +1,836 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import ts from 'typescript';
+import {
+	createLabelDisambiguator,
+	disambiguateLabels,
+	normalizeLabelPart,
+	prefixSafeLabel,
+	startsWithVisibleLabel
+} from '../src/lib/aria-labels.ts';
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import { emptyImportSession } from '../src/lib/import-session.ts';
+import {
+	DRAFT_ADD_INGREDIENT_LABEL,
+	DRAFT_ADD_INGREDIENT_ROW_LABEL,
+	DRAFT_ADD_STEP_LABEL,
+	DRAFT_ADD_STEP_ROW_LABEL
+} from '../src/lib/recipe-draft.ts';
+import type { AppState, Recipe, User } from '../src/lib/types.ts';
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+
+function readRepoFile(relativePath: string): string {
+	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
+}
+
+type HtmlElement = {
+	tag: string;
+	attrs: Map<string, string>;
+	children: Array<HtmlElement | string>;
+	parent: HtmlElement | null;
+};
+
+const VOID_TAGS = new Set([
+	'area',
+	'base',
+	'br',
+	'col',
+	'embed',
+	'hr',
+	'img',
+	'input',
+	'link',
+	'meta',
+	'param',
+	'source',
+	'track',
+	'wbr'
+]);
+
+const HTML_ENTITIES: Record<string, string> = {
+	'&quot;': '"',
+	'&#39;': "'",
+	'&#x27;': "'",
+	'&lt;': '<',
+	'&gt;': '>',
+	'&amp;': '&'
+};
+
+function decodeEntities(text: string): string {
+	return text.replace(/&(?:quot|#39|#x27|lt|gt|amp);/gi, (entity) => {
+		return HTML_ENTITIES[entity.toLowerCase()] ?? entity;
+	});
+}
+
+function parseHtml(html: string): HtmlElement {
+	const root: HtmlElement = { tag: '#document', attrs: new Map(), children: [], parent: null };
+	const stack: HtmlElement[] = [root];
+	let pos = 0;
+
+	while (pos < html.length) {
+		const lt = html.indexOf('<', pos);
+		if (lt === -1) {
+			const tail = decodeEntities(html.slice(pos));
+			if (tail) stack[stack.length - 1]!.children.push(tail);
+			break;
+		}
+		if (lt > pos) {
+			const text = decodeEntities(html.slice(pos, lt));
+			if (text) stack[stack.length - 1]!.children.push(text);
+		}
+		if (html.startsWith('<!--', lt)) {
+			const commentEnd = html.indexOf('-->', lt + 4);
+			pos = commentEnd === -1 ? html.length : commentEnd + 3;
+			continue;
+		}
+		if (html[lt + 1] === '/') {
+			const gt = html.indexOf('>', lt + 2);
+			if (gt === -1) break;
+			const closeTag = html
+				.slice(lt + 2, gt)
+				.trim()
+				.toLowerCase();
+			for (let idx = stack.length - 1; idx > 0; idx -= 1) {
+				if (stack[idx]!.tag === closeTag) {
+					stack.length = idx;
+					break;
+				}
+			}
+			pos = gt + 1;
+			continue;
+		}
+		const firstChar = html[lt + 1] ?? '';
+		if (!/[a-zA-Z]/.test(firstChar)) {
+			stack[stack.length - 1]!.children.push('<');
+			pos = lt + 1;
+			continue;
+		}
+		let cursor = lt + 2;
+		while (cursor < html.length && /[a-zA-Z0-9:_-]/.test(html[cursor]!)) cursor += 1;
+		const tag = html.slice(lt + 1, cursor).toLowerCase();
+		const attrs = new Map<string, string>();
+		let selfClosing = VOID_TAGS.has(tag);
+
+		while (cursor < html.length) {
+			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+			if (cursor >= html.length) break;
+			const ch = html[cursor]!;
+			if (ch === '>') {
+				cursor += 1;
+				break;
+			}
+			if (ch === '/' && html[cursor + 1] === '>') {
+				selfClosing = true;
+				cursor += 2;
+				break;
+			}
+			if (ch === '/') {
+				cursor += 1;
+				continue;
+			}
+			const nameStart = cursor;
+			while (cursor < html.length && !/[\s=/>]/.test(html[cursor]!)) cursor += 1;
+			const attrName = html.slice(nameStart, cursor).toLowerCase();
+			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+			let attrValue = '';
+			if (html[cursor] === '=') {
+				cursor += 1;
+				while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
+				const quote = html[cursor];
+				if (quote === '"' || quote === "'") {
+					cursor += 1;
+					const closeQuote = html.indexOf(quote, cursor);
+					if (closeQuote === -1) {
+						attrValue = html.slice(cursor);
+						cursor = html.length;
+					} else {
+						attrValue = html.slice(cursor, closeQuote);
+						cursor = closeQuote + 1;
+					}
+				} else {
+					const valStart = cursor;
+					while (cursor < html.length && !/[\s>]/.test(html[cursor]!)) cursor += 1;
+					attrValue = html.slice(valStart, cursor);
+				}
+			}
+			if (attrName) attrs.set(attrName, decodeEntities(attrValue));
+		}
+
+		const parent = stack[stack.length - 1]!;
+		const element: HtmlElement = { tag, attrs, children: [], parent };
+		parent.children.push(element);
+		if (!selfClosing) stack.push(element);
+		pos = cursor;
+	}
+	return root;
+}
+
+function hasClass(el: HtmlElement, className: string): boolean {
+	return (el.attrs.get('class') ?? '').split(/\s+/).includes(className);
+}
+
+function hasAncestorClass(el: HtmlElement, className: string): boolean {
+	let cur = el.parent;
+	while (cur) {
+		if (hasClass(cur, className)) return true;
+		cur = cur.parent;
+	}
+	return false;
+}
+
+function queryAll(
+	node: HtmlElement,
+	predicate: (el: HtmlElement) => boolean,
+	results: HtmlElement[] = []
+): HtmlElement[] {
+	for (const child of node.children) {
+		if (typeof child === 'string') continue;
+		if (predicate(child)) results.push(child);
+		queryAll(child, predicate, results);
+	}
+	return results;
+}
+
+function collectText(
+	node: HtmlElement,
+	options: { skipAriaHidden: boolean; skipVisuallyHidden: boolean; includeImgAlt: boolean }
+): string {
+	if (options.skipAriaHidden && node.attrs.get('aria-hidden') === 'true') return '';
+	if (options.skipVisuallyHidden && hasClass(node, 'visually-hidden')) return ' ';
+	if (node.tag === 'img') {
+		return options.includeImgAlt ? (node.attrs.get('alt') ?? '') : '';
+	}
+	let out = '';
+	for (const child of node.children) {
+		out += typeof child === 'string' ? child : collectText(child, options);
+	}
+	return out;
+}
+
+function accessibleText(el: HtmlElement): string {
+	return collectText(el, {
+		skipAriaHidden: true,
+		skipVisuallyHidden: false,
+		includeImgAlt: true
+	})
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function visibleText(el: HtmlElement): string {
+	return collectText(el, {
+		skipAriaHidden: true,
+		skipVisuallyHidden: true,
+		includeImgAlt: false
+	})
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function buildIdMap(doc: HtmlElement): Map<string, HtmlElement> {
+	const map = new Map<string, HtmlElement>();
+	for (const el of queryAll(doc, (candidate) => candidate.attrs.has('id'))) {
+		map.set(el.attrs.get('id')!, el);
+	}
+	return map;
+}
+
+function accessibleName(el: HtmlElement, idMap: Map<string, HtmlElement>): string {
+	const labelledBy = el.attrs.get('aria-labelledby');
+	if (labelledBy !== undefined) {
+		return labelledBy
+			.split(/\s+/)
+			.filter(Boolean)
+			.map((id) => {
+				const target = idMap.get(id);
+				assert.ok(target, `aria-labelledby target "${id}" must exist`);
+				return accessibleText(target);
+			})
+			.join(' ')
+			.replace(/\s+/g, ' ')
+			.trim();
+	}
+	const ariaLabel = el.attrs.get('aria-label');
+	if (ariaLabel !== undefined && ariaLabel.trim() !== '') {
+		return ariaLabel.replace(/\s+/g, ' ').trim();
+	}
+	return accessibleText(el);
+}
+
+function assertButtonsUniqueAndPrefixSafe(
+	scope: HtmlElement,
+	idMap: Map<string, HtmlElement>,
+	context: string,
+	options: { excludeAncestorClasses?: string[] } = {}
+): string[] {
+	const excluded = options.excludeAncestorClasses ?? [];
+	const buttons = queryAll(
+		scope,
+		(el) =>
+			el.tag === 'button' &&
+			el.attrs.get('aria-hidden') !== 'true' &&
+			!excluded.some((cls) => hasAncestorClass(el, cls))
+	);
+	const seen = new Map<string, number>();
+	const names: string[] = [];
+	for (const btn of buttons) {
+		const name = accessibleName(btn, idMap);
+		assert.notEqual(name, '', `expected non-empty accessible name on button in ${context}`);
+		const vis = visibleText(btn);
+		if (vis) {
+			if (btn.attrs.has('aria-label')) {
+				assert.equal(
+					startsWithVisibleLabel(name, vis),
+					true,
+					`Technique G208 / WCAG 2.5.3 violation in ${context}: aria-label "${name}" does not start with visible text "${vis}"`
+				);
+			} else {
+				const stripPunct = (s: string) =>
+					s
+						.replace(/[,:;·]/g, ' ')
+						.replace(/\s+/g, ' ')
+						.trim();
+				assert.equal(
+					startsWithVisibleLabel(stripPunct(name), stripPunct(vis)),
+					true,
+					`WCAG 2.5.3 violation in ${context}: accessible name "${name}" does not start with visible text "${vis}"`
+				);
+			}
+		}
+		seen.set(name, (seen.get(name) ?? 0) + 1);
+		names.push(name);
+	}
+	const duplicates = [...seen.entries()].filter(([, count]) => count > 1);
+	assert.deepEqual(
+		duplicates,
+		[],
+		`expected zero duplicate button accessible names in ${context}, found: ${JSON.stringify(duplicates)}`
+	);
+	return names;
+}
+
+const noopComponent = () => {};
+const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+function compileServerComponent(source: string, filename: string): string {
+	const compiled = compile(source, { filename, generate: 'server' });
+	assert.equal(
+		compiled.warnings.length,
+		0,
+		`expected 0 Svelte compiler warnings for ${filename}, got: ${JSON.stringify(compiled.warnings)}`
+	);
+	return ts.transpileModule(compiled.js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+}
+
+function loadServerComponent(
+	serverJs: string,
+	modMap: Record<string, unknown>,
+	extraGlobals: Record<string, unknown> = {}
+): any {
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/')) {
+				return nodeRequire(
+					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+				);
+			}
+			throw new Error(`Unexpected SSR dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		encodeURIComponent,
+		decodeURIComponent,
+		setTimeout,
+		clearTimeout,
+		structuredClone,
+		...extraGlobals
+	};
+	(sandbox as Record<string, unknown>).globalThis = sandbox;
+	runInNewContext(serverJs, sandbox);
+	return exports.default;
+}
+
+const ToggleButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/ToggleButton.svelte'),
+		'src/lib/components/ToggleButton.svelte'
+	),
+	{
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer
+	}
+);
+
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/FormField.svelte'),
+		'src/lib/components/FormField.svelte'
+	),
+	{
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer
+	}
+);
+
+const baseModMap: Record<string, unknown> = {
+	svelte,
+	'svelte/animate': svelteAnimate,
+	'svelte/internal/client': svelteClient,
+	'svelte/internal/disclose-version': {},
+	'svelte/internal/server': svelteServer,
+	'@lucide/svelte': iconProxy,
+	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+	'#lib/components/RecipeImport.svelte': {
+		__esModule: true,
+		default: noopComponent,
+		emptyImportSession
+	},
+	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/motion.ts': {
+		backdropMotion: () => ({}),
+		dialogMotion: () => ({}),
+		revealMotion: () => ({}),
+		fadeMotion: () => ({}),
+		motionDuration: () => 0,
+		prefersReducedMotion: () => true
+	}
+};
+
+test('prefixSafeLabel, startsWithVisibleLabel, and createLabelDisambiguator enforce WCAG 2.4.6 & 2.5.3', () => {
+	assert.equal(normalizeLabelPart('  Rate   recipe \n '), 'Rate recipe');
+	assert.equal(normalizeLabelPart(undefined), '');
+	assert.equal(normalizeLabelPart(null), '');
+
+	assert.equal(prefixSafeLabel('Save recipe', 'Lemon Herb Pasta'), 'Save recipe Lemon Herb Pasta');
+	assert.equal(prefixSafeLabel('Unsave recipe', '  Shakshuka  '), 'Unsave recipe Shakshuka');
+	assert.equal(
+		prefixSafeLabel('Use first', 'Spinach', 'expires 2026-12-01'),
+		'Use first Spinach, expires 2026-12-01'
+	);
+	assert.equal(
+		prefixSafeLabel('Rate recipe', 'Weeknight Chili', 'Sat, Nov 28', ''),
+		'Rate recipe Weeknight Chili, Sat, Nov 28'
+	);
+	assert.equal(prefixSafeLabel('Import recipe', ''), 'Import recipe');
+	assert.throws(() => prefixSafeLabel('   ', 'Target'), /non-empty visiblePrefix/);
+
+	// Technique G208 vs Failure F96 checks
+	assert.equal(startsWithVisibleLabel('Rate recipe Chili, Nov 28', 'Rate recipe'), true);
+	assert.equal(startsWithVisibleLabel('Rate Chili, Nov 28', 'Rate recipe'), false);
+	assert.equal(startsWithVisibleLabel('Import recipe Ramen', 'Import recipe'), true);
+	assert.equal(startsWithVisibleLabel('Import Ramen', 'Import recipe'), false);
+	assert.equal(startsWithVisibleLabel('Add ingredient', 'Add'), true);
+	assert.equal(startsWithVisibleLabel('Added ingredient', 'Add'), false);
+	assert.equal(startsWithVisibleLabel('Add ingredient row', 'Add ingredient'), true);
+
+	// Shared recipe-draft constants
+	assert.equal(DRAFT_ADD_INGREDIENT_LABEL, 'Add ingredient');
+	assert.equal(DRAFT_ADD_STEP_LABEL, 'Add step');
+	assert.equal(DRAFT_ADD_INGREDIENT_ROW_LABEL, 'Add ingredient row');
+	assert.equal(DRAFT_ADD_STEP_ROW_LABEL, 'Add step row');
+
+	// Ordinal collision disambiguation matching ButlerChat.svelte
+	assert.deepEqual(
+		disambiguateLabels([
+			'Revoke invitation, expires Dec 5',
+			'Revoke invitation, expires Dec 5',
+			'Revoke invitation, expires Dec 6',
+			'Revoke invitation, expires Dec 5'
+		]),
+		[
+			'Revoke invitation, expires Dec 5',
+			'Revoke invitation, expires Dec 5 (2)',
+			'Revoke invitation, expires Dec 6',
+			'Revoke invitation, expires Dec 5 (3)'
+		]
+	);
+
+	// Pre-existing literal "(2)" does not collide with generated ordinals
+	const disambiguate = createLabelDisambiguator();
+	assert.equal(disambiguate('Edit Spinach (2)'), 'Edit Spinach (2)');
+	assert.equal(disambiguate('Edit Spinach'), 'Edit Spinach');
+	assert.equal(disambiguate('Edit Spinach'), 'Edit Spinach (3)');
+});
+
+test('RecipeEditor and RecipeImport expose unique prefix-safe section and row Add buttons', () => {
+	const editorServerJs = compileServerComponent(
+		readRepoFile('src/lib/components/RecipeEditor.svelte'),
+		'src/lib/components/RecipeEditor.svelte'
+	);
+	const RecipeEditorServer = loadServerComponent(editorServerJs, baseModMap);
+	const sampleRecipe: Recipe = structuredClone(createInitialState().recipes[0]!);
+
+	const editorDoc = parseHtml(
+		render(RecipeEditorServer, {
+			props: {
+				recipe: sampleRecipe,
+				mode: 'edit',
+				canUploadCover: false,
+				cancel: () => {},
+				save: () => {}
+			}
+		}).body
+	);
+	const editorIds = buildIdMap(editorDoc);
+	const editorNames = assertButtonsUniqueAndPrefixSafe(editorDoc, editorIds, 'RecipeEditor');
+	assert.equal(editorNames.includes('Add ingredient'), true);
+	assert.equal(editorNames.includes('Add step'), true);
+	assert.equal(editorNames.includes('Add ingredient row'), true);
+	assert.equal(editorNames.includes('Add step row'), true);
+	assert.equal(editorNames.includes('Add'), false);
+
+	const importServerJs = compileServerComponent(
+		readRepoFile('src/lib/components/RecipeImport.svelte'),
+		'src/lib/components/RecipeImport.svelte'
+	);
+	const RecipeImportServer = loadServerComponent(importServerJs, baseModMap);
+	const session = emptyImportSession();
+	session.draft = structuredClone(sampleRecipe);
+	session.reviewingDraft = true;
+
+	const importDoc = parseHtml(
+		render(RecipeImportServer, {
+			props: {
+				session,
+				capture: async () => {},
+				save: () => {},
+				dictate: () => {},
+				voiceBusy: false
+			}
+		}).body
+	);
+	const importIds = buildIdMap(importDoc);
+	const importNames = assertButtonsUniqueAndPrefixSafe(importDoc, importIds, 'RecipeImport');
+	assert.equal(importNames.includes('Add ingredient'), true);
+	assert.equal(importNames.includes('Add step'), true);
+	assert.equal(importNames.includes('Add ingredient row'), true);
+	assert.equal(importNames.includes('Add step row'), true);
+	assert.equal(importNames.includes('Add'), false);
+});
+
+test('+page.svelte renders unique prefix-safe button names across recipe cards, pantry, cooked history, search, and household while respecting guardrails', () => {
+	const rawPageSource = readRepoFile('src/routes/+page.svelte');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedPageSource =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+	(globalThis as any).__onAriaLabelsPageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: AppState) { kitchen = v; },
+		set user(v: User | null) { user = v; },
+		set page(v: string) { page = v; },
+		set modal(v: string) { modal = v; },
+		set showStarter(v: boolean) { showStarter = v; },
+		set capabilities(v: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = v; },
+		set searchResults(v: Array<{ title: string; url: string; description: string }>) { searchResults = v; },
+		set members(v: Array<{ id: string; name: string; email: string; role: string }>) { members = v; },
+		set householdInvites(v: Array<{ inviteId: string; expiresAt: number }>) { householdInvites = v; },
+		set canManageHousehold(v: boolean) { canManageHousehold = v; }
+	});
+` +
+		rawPageSource.slice(instanceEnd);
+
+	const pageServerJs = compileServerComponent(hookedPageSource, 'src/routes/+page.svelte');
+
+	type PageHarness = {
+		kitchen: AppState;
+		user: User | null;
+		page: string;
+		modal: string;
+		showStarter: boolean;
+		capabilities: { emailDelivery: boolean; recipeSearch: boolean };
+		searchResults: Array<{ title: string; url: string; description: string }>;
+		members: Array<{ id: string; name: string; email: string; role: string }>;
+		householdInvites: Array<{ inviteId: string; expiresAt: number }>;
+		canManageHousehold: boolean;
+	};
+
+	const renderPage = (setup: (api: PageHarness) => void) => {
+		const PageServer = loadServerComponent(pageServerJs, baseModMap, {
+			__onAriaLabelsPageInit: (api: PageHarness) => setup(api)
+		});
+		return parseHtml(
+			render(PageServer, {
+				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			}).body
+		);
+	};
+
+	// 1. Recipe cards (saved + unsaved + colliding recipe title) & .save-recipe guardrail
+	const discoverDoc = renderPage((api) => {
+		api.page = 'discover';
+		const state = createInitialState();
+		const r1 = {
+			...structuredClone(state.recipes[0]!),
+			id: 'r1',
+			title: 'Lemon Pasta',
+			saved: false
+		};
+		const r2 = { ...structuredClone(state.recipes[1]!), id: 'r2', title: 'Shakshuka', saved: true };
+		const r3 = {
+			...structuredClone(state.recipes[2]!),
+			id: 'r3',
+			title: 'Lemon Pasta',
+			saved: false
+		};
+		state.recipes = [r1, r2, r3];
+		api.kitchen = state;
+	});
+	const discoverIds = buildIdMap(discoverDoc);
+	// .mobile-pantry-actions is display:none on desktop while .inspiration-banner is display:none on mobile
+	const discoverNames = assertButtonsUniqueAndPrefixSafe(
+		discoverDoc,
+		discoverIds,
+		'Discover cards',
+		{
+			excludeAncestorClasses: ['mobile-pantry-actions']
+		}
+	);
+	assert.equal(discoverNames.includes('Save recipe Lemon Pasta'), true);
+	assert.equal(discoverNames.includes('Save recipe Lemon Pasta (2)'), true);
+	assert.equal(discoverNames.includes('Unsave recipe Shakshuka'), true);
+	const saveButtons = queryAll(discoverDoc, (el) => hasClass(el, 'save-recipe'));
+	assert.equal(saveButtons.length, 3);
+	for (const btn of saveButtons) {
+		assert.equal(btn.attrs.has('aria-pressed'), false, '.save-recipe must not set aria-pressed');
+	}
+
+	// 2. Pantry rows with colliding expiring-soon lots + starter sample banner active
+	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+	const soonDateAlt = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+	const pantryDoc = renderPage((api) => {
+		api.page = 'pantry';
+		api.showStarter = true;
+		const state = createInitialState();
+		state.pantry = [
+			{
+				id: 'spinach-1',
+				name: 'Baby spinach',
+				quantity: 120,
+				unit: 'g',
+				category: 'Produce',
+				expires: soonDate,
+				sample: true
+			},
+			{
+				id: 'spinach-2',
+				name: 'Baby spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: soonDate
+			},
+			{
+				id: 'spinach-3',
+				name: 'Baby spinach',
+				quantity: 100,
+				unit: 'g',
+				category: 'Produce',
+				expires: soonDateAlt
+			}
+		];
+		api.kitchen = state;
+	});
+	const pantryIds = buildIdMap(pantryDoc);
+	const pantryNames = assertButtonsUniqueAndPrefixSafe(pantryDoc, pantryIds, 'Pantry lots');
+	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate}`), true);
+	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate} (2)`), true);
+	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDateAlt}`), true);
+	assert.equal(pantryNames.includes('Edit Baby spinach'), true);
+	assert.equal(pantryNames.includes('Edit Baby spinach (2)'), true);
+	assert.equal(pantryNames.includes('Edit Baby spinach (3)'), true);
+	assert.equal(pantryNames.includes('Clear sample data'), true);
+	assert.equal(pantryNames.includes('Clear sample data from pantry'), true);
+
+	// 3. Cooked history (same-day collisions, conditional leftovers, rated vs unrated) & .calendar-meal-actions guardrail
+	const completedIsoA = '2026-10-15T18:00:00.000Z';
+	const completedIsoB = '2026-10-15T12:00:00.000Z';
+	const expectedHistoryDate = new Intl.DateTimeFormat('en', {
+		weekday: 'short',
+		month: 'short',
+		day: 'numeric'
+	}).format(Date.parse(completedIsoA));
+
+	const plannerDoc = renderPage((api) => {
+		api.page = 'planner';
+		const state = createNewUserState();
+		const rUnrated = {
+			...state.recipes[0]!,
+			id: 'r-chili',
+			title: 'Weeknight Chili',
+			rating: undefined
+		};
+		const rRated = { ...state.recipes[1]!, id: 'r-risotto', title: 'Mushroom Risotto', rating: 5 };
+		state.recipes = [rUnrated, rRated];
+		const now = new Date();
+		const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		state.meals = [
+			{
+				id: 'planned-1',
+				date: todayKey,
+				slot: 'Dinner',
+				recipeId: 'r-chili',
+				servings: 2
+			},
+			{
+				id: 'cooked-1',
+				date: '2026-10-15',
+				slot: 'Dinner',
+				recipeId: 'r-chili',
+				servings: 4,
+				leftoverServings: 2,
+				completedAt: completedIsoA
+			},
+			{
+				id: 'cooked-2',
+				date: '2026-10-15',
+				slot: 'Lunch',
+				recipeId: 'r-chili',
+				servings: 2,
+				leftoverServings: 1,
+				completedAt: completedIsoB
+			},
+			{
+				id: 'cooked-3',
+				date: '2026-10-15',
+				slot: 'Breakfast',
+				recipeId: 'r-risotto',
+				servings: 2,
+				completedAt: completedIsoB
+			}
+		];
+		api.kitchen = state;
+	});
+	const plannerIds = buildIdMap(plannerDoc);
+	const cookedHistorySection = queryAll(plannerDoc, (el) => hasClass(el, 'cooked-history'))[0]!;
+	assert.ok(cookedHistorySection);
+	const historyNames = assertButtonsUniqueAndPrefixSafe(
+		cookedHistorySection,
+		plannerIds,
+		'Cooked history'
+	);
+	assert.deepEqual(historyNames, [
+		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate}`,
+		`Clear leftovers Weeknight Chili, ${expectedHistoryDate}`,
+		`Rate recipe Weeknight Chili, ${expectedHistoryDate}`,
+		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Clear leftovers Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Rate recipe Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`View rating Mushroom Risotto, ${expectedHistoryDate}`
+	]);
+
+	// Guardrail: .calendar-meal-actions remains untouched
+	const calendarMealActions = queryAll(plannerDoc, (el) =>
+		hasClass(el, 'calendar-meal-actions')
+	)[0]!;
+	assert.ok(calendarMealActions);
+	const calendarActionNames = queryAll(calendarMealActions, (el) => el.tag === 'button').map(
+		(btn) => accessibleName(btn, plannerIds)
+	);
+	assert.deepEqual(calendarActionNames, ['Edit', 'Cooked', 'Remove planned meal']);
+
+	// 4. Online recipe search modal with colliding result titles
+	const searchDoc = renderPage((api) => {
+		api.page = 'discover';
+		api.modal = 'search';
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+		api.searchResults = [
+			{ title: 'Crispy Tofu Bowl', url: 'https://example.com/1', description: 'First' },
+			{ title: 'Sesame Noodles', url: 'https://example.com/2', description: 'Second' },
+			{ title: 'Crispy Tofu Bowl', url: 'https://example.com/3', description: 'Duplicate title' }
+		];
+	});
+	const searchIds = buildIdMap(searchDoc);
+	const searchDialog = queryAll(searchDoc, (el) => el.attrs.get('role') === 'dialog')[0]!;
+	assert.ok(searchDialog);
+	const searchDialogNames = assertButtonsUniqueAndPrefixSafe(
+		searchDialog,
+		searchIds,
+		'Search modal'
+	);
+	assert.equal(searchDialogNames.includes('Import recipe Crispy Tofu Bowl'), true);
+	assert.equal(searchDialogNames.includes('Import recipe Sesame Noodles'), true);
+	assert.equal(searchDialogNames.includes('Import recipe Crispy Tofu Bowl (2)'), true);
+
+	// 5. Household modal with members and same-day invitations
+	const inviteTsA = Date.UTC(2026, 11, 5, 14, 0, 0);
+	const inviteTsB = Date.UTC(2026, 11, 5, 18, 0, 0);
+	const expectedInviteExpiry = new Intl.DateTimeFormat('en', {
+		month: 'short',
+		day: 'numeric'
+	}).format(inviteTsA);
+
+	const householdDoc = renderPage((api) => {
+		api.page = 'discover';
+		api.modal = 'household';
+		api.user = { id: 'u-owner', householdId: 'h-1', name: 'Alex Owner', email: 'alex@example.com' };
+		api.canManageHousehold = true;
+		api.members = [
+			{ id: 'u-owner', name: 'Alex Owner', email: 'alex@example.com', role: 'owner' },
+			{ id: 'u-m1', name: 'Sam Baker', email: 'sam@example.com', role: 'member' },
+			{ id: 'u-m2', name: 'Jordan Lee', email: 'jordan@example.com', role: 'member' }
+		];
+		api.householdInvites = [
+			{ inviteId: 'inv-1', expiresAt: inviteTsA },
+			{ inviteId: 'inv-2', expiresAt: inviteTsB }
+		];
+	});
+	const householdIds = buildIdMap(householdDoc);
+	const householdDialog = queryAll(householdDoc, (el) => el.attrs.get('role') === 'dialog')[0]!;
+	assert.ok(householdDialog);
+	const householdNames = assertButtonsUniqueAndPrefixSafe(
+		householdDialog,
+		householdIds,
+		'Household modal'
+	);
+	assert.equal(householdNames.includes('Remove Sam Baker, sam@example.com'), true);
+	assert.equal(householdNames.includes('Remove Jordan Lee, jordan@example.com'), true);
+	assert.equal(householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry}`), true);
+	assert.equal(
+		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry} (2)`),
+		true
+	);
+});

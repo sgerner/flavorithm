@@ -9,6 +9,7 @@ import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -600,6 +601,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
