@@ -1180,6 +1180,114 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'AIConnection personal ChatGPT override empty catalog'
 	);
 	assert.equal(aiOverrideEmptySubHtml.includes('Refresh account models'), true);
+
+	// Empty reasoning metadata ({ efforts: [], toggle: false }) hides `· reasoning` and `.reasoning-fields`, whereas active controls render them.
+	const openPickerCompiled = compileServerModule(
+		'src/lib/components/SearchPicker.svelte',
+		injectScriptHook(
+			readFileSync('src/lib/components/SearchPicker.svelte', 'utf8'),
+			`if (label === 'Model') open = true;`
+		)
+	).exports;
+	const aiConnWithOpenModelPicker = compileServerModule(
+		'src/lib/components/AIConnection.svelte',
+		readFileSync('src/lib/components/AIConnection.svelte', 'utf8'),
+		{
+			'./FormField.svelte': formFieldMod,
+			'./HostAIDefault.svelte': hostAIDefaultSsrMod,
+			'./SearchPicker.svelte': openPickerCompiled
+		}
+	).exports;
+
+	const baseConnPrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'openai',
+		model: 'empty-reasoning-model'
+	};
+	const emptyReasoningHtml = render(aiConnWithOpenModelPicker.default, {
+		props: {
+			preferences: baseConnPrefs,
+			apiKey: 'sk-test',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					models: [
+						{
+							id: 'empty-reasoning-model',
+							name: 'Empty Reasoning Model',
+							vision: true,
+							reasoning: { efforts: [], toggle: false }
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: true, mode: 'popup', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(emptyReasoningHtml, 'AIConnection empty reasoning');
+	assert.match(emptyReasoningHtml, /empty-reasoning-model · image input/);
+	assert.doesNotMatch(emptyReasoningHtml, /· reasoning/);
+	assert.doesNotMatch(emptyReasoningHtml, /reasoning-fields/);
+
+	const activeReasoningHtml = render(aiConnWithOpenModelPicker.default, {
+		props: {
+			preferences: { ...baseConnPrefs, model: 'capable-reasoning-model' },
+			apiKey: 'sk-test',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					models: [
+						{
+							id: 'capable-reasoning-model',
+							name: 'Capable Reasoning Model',
+							vision: true,
+							reasoning: { efforts: ['low', 'medium', 'high'], toggle: false }
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: true, mode: 'popup', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(activeReasoningHtml, 'AIConnection active reasoning');
+	assert.match(activeReasoningHtml, /capable-reasoning-model · image input · reasoning/);
+	assert.match(activeReasoningHtml, /reasoning-fields/);
 });
 
 // --- +page.svelte modal accessibility & end-to-end login/onboarding harness ---
