@@ -1,6 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseChatMarkdown, safeMarkdownHref } from '../src/lib/chat-markdown.ts';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as svelte from 'svelte';
+import * as chatMarkdownMod from '../src/lib/chat-markdown.ts';
+import { inlineText, parseChatMarkdown, safeMarkdownHref } from '../src/lib/chat-markdown.ts';
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+
+const chatMarkdownSource = readFileSync('src/lib/components/ChatMarkdown.svelte', 'utf8');
+const chatMarkdownServerJs = ts.transpileModule(
+	compile(chatMarkdownSource, {
+		filename: 'src/lib/components/ChatMarkdown.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
+const ChatMarkdownComponent = (() => {
+	const moduleObj = { exports: {} as { default?: unknown } };
+	const modules: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'#lib/chat-markdown.ts': chatMarkdownMod
+	};
+	runInNewContext(chatMarkdownServerJs, {
+		exports: moduleObj.exports,
+		module: moduleObj,
+		require(specifier: string) {
+			if (specifier in modules) return modules[specifier];
+			throw new Error(`Unexpected ChatMarkdown SSR import: ${specifier}`);
+		}
+	});
+	return moduleObj.exports.default as svelte.Component<{ content: string }>;
+})();
+
+function renderChatMarkdown(content: string): string {
+	return render(ChatMarkdownComponent, { props: { content } }).body.replace(/<!--[\s\S]*?-->/g, '');
+}
 
 test('raw HTML remains literal text and unsafe link destinations are not clickable', () => {
 	const blocks = parseChatMarkdown(
@@ -60,9 +103,18 @@ test('parses common GFM blocks and inline formatting into semantic nodes', () =>
 		['strong', 'text', 'em', 'text', 'del', 'text', 'code', 'text', 'link', 'text']
 	);
 	assert.equal(blocks[2]?.type, 'list');
+	if (blocks[2]?.type !== 'list') assert.fail('expected list');
+	assert.deepEqual(
+		blocks[2].items.map((item) => item.checked),
+		[undefined, undefined]
+	);
 	assert.equal(blocks[3]?.type, 'quote');
 	assert.equal(blocks[4]?.type, 'table');
-	assert.deepEqual(blocks[5], { type: 'code', text: '<b>literal</b>' });
+	assert.deepEqual(blocks[5], {
+		type: 'code',
+		label: 'Dinner: txt code block',
+		text: '<b>literal</b>'
+	});
 });
 
 test('images are represented as alt text with a safe optional link, never an embed', () => {
@@ -199,4 +251,175 @@ test('flags break-adjacent links as stacked while keeping inline prose links unf
 	for (const link of stackedLinks) {
 		assert.equal(link.stacked, true);
 	}
+});
+
+test('computes unique descriptive labels for code blocks across headings, languages, and unlabeled fallbacks', () => {
+	const blocks = parseChatMarkdown(
+		[
+			'```',
+			'plain 1',
+			'```',
+			'',
+			'```',
+			'plain 2',
+			'```',
+			'',
+			'```json',
+			'{"a":1}',
+			'```',
+			'',
+			'```json',
+			'{"a":2}',
+			'```',
+			'',
+			'## Prep steps',
+			'',
+			'```ts title="steps.ts"',
+			'const ready = true;',
+			'```',
+			'',
+			'```ts',
+			'const done = true;',
+			'```',
+			'',
+			'```',
+			'untagged under heading',
+			'```',
+			'',
+			'## JSON',
+			'',
+			'```json',
+			'{"same":true}',
+			'```'
+		].join('\n')
+	);
+	const codes = blocks.filter((node) => node.type === 'code');
+	assert.equal(codes.length, 8);
+	const labels = codes.map((code) => code.label);
+	assert.equal(new Set(labels).size, 8);
+	assert.deepEqual(labels, [
+		'Code block 1',
+		'Code block 2',
+		'json code block',
+		'json code block (2)',
+		'Prep steps: ts code block',
+		'Prep steps: ts code block (2)',
+		'Prep steps code block',
+		'JSON code block'
+	]);
+});
+
+test('parses tight, loose, ordered, mixed, and nested GFM checklists without duplicate [x] inline text', () => {
+	const blocks = parseChatMarkdown(
+		[
+			'- [x] Tight done',
+			'- [ ] Tight todo',
+			'- Plain bullet',
+			'',
+			'- [x] Loose done',
+			'',
+			'  Follow-up note',
+			'- [ ] Loose todo',
+			'',
+			'1. [x] Step one',
+			'2. [ ] Step two',
+			'   - [x] Nested task',
+			'   - Nested plain'
+		].join('\n')
+	);
+	const lists = blocks.filter((node) => node.type === 'list');
+	assert.equal(lists.length, 2);
+
+	const [mixedLoose, orderedNested] = lists;
+	assert.equal(mixedLoose?.ordered, false);
+	assert.deepEqual(
+		mixedLoose?.items.map((item) => item.checked),
+		[true, false, undefined, true, false]
+	);
+	assert.equal('checked' in (mixedLoose?.items[2] ?? {}), false);
+
+	const looseTexts = mixedLoose?.items.map((item) =>
+		item.children
+			.map((child) => (child.type === 'paragraph' ? inlineText(child.children) : ''))
+			.join(' | ')
+	);
+	assert.deepEqual(looseTexts, [
+		'Tight done',
+		'Tight todo',
+		'Plain bullet',
+		'Loose done | Follow-up note',
+		'Loose todo'
+	]);
+
+	assert.equal(orderedNested?.ordered, true);
+	assert.deepEqual(
+		orderedNested?.items.map((item) => item.checked),
+		[true, false]
+	);
+	const nestedList = orderedNested?.items[1]?.children.find((child) => child.type === 'list');
+	if (!nestedList || nestedList.type !== 'list') assert.fail('expected nested list');
+	assert.deepEqual(
+		nestedList.items.map((item) => item.checked),
+		[true, undefined]
+	);
+});
+
+test('SSR ChatMarkdown renders focusable labeled code regions, accessible checklists, and scoped/non-empty table headers', () => {
+	const html = renderChatMarkdown(
+		[
+			'## Kitchen CLI',
+			'',
+			'```sh',
+			'echo "<safe>" && printf "long-line"',
+			'```',
+			'',
+			'```',
+			'fallback under heading',
+			'```',
+			'',
+			'- [x] Dice onions',
+			'- [ ] Simmer broth',
+			'- Taste for salt',
+			'',
+			'1. [x] Boil water',
+			'   - [ ] Salt pot',
+			'   - Stir gently',
+			'',
+			'| | Ingredient | ![]() | Qty |',
+			'| --- | :--- | :---: | ---: |',
+			'| 1 | Garlic | note | 3 |'
+		].join('\n')
+	);
+
+	assert.match(
+		html,
+		/<pre tabindex="0" role="region" aria-label="Kitchen CLI: sh code block"[^>]*><code>echo "&lt;safe>" &amp;&amp; printf "long-line"<\/code><\/pre>/
+	);
+	assert.match(
+		html,
+		/<pre tabindex="0" role="region" aria-label="Kitchen CLI code block"[^>]*><code>fallback under heading<\/code><\/pre>/
+	);
+
+	assert.match(
+		html,
+		/<li class="task-item[^"]*"><div class="task-row[^"]*"><span class="task-check[^"]*\bchecked\b[^"]*" aria-hidden="true">✓<\/span><span class="visually-hidden">Completed: <\/span>\s*<div class="task-body[^"]*"><p>Dice onions<\/p><\/div><\/div><\/li>/
+	);
+	assert.match(
+		html,
+		/<li class="task-item[^"]*"><div class="task-row[^"]*"><span class="task-check[^"]*" aria-hidden="true"><\/span><span class="visually-hidden">Incomplete: <\/span>\s*<div class="task-body[^"]*"><p>Simmer broth<\/p><\/div><\/div><\/li>/
+	);
+	assert.match(html, /<li><p>Taste for salt<\/p><\/li>/);
+	assert.match(
+		html,
+		/<ol start="1"><li class="task-item[^"]*"><div class="task-row[^"]*"><span class="task-check[^"]*\bchecked\b[^"]*" aria-hidden="true">✓<\/span><span class="visually-hidden">Completed: <\/span>\s*<div class="task-body[^"]*"><p>Boil water<\/p><ul><li class="task-item[^"]*">[\s\S]*?Salt pot[\s\S]*?<\/li><li><p>Stir gently<\/p><\/li><\/ul><\/div><\/div><\/li><\/ol>/
+	);
+
+	const theadMatch = html.match(/<thead>([\s\S]*?)<\/thead>/);
+	assert.ok(theadMatch, 'expected <thead> in rendered table');
+	const thead = theadMatch[1];
+	assert.match(thead, /<td><\/td>/);
+	assert.match(thead, /<th scope="col" style="text-align:\s*left;?">Ingredient<\/th>/);
+	assert.match(thead, /<td style="text-align:\s*center;?"><\/td>/);
+	assert.match(thead, /<th scope="col" style="text-align:\s*right;?">Qty<\/th>/);
+	assert.doesNotMatch(thead, /<th[^>]*><\/th>/);
 });
