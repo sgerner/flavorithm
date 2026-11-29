@@ -47,6 +47,7 @@
 		plan,
 		rate,
 		nutrition,
+		oncancel,
 		edit,
 		remove,
 		toggleHidden,
@@ -63,6 +64,7 @@
 		plan: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
+		oncancel?: () => void;
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
@@ -73,6 +75,7 @@
 		tab?: RecipeTab;
 	} = $props();
 	let nutritionMode = $state<NutritionMode>('serving');
+	let cancelHandler = $derived(cancelNutrition ?? oncancel);
 	let completed = $derived(
 		completedSteps.filter(
 			(step) => Number.isInteger(step) && step >= 0 && step < recipe.steps.length
@@ -385,10 +388,10 @@
 						</p>
 					</div>
 					<div class="nutrition-actions">
-						{#if busy && cancelNutrition}<button
+						{#if busy && cancelHandler}<button
 								type="button"
 								class="secondary"
-								onclick={cancelNutrition}>Cancel</button
+								onclick={cancelHandler}>Cancel</button
 							>{/if}
 						<button
 							type="button"
