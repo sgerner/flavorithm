@@ -17,6 +17,7 @@ import {
 } from '../src/lib/aria-labels.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { emptyImportSession } from '../src/lib/import-session.ts';
+import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import {
 	DRAFT_ADD_INGREDIENT_LABEL,
 	DRAFT_ADD_INGREDIENT_ROW_LABEL,
@@ -568,7 +569,8 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		set searchResults(v: Array<{ title: string; url: string; description: string }>) { searchResults = v; },
 		set members(v: Array<{ id: string; name: string; email: string; role: string }>) { members = v; },
 		set householdInvites(v: Array<{ inviteId: string; expiresAt: number }>) { householdInvites = v; },
-		set canManageHousehold(v: boolean) { canManageHousehold = v; }
+		set canManageHousehold(v: boolean) { canManageHousehold = v; },
+		set pantryDraft(v: PantryDraft | null) { pantryDraft = v; }
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -586,6 +588,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		members: Array<{ id: string; name: string; email: string; role: string }>;
 		householdInvites: Array<{ inviteId: string; expiresAt: number }>;
 		canManageHousehold: boolean;
+		pantryDraft: PantryDraft | null;
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
@@ -684,6 +687,57 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(pantryNames.includes('Edit Baby spinach (3)'), true);
 	assert.equal(pantryNames.includes('Clear sample data'), true);
 	assert.equal(pantryNames.includes('Clear sample data from pantry'), true);
+
+	// 2b. Pantry inline-editing row (#173 + #110) preserves unique button ordinals without counting hidden read-only buttons
+	const editingPantryDoc = renderPage((api) => {
+		api.page = 'pantry';
+		const state = createInitialState();
+		state.pantry = [
+			{
+				id: 'spinach-1',
+				name: 'Baby spinach',
+				quantity: 120,
+				unit: 'g',
+				category: 'Produce',
+				expires: soonDate
+			},
+			{
+				id: 'spinach-2',
+				name: 'Baby spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: soonDate
+			}
+		];
+		api.kitchen = state;
+		api.pantryDraft = {
+			id: 'spinach-1',
+			name: 'Baby spinach',
+			fallbackQuantity: 120,
+			quantity: 120,
+			unit: 'g',
+			category: 'Produce',
+			expires: soonDate
+		};
+	});
+	const editingPantryIds = buildIdMap(editingPantryDoc);
+	const editingPantryNames = assertButtonsUniqueAndPrefixSafe(
+		editingPantryDoc,
+		editingPantryIds,
+		'Pantry inline editing'
+	);
+	assert.equal(editingPantryNames.includes('Done'), true);
+	assert.equal(editingPantryNames.includes('Cancel'), true);
+	assert.equal(editingPantryNames.includes(`Use first Baby spinach, expires ${soonDate}`), true);
+	assert.equal(
+		editingPantryNames.includes(`Use first Baby spinach, expires ${soonDate} (2)`),
+		false
+	);
+	assert.equal(editingPantryNames.includes('Edit Baby spinach'), true);
+	assert.equal(editingPantryNames.includes('Edit Baby spinach (2)'), false);
+	assert.equal(editingPantryNames.includes('Remove Baby spinach'), true);
+	assert.equal(editingPantryNames.includes('Remove Baby spinach (2)'), true);
 
 	// 3. Cooked history (same-day collisions, conditional leftovers, rated vs unrated) & .calendar-meal-actions guardrail
 	const completedIsoA = '2026-10-15T18:00:00.000Z';
