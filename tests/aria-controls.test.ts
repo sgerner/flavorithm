@@ -26,6 +26,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -757,6 +758,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
+				'#lib/search-picker.ts': searchPickerMod,
 				'#lib/butler.ts': butlerMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
@@ -765,6 +767,16 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,
 				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+				'#lib/components/SearchPicker.svelte': {
+					__esModule: true,
+					default: loadServerComponent(
+						compileServerComponent(
+							readRepoFile('src/lib/components/SearchPicker.svelte'),
+							'SearchPicker.svelte'
+						),
+						{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
+					)
+				},
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
@@ -815,6 +827,14 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		assert.ok(hiddenBtn, 'expected Hidden recipes ToggleButton');
 		assert.equal(accessibleName(hiddenBtn, settingsIds), 'Hidden recipes');
 		assert.equal(hiddenBtn.attrs.get('aria-pressed'), String(dark));
+
+		const sortSelect = settingsIds.get('recipe-sort-select');
+		assert.ok(sortSelect, 'expected #recipe-sort-select in recipe toolbar');
+		const toolbarCombobox = queryAll(
+			settingsDoc,
+			(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+		)[0];
+		assert.ok(toolbarCombobox, 'expected SearchPicker combobox in recipe toolbar');
 
 		const themeGroup = queryAll(
 			settingsDoc,

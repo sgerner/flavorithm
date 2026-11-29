@@ -50,6 +50,10 @@
 		edit,
 		remove,
 		toggleHidden,
+		filterByTag,
+		filterByCuisine,
+		activeTags = [],
+		activeCuisine = '',
 		busy,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
@@ -65,6 +69,10 @@
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		filterByTag?: (tag: string) => void;
+		filterByCuisine?: (cuisine: string) => void;
+		activeTags?: string[];
+		activeCuisine?: string;
 		busy: boolean;
 		initialServings?: number;
 		completedSteps?: number[];
@@ -156,7 +164,14 @@
 		</div>
 		<div class="detail-body">
 			{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
-					{[recipe.cuisine, recipe.difficulty].filter(Boolean).join(' · ')}
+					{#if recipe.cuisine.trim()}<button
+							type="button"
+							class="cuisine-badge"
+							class:active={activeCuisine.trim().replace(/\s+/g, ' ').toLowerCase() ===
+								recipe.cuisine.trim().replace(/\s+/g, ' ').toLowerCase()}
+							onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
+						>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
+						>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 				</div>{/if}
 			<h2>{recipe.title}</h2>
 			<p class="muted">{recipe.description}</p>
@@ -173,7 +188,18 @@
 			</div>
 			{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 					{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-					{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+					{#each recipe.tags as tag}<li>
+							<button
+								type="button"
+								class="recipe-badge"
+								class:active={activeTags.some(
+									(entry) =>
+										entry.trim().replace(/\s+/g, ' ').toLowerCase() ===
+										tag.trim().replace(/\s+/g, ' ').toLowerCase()
+								)}
+								onclick={() => filterByTag?.(tag)}>{tag}</button
+							>
+						</li>{/each}
 				</ul>{/if}
 			<div class="detail-actions">
 				<button
