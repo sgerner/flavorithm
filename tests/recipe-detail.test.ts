@@ -374,6 +374,10 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-detail.ts': recipeDetailMod
 	};
+	const ModalDialogServer = loadServer(
+		compileServer('src/lib/components/ModalDialog.svelte', 'ModalDialog.svelte'),
+		baseMods
+	);
 	const ToggleButtonServer = loadServer(
 		compileServer('src/lib/components/ToggleButton.svelte', 'ToggleButton.svelte'),
 		baseMods
@@ -382,6 +386,7 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 		compileServer('src/lib/components/RecipeDetail.svelte', 'RecipeDetail.svelte'),
 		{
 			...baseMods,
+			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
 		}
 	);
