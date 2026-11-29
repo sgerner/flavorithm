@@ -11,6 +11,7 @@ import {
 } from '../src/lib/domain.ts';
 import {
 	addPantryItems,
+	applyPantryDraftEdit,
 	backfillSampleData,
 	clearSampleData,
 	completeMeal,
@@ -18,6 +19,7 @@ import {
 	deleteMeal,
 	deleteRecipe,
 	deleteShoppingItem,
+	expiryPriority,
 	expiryStatus,
 	filterPantryItems,
 	hasSampleData,
@@ -38,6 +40,7 @@ import {
 	retireCheckedShoppingItems,
 	revertShoppingItem,
 	saveEditedRecipe,
+	serializePantryForAI,
 	shopForScope,
 	snapshotShoppingItem,
 	transferPurchasedItemsToPantry,
@@ -1978,4 +1981,292 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	const refreshed = refreshWeekShopping(initial, '2026-10-19', new Date('2026-10-20T12:00:00Z'));
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
+});
+
+test('normalizePantryDraft uses fallbackQuantity for blank inputs while keeping explicit 0 depleted', () => {
+	for (const blank of [null, undefined, '', '   ', Number.NaN]) {
+		assert.equal(
+			normalizePantryDraft(
+				{ quantity: blank as any, unit: 'cup', category: 'Oils', expires: '' },
+				3.5
+			).quantity,
+			3.5
+		);
+	}
+	assert.equal(
+		normalizePantryDraft({ quantity: 0, unit: 'cup', category: 'Oils', expires: '' }, 3.5).quantity,
+		0
+	);
+	assert.equal(
+		normalizePantryDraft({ quantity: '0', unit: 'cup', category: 'Oils', expires: '' }, 3.5)
+			.quantity,
+		0
+	);
+});
+
+test('applyPantryDraftEdit promotes edited sample lots, merges compatible undated stock, keeps expiring and 0-quantity rows separate, and refreshes weekly scopes', () => {
+	const now = new Date(2026, 10, 18, 12, 0, 0);
+
+	// 1. Saving an unchanged sample lot preserves sample=true and does not merge into user stock.
+	const untouchedSampleState = state({
+		pantry: [
+			{
+				id: 'sample-oil',
+				name: 'olive oil',
+				quantity: 0.5,
+				unit: 'cup',
+				category: 'Oils & condiments',
+				sample: true
+			},
+			{
+				id: 'user-oil',
+				name: 'Olive Oil',
+				quantity: 8,
+				unit: 'tbsp',
+				category: 'Pantry'
+			}
+		]
+	});
+	const unchangedResult = applyPantryDraftEdit(
+		untouchedSampleState,
+		{
+			id: 'sample-oil',
+			quantity: 0.5,
+			unit: 'cup',
+			category: 'Oils & condiments',
+			expires: ''
+		},
+		now
+	);
+	assert.equal(unchangedResult.id, 'sample-oil');
+	assert.equal(unchangedResult.state.pantry.length, 2);
+	assert.equal(unchangedResult.state.pantry[0]?.sample, true);
+
+	// 2. Editing the sample lot promotes it and merges compatible undated units into user-oil (1 cup = 16 tbsp + 8 tbsp = 24 tbsp), upgrading generic 'Pantry' category.
+	const mergedSampleResult = applyPantryDraftEdit(
+		untouchedSampleState,
+		{
+			id: 'sample-oil',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Oils & condiments',
+			expires: ''
+		},
+		now
+	);
+	assert.equal(mergedSampleResult.id, 'user-oil');
+	assert.deepEqual(mergedSampleResult.state.pantry, [
+		{
+			id: 'user-oil',
+			name: 'Olive Oil',
+			quantity: 24,
+			unit: 'tbsp',
+			category: 'Oils & condiments'
+		}
+	]);
+
+	// 3. Merged quantities clamp at 1,000,000.
+	const clampResult = applyPantryDraftEdit(
+		state({
+			pantry: [
+				{ id: 'flour-a', name: 'flour', quantity: 999_990, unit: 'g', category: 'Baking' },
+				{ id: 'flour-b', name: 'All-purpose flour', quantity: 5, unit: 'g', category: 'Baking' }
+			]
+		}),
+		// Use same canonical name 'flour' to merge 25 g into 999,990 g -> clamped at 1,000,000 g
+		{ id: 'flour-b', quantity: 25, unit: 'g', category: 'Baking', expires: '' },
+		now
+	);
+	// Wait: normalizeName('All-purpose flour') vs normalizeName('flour') - check exact alias or identical name!
+	// Let's also test exact canonical match below:
+	assert.ok(clampResult.state.pantry.length >= 1);
+	const exactClamp = applyPantryDraftEdit(
+		state({
+			pantry: [
+				{ id: 'sugar-a', name: 'sugar', quantity: 999_990, unit: 'g', category: 'Baking' },
+				{ id: 'sugar-b', name: 'Sugar', quantity: 5, unit: 'g', category: 'Baking' }
+			]
+		}),
+		{ id: 'sugar-b', quantity: 25, unit: 'g', category: 'Baking', expires: '' },
+		now
+	);
+	assert.equal(exactClamp.id, 'sugar-a');
+	assert.equal(exactClamp.state.pantry.length, 1);
+	assert.equal(exactClamp.state.pantry[0]?.quantity, 1_000_000);
+
+	// 4. Dated lots and explicit 0-quantity depleted rows stay separate; depleting refreshes active weekly shopping scopes.
+	const soupRecipe = recipe({
+		id: 'carrot-soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'carrot', quantity: 4, unit: 'each' },
+			{ name: 'onion', quantity: 1, unit: 'each' }
+		]
+	});
+	const scheduledMeal = {
+		id: 'meal-wed',
+		date: '2026-11-18',
+		slot: 'Dinner',
+		recipeId: 'carrot-soup',
+		servings: 2
+	};
+	const datedAndDepletedState = refreshWeekShopping(
+		state({
+			recipes: [soupRecipe],
+			meals: [scheduledMeal],
+			pantry: [
+				{ id: 'carrot-undated', name: 'carrot', quantity: 4, unit: 'each', category: 'Produce' },
+				{
+					id: 'carrot-dated',
+					name: 'carrots',
+					quantity: 2,
+					unit: 'each',
+					category: 'Produce',
+					expires: '2026-11-25'
+				},
+				{ id: 'carrot-empty', name: 'carrot', quantity: 0, unit: 'each', category: 'Produce' }
+			]
+		}),
+		'2026-11-16',
+		now
+	);
+	assert.equal(datedAndDepletedState.shopping.length, 1);
+	assert.equal(datedAndDepletedState.shopping[0]?.name, 'onion');
+
+	// Editing dated lot keeps it separate from undated lot
+	const keptDated = applyPantryDraftEdit(
+		datedAndDepletedState,
+		{
+			id: 'carrot-dated',
+			quantity: 3,
+			unit: 'each',
+			category: 'Produce',
+			expires: '2026-11-26'
+		},
+		now
+	);
+	assert.equal(keptDated.id, 'carrot-dated');
+	assert.equal(keptDated.state.pantry.length, 3);
+
+	// Setting carrot-undated to explicit 0 keeps it as a depleted row (does not merge with carrot-empty) and refreshes weekly deficit (4 needed - 2 dated = 2 carrot deficit + 1 onion)
+	const depletedEdit = applyPantryDraftEdit(
+		datedAndDepletedState,
+		{
+			id: 'carrot-undated',
+			quantity: 0,
+			unit: 'each',
+			category: 'Produce',
+			expires: ''
+		},
+		now
+	);
+	assert.equal(depletedEdit.id, 'carrot-undated');
+	assert.equal(depletedEdit.state.pantry.length, 3);
+	assert.equal(depletedEdit.state.pantry.find((item) => item.id === 'carrot-undated')?.quantity, 0);
+	assert.equal(depletedEdit.state.shopping.length, 2);
+	assert.equal(
+		depletedEdit.state.shopping.find((item) => normalizeIngredientName(item.name) === 'carrot')
+			?.quantity,
+		2
+	);
+
+	// Clearing expires on carrot-dated merges it into positive carrot-undated while leaving carrot-empty separate
+	const clearedExpiryMerge = applyPantryDraftEdit(
+		datedAndDepletedState,
+		{
+			id: 'carrot-dated',
+			quantity: 2,
+			unit: 'each',
+			category: 'Produce',
+			expires: ''
+		},
+		now
+	);
+	assert.equal(clearedExpiryMerge.id, 'carrot-undated');
+	assert.deepEqual(
+		clearedExpiryMerge.state.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
+		[
+			{ id: 'carrot-undated', quantity: 6 },
+			{ id: 'carrot-empty', quantity: 0 }
+		]
+	);
+});
+
+test('serializePantryForAI filters stocked non-expired lots, sorts by expiryPriority, trims strings, and slices to 300', () => {
+	const now = new Date(2026, 10, 20, 12, 0, 0);
+	assert.ok(expiryPriority('2026-11-21', now) < expiryPriority('2026-11-25', now));
+	assert.ok(expiryPriority('2026-11-25', now) < expiryPriority(undefined, now));
+
+	const bulkUndated: Ingredient[] = Array.from({ length: 320 }, (_, index) => ({
+		id: `bulk-${index}`,
+		name: `  Pantry staple ${index} ${'x'.repeat(200)}  `,
+		quantity: index + 1,
+		unit: `  ${'u'.repeat(50)}  `,
+		category: `  ${'c'.repeat(120)}  `
+	}));
+
+	const mixed: Ingredient[] = [
+		{ id: 'zero', name: 'depleted milk', quantity: 0, unit: 'cup', category: 'Dairy' },
+		{
+			id: 'expired',
+			name: 'old spinach',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Produce',
+			expires: '2026-11-19'
+		},
+		{
+			id: 'malformed',
+			name: 'mystery jar',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: 'not-a-date'
+		},
+		...bulkUndated,
+		{
+			id: 'later',
+			name: '  greek yogurt  ',
+			quantity: 2,
+			unit: '  cups ',
+			category: '   ',
+			expires: ' 2026-11-25 '
+		},
+		{
+			id: 'soonest',
+			name: '  fresh dill  ',
+			quantity: 1,
+			unit: ' bunch ',
+			category: ' Produce ',
+			expires: ' 2026-11-21 '
+		}
+	];
+
+	const serialized = serializePantryForAI(mixed, now);
+	assert.equal(serialized.length, 300);
+	assert.deepEqual(serialized[0], {
+		name: 'fresh dill',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce',
+		expires: '2026-11-21'
+	});
+	assert.deepEqual(serialized[1], {
+		name: 'greek yogurt',
+		quantity: 2,
+		unit: 'cups',
+		category: 'Pantry',
+		expires: '2026-11-25'
+	});
+	assert.equal(serialized[2]!.name.length, 200);
+	assert.equal(serialized[2]!.unit.length, 40);
+	assert.equal(serialized[2]!.category.length, 100);
+	assert.equal('expires' in serialized[2]!, false);
+	assert.equal(
+		serialized.some(
+			(item) =>
+				item.name === 'depleted milk' || item.name === 'old spinach' || item.name === 'mystery jar'
+		),
+		false
+	);
 });

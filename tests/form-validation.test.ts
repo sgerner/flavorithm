@@ -30,6 +30,7 @@ import {
 	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
+	validatePantryDraft,
 	validatePantryInput,
 	validatePassword,
 	validatePlannedServings,
@@ -913,6 +914,12 @@ const pageHookCode = `
 	(globalThis as any).__onPageFormInit?.({
 		get kitchen() { return kitchen; },
 		set kitchen(value: AppState) { kitchen = value; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get pantryDraft() { return pantryDraft; },
+		set pantryDraft(value: workflowsMod.PantryDraft | null) { pantryDraft = value; },
+		get pantryDraftSubmitted() { return pantryDraftSubmitted; },
+		set pantryDraftSubmitted(value: boolean) { pantryDraftSubmitted = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
@@ -981,6 +988,9 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 
 type PageFormApi = {
 	kitchen: AppState;
+	page: string;
+	pantryDraft: workflowsMod.PantryDraft | null;
+	pantryDraftSubmitted: boolean;
 	user: User | null;
 	modal: string;
 	authMode: string;
@@ -1368,4 +1378,118 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	} finally {
 		dispose();
 	}
+});
+
+test('validatePantryDraft enforces quantity and expiry bounds while keeping explicit 0 valid and wiring .pantry-edit-form ARIA errors', () => {
+	// Explicit 0 and blank expires are valid (marks item depleted or undated)
+	assert.deepEqual(
+		validatePantryDraft({ quantity: 0, unit: 'cup', category: 'Oils', expires: '' }),
+		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+	);
+	assert.deepEqual(
+		validatePantryDraft({ quantity: '0', unit: 'tbsp', category: 'Pantry', expires: '   ' }),
+		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+	);
+	assert.deepEqual(
+		validatePantryDraft({
+			quantity: 1_000_000,
+			unit: 'u'.repeat(40),
+			category: 'c'.repeat(100),
+			expires: '2026-12-15'
+		}),
+		{ quantity: '', unit: '', category: '', expires: '', hasErrors: false }
+	);
+	assert.equal(
+		validatePantryDraft({
+			quantity: 2.5,
+			unit: 'cups',
+			category: 'Grains',
+			expires: '2026-12-15T00:00:00.000Z'
+		}).hasErrors,
+		false
+	);
+
+	// Blank, null, undefined, NaN, negative, and > 1,000,000 quantities are rejected
+	for (const badQuantity of [null, undefined, '', '   ', Number.NaN, -0.5, 1_000_001]) {
+		const res = validatePantryDraft({
+			quantity: badQuantity,
+			unit: 'cup',
+			category: 'Pantry',
+			expires: ''
+		});
+		assert.equal(res.hasErrors, true);
+		assert.equal(res.quantity, 'Enter an amount from 0 to 1,000,000.');
+	}
+
+	// Over-limit unit/category and malformed/impossible expires dates are rejected
+	const badFields = validatePantryDraft({
+		quantity: 1,
+		unit: 'u'.repeat(41),
+		category: 'c'.repeat(101),
+		expires: '2026-02-30'
+	});
+	assert.equal(badFields.hasErrors, true);
+	assert.equal(badFields.unit, 'Keep the unit under 40 characters.');
+	assert.equal(badFields.category, 'Keep the category under 100 characters.');
+	assert.equal(badFields.expires, 'Enter a valid best-before date.');
+
+	for (const badDate of ['not-a-date', '12345', '2026-13-01', `2026-12-01T${'0'.repeat(45)}`]) {
+		assert.equal(
+			validatePantryDraft({ quantity: 1, unit: 'cup', category: 'Pantry', expires: badDate })
+				.expires,
+			'Enter a valid best-before date.'
+		);
+	}
+
+	// focusFirstInvalid scrolls .pantry-field wrapper and focuses invalid input
+	let scrolledPantryRow = false;
+	let focusedPantryInput = false;
+	const fakePantryRow = {
+		scrollIntoView: () => {
+			scrolledPantryRow = true;
+		}
+	};
+	const fakePantryInput = {
+		closest: (selector: string) => (selector.includes('.pantry-field') ? fakePantryRow : null),
+		focus: () => {
+			focusedPantryInput = true;
+		}
+	} as unknown as HTMLElement;
+	const fakePantryForm = {
+		querySelector: () => fakePantryInput
+	} as unknown as ParentNode;
+	assert.equal(focusFirstInvalid(fakePantryForm), fakePantryInput);
+	assert.equal(scrolledPantryRow, true);
+	assert.equal(focusedPantryInput, true);
+
+	// Rendered +page.svelte .pantry-edit-form links aria-invalid and aria-describedby to inline errors
+	const invalidPantryHtml = renderPageModal((ssr) => {
+		ssr.page = 'pantry';
+		ssr.pantryDraft = {
+			id: 'pantry-olive-oil',
+			quantity: '',
+			unit: 'cup',
+			category: 'Oils & condiments',
+			expires: '2026-02-30'
+		};
+		ssr.pantryDraftSubmitted = true;
+	});
+	const pantryTags = assertValidRenderedAccessibility(
+		invalidPantryHtml,
+		'pantry inline edit invalid'
+	);
+	const amountInput = getTagById(pantryTags, 'pantry-amount-pantry-olive-oil');
+	assert.equal(amountInput?.attrs['aria-invalid'], 'true');
+	assert.equal(amountInput?.attrs['aria-describedby'], 'pantry-amount-pantry-olive-oil-error');
+	assert.equal(
+		findElementTextById(invalidPantryHtml, 'pantry-amount-pantry-olive-oil-error'),
+		'Enter an amount from 0 to 1,000,000.'
+	);
+	const expiryInput = getTagById(pantryTags, 'pantry-expiry-pantry-olive-oil');
+	assert.equal(expiryInput?.attrs['aria-invalid'], 'true');
+	assert.equal(expiryInput?.attrs['aria-describedby'], 'pantry-expiry-pantry-olive-oil-error');
+	assert.equal(
+		findElementTextById(invalidPantryHtml, 'pantry-expiry-pantry-olive-oil-error'),
+		'Enter a valid best-before date.'
+	);
 });

@@ -87,17 +87,20 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>,
+	fallbackQuantity = 0
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
-	const rawQuantity =
+	const safeFallback = Number.isFinite(fallbackQuantity)
+		? Math.max(0, Math.min(fallbackQuantity, 1_000_000))
+		: 0;
+	const isBlankQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
-		(typeof draft.quantity === 'string' && draft.quantity.trim() === '')
-			? 0
-			: Number(draft.quantity);
+		(typeof draft.quantity === 'string' && draft.quantity.trim() === '');
+	const rawQuantity = isBlankQuantity ? Number.NaN : Number(draft.quantity);
 	const clampedQuantity = Number.isFinite(rawQuantity)
 		? Math.max(0, Math.min(rawQuantity, 1_000_000))
-		: 0;
+		: safeFallback;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
@@ -842,11 +845,141 @@ function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
 	return state.recipes.find((recipe) => recipe.id === meal.recipeId);
 }
 
-function expiryPriority(expires: string | undefined, now: Date): number {
+export type SerializedPantryIngredient = {
+	name: string;
+	quantity: number;
+	unit: string;
+	category: string;
+	expires?: string;
+};
+
+export function expiryPriority(expires: string | undefined, now: Date = new Date()): number {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const expiry = expires ? parseCalendarDate(expires) : undefined;
-	const today = calendarDate(now);
+	const today = calendarDate(safeNow);
 	if (!expiry || !today) return Number.MAX_SAFE_INTEGER;
 	return dateOrdinal(expiry) - dateOrdinal(today);
+}
+
+/**
+ * Filter stocked non-expired pantry lots, sort by soonest expiry first, trim strings to
+ * AIRequestSchema bounds, and cap at 300 lots.
+ */
+export function serializePantryForAI(
+	pantry: Ingredient[],
+	now: Date = new Date(),
+	limit = 300
+): SerializedPantryIngredient[] {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const maxItems = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 300;
+	return pantry
+		.map((item, index) => ({ item, index }))
+		.filter(({ item }) => {
+			if (!Number.isFinite(item.quantity) || !(item.quantity > 0)) return false;
+			if (!item.name?.trim()) return false;
+			const status = expiryStatus(item.expires, safeNow);
+			return status !== 'expired' && (!item.expires?.trim() || status !== 'unknown');
+		})
+		.sort(
+			(a, b) =>
+				expiryPriority(a.item.expires, safeNow) - expiryPriority(b.item.expires, safeNow) ||
+				a.index - b.index
+		)
+		.slice(0, maxItems)
+		.map(({ item }) => {
+			const expires = item.expires?.trim().slice(0, 50) || undefined;
+			return {
+				name: item.name.trim().slice(0, 200),
+				quantity: Math.min(1_000_000, Math.max(0, item.quantity)),
+				unit: (item.unit ?? '').trim().slice(0, 40),
+				category: (item.category ?? '').trim().slice(0, 100) || 'Pantry',
+				...(expires ? { expires } : {})
+			};
+		});
+}
+
+/**
+ * Apply an inline pantry draft edit: promote edited sample lots, merge positive undated
+ * non-sample lots into compatible undated non-sample stock while keeping expiring and
+ * zero-quantity rows separate, and refresh active weekly shopping scopes.
+ */
+export function applyPantryDraftEdit(
+	state: AppState,
+	draft: PantryDraft,
+	now: Date = new Date()
+): { state: AppState; id: string } {
+	const targetIndex = state.pantry.findIndex((item) => item.id === draft.id);
+	if (targetIndex === -1) {
+		return { state, id: draft.id };
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const current = state.pantry[targetIndex]!;
+	const normalized = normalizePantryDraft(draft, current.quantity);
+	const currentCategory = current.category.trim() || 'Pantry';
+	const currentExpires = current.expires?.trim().slice(0, 50) || undefined;
+	const changed =
+		current.quantity !== normalized.quantity ||
+		current.unit !== normalized.unit ||
+		currentCategory !== normalized.category ||
+		currentExpires !== normalized.expires;
+
+	const baseItem = changed ? promoteSampleIngredient(current) : current;
+	const updated: Ingredient = {
+		...baseItem,
+		id: current.id,
+		name: current.name,
+		quantity: normalized.quantity,
+		unit: normalized.unit,
+		category: normalized.category
+	};
+	if (normalized.expires) updated.expires = normalized.expires;
+	else delete updated.expires;
+
+	let survivingId = updated.id;
+	const nextPantry = state.pantry.map((item) => ({ ...item }));
+	nextPantry[targetIndex] = updated;
+
+	if (!updated.sample && !updated.expires && updated.quantity > 0) {
+		const normalizedUpdatedName = normalizeName(updated.name);
+		const destinationIndex = nextPantry.findIndex(
+			(candidate, index) =>
+				index !== targetIndex &&
+				!candidate.sample &&
+				!candidate.expires?.trim() &&
+				Number.isFinite(candidate.quantity) &&
+				candidate.quantity > 0 &&
+				normalizeName(candidate.name) === normalizedUpdatedName &&
+				convertCompatibleQuantity(updated.quantity, updated.unit, candidate.unit) !== undefined
+		);
+		if (destinationIndex !== -1) {
+			const destination = nextPantry[destinationIndex]!;
+			const converted = convertCompatibleQuantity(
+				updated.quantity,
+				updated.unit,
+				destination.unit
+			)!;
+			const mergedCategory =
+				currentCategory !== normalized.category
+					? normalized.category
+					: (destination.category.trim() || 'Pantry') === 'Pantry' &&
+						  normalized.category !== 'Pantry'
+						? normalized.category
+						: destination.category.trim() || 'Pantry';
+			nextPantry[destinationIndex] = {
+				...destination,
+				quantity: Math.min(1_000_000, roundPantryQuantity(destination.quantity + converted)),
+				category: mergedCategory
+			};
+			nextPantry.splice(targetIndex, 1);
+			survivingId = destination.id;
+		}
+	}
+
+	const weeks = activeWeeklyScopes(state.shopping);
+	return {
+		state: refreshWeeks({ ...state, pantry: nextPantry }, weeks, safeNow),
+		id: survivingId
+	};
 }
 
 function consumePantry(

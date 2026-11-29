@@ -919,3 +919,42 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		['acct-salt']
 	);
 });
+
+test('runSampleCleanupWorkflow aborts without clearing sample data or recording undo when commitInlineEdits returns false', () => {
+	const storage = memoryStorage();
+	let kitchen = createInitialState();
+	let showStarter = true;
+	let closedSettings = false;
+	const toasts: string[] = [];
+
+	const cleaned = runSampleCleanupWorkflow({
+		commitInlineEdits: () => false,
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		onCleaned: () => {
+			throw new Error('onCleaned must not run when inline draft validation fails');
+		},
+		onUndoRestore: () => {},
+		getShowStarter: () => showStarter,
+		setShowStarter: (show) => {
+			showStarter = show;
+		},
+		isGuest: () => true,
+		storage,
+		closeSettingsIfOpen: () => {
+			closedSettings = true;
+		},
+		notify: (message) => {
+			toasts.push(message);
+		}
+	});
+
+	assert.equal(cleaned, false);
+	assert.equal(hasSampleData(kitchen), true);
+	assert.equal(showStarter, true);
+	assert.equal(storage.getItem('flavorithm-started'), null);
+	assert.equal(closedSettings, false);
+	assert.deepEqual(toasts, []);
+});

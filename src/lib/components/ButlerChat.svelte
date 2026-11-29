@@ -32,6 +32,7 @@
 		owner,
 		request,
 		apply,
+		beforeSend,
 		userName = '',
 		syncing = false,
 		pendingSync = false,
@@ -43,6 +44,7 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
+		beforeSend?: () => boolean;
 		request: (
 			prompt: string,
 			history: Turn[],
@@ -171,6 +173,7 @@
 			failedPrompt = value;
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		beforeSend: () => (beforeSend ? beforeSend() : true),
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()

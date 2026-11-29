@@ -42,11 +42,11 @@ export class AIRequestError extends Error {
 }
 
 const IngredientInputSchema = z.object({
-	name: z.string().trim().min(1).max(100),
-	quantity: z.number().nonnegative(),
+	name: z.string().trim().min(1).max(200),
+	quantity: z.number().nonnegative().max(1_000_000),
 	unit: z.string().max(40),
-	category: z.string().max(60),
-	expires: z.string().max(40).optional()
+	category: z.string().max(100),
+	expires: z.string().max(50).optional()
 });
 
 const PreferencesInputSchema = z.object({

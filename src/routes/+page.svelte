@@ -35,11 +35,13 @@
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
 	import {
+		fieldAria,
 		focusFirstInvalid,
 		validateEmail,
 		validateInviteCode,
 		validateLeftoverServings,
 		validateMealDate,
+		validatePantryDraft,
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
@@ -111,6 +113,7 @@
 	} from '#lib/domain.ts';
 	import {
 		addPantryItems,
+		applyPantryDraftEdit,
 		backfillSampleData,
 		completeMeal,
 		deleteMeal,
@@ -132,6 +135,7 @@
 		restoreShoppingItem,
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
+		serializePantryForAI,
 		shopForScope,
 		snapshotShoppingItem,
 		unitInfo,
@@ -440,6 +444,7 @@
 		recipeToDelete = null;
 		resetMealDialogState();
 		pantryDraft = null;
+		pantryDraftSubmitted = false;
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		shoppingFilter = 'all';
@@ -665,6 +670,11 @@
 	let pantryQuery = $state('');
 	let pantryCategory = $state('all');
 	let pantryDraft = $state<PantryDraft | null>(null);
+	let pantryDraftSubmitted = $state(false);
+	let pantryEditFormEl = $state<HTMLFormElement | null>(null);
+	let pantryDraftErrors = $derived(
+		pantryDraft && pantryDraftSubmitted ? validatePantryDraft(pantryDraft) : null
+	);
 	let shoppingFilter = $state<'all' | 'unpurchased'>('all');
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -905,55 +915,118 @@
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
 			pantryDraft = null;
+			pantryDraftSubmitted = false;
 		}
 	});
+	function revealInvalidPantryDraft() {
+		if (!pantryDraft) return;
+		pantryDraftSubmitted = true;
+		if (butlerOpen) butlerOpen = false;
+		if (modal) closeDialog();
+		if (editingRecipe) {
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
+		}
+		if (selected) {
+			selected = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+		if (page !== 'pantry') {
+			page = 'pantry';
+			mobileNav = false;
+		}
+		if (!visiblePantry.some((item) => item.id === pantryDraft?.id)) {
+			resetPantryFilters();
+		}
+		void tick().then(() => {
+			focusFirstInvalid(
+				pantryEditFormEl ?? document.querySelector<HTMLElement>('.pantry-edit-form')
+			);
+		});
+	}
+	function commitPantryEdit(): { ok: boolean; survivingId: string } {
+		const draft = pantryDraft;
+		if (!draft) return { ok: true, survivingId: '' };
+		if (!kitchen.pantry.some((item) => item.id === draft.id)) {
+			pantryDraft = null;
+			pantryDraftSubmitted = false;
+			return { ok: true, survivingId: '' };
+		}
+		if (validatePantryDraft(draft).hasErrors) {
+			revealInvalidPantryDraft();
+			return { ok: false, survivingId: draft.id };
+		}
+		const editedId = draft.id;
+		const { state: nextKitchen, id: survivingId } = applyPantryDraftEdit(kitchen, draft);
+		kitchen = nextKitchen;
+		pruneEditingShoppingState();
+		if (priorityPantryIds.includes(editedId)) {
+			const survivor = kitchen.pantry.find((item) => item.id === survivingId);
+			const keepSurvivor = Boolean(
+				survivor &&
+				Number.isFinite(survivor.quantity) &&
+				survivor.quantity > 0 &&
+				expiryStatus(survivor.expires) !== 'expired'
+			);
+			priorityPantryIds = [
+				...new Set(
+					priorityPantryIds.flatMap((id) =>
+						id === editedId ? (keepSurvivor ? [survivingId] : []) : [id]
+					)
+				)
+			];
+		}
+		pantryDraft = null;
+		pantryDraftSubmitted = false;
+		return { ok: true, survivingId };
+	}
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (pantryDraft?.id === item.id) {
+			await tick();
+			document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
+			return;
+		}
+		if (pantryDraft && !commitInlineEdits()) {
+			await tick();
+			focusFirstInvalid(
+				pantryEditFormEl ?? document.querySelector<HTMLElement>('.pantry-edit-form')
+			);
+			return;
+		}
+		const current = kitchen.pantry.find((entry) => entry.id === item.id);
+		if (!current) return;
+		pantryDraftSubmitted = false;
 		pantryDraft = {
-			id: item.id,
-			quantity: item.quantity,
-			unit: item.unit,
-			category: item.category.trim() || 'Pantry',
-			expires: item.expires ?? ''
+			id: current.id,
+			quantity: current.quantity,
+			unit: current.unit,
+			category: current.category.trim() || 'Pantry',
+			expires: current.expires ?? ''
 		};
 		await tick();
 		document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
-		const draft = pantryDraft;
-		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
-		kitchen.pantry = kitchen.pantry.map((item) => {
-			if (item.id !== draft.id) return item;
-			const currentCategory = item.category.trim() || 'Pantry';
-			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
-			const changed =
-				item.quantity !== normalized.quantity ||
-				item.unit !== normalized.unit ||
-				currentCategory !== normalized.category ||
-				currentExpires !== normalized.expires;
-			const updated: AppState['pantry'][number] = {
-				...(changed ? promoteSampleIngredient(item) : item),
-				id: item.id,
-				name: item.name,
-				quantity: normalized.quantity,
-				unit: normalized.unit,
-				category: normalized.category
-			};
-			if (normalized.expires) updated.expires = normalized.expires;
-			else delete updated.expires;
-			return updated;
-		});
-		const editedId = draft.id;
-		pantryDraft = null;
-		if (!restoreFocus) return;
+		const { ok, survivingId } = commitPantryEdit();
+		if (!ok) {
+			await tick();
+			focusFirstInvalid(
+				pantryEditFormEl ?? document.querySelector<HTMLElement>('.pantry-edit-form')
+			);
+			return false;
+		}
+		if (!restoreFocus || !survivingId) return true;
 		await tick();
 		document
-			.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+			.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(survivingId)}"]`)
 			?.focus();
+		return true;
 	}
 	async function cancelPantryEdit() {
 		const editedId = pantryDraft?.id;
 		pantryDraft = null;
+		pantryDraftSubmitted = false;
 		if (editedId) {
 			await tick();
 			document
@@ -972,7 +1045,10 @@
 		}
 	}
 	function removePantryItem(item: AppState['pantry'][number]) {
-		if (pantryDraft?.id === item.id) pantryDraft = null;
+		if (pantryDraft?.id === item.id) {
+			pantryDraft = null;
+			pantryDraftSubmitted = false;
+		}
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
 	}
 	function resetPantryFilters() {
@@ -1255,13 +1331,27 @@
 	let stateEtag: string | null = null;
 	let writeChain = Promise.resolve();
 	let saveTimer: ReturnType<typeof setTimeout>;
+	function persistedKitchenSnapshot(
+		baseKitchen: AppState = kitchen,
+		activeDraft: PantryDraft | null = pantryDraft
+	): AppState {
+		const cloned = JSON.parse(JSON.stringify(baseKitchen)) as AppState;
+		if (activeDraft && !validatePantryDraft(activeDraft).hasErrors) {
+			return sanitizeKitchenState(applyPantryDraftEdit(cloned, activeDraft).state);
+		}
+		return sanitizeKitchenState(cloned);
+	}
 	$effect(() => {
 		const rawSnapshot = JSON.stringify(kitchen);
+		const rawDraft = pantryDraft ? JSON.stringify(pantryDraft) : '';
 		if (!ready) return;
 		document.documentElement.dataset.theme = kitchen.preferences.theme;
 		document.documentElement.classList.toggle('dark', kitchen.preferences.dark);
 		if (managedAuth && (!user || !kitchenLoaded)) return;
-		const sanitized = sanitizeKitchenState(JSON.parse(rawSnapshot));
+		const sanitized = persistedKitchenSnapshot(
+			JSON.parse(rawSnapshot) as AppState,
+			rawDraft ? (JSON.parse(rawDraft) as PantryDraft) : null
+		);
 		if (!managedAuth && !user && guestPersistenceReady) {
 			try {
 				localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitized));
@@ -1307,7 +1397,7 @@
 			storage: safeBrowserStorage('localStorage') ?? createMemoryStorageFallback(),
 			sessionStorage: safeBrowserStorage('sessionStorage'),
 			getUser: () => user,
-			getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+			getState: () => persistedKitchenSnapshot(),
 			setState: (state) => {
 				kitchen = sanitizeKitchenState(state);
 			},
@@ -1535,14 +1625,27 @@
 		};
 		calendarMediaChanged();
 		calendarMedia?.addEventListener('change', calendarMediaChanged);
+		const persistOnPageHide = () => {
+			if (!ready) return;
+			if (managedAuth && (!user || !kitchenLoaded)) return;
+			const sanitized = persistedKitchenSnapshot();
+			if (!managedAuth && !user && guestPersistenceReady) {
+				try {
+					localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitized));
+				} catch {}
+			}
+			if (user) kitchenSync?.stage(sanitized);
+		};
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
 		window.addEventListener('beforeinstallprompt', install);
+		window.addEventListener('pagehide', persistOnPageHide);
 		return () => {
 			calendarMedia?.removeEventListener('change', calendarMediaChanged);
 			window.removeEventListener('beforeinstallprompt', install);
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
+			window.removeEventListener('pagehide', persistOnPageHide);
 			clearTimeout(saveTimer);
 			connectionPoll?.stop();
 			connectionPopup?.close();
@@ -1608,7 +1711,9 @@
 		void exportKitchen();
 	}
 	async function flushKitchen() {
-		commitInlineEdits();
+		if (!commitInlineEdits()) {
+			throw new Error('Fix the highlighted pantry item before continuing.');
+		}
 		clearTimeout(saveTimer);
 		await writeChain;
 		if (user && kitchenSync) {
@@ -1624,8 +1729,9 @@
 	function freshKitchen() {
 		runSampleCleanupWorkflow({
 			commitInlineEdits: () => {
-				commitInlineEdits();
+				if (!commitInlineEdits()) return false;
 				clearEditingShoppingState();
+				return true;
 			},
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
@@ -1633,10 +1739,12 @@
 			},
 			onCleaned: () => {
 				pantryDraft = null;
+				pantryDraftSubmitted = false;
 				resetPantryFilters();
 			},
 			onUndoRestore: (restored) => {
 				pantryDraft = null;
+				pantryDraftSubmitted = false;
 				clearEditingShoppingState();
 				kitchen = restored;
 			},
@@ -1653,7 +1761,7 @@
 		});
 	}
 	function navigate(id: string) {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		page = id;
 		mobileNav = false;
 	}
@@ -1674,7 +1782,7 @@
 			.filter(Boolean);
 		const parsed = parseIngredientLines(boundedInput);
 		const rejectedInput = Math.max(0, segments.length - parsed.length);
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		const existingKeys = new Set(
@@ -1769,10 +1877,10 @@
 			return;
 		}
 		formSubmitted = false;
+		if (!commitInlineEdits()) return;
 		busy = true;
 		try {
 			syncing = true;
-			commitInlineEdits();
 			clearTimeout(saveTimer);
 			const isRegister = authMode === 'register';
 			const {
@@ -1860,6 +1968,7 @@
 		cancelScan(true);
 		if (managedAuth) {
 			if (!providerLogoutUrl) return;
+			if (!commitInlineEdits()) return;
 			try {
 				await flushKitchen();
 			} catch {
@@ -2514,16 +2623,14 @@
 							model: kitchen.preferences.model,
 							reasoning: kitchen.preferences.reasoning
 						}),
-			...(action === 'capture' || action === 'chat' || isSearch
-				? {}
-				: {
-						pantry: kitchen.pantry.filter(
-							(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-						),
+			...(action === 'generate'
+				? {
+						pantry: serializePantryForAI(kitchen.pantry),
 						preferences: kitchen.preferences,
 						recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
 						prompt
-					}),
+					}
+				: {}),
 			...extra
 		});
 		try {
@@ -2584,6 +2691,7 @@
 		signal?: AbortSignal,
 		recipeDrafts: Recipe[] = []
 	) {
+		if (!commitInlineEdits()) return null;
 		if (!(await needAI())) {
 			if (recordAIContinuation({ kind: 'butler', prompt: message })) {
 				void butlerChat?.close();
@@ -2626,6 +2734,36 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
+	function reconcilePantryDraftWithState(
+		beforePantry: AppState['pantry'],
+		afterPantry: AppState['pantry']
+	) {
+		if (!pantryDraft) return;
+		const activeId = pantryDraft.id;
+		const nextItem = afterPantry.find((item) => item.id === activeId);
+		if (!nextItem) {
+			pantryDraft = null;
+			pantryDraftSubmitted = false;
+			return;
+		}
+		const prevItem = beforePantry.find((item) => item.id === activeId);
+		const rowChanged =
+			!prevItem ||
+			prevItem.quantity !== nextItem.quantity ||
+			prevItem.unit !== nextItem.unit ||
+			(prevItem.category.trim() || 'Pantry') !== (nextItem.category.trim() || 'Pantry') ||
+			(prevItem.expires ?? '') !== (nextItem.expires ?? '');
+		if (rowChanged) {
+			pantryDraft = {
+				id: nextItem.id,
+				quantity: nextItem.quantity,
+				unit: nextItem.unit,
+				category: nextItem.category.trim() || 'Pantry',
+				expires: nextItem.expires ?? ''
+			};
+			pantryDraftSubmitted = false;
+		}
+	}
 	function applyButler(commands: unknown[], expectedSnapshot: string) {
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
@@ -2633,9 +2771,18 @@
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const previousPantryDraft = pantryDraft
+			? (JSON.parse(JSON.stringify(pantryDraft)) as PantryDraft)
+			: null;
+		const previousPantryDraftSubmitted = pantryDraftSubmitted;
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const appliedPantrySnapshot = JSON.parse(
+			JSON.stringify(result.state.pantry)
+		) as AppState['pantry'];
 		kitchen = result.state;
 		pruneEditingShoppingState();
+		reconcilePantryDraftWithState(previousKitchen.pantry, kitchen.pantry);
+		const postApplyPantryDraft = pantryDraft ? JSON.stringify(pantryDraft) : '';
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -2665,8 +2812,17 @@
 		const appliedSnapshot = JSON.stringify(kitchen);
 		notify('Basil’s changes applied.', () => {
 			if (JSON.stringify(kitchen) === appliedSnapshot) {
+				const currentDraftSnapshot = pantryDraft ? JSON.stringify(pantryDraft) : '';
 				kitchen = previousKitchen;
 				pruneEditingShoppingState();
+				if (currentDraftSnapshot === postApplyPantryDraft) {
+					pantryDraft = previousPantryDraft
+						? (JSON.parse(JSON.stringify(previousPantryDraft)) as PantryDraft)
+						: null;
+					pantryDraftSubmitted = previousPantryDraft ? previousPantryDraftSubmitted : false;
+				} else {
+					reconcilePantryDraftWithState(appliedPantrySnapshot, previousKitchen.pantry);
+				}
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
 		return appliedSnapshot;
@@ -2748,6 +2904,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (!commitInlineEdits()) return;
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -2780,6 +2937,7 @@
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
 		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!commitInlineEdits()) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -2792,6 +2950,7 @@
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
+		if (!commitInlineEdits()) return;
 		const startedInPantryModal = modal === 'pantry';
 		stagedScanFile = file;
 		if (!(await needAI())) {
@@ -3322,13 +3481,13 @@
 		if (sourceKey?.startsWith('week:')) return 'Meal plan';
 		return 'Added by you';
 	}
-	function commitInlineEdits() {
-		if (pantryDraft) void savePantryEdit(false);
+	function commitInlineEdits(): boolean {
 		if (editingShoppingId) {
 			const item = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 			if (item) applyShoppingEdit(item);
 			clearEditingShoppingState();
 		}
+		return commitPantryEdit().ok;
 	}
 	function addShoppingQuickItem() {
 		const raw = shoppingText.trim();
@@ -3359,7 +3518,7 @@
 		}
 	}
 	function movePurchasedToPantry() {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
 			notify('Mark items purchased first to move them to your pantry.');
@@ -3433,7 +3592,7 @@
 			notify('Enter a valid serving count before making a shopping list.');
 			return;
 		}
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const additions = buildShoppingList(items, kitchen.pantry, meals);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
@@ -3586,7 +3745,7 @@
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		const result = restockDepletedPantryItems(kitchen.pantry, kitchen.shopping, selectedIds);
@@ -3621,7 +3780,7 @@
 		});
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const targetIds = new Set(items.map((item) => item.id));
 		const targets = kitchen.pantry.filter(
 			(item) =>
@@ -3641,7 +3800,7 @@
 		navigate('discover');
 	}
 	function cookFromPantry() {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		const stockedNames = kitchen.pantry
 			.filter(
 				(item) =>
@@ -4100,9 +4259,9 @@
 	}
 	async function exportKitchen() {
 		if (exporting) return;
+		if (!commitInlineEdits()) return;
 		exporting = true;
 		try {
-			commitInlineEdits();
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
 			if (ready && currentUser && (!managedAuth || kitchenLoaded)) {
@@ -4442,6 +4601,7 @@
 			bind:open={butlerOpen}
 			{kitchen}
 			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
+			beforeSend={() => commitInlineEdits()}
 			request={askButler}
 			apply={applyButler}
 			userName={user?.name ?? ''}
@@ -4886,7 +5046,7 @@
 								><button
 									class="text-button"
 									onclick={() => {
-										commitInlineEdits();
+										if (!commitInlineEdits()) return;
 										kitchen.pantry = kitchen.pantry.filter(
 											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 										);
@@ -4974,7 +5134,18 @@
 									in:revealMotion|global={{ y: 8, duration: 200 }}
 									out:fadeMotion={{ duration: 120 }}
 								>
-									{#if pantryDraft?.id === item.id}<form
+									{#if pantryDraft?.id === item.id}{@const amountAria = fieldAria(
+											`pantry-amount-${itemDomId}`,
+											{ error: pantryDraftErrors?.quantity }
+										)}{@const unitAria = fieldAria(`pantry-unit-${itemDomId}`, {
+											error: pantryDraftErrors?.unit
+										})}{@const categoryAria = fieldAria(`pantry-category-${itemDomId}`, {
+											error: pantryDraftErrors?.category
+										})}{@const expiryAria = fieldAria(`pantry-expiry-${itemDomId}`, {
+											error: pantryDraftErrors?.expires
+										})}
+										<form
+											bind:this={pantryEditFormEl}
 											class="pantry-edit-form"
 											novalidate
 											onsubmit={(event) => {
@@ -5012,58 +5183,91 @@
 												aria-labelledby={`pantry-item-${itemDomId}`}
 											>
 												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
+													<label
+														id={amountAria.labelId}
+														class="pantry-field-label"
+														for={amountAria.id}
 														><span>Amount</span><span class="visually-hidden"
 															>{` of ${item.name}`}</span
 														></label
 													><input
-														id={`pantry-amount-${itemDomId}`}
+														{...amountAria.props}
 														type="number"
 														min="0"
 														max="1000000"
 														step="any"
 														bind:value={pantryDraft.quantity}
 														onkeydown={handlePantryInputKeydown}
-													/>
+													/>{#if pantryDraftErrors?.quantity}<p
+															id={amountAria.errorId}
+															class="error field-error"
+															role="alert"
+														>
+															{pantryDraftErrors.quantity}
+														</p>{/if}
 												</div>
 												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
+													<label id={unitAria.labelId} class="pantry-field-label" for={unitAria.id}
 														><span>Unit</span><span class="visually-hidden"
 															>{` for ${item.name}`}</span
 														></label
 													><input
-														id={`pantry-unit-${itemDomId}`}
+														{...unitAria.props}
 														type="text"
 														maxlength="40"
 														bind:value={pantryDraft.unit}
 														onkeydown={handlePantryInputKeydown}
-													/>
+													/>{#if pantryDraftErrors?.unit}<p
+															id={unitAria.errorId}
+															class="error field-error"
+															role="alert"
+														>
+															{pantryDraftErrors.unit}
+														</p>{/if}
 												</div>
 												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
+													<label
+														id={categoryAria.labelId}
+														class="pantry-field-label"
+														for={categoryAria.id}
 														><span>Category</span><span class="visually-hidden"
 															>{` for ${item.name}`}</span
 														></label
 													><input
-														id={`pantry-category-${itemDomId}`}
+														{...categoryAria.props}
 														type="text"
 														maxlength="100"
 														list="pantry-category-suggestions"
 														bind:value={pantryDraft.category}
 														onkeydown={handlePantryInputKeydown}
-													/>
+													/>{#if pantryDraftErrors?.category}<p
+															id={categoryAria.errorId}
+															class="error field-error"
+															role="alert"
+														>
+															{pantryDraftErrors.category}
+														</p>{/if}
 												</div>
 												<div class="pantry-field">
-													<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
+													<label
+														id={expiryAria.labelId}
+														class="pantry-field-label"
+														for={expiryAria.id}
 														><span>Best before</span><span class="visually-hidden"
 															>{` for ${item.name}`}</span
 														></label
 													><input
-														id={`pantry-expiry-${itemDomId}`}
+														{...expiryAria.props}
 														type="date"
 														bind:value={pantryDraft.expires}
 														onkeydown={handlePantryInputKeydown}
-													/>
+													/>{#if pantryDraftErrors?.expires}<p
+															id={expiryAria.errorId}
+															class="error field-error"
+															role="alert"
+														>
+															{pantryDraftErrors.expires}
+														</p>{/if}
 												</div>
 											</div>
 										</form>{:else}<span class="pantry-ingredient">
@@ -6832,6 +7036,12 @@
 		color: var(--ink);
 		background: var(--surface);
 		border: 1px solid var(--control-border);
+	}
+	.pantry-field input[aria-invalid='true'] {
+		border-color: #b55439;
+	}
+	:global(.dark) .pantry-field input[aria-invalid='true'] {
+		border-color: #ffb4a2;
 	}
 	.filtered-pantry-empty {
 		padding: 32px 12px;

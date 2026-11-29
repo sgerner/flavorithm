@@ -1392,7 +1392,8 @@ main {
 	vertical-align: -0.125em;
 }
 .field .field-help,
-.field .error {
+.field .error,
+.pantry-field .error {
 	margin: 0;
 	font-weight: 400;
 }

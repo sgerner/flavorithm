@@ -2406,3 +2406,66 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('AIRequestSchema accepts state-schema pantry field bounds and 300 lots on generate while rejecting >300 lots', async () => {
+	const maxPantry = Array.from({ length: 300 }, (_, index) => ({
+		name: `${'n'.repeat(190)}-${String(index).padStart(3, '0')}`,
+		quantity: index === 0 ? 1_000_000 : 1,
+		unit: 'u'.repeat(40),
+		category: 'c'.repeat(100),
+		...(index % 2 === 0 ? { expires: `2026-12-31T00:00:00.000Z-${'x'.repeat(25)}` } : {})
+	}));
+	assert.equal(maxPantry[0]!.expires?.length, 50);
+
+	let observedPrompt = '';
+	const result = await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'temporary-test-key',
+			pantry: maxPantry,
+			preferences
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
+			});
+		}
+	);
+	assert.equal((result as any).recipes.length, 1);
+	assert.ok(observedPrompt.includes(maxPantry[0]!.name));
+
+	// Over-limit pantry (>300 lots) or >1,000,000 quantity still fails schema validation with status 400
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'temporary-test-key',
+					pantry: [...maxPantry, { name: 'extra', quantity: 1, unit: 'g', category: 'Pantry' }],
+					preferences
+				},
+				async () => jsonResponse({})
+			),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'temporary-test-key',
+					pantry: [{ name: 'salt', quantity: 1_000_001, unit: 'g', category: 'Pantry' }],
+					preferences
+				},
+				async () => jsonResponse({})
+			),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+});

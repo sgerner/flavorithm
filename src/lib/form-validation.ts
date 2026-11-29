@@ -1,4 +1,4 @@
-import { parseIngredientLines } from './domain.ts';
+import { parseCalendarDate, parseIngredientLines } from './domain.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -95,7 +95,9 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 		(details as HTMLDetailsElement).open = true;
 		details = details.parentElement?.closest?.('details') ?? null;
 	}
-	const row = target.closest?.('.field, .draft-ingredient, .draft-step') as HTMLElement | null;
+	const row = target.closest?.(
+		'.field, .draft-ingredient, .draft-step, .pantry-field'
+	) as HTMLElement | null;
 	(row ?? target).scrollIntoView?.({ block: 'nearest' });
 	target.focus({ preventScroll: true });
 	return target;
@@ -197,6 +199,75 @@ export function validatePantryInput(value: string): string {
 		return 'Enter at least one valid ingredient with a quantity above zero.';
 	}
 	return '';
+}
+
+export type PantryDraftValidation = {
+	quantity: string;
+	unit: string;
+	category: string;
+	expires: string;
+	hasErrors: boolean;
+};
+
+function isValidPantryExpiry(value: string): boolean {
+	const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(value);
+	if (!match) return false;
+	const year = Number(match[1]);
+	const month = Number(match[2]);
+	const day = Number(match[3]);
+	const calendar = new Date(0);
+	calendar.setFullYear(year, month - 1, day);
+	calendar.setHours(12, 0, 0, 0);
+	if (
+		calendar.getFullYear() !== year ||
+		calendar.getMonth() !== month - 1 ||
+		calendar.getDate() !== day
+	) {
+		return false;
+	}
+	return Boolean(parseCalendarDate(value));
+}
+
+export function validatePantryDraft(draft: {
+	quantity: number | string | null | undefined;
+	unit?: string | null;
+	category?: string | null;
+	expires?: string | null;
+}): PantryDraftValidation {
+	const rawQuantity = draft.quantity;
+	const isBlankQuantity =
+		rawQuantity === null ||
+		rawQuantity === undefined ||
+		typeof rawQuantity === 'boolean' ||
+		(typeof rawQuantity === 'string' && !rawQuantity.trim());
+	const parsedQuantity = isBlankQuantity ? Number.NaN : Number(rawQuantity);
+	const quantity =
+		!Number.isFinite(parsedQuantity) ||
+		parsedQuantity < 0 ||
+		parsedQuantity > MAX_INGREDIENT_QUANTITY
+			? `Enter an amount from 0 to ${MAX_INGREDIENT_QUANTITY.toLocaleString('en-US')}.`
+			: '';
+
+	const trimmedUnit = (draft.unit ?? '').trim();
+	const unit = trimmedUnit.length > 40 ? 'Keep the unit under 40 characters.' : '';
+
+	const trimmedCategory = (draft.category ?? '').trim();
+	const category = trimmedCategory.length > 100 ? 'Keep the category under 100 characters.' : '';
+
+	const trimmedExpires = (draft.expires ?? '').trim();
+	const expires = !trimmedExpires
+		? ''
+		: trimmedExpires.length > 50 || !isValidPantryExpiry(trimmedExpires)
+			? 'Enter a valid best-before date.'
+			: '';
+
+	return {
+		quantity,
+		unit,
+		category,
+		expires,
+		hasErrors: Boolean(quantity || unit || category || expires)
+	};
 }
 
 export function validateInviteCode(value: string): string {
