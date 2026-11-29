@@ -649,10 +649,19 @@
 		user-select: all;
 		overflow-wrap: anywhere;
 	}
+	a {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 44px;
+		min-height: 44px;
+	}
 	.device-login .primary {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
+		min-width: 44px;
+		min-height: 44px;
 		text-decoration: none;
 	}
 	.reasoning-fields {
