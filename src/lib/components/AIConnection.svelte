@@ -7,6 +7,7 @@
 	import type { Preferences } from '#lib/types.ts';
 	import {
 		HOST_CONNECTION_ID,
+		hasReasoningControls,
 		searchConnections,
 		type ConnectionModel,
 		type ConnectionProvider
@@ -90,7 +91,9 @@
 	let subscription = $derived(preferences.provider === 'chatgpt');
 	let models = $derived(subscription ? accountModels : provider?.models || []);
 	let selectedModel = $derived(models.find((m) => m.id === preferences.model));
-	let reasoning = $derived(selectedModel?.reasoning);
+	let reasoning = $derived(
+		hasReasoningControls(selectedModel?.reasoning) ? selectedModel.reasoning : undefined
+	);
 	function togglePersonalOverride(enabled: boolean) {
 		preferences.usePersonalAI = enabled ? true : undefined;
 		onoverride?.(enabled);
@@ -410,7 +413,7 @@
 		options={models.map((model) => ({
 			id: model.id,
 			label: model.name,
-			detail: `${model.id}${model.vision ? ' · image input' : ''}${model.reasoning ? ' · reasoning' : ''}`
+			detail: `${model.id}${model.vision ? ' · image input' : ''}${hasReasoningControls(model.reasoning) ? ' · reasoning' : ''}`
 		}))}
 		value={preferences.model}
 		fallback={preferences.model}

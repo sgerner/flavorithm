@@ -70,6 +70,17 @@ export function searchModels(models: ConnectionModel[], query: string) {
 	);
 }
 
+export function hasReasoningControls(
+	reasoning: ConnectionModel['reasoning'] | null | undefined
+): reasoning is NonNullable<ConnectionModel['reasoning']> {
+	if (!reasoning) return false;
+	return Boolean(
+		reasoning.toggle ||
+		(Array.isArray(reasoning.efforts) && reasoning.efforts.length > 0) ||
+		typeof reasoning.budgetMin === 'number'
+	);
+}
+
 export function reconcileModelPreferences(
 	models: ConnectionModel[],
 	modelId: string,
@@ -78,7 +89,9 @@ export function reconcileModelPreferences(
 	if (!modelId) return { model: '', reasoning: undefined };
 	const matched = models.find((candidate) => candidate.id === modelId);
 	if (!matched) return { model: '', reasoning: undefined };
-	if (!reasoning || !matched.reasoning) return { model: matched.id, reasoning: undefined };
+	if (!reasoning || !hasReasoningControls(matched.reasoning)) {
+		return { model: matched.id, reasoning: undefined };
+	}
 	const metadata = matched.reasoning;
 	const next: ReasoningSettings = {};
 	if (reasoning.enabled !== undefined && metadata.toggle) {

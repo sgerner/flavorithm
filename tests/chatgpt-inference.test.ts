@@ -483,3 +483,51 @@ test('ChatGPT SSE scanner parses multi-megabyte response.completed streams in li
 		`Expected incremental SSE scan under 750ms for 2.75MB in 512B chunks, got ${elapsedMs.toFixed(2)}ms`
 	);
 });
+
+test('listChatGPTModels normalizes string and object reasoning levels, discards invalid tokens, and omits empty reasoning metadata', async () => {
+	const catalog = await listChatGPTModels('token', async () =>
+		Response.json({
+			models: [
+				{
+					slug: 'mixed-efforts',
+					display_name: 'Mixed Efforts',
+					visibility: 'list',
+					supported_reasoning_levels: [
+						'low',
+						{ effort: 'medium' },
+						'low',
+						{ effort: 'x_high' },
+						'',
+						'UPPERCASE',
+						'bad space',
+						'way_too_long_reasoning_effort_token',
+						{ effort: 123 },
+						null
+					]
+				},
+				{
+					slug: 'empty-efforts',
+					display_name: 'Empty Efforts',
+					visibility: 'list',
+					supported_reasoning_levels: []
+				},
+				{
+					slug: 'invalid-only',
+					display_name: 'Invalid Only',
+					visibility: 'list',
+					supported_reasoning_levels: [{ effort: 'INVALID!' }, '']
+				}
+			]
+		})
+	);
+
+	const [mixed, empty, invalidOnly] = catalog.providers[0].models;
+	assert.deepEqual(mixed.reasoning, {
+		efforts: ['low', 'medium', 'x_high'],
+		toggle: false
+	});
+	assert.equal('reasoning' in empty, false);
+	assert.equal(empty.reasoning, undefined);
+	assert.equal('reasoning' in invalidOnly, false);
+	assert.equal(invalidOnly.reasoning, undefined);
+});

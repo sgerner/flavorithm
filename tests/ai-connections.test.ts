@@ -3,12 +3,18 @@ import { test } from 'node:test';
 import {
 	CHATGPT_OAUTH_POLL_INTERVAL_MS,
 	CHATGPT_OAUTH_TTL_MS,
+	hasReasoningControls,
 	reconcileModelPreferences,
 	searchConnections,
 	searchModels,
 	startConnectionPoll
 } from '../src/lib/ai-connections.ts';
-import { transformModelCatalog, runAIRequest, AIRequestError } from '../src/lib/server/ai.ts';
+import {
+	AIRequestError,
+	compatibleReasoning,
+	runAIRequest,
+	transformModelCatalog
+} from '../src/lib/server/ai.ts';
 
 const model = {
 	name: 'Test model',
@@ -532,4 +538,75 @@ test('reconcileModelPreferences drops missing models and prunes unsupported reas
 			reasoning: { effort: 'high' }
 		}
 	);
+	assert.equal(hasReasoningControls(undefined), false);
+	assert.equal(hasReasoningControls({ efforts: [], toggle: false }), false);
+	assert.equal(hasReasoningControls({ efforts: ['low'], toggle: false }), true);
+	assert.equal(hasReasoningControls({ efforts: [], toggle: true }), true);
+	assert.equal(hasReasoningControls({ efforts: [], toggle: false, budgetMin: 1024 }), true);
+	assert.deepEqual(
+		reconcileModelPreferences(
+			[
+				{
+					id: 'empty-reasoning',
+					name: 'Empty Reasoning',
+					vision: false,
+					reasoning: { efforts: [], toggle: false }
+				}
+			],
+			'empty-reasoning',
+			{ effort: 'high' }
+		),
+		{ model: 'empty-reasoning', reasoning: undefined }
+	);
+});
+
+test('compatible providers scope reasoning_effort, thinking toggle, and json_object response_format to verified capabilities', async () => {
+	const extendedCatalog = {
+		mistral: { name: 'Mistral', models: { test: model } },
+		groq: { name: 'Groq', models: { test: model } },
+		perplexity: { name: 'Perplexity', models: { test: model } },
+		cohere: { name: 'Cohere', models: { test: model } },
+		moonshotai: { name: 'Moonshot', models: { test: model } }
+	};
+	const transformed = transformModelCatalog(extendedCatalog);
+	const reasoningFor = (id: string) =>
+		transformed.providers.find((provider) => provider.id === id)?.models[0].reasoning;
+
+	// Mistral, Cohere, and uncurated compatible providers prune unsupported effort/toggle controls cleanly.
+	assert.equal(reasoningFor('mistral'), undefined);
+	assert.equal(reasoningFor('cohere'), undefined);
+	assert.equal(reasoningFor('moonshotai'), undefined);
+	// Groq and Perplexity retain verified reasoning_effort while disabling unverified toggle/budgets.
+	assert.deepEqual(reasoningFor('groq'), { efforts: ['low', 'high'], toggle: false });
+	assert.deepEqual(reasoningFor('perplexity'), { efforts: ['low', 'high'], toggle: false });
+
+	assert.deepEqual(compatibleReasoning('groq', { effort: 'high', enabled: true }), {
+		reasoning_effort: 'high'
+	});
+	assert.deepEqual(compatibleReasoning('mistral', { effort: 'high', enabled: true }), {});
+	assert.deepEqual(compatibleReasoning('moonshotai', { effort: 'high', enabled: true }), {});
+	assert.deepEqual(compatibleReasoning('openrouter', {}), {});
+
+	// Mistral sends response_format: json_object without reasoning_effort; Perplexity sends reasoning_effort without json_object; Moonshot omits both.
+	const observedByProvider: Record<string, any> = {};
+	for (const [provider, reasoning] of [
+		['mistral', undefined],
+		['perplexity', { effort: 'high' }],
+		['moonshotai', undefined]
+	] as const) {
+		await runAIRequest(
+			{ ...vision, provider, ...(reasoning ? { reasoning } : {}) },
+			async (input, init) => {
+				if (String(input) === 'https://models.dev/api.json') return json(extendedCatalog);
+				observedByProvider[provider] = JSON.parse(String(init?.body));
+				return json({ choices: [{ message: { content: JSON.stringify(ingredients) } }] });
+			}
+		);
+	}
+	assert.deepEqual(observedByProvider.mistral.response_format, { type: 'json_object' });
+	assert.equal(observedByProvider.mistral.reasoning_effort, undefined);
+	assert.equal(observedByProvider.perplexity.reasoning_effort, 'high');
+	assert.equal(observedByProvider.perplexity.response_format, undefined);
+	assert.equal(observedByProvider.moonshotai.response_format, undefined);
+	assert.equal(observedByProvider.moonshotai.reasoning_effort, undefined);
 });

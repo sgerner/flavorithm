@@ -8,6 +8,8 @@ import {
 	fetchRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	normalizeAnthropicJsonSchema,
+	parseModelJson,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -459,9 +461,11 @@ test('capture sends photo bytes to Anthropic and includes assumptions in its res
 	assert.equal(observedBody.output_config.format.type, 'json_schema');
 	assert.deepEqual(observedBody.output_config.format.schema.properties.assumptions, {
 		type: 'array',
-		maxItems: 30,
-		items: { type: 'string', maxLength: 300 }
+		description: 'Constraints: maxItems: 30.',
+		items: { type: 'string', description: 'Constraints: maxLength: 300.' }
 	});
+	assert.match(observedBody.system, /"maxItems":30/);
+	assert.match(observedBody.system, /"maxLength":300/);
 	assert.equal(result.recipe.saved, false);
 	assert.deepEqual(result.assumptions, []);
 });
@@ -1217,6 +1221,7 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 	assert.ok(detailedStep.length >= 1_100);
 
 	let observedSchema: any;
+	let observedSystem = '';
 	const anthropicResult = (await runAIRequest(
 		{
 			action: 'capture',
@@ -1226,7 +1231,9 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 			prompt: 'Slow cooker pork shoulder with salt to taste'
 		},
 		async (_input, init) => {
-			observedSchema = JSON.parse(String(init?.body)).output_config.format.schema;
+			const payload = JSON.parse(String(init?.body));
+			observedSchema = payload.output_config.format.schema;
+			observedSystem = payload.system;
 			return jsonResponse({
 				content: [
 					{
@@ -1251,13 +1258,27 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 		}
 	)) as any;
 
-	assert.equal(observedSchema.properties.title.maxLength, 200);
-	assert.equal(observedSchema.properties.description.maxLength, 10_000);
+	assert.equal(observedSchema.properties.title.maxLength, undefined);
+	assert.match(observedSchema.properties.title.description, /maxLength: 200/);
+	assert.equal(observedSchema.properties.description.maxLength, undefined);
+	assert.match(observedSchema.properties.description.description, /maxLength: 10000/);
 	assert.equal(observedSchema.properties.description.minLength, undefined);
-	assert.equal(observedSchema.properties.time.maximum, 100_000);
-	assert.equal(observedSchema.properties.steps.items.maxLength, 10_000);
-	assert.equal(observedSchema.properties.ingredients.items.properties.quantity.minimum, 0);
-	assert.equal(observedSchema.properties.nutrition.properties.calories.maximum, 1_000_000);
+	assert.equal(observedSchema.properties.time.maximum, undefined);
+	assert.match(observedSchema.properties.time.description, /maximum: 100000/);
+	assert.equal(observedSchema.properties.steps.items.maxLength, undefined);
+	assert.match(observedSchema.properties.steps.items.description, /maxLength: 10000/);
+	assert.equal(observedSchema.properties.ingredients.items.properties.quantity.minimum, undefined);
+	assert.match(
+		observedSchema.properties.ingredients.items.properties.quantity.description,
+		/minimum: 0/
+	);
+	assert.equal(observedSchema.properties.nutrition.properties.calories.maximum, undefined);
+	assert.match(
+		observedSchema.properties.nutrition.properties.calories.description,
+		/maximum: 1000000/
+	);
+	assert.match(observedSystem, /"maxLength":10000/);
+	assert.match(observedSystem, /"maximum":100000/);
 
 	assert.equal(anthropicResult.recipe.title, longTitle);
 	assert.equal(anthropicResult.recipe.description, '');
@@ -2405,4 +2426,282 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+});
+
+test('Anthropic structured output schemas emit zero unsupported keywords across all 6 actions while enforcing strict post-response bounds', async () => {
+	const { defaultPreferences, seedRecipes } = await import('../src/lib/data.ts');
+	const unsupportedKeywords = new Set([
+		'$schema',
+		'oneOf',
+		'propertyNames',
+		'minimum',
+		'maximum',
+		'exclusiveMinimum',
+		'exclusiveMaximum',
+		'multipleOf',
+		'minLength',
+		'maxLength',
+		'maxItems',
+		'uniqueItems',
+		'minProperties',
+		'maxProperties'
+	]);
+
+	function collectSchemaViolations(node: unknown, path = '$'): string[] {
+		if (!node || typeof node !== 'object') return [];
+		if (Array.isArray(node)) {
+			return node.flatMap((entry, idx) => collectSchemaViolations(entry, `${path}[${idx}]`));
+		}
+		const record = node as Record<string, unknown>;
+		const violations: string[] = [];
+		for (const [key, value] of Object.entries(record)) {
+			if (unsupportedKeywords.has(key)) {
+				violations.push(`${path}.${key}`);
+			}
+			if (key === 'minItems' && typeof value === 'number' && value > 1) {
+				violations.push(`${path}.minItems=${value}`);
+			}
+			if (key === 'additionalProperties' && value !== false) {
+				violations.push(`${path}.additionalProperties=${JSON.stringify(value)}`);
+			}
+		}
+		if (record.type === 'object' && record.additionalProperties !== false) {
+			violations.push(`${path}.missingClosedAdditionalProperties`);
+		}
+		for (const [key, value] of Object.entries(record)) {
+			if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+				for (const [propName, propVal] of Object.entries(value as Record<string, unknown>)) {
+					violations.push(...collectSchemaViolations(propVal, `${path}.properties.${propName}`));
+				}
+			} else if (key !== 'const' && key !== 'enum' && key !== 'default' && key !== 'required') {
+				violations.push(...collectSchemaViolations(value, `${path}.${key}`));
+			}
+		}
+		return violations;
+	}
+
+	const preserved = normalizeAnthropicJsonSchema({
+		type: 'array',
+		description: 'Existing note.',
+		minItems: 3,
+		maxItems: 10,
+		uniqueItems: true,
+		items: { type: 'number', exclusiveMaximum: 100, multipleOf: 5 }
+	});
+	assert.deepEqual(collectSchemaViolations(preserved), []);
+	assert.equal(
+		preserved.description,
+		'Existing note. (Constraints: maxItems: 10, minItems: 3, uniqueItems: true.)'
+	);
+	assert.equal(
+		(preserved.items as Record<string, unknown>).description,
+		'Constraints: exclusiveMaximum: 100, multipleOf: 5.'
+	);
+
+	const recipeHtml = `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Chickpea Tomato Skillet',
+			recipeYield: '2 servings',
+			totalTime: 'PT25M',
+			recipeIngredient: ['400 g chickpeas', '2 tbsp olive oil'],
+			recipeInstructions: ['Simmer chickpeas in tomato sauce.']
+		}
+	)}</script></head><body></body></html>`;
+	const mockPageFetcher = async () =>
+		new Response(recipeHtml, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+
+	const actionRuns: Array<{
+		action: 'chat' | 'generate' | 'import' | 'capture' | 'vision' | 'nutrition';
+		request: Record<string, unknown>;
+		response: unknown;
+	}> = [
+		{
+			action: 'chat',
+			request: {
+				action: 'chat',
+				messages: [{ role: 'user', content: 'Hello Basil.' }],
+				context: JSON.stringify({
+					recipes: [],
+					meals: [],
+					pantry: [],
+					shopping: [],
+					today: '2026-10-23'
+				})
+			},
+			response: { reply: 'Good evening.', commands: [] }
+		},
+		{
+			action: 'generate',
+			request: {
+				action: 'generate',
+				preferences: defaultPreferences,
+				recipes: []
+			},
+			response: { recipes: [generatedRecipe] }
+		},
+		{
+			action: 'import',
+			request: {
+				action: 'import',
+				url: 'https://www.seriouseats.com/chickpea-skillet-recipe'
+			},
+			response: generatedRecipe
+		},
+		{
+			action: 'capture',
+			request: {
+				action: 'capture',
+				prompt: 'Chickpea tomato skillet for two'
+			},
+			response: { ...capturedRecipe, assumptions: [] }
+		},
+		{
+			action: 'vision',
+			request: {
+				action: 'vision',
+				image: 'data:image/png;base64,aGVsbG8='
+			},
+			response: {
+				ingredients: [{ name: 'Chickpeas', quantity: 1, unit: 'can', category: 'Pantry' }]
+			}
+		},
+		{
+			action: 'nutrition',
+			request: {
+				action: 'nutrition',
+				recipe: seedRecipes[0]
+			},
+			response: nutrition
+		}
+	];
+
+	for (const entry of actionRuns) {
+		let wireSchema: any;
+		let systemPrompt = '';
+		await runAIRequest(
+			{
+				...entry.request,
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-6',
+				apiKey: 'anthropic-key'
+			},
+			async (_input, init) => {
+				const body = JSON.parse(String(init?.body));
+				wireSchema = body.output_config.format.schema;
+				systemPrompt = body.system;
+				return jsonResponse({
+					content: [{ type: 'text', text: JSON.stringify(entry.response) }]
+				});
+			},
+			mockPageFetcher
+		);
+		assert.ok(wireSchema, `expected schema for ${entry.action}`);
+		assert.deepEqual(
+			collectSchemaViolations(wireSchema),
+			[],
+			`expected zero Anthropic schema violations for ${entry.action}`
+		);
+		assert.match(systemPrompt, /Required result schema:/);
+	}
+
+	// Post-response validation still rejects out-of-bounds values even though wire bounds were moved to descriptions.
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'nutrition',
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-6',
+				apiKey: 'anthropic-key',
+				recipe: seedRecipes[0]
+			},
+			async () =>
+				jsonResponse({
+					content: [{ type: 'text', text: JSON.stringify({ ...nutrition, calories: -5 }) }]
+				})
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 502
+	);
+});
+
+test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts balanced JSON in linear time, and preserves literal <think> inside JSON strings', async () => {
+	assert.deepEqual(
+		parseModelJson('<think>\nDrafting {"calories": 999999}\n</think>\n{"calories": 420}'),
+		{ calories: 420 }
+	);
+	assert.deepEqual(
+		parseModelJson(
+			'<THINKING>Step 1: check macros</THINKING>\nHere is the nutrition estimate:\n```json\n{"calories": 310, "protein": 18}\n```\nHope this helps!'
+		),
+		{ calories: 310, protein: 18 }
+	);
+	// Template-prefilled `<think>` where completion begins mid-thought and closes with orphan `</think>`.
+	assert.deepEqual(
+		parseModelJson('Let me count the eggs in the photo: {"wrong": true}\n</think>\n{"eggs": 6}'),
+		{ eggs: 6 }
+	);
+	// Literal `<think>` inside valid JSON strings is never stripped or corrupted.
+	assert.deepEqual(
+		parseModelJson(
+			JSON.stringify({ reply: 'Never emit <think>secret</think> tags.', commands: [] })
+		),
+		{ reply: 'Never emit <think>secret</think> tags.', commands: [] }
+	);
+	// Stray double quote in prose before JSON object does not break balanced brace extraction.
+	assert.deepEqual(
+		parseModelJson(
+			'Estimated for a 9" skillet (note {approx}): {"calories": 510, "note": "a } b"}'
+		),
+		{ calories: 510, note: 'a } b' }
+	);
+	// Unclosed `<think>` from truncated output rejects cleanly with 502 instead of accepting partial reasoning JSON.
+	assert.throws(
+		() => parseModelJson('<think>Maybe {"calories": 100}'),
+		(error: unknown) => error instanceof AIRequestError && error.status === 502
+	);
+
+	// Linear-time bound on large adversarial inputs (no polynomial regex backtracking).
+	const adversarialStart = performance.now();
+	assert.throws(() => parseModelJson('```json\n' + ' '.repeat(100_000) + '!'), AIRequestError);
+	assert.throws(() => parseModelJson('{'.repeat(100_000)), AIRequestError);
+	assert.deepEqual(
+		parseModelJson('<think>' + 'reasoning '.repeat(10_000) + '</think>\n{"calories": 250}'),
+		{ calories: 250 }
+	);
+	const adversarialElapsed = performance.now() - adversarialStart;
+	assert.ok(
+		adversarialElapsed < 250,
+		`expected linear-time parseModelJson under 250ms, got ${adversarialElapsed.toFixed(2)}ms`
+	);
+
+	// End-to-end compatible-provider call with reasoning trace + prose + fenced JSON succeeds without 502.
+	const { seedRecipes } = await import('../src/lib/data.ts');
+	const groqResult = await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'groq',
+			model: 'qwen-qwq-32b',
+			apiKey: 'groq-key',
+			recipe: seedRecipes[0]
+		},
+		async (input, init) => {
+			assert.equal(String(input), 'https://api.groq.com/openai/v1/chat/completions');
+			const body = JSON.parse(String(init?.body));
+			assert.deepEqual(body.response_format, { type: 'json_object' });
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content:
+								'<think>Calculating per-serving values...</think>\nResult:\n```json\n' +
+								JSON.stringify(nutrition) +
+								'\n```'
+						}
+					}
+				]
+			});
+		}
+	);
+	assert.deepEqual(groqResult, nutrition);
 });
