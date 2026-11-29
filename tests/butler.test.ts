@@ -1344,4 +1344,45 @@ test('Butler recipe.upsert preserves ingredient notes and sections and deducts c
 	assert.equal(saved.ingredients[0].section, 'Filling');
 	assert.deepEqual(saved.stepSections, ['Cook filling', 'Assemble']);
 	assert.equal(applied.pantry[0].quantity, 2);
+
+	// Explicit deduction contract: omitted deductPantry is rejected, false leaves pantry unchanged, and duplicate reductions fail
+	assert.equal(
+		ButlerCommandSchema.safeParse({ type: 'meal.complete', id: 'meal-tacos' }).success,
+		false
+	);
+	const optedOut = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			response.commands[1],
+			{ type: 'meal.complete', id: 'meal-tacos', deductPantry: false, leftoverServings: 0 }
+		],
+		now
+	).state;
+	assert.equal(optedOut.pantry[0].quantity, 3);
+	assert.ok(optedOut.meals.find((m) => m.id === 'meal-tacos')?.completedAt);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					response.commands[0],
+					response.commands[1],
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'p-beans',
+							name: 'Black Beans',
+							quantity: 2,
+							unit: 'can',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'meal.complete', id: 'meal-tacos', deductPantry: true, leftoverServings: 0 }
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
 });

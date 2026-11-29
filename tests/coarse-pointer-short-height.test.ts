@@ -127,6 +127,7 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 		'.draft-summary .field input',
 		'.draft-summary .field select',
 		'.draft-ingredient input',
+		'.draft-step input',
 		'.draft-step textarea'
 	];
 	for (const selector of coarseAppInputs) {

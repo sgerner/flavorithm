@@ -1373,6 +1373,32 @@ test('importing colon headings and HowToSection instructions sets sections witho
 		[{ name: 'lime', quantity: 1, unit: 'each' }]
 	);
 
+	// #160 culinary unit preservation: bulk gallon stock never upscales tbsp demand on noted/sectioned ingredients
+	const culinaryShortage = buildShoppingList(
+		kitchen.recipes,
+		[{ id: 'p-oil-gal', name: 'Olive Oil', quantity: 0.00390625, unit: 'gal', category: 'Pantry' }],
+		kitchen.meals,
+		new Date('2026-11-24T12:00:00Z')
+	);
+	assert.deepEqual(
+		culinaryShortage.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
+		[
+			{ name: 'black beans', quantity: 1, unit: 'can' },
+			{ name: 'lime', quantity: 1, unit: 'each' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+		]
+	);
+
+	// Explicit deduction contract: deductPantry: false leaves pantry stock unchanged
+	const completedOptOut = completeMeal(
+		kitchen,
+		'm-chili',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-11-24T18:30:00Z')
+	);
+	assert.equal(completedOptOut.pantry.find((item) => item.id === 'p-beans')?.quantity, 2);
+	assert.equal(completedOptOut.pantry.find((item) => item.id === 'p-oil')?.quantity, 4);
+
 	const completed = completeMeal(
 		kitchen,
 		'm-chili',
