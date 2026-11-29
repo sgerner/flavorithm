@@ -2,6 +2,7 @@ import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types';
 import {
 	buildShoppingList,
 	dateOrdinal,
+	formatRecipeQuantity,
 	normalizeName,
 	parseCalendarDate,
 	resolveShoppingQuantity,
@@ -360,6 +361,47 @@ export function revertShoppingItem(
 	return normalizeShoppingItem(item);
 }
 
+export type ShoppingFilter = 'all' | 'unpurchased';
+
+/** Count remaining unpurchased rows in a shopping list. */
+export function countRemainingShoppingItems(
+	shopping: readonly Pick<ShoppingItem, 'checked'>[]
+): number {
+	let remaining = 0;
+	for (const item of shopping) {
+		if (!item.checked) remaining += 1;
+	}
+	return remaining;
+}
+
+/** Filter shopping rows according to the active shopping filter. */
+export function filterShoppingItems(
+	shopping: ShoppingItem[],
+	filter: ShoppingFilter
+): ShoppingItem[] {
+	return filter === 'unpurchased' ? shopping.filter((item) => !item.checked) : shopping;
+}
+
+/** Reset the shopping filter to 'all' whenever the shopping list is empty. */
+export function resolveShoppingFilter(
+	shopping: readonly Pick<ShoppingItem, 'checked'>[],
+	filter: ShoppingFilter
+): ShoppingFilter {
+	return shopping.length === 0 ? 'all' : filter;
+}
+
+/** Format visible shopping rows for plain-text sharing, clipboard copy, or file download. */
+export function formatShoppingExportText(
+	items: readonly Pick<ShoppingItem, 'checked' | 'quantity' | 'unit' | 'name'>[]
+): string {
+	return items
+		.map(
+			(item) =>
+				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)} ${item.unit} ${item.name}`
+		)
+		.join('\n');
+}
+
 const MAX_SHOPPING_ITEMS = 1_000;
 
 function parseCalendarKey(value: string): { year: number; month: number; day: number } | undefined {
@@ -693,22 +735,64 @@ export function retireCheckedShoppingItems(
 	});
 }
 
+const MAX_PANTRY_ITEMS = 1_000;
+
+function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
+	return !item.sample && !item.expires?.trim();
+}
+
 /** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
 export function findPantryMergeDestination(
-	pantry: Ingredient[],
+	pantry: readonly Ingredient[],
 	name: string,
 	unit: string
 ): Ingredient | undefined {
 	if (!name.trim() || !unit.trim()) return undefined;
-	const normalizedName = normalizeName(name);
-	const dimension = unitInfo(unit).dimension;
+	const key = bucketKey(name, unit);
 	return pantry.find(
-		(item) =>
-			!item.sample &&
-			normalizeName(item.name) === normalizedName &&
-			unitInfo(item.unit).dimension === dimension &&
-			!item.expires?.trim()
+		(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
 	);
+}
+
+/**
+ * Gate incoming pantry items against the 1,000-lot ceiling while normalizing name,
+ * unit (with optional fallback), and 6-decimal quantity bounds. Mergeable unexpired
+ * non-sample buckets pass even at full capacity; new buckets reserve remaining slots.
+ */
+export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity' | 'unit'>>(
+	pantry: readonly Ingredient[],
+	items: readonly T[],
+	options?: { fallbackUnit?: string }
+): { accepted: T[]; skippedCapacity: number } {
+	const existingKeys = new Set(
+		pantry.filter(isMergeablePantryLot).map((item) => bucketKey(item.name, item.unit))
+	);
+	const fallbackUnit = options?.fallbackUnit?.trim().slice(0, 40) ?? '';
+	let lotCount = pantry.length;
+	let skippedCapacity = 0;
+	const accepted: T[] = [];
+	for (const item of items) {
+		const name = item.name.trim().slice(0, 200);
+		const unit = item.unit.trim().slice(0, 40) || fallbackUnit;
+		if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity < MIN_SHOPPING_QUANTITY)
+			continue;
+		const key = bucketKey(name, unit);
+		if (!existingKeys.has(key)) {
+			if (lotCount >= MAX_PANTRY_ITEMS) {
+				skippedCapacity += 1;
+				continue;
+			}
+			existingKeys.add(key);
+			lotCount += 1;
+		}
+		accepted.push({
+			...item,
+			name,
+			unit,
+			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
+		});
+	}
+	return { accepted, skippedCapacity };
 }
 
 /** Move checked purchases into pantry stock, merging aliases and compatible units safely. */
@@ -733,14 +817,13 @@ export function transferPurchasedItemsToPantry(
 		if (
 			!item.checked ||
 			!Number.isFinite(item.quantity) ||
-			!(item.quantity > 0) ||
+			item.quantity < MIN_SHOPPING_QUANTITY ||
 			!item.name.trim() ||
 			!item.unit.trim()
 		)
 			continue;
-		const normalizedName = normalizeName(item.name);
 		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const key = bucketKey(item.name, item.unit);
 		const bucket = buckets.get(key) ?? {
 			rawName: item.name,
 			rawUnit: item.unit,
@@ -764,12 +847,17 @@ export function transferPurchasedItemsToPantry(
 				? Math.max(0, destination.quantity)
 				: 0;
 			destination.quantity = Math.min(
-				1_000_000,
+				MAX_SHOPPING_QUANTITY,
 				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
 			);
 			continue;
 		}
-		if (result.length >= 1_000) continue;
+		if (result.length >= MAX_PANTRY_ITEMS) continue;
+		const quantity = Math.min(
+			MAX_SHOPPING_QUANTITY,
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
+		);
+		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
 		const baseId = createId();
 		let id = baseId;
@@ -779,7 +867,7 @@ export function transferPurchasedItemsToPantry(
 		result.push({
 			id,
 			name: bucket.name,
-			quantity: Math.min(1_000_000, roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)),
+			quantity,
 			unit: bucket.unit.display.slice(0, 40),
 			category: bucket.category?.slice(0, 100) || 'Pantry'
 		});
@@ -815,32 +903,8 @@ export function movePurchasesToPantry(
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const checked = state.shopping.filter((item) => item.checked);
-	const existingKeys = new Set(
-		state.pantry
-			.filter((item) => !item.sample && !item.expires?.trim())
-			.map((item) => bucketKey(item.name, item.unit))
-	);
-	let lotCount = state.pantry.length;
-	const accepted: ShoppingItem[] = [];
-	const acceptedIds = new Set<string>();
-	for (const item of checked) {
-		const name = item.name.trim().slice(0, 200);
-		const unit = item.unit.trim().slice(0, 40);
-		if (!name || !unit || !Number.isFinite(item.quantity) || !(item.quantity > 0)) continue;
-		const key = bucketKey(name, unit);
-		if (!existingKeys.has(key)) {
-			if (lotCount >= 1_000) continue;
-			existingKeys.add(key);
-			lotCount += 1;
-		}
-		accepted.push({
-			...item,
-			name,
-			unit,
-			quantity: Math.min(1_000_000, item.quantity)
-		});
-		acceptedIds.add(item.id);
-	}
+	const { accepted } = gatePantryIntake(state.pantry, checked);
+	const acceptedIds = new Set(accepted.map((item) => item.id));
 	const weeks = activeWeeklyScopes(state.shopping);
 	const pantry = transferPurchasedItemsToPantry(state.pantry, accepted, createId);
 	const shopping = state.shopping.filter((item) => !acceptedIds.has(item.id));
