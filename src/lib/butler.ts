@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseCalendarDate } from './domain.ts';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import {
@@ -71,16 +72,13 @@ const recipe = z.object({
 const date = z
 	.string()
 	.regex(/^\d{4}-\d{2}-\d{2}$/)
-	.refine((value) => {
-		const d = new Date(value + 'T12:00:00Z');
-		return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
-	}, 'Use a real calendar date.');
+	.refine((value) => Boolean(parseCalendarDate(value)), 'Use a real calendar date.');
 const pantry = z.object({
 	id,
 	name: z.string().trim().min(1).max(200),
 	quantity,
 	unit: z.string().max(40),
-	category: z.string().max(80),
+	category: z.string().max(60),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional()
 });

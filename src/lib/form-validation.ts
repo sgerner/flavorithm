@@ -1,4 +1,4 @@
-import { parseIngredientLines } from './domain.ts';
+import { parseCalendarDate, parseIngredientLines } from './domain.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -197,6 +197,76 @@ export function validatePantryInput(value: string): string {
 		return 'Enter at least one valid ingredient with a quantity above zero.';
 	}
 	return '';
+}
+
+export type PantryDraftValidation = {
+	name: string;
+	quantity: string;
+	unit: string;
+	category: string;
+	expires: string;
+	hasErrors: boolean;
+};
+
+export function validatePantryDraft(draft: {
+	name?: string | null;
+	quantity: number | string | null | undefined;
+	unit?: string | null;
+	category?: string | null;
+	expires?: string | null;
+}): PantryDraftValidation {
+	const result: PantryDraftValidation = {
+		name: '',
+		quantity: '',
+		unit: '',
+		category: '',
+		expires: '',
+		hasErrors: false
+	};
+
+	const trimmedName = (draft.name ?? '').trim();
+	if (!trimmedName) {
+		result.name = 'Enter an ingredient name.';
+	} else if (trimmedName.length > 200) {
+		result.name = 'Keep the ingredient name under 200 characters.';
+	}
+
+	const rawQuantity = draft.quantity;
+	const parsedQuantity =
+		rawQuantity === null ||
+		rawQuantity === undefined ||
+		(typeof rawQuantity !== 'number' && typeof rawQuantity !== 'string') ||
+		(typeof rawQuantity === 'string' && rawQuantity.trim() === '')
+			? Number.NaN
+			: Number(rawQuantity);
+	if (
+		!Number.isFinite(parsedQuantity) ||
+		parsedQuantity < 0 ||
+		parsedQuantity > MAX_INGREDIENT_QUANTITY
+	) {
+		result.quantity = 'Enter an amount from 0 to 1,000,000.';
+	}
+
+	if ((draft.unit ?? '').trim().length > 40) {
+		result.unit = 'Keep the unit under 40 characters.';
+	}
+
+	if ((draft.category ?? '').trim().length > 60) {
+		result.category = 'Keep the category under 60 characters.';
+	}
+
+	const trimmedExpires = (draft.expires ?? '').trim();
+	if (
+		trimmedExpires &&
+		(!/^\d{4}-\d{2}-\d{2}$/.test(trimmedExpires) || !parseCalendarDate(trimmedExpires))
+	) {
+		result.expires = 'Enter a valid YYYY-MM-DD date, or leave it blank.';
+	}
+
+	result.hasErrors = Boolean(
+		result.name || result.quantity || result.unit || result.category || result.expires
+	);
+	return result;
 }
 
 export function validateInviteCode(value: string): string {

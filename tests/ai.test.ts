@@ -2406,3 +2406,62 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('IngredientInputSchema accepts 200-char names, 60-char categories, and ISO dates while rejecting invalid bounds', async () => {
+	const okFetcher: typeof fetch = async () =>
+		jsonResponse({
+			choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
+		});
+
+	await assert.doesNotReject(() =>
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'temporary-test-key',
+				pantry: [
+					{
+						name: 'n'.repeat(200),
+						quantity: 2,
+						unit: 'tbsp',
+						category: 'c'.repeat(60),
+						expires: '2026-12-01'
+					},
+					{
+						name: 'olive oil',
+						quantity: 1,
+						unit: 'cup',
+						category: 'Oils',
+						expires: ''
+					}
+				],
+				preferences
+			},
+			okFetcher
+		)
+	);
+
+	for (const badItem of [
+		{ name: 'n'.repeat(201), quantity: 1, unit: 'cup', category: 'Pantry' },
+		{ name: 'flour', quantity: 1, unit: 'cup', category: 'c'.repeat(61) },
+		{ name: 'milk', quantity: 1, unit: 'cup', category: 'Dairy', expires: 'tomorrow' },
+		{ name: 'milk', quantity: 1, unit: 'cup', category: 'Dairy', expires: '2026-02-30' }
+	]) {
+		await assert.rejects(
+			() =>
+				runAIRequest(
+					{
+						action: 'generate',
+						provider: 'openai',
+						model: 'gpt-4.1-mini',
+						apiKey: 'temporary-test-key',
+						pantry: [badItem],
+						preferences
+					},
+					okFetcher
+				),
+			AIRequestError
+		);
+	}
+});

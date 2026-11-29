@@ -104,6 +104,19 @@ function injectPlannerHook(svelteSource: string): string {
 		exportKitchen,
 		exportPendingChanges,
 		startPantryEdit,
+		savePantryEdit,
+		cancelPantryEdit,
+		removePantryItem,
+		get pantryDraft() { return pantryDraft; },
+		set pantryDraft(value: typeof pantryDraft) { pantryDraft = value; },
+		get pantryQuery() { return pantryQuery; },
+		set pantryQuery(value: string) { pantryQuery = value; },
+		get pantryCategory() { return pantryCategory; },
+		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryFilter() { return pantryFilter; },
+		set pantryFilter(value: string) { pantryFilter = value; },
+		get pantryExpiryOptions() { return pantryExpiryOptions; },
+		get visiblePantry() { return visiblePantry; },
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
@@ -198,6 +211,17 @@ type PlannerHarnessApi = {
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (
+		options?: boolean | { restoreFocus?: boolean; focusInvalid?: boolean }
+	) => Promise<boolean>;
+	cancelPantryEdit: () => Promise<void>;
+	removePantryItem: (item: AppState['pantry'][number], restoreFocus?: boolean) => Promise<void>;
+	pantryDraft: workflowsMod.PantryDraft | null;
+	pantryQuery: string;
+	pantryCategory: string;
+	pantryFilter: string;
+	readonly pantryExpiryOptions: Array<{ id: string; label: string; count: number }>;
+	readonly visiblePantry: AppState['pantry'];
 	setPantryDraftQuantity: (value: string) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
@@ -378,6 +402,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
 	const navigatorState = { onLine: options?.onLine ?? true };
+	let querySelectorImpl: (selector: string) => unknown = () => null;
 	let fetchImpl: typeof fetch =
 		options?.fetch ??
 		(async () =>
@@ -467,7 +492,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 				dataset: {},
 				classList: { toggle: () => {} }
 			},
-			querySelector: () => null,
+			querySelector: (selector: string) => querySelectorImpl(selector),
 			createElement: (tag: string) => {
 				const anchor = {
 					tag,
@@ -509,6 +534,9 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		navigatorState,
 		setFetch: (next: typeof fetch) => {
 			fetchImpl = next;
+		},
+		setQuerySelector: (next: (selector: string) => unknown) => {
+			querySelectorImpl = next;
 		},
 		storage,
 		dispose
@@ -1221,6 +1249,174 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('pantry inline editing auto-commits valid row switches, blocks invalid switches with focusFirstInvalid, scopes expiry counts, and recovers focus', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setQuerySelector } = harness;
+		const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+		const expiredDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+		const freshDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+
+		api.page = 'pantry';
+		api.kitchen.pantry = [
+			{
+				id: 'oil',
+				name: 'Olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: soonDate,
+				sample: true
+			},
+			{
+				id: 'beans',
+				name: 'Chickpeas',
+				quantity: 1,
+				unit: 'can',
+				category: 'Canned goods',
+				expires: freshDate
+			},
+			{
+				id: 'milk',
+				name: 'Whole milk',
+				quantity: 1,
+				unit: 'cup',
+				category: 'Dairy',
+				expires: expiredDate
+			}
+		];
+
+		let focusedSelector = '';
+		const makeFocusable = (label: string) => ({
+			closest: () => null,
+			scrollIntoView: () => {},
+			focus: () => {
+				focusedSelector = label;
+			}
+		});
+		const invalidInputStub = makeFocusable('invalid-field');
+		const editingRowStub = {
+			querySelector: (sel: string) =>
+				sel.includes('aria-invalid="true"') ? invalidInputStub : null
+		};
+		setQuerySelector((selector: string) => {
+			if (selector === '.pantry-row.editing') return editingRowStub;
+			if (selector === '.pantry-row.editing .pantry-name-field input') {
+				return makeFocusable(`name:${api.pantryDraft?.id ?? ''}`);
+			}
+			const editMatch = /^\[data-pantry-edit="(.+)"\]$/.exec(selector);
+			if (editMatch) {
+				const targetId = editMatch[1]!;
+				return api.visiblePantry.some((item) => item.id === targetId)
+					? makeFocusable(`edit:${targetId}`)
+					: null;
+			}
+			if (selector === '[data-pantry-reset-filters]') {
+				return api.kitchen.pantry.length > 0 && api.visiblePantry.length === 0
+					? makeFocusable('reset-filters')
+					: null;
+			}
+			if (selector === '[data-pantry-add]') {
+				return makeFocusable('add-ingredients');
+			}
+			return null;
+		});
+
+		// 1. Scoped expiry counts reflect active pantryQuery and pantryCategory.
+		assert.deepEqual(
+			[...api.pantryExpiryOptions].map((o) => [o.id, o.count]),
+			[
+				['all', 3],
+				['soon', 1],
+				['expired', 1]
+			]
+		);
+		api.pantryCategory = 'Oils';
+		assert.deepEqual(
+			[...api.pantryExpiryOptions].map((o) => [o.id, o.count]),
+			[
+				['all', 1],
+				['soon', 1],
+				['expired', 0]
+			]
+		);
+		api.pantryCategory = 'all';
+		api.pantryQuery = 'milk';
+		assert.deepEqual(
+			[...api.pantryExpiryOptions].map((o) => [o.id, o.count]),
+			[
+				['all', 1],
+				['soon', 0],
+				['expired', 1]
+			]
+		);
+		api.pantryQuery = '';
+
+		// 2. Editing row A (sample) and clicking Edit on row B commits row A (including rename + sample promotion) and opens row B.
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		assert.equal(focusedSelector, 'name:oil');
+		api.pantryDraft!.name = 'Extra virgin olive oil';
+		api.pantryDraft!.quantity = 4;
+		api.pantryDraft!.category = 'Oils & condiments';
+
+		await api.startPantryEdit(api.kitchen.pantry[1]!);
+		assert.equal(api.kitchen.pantry[0]?.name, 'Extra virgin olive oil');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 4);
+		assert.equal(api.kitchen.pantry[0]?.category, 'Oils & condiments');
+		assert.equal(api.kitchen.pantry[0]?.sample, undefined);
+		assert.equal(api.pantryDraft?.id, 'beans');
+		assert.equal(focusedSelector, 'name:beans');
+
+		// 3. Invalid edit on row B blocks switching to row C, preserves draft values, and focuses first invalid field.
+		api.pantryDraft!.name = '   ';
+		api.pantryDraft!.expires = '2026-02-30';
+		await api.startPantryEdit(api.kitchen.pantry[2]!);
+		assert.equal(api.pantryDraft?.id, 'beans');
+		assert.equal(api.pantryDraft?.expires, '2026-02-30');
+		assert.equal(api.kitchen.pantry[1]?.name, 'Chickpeas');
+		assert.equal(focusedSelector, 'invalid-field');
+
+		// Fix row B and save normally -> focus returns to edit:beans.
+		api.pantryDraft!.name = 'Garbanzo beans';
+		api.pantryDraft!.expires = freshDate;
+		const saved = await api.savePantryEdit();
+		assert.equal(saved, true);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[1]?.name, 'Garbanzo beans');
+		assert.equal(focusedSelector, 'edit:beans');
+
+		// 4. Filtered save where edited row leaves visiblePantry focuses remaining row at same index or Reset filters.
+		api.pantryFilter = 'soon';
+		assert.deepEqual(
+			[...api.visiblePantry].map((i) => i.id),
+			['oil']
+		);
+		await api.startPantryEdit(api.visiblePantry[0]!);
+		const reopenedDraft = api.pantryDraft as workflowsMod.PantryDraft | null;
+		assert.ok(reopenedDraft);
+		reopenedDraft.expires = freshDate; // no longer 'soon' -> visiblePantry becomes empty while kitchen.pantry has 3 items
+		await api.savePantryEdit();
+		assert.equal(api.visiblePantry.length, 0);
+		assert.equal(focusedSelector, 'reset-filters');
+
+		// 5. Removing rows recovers focus to remaining row at same index, previous row, then Add ingredients when pantry empties.
+		api.pantryFilter = 'all';
+		assert.deepEqual(
+			[...api.visiblePantry].map((i) => i.id),
+			['oil', 'beans', 'milk']
+		);
+		await api.removePantryItem(api.visiblePantry[1]!); // remove middle ('beans' at index 1) -> focuses 'milk' now at index 1
+		assert.equal(focusedSelector, 'edit:milk');
+		await api.removePantryItem(api.visiblePantry[1]!); // remove last ('milk' at index 1) -> focuses previous row 'oil' at index 0
+		assert.equal(focusedSelector, 'edit:oil');
+		await api.removePantryItem(api.visiblePantry[0]!); // remove final item -> focuses 'add-ingredients'
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(focusedSelector, 'add-ingredients');
 	} finally {
 		harness.dispose();
 	}

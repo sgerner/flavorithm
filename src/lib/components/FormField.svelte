@@ -5,6 +5,8 @@
 	let {
 		id,
 		label,
+		labelClass = '',
+		labelSuffix = '',
 		help,
 		helpSnippet,
 		helpIds = [],
@@ -17,6 +19,8 @@
 	}: {
 		id?: string;
 		label: string;
+		labelClass?: string;
+		labelSuffix?: string;
 		help?: string;
 		helpSnippet?: Snippet<[string]>;
 		helpIds?: (string | false | null | undefined)[];
@@ -43,7 +47,10 @@
 </script>
 
 <div class={['field', className]}>
-	<label id={aria.labelId} for={aria.id}>{label}</label>
+	<label id={aria.labelId} class={labelClass || undefined} for={aria.id}
+		>{#if labelSuffix}<span>{label}</span><span class="visually-hidden">{labelSuffix}</span
+			>{:else}{label}{/if}</label
+	>
 	{@render children(aria.props, aria)}
 	{#if help}
 		<p class="field-help" id={aria.helpId}>{help}</p>

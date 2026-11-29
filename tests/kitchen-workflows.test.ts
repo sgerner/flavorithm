@@ -1534,14 +1534,36 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 		1_000_000
 	);
 	const longUnit = normalizePantryDraft({
+		name: `  ${'n'.repeat(230)}  `,
 		quantity: 1.5,
 		unit: `  ${'u'.repeat(55)}  `,
 		category: `  ${'c'.repeat(120)}  `,
-		expires: ''
+		expires: 'soonish'
 	});
+	assert.equal(longUnit.name.length, 200);
 	assert.equal(longUnit.quantity, 1.5);
 	assert.equal(longUnit.unit.length, 40);
-	assert.equal(longUnit.category.length, 100);
+	assert.equal(longUnit.category.length, 60);
+	assert.equal(longUnit.expires, undefined);
+
+	assert.deepEqual(
+		normalizePantryDraft(
+			{
+				name: '   ',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: '2026-02-30'
+			},
+			'Extra virgin olive oil'
+		),
+		{
+			name: 'Extra virgin olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			category: 'Oils'
+		}
+	);
 });
 
 test('filterPantryItems and listPantryCategories combine search text, category, and expiry filters', () => {

@@ -107,14 +107,16 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 				name: 'garlic',
 				quantity: -12,
 				unit: 'u'.repeat(60),
-				category: 'Produce'
+				category: 'Produce',
+				expires: ' 2026-12-01 '
 			},
 			{
 				id: 'huge',
 				name: 'flour',
 				quantity: 9_000_000,
 				unit: 'g',
-				category: 'Pantry'
+				category: 'Pantry',
+				expires: '2026-02-30'
 			},
 			{
 				id: 'blank-name',
@@ -222,9 +224,13 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.pantry[0].name.length, 200);
 	assert.equal(sanitized.pantry[0].quantity, 0);
 	assert.equal(sanitized.pantry[0].unit, 'piece');
+	assert.equal(sanitized.pantry[0].category.length, 60);
+	assert.equal(sanitized.pantry[0].expires, undefined);
 	assert.equal(sanitized.pantry[1].quantity, 0);
 	assert.equal(sanitized.pantry[1].unit.length, 40);
+	assert.equal(sanitized.pantry[1].expires, '2026-12-01');
 	assert.equal(sanitized.pantry[2].quantity, 1_000_000);
+	assert.equal(sanitized.pantry[2].expires, undefined);
 	assert.equal(sanitized.recipes.length, 250);
 	assert.equal(sanitized.recipes[0].title, 'Untitled recipe');
 	assert.equal(sanitized.recipes[0].image, '');

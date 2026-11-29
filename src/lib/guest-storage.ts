@@ -1,6 +1,7 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { COVER_PATH } from './cover-upload.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from './data.ts';
+import { parseCalendarDate } from './domain.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import type {
 	AppState,
@@ -121,8 +122,12 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
-			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
-		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
+			typeof raw.category === 'string' ? raw.category.trim().slice(0, 60) || 'Pantry' : 'Pantry';
+		const trimmedExpires = typeof raw.expires === 'string' ? raw.expires.trim() : '';
+		const expires =
+			/^\d{4}-\d{2}-\d{2}$/.test(trimmedExpires) && parseCalendarDate(trimmedExpires)
+				? trimmedExpires
+				: '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		result.push({
 			id,

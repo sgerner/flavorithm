@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { COVER_PATH } from '#lib/cover-upload.ts';
+import { parseCalendarDate } from '#lib/domain.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
@@ -84,6 +85,11 @@ export const preferencesSchema = z.object({
 	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
 });
 
+const pantryDateSchema = z
+	.string()
+	.regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a YYYY-MM-DD calendar date')
+	.refine((value) => Boolean(parseCalendarDate(value)), 'Use a real calendar date');
+
 export const appStateSchema = z.object({
 	pantry: z
 		.array(
@@ -92,8 +98,8 @@ export const appStateSchema = z.object({
 				name: z.string().trim().min(1).max(200),
 				quantity: z.number().min(0).max(1_000_000),
 				unit: z.string().max(40),
-				category: z.string().max(100),
-				expires: z.string().max(50).optional(),
+				category: z.string().max(60),
+				expires: z.union([pantryDateSchema, z.literal('')]).optional(),
 				sample: z.boolean().optional()
 			})
 		)

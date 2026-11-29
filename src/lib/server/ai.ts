@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
+import { parseCalendarDate } from '#lib/domain.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -41,12 +42,17 @@ export class AIRequestError extends Error {
 	}
 }
 
+const pantryDateSchema = z
+	.string()
+	.regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a YYYY-MM-DD calendar date.')
+	.refine((value) => Boolean(parseCalendarDate(value)), 'Use a real calendar date.');
+
 const IngredientInputSchema = z.object({
-	name: z.string().trim().min(1).max(100),
-	quantity: z.number().nonnegative(),
+	name: z.string().trim().min(1).max(200),
+	quantity: z.number().nonnegative().max(1_000_000),
 	unit: z.string().max(40),
 	category: z.string().max(60),
-	expires: z.string().max(40).optional()
+	expires: z.union([pantryDateSchema, z.literal('')]).optional()
 });
 
 const PreferencesInputSchema = z.object({

@@ -30,6 +30,7 @@ import {
 	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
+	validatePantryDraft,
 	validatePantryInput,
 	validatePassword,
 	validatePlannedServings,
@@ -162,6 +163,90 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+
+	assert.equal(
+		validatePantryDraft({
+			name: 'Extra virgin olive oil',
+			quantity: 0,
+			unit: 'tbsp',
+			category: 'c'.repeat(60),
+			expires: ''
+		}).hasErrors,
+		false
+	);
+	assert.equal(
+		validatePantryDraft({
+			name: 'n'.repeat(200),
+			quantity: 1_000_000,
+			unit: 'u'.repeat(40),
+			category: 'Pantry',
+			expires: '2024-02-29'
+		}).hasErrors,
+		false
+	);
+	assert.match(
+		validatePantryDraft({ name: '   ', quantity: 1, unit: 'cup', category: 'Pantry', expires: '' })
+			.name,
+		/ingredient name/i
+	);
+	assert.match(
+		validatePantryDraft({
+			name: 'n'.repeat(201),
+			quantity: 1,
+			unit: 'cup',
+			category: 'Pantry',
+			expires: ''
+		}).name,
+		/200 characters/i
+	);
+	for (const badQty of [null, undefined, '', '   ', -0.5, 1_000_001, 'abc']) {
+		const res = validatePantryDraft({
+			name: 'Milk',
+			quantity: badQty as any,
+			unit: 'cup',
+			category: 'Dairy',
+			expires: ''
+		});
+		assert.equal(res.hasErrors, true);
+		assert.match(res.quantity, /0 to 1,000,000/);
+	}
+	assert.match(
+		validatePantryDraft({
+			name: 'Milk',
+			quantity: 1,
+			unit: 'u'.repeat(41),
+			category: 'Dairy',
+			expires: ''
+		}).unit,
+		/40 characters/i
+	);
+	assert.match(
+		validatePantryDraft({
+			name: 'Milk',
+			quantity: 1,
+			unit: 'cup',
+			category: 'c'.repeat(61),
+			expires: ''
+		}).category,
+		/60 characters/i
+	);
+	for (const badDate of [
+		'tomorrow',
+		'12/01/2026',
+		'2026-12-01T00:00:00Z',
+		'2026-02-30',
+		'2025-02-29'
+	]) {
+		const res = validatePantryDraft({
+			name: 'Milk',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Dairy',
+			expires: badDate
+		});
+		assert.equal(res.hasErrors, true, `expected ${badDate} to fail`);
+		assert.match(res.expires, /YYYY-MM-DD/);
+	}
 
 	assert.equal(validateInviteCode('INV-123'), '');
 	assert.match(validateInviteCode('   '), /invitation code/);

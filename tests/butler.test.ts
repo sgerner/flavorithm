@@ -145,6 +145,20 @@ test('unsupported actions, unsafe images, invalid calendar dates and preference 
 			}
 		])
 	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'long-category',
+					name: 'milk',
+					quantity: 1,
+					unit: 'l',
+					category: 'c'.repeat(61)
+				}
+			}
+		])
+	);
 	const validPantry = applyButlerCommands(current, [
 		{
 			type: 'pantry.upsert',
@@ -153,7 +167,7 @@ test('unsupported actions, unsafe images, invalid calendar dates and preference 
 				name: 'oats',
 				quantity: 1,
 				unit: 'kg',
-				category: 'Pantry',
+				category: 'c'.repeat(60),
 				expires: ''
 			}
 		},

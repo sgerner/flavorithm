@@ -74,6 +74,7 @@ export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 
 export type PantryDraft = {
 	id: string;
+	name?: string;
 	quantity: number | string | null;
 	unit: string;
 	category: string;
@@ -87,8 +88,21 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name: string },
+	fallbackName?: string
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: undefined },
+	fallbackName: string
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string },
+	fallbackName?: string
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string },
+	fallbackName?: string
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
 	const rawQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
@@ -100,9 +114,25 @@ export function normalizePantryDraft(
 		: 0;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
-	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
-	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	return expires ? { quantity, unit, category, expires } : { quantity, unit, category };
+	const category = (draft.category ?? '').trim().slice(0, 60) || 'Pantry';
+	const trimmedExpires = (draft.expires ?? '').trim();
+	const expires =
+		/^\d{4}-\d{2}-\d{2}$/.test(trimmedExpires) && parseCalendarDate(trimmedExpires)
+			? trimmedExpires
+			: undefined;
+	const hasName = draft.name !== undefined || fallbackName !== undefined;
+	const normalizedName = hasName
+		? (draft.name ?? '').trim().slice(0, 200) ||
+			(fallbackName ?? '').trim().slice(0, 200) ||
+			'Ingredient'
+		: undefined;
+	return {
+		...(normalizedName !== undefined ? { name: normalizedName } : {}),
+		quantity,
+		unit,
+		category,
+		...(expires ? { expires } : {})
+	};
 }
 
 export function listPantryCategories(
@@ -706,7 +736,7 @@ export function transferPurchasedItemsToPantry(
 			name: bucket.name,
 			quantity: Math.min(1_000_000, roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)),
 			unit: bucket.unit.display.slice(0, 40),
-			category: bucket.category?.slice(0, 100) || 'Pantry'
+			category: bucket.category?.trim().slice(0, 60) || 'Pantry'
 		});
 	}
 	return result;

@@ -594,6 +594,18 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.ok(validated);
 	assert.equal(validated.pantry[0].quantity, 0);
 	assert.equal(validated.pantry[0].unit.length, 40);
-	assert.equal(validated.pantry[0].category.length, 100);
+	assert.equal(validated.pantry[0].category.length, 60);
 	assert.equal(validated.pantry[0].expires, undefined);
+
+	const overlongCategory = structuredClone(state) as Record<string, unknown>;
+	(overlongCategory.pantry as Array<Record<string, unknown>>)[0].category = 'c'.repeat(61);
+	assert.equal(backend.validateAppState(overlongCategory), null);
+
+	const nonIsoExpires = structuredClone(state) as Record<string, unknown>;
+	(nonIsoExpires.pantry as Array<Record<string, unknown>>)[0].expires = 'next week';
+	assert.equal(backend.validateAppState(nonIsoExpires), null);
+
+	const impossibleDate = structuredClone(state) as Record<string, unknown>;
+	(impossibleDate.pantry as Array<Record<string, unknown>>)[0].expires = '2026-02-30';
+	assert.equal(backend.validateAppState(impossibleDate), null);
 });

@@ -16,6 +16,7 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -379,6 +380,7 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
 
 const baseModMap: Record<string, unknown> = {
 	svelte,
@@ -388,6 +390,7 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/form-validation.ts': formValidationMod,
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -404,6 +407,10 @@ const ToggleButtonServer = loadServerComponent(
 );
 const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
+	baseModMap
+);
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(formFieldSource, 'FormField.svelte'),
 	baseModMap
 );
 
@@ -719,6 +726,10 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set page(v: string) { page = v; },
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
 		set modal(v: string) { modal = v; },
+		set pantryQuery(v: string) { pantryQuery = v; },
+		set pantryCategory(v: string) { pantryCategory = v; },
+		set pantryFilter(v: string) { pantryFilter = v; },
+		set pantryEditSubmitted(v: boolean) { pantryEditSubmitted = v; },
 		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
 	});
 ` +
@@ -731,9 +742,14 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		page: string;
 		showHiddenRecipes: boolean;
 		modal: string;
+		pantryQuery: string;
+		pantryCategory: string;
+		pantryFilter: string;
+		pantryEditSubmitted: boolean;
 		pantryDraft: {
 			id: string;
-			quantity: number;
+			name?: string;
+			quantity: number | string | null;
 			unit: string;
 			category: string;
 			expires: string;
@@ -769,6 +785,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 					__esModule: true,
 					default: DisclosureButtonServer
 				},
+				'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
 				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
@@ -911,6 +928,11 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			el.attrs.get('aria-label') === 'Filter pantry by category'
 	)[0];
 	assert.ok(categoryGroup, 'expected pantry-categories role="group"');
+	assert.equal(
+		hasClass(categoryGroup.parent!, 'filter-tabs-scroll'),
+		true,
+		'expected .pantry-categories to be wrapped in .filter-tabs-scroll'
+	);
 	const categoryButtons = queryAll(categoryGroup, (el) => el.tag === 'button');
 	assert.deepEqual(
 		categoryButtons.map((btn) => ({
@@ -922,6 +944,37 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			{ pressed: 'false', name: 'Dairy' },
 			{ pressed: 'false', name: 'Oils' }
 		]
+	);
+
+	// Search clear button renders outside <label> when pantryQuery is non-empty, and expiry counts scope to active filters
+	const pantryFilteredDoc = renderPage((api) => {
+		api.page = 'pantry';
+		api.kitchen.pantry = structuredClone(samplePantry);
+		api.pantryQuery = 'yogurt';
+		api.pantryCategory = 'Dairy';
+	});
+	const filteredIds = assertUniqueIds(pantryFilteredDoc);
+	const pantrySearchBox = queryAll(
+		pantryFilteredDoc,
+		(el) => hasClass(el, 'pantry-search') && el.tag === 'div'
+	)[0];
+	assert.ok(pantrySearchBox, 'expected <div class="search-box pantry-search">');
+	const searchClearBtn = queryAll(pantrySearchBox, (el) => hasClass(el, 'search-clear'))[0];
+	assert.ok(searchClearBtn, 'expected .search-clear button when pantryQuery is non-empty');
+	let ancestor: HtmlElement | null = searchClearBtn.parent;
+	while (ancestor) {
+		assert.notEqual(ancestor.tag, 'label', '.search-clear must not be inside a <label>');
+		ancestor = ancestor.parent;
+	}
+	const filteredExpiryGroup = queryAll(
+		pantryFilteredDoc,
+		(el) => hasClass(el, 'expiry-filters') && el.attrs.get('role') === 'group'
+	)[0]!;
+	assert.deepEqual(
+		queryAll(filteredExpiryGroup, (el) => el.tag === 'button').map((btn) =>
+			accessibleName(btn, filteredIds)
+		),
+		['All ingredients, 1 item', 'Expiring soon, 0 items', 'Expired, 0 items']
 	);
 
 	const readOnlyActionGroups = queryAll(
@@ -948,6 +1001,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	});
 	const editIds = assertUniqueIds(pantryEditDoc);
 
+	const editForm = queryAll(pantryEditDoc, (el) => hasClass(el, 'pantry-edit-form'))[0];
+	assert.ok(editForm, 'expected .pantry-edit-form');
 	const editFieldsGroup = queryAll(
 		pantryEditDoc,
 		(el) => hasClass(el, 'pantry-edit-fields') && el.attrs.get('role') === 'group'
@@ -955,8 +1010,21 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	assert.ok(editFieldsGroup, 'expected .pantry-edit-fields[role="group"]');
 	assert.equal(accessibleName(editFieldsGroup, editIds), 'Olive oil');
 
+	const editActions = queryAll(editForm, (el) => hasClass(el, 'pantry-edit-actions'))[0];
+	assert.ok(editActions, 'expected .pantry-edit-actions');
+	assert.ok(
+		editForm.children.indexOf(editFieldsGroup) < editForm.children.indexOf(editActions),
+		'expected .pantry-edit-actions to follow .pantry-edit-fields in DOM order for forward Tab navigation'
+	);
+	assert.deepEqual(
+		queryAll(editActions, (el) => el.tag === 'button').map((btn) => accessibleName(btn, editIds)),
+		['Done', 'Cancel', 'Remove Olive oil']
+	);
+
 	const editInputs = queryAll(editFieldsGroup, (el) => el.tag === 'input');
-	assert.equal(editInputs.length, 4);
+	assert.equal(editInputs.length, 5);
+	assert.equal(editInputs[0]!.attrs.get('maxlength'), '200');
+	assert.equal(editInputs[3]!.attrs.get('maxlength'), '60');
 
 	const labelsByFor = new Map<string, HtmlElement[]>();
 	for (const label of queryAll(pantryEditDoc, (el) => el.tag === 'label')) {
@@ -982,9 +1050,36 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	});
 
 	assert.deepEqual(boundFields, [
+		{ type: 'text', visibleLabel: 'Name', accessibleLabel: 'Name for Olive oil' },
 		{ type: 'number', visibleLabel: 'Amount', accessibleLabel: 'Amount of Olive oil' },
 		{ type: 'text', visibleLabel: 'Unit', accessibleLabel: 'Unit for Olive oil' },
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
+
+	// Invalid inline pantry draft links aria-invalid and role="alert" error descriptions
+	const invalidPantryEditDoc = renderPage((api) => {
+		api.page = 'pantry';
+		api.kitchen.pantry = structuredClone(samplePantry);
+		api.pantryEditSubmitted = true;
+		api.pantryDraft = {
+			id: 'olive oil#1',
+			name: '   ',
+			quantity: -1,
+			unit: 'tbsp',
+			category: 'c'.repeat(65),
+			expires: '2026-02-30'
+		};
+	});
+	const invalidEditIds = assertUniqueIds(invalidPantryEditDoc);
+	const encodedId = encodeURIComponent('olive oil#1');
+	for (const fieldPrefix of ['name', 'amount', 'category', 'expiry']) {
+		const inputEl = invalidEditIds.get(`pantry-${fieldPrefix}-${encodedId}`);
+		const errorEl = invalidEditIds.get(`pantry-${fieldPrefix}-${encodedId}-error`);
+		assert.ok(inputEl, `expected #pantry-${fieldPrefix}-${encodedId}`);
+		assert.ok(errorEl, `expected #pantry-${fieldPrefix}-${encodedId}-error`);
+		assert.equal(inputEl.attrs.get('aria-invalid'), 'true');
+		assert.equal(inputEl.attrs.get('aria-describedby'), `pantry-${fieldPrefix}-${encodedId}-error`);
+		assert.equal(errorEl.attrs.get('role'), 'alert');
+	}
 });
