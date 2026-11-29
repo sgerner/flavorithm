@@ -6,7 +6,12 @@ import {
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
-import type { AppState, Preferences, User } from '#lib/types.ts';
+import {
+	hasIngredientsOrServingsChanged,
+	isValidNutrition,
+	type RecipeDraftBaseline
+} from '#lib/recipe-draft.ts';
+import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -385,4 +390,239 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+export type AIWorkflowAction = 'generate' | 'nutrition' | 'search' | 'scan';
+
+export type AIWorkflowSlotSnapshot = {
+	active: boolean;
+	generation: number;
+	owner: string;
+	aborted: boolean;
+};
+
+export type AIWorkflowRun<TAction extends string = AIWorkflowAction> = {
+	readonly action: TAction;
+	readonly generation: number;
+	readonly owner: string;
+	readonly signal: AbortSignal;
+	isCurrent: (currentOwner: string) => boolean;
+	finish: () => void;
+};
+
+export type AIWorkflowController<TAction extends string = AIWorkflowAction> = {
+	begin: (action: TAction, owner: string) => AIWorkflowRun<TAction>;
+	cancel: (action: TAction) => boolean;
+	cancelAll: () => TAction[];
+	isActive: (action: TAction) => boolean;
+	getState: (action: TAction) => AIWorkflowSlotSnapshot;
+};
+
+type WorkflowSlotInternal = {
+	active: boolean;
+	generation: number;
+	owner: string;
+	controller?: AbortController;
+};
+
+/** Build a deterministic kitchen owner key from the active user and household identity. */
+export function formatKitchenOwner(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): string {
+	return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+}
+
+/**
+ * Coordinate scoped client AI operations with per-action AbortControllers, monotonic generation
+ * counters, captured kitchen owner keys, and bulk teardown across identity/household transitions.
+ */
+export function createAIWorkflowController<TAction extends string = AIWorkflowAction>(options?: {
+	actions?: readonly TAction[];
+	onStateChange?: (action: TAction, active: boolean) => void;
+	onCancelAll?: () => void;
+}): AIWorkflowController<TAction> {
+	const slots = new Map<TAction, WorkflowSlotInternal>();
+	const initialActions =
+		options?.actions ?? (['generate', 'nutrition', 'search', 'scan'] as unknown as TAction[]);
+	for (const action of initialActions) {
+		slots.set(action, { active: false, generation: 0, owner: '' });
+	}
+
+	function ensureSlot(action: TAction): WorkflowSlotInternal {
+		let slot = slots.get(action);
+		if (!slot) {
+			slot = { active: false, generation: 0, owner: '' };
+			slots.set(action, slot);
+		}
+		return slot;
+	}
+
+	function begin(action: TAction, owner: string): AIWorkflowRun<TAction> {
+		const slot = ensureSlot(action);
+		if (slot.controller) {
+			slot.controller.abort();
+			slot.controller = undefined;
+		}
+		const generation = ++slot.generation;
+		const controller = new AbortController();
+		slot.controller = controller;
+		slot.owner = owner;
+		const wasActive = slot.active;
+		slot.active = true;
+		if (!wasActive) options?.onStateChange?.(action, true);
+		return {
+			action,
+			generation,
+			owner,
+			signal: controller.signal,
+			isCurrent: (currentOwner: string) =>
+				slot.active &&
+				slot.generation === generation &&
+				!controller.signal.aborted &&
+				slot.owner === currentOwner,
+			finish: () => {
+				if (slot.generation !== generation) return;
+				slot.controller = undefined;
+				if (slot.active) {
+					slot.active = false;
+					options?.onStateChange?.(action, false);
+				}
+			}
+		};
+	}
+
+	function cancel(action: TAction): boolean {
+		const slot = ensureSlot(action);
+		const wasActive = slot.active;
+		slot.generation++;
+		if (slot.controller) {
+			slot.controller.abort();
+			slot.controller = undefined;
+		}
+		if (slot.active) {
+			slot.active = false;
+			options?.onStateChange?.(action, false);
+		}
+		return wasActive;
+	}
+
+	function cancelAll(): TAction[] {
+		const cancelled: TAction[] = [];
+		for (const [action, slot] of slots.entries()) {
+			const wasActive = slot.active;
+			slot.generation++;
+			if (slot.controller) {
+				slot.controller.abort();
+				slot.controller = undefined;
+			}
+			if (wasActive) {
+				slot.active = false;
+				cancelled.push(action);
+				options?.onStateChange?.(action, false);
+			}
+		}
+		options?.onCancelAll?.();
+		return cancelled;
+	}
+
+	function isActive(action: TAction): boolean {
+		return ensureSlot(action).active;
+	}
+
+	function getState(action: TAction): AIWorkflowSlotSnapshot {
+		const slot = ensureSlot(action);
+		return {
+			active: slot.active,
+			generation: slot.generation,
+			owner: slot.owner,
+			aborted: Boolean(slot.controller?.signal.aborted)
+		};
+	}
+
+	return {
+		begin,
+		cancel,
+		cancelAll,
+		isActive,
+		getState
+	};
+}
+
+export type GuardedNutritionRefreshResult =
+	| {
+			status: 'updated';
+			recipes: Recipe[];
+			selected: Recipe | null;
+			recipe: Recipe;
+	  }
+	| {
+			status: 'owner-changed' | 'invalid-nutrition' | 'missing-recipe' | 'recipe-changed';
+	  };
+
+/**
+ * Validate a nutrition response and apply it only to the captured recipe when the active kitchen
+ * owner, target recipe identity, ingredients, and servings still match the pre-request snapshot.
+ */
+export function applyGuardedNutritionRefresh(options: {
+	recipes: Recipe[];
+	selected: Recipe | null;
+	targetId: string;
+	baseline: RecipeDraftBaseline;
+	expectedOwner: string;
+	currentOwner: string;
+	nutrition: unknown;
+}): GuardedNutritionRefreshResult {
+	if (options.currentOwner !== options.expectedOwner) {
+		return { status: 'owner-changed' };
+	}
+	const candidate =
+		options.nutrition && typeof options.nutrition === 'object'
+			? (options.nutrition as Recipe['nutrition'])
+			: null;
+	if (!candidate || !isValidNutrition(candidate)) {
+		return { status: 'invalid-nutrition' };
+	}
+	const targetIndex = options.recipes.findIndex((item) => item.id === options.targetId);
+	if (targetIndex === -1) {
+		return { status: 'missing-recipe' };
+	}
+	const target = options.recipes[targetIndex]!;
+	if (
+		hasIngredientsOrServingsChanged(target, options.baseline) ||
+		(options.selected?.id === options.targetId &&
+			hasIngredientsOrServingsChanged(options.selected, options.baseline))
+	) {
+		return { status: 'recipe-changed' };
+	}
+	const validated: Recipe['nutrition'] = { ...candidate };
+	const updatedRecipe: Recipe = {
+		...target,
+		nutrition: validated,
+		nutritionStale: false
+	};
+	const nextRecipes = options.recipes.map((item, idx) =>
+		idx === targetIndex ? updatedRecipe : item
+	);
+	const nextSelected = options.selected?.id === options.targetId ? updatedRecipe : options.selected;
+	return {
+		status: 'updated',
+		recipes: nextRecipes,
+		selected: nextSelected,
+		recipe: updatedRecipe
+	};
+}
+
+/**
+ * Resolve the effective recipe generation prompt without letting transient pantry instructions
+ * overwrite the user's saved generation prompt or leak into online search queries.
+ */
+export function resolveGenerationPrompt(options: {
+	prompt: string;
+	pantryPrompt: string;
+	preferPantryPrompt: boolean;
+}): { effectivePrompt: string; usedPantryPrompt: boolean } {
+	if (options.preferPantryPrompt && options.pantryPrompt.trim()) {
+		return { effectivePrompt: options.pantryPrompt, usedPantryPrompt: true };
+	}
+	return { effectivePrompt: options.prompt, usedPantryPrompt: false };
 }

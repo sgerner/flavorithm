@@ -191,8 +191,12 @@
 		type ConnectionProvider
 	} from '#lib/ai-connections.ts';
 	import {
+		applyGuardedNutritionRefresh,
+		createAIWorkflowController,
 		entitledChatGPTAccountId,
+		formatKitchenOwner,
 		reconcileChatGPTPreferences,
+		resolveGenerationPrompt,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
 		runLocalAuthenticateWorkflow,
@@ -222,7 +226,7 @@
 		isReviewingImportDraft,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
-	import { isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
+	import { createDraftBaseline, isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	type AuthMode = 'local' | 'oidc' | 'proxy' | 'invalid';
 	let { data }: { data: PageData } = $props();
 	let kitchen = $state<AppState>(createInitialState());
@@ -271,6 +275,8 @@
 		const next = resetRecipeFilterState();
 		lastActivePill = 'filter';
 		priorityPantryIds = [];
+		pantryPrompt = '';
+		pantryGenerationMode = false;
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
@@ -339,20 +345,46 @@
 	let toastActionLabel = $state('Undo');
 	let toastVersion = 0;
 	let exporting = $state(false);
-	let busy = $state(false);
+	let generateBusy = $state(false);
+	let nutritionBusy = $state(false);
+	let nutritionRecipeId = $state('');
+	let searchBusy = $state(false);
+	let authBusy = $state(false);
 	let scanBusy = $state(false);
-	let scanController: AbortController | undefined;
-	let scanGeneration = 0;
+	const aiWorkflows = createAIWorkflowController({
+		onStateChange: (action, active) => {
+			if (action === 'generate') generateBusy = active;
+			else if (action === 'nutrition') {
+				nutritionBusy = active;
+				if (!active) nutritionRecipeId = '';
+			} else if (action === 'search') searchBusy = active;
+			else if (action === 'scan') scanBusy = active;
+		},
+		onCancelAll: () => {
+			stagedScanFile = null;
+			if (imageInput) imageInput.value = '';
+		}
+	});
 	function cancelScan(silent = false) {
-		if (!scanBusy && !stagedScanFile) return;
-		const wasBusy = scanBusy;
-		scanGeneration++;
-		scanController?.abort();
-		scanController = undefined;
-		scanBusy = false;
+		const wasBusy = aiWorkflows.cancel('scan');
+		if (!wasBusy && !stagedScanFile) return;
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
+	}
+	function cancelGenerate() {
+		if (!aiWorkflows.cancel('generate')) return;
+		error = '';
+		notify('Recipe generation cancelled.');
+	}
+	function cancelNutrition() {
+		if (!aiWorkflows.cancel('nutrition')) return;
+		notify('Nutrition refresh cancelled.');
+	}
+	function cancelSearch() {
+		if (!aiWorkflows.cancel('search')) return;
+		error = '';
+		notify('Recipe search cancelled.');
 	}
 	let mobileNav = $state(false);
 	let mobileCalendar = $state(
@@ -452,7 +484,7 @@
 		} catch {}
 	}
 	function clearManagedIdentity() {
-		cancelScan(true);
+		aiWorkflows.cancelAll();
 		clearVoiceSession();
 		pantryInput = '';
 		importSession = emptyImportSession();
@@ -632,6 +664,9 @@
 	let catalogError = $state('');
 	let catalogVersion = 0;
 	let prompt = $state('');
+	let pantryPrompt = $state('');
+	let pantryGenerationMode = $state(false);
+	let searchQuery = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
@@ -746,7 +781,7 @@
 			Boolean(modeChanged && managedAuth && nextUser);
 		if (modeChanged && managedAuth) clearManagedIdentity();
 		if (changedIdentity) {
-			cancelScan(true);
+			aiWorkflows.cancelAll();
 			kitchenSync?.clearContext();
 			clearVoiceSession();
 			pantryInput = '';
@@ -1415,6 +1450,7 @@
 				syncing = true;
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
+					aiWorkflows.cancelAll();
 					user = null;
 					kitchenSync?.clearContext();
 					localStorage.removeItem('flavorithm-last-account');
@@ -1546,7 +1582,7 @@
 			clearTimeout(saveTimer);
 			connectionPoll?.stop();
 			connectionPopup?.close();
-			cancelScan(true);
+			aiWorkflows.cancelAll();
 			voiceCapture?.cancel();
 		};
 	});
@@ -1659,7 +1695,7 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (voiceBusy || busy) return;
+		if (voiceBusy) return;
 		if (validatePantryInput(pantryInput)) {
 			formSubmitted = true;
 			await tick();
@@ -1769,7 +1805,7 @@
 			return;
 		}
 		formSubmitted = false;
-		busy = true;
+		authBusy = true;
 		try {
 			syncing = true;
 			commitInlineEdits();
@@ -1785,6 +1821,7 @@
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
+					aiWorkflows.cancelAll();
 					password = '';
 					showStarter = false;
 					clearHouseholdViewState();
@@ -1852,12 +1889,12 @@
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			authBusy = false;
 			syncing = false;
 		}
 	}
 	async function logout() {
-		cancelScan(true);
+		aiWorkflows.cancelAll();
 		if (managedAuth) {
 			if (!providerLogoutUrl) return;
 			try {
@@ -1907,6 +1944,11 @@
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
 		stagedScanFile = null;
+		prompt = '';
+		pantryPrompt = '';
+		pantryGenerationMode = false;
+		searchQuery = '';
+		searchResults = [];
 		if (imageInput) imageInput.value = '';
 	}
 	function clearAIConnectionState() {
@@ -2514,16 +2556,16 @@
 							model: kitchen.preferences.model,
 							reasoning: kitchen.preferences.reasoning
 						}),
-			...(action === 'capture' || action === 'chat' || isSearch
-				? {}
-				: {
+			...(action === 'generate'
+				? {
 						pantry: kitchen.pantry.filter(
 							(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
 						),
 						preferences: kitchen.preferences,
 						recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
 						prompt
-					}),
+					}
+				: {}),
 			...extra
 		});
 		try {
@@ -2724,12 +2766,13 @@
 				void openLeaveHousehold();
 				break;
 			case 'scan':
-				if (!scanBusy && !busy && !voiceBusy) imageInput?.click();
+				if (!scanBusy && !voiceBusy) imageInput?.click();
 				break;
 			case 'dictate':
 				dictateRecipe();
 				break;
 			case 'generate':
+				pantryGenerationMode = false;
 				modal = 'generate';
 				break;
 			case 'search':
@@ -2749,29 +2792,43 @@
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
 		const currentPrompt = prompt;
+		const { effectivePrompt, usedPantryPrompt } = resolveGenerationPrompt({
+			prompt: currentPrompt,
+			pantryPrompt,
+			preferPantryPrompt: pantryGenerationMode
+		});
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
 			: undefined;
+		const initialOwner = formatKitchenOwner(user);
 		if (!(await needAI())) {
+			if (formatKitchenOwner(user) !== initialOwner) return;
 			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
 			return;
 		}
-		busy = true;
+		if (formatKitchenOwner(user) !== initialOwner) return;
+		const run = aiWorkflows.begin('generate', formatKitchenOwner(user));
 		error = '';
 		try {
-			const result = await ai('generate');
+			const result = await ai('generate', { prompt: effectivePrompt }, run.signal);
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
+			if (usedPantryPrompt) {
+				pantryPrompt = '';
+				pantryGenerationMode = false;
+			}
 			modal = '';
 			page = 'discover';
 			filter = 'For you';
 			notify('Recipes generated.');
 		} catch (e) {
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
 			error = (e as Error).message;
 			notify(error);
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			run.finish();
 		}
 	}
 	async function scan(event: Event) {
@@ -2779,7 +2836,7 @@
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
-		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!file || scanBusy || voiceBusy) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -2791,10 +2848,12 @@
 		await scanPantryPhoto(file);
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
-		if (scanBusy || busy || voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
 		stagedScanFile = file;
+		const initialOwner = formatKitchenOwner(user);
 		if (!(await needAI())) {
+			if (formatKitchenOwner(user) !== initialOwner) return;
 			if (
 				!recordAIContinuation({
 					kind: 'scan',
@@ -2805,20 +2864,12 @@
 			}
 			return;
 		}
-		const generation = ++scanGeneration;
-		const currentController = new AbortController();
-		scanController = currentController;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
-		scanBusy = true;
+		if (formatKitchenOwner(user) !== initialOwner) return;
+		const run = aiWorkflows.begin('scan', formatKitchenOwner(user));
 		try {
-			const image = await prepareAIPhoto(file, { signal: currentController.signal });
-			const result = await ai('vision', { image }, currentController.signal);
-			if (
-				generation !== scanGeneration ||
-				currentController.signal.aborted ||
-				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
-			)
-				return;
+			const image = await prepareAIPhoto(file, { signal: run.signal });
+			const result = await ai('vision', { image }, run.signal);
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
 			const items = Array.isArray(result?.ingredients) ? result.ingredients : [];
 			if (!items.length) {
 				if (stagedScanFile === file) stagedScanFile = null;
@@ -2846,10 +2897,10 @@
 			modal = 'pantry';
 			notify('Review what we spotted before adding it.');
 		} catch (e) {
-			if (generation === scanGeneration) {
+			if (run.isCurrent(formatKitchenOwner(user))) {
 				if (
 					shouldOpenPantryOnScanError({
-						aborted: currentController.signal.aborted,
+						aborted: run.signal.aborted,
 						modal,
 						page,
 						hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
@@ -2859,7 +2910,7 @@
 					modal = 'pantry';
 				}
 				notify(
-					currentController.signal.aborted
+					run.signal.aborted
 						? 'Photo scan cancelled.'
 						: e instanceof Error && e.message
 							? e.message
@@ -2867,10 +2918,7 @@
 				);
 			}
 		} finally {
-			if (generation === scanGeneration) {
-				scanBusy = false;
-				scanController = undefined;
-			}
+			run.finish();
 			if (imageInput) imageInput.value = '';
 		}
 	}
@@ -3621,6 +3669,7 @@
 		});
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
+		if (generateBusy) return;
 		commitInlineEdits();
 		const targetIds = new Set(items.map((item) => item.id));
 		const targets = kitchen.pantry.filter(
@@ -3633,7 +3682,8 @@
 		);
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
-		prompt = `Use these ingredients first, prioritizing them because they are expiring: ${names.join(', ')}. Build a practical recipe that uses as much of them as possible while following my preferences.`;
+		pantryPrompt = `Use these ingredients first, prioritizing them because they are expiring: ${names.join(', ')}. Build a practical recipe that uses as much of them as possible while following my preferences.`;
+		pantryGenerationMode = true;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		lastActivePill = 'filter';
@@ -3641,6 +3691,7 @@
 		navigate('discover');
 	}
 	function cookFromPantry() {
+		if (generateBusy) return;
 		commitInlineEdits();
 		const stockedNames = kitchen.pantry
 			.filter(
@@ -3652,9 +3703,10 @@
 					item.name.trim()
 			)
 			.map((item) => item.name.trim());
-		prompt = stockedNames.length
+		pantryPrompt = stockedNames.length
 			? `Build practical recipes around what is currently in my pantry: ${stockedNames.slice(0, 12).join(', ')}.`
 			: '';
+		pantryGenerationMode = Boolean(pantryPrompt);
 		priorityPantryIds = [];
 		query = '';
 		lastActivePill = 'filter';
@@ -3836,6 +3888,7 @@
 		householdBusy = true;
 		let joinedHousehold = false;
 		try {
+			aiWorkflows.cancelAll();
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
@@ -3848,6 +3901,11 @@
 					}),
 				onMutated: () => {
 					joinedHousehold = true;
+					aiWorkflows.cancelAll();
+					clearVoiceSession();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					resumeDialog = '';
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -3887,10 +3945,14 @@
 	}
 	async function refreshNutrition() {
 		if (!selected) return;
-		const targetId = selected.id;
+		const recipeSnapshot = $state.snapshot(selected) as Recipe;
+		const targetId = recipeSnapshot.id;
 		const targetServings = selectedMealServings;
+		const baseline = createDraftBaseline(recipeSnapshot);
 		selectedDetailTab = 'nutrition';
+		const initialOwner = formatKitchenOwner(user);
 		if (!(await needAI())) {
+			if (formatKitchenOwner(user) !== initialOwner) return;
 			recordAIContinuation({
 				kind: 'nutrition',
 				recipeId: targetId,
@@ -3898,17 +3960,34 @@
 			});
 			return;
 		}
-		busy = true;
+		if (formatKitchenOwner(user) !== initialOwner) return;
+		const run = aiWorkflows.begin('nutrition', formatKitchenOwner(user));
+		nutritionRecipeId = targetId;
 		try {
-			const result = await ai('nutrition', { recipe: selected });
-			selected.nutrition = result.nutrition;
-			selected.nutritionStale = false;
-			kitchen.recipes = [...kitchen.recipes];
-			notify('Nutrition estimate refreshed, per serving.');
+			const result = await ai('nutrition', { recipe: recipeSnapshot }, run.signal);
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
+			const outcome = applyGuardedNutritionRefresh({
+				recipes: kitchen.recipes,
+				selected,
+				targetId,
+				baseline,
+				expectedOwner: run.owner,
+				currentOwner: formatKitchenOwner(user),
+				nutrition: result?.nutrition
+			});
+			if (outcome.status === 'invalid-nutrition') {
+				throw new Error('The AI provider returned invalid nutrition values.');
+			}
+			if (outcome.status === 'updated') {
+				kitchen.recipes = outcome.recipes;
+				selected = outcome.selected;
+				notify('Nutrition estimate refreshed, per serving.');
+			}
 		} catch (e) {
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
 			notify((e as Error).message);
 		} finally {
-			busy = false;
+			run.finish();
 		}
 	}
 	function closeDialog() {
@@ -4145,13 +4224,14 @@
 			return;
 		}
 		formSubmitted = false;
-		busy = true;
+		authBusy = true;
 		try {
+			aiWorkflows.cancelAll();
 			syncing = true;
 			clearTimeout(saveTimer);
 			await writeChain;
 			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
-			cancelScan(true);
+			aiWorkflows.cancelAll();
 			if (user) {
 				try {
 					const store = safeBrowserStorage('localStorage');
@@ -4205,7 +4285,7 @@
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			authBusy = false;
 		}
 	}
 	async function sendEmailVerification() {
@@ -4243,7 +4323,7 @@
 			return;
 		}
 		formSubmitted = false;
-		busy = true;
+		authBusy = true;
 		try {
 			if (modal === 'reset') {
 				await request('/api/auth', { action: 'resetPassword', token: resetToken, password });
@@ -4263,15 +4343,16 @@
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			authBusy = false;
 		}
 	}
 	async function leaveHousehold() {
-		busy = true;
+		authBusy = true;
 		householdBusy = true;
 		error = '';
 		let leftHousehold = false;
 		try {
+			aiWorkflows.cancelAll();
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen();
@@ -4279,6 +4360,11 @@
 				mutateHousehold: () => request('/api/household', { action: 'leave' }),
 				onMutated: () => {
 					leftHousehold = true;
+					aiWorkflows.cancelAll();
+					clearVoiceSession();
+					pantryInput = '';
+					importSession = emptyImportSession();
+					resumeDialog = '';
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -4304,7 +4390,7 @@
 			error = (e as Error).message;
 		} finally {
 			syncing = false;
-			busy = false;
+			authBusy = false;
 			householdBusy = false;
 		}
 	}
@@ -4349,17 +4435,20 @@
 			openAuthentication();
 			return;
 		}
-		busy = true;
+		const run = aiWorkflows.begin('search', formatKitchenOwner(user));
 		error = '';
 		try {
-			searchResults = (await ai('search', { prompt: prompt || 'seasonal weeknight recipes' }))
-				.results;
+			const queryText = searchQuery.trim() || 'seasonal weeknight recipes';
+			const result = await ai('search', { prompt: queryText }, run.signal);
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
+			searchResults = Array.isArray(result?.results) ? result.results : [];
 		} catch (e) {
+			if (!run.isCurrent(formatKitchenOwner(user))) return;
 			error = (e as Error).message;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			run.finish();
 		}
 	}
 	function handleWindowKeydown(e: KeyboardEvent) {
@@ -4465,7 +4554,7 @@
 	aria-label="Scan pantry ingredients from a photo"
 	bind:this={imageInput}
 	onchange={scan}
-	disabled={scanBusy || busy || voiceBusy}
+	disabled={scanBusy || voiceBusy}
 />
 <a
 	class="skip-link"
@@ -4613,14 +4702,14 @@
 							type="button"
 							aria-label="Scan ingredients from a photo"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
+							disabled={scanBusy || voiceBusy}
 							onclick={() => imageInput.click()}><Camera size={19} /></button
 						>
 						<button
 							class="secondary"
 							type="button"
 							aria-label="Dictate ingredients"
-							disabled={busy || voiceBusy}
+							disabled={voiceBusy}
 							onclick={dictate}><Mic size={19} /></button
 						>
 					</div>{/if}
@@ -4639,13 +4728,13 @@
 									type="button"
 									aria-label="Scan ingredients from a photo"
 									aria-busy={scanBusy}
-									disabled={scanBusy || busy || voiceBusy}
+									disabled={scanBusy || voiceBusy}
 									onclick={() => imageInput.click()}><Camera size={20} /></button
 								><button
 									class="banner-icon"
 									type="button"
 									aria-label="Dictate ingredients"
-									disabled={busy || voiceBusy}
+									disabled={voiceBusy}
 									onclick={dictate}><Mic size={20} /></button
 								>
 							</div>
@@ -4680,6 +4769,7 @@
 							<button
 								class="primary"
 								onclick={() => {
+									pantryGenerationMode = false;
 									modal = 'generate';
 									error = '';
 								}}><Sparkles size={17} /> Generate</button
@@ -4706,6 +4796,10 @@
 										onclick={() => {
 											lastActivePill = 'filter';
 											priorityPantryIds = [];
+											if (item !== PANTRY_FILTER) {
+												pantryPrompt = '';
+												pantryGenerationMode = false;
+											}
 											filter = item;
 										}}
 										>{#if item === 'For you'}<Sparkles
@@ -4755,11 +4849,17 @@
 							<div class="discover-pantry-actions">
 								{#if activePriorityPantry.length}<button
 										class="text-button"
-										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
+										onclick={() => {
+											priorityPantryIds = [];
+											pantryPrompt = '';
+											pantryGenerationMode = false;
+										}}>All pantry matches</button
 									>{/if}
 								<button
 									class="secondary"
+									disabled={generateBusy}
 									onclick={() => {
+										pantryGenerationMode = Boolean(pantryPrompt);
 										modal = 'generate';
 										error = '';
 									}}><Sparkles size={16} /> Generate with AI</button
@@ -4901,10 +5001,10 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
+							disabled={scanBusy || voiceBusy}
 							onclick={() => imageInput.click()}
 							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
-						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
+						><button class="secondary" type="button" disabled={voiceBusy} onclick={dictate}
 							><Mic size={17} /> Tell us what you have</button
 						>
 					</div>
@@ -5084,6 +5184,7 @@
 														>{:else if expiry === 'soon' && item.quantity > 0}<button
 															type="button"
 															class="text-button use-first"
+															disabled={generateBusy}
 															onclick={() => useFirstIngredients([item])}
 															><Sparkles size={14} aria-hidden="true" />Use first</button
 														>{/if}</span
@@ -5136,7 +5237,7 @@
 						>
 					</div>{/if}
 				<div class="pantry-footer">
-					<button class="primary" onclick={cookFromPantry}
+					<button class="primary" disabled={generateBusy} onclick={cookFromPantry}
 						><Sparkles size={17} /> Cook from my pantry</button
 					>
 				</div>
@@ -5541,10 +5642,11 @@
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
+		{cancelNutrition}
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
-		{busy}
+		busy={nutritionBusy && nutritionRecipeId === selected.id}
 		rate={(n) => {
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
 			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
@@ -5716,28 +5818,28 @@
 									<button
 										class="secondary"
 										type="button"
-										disabled={scanBusy || busy || voiceBusy}
+										disabled={scanBusy || voiceBusy}
 										onclick={() => stagedScanFile && scanPantryPhoto(stagedScanFile)}
 										>{scanBusy ? 'Scanning…' : 'Scan photo'}</button
 									><button
 										class="text-button"
 										type="button"
-										disabled={scanBusy || busy || voiceBusy}
+										disabled={scanBusy || voiceBusy}
 										onclick={() => (stagedScanFile = null)}>Remove</button
 									>
 								</div>
 							</div>{/if}
 						<div class="dialog-actions">
-							<button type="button" class="secondary" disabled={voiceBusy || busy} onclick={dictate}
+							<button type="button" class="secondary" disabled={voiceBusy} onclick={dictate}
 								><Mic size={17} /> Use voice</button
 							><button
 								type="button"
 								class="secondary"
 								aria-busy={scanBusy}
 								onclick={() => imageInput.click()}
-								disabled={scanBusy || busy || voiceBusy}
+								disabled={scanBusy || voiceBusy}
 								><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
-							><button type="submit" class="primary" disabled={voiceBusy || busy}
+							><button type="submit" class="primary" disabled={voiceBusy}
 								>Add ingredients <ArrowRight size={17} /></button
 							>
 						</div>
@@ -5811,8 +5913,8 @@
 								role="alert"
 							>
 								{error || authValidationSummary}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							>{busy
+							</p>{/if}<button type="submit" class="primary full" disabled={authBusy}
+							>{authBusy
 								? 'Opening your kitchen…'
 								: authMode === 'register'
 									? 'Create account'
@@ -5846,6 +5948,9 @@
 								<textarea
 									rows="3"
 									bind:value={prompt}
+									oninput={() => {
+										pantryGenerationMode = false;
+									}}
 									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 									{...field}></textarea>
 							{/snippet}
@@ -5886,9 +5991,20 @@
 						</FormField>
 						{#if error}<p class="error" id="generate-form-error" role="alert">
 								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
-						>
+							</p>{/if}
+						<div class="ai-form-actions">
+							{#if generateBusy}<button type="button" class="secondary" onclick={cancelGenerate}
+									>Cancel</button
+								>{/if}<button
+								type="submit"
+								class="primary full"
+								aria-busy={generateBusy}
+								disabled={generateBusy}
+								><Sparkles size={18} />{generateBusy
+									? 'Generating recipes…'
+									: 'Generate recipes'}</button
+							>
+						</div>
 					</form>
 				{:else if modal === 'settings'}
 					<h2>Settings</h2>
@@ -6220,7 +6336,7 @@
 					<div class="dialog-actions">
 						<button
 							class="secondary"
-							disabled={busy || householdBusy}
+							disabled={authBusy || householdBusy}
 							onclick={() => {
 								error = '';
 								modal = 'household';
@@ -6228,9 +6344,9 @@
 						><button
 							class="primary danger-action"
 							aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-							disabled={busy || householdBusy}
+							disabled={authBusy || householdBusy}
 							onclick={leaveHousehold}
-							>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
+							>{authBusy || householdBusy ? 'Leaving…' : 'Leave household'}</button
 						>
 					</div>
 				{:else if modal === 'delete' && !managedAuth}
@@ -6261,7 +6377,7 @@
 							{/snippet}
 						</FormField>{#if error}<p class="error" id="delete-form-error" role="alert">
 								{error}
-							</p>{/if}<button type="submit" class="primary danger-button full" disabled={busy}
+							</p>{/if}<button type="submit" class="primary danger-button full" disabled={authBusy}
 							>Permanently delete my account</button
 						>
 					</form>
@@ -6307,8 +6423,8 @@
 								{/snippet}
 							</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
 								{error}
-							</p>{/if}<button type="submit" class="primary full" disabled={busy}
-							>{busy
+							</p>{/if}<button type="submit" class="primary full" disabled={authBusy}
+							>{authBusy
 								? 'One moment…'
 								: modal === 'reset'
 									? 'Reset password'
@@ -6502,12 +6618,23 @@
 							invalid={Boolean(error)}
 						>
 							{#snippet children(field)}
-								<input bind:value={prompt} placeholder="Lemony weeknight pasta…" {...field} />
+								<input bind:value={searchQuery} placeholder="Lemony weeknight pasta…" {...field} />
 							{/snippet}
 						</FormField>
-						<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}
-							><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
-						>{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
+						<div class="ai-form-actions">
+							{#if searchBusy}<button type="button" class="secondary" onclick={cancelSearch}
+									>Cancel</button
+								>{/if}<button
+								type="submit"
+								class="primary full"
+								aria-busy={searchBusy}
+								disabled={searchBusy || !capabilities.recipeSearch}
+								><Search size={17} />{searchBusy
+									? 'Looking for something good…'
+									: 'Search recipes'}</button
+							>
+						</div>
+						{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 					</form>
 					<button type="button" class="secondary full" onclick={() => openImport()}
 						><Plus size={17} />Import text, a link, or a photo</button
@@ -6517,8 +6644,10 @@
 								<a href={result.url} target="_blank" rel="noreferrer"
 									><b>{result.title}<ArrowUpRight size={17} /></b>
 									<p>{result.description}</p></a
-								><button class="secondary" disabled={busy} onclick={() => importRecipe(result.url)}
-									><Plus size={16} /> Import recipe</button
+								><button
+									class="secondary"
+									disabled={searchBusy}
+									onclick={() => importRecipe(result.url)}><Plus size={16} /> Import recipe</button
 								>
 							</div>{/each}
 					</div>
@@ -7188,6 +7317,20 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+	}
+	.ai-form-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 10px;
+		margin-top: 14px;
+	}
+	.ai-form-actions .secondary {
+		min-height: 44px;
+	}
+	.ai-form-actions .primary {
+		flex: 1 1 200px;
+		margin-top: 0;
 	}
 	@media (forced-colors: active) {
 		.expiry-filters :global(button.active) {

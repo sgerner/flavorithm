@@ -4,9 +4,13 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
+	applyGuardedNutritionRefresh,
+	createAIWorkflowController,
 	entitledChatGPTAccountId,
+	formatKitchenOwner,
 	prepareGuestKitchenForAuth,
 	reconcileChatGPTPreferences,
+	resolveGenerationPrompt,
 	runConcurrentModelCatalog,
 	runHouseholdTransition,
 	runLocalAuthenticateWorkflow,
@@ -15,14 +19,19 @@ import {
 	runSampleCleanupWorkflow,
 	runSignedInHydration
 } from '../src/lib/client-workflows.ts';
-import { clearGuestData, clearGuestKitchen } from '../src/lib/guest-storage.ts';
+import {
+	clearGuestData,
+	clearGuestKitchen,
+	sanitizeKitchenState
+} from '../src/lib/guest-storage.ts';
 import {
 	hasSampleData,
 	normalizeIngredientName,
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
-import type { AppState, Preferences, User } from '../src/lib/types.ts';
+import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
+import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -917,5 +926,279 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 	assert.deepEqual(
 		loginAdopted?.pantry.map((item) => item.id),
 		['acct-salt']
+	);
+});
+
+test('createAIWorkflowController isolates per-action signals, generations, owners, and bulk cancelAll', () => {
+	const busyState: Record<string, boolean> = {
+		generate: false,
+		nutrition: false,
+		search: false,
+		scan: false
+	};
+	let teardownCalls = 0;
+	const controller = createAIWorkflowController({
+		onStateChange: (action, active) => {
+			busyState[action] = active;
+		},
+		onCancelAll: () => {
+			teardownCalls += 1;
+		}
+	});
+
+	const fullUser: User = { id: 'u1', householdId: 'h1', name: 'Ada', email: 'ada@example.test' };
+	assert.equal(formatKitchenOwner(null), 'guest:');
+	assert.equal(formatKitchenOwner(fullUser), 'u1:h1');
+
+	// 1. Overlapping generate, nutrition, and search maintain independent signals and busy flags.
+	const genRun1 = controller.begin('generate', 'u1:h1');
+	const nutRun = controller.begin('nutrition', 'u1:h1');
+	const searchRun = controller.begin('search', 'u1:h1');
+
+	assert.deepEqual(busyState, {
+		generate: true,
+		nutrition: true,
+		search: true,
+		scan: false
+	});
+	assert.equal(genRun1.isCurrent('u1:h1'), true);
+	assert.equal(genRun1.isCurrent('u1:h2'), false);
+	assert.equal(genRun1.isCurrent('guest:'), false);
+
+	// Finishing search never unlocks generate or nutrition.
+	searchRun.finish();
+	assert.equal(busyState.search, false);
+	assert.equal(busyState.generate, true);
+	assert.equal(busyState.nutrition, true);
+
+	// 2. Restarting generate aborts the prior run, increments generation, and ignores stale finish().
+	const genRun2 = controller.begin('generate', 'u1:h1');
+	assert.equal(genRun1.signal.aborted, true);
+	assert.equal(genRun1.isCurrent('u1:h1'), false);
+	assert.equal(genRun2.generation, genRun1.generation + 1);
+	assert.equal(genRun2.isCurrent('u1:h1'), true);
+	genRun1.finish();
+	assert.equal(busyState.generate, true);
+
+	// 3. Per-action cancel aborts only that action.
+	assert.equal(controller.cancel('nutrition'), true);
+	assert.equal(controller.cancel('nutrition'), false);
+	assert.equal(nutRun.signal.aborted, true);
+	assert.equal(nutRun.isCurrent('u1:h1'), false);
+	assert.equal(busyState.nutrition, false);
+	assert.equal(busyState.generate, true);
+
+	// 4. Bulk cancelAll aborts all remaining active slots and runs teardown hooks.
+	const scanRun = controller.begin('scan', 'u1:h1');
+	const nutRun2 = controller.begin('nutrition', 'u1:h1');
+	const searchRun2 = controller.begin('search', 'u1:h1');
+	const cancelled = controller.cancelAll();
+
+	assert.deepEqual(cancelled.sort(), ['generate', 'nutrition', 'scan', 'search']);
+	assert.equal(genRun2.signal.aborted, true);
+	assert.equal(nutRun2.signal.aborted, true);
+	assert.equal(searchRun2.signal.aborted, true);
+	assert.equal(scanRun.signal.aborted, true);
+	assert.equal(genRun2.isCurrent('u1:h1'), false);
+	assert.equal(nutRun2.isCurrent('u1:h1'), false);
+	assert.equal(searchRun2.isCurrent('u1:h1'), false);
+	assert.equal(scanRun.isCurrent('u1:h1'), false);
+	assert.deepEqual(busyState, {
+		generate: false,
+		nutrition: false,
+		search: false,
+		scan: false
+	});
+	assert.equal(teardownCalls, 1);
+});
+
+test('applyGuardedNutritionRefresh validates 8 macros, handles closed or switched selected, and blocks diverged snapshots', () => {
+	const baseState = createInitialState();
+	const recipeA: Recipe = {
+		...structuredClone(baseState.recipes[0]!),
+		id: 'recipe-a',
+		servings: 4,
+		ingredients: [
+			{ name: 'chickpeas', quantity: 2, unit: 'cup' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+		],
+		nutritionStale: true
+	};
+	const recipeB: Recipe = {
+		...structuredClone(baseState.recipes[1]!),
+		id: 'recipe-b',
+		servings: 2
+	};
+	const baseline = createDraftBaseline(recipeA);
+	const refreshedMacros: Recipe['nutrition'] = {
+		calories: 510,
+		fat: 19,
+		saturatedFat: 2.5,
+		sodium: 430,
+		carbs: 64,
+		fiber: 13,
+		sugar: 7,
+		protein: 22
+	};
+
+	// 1. Rejects flat/missing/NaN macros without mutating recipes or zero-clamping in guest-storage.
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [recipeA, recipeB],
+			selected: recipeA,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: undefined
+		}),
+		{ status: 'invalid-nutrition' }
+	);
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [recipeA, recipeB],
+			selected: recipeA,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: { calories: 510, fat: 19 }
+		}),
+		{ status: 'invalid-nutrition' }
+	);
+
+	// 2. Updates only recipeA when selected closed (null) or switched to recipeB.
+	const whenClosed = applyGuardedNutritionRefresh({
+		recipes: [recipeA, recipeB],
+		selected: null,
+		targetId: 'recipe-a',
+		baseline,
+		expectedOwner: 'u1:h1',
+		currentOwner: 'u1:h1',
+		nutrition: refreshedMacros
+	});
+	assert.equal(whenClosed.status, 'updated');
+	if (whenClosed.status === 'updated') {
+		assert.equal(whenClosed.selected, null);
+		assert.deepEqual(whenClosed.recipes[0]?.nutrition, refreshedMacros);
+		assert.equal(whenClosed.recipes[0]?.nutritionStale, false);
+		assert.deepEqual(whenClosed.recipes[1]?.nutrition, recipeB.nutrition);
+		const sanitized = sanitizeKitchenState({ ...baseState, recipes: whenClosed.recipes });
+		assert.deepEqual(sanitized.recipes[0]?.nutrition, refreshedMacros);
+	}
+
+	const whenSwitched = applyGuardedNutritionRefresh({
+		recipes: [recipeA, recipeB],
+		selected: recipeB,
+		targetId: 'recipe-a',
+		baseline,
+		expectedOwner: 'u1:h1',
+		currentOwner: 'u1:h1',
+		nutrition: refreshedMacros
+	});
+	assert.equal(whenSwitched.status, 'updated');
+	if (whenSwitched.status === 'updated') {
+		assert.equal(whenSwitched.selected?.id, 'recipe-b');
+		assert.deepEqual(whenSwitched.selected?.nutrition, recipeB.nutrition);
+		assert.deepEqual(whenSwitched.recipes[0]?.nutrition, refreshedMacros);
+	}
+
+	// 3. Syncs selected when selected still points to recipeA.
+	const whenOpen = applyGuardedNutritionRefresh({
+		recipes: [recipeA, recipeB],
+		selected: recipeA,
+		targetId: 'recipe-a',
+		baseline,
+		expectedOwner: 'u1:h1',
+		currentOwner: 'u1:h1',
+		nutrition: refreshedMacros
+	});
+	assert.equal(whenOpen.status, 'updated');
+	if (whenOpen.status === 'updated') {
+		assert.deepEqual(whenOpen.selected?.nutrition, refreshedMacros);
+		assert.equal(whenOpen.selected?.nutritionStale, false);
+	}
+
+	// 4. Blocks stale writes when owner, recipe existence, servings, or ingredients diverge.
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [recipeA],
+			selected: recipeA,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h2',
+			nutrition: refreshedMacros
+		}),
+		{ status: 'owner-changed' }
+	);
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [recipeB],
+			selected: null,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: refreshedMacros
+		}),
+		{ status: 'missing-recipe' }
+	);
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [{ ...recipeA, servings: 6 }],
+			selected: null,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: refreshedMacros
+		}),
+		{ status: 'recipe-changed' }
+	);
+	assert.deepEqual(
+		applyGuardedNutritionRefresh({
+			recipes: [
+				{
+					...recipeA,
+					ingredients: [
+						{ name: 'chickpeas', quantity: 3, unit: 'cup' },
+						{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+					]
+				}
+			],
+			selected: null,
+			targetId: 'recipe-a',
+			baseline,
+			expectedOwner: 'u1:h1',
+			currentOwner: 'u1:h1',
+			nutrition: refreshedMacros
+		}),
+		{ status: 'recipe-changed' }
+	);
+});
+
+test('resolveGenerationPrompt keeps custom cravings separate from transient pantry prompts', () => {
+	assert.deepEqual(
+		resolveGenerationPrompt({
+			prompt: 'smoky chipotle tacos',
+			pantryPrompt: 'Use these ingredients first: spinach',
+			preferPantryPrompt: true
+		}),
+		{
+			effectivePrompt: 'Use these ingredients first: spinach',
+			usedPantryPrompt: true
+		}
+	);
+	assert.deepEqual(
+		resolveGenerationPrompt({
+			prompt: 'smoky chipotle tacos',
+			pantryPrompt: 'Use these ingredients first: spinach',
+			preferPantryPrompt: false
+		}),
+		{
+			effectivePrompt: 'smoky chipotle tacos',
+			usedPantryPrompt: false
+		}
 	);
 });

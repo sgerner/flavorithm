@@ -51,6 +51,7 @@
 		remove,
 		toggleHidden,
 		busy,
+		cancelNutrition,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
@@ -66,6 +67,7 @@
 		remove: () => void;
 		toggleHidden: () => void;
 		busy: boolean;
+		cancelNutrition?: () => void;
 		initialServings?: number;
 		completedSteps?: number[];
 		tab?: RecipeTab;
@@ -382,9 +384,23 @@
 							analysis.
 						</p>
 					</div>
-					<button class="text-button full" onclick={nutrition} disabled={busy}
-						>Refresh nutrition estimate with AI</button
-					>
+					<div class="nutrition-actions">
+						{#if busy && cancelNutrition}<button
+								type="button"
+								class="secondary"
+								onclick={cancelNutrition}>Cancel</button
+							>{/if}
+						<button
+							type="button"
+							class="text-button full"
+							aria-busy={busy}
+							onclick={nutrition}
+							disabled={busy}
+							>{busy
+								? 'Refreshing nutrition estimate…'
+								: 'Refresh nutrition estimate with AI'}</button
+						>
+					</div>
 				</div>{/if}
 			<div class="rating-box">
 				<div>
@@ -443,5 +459,22 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.nutrition-actions {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 12px;
+		max-width: 420px;
+		margin: 14px auto 0;
+	}
+	.nutrition-actions .secondary {
+		min-height: 44px;
+	}
+	.nutrition-actions .text-button {
+		width: auto;
+		min-height: 44px;
+		margin-top: 0;
 	}
 </style>

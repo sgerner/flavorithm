@@ -1023,10 +1023,24 @@ function isolateButlerChatResult(value: unknown) {
 		: { reply: envelope.data.reply, commands };
 }
 
+type ValidatedAIResult =
+	| ReturnType<typeof isolateButlerChatResult>
+	| {
+			recipes: Array<
+				z.infer<typeof RecipeDraftSchema> & {
+					id: string;
+					image: string;
+					provenance: 'ai-generated';
+				}
+			>;
+	  }
+	| z.infer<typeof VisionResultSchema>
+	| { nutrition: z.infer<typeof NutritionSchema> };
+
 function validateResult(
 	action: Exclude<AIAction, 'search' | 'import' | 'capture'>,
 	value: unknown
-) {
+): ValidatedAIResult {
 	switch (action) {
 		case 'chat':
 			return isolateButlerChatResult(value);
@@ -1049,7 +1063,7 @@ function validateResult(
 		case 'nutrition': {
 			const result = NutritionSchema.safeParse(value);
 			if (!result.success) throw invalidProviderResult();
-			return result.data;
+			return { nutrition: result.data };
 		}
 	}
 }

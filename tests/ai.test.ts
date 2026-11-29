@@ -173,7 +173,7 @@ test('AI accepts persisted edited recipes with long descriptions and steps', asy
 			return jsonResponse({ choices: [{ message: { content: JSON.stringify(nutrition) } }] });
 		}
 	);
-	assert.deepEqual(nutritionResult, nutrition);
+	assert.deepEqual(nutritionResult, { nutrition });
 	assert.ok(nutritionPrompt.includes(longDescription));
 	assert.ok(nutritionPrompt.includes(longStep));
 
