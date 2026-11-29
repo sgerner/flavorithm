@@ -76,10 +76,16 @@ export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 export type PantryDraft = {
 	id: string;
 	name?: string;
+	fallbackQuantity?: number;
 	quantity: number | string | null;
 	unit: string;
 	category: string;
 	expires: string;
+};
+
+export type PantryDraftFallback = {
+	name?: string;
+	quantity?: number;
 };
 
 export type PantryCategoryOption = {
@@ -89,49 +95,64 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name: string },
-	fallbackName?: string
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name: string;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
 ): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		fallbackQuantity?: number;
 	},
-	fallbackName: string
+	fallback: { name: string; quantity?: number }
 ): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		fallbackQuantity?: number;
 	},
-	fallbackName?: string
+	fallback?: PantryDraftFallback
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		fallbackQuantity?: number;
 	},
-	fallbackName?: string
+	fallback?: PantryDraftFallback
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
-	const rawQuantity =
+	const rawFallbackQuantity = fallback?.quantity ?? draft.fallbackQuantity;
+	const clampedFallbackQuantity =
+		typeof rawFallbackQuantity === 'number' && Number.isFinite(rawFallbackQuantity)
+			? Math.max(0, Math.min(rawFallbackQuantity, 1_000_000))
+			: 0;
+	const defaultQuantity = Object.is(clampedFallbackQuantity, -0) ? 0 : clampedFallbackQuantity;
+	const parsedQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
 		(typeof draft.quantity === 'string' && draft.quantity.trim() === '')
-			? 0
+			? Number.NaN
 			: Number(draft.quantity);
-	const clampedQuantity = Number.isFinite(rawQuantity)
-		? Math.max(0, Math.min(rawQuantity, 1_000_000))
-		: 0;
+	const clampedQuantity = Number.isFinite(parsedQuantity)
+		? Math.max(0, Math.min(parsedQuantity, 1_000_000))
+		: defaultQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	const base = expires ? { quantity, unit, category, expires } : { quantity, unit, category };
-	if (draft.name === undefined && fallbackName === undefined) {
-		return base;
-	}
+	const hasName = draft.name !== undefined || fallback?.name !== undefined;
+	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200).trim();
 	const trimmedDraftName =
 		typeof draft.name === 'string' ? draft.name.trim().slice(0, 200).trim() : '';
-	const trimmedFallback = (fallbackName ?? '').trim().slice(0, 200).trim();
-	const name = trimmedDraftName || trimmedFallback || 'Ingredient';
-	return { name, ...base };
+	const name = hasName ? trimmedDraftName || fallbackName || 'Ingredient' : undefined;
+	return {
+		...(name !== undefined ? { name } : {}),
+		quantity,
+		unit,
+		category,
+		...(expires ? { expires } : {})
+	};
 }
 
 export function listPantryCategories(
@@ -248,7 +269,8 @@ export function reconcileShoppingList(
 		const checkedBucket = checkedByBucket.get(key);
 		const resolved = resolveShoppingQuantity(
 			bucket.quantityBase - (checkedBucket?.quantityBase ?? 0),
-			[...bucket.units, ...(checkedBucket?.units ?? [])]
+			bucket.units,
+			checkedBucket?.units
 		);
 		if (!resolved) continue;
 		const reusableId = existingUncheckedIds.get(key);
@@ -280,6 +302,8 @@ export interface ShoppingItemDraft {
 	unit: string;
 }
 
+const MIN_SHOPPING_QUANTITY = 0.000001;
+
 /** Clamp and trim a shopping item's editable fields so inline edits remain valid. */
 export function normalizeShoppingItem(
 	item: ShoppingItem,
@@ -297,12 +321,14 @@ export function normalizeShoppingItem(
 			: Number(rawQuantity);
 	const fallbackQuantity =
 		Number.isFinite(item.quantity) &&
-		item.quantity >= 0.01 &&
+		item.quantity >= MIN_SHOPPING_QUANTITY &&
 		item.quantity <= MAX_SHOPPING_QUANTITY
-			? item.quantity
+			? roundShoppingQuantity(item.quantity)
 			: 1;
 	const quantity = Number.isFinite(parsed)
-		? Math.max(0.01, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+		? roundShoppingQuantity(
+				Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+			)
 		: fallbackQuantity;
 	item.name = name;
 	item.unit = unit;
@@ -531,10 +557,11 @@ export function restoreShoppingItem(
 						Number.isFinite(restoredItem.quantity) && restoredItem.quantity > 0
 							? restoredItem.quantity * restoredUnit.factor
 							: 0;
-					const resolved = resolveShoppingQuantity(collidingBase - restoredBase, [
-						collidingUnit,
-						restoredUnit
-					]);
+					const resolved = resolveShoppingQuantity(
+						collidingBase - restoredBase,
+						[collidingUnit],
+						[restoredUnit]
+					);
 					if (resolved) {
 						replacement.push({
 							...colliding,
