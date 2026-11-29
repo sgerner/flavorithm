@@ -2385,6 +2385,28 @@ function createShoppingPageHarness() {
 		}
 	};
 
+	const compileShoppingServerComponent = (filename: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const componentExports: { default?: any } = {};
+		runInNewContext(code, {
+			exports: componentExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected shopping component SSR dependency ${id}`);
+			}
+		});
+		return { __esModule: true, default: componentExports.default };
+	};
+	modMap['#lib/components/MobileDrawer.svelte'] = compileShoppingServerComponent(
+		'src/lib/components/MobileDrawer.svelte'
+	);
+	modMap['#lib/components/ModalDialog.svelte'] = compileShoppingServerComponent(
+		'src/lib/components/ModalDialog.svelte'
+	);
+
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
