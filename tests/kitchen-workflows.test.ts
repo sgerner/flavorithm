@@ -1979,3 +1979,64 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('saveEditedRecipe preserves ordered nutritionStale across macro-before-servings and macro-after-servings edits', () => {
+	const now = new Date('2026-10-22T12:00:00Z');
+	const base = recipe({
+		id: 'lentil-bowl',
+		title: 'Lentil Bowl',
+		servings: 2,
+		saved: true,
+		nutritionStale: false,
+		nutrition: {
+			calories: 420,
+			fat: 12,
+			saturatedFat: 2,
+			sodium: 480,
+			carbs: 52,
+			fiber: 11,
+			sugar: 5,
+			protein: 20
+		}
+	});
+	const initial = state({ recipes: [base] });
+
+	// Case 1: Macro edited to >=25g protein BEFORE changing servings -> draft arrives with nutritionStale: true.
+	const staleSaved = saveEditedRecipe(
+		initial,
+		{
+			...base,
+			servings: 4,
+			nutrition: { ...base.nutrition, protein: 32 },
+			nutritionStale: true
+		},
+		now
+	);
+	const staleRecipe = staleSaved.recipes[0];
+	assert.equal(staleRecipe.nutritionStale, true);
+	assert.equal(!staleRecipe.nutritionStale && staleRecipe.nutrition.protein >= 25, false);
+
+	// Case 2: Complete non-zero macros updated AFTER changing servings -> saves nutritionStale: false on first save.
+	const freshSaved = saveEditedRecipe(
+		initial,
+		{
+			...base,
+			servings: 4,
+			nutrition: {
+				calories: 360,
+				fat: 10,
+				saturatedFat: 2,
+				sodium: 410,
+				carbs: 44,
+				fiber: 9,
+				sugar: 4,
+				protein: 28
+			},
+			nutritionStale: false
+		},
+		now
+	);
+	const freshRecipe = freshSaved.recipes[0];
+	assert.equal(freshRecipe.nutritionStale, false);
+	assert.equal(!freshRecipe.nutritionStale && freshRecipe.nutrition.protein >= 25, true);
+});

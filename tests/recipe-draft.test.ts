@@ -6,6 +6,7 @@ import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import {
 	createDraftBaseline,
 	describeInvalidControl,
+	formatRecipeTags,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
@@ -15,11 +16,18 @@ import {
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
+	MAX_IMPORT_NOTE_LENGTH,
+	MAX_IMPORT_NOTES,
+	MAX_RECIPE_TAG_LENGTH,
+	MAX_RECIPE_TAGS,
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
+	normalizeImportNotes,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
+	parseRecipeTags,
+	syncDraftBaseline,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -381,4 +389,114 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 			shopping
 		})
 	);
+});
+
+test('syncDraftBaseline tracks ordered macro vs serving/ingredient edits accurately', () => {
+	// Editing a macro BEFORE changing servings or ingredients marks nutritionStale true.
+	const macroFirst = sampleDraft();
+	let baseline = createDraftBaseline(macroFirst);
+
+	macroFirst.nutrition.protein = 32;
+	baseline = syncDraftBaseline(macroFirst, baseline);
+	assert.equal(isDraftNutritionStale(macroFirst, baseline), false);
+
+	macroFirst.servings = 6;
+	baseline = syncDraftBaseline(macroFirst, baseline);
+	assert.equal(isDraftNutritionStale(macroFirst, baseline), true);
+	const savedMacroFirst = validateRecipeDraft(macroFirst, { baseline });
+	assert.equal(savedMacroFirst.ok, true);
+	if (savedMacroFirst.ok) {
+		assert.equal(savedMacroFirst.recipe.nutritionStale, true);
+	}
+
+	// Updating complete non-zero macros AFTER changing servings or ingredients clears staleness.
+	for (const [key] of NUTRITION_FIELDS) {
+		macroFirst.nutrition[key] = Math.max(1, Math.round(macroFirst.nutrition[key] * (4 / 6)));
+	}
+	macroFirst.nutrition.protein = 28;
+	baseline = syncDraftBaseline(macroFirst, baseline);
+	assert.equal(isDraftNutritionStale(macroFirst, baseline), false);
+	const savedAfterMacroRefresh = validateRecipeDraft(macroFirst, { baseline });
+	assert.equal(savedAfterMacroRefresh.ok, true);
+	if (savedAfterMacroRefresh.ok) {
+		assert.equal(savedAfterMacroRefresh.recipe.nutritionStale, false);
+	}
+
+	// Zeroing all macros after an ingredient change keeps nutritionStale true.
+	const zeroed = sampleDraft();
+	let zeroBaseline = createDraftBaseline(zeroed);
+	zeroed.ingredients[0].quantity = 5;
+	zeroBaseline = syncDraftBaseline(zeroed, zeroBaseline);
+	for (const [key] of NUTRITION_FIELDS) {
+		zeroed.nutrition[key] = 0;
+	}
+	zeroBaseline = syncDraftBaseline(zeroed, zeroBaseline);
+	assert.equal(isDraftNutritionStale(zeroed, zeroBaseline), true);
+
+	// Reverting servings back to original baseline clears staleness when macros are valid.
+	const reverted = sampleDraft();
+	let revertBaseline = createDraftBaseline(reverted);
+	reverted.servings = 8;
+	revertBaseline = syncDraftBaseline(reverted, revertBaseline);
+	assert.equal(isDraftNutritionStale(reverted, revertBaseline), true);
+	reverted.servings = 4;
+	revertBaseline = syncDraftBaseline(reverted, revertBaseline);
+	assert.equal(isDraftNutritionStale(reverted, revertBaseline), false);
+});
+
+test('hasRecipeEditorChanges detects importNotes dismissals and tag/note helpers enforce schema bounds', () => {
+	const initialDraft = sampleDraft({
+		importNotes: ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas']
+	});
+	const tagsText = formatRecipeTags(initialDraft.tags);
+	const currentDraft = structuredClone(initialDraft);
+
+	assert.equal(
+		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		false
+	);
+
+	// Dismissing one note marks editor dirty.
+	currentDraft.importNotes = ['Assumed drained chickpeas'];
+	assert.equal(
+		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		true
+	);
+
+	// Clearing all notes marks editor dirty.
+	currentDraft.importNotes = [];
+	assert.equal(
+		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		true
+	);
+
+	// Restoring original notes clears dirty flag.
+	currentDraft.importNotes = ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas'];
+	assert.equal(
+		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		false
+	);
+
+	assert.deepEqual(parseRecipeTags(' weeknight, vegetarian , weeknight , , quick '), [
+		'weeknight',
+		'vegetarian',
+		'quick'
+	]);
+	const tooManyTags = Array.from({ length: MAX_RECIPE_TAGS + 1 }, (_, i) => `tag-${i}`).join(', ');
+	const rejectedMany = validateRecipeDraft(sampleDraft(), { tagsText: tooManyTags });
+	assert.equal(rejectedMany.ok, false);
+
+	const overlongTag = 'x'.repeat(MAX_RECIPE_TAG_LENGTH + 1);
+	const rejectedLong = validateRecipeDraft(sampleDraft(), { tagsText: overlongTag });
+	assert.equal(rejectedLong.ok, false);
+
+	const normalizedNotes = normalizeImportNotes([
+		'  First note  ',
+		'',
+		'y'.repeat(MAX_IMPORT_NOTE_LENGTH + 25),
+		...Array.from({ length: MAX_IMPORT_NOTES + 5 }, (_, i) => `note-${i}`)
+	]);
+	assert.equal(normalizedNotes.length, MAX_IMPORT_NOTES);
+	assert.equal(normalizedNotes[0], 'First note');
+	assert.equal(normalizedNotes[1].length, MAX_IMPORT_NOTE_LENGTH);
 });

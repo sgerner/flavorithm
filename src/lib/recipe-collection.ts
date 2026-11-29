@@ -92,7 +92,7 @@ export function finalizeManualRecipe(draft: Recipe): Recipe {
 		...draft,
 		saved: true,
 		provenance: 'manual',
-		nutritionStale: hasZeroNutrition(draft.nutrition)
+		nutritionStale: Boolean(draft.nutritionStale) || hasZeroNutrition(draft.nutrition)
 	};
 }
 

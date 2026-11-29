@@ -84,6 +84,31 @@ export function replaceImportSessionWithUrl(
 	};
 }
 
+export function snapshotImportDraftForUndo(session: ImportSession): ImportSession | null {
+	if (session.draft === null && session.assumptions.length === 0) {
+		return null;
+	}
+	const snapshot = cloneImportSession(session);
+	if (snapshot.draft && !snapshot.baseline) {
+		snapshot.baseline = createDraftBaseline(snapshot.draft);
+	}
+	snapshot.reviewingDraft = snapshot.draft !== null;
+	return snapshot;
+}
+
+export function applyPreparedImportDraft(
+	target: ImportSession,
+	prepared: { recipe: Recipe; assumptions: string[] },
+	previousSnapshot: ImportSession | null = snapshotImportDraftForUndo(target)
+): ImportSession | null {
+	const nextDraft = deepClone(prepared.recipe);
+	target.draft = nextDraft;
+	target.baseline = createDraftBaseline(nextDraft);
+	target.assumptions = [...prepared.assumptions];
+	target.reviewingDraft = true;
+	return previousSnapshot ? cloneImportSession(previousSnapshot) : null;
+}
+
 export function clearImportSourceInPlace(session: ImportSession): void {
 	session.url = '';
 	session.text = '';

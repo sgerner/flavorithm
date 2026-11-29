@@ -5,9 +5,12 @@ import {
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
+	MAX_RECIPE_TAG_LENGTH,
+	MAX_RECIPE_TAGS,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
-	isValidServings
+	isValidServings,
+	parseRecipeTags
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
@@ -328,18 +331,11 @@ export function validateRecipeDraftFields(
 	}
 
 	if (options.tagsText !== undefined) {
-		const tags = [
-			...new Set(
-				options.tagsText
-					.split(',')
-					.map((tag) => tag.trim())
-					.filter(Boolean)
-			)
-		];
-		if (tags.length > 30) {
+		const tags = parseRecipeTags(options.tagsText);
+		if (tags.length > MAX_RECIPE_TAGS) {
 			result.tags = 'Use 30 tags or fewer.';
 			record('Tags');
-		} else if (tags.some((tag) => tag.length > 100)) {
+		} else if (tags.some((tag) => tag.length > MAX_RECIPE_TAG_LENGTH)) {
 			result.tags = 'Keep each tag under 100 characters.';
 			record('Tags');
 		}

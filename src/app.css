@@ -4133,7 +4133,8 @@ textarea[aria-invalid='true'] {
 	column-gap: 16px;
 }
 
-.draft-summary > .field:first-child {
+.draft-summary > .field:first-child,
+.draft-summary > .full-field {
 	grid-column: 1 / -1;
 }
 
@@ -4151,6 +4152,23 @@ textarea[aria-invalid='true'] {
 
 .import-assumptions h3 {
 	margin-bottom: 5px;
+}
+
+.import-assumptions-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 5px;
+}
+
+.import-assumptions-heading h3 {
+	margin-bottom: 0;
+}
+
+.import-assumptions-heading button {
+	min-width: 44px;
+	min-height: 44px;
 }
 
 .import-assumptions ul {

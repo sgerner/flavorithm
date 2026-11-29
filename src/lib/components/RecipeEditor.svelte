@@ -12,12 +12,19 @@
 	} from '#lib/form-validation.ts';
 	import { backdropMotion, dialogMotion } from '#lib/motion.ts';
 	import {
+		createDraftBaseline,
+		formatRecipeTags,
 		hasRecipeEditorChanges,
 		insertDraftItem,
+		isDraftNutritionStale,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
-		moveDraftItem
+		moveDraftItem,
+		normalizeImportNotes,
+		parseRecipeTags,
+		syncDraftBaseline,
+		type RecipeDraftBaseline
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
@@ -40,16 +47,19 @@
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
-		nutrition: { ...recipe.nutrition }
+		nutrition: { ...recipe.nutrition },
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
 	}));
-	const initialTagsText = initialDraft.tags.join(', ');
+	const initialTagsText = formatRecipeTags(initialDraft.tags);
 	let draft = $state<Recipe>({
 		...initialDraft,
 		tags: [...initialDraft.tags],
 		ingredients: initialDraft.ingredients.map((item) => ({ ...item })),
 		steps: [...initialDraft.steps],
-		nutrition: { ...initialDraft.nutrition }
+		nutrition: { ...initialDraft.nutrition },
+		...(initialDraft.importNotes ? { importNotes: [...initialDraft.importNotes] } : {})
 	});
+	let baseline = $state<RecipeDraftBaseline>(untrack(() => createDraftBaseline(initialDraft)));
 	let tagsText = $state(initialTagsText);
 	let submitted = $state(false);
 	let uploadError = $state('');
@@ -69,6 +79,12 @@
 				})
 			: emptyRecipeDraftValidation()
 	);
+	$effect(() => {
+		const nextBaseline = syncDraftBaseline(draft, baseline);
+		if (nextBaseline !== baseline) {
+			baseline = nextBaseline;
+		}
+	});
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
 		control?.scrollIntoView({ block: 'nearest' });
@@ -84,6 +100,7 @@
 		if (!inserted) return;
 		confirmingDiscard = false;
 		draft.ingredients = inserted.items;
+		baseline = syncDraftBaseline(draft, baseline);
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[inserted.index];
 		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
@@ -93,6 +110,7 @@
 		if (!moved) return;
 		confirmingDiscard = false;
 		draft.ingredients = moved.items;
+		baseline = syncDraftBaseline(draft, baseline);
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[moved.index];
 		const buttons = row?.querySelectorAll<HTMLButtonElement>('.draft-row-actions > button');
@@ -110,6 +128,7 @@
 	async function removeIngredient(index: number) {
 		confirmingDiscard = false;
 		draft.ingredients = draft.ingredients.filter((_, i) => i !== index);
+		baseline = syncDraftBaseline(draft, baseline);
 		await tick();
 		const rows = formEl?.querySelectorAll<HTMLElement>('.draft-ingredient');
 		if (rows?.length) {
@@ -167,6 +186,27 @@
 				?.querySelectorAll<HTMLButtonElement>('.draft-list-add')[1]
 				?.focus({ preventScroll: true });
 		}
+	}
+	async function dismissImportNote(index: number) {
+		if (!draft.importNotes?.length) return;
+		confirmingDiscard = false;
+		draft.importNotes = draft.importNotes.filter((_, i) => i !== index);
+		await tick();
+		const noteButtons = formEl?.querySelectorAll<HTMLButtonElement>(
+			'.import-assumptions li > button'
+		);
+		if (noteButtons?.length) {
+			noteButtons[Math.min(index, noteButtons.length - 1)]?.focus({ preventScroll: true });
+		} else {
+			formEl?.querySelector<HTMLInputElement>('#editor-title')?.focus({ preventScroll: true });
+		}
+	}
+	async function clearImportNotes() {
+		if (!draft.importNotes?.length) return;
+		confirmingDiscard = false;
+		draft.importNotes = [];
+		await tick();
+		formEl?.querySelector<HTMLInputElement>('#editor-title')?.focus({ preventScroll: true });
 	}
 	async function requestCancel() {
 		if (
@@ -235,14 +275,7 @@
 		}
 		submitted = false;
 		const title = draft.title.trim();
-		const tags = [
-			...new Set(
-				tagsText
-					.split(',')
-					.map((tag) => tag.trim())
-					.filter(Boolean)
-			)
-		];
+		const tags = parseRecipeTags(tagsText);
 		const ingredients = draft.ingredients.map((item) => ({
 			...item,
 			name: item.name.trim(),
@@ -250,8 +283,12 @@
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
+		const syncedBaseline = syncDraftBaseline({ ...draft, ingredients }, baseline);
+		baseline = syncedBaseline;
+		const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, syncedBaseline);
+		const normalizedNotes = normalizeImportNotes(draft.importNotes);
 		try {
-			save({
+			const nextRecipe: Recipe = {
 				...draft,
 				title,
 				description: draft.description.trim().slice(0, 10000),
@@ -260,8 +297,16 @@
 				difficulty: draft.difficulty.trim().slice(0, 80),
 				tags,
 				ingredients,
-				steps
-			});
+				steps,
+				nutrition: { ...draft.nutrition },
+				nutritionStale
+			};
+			if (normalizedNotes.length > 0) {
+				nextRecipe.importNotes = normalizedNotes;
+			} else {
+				delete nextRecipe.importNotes;
+			}
+			save(nextRecipe);
 		} catch (cause) {
 			uploadError = cause instanceof Error ? cause.message : 'Could not save this recipe.';
 		}
@@ -290,7 +335,10 @@
 			novalidate
 			bind:this={formEl}
 			onsubmit={saveDraft}
-			oninput={() => (confirmingDiscard = false)}
+			oninput={() => {
+				confirmingDiscard = false;
+				baseline = syncDraftBaseline(draft, baseline);
+			}}
 		>
 			<div class="draft-summary">
 				<FormField id="editor-title" class="draft-title" label="Title" error={validation.title}>
@@ -408,6 +456,24 @@
 					{/snippet}
 				</FormField>
 			</div>
+			{#if draft.importNotes?.length}<div class="import-assumptions">
+					<div class="import-assumptions-heading">
+						<h3>Import notes ({draft.importNotes.length})</h3>
+						<button class="text-button" type="button" onclick={() => void clearImportNotes()}
+							>Clear all</button
+						>
+					</div>
+					<ul>
+						{#each draft.importNotes as note, i}<li>
+								<span>{note}</span><button
+									class="icon-button"
+									type="button"
+									aria-label={`Dismiss import note ${i + 1}`}
+									onclick={() => void dismissImportNote(i)}><X size={16} /></button
+								>
+							</li>{/each}
+					</ul>
+				</div>{/if}
 			<div class="draft-section-heading">
 				<h3>Ingredients</h3>
 				<button

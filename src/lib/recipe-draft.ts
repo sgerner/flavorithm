@@ -1,3 +1,4 @@
+import { hasZeroNutrition } from '#lib/recipe-collection.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -7,6 +8,34 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+export const MAX_RECIPE_TAGS = 30;
+export const MAX_RECIPE_TAG_LENGTH = 100;
+export const MAX_IMPORT_NOTES = 30;
+export const MAX_IMPORT_NOTE_LENGTH = 300;
+
+export function parseRecipeTags(tagsText: string): string[] {
+	return [
+		...new Set(
+			tagsText
+				.split(',')
+				.map((tag) => tag.trim())
+				.filter(Boolean)
+		)
+	];
+}
+
+export function formatRecipeTags(tags: readonly string[] | null | undefined): string {
+	return Array.isArray(tags) ? tags.join(', ') : '';
+}
+
+export function normalizeImportNotes(notes: readonly string[] | null | undefined): string[] {
+	if (!Array.isArray(notes)) return [];
+	return notes
+		.filter((note): note is string => typeof note === 'string')
+		.map((note) => note.trim().slice(0, MAX_IMPORT_NOTE_LENGTH))
+		.filter(Boolean)
+		.slice(0, MAX_IMPORT_NOTES);
+}
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
@@ -57,6 +86,8 @@ export function hasRecipeEditorChanges(
 ): boolean {
 	const a = initial.draft;
 	const b = current.draft;
+	const notesA = a.importNotes ?? [];
+	const notesB = b.importNotes ?? [];
 	if (
 		a.title !== b.title ||
 		!Object.is(a.time, b.time) ||
@@ -67,7 +98,8 @@ export function hasRecipeEditorChanges(
 		a.image !== b.image ||
 		initial.tagsText !== current.tagsText ||
 		a.ingredients.length !== b.ingredients.length ||
-		a.steps.length !== b.steps.length
+		a.steps.length !== b.steps.length ||
+		notesA.length !== notesB.length
 	) {
 		return true;
 	}
@@ -84,6 +116,9 @@ export function hasRecipeEditorChanges(
 	}
 	for (let i = 0; i < a.steps.length; i++) {
 		if (a.steps[i] !== b.steps[i]) return true;
+	}
+	for (let i = 0; i < notesA.length; i++) {
+		if (notesA[i] !== notesB[i]) return true;
 	}
 	for (const [key] of NUTRITION_FIELDS) {
 		if (!Object.is(a.nutrition[key], b.nutrition[key])) return true;
@@ -173,16 +208,26 @@ export function describeInvalidControl(control: {
 	return detail ? `${name}: ${detail}` : `Check the value for ${name}.`;
 }
 
-export type RecipeDraftBaseline = Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'>;
+export type RecipeDraftBaseline = Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'> & {
+	lastServings?: number;
+	lastIngredients?: RecipeIngredient[];
+	lastNutrition?: Recipe['nutrition'];
+	nutritionAtRecipeChange?: Recipe['nutrition'];
+	staleAfterRecipeChange?: boolean;
+};
+
+function cloneBaselineIngredients(ingredients: readonly RecipeIngredient[]): RecipeIngredient[] {
+	return ingredients.map((item) => ({
+		name: typeof item.name === 'string' ? item.name.trim() : '',
+		quantity: item.quantity,
+		unit: typeof item.unit === 'string' ? item.unit.trim() : ''
+	}));
+}
 
 export function createDraftBaseline(recipe: RecipeDraftBaseline): RecipeDraftBaseline {
 	return {
 		servings: recipe.servings,
-		ingredients: recipe.ingredients.map((item) => ({
-			name: item.name.trim(),
-			quantity: item.quantity,
-			unit: item.unit.trim()
-		})),
+		ingredients: cloneBaselineIngredients(recipe.ingredients),
 		nutrition: { ...recipe.nutrition }
 	};
 }
@@ -206,14 +251,29 @@ export function isValidNutrition(nutrition: Recipe['nutrition'] | null | undefin
 	});
 }
 
+export function isCompleteNonZeroNutrition(
+	nutrition: Recipe['nutrition'] | null | undefined
+): boolean {
+	return Boolean(nutrition && isValidNutrition(nutrition) && !hasZeroNutrition(nutrition));
+}
+
 function sameIngredients(a: RecipeIngredient[], b: RecipeIngredient[]): boolean {
 	if (a.length !== b.length) return false;
-	return a.every(
-		(item, index) =>
-			item.name.trim() === b[index].name.trim() &&
-			item.quantity === b[index].quantity &&
-			item.unit.trim() === b[index].unit.trim()
-	);
+	return a.every((item, index) => {
+		const leftName = typeof item.name === 'string' ? item.name.trim() : '';
+		const rightName = typeof b[index].name === 'string' ? b[index].name.trim() : '';
+		const leftUnit = typeof item.unit === 'string' ? item.unit.trim() : '';
+		const rightUnit = typeof b[index].unit === 'string' ? b[index].unit.trim() : '';
+		return (
+			leftName === rightName &&
+			Object.is(item.quantity, b[index].quantity) &&
+			leftUnit === rightUnit
+		);
+	});
+}
+
+function sameNutritionExact(a: Recipe['nutrition'], b: Recipe['nutrition']): boolean {
+	return NUTRITION_FIELDS.every(([key]) => Object.is(a[key], b[key]));
 }
 
 export function hasIngredientsOrServingsChanged(
@@ -221,7 +281,7 @@ export function hasIngredientsOrServingsChanged(
 	baseline: Pick<Recipe, 'servings' | 'ingredients'>
 ): boolean {
 	return (
-		draft.servings !== baseline.servings ||
+		!Object.is(draft.servings, baseline.servings) ||
 		!sameIngredients(draft.ingredients, baseline.ingredients)
 	);
 }
@@ -233,14 +293,146 @@ export function hasNutritionChanged(
 	return NUTRITION_FIELDS.some(([key]) => nutrition[key] !== baselineNutrition[key]);
 }
 
+function cloneBaselineNutrition(nutrition: Recipe['nutrition']): Recipe['nutrition'] {
+	return {
+		calories: nutrition.calories,
+		fat: nutrition.fat,
+		saturatedFat: nutrition.saturatedFat,
+		sodium: nutrition.sodium,
+		carbs: nutrition.carbs,
+		fiber: nutrition.fiber,
+		sugar: nutrition.sugar,
+		protein: nutrition.protein
+	};
+}
+
+export function syncDraftBaseline(
+	draft: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'>,
+	baseline: RecipeDraftBaseline | null | undefined
+): RecipeDraftBaseline {
+	const currentServings = draft.servings;
+	const normalizedIngredients = cloneBaselineIngredients(draft.ingredients);
+	const normalizedNutrition = cloneBaselineNutrition(draft.nutrition);
+	if (!baseline) {
+		return {
+			servings: currentServings,
+			ingredients: normalizedIngredients,
+			nutrition: normalizedNutrition
+		};
+	}
+	const prevServings =
+		'lastServings' in baseline ? (baseline.lastServings as number) : baseline.servings;
+	const prevIngredients = baseline.lastIngredients ?? baseline.ingredients;
+	const prevNutrition = baseline.lastNutrition ?? baseline.nutrition;
+
+	const recipeStepChanged =
+		!Object.is(currentServings, prevServings) ||
+		!sameIngredients(normalizedIngredients, prevIngredients);
+	const nutritionStepChanged = !sameNutritionExact(normalizedNutrition, prevNutrition);
+
+	if (!recipeStepChanged && !nutritionStepChanged) {
+		return baseline;
+	}
+
+	let nutritionAtRecipeChange = baseline.nutritionAtRecipeChange
+		? { ...baseline.nutritionAtRecipeChange }
+		: undefined;
+	let staleAfterRecipeChange = Boolean(baseline.staleAfterRecipeChange);
+
+	if (recipeStepChanged && !nutritionStepChanged) {
+		if (
+			!hasIngredientsOrServingsChanged(
+				{ servings: currentServings, ingredients: normalizedIngredients },
+				baseline
+			)
+		) {
+			nutritionAtRecipeChange = undefined;
+			staleAfterRecipeChange = false;
+		} else {
+			nutritionAtRecipeChange = { ...normalizedNutrition };
+			staleAfterRecipeChange = true;
+		}
+	} else if (!recipeStepChanged && nutritionStepChanged) {
+		const referenceNutrition = nutritionAtRecipeChange ?? baseline.nutrition;
+		if (
+			isCompleteNonZeroNutrition(normalizedNutrition) &&
+			hasNutritionChanged(normalizedNutrition, referenceNutrition)
+		) {
+			staleAfterRecipeChange = false;
+		} else if (
+			nutritionAtRecipeChange !== undefined ||
+			hasIngredientsOrServingsChanged(
+				{ servings: currentServings, ingredients: normalizedIngredients },
+				baseline
+			)
+		) {
+			staleAfterRecipeChange = true;
+		}
+	} else {
+		const referenceNutrition = nutritionAtRecipeChange ?? baseline.nutrition;
+		if (
+			isCompleteNonZeroNutrition(normalizedNutrition) &&
+			hasNutritionChanged(normalizedNutrition, referenceNutrition)
+		) {
+			staleAfterRecipeChange = false;
+		} else {
+			nutritionAtRecipeChange = { ...normalizedNutrition };
+			staleAfterRecipeChange = true;
+		}
+	}
+
+	return {
+		servings: baseline.servings,
+		ingredients: cloneBaselineIngredients(baseline.ingredients),
+		nutrition: cloneBaselineNutrition(baseline.nutrition),
+		lastServings: currentServings,
+		lastIngredients: normalizedIngredients,
+		lastNutrition: normalizedNutrition,
+		...(nutritionAtRecipeChange ? { nutritionAtRecipeChange } : {}),
+		staleAfterRecipeChange
+	};
+}
+
 export function isDraftNutritionStale(
 	draft: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'> & { nutritionStale?: boolean },
 	baseline: RecipeDraftBaseline | null | undefined
 ): boolean {
+	if (!isCompleteNonZeroNutrition(draft.nutrition)) return true;
 	if (!baseline) return Boolean(draft.nutritionStale);
-	if (hasNutritionChanged(draft.nutrition, baseline.nutrition)) return false;
+	if (baseline.staleAfterRecipeChange) return true;
+	const referenceNutrition = baseline.nutritionAtRecipeChange ?? baseline.nutrition;
+	if (hasNutritionChanged(draft.nutrition, referenceNutrition)) return false;
 	if (hasIngredientsOrServingsChanged(draft, baseline)) return true;
 	return Boolean(draft.nutritionStale);
+}
+
+export function resolveUpsertedNutritionStale(
+	previous: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'> | undefined,
+	updated: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition' | 'provenance' | 'nutritionStale'>,
+	nutritionNeedsRefresh: boolean
+): boolean | undefined {
+	const completeNonZero = isCompleteNonZeroNutrition(updated.nutrition);
+	if (!previous) {
+		if (updated.provenance === 'manual' && !completeNonZero) return true;
+		return updated.nutritionStale;
+	}
+	const nutritionChanged = hasNutritionChanged(updated.nutrition, previous.nutrition);
+	if (nutritionNeedsRefresh) {
+		if (nutritionChanged && completeNonZero && updated.nutritionStale !== true) {
+			return false;
+		}
+		return true;
+	}
+	if (updated.provenance === 'manual' && !completeNonZero) {
+		return true;
+	}
+	if (nutritionChanged) {
+		return !completeNonZero;
+	}
+	if (previous.nutritionStale) {
+		return true;
+	}
+	return updated.nutritionStale;
 }
 
 export type DraftValidationResult =
@@ -256,7 +448,11 @@ export type DraftValidationResult =
 
 export function validateRecipeDraft(
 	draft: Recipe,
-	options?: { baseline?: RecipeDraftBaseline | null; assumptions?: string[] }
+	options?: {
+		baseline?: RecipeDraftBaseline | null;
+		assumptions?: string[];
+		tagsText?: string;
+	}
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
 	const ingredients = Array.isArray(draft.ingredients)
@@ -269,6 +465,23 @@ export function validateRecipeDraft(
 	const steps = Array.isArray(draft.steps)
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
 		: [];
+	const tags =
+		options?.tagsText !== undefined
+			? parseRecipeTags(options.tagsText)
+			: Array.isArray(draft.tags)
+				? [
+						...new Set(
+							draft.tags
+								.filter((tag): tag is string => typeof tag === 'string')
+								.map((tag) => tag.trim())
+								.filter(Boolean)
+						)
+					]
+				: null;
+	const tagsValid =
+		tags !== null &&
+		tags.length <= MAX_RECIPE_TAGS &&
+		tags.every((tag) => tag.length <= MAX_RECIPE_TAG_LENGTH);
 	const nutritionValid = isValidNutrition(draft.nutrition);
 	const coreValid =
 		title.length >= 1 &&
@@ -301,13 +514,17 @@ export function validateRecipeDraft(
 		steps.length <= MAX_DRAFT_STEPS &&
 		steps.every((step) => step.length <= 10_000);
 
-	if (!coreValid || !nutritionValid) {
+	if (!coreValid || !nutritionValid || !tagsValid) {
 		const error =
 			!coreValid && !nutritionValid
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: !coreValid
+						? 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.'
+						: tags && tags.length > MAX_RECIPE_TAGS
+							? 'Use 30 tags or fewer.'
+							: 'Keep each tag under 100 characters.';
 		return {
 			ok: false,
 			error,
@@ -315,7 +532,10 @@ export function validateRecipeDraft(
 		};
 	}
 
-	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const syncedBaseline = options?.baseline
+		? syncDraftBaseline({ ...draft, ingredients }, options.baseline)
+		: options?.baseline;
+	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, syncedBaseline);
 	return {
 		ok: true,
 		recipe: {
@@ -324,17 +544,19 @@ export function validateRecipeDraft(
 			description: draft.description.trim().slice(0, 10_000),
 			cuisine: draft.cuisine.trim().slice(0, 100),
 			difficulty: draft.difficulty.trim().slice(0, 80),
+			tags,
 			ingredients,
 			steps,
 			nutrition: { ...draft.nutrition },
 			...(options?.assumptions !== undefined
 				? {
-						importNotes: options.assumptions
-							.map((note) => note.trim().slice(0, 300))
-							.filter(Boolean)
-							.slice(0, 30)
+						importNotes: normalizeImportNotes(options.assumptions)
 					}
-				: {}),
+				: draft.importNotes !== undefined
+					? {
+							importNotes: normalizeImportNotes(draft.importNotes)
+						}
+					: {}),
 			nutritionStale,
 			saved: true
 		}

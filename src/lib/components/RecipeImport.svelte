@@ -14,14 +14,18 @@
 		validateRecipeLink
 	} from '#lib/form-validation.ts';
 	import {
+		applyPreparedImportDraft,
 		clearImportSourceInPlace,
+		cloneImportSession,
 		emptyImportSession,
 		isReviewingImportDraft,
+		snapshotImportDraftForUndo,
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import {
 		createDraftBaseline,
+		formatRecipeTags,
 		insertDraftItem,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
@@ -29,6 +33,8 @@
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
+		parseRecipeTags,
+		syncDraftBaseline,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import type { Recipe } from '#lib/types.ts';
@@ -38,6 +44,7 @@
 		capture,
 		save,
 		dictate,
+		notify,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
@@ -47,6 +54,7 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		notify?: (message: string, undo?: () => void) => void;
 		voiceBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
@@ -59,6 +67,7 @@
 	let nutritionOpen = $state(
 		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
 	);
+	let tagsText = $state(untrack(() => (session.draft ? formatRecipeTags(session.draft.tags) : '')));
 	let dragging = $state(false);
 	let photoInput = $state<HTMLInputElement>();
 	let heading = $state<HTMLHeadingElement>();
@@ -67,7 +76,7 @@
 	let urlError = $derived(captureSubmitted ? validateRecipeLink(session.url) : '');
 	let draftValidation = $derived(
 		draftSubmitted && session.draft
-			? validateRecipeDraftFields(session.draft)
+			? validateRecipeDraftFields(session.draft, { tagsText })
 			: emptyRecipeDraftValidation()
 	);
 	let showLinkFallbackHelp = $derived(
@@ -92,6 +101,7 @@
 		);
 		if (!inserted) return;
 		draft.ingredients = inserted.items;
+		session.baseline = syncDraftBaseline(draft, session.baseline);
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[inserted.index];
@@ -103,6 +113,7 @@
 		const moved = moveDraftItem(draft.ingredients, index, direction);
 		if (!moved) return;
 		draft.ingredients = moved.items;
+		session.baseline = syncDraftBaseline(draft, session.baseline);
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[moved.index];
@@ -122,6 +133,7 @@
 		const draft = session.draft;
 		if (!draft) return;
 		draft.ingredients = draft.ingredients.filter((_, i) => i !== index);
+		session.baseline = syncDraftBaseline(draft, session.baseline);
 		await tick();
 		if (!alive) return;
 		const rows = draftFormEl?.querySelectorAll<HTMLElement>('.draft-ingredient');
@@ -189,55 +201,96 @@
 	}
 	let controller: AbortController | undefined;
 	let captureGeneration = 0;
+	let photoController: AbortController | undefined;
+	let photoGeneration = 0;
 	let alive = true;
 	let observedSession = untrack(() => session);
+	let observedDraft = untrack(() => session.draft);
 	$effect(() => {
 		if (session !== observedSession) {
 			observedSession = session;
+			observedDraft = session.draft;
 			captureGeneration++;
 			controller?.abort();
 			controller = undefined;
+			photoGeneration++;
+			photoController?.abort();
+			photoController = undefined;
 			busy = false;
+			reading = false;
 			captureSubmitted = false;
 			draftSubmitted = false;
 			moreDetailsOpen = false;
 			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+			tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
 			error = '';
 			retryAvailable = false;
+			if (photoInput) photoInput.value = '';
+		} else if (session.draft !== observedDraft) {
+			observedDraft = session.draft;
+			tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
 		}
-		if (session.draft !== null && session.baseline === null) {
-			session.baseline = createDraftBaseline(session.draft);
+		if (session.draft !== null) {
+			const nextBaseline = session.baseline
+				? syncDraftBaseline(session.draft, session.baseline)
+				: createDraftBaseline(session.draft);
+			if (nextBaseline !== session.baseline) {
+				session.baseline = nextBaseline;
+			}
 		}
 	});
 	onDestroy(() => {
 		alive = false;
 		captureGeneration++;
 		controller?.abort();
+		controller = undefined;
+		photoGeneration++;
+		photoController?.abort();
+		photoController = undefined;
+		busy = false;
+		reading = false;
 	});
 
 	async function attachPhoto(file?: File) {
-		if (!file || busy || reading || voiceBusy) {
+		if (!file || busy || reading || voiceBusy || !alive) {
 			if (photoInput) photoInput.value = '';
 			return;
 		}
+		const generation = ++photoGeneration;
+		const currentController = new AbortController();
+		photoController = currentController;
 		reading = true;
 		error = '';
 		const targetSession = session;
 		try {
 			const photo = await prepareAIPhoto(file, {
+				signal: currentController.signal,
 				unsupportedMessage:
 					'Choose a JPG, PNG, or WebP photo. For other files, paste their recipe text.'
 			});
-			if (alive && session === targetSession) {
+			if (
+				alive &&
+				generation === photoGeneration &&
+				!currentController.signal.aborted &&
+				session === targetSession
+			) {
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
 			}
 		} catch (e) {
-			if (alive && session === targetSession) {
+			if (
+				alive &&
+				generation === photoGeneration &&
+				!currentController.signal.aborted &&
+				session === targetSession
+			) {
 				error = e instanceof Error ? e.message : 'Could not read that photo. Try another file.';
 			}
 		} finally {
-			if (alive) reading = false;
+			if (generation === photoGeneration) {
+				reading = false;
+				photoController = undefined;
+			}
 			if (photoInput) photoInput.value = '';
 		}
 	}
@@ -299,6 +352,7 @@
 		busy = true;
 		const generation = ++captureGeneration;
 		const targetSession = session;
+		const previousSnapshot = snapshotImportDraftForUndo(targetSession);
 		const currentController = new AbortController();
 		controller = currentController;
 		try {
@@ -311,13 +365,28 @@
 				currentController.signal
 			);
 			if (alive && generation === captureGeneration && session === targetSession && result) {
-				targetSession.draft = result.recipe;
-				targetSession.baseline = createDraftBaseline(result.recipe);
-				targetSession.assumptions = result.assumptions;
-				targetSession.reviewingDraft = true;
+				const replaced = applyPreparedImportDraft(targetSession, result, previousSnapshot);
+				observedDraft = targetSession.draft;
+				tagsText = formatRecipeTags(targetSession.draft!.tags);
 				draftSubmitted = false;
 				moreDetailsOpen = false;
 				nutritionOpen = !isValidNutrition(result.recipe.nutrition);
+				if (replaced) {
+					notify?.('Recipe draft updated. Undo to restore your previous draft.', () => {
+						const restored = cloneImportSession(replaced);
+						session = restored;
+						if (alive) {
+							observedSession = session;
+							observedDraft = session.draft;
+							tagsText = session.draft ? formatRecipeTags(session.draft.tags) : '';
+							draftSubmitted = false;
+							captureSubmitted = false;
+							error = '';
+							retryAvailable = false;
+							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+						}
+					});
+				}
 				await tick();
 				if (alive && generation === captureGeneration && session === targetSession)
 					heading?.focus();
@@ -343,6 +412,15 @@
 		}
 	}
 	function cancelPrepare() {
+		if (reading) {
+			photoGeneration++;
+			photoController?.abort();
+			photoController = undefined;
+			reading = false;
+			error = '';
+			if (photoInput) photoInput.value = '';
+			return;
+		}
 		if (!busy) return;
 		captureGeneration++;
 		controller?.abort();
@@ -357,7 +435,8 @@
 		const draft = session.draft;
 		if (!draft) return;
 		error = '';
-		const check = validateRecipeDraftFields(draft);
+		draft.tags = parseRecipeTags(tagsText);
+		const check = validateRecipeDraftFields(draft, { tagsText });
 		if (check.hasErrors) {
 			draftSubmitted = true;
 			if (check.hasDetailErrors) moreDetailsOpen = true;
@@ -370,9 +449,12 @@
 			}
 			return;
 		}
+		const syncedBaseline = syncDraftBaseline(draft, session.baseline);
+		session.baseline = syncedBaseline;
 		const validation = validateRecipeDraft(draft, {
-			baseline: session.baseline,
-			assumptions: session.assumptions.map((note) => note.trim()).filter(Boolean)
+			baseline: syncedBaseline,
+			assumptions: session.assumptions.map((note) => note.trim()).filter(Boolean),
+			tagsText
 		});
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
@@ -508,7 +590,9 @@
 					If a website can’t be read, copy its recipe text or attach a screenshot instead.
 				</p>{/if}{/if}
 		<div class="capture-actions">
-			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button>{/if}
+			{#if busy || reading}<button class="secondary" type="button" onclick={cancelPrepare}
+					>Cancel</button
+				>{/if}
 			<button
 				class="primary full"
 				type="submit"
@@ -539,7 +623,17 @@
 	</form>
 {:else}
 	{@const draft = session.draft!}
-	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
+	<form
+		novalidate
+		bind:this={draftFormEl}
+		onsubmit={saveDraft}
+		oninput={() => {
+			if (session.draft) {
+				session.baseline = syncDraftBaseline(session.draft, session.baseline);
+			}
+		}}
+		in:revealMotion
+	>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
 				{#snippet children(field)}
@@ -559,6 +653,28 @@
 						min="1"
 						max={MAX_SERVINGS}
 						step="1"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField
+				id="import-tags"
+				class="full-field"
+				label="Tags"
+				help="Separate tags with commas (up to 30 tags)."
+				error={draftValidation.tags}
+			>
+				{#snippet children(field)}
+					<input
+						bind:value={tagsText}
+						oninput={() => {
+							draft.tags = parseRecipeTags(tagsText);
+						}}
+						onchange={() => {
+							draft.tags = parseRecipeTags(tagsText);
+						}}
+						maxlength="3029"
+						placeholder="weeknight, vegetarian"
 						{...field}
 					/>
 				{/snippet}

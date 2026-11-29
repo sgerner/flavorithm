@@ -3224,15 +3224,17 @@
 		const wasSaved = Boolean(previous?.saved);
 		const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 		kitchen = applyEditedRecipe(kitchen, updated);
+		const savedRecipe = kitchen.recipes.find((item) => item.id === updated.id);
+		const staleAfterSave = Boolean(savedRecipe?.nutritionStale && nutritionNeedsRefresh);
 		pruneEditingShoppingState();
 		editingRecipe = null;
 		editingRecipeMode = 'edit';
 		notify(
 			!wasSaved
-				? nutritionNeedsRefresh
+				? staleAfterSave
 					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
 					: 'Recipe saved to your collection.'
-				: nutritionNeedsRefresh
+				: staleAfterSave
 					? 'Recipe updated. Refresh its nutrition estimate.'
 					: 'Recipe updated.'
 		);
@@ -5600,6 +5602,19 @@
 						capture={captureImport}
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
+						notify={(message, undo) =>
+							notify(
+								message,
+								undo
+									? () => {
+											if (voiceTarget === 'import') clearVoiceSession();
+											undo();
+											resumeDialog = '';
+											error = '';
+											modal = 'import';
+										}
+									: undefined
+							)}
 						{voiceBusy}
 					/>{:else if modal === 'onboarding'}
 					<span class="dialog-spark">✷</span>

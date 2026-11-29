@@ -5,6 +5,7 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	appendImportTranscript,
 	applyImportedRecipeSave,
+	applyPreparedImportDraft,
 	canAppendImportTranscript,
 	clearImportSourceInPlace,
 	cloneImportSession,
@@ -13,10 +14,11 @@ import {
 	isReviewingImportDraft,
 	MAX_IMPORT_TEXT_LENGTH,
 	replaceImportSessionWithUrl,
+	snapshotImportDraftForUndo,
 	type ImportSession
 } from '#lib/import-session.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
-import { createDraftBaseline } from '#lib/recipe-draft.ts';
+import { createDraftBaseline, syncDraftBaseline } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -323,4 +325,63 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 		recipes: Array.from({ length: MAX_RECIPES }, (_, i) => makeRecipe(`r-${i}`))
 	};
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
+});
+
+test('re-preparing over an existing draft snapshots prior edits, baseline, tags, and assumptions for undo', () => {
+	const empty = emptyImportSession();
+	empty.url = 'https://example.com/first';
+	assert.equal(snapshotImportDraftForUndo(empty), null);
+
+	const firstPrepared = makeRecipe('draft-1', {
+		title: 'Chickpea Skillet',
+		servings: 2,
+		tags: ['weeknight', 'vegetarian', 'comfort']
+	});
+	const firstUndo = applyPreparedImportDraft(empty, {
+		recipe: firstPrepared,
+		assumptions: ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas']
+	});
+	assert.equal(firstUndo, null);
+	assert.equal(isReviewingImportDraft(empty), true);
+
+	// User customizes the reviewed draft, removes inaccurate tags, dismisses one note, and goes back.
+	empty.draft!.title = 'Smoky Chickpea Skillet';
+	empty.draft!.servings = 4;
+	empty.draft!.tags = ['weeknight'];
+	empty.baseline = syncDraftBaseline(empty.draft!, empty.baseline);
+	empty.assumptions = ['Assumed drained chickpeas'];
+	empty.reviewingDraft = false;
+	empty.text = 'try a soupier version instead';
+
+	const snapshot = snapshotImportDraftForUndo(empty);
+	assert.ok(snapshot);
+	assert.equal(snapshot.reviewingDraft, true);
+
+	const secondPrepared = makeRecipe('draft-2', {
+		title: 'Tomato Orzo Soup',
+		servings: 6,
+		tags: ['soup', 'comfort']
+	});
+	const replaced = applyPreparedImportDraft(
+		empty,
+		{ recipe: secondPrepared, assumptions: ['Estimated vegetable broth'] },
+		snapshot
+	);
+	assert.ok(replaced);
+	assert.equal(empty.draft?.title, 'Tomato Orzo Soup');
+	assert.deepEqual(empty.draft?.tags, ['soup', 'comfort']);
+	assert.equal(empty.baseline?.servings, 6);
+	assert.deepEqual(empty.assumptions, ['Estimated vegetable broth']);
+	assert.equal(empty.reviewingDraft, true);
+
+	// Mutating the new draft does not corrupt the undo snapshot.
+	empty.draft!.title = 'Mutated After Re-prepare';
+	const restored = cloneImportSession(replaced);
+	assert.equal(restored.draft?.title, 'Smoky Chickpea Skillet');
+	assert.equal(restored.draft?.servings, 4);
+	assert.deepEqual(restored.draft?.tags, ['weeknight']);
+	assert.equal(restored.baseline?.servings, 2);
+	assert.equal(restored.baseline?.staleAfterRecipeChange, true);
+	assert.deepEqual(restored.assumptions, ['Assumed drained chickpeas']);
+	assert.equal(restored.reviewingDraft, true);
 });
