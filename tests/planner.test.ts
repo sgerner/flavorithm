@@ -102,8 +102,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
 		exportKitchen,
-		exportPendingChanges,
 		exportList,
+		exportPendingChanges,
 		shareRecipe,
 		openDuplicateRecipe,
 		openRecipeEditor,
@@ -117,6 +117,21 @@ function injectPlannerHook(svelteSource: string): string {
 		startPantryEdit,
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
+		},
+		startEditingShoppingItem,
+		finishEditingShoppingItem,
+		cancelEditingShoppingItem,
+		setShoppingDraftQuantity: (value: number | null) => {
+			if (editingShoppingDraft) editingShoppingDraft.quantity = value;
+		},
+		setShoppingEditingForSsr: (item: AppState['shopping'][number]) => {
+			editingShoppingId = item.id;
+			editingShoppingDraft = {
+				id: item.id,
+				name: item.name,
+				quantity: item.quantity,
+				unit: item.unit
+			};
 		},
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
@@ -207,8 +222,8 @@ type PlannerHarnessApi = {
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	exportKitchen: () => Promise<void>;
-	exportPendingChanges: () => void;
 	exportList: () => Promise<void>;
+	exportPendingChanges: () => void;
 	shareRecipe: (recipe: Recipe, servings?: number) => Promise<void>;
 	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
 	openRecipeEditor: (recipe: Recipe) => void;
@@ -219,6 +234,11 @@ type PlannerHarnessApi = {
 	readonly editingRecipeMode: 'create' | 'edit';
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	cancelEditingShoppingItem: () => Promise<void>;
+	setShoppingDraftQuantity: (value: number | null) => void;
+	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
 	online: boolean;
@@ -240,6 +260,7 @@ function createModuleMap() {
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
@@ -260,7 +281,6 @@ function createModuleMap() {
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -366,6 +386,8 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		URL,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout,
@@ -472,13 +494,14 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		TypeError,
 		RangeError,
 		DOMException,
-		AbortSignal,
 		Blob: RecordedBlob,
 		CSS: { escape: (value: string) => value },
 		Promise,
 		URL: customUrl,
 		Response,
 		Request,
+		AbortController,
+		AbortSignal,
 		crypto,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
@@ -1431,6 +1454,85 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		assert.equal(downloads.length, 2);
 		assert.equal(downloads[1].filename, 'flavorithm-sesame-bowls.txt');
 		assert.match(downloads[1].content, /- 20 oz Salmon/);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp and 6-decimal inline edits', async () => {
+	const shoppingItems: AppState['shopping'] = [
+		{
+			id: 'milk-cup',
+			name: 'milk',
+			quantity: 0.577325,
+			unit: 'cup',
+			checked: false,
+			sourceKey: 'week:2026-11-23'
+		},
+		{
+			id: 'saffron-tsp',
+			name: 'saffron',
+			quantity: 0.005,
+			unit: 'tsp',
+			checked: true
+		}
+	];
+
+	const renderedDisplay = renderPlannerHtml((planner) => {
+		planner.page = 'shopping';
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: structuredClone(shoppingItems)
+		};
+	});
+	assert.equal(renderedDisplay.html.includes('0.577325'), false);
+	assert.match(renderedDisplay.html, /0\.58\s+cup/);
+	assert.match(renderedDisplay.html, /0\.005\s+tsp/);
+
+	const renderedEdit = renderPlannerHtml((planner) => {
+		planner.page = 'shopping';
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: structuredClone(shoppingItems)
+		};
+		planner.setShoppingEditingForSsr(planner.kitchen.shopping[0]);
+	});
+	assert.match(
+		renderedEdit.html,
+		/<input[^>]*aria-label="Quantity of milk"[^>]*type="number"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+	);
+
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads } = harness;
+		api.page = 'shopping';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: structuredClone(shoppingItems)
+		};
+
+		await api.exportList();
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0].filename, 'flavorithm-shopping.txt');
+		assert.equal(downloads[0].content, '☐ 0.58 cup milk\n✓ 0.005 tsp saffron');
+		// Plain-text export formats quantities without mutating 6-decimal internal precision
+		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
+
+		// Inline edit preserves sub-0.01 quantities (0.005 tsp) and rounds to 6 decimal places
+		await api.startEditingShoppingItem(api.kitchen.shopping[1]);
+		api.setShoppingDraftQuantity(0.005);
+		await api.finishEditingShoppingItem(api.kitchen.shopping[1]);
+		assert.equal(api.kitchen.shopping[1].quantity, 0.005);
+
+		await api.startEditingShoppingItem(api.kitchen.shopping[1]);
+		api.setShoppingDraftQuantity(2);
+		await api.cancelEditingShoppingItem();
+		assert.equal(api.kitchen.shopping[1].quantity, 0.005);
+
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		api.setShoppingDraftQuantity(0.5773246);
+		await api.finishEditingShoppingItem(api.kitchen.shopping[0]);
+		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
 	} finally {
 		harness.dispose();
 	}
