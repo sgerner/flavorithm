@@ -16,6 +16,7 @@
 		exportPending,
 		error = '',
 		sessionExpired = false,
+		quarantined = false,
 		signIn = undefined
 	}: {
 		kitchen: AppState;
@@ -29,6 +30,7 @@
 		exportPending: () => void;
 		error?: string;
 		sessionExpired?: boolean;
+		quarantined?: boolean;
 		signIn?: () => void;
 	} = $props();
 	const reviewPanelId = $props.id();
@@ -160,7 +162,7 @@
 		{:else if online && !syncing}<button class="secondary" type="button" onclick={retry}
 				>Retry sync</button
 			>{/if}
-		{#if (pending || sessionExpired || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if (pending || sessionExpired || quarantined || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>

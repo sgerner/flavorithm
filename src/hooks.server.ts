@@ -125,6 +125,42 @@ function withSecurityHeaders(
 	return response;
 }
 
+const FALLBACK_HEAD_TITLE = '<title>Flavorithm</title>';
+
+function stripDuplicateFallbackTitle(html: string): string {
+	const headEnd = html.indexOf('</head>');
+	if (headEnd === -1) return html;
+	const head = html.slice(0, headEnd);
+	const fallbackStart = head.lastIndexOf(FALLBACK_HEAD_TITLE);
+	if (fallbackStart === -1) return html;
+	if (head.slice(fallbackStart + FALLBACK_HEAD_TITLE.length).trim() !== '') return html;
+	const beforeFallback = head.slice(0, fallbackStart);
+	if (!/<title[\s>]/i.test(beforeFallback)) return html;
+
+	let removeStart = fallbackStart;
+	while (removeStart > 0 && (head[removeStart - 1] === ' ' || head[removeStart - 1] === '\t')) {
+		removeStart -= 1;
+	}
+	if (removeStart > 0 && head[removeStart - 1] === '\n') {
+		removeStart -= 1;
+		if (removeStart > 0 && head[removeStart - 1] === '\r') {
+			removeStart -= 1;
+		}
+	} else {
+		removeStart = fallbackStart;
+	}
+	return html.slice(0, removeStart) + html.slice(fallbackStart + FALLBACK_HEAD_TITLE.length);
+}
+
+function resolvePage(
+	event: Parameters<Handle>[0]['event'],
+	resolve: Parameters<Handle>[0]['resolve']
+): ReturnType<Parameters<Handle>[0]['resolve']> {
+	return resolve(event, {
+		transformPageChunk: ({ html }) => stripDuplicateFallbackTitle(html)
+	});
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
 	const mode = getAuthMode();
 	event.locals.authMode = mode ?? 'invalid';
@@ -208,7 +244,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 			} else if (api) {
 				response = unauthorizedApiResponse();
 			} else {
-				response = await resolve(event);
+				response = await resolvePage(event, resolve);
 			}
 		} else if (
 			!event.locals.user &&
@@ -219,7 +255,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		) {
 			response = proxyUnauthorizedResponse(api);
 		} else {
-			response = await resolve(event);
+			response = await resolvePage(event, resolve);
 		}
 	}
 

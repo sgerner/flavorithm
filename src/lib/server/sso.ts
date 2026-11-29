@@ -224,6 +224,48 @@ function safeReturnTo(value: string | null, origin: string): string {
 	}
 }
 
+function escapeHtml(value: string): string {
+	return value.replace(/[&<>"']/g, (char) => {
+		const escapes: Record<string, string> = {
+			'&': '&amp;',
+			'<': '&lt;',
+			'>': '&gt;',
+			'"': '&quot;',
+			"'": '&#39;'
+		};
+		return escapes[char]!;
+	});
+}
+
+export function ssoErrorHtmlResponse(input: {
+	status: number;
+	title: string;
+	heading?: string;
+	message: string;
+}): Response {
+	const headingText = input.heading ?? input.title;
+	const pageTitle = input.title.includes('Flavorithm')
+		? input.title
+		: `${input.title} · Flavorithm`;
+	const safeTitle = escapeHtml(pageTitle);
+	const safeHeading = escapeHtml(headingText);
+	const safeMessage = escapeHtml(input.message);
+	return new Response(
+		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#fbf8f2;color:#1f332a}main{max-width:36rem;margin:12vh auto;padding:1.5rem}h1{font-size:1.5rem;margin:0 0 .75rem}p{margin:0 0 1rem}a{color:#1f5138;font-weight:600}</style></head><body><main><h1>${safeHeading}</h1><p>${safeMessage}</p><a href="/">Return to Flavorithm</a></main></body></html>`,
+		{
+			status: input.status,
+			headers: {
+				'Content-Type': 'text/html; charset=utf-8',
+				'Cache-Control': 'no-store',
+				'Content-Security-Policy':
+					"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+				'X-Content-Type-Options': 'nosniff',
+				'Referrer-Policy': 'no-referrer'
+			}
+		}
+	);
+}
+
 export function createOidcAuthorizationRedirect(input: {
 	requestUrl: URL;
 	cookies: Cookies;

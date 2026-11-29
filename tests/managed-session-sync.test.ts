@@ -70,6 +70,7 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
+	quarantined?: boolean;
 	error?: string;
 	sessionExpired?: boolean;
 	signIn?: () => void;
@@ -167,6 +168,7 @@ const pageClientJs = compileHookedClientScript(
 		get sendingSync() { return sendingSync; },
 		get syncErrors() { return syncErrors; },
 		get sessionExpired() { return sessionExpired; },
+		get quarantinedSync() { return quarantinedSync; },
 		get conflicts() { return conflicts; },
 		get editingRecipe() { return editingRecipe; },
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
@@ -264,6 +266,7 @@ type ManagedPageApi = {
 	readonly sendingSync: boolean;
 	readonly syncErrors: string;
 	readonly sessionExpired: boolean;
+	readonly quarantinedSync: boolean;
 	readonly conflicts: SyncConflict[];
 	editingRecipe: Recipe | null;
 	editingRecipeMode: 'create' | 'edit';
@@ -309,9 +312,14 @@ async function mountManagedHarness(options: {
 	authMode: 'oidc' | 'proxy' | 'local';
 	loginUrl?: string | null;
 	logoutUrl?: string | null;
+	seedLocalStorage?: Record<string, string>;
+	blockStorage?: boolean;
 	fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }) {
 	const { store: localStore, storage: localStorage } = makeEnumerableStorage();
+	for (const [key, value] of Object.entries(options.seedLocalStorage ?? {})) {
+		localStore.set(key, value);
+	}
 	const { storage: sessionStorage } = makeEnumerableStorage();
 	const windowListeners = new Map<string, Set<EventListener>>();
 	const assignedUrls: string[] = [];
@@ -368,6 +376,16 @@ async function mountManagedHarness(options: {
 		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
 		clearInterval
 	};
+	if (options.blockStorage) {
+		for (const prop of ['localStorage', 'sessionStorage'] as const) {
+			Object.defineProperty(windowStub, prop, {
+				configurable: true,
+				get() {
+					throw new DOMException('Access is denied for this document.', 'SecurityError');
+				}
+			});
+		}
+	}
 
 	const documentStub = {
 		documentElement: {
@@ -507,8 +525,7 @@ async function mountManagedHarness(options: {
 		},
 		window: windowStub,
 		document: documentStub,
-		localStorage,
-		sessionStorage,
+		...(options.blockStorage ? {} : { localStorage, sessionStorage }),
 		navigator: navigatorStub,
 		fetch: (input: string | URL | Request, init?: RequestInit) => options.fetchImpl(input, init),
 		URL: urlStub,
@@ -546,14 +563,27 @@ async function mountManagedHarness(options: {
 		TypeError
 	};
 	vmGlobals.globalThis = vmGlobals;
+	const defineBlockedStorage = (ctx: Record<string, unknown>) => {
+		if (!options.blockStorage) return;
+		for (const prop of ['localStorage', 'sessionStorage'] as const) {
+			Object.defineProperty(ctx, prop, {
+				configurable: true,
+				get() {
+					throw new DOMException('Access is denied for this document.', 'SecurityError');
+				}
+			});
+		}
+	};
 
 	const pageModuleExports: { default?: (anchor: unknown, props: unknown) => void } = {};
 	const pageContext: Record<string, unknown> = { ...vmGlobals, exports: pageModuleExports };
+	defineBlockedStorage(pageContext);
 	pageContext.globalThis = pageContext;
 	runInNewContext(pageClientJs, pageContext);
 
 	const butlerModuleExports: { default?: (anchor: unknown, props: unknown) => void } = {};
 	const butlerContext: Record<string, unknown> = { ...vmGlobals, exports: butlerModuleExports };
+	defineBlockedStorage(butlerContext);
 	butlerContext.globalThis = butlerContext;
 	runInNewContext(butlerClientJs, butlerContext);
 
@@ -637,6 +667,7 @@ async function mountManagedHarness(options: {
 				pending: capturedPage.pendingSync,
 				syncing: capturedPage.sendingSync,
 				conflicts: capturedPage.conflicts,
+				quarantined: capturedPage.quarantinedSync,
 				error: capturedPage.syncBannerError,
 				sessionExpired: capturedPage.sessionExpired,
 				signIn: capturedPage.startSessionRenewal
@@ -1052,6 +1083,7 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		page.pantryInput = '3 bunches cilantro';
 		page.pantryDraft = {
 			id: 'p-1',
+			name: 'Roasted chickpeas',
 			quantity: 5,
 			unit: 'can',
 			category: 'Canned goods',
@@ -1135,10 +1167,18 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		assert.equal(butler.messages.length, 0);
 
 		const stagedBeforeRedirect = JSON.parse(localStore.get(journalKey)!);
+		const committedPantry = stagedBeforeRedirect.local.pantry.find(
+			(item: { id: string }) => item.id === 'p-1'
+		);
 		assert.equal(
-			stagedBeforeRedirect.local.pantry.find((item: { id: string }) => item.id === 'p-1')?.quantity,
+			committedPantry?.quantity,
 			5,
 			'starting sign-in renewal commits inline pantry draft into the durable journal before redirecting'
+		);
+		assert.equal(
+			committedPantry?.name,
+			'Roasted chickpeas',
+			'starting sign-in renewal commits inline pantry name draft (#173) into the durable journal'
 		);
 		assert.equal(
 			stagedBeforeRedirect.local.shopping.find((item: { id: string }) => item.id === 'shop-1')
@@ -1300,5 +1340,286 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 		assert.equal(butler.messages.length, 0, 'switching household clears ButlerChat transcript');
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('AI provider credential errors (#101 409/502/503 and bare local 401) never mark the app session expired or clear user/drafts', async () => {
+	const serverState = dataMod.createNewUserState();
+	for (const authMode of ['oidc', 'local'] as const) {
+		let nextAiResponse: () => Response = () =>
+			Response.json(
+				{ error: 'Reconnect ChatGPT in Settings to continue.', code: 'chatgpt_reauth_required' },
+				{ status: 409 }
+			);
+
+		const harness = await mountManagedHarness({
+			authMode,
+			fetchImpl: async (input) => {
+				const url =
+					typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+				if (url.endsWith('/api/auth')) {
+					return Response.json({
+						user: userAlice,
+						authMode,
+						loginUrl: authMode === 'oidc' ? '/auth/login' : null,
+						logoutUrl: authMode === 'oidc' ? '/auth/logout' : null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					});
+				}
+				if (url.endsWith('/api/connections/chatgpt')) {
+					return Response.json({ configured: true, mode: 'self-service', accounts: [] });
+				}
+				if (url.endsWith('/api/state')) {
+					return Response.json(
+						{ state: serverState, userId: userAlice.id, householdId: userAlice.householdId },
+						{ headers: { ETag: '"etag-ai"' } }
+					);
+				}
+				if (url.endsWith('/api/butler')) {
+					return nextAiResponse();
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+		});
+
+		try {
+			const { page, butler, assignedUrls } = harness;
+			page.editingRecipe = makeRecipe('ai-draft', 'Lemon Risotto');
+			butler.open = true;
+			butler.draft = 'What herbs pair well with lemon risotto?';
+
+			const providerCases: Array<{
+				status: number;
+				code?: string;
+				body?: Record<string, string>;
+				plainText?: string;
+			}> = [
+				{
+					status: 409,
+					code: 'chatgpt_reauth_required',
+					body: {
+						error: 'Reconnect ChatGPT in Settings to continue.',
+						code: 'chatgpt_reauth_required'
+					}
+				},
+				{
+					status: 409,
+					code: 'provider_auth',
+					body: { error: 'Provider API key was rejected.', code: 'provider_auth' }
+				},
+				{
+					status: 503,
+					code: 'chatgpt_refresh_not_ready',
+					body: {
+						error: 'Refreshing your ChatGPT connection. Try again in a few seconds.',
+						code: 'chatgpt_refresh_not_ready'
+					}
+				},
+				{
+					status: 503,
+					code: 'host_ai_unavailable',
+					body: {
+						error: 'Hosted ChatGPT is temporarily unavailable.',
+						code: 'host_ai_unavailable'
+					}
+				},
+				{
+					status: 502,
+					code: 'chatgpt_refresh_failed',
+					body: {
+						error: 'Could not refresh your ChatGPT connection right now.',
+						code: 'chatgpt_refresh_failed'
+					}
+				},
+				// Structured JSON 401 with a provider code (not session_expired / 'Authentication required')
+				{
+					status: 401,
+					code: 'provider_auth',
+					body: { error: 'Upstream model rejected credentials.', code: 'provider_auth' }
+				}
+			];
+			if (authMode === 'local') {
+				providerCases.push({
+					status: 401,
+					plainText: 'Upstream gateway unauthorized'
+				});
+			}
+
+			for (const entry of providerCases) {
+				nextAiResponse = () =>
+					entry.plainText !== undefined
+						? new Response(entry.plainText, {
+								status: entry.status,
+								headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+							})
+						: Response.json(entry.body, { status: entry.status });
+
+				await assert.rejects(
+					() => page.request('/api/butler', { prompt: 'Help' }),
+					(err: any) => {
+						assert.equal(err.status, entry.status);
+						if (entry.code) assert.equal(err.code, entry.code);
+						return true;
+					}
+				);
+				assert.equal(page.sessionExpired, false, `status ${entry.status} must not expire session`);
+				assert.equal(page.user?.id, userAlice.id);
+				assert.equal(page.editingRecipe?.id, 'ai-draft');
+				assert.equal(butler.draft, 'What herbs pair well with lemon risotto?');
+				assert.deepEqual(assignedUrls, []);
+			}
+		} finally {
+			harness.dispose();
+		}
+	}
+});
+
+test('quarantined journal backups (#129), fast-fail expired-session exports (#126), and blocked Web Storage (#129) work cleanly in managed SSO mode', async () => {
+	const quarantinedKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(userAlice.id)}:${encodeURIComponent(userAlice.householdId)}:corrupt-1`;
+	const quarantinedPayload = JSON.stringify({
+		reason: 'unparseable pending journal',
+		raw: '{"corrupt":true'
+	});
+	let state503 = true;
+	let session401 = false;
+	let exportFetchCalls = 0;
+
+	const harness = await mountManagedHarness({
+		authMode: 'oidc',
+		seedLocalStorage: { [quarantinedKey]: quarantinedPayload },
+		fetchImpl: async (input) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.endsWith('/api/auth')) {
+				return Response.json({
+					user: session401 ? null : userAlice,
+					authMode: 'oidc',
+					loginUrl: '/auth/login',
+					logoutUrl: '/auth/logout',
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
+			}
+			if (url.endsWith('/api/state')) {
+				if (session401) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				if (state503) {
+					return Response.json(
+						{ error: 'Kitchen storage is temporarily unavailable' },
+						{ status: 503 }
+					);
+				}
+				return Response.json(
+					{
+						state: dataMod.createNewUserState(),
+						userId: userAlice.id,
+						householdId: userAlice.householdId
+					},
+					{ headers: { ETag: '"etag-q"' } }
+				);
+			}
+			if (url.endsWith('/api/export')) {
+				exportFetchCalls += 1;
+				return Response.json(
+					{ error: 'Authentication required', code: 'session_expired' },
+					{ status: 401 }
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		}
+	});
+
+	try {
+		const { page, downloads } = harness;
+		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.quarantinedSync, true);
+		assert.equal(
+			page.syncErrors,
+			'Kitchen storage is temporarily unavailable',
+			'initial 503 load overwrites syncErrors while quarantined backup remains tracked'
+		);
+		const bannerAfter503 = harness.renderSyncBanner();
+		assert.match(
+			bannerAfter503,
+			/Back up my changes/,
+			'quarantined journal keeps Back up my changes visible even after 503 overwrites error text'
+		);
+
+		// Session expires (401); clicking Retry sync (reconnectKitchen) detects expired session, and exportKitchen fast-fails /api/export without retrying and includes quarantined data (#126 + #129)
+		state503 = false;
+		session401 = true;
+		await page.reconnectKitchen();
+		await flushMicrotasks();
+		assert.equal(page.sessionExpired, true);
+
+		await page.exportKitchen();
+		assert.equal(exportFetchCalls, 1, '401 on /api/export fails fast without retry');
+		assert.equal(
+			page.toast,
+			'Your session expired, so device kitchen data was exported. Sign in again to include account data.'
+		);
+		assert.equal(downloads.length, 1);
+		const archive = JSON.parse(downloads[0].text);
+		assert.notEqual(archive.source, 'account');
+		assert.equal(archive.quarantined?.length, 1);
+		assert.equal(archive.quarantined?.[0]?.key, quarantinedKey);
+	} finally {
+		harness.dispose();
+	}
+
+	// Blocked localStorage + sessionStorage (SecurityError getters) in managed SSO mode
+	const blockedHarness = await mountManagedHarness({
+		authMode: 'proxy',
+		blockStorage: true,
+		fetchImpl: async (input) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.endsWith('/api/auth')) {
+				return Response.json({
+					user: userAlice,
+					authMode: 'proxy',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
+			}
+			if (url.endsWith('/api/state')) {
+				return Response.json(
+					{
+						state: dataMod.createNewUserState(),
+						userId: userAlice.id,
+						householdId: userAlice.householdId
+					},
+					{ headers: { ETag: '"etag-blocked"' } }
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		}
+	});
+
+	try {
+		assert.equal(blockedHarness.page.user?.id, userAlice.id);
+		assert.equal(blockedHarness.page.syncReady, true);
+		blockedHarness.setOnline(false);
+		blockedHarness.page.kitchen.pantry = [
+			{ id: 'mem-salt', name: 'Sea salt', quantity: 1, unit: 'box', category: 'Spices' }
+		];
+		await flushMicrotasks();
+		assert.equal(
+			blockedHarness.page.pendingSync,
+			true,
+			'in-memory fallback stages offline edits when browser storage throws SecurityError'
+		);
+	} finally {
+		blockedHarness.dispose();
 	}
 });
