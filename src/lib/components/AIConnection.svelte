@@ -482,13 +482,23 @@
 		min-width: 0;
 	}
 	.plan-status {
+		min-width: 0;
 		margin-top: 8px;
 	}
 	.connection-status {
 		display: inline-flex;
 		gap: 7px;
-		align-items: center;
+		align-items: flex-start;
+		max-width: 100%;
+		min-width: 0;
 		font-size: 15px;
+		line-height: 1.4;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	.connection-status :global(svg) {
+		flex-shrink: 0;
+		margin-top: 0.18em;
 	}
 	.connection-status.connected {
 		color: var(--green);
@@ -512,10 +522,19 @@
 		user-select: all;
 		overflow-wrap: anywhere;
 	}
+	a {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 44px;
+		min-height: 44px;
+	}
 	.device-login .primary {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
+		min-width: 44px;
+		min-height: 44px;
 		text-decoration: none;
 	}
 	.reasoning-fields {

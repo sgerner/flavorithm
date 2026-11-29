@@ -1,6 +1,7 @@
 <script module lang="ts">
 	const COOKED_HISTORY_PAGE_SIZE = 20;
 	const MEAL_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+	type MealSlot = (typeof MEAL_SLOTS)[number];
 	const weekdayFormatter = new Intl.DateTimeFormat('en', { weekday: 'short' });
 	const cookedBadgeFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
@@ -11,6 +12,10 @@
 		month: 'short',
 		day: 'numeric'
 	});
+
+	function isMealSlot(slot: string): slot is MealSlot {
+		return (MEAL_SLOTS as readonly string[]).includes(slot);
+	}
 
 	function mealSlotKey(date: string, slot: string) {
 		return `${date}:${slot}`;
@@ -105,6 +110,7 @@
 	} from '#lib/ai-continuation.ts';
 	import {
 		buildShoppingList,
+		formatRecipeQuantity,
 		normalizeName,
 		parseIngredientLines,
 		preferenceSummary
@@ -365,7 +371,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -556,6 +563,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -566,6 +579,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -581,14 +595,31 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -992,31 +1023,114 @@
 				all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
 		)
 	);
+	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
+	let pantryCategoryOverflow = $state({ left: false, right: false });
+	function syncPantryCategoryOverflow() {
+		if (!pantryCategoryTabs) {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		pantryCategoryOverflow = filterTabsOverflow({
+			scrollLeft: pantryCategoryTabs.scrollLeft,
+			clientWidth: pantryCategoryTabs.clientWidth,
+			scrollWidth: pantryCategoryTabs.scrollWidth
+		});
+	}
+	$effect(() => {
+		const currentPage = page;
+		const currentCategory = pantryCategory;
+		const _categories = pantryCategories;
+		const container = pantryCategoryTabs;
+		if (currentPage !== 'pantry' || !container) return;
+		void _categories;
+		let cancelled = false;
+		void tick().then(() => {
+			if (cancelled || pantryCategoryTabs !== container) return;
+			const targetKey = currentCategory.trim().toLowerCase() || 'all';
+			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+			const pill = buttons.find((button) => button.dataset.category === targetKey);
+			if (pill) {
+				const containerRect = container.getBoundingClientRect();
+				const pillRect = pill.getBoundingClientRect();
+				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
+				const left = filterTabScrollTarget({
+					clientWidth: container.clientWidth,
+					scrollWidth: container.scrollWidth,
+					pillLeft,
+					pillWidth: pillRect.width
+				});
+				if (Math.abs(container.scrollLeft - left) > 1) {
+					container.scrollTo({
+						left,
+						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
+					});
+				}
+			}
+			syncPantryCategoryOverflow();
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+	$effect(() => {
+		const container = pantryCategoryTabs;
+		if (!container || typeof window === 'undefined') {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		syncPantryCategoryOverflow();
+		const observer =
+			typeof ResizeObserver !== 'undefined'
+				? new ResizeObserver(() => syncPantryCategoryOverflow())
+				: null;
+		observer?.observe(container);
+		window.addEventListener('resize', syncPantryCategoryOverflow);
+		void document.fonts?.ready?.then(() => {
+			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
+		});
+		return () => {
+			observer?.disconnect();
+			window.removeEventListener('resize', syncPantryCategoryOverflow);
+		};
+	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
 			pantryDraft = null;
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			await savePantryEdit(false);
+		}
+		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
 		pantryDraft = {
-			id: item.id,
-			quantity: item.quantity,
-			unit: item.unit,
-			category: item.category.trim() || 'Pantry',
-			expires: item.expires ?? ''
+			id: target.id,
+			name: target.name,
+			fallbackQuantity: target.quantity,
+			quantity: target.quantity,
+			unit: target.unit,
+			category: target.category.trim() || 'Pantry',
+			expires: target.expires ?? ''
 		};
 		await tick();
-		document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
+		(
+			document.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-input') ??
+			document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')
+		)?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
+			const normalized = normalizePantryDraft(draft, {
+				name: item.name,
+				quantity: item.quantity
+			});
 			const currentCategory = item.category.trim() || 'Pantry';
 			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 			const changed =
+				item.name !== normalized.name ||
 				item.quantity !== normalized.quantity ||
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
@@ -1024,7 +1138,7 @@
 			const updated: AppState['pantry'][number] = {
 				...(changed ? promoteSampleIngredient(item) : item),
 				id: item.id,
-				name: item.name,
+				name: normalized.name,
 				quantity: normalized.quantity,
 				unit: normalized.unit,
 				category: normalized.category
@@ -1748,7 +1862,9 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
@@ -3600,7 +3716,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -3647,6 +3764,30 @@
 		cookingMealId = '';
 		deductPantry = false;
 		leftoverServings = 0;
+	}
+	function hasValidMealForm(servings: number | null): servings is number {
+		return (
+			!validateMealDate(mealDate) &&
+			!validatePlannedServings(servings) &&
+			typeof servings === 'number'
+		);
+	}
+	async function focusInvalidMealField() {
+		formSubmitted = true;
+		await tick();
+		focusFirstInvalid(dialogFormEl);
+	}
+	function finishScheduledMeal(scheduledDate: string) {
+		pruneEditingShoppingState();
+		weekOffset = weekOffsetForDate(scheduledDate);
+		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		selected = null;
+		resetMealDialogState();
+		modal = '';
+		page = 'planner';
+		void scrollCalendarToDate(scheduledDate);
 	}
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
@@ -3806,7 +3947,7 @@
 		modal = 'pickRecipe';
 	}
 	function choosePickedRecipe(recipe: Recipe) {
-		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
+		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const scheduledWeek = weekStartForDate(scheduledDate);
@@ -3819,16 +3960,7 @@
 				servings
 			};
 			kitchen = upsertMeal(kitchen, created);
-			pruneEditingShoppingState();
-			weekOffset = weekOffsetForDate(scheduledDate);
-			if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-			selected = null;
-			resetMealDialogState();
-			modal = '';
-			page = 'planner';
-			void scrollCalendarToDate(scheduledDate);
+			finishScheduledMeal(scheduledDate);
 			notify(`${recipe.title} scheduled.`, () => {
 				const existing = kitchen.meals.find((entry) => entry.id === created.id);
 				if (!existing) return;
@@ -3864,15 +3996,9 @@
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
-		if (!meal || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
-		if (
-			validateMealDate(mealDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!meal || !isMealSlot(mealSlot)) return;
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
@@ -4016,15 +4142,9 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!selected || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
-		if (
-			validateMealDate(mealDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!selected || !isMealSlot(mealSlot)) return;
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
@@ -4036,16 +4156,7 @@
 			recipeId: selected.id,
 			servings: Math.round(plannedServings)
 		});
-		pruneEditingShoppingState();
-		weekOffset = weekOffsetForDate(scheduledDate);
-		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		selected = null;
-		resetMealDialogState();
-		modal = '';
-		page = 'planner';
-		void scrollCalendarToDate(scheduledDate);
+		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
 	function applyHouseholdRoster(data: {
@@ -4785,7 +4896,9 @@
 	async function exportList() {
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+			.map(
+				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -4941,6 +5054,39 @@
 				>
 			</div>
 		</div>{/if}
+{/snippet}
+
+{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
+	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
+		{#snippet children(field)}
+			<input type="date" bind:value={mealDate} {...field} />
+		{/snippet}
+	</FormField>
+	<FormField id={`${idPrefix}-slot`} label="Meal">
+		{#snippet children(field)}
+			<select bind:value={mealSlot} {...field}
+				>{#each MEAL_SLOTS as slot}<option>{slot}</option>{/each}</select
+			>
+		{/snippet}
+	</FormField>
+	<FormField
+		id={`${idPrefix}-servings`}
+		label="Servings"
+		help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+		error={mealServingsError}
+		alert={!mealDateError}
+	>
+		{#snippet children(field)}
+			<input
+				type="number"
+				min="1"
+				max={MAX_SERVINGS}
+				step="1"
+				bind:value={plannedServings}
+				{...field}
+			/>
+		{/snippet}
+	</FormField>
 {/snippet}
 
 {#if ready}
@@ -5423,18 +5569,26 @@
 					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
-						<label class="search-box pantry-search">
-							<Search size={17} aria-hidden="true" /><span class="visually-hidden"
-								>Search pantry</span
-							><input type="search" placeholder="Search pantry" bind:value={pantryQuery} />
-						</label>
+						<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
+							<Search size={17} aria-hidden="true" /><input
+								type="search"
+								aria-label="Search pantry"
+								placeholder="Search pantry"
+								bind:value={pantryQuery}
+							/>{#if pantryQuery}<button
+									type="button"
+									class="search-clear"
+									aria-label="Clear search"
+									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+								>{/if}
+						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
 									onclick={() => (pantryFilter = option.id)}
 									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-										class="expiry-count"
+										class="filter-count"
 										>{option.count}<span class="visually-hidden"
 											>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 										></span
@@ -5443,22 +5597,37 @@
 						</div>
 					</div>
 					{#if pantryCategories.length}<div
-							class="filter-tabs pantry-categories"
-							role="group"
-							aria-label="Filter pantry by category"
+							class="filter-tabs-scroll"
+							class:can-scroll-left={pantryCategoryOverflow.left}
+							class:can-scroll-right={pantryCategoryOverflow.right}
 						>
-							<ToggleButton
-								class={{ active: pantryCategory === 'all' }}
-								pressed={pantryCategory === 'all'}
-								onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
-							>{#each pantryCategories as category (category.key)}<ToggleButton
-									class={{ active: pantryCategory.toLowerCase() === category.key }}
-									pressed={pantryCategory.toLowerCase() === category.key}
-									onclick={() =>
-										(pantryCategory =
-											pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-									>{category.label}</ToggleButton
-								>{/each}
+							<div
+								class="filter-tabs pantry-categories"
+								role="group"
+								aria-label="Filter pantry by category"
+								bind:this={pantryCategoryTabs}
+								onscroll={syncPantryCategoryOverflow}
+							>
+								<ToggleButton
+									data-category="all"
+									class={{ active: pantryCategory === 'all' }}
+									pressed={pantryCategory === 'all'}
+									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+								>{#each pantryCategories as category (category.key)}<ToggleButton
+										data-category={category.key}
+										class={{ active: pantryCategory.toLowerCase() === category.key }}
+										pressed={pantryCategory.toLowerCase() === category.key}
+										onclick={() =>
+											(pantryCategory =
+												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+											class="category-count"
+											>{category.count}<span class="visually-hidden"
+												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+											></span
+										></ToggleButton
+									>{/each}
+							</div>
 						</div>{/if}
 				</div>
 				<div class="pantry-table">
@@ -5493,10 +5662,20 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(item.name)}</span
+														>{ingredientEmoji(pantryDraft.name || item.name)}</span
 													><span class="ingredient-title-line"
-														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
+															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
+																>{item.name}</span
+															></label
+														><input
+															id={`pantry-name-${itemDomId}`}
+															class="pantry-name-input"
+															type="text"
+															maxlength="200"
+															bind:value={pantryDraft.name}
+															onkeydown={handlePantryInputKeydown}
+														/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 													>
 												</span>
 												<div class="pantry-edit-actions">
@@ -5859,7 +6038,7 @@
 											}
 										}
 										shoppingFilter = option.id;
-									}}>{option.label}<span>{option.count}</span></button
+									}}>{option.label}<span class="filter-count">{option.count}</span></button
 								>{/each}
 						</div>
 						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
@@ -5938,9 +6117,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -5966,7 +6145,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
+										>{formatRecipeQuantity(item.quantity)}
 										{item.unit}<button
 											type="button"
 											class="text-button"
@@ -7083,36 +7262,7 @@
 					<h2>Edit planned meal</h2>
 					<p class="muted">{editingMealRecipe?.title}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
-						<FormField id="edit-meal-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="edit-meal-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="edit-meal-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('edit-meal')}
 						<div class="dialog-actions">
 							<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
 								type="submit"
@@ -7168,36 +7318,7 @@
 					<h2>Schedule a recipe</h2>
 					<p class="muted">{selected?.title}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
-						<FormField id="plan-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="plan-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="plan-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('plan')}
 						<button type="submit" class="primary full"
 							><CalendarDays size={17} /> Put it on the calendar</button
 						>
@@ -7366,6 +7487,7 @@
 		flex-direction: column;
 		gap: 10px;
 		margin: 18px 0 10px;
+		min-width: 0;
 	}
 	.pantry-filter-bar {
 		display: flex;
@@ -7380,38 +7502,21 @@
 		min-height: 44px;
 	}
 	.pantry-search input {
+		flex: 1 1 auto;
 		width: 100%;
 		min-width: 0;
 		font-size: 14px;
 		padding: 9px 10px;
 	}
 	.pantry-categories {
+		position: relative;
 		padding-bottom: 4px;
 	}
-	.expiry-filters {
-		display: flex;
-		gap: 8px;
-		flex-wrap: wrap;
-		margin: 0;
-	}
-	.expiry-filters :global(button) {
+	.pantry-categories :global(button) {
+		min-width: 44px;
 		min-height: 44px;
-		display: inline-flex;
-		align-items: center;
-		gap: 9px;
-		padding: 8px 12px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 14px;
 	}
-	.expiry-filters :global(button.active) {
-		padding: 7px 11px;
-		background: var(--chip-active-bg);
-		color: var(--ink);
-		border: 2px solid var(--chip-active-border);
-		font-weight: 700;
-	}
-	.expiry-filters .expiry-count {
+	.pantry-categories .category-count {
 		min-width: 22px;
 		padding: 2px 5px;
 		background: color-mix(in srgb, currentColor 12%, transparent);
@@ -7556,6 +7661,25 @@
 		justify-content: space-between;
 		gap: 10px;
 		flex-wrap: wrap;
+	}
+	.pantry-edit-header > .pantry-ingredient {
+		flex: 1 1 220px;
+		min-width: 0;
+	}
+	.pantry-edit-header .ingredient-title-line {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.pantry-name-input {
+		flex: 1 1 160px;
+		min-width: 0;
+		min-height: 40px;
+		padding: 7px 9px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.pantry-edit-actions {
 		display: flex;
@@ -7798,20 +7922,6 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
-		.expiry-filters {
-			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
-			width: 100%;
-		}
-		.expiry-filters :global(button) {
-			justify-content: center;
-			gap: 5px;
-			padding-inline: 6px;
-			font-size: 12px;
-		}
-		.expiry-filters :global(button.active) {
-			padding-inline: 5px;
-		}
 		.ingredient-meta {
 			flex-direction: row;
 			flex-wrap: wrap;
@@ -7856,6 +7966,14 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-edit-header > .pantry-ingredient {
+			flex: 1 1 100%;
+		}
+		.pantry-name-input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
 		.pantry-edit-fields {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
@@ -7889,6 +8007,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -7910,7 +8068,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -7935,7 +8094,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {
@@ -7944,23 +8104,23 @@
 		justify-content: space-between;
 		flex-wrap: wrap;
 		gap: 10px;
+		min-width: 0;
 		margin: 12px 0;
 		padding: 10px 12px;
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.staged-scan > span,
+	.staged-scan b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.staged-scan-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 8px;
-	}
-	@media (forced-colors: active) {
-		.expiry-filters :global(button.active) {
-			background: Highlight;
-			color: HighlightText;
-			border: 1px solid Highlight;
-			forced-color-adjust: none;
-		}
+		min-width: 0;
 	}
 </style>

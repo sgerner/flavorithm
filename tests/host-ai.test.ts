@@ -1231,3 +1231,16 @@ test('cross-user OAuth ownership negative tests and zero host-identifier leakage
 	delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
 	delete process.env.FLAVORITHM_HOST_AI_SHARED;
 });
+
+test('HostAIDefault.svelte preserves narrow-viewport reflow CSS rules on banner, status, and override copy', async () => {
+	const { readFileSync } = await import('node:fs');
+	const source = readFileSync('src/lib/components/HostAIDefault.svelte', 'utf8');
+	const style = source.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? '';
+	assert.match(style, /\.connection-status\s*\{[^}]*min-width\s*:\s*0\b/);
+	assert.match(style, /\.connection-status\s*\{[^}]*white-space\s*:\s*normal\b/);
+	assert.match(style, /\.connection-status\s*\{[^}]*overflow-wrap\s*:\s*anywhere\b/);
+	assert.match(style, /\.connection-status\s+:global\(svg\)\s*\{[^}]*flex-shrink\s*:\s*0\b/);
+	assert.match(style, /\.host-default-banner\s*\{[^}]*min-width\s*:\s*0\b/);
+	assert.match(style, /\.host-override\s+span\s*\{[^}]*min-width\s*:\s*0\b/);
+	assert.match(style, /\.host-override\s+span\s*\{[^}]*overflow-wrap\s*:\s*anywhere\b/);
+});
