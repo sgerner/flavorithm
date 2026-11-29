@@ -2513,7 +2513,7 @@ function createShoppingPageHarness() {
 			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
 			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 		).outputText;
-		runInNewContext(componentJs, {
+		const componentSandbox: Record<string, unknown> = {
 			exports: componentExports,
 			require: (id: string) => {
 				if (id in modMap) return modMap[id];
@@ -2521,7 +2521,9 @@ function createShoppingPageHarness() {
 			},
 			Boolean,
 			Object
-		});
+		};
+		componentSandbox.globalThis = componentSandbox;
+		runInNewContext(componentJs, componentSandbox);
 		return componentExports;
 	};
 	const ssrModMap: Record<string, unknown> = {
