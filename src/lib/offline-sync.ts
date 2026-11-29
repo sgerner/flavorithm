@@ -441,6 +441,30 @@ const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
 
+/** Deep-clone plain JSON/kitchen structures in JS, falling back to structuredClone for exotic values. */
+export function cloneKitchenValue<T>(value: T): T {
+	if (!value || typeof value !== 'object') return value;
+	if (Array.isArray(value)) {
+		const out = new Array<unknown>(value.length);
+		for (let i = 0; i < value.length; i += 1) {
+			out[i] = cloneKitchenValue(value[i]);
+		}
+		return out as T;
+	}
+	const proto = Object.getPrototypeOf(value);
+	if (proto !== Object.prototype && proto !== null) {
+		return structuredClone(value);
+	}
+	const source = value as Record<string, unknown>;
+	const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
+	const keys = Object.keys(source);
+	for (let i = 0; i < keys.length; i += 1) {
+		const prop = keys[i];
+		out[prop] = cloneKitchenValue(source[prop]);
+	}
+	return out as T;
+}
+
 function isIdRecord(item: unknown): item is Record<string, unknown> & { id: string } {
 	return object(item) && typeof item.id === 'string';
 }
@@ -567,7 +591,7 @@ function newlyCompletedMeals(base: AppState, snapshot: AppState): Meal[] {
 function restoreMealPantryDeductions(base: AppState, snapshot: AppState): AppState {
 	const completed = newlyCompletedMeals(base, snapshot);
 	if (!completed.length) return snapshot;
-	const restored = structuredClone(snapshot);
+	const restored = cloneKitchenValue(snapshot);
 	const pantryById = new Map(restored.pantry.map((item) => [item.id, item]));
 	for (const meal of completed) {
 		for (const deduction of meal.pantryDeductions ?? []) {
@@ -1097,7 +1121,7 @@ function mergeKitchenStatesDetailed(
 		}
 		return conflict(path, segments, mine, theirs);
 	};
-	const state = structuredClone(
+	const state = cloneKitchenValue(
 		merge(base, localNormalized, remoteNormalized, 'kitchen', [])
 	) as AppState;
 	reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
@@ -1635,8 +1659,8 @@ function composeDeltaPair(
 	};
 
 	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
-	const base = structuredClone(composed.base) as AppState;
-	const local = structuredClone(composed.local) as AppState;
+	const base = cloneKitchenValue(composed.base) as AppState;
+	const local = cloneKitchenValue(composed.local) as AppState;
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
 	return { base, local, conflicts };
 }
@@ -1657,8 +1681,8 @@ function composePendingKitchenJournalDetailed(
 	if (ordered.length === 1) {
 		return {
 			ordered,
-			base: cloneSingle ? structuredClone(ordered[0].pending.base) : ordered[0].pending.base,
-			local: cloneSingle ? structuredClone(ordered[0].pending.local) : ordered[0].pending.local,
+			base: cloneSingle ? cloneKitchenValue(ordered[0].pending.base) : ordered[0].pending.base,
+			local: cloneSingle ? cloneKitchenValue(ordered[0].pending.local) : ordered[0].pending.local,
 			conflicts: []
 		};
 	}
@@ -1719,7 +1743,7 @@ export function mergePendingKitchenJournal(
 	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: SyncConflict[] } {
 	const composed = composePendingKitchenJournalDetailed(records, 'local', false);
-	if (!composed) return { state: structuredClone(remote), conflicts: [] };
+	if (!composed) return { state: cloneKitchenValue(remote), conflicts: [] };
 	const {
 		ordered,
 		base: composedBase,
@@ -1751,7 +1775,7 @@ export function mergePendingKitchenJournal(
 		}
 		localConflicts.push(candidate);
 	}
-	const state = structuredClone(remoteMerged.state);
+	const state = cloneKitchenValue(remoteMerged.state);
 	const combined: DetailedConflict[] = [];
 	for (const localConflict of localConflicts) {
 		if (

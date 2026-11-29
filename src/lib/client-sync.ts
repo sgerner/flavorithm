@@ -4,6 +4,7 @@ import type { AppState, User } from '#lib/types.ts';
 import {
 	causallyIncludesDelta,
 	clearPendingJournalRecords,
+	cloneKitchenValue,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
@@ -115,7 +116,7 @@ const confirmedKey = (identity: Identity) =>
 const identityKey = (identity: Identity) => `${identity.userId}\u0000${identity.householdId}`;
 const clone = <T>(value: T): T => {
 	try {
-		return structuredClone(value);
+		return cloneKitchenValue(value);
 	} catch {
 		return JSON.parse(JSON.stringify(value)) as T;
 	}
@@ -1406,7 +1407,11 @@ export function createKitchenSync(options: {
 			return;
 		}
 
-		const now = nowOf();
+		const rawNow = nowOf();
+		const maxJournalUpdatedAt = options.now
+			? -Infinity
+			: loaded.records.reduce((max, record) => Math.max(max, record.pending.updatedAt), -Infinity);
+		const now = Math.max(rawNow, maxJournalUpdatedAt + 1);
 		const ancestorsToRetire = [...plan.foldableAncestors, ...plan.alreadyFoldedPeers];
 		const foldedFrom = buildFoldedRefs(own, ancestorsToRetire);
 		const pending: PendingKitchen = {
