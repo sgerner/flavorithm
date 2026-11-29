@@ -91,6 +91,7 @@ export const appStateSchema = z.object({
 				id: z.string().min(1).max(100),
 				name: z.string().trim().min(1).max(200),
 				quantity: z.number().min(0).max(1_000_000),
+				restockQuantity: z.number().gt(0).max(1_000_000).optional(),
 				unit: z.string().max(40),
 				category: z.string().max(100),
 				expires: z.string().max(50).optional(),
@@ -120,6 +121,7 @@ export const appStateSchema = z.object({
 				name: z.string().trim().min(1).max(200),
 				quantity: z.number().min(0).max(1_000_000),
 				unit: z.string().max(40),
+				category: z.string().max(100).optional(),
 				checked: z.boolean(),
 				sourceKey: z.string().max(200).optional()
 			})

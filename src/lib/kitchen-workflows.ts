@@ -692,6 +692,16 @@ export function transferPurchasedItemsToPantry(
 				1_000_000,
 				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
 			);
+			if (destination.quantity > 0) {
+				destination.restockQuantity = destination.quantity;
+			}
+			if (
+				(!destination.category?.trim() || destination.category === 'Pantry') &&
+				bucket.category &&
+				bucket.category !== 'Pantry'
+			) {
+				destination.category = bucket.category.slice(0, 100);
+			}
 			continue;
 		}
 		if (result.length >= 1_000) continue;
@@ -701,10 +711,15 @@ export function transferPurchasedItemsToPantry(
 		let suffix = 2;
 		while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
 		usedIds.add(id);
+		const quantity = Math.min(
+			1_000_000,
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
+		);
 		result.push({
 			id,
 			name: bucket.name,
-			quantity: Math.min(1_000_000, roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)),
+			quantity,
+			...(quantity > 0 ? { restockQuantity: quantity } : {}),
 			unit: bucket.unit.display.slice(0, 40),
 			category: bucket.category?.slice(0, 100) || 'Pantry'
 		});
@@ -772,7 +787,35 @@ export function movePurchasesToPantry(
 	return refreshWeeks({ ...state, pantry, shopping }, weeks, safeNow);
 }
 
-/** Move selected or all depleted pantry items into the shopping list without duplicating compatible unchecked entries. */
+const TRACE_UNIT_RESTOCK_DEFAULTS: Record<string, number> = {
+	mg: 1000,
+	g: 100,
+	oz: 8,
+	ml: 250,
+	tsp: 6,
+	tbsp: 4,
+	'fl oz': 8
+};
+
+/** Default restock quantity for legacy depleted lots without a recorded positive baseline. */
+export function defaultRestockQuantity(unit: string): number {
+	const info = unitInfo(unit);
+	if (info.system === 'count' || info.system === 'custom') return 1;
+	return TRACE_UNIT_RESTOCK_DEFAULTS[info.display] ?? 1;
+}
+
+function resolveRestockQuantity(item: Ingredient, unit: string): number {
+	if (
+		item.restockQuantity !== undefined &&
+		Number.isFinite(item.restockQuantity) &&
+		item.restockQuantity > 0
+	) {
+		return Math.min(1_000_000, Math.max(0.01, roundPantryQuantity(item.restockQuantity)));
+	}
+	return defaultRestockQuantity(unit);
+}
+
+/** Move selected or all depleted pantry items into the shopping list without duplicating compatible unchecked manual entries. */
 export function restockDepletedPantryItems(
 	pantry: Ingredient[],
 	shopping: ShoppingItem[],
@@ -785,10 +828,11 @@ export function restockDepletedPantryItems(
 	const checkedShopping = shopping.filter((item) => item.checked).map((item) => ({ ...item }));
 	const addedShopping: ShoppingItem[] = [];
 	const usedIds = new Set(shopping.map((item) => item.id));
-	const uncheckedKeys = new Set<string>();
+	const uncheckedManualByKey = new Map<string, ShoppingItem>();
 	for (const entry of uncheckedShopping) {
-		if (!entry.name.trim()) continue;
-		uncheckedKeys.add(bucketKey(entry.name, entry.unit.trim() || 'piece'));
+		if (entry.sourceKey || !entry.name.trim()) continue;
+		const key = bucketKey(entry.name, entry.unit.trim() || 'piece');
+		if (!uncheckedManualByKey.has(key)) uncheckedManualByKey.set(key, entry);
 	}
 
 	let restockedCount = 0;
@@ -803,8 +847,10 @@ export function restockDepletedPantryItems(
 		}
 
 		const unit = item.unit.trim().slice(0, 40) || 'piece';
+		const category = item.category?.trim().slice(0, 100) || undefined;
 		const key = bucketKey(name, unit);
-		if (!uncheckedKeys.has(key)) {
+		const existingManual = uncheckedManualByKey.get(key);
+		if (!existingManual) {
 			if (
 				uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
 				MAX_SHOPPING_ITEMS
@@ -812,20 +858,28 @@ export function restockDepletedPantryItems(
 				nextPantry.push({ ...item });
 				continue;
 			}
-			uncheckedKeys.add(key);
 			const baseId = createId();
 			let id = baseId;
 			let suffix = 2;
 			while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
 			usedIds.add(id);
-			addedShopping.push({
+			const added: ShoppingItem = {
 				id,
 				name,
-				quantity: 1,
+				quantity: resolveRestockQuantity(item, unit),
 				unit,
+				...(category ? { category } : {}),
 				checked: false
-			});
+			};
+			uncheckedManualByKey.set(key, added);
+			addedShopping.push(added);
 			addedCount++;
+		} else if (
+			category &&
+			(!existingManual.category?.trim() ||
+				(existingManual.category === 'Pantry' && category !== 'Pantry'))
+		) {
+			existingManual.category = category;
 		}
 		restockedCount++;
 	}
@@ -896,11 +950,24 @@ function consumePantry(
 				ingredient.unit,
 				item.unit
 			);
-			if (remainingInPantryUnit !== undefined)
+			if (remainingInPantryUnit !== undefined) {
+				const positiveQuantity = Math.min(1_000_000, roundPantryQuantity(item.quantity));
+				const priorBaseline =
+					item.restockQuantity !== undefined &&
+					Number.isFinite(item.restockQuantity) &&
+					item.restockQuantity > 0
+						? Math.min(1_000_000, roundPantryQuantity(item.restockQuantity))
+						: undefined;
+				const restockQuantity =
+					priorBaseline !== undefined
+						? Math.max(priorBaseline, positiveQuantity)
+						: positiveQuantity;
 				remaining[index] = {
 					...item,
-					quantity: roundPantryQuantity(Math.max(0, remainingInPantryUnit))
+					quantity: roundPantryQuantity(Math.max(0, remainingInPantryUnit)),
+					...(restockQuantity > 0 ? { restockQuantity } : {})
 				};
+			}
 			need = Math.max(0, need - used);
 		}
 

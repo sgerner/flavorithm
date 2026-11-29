@@ -79,8 +79,9 @@ const pantry = z.object({
 	id,
 	name: z.string().trim().min(1).max(200),
 	quantity,
+	restockQuantity: z.number().gt(0).max(1000000).optional(),
 	unit: z.string().max(40),
-	category: z.string().max(80),
+	category: z.string().max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional()
 });
@@ -109,6 +110,7 @@ const shopping = z.object({
 	name: z.string().trim().min(1).max(200),
 	quantity,
 	unit: z.string().max(40),
+	category: z.string().max(100).optional(),
 	checked: z.boolean(),
 	sourceKey: z.string().max(200).optional()
 });
@@ -323,8 +325,36 @@ export function applyButlerCommands(
 				break;
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
-				const promoted = promoteSampleIngredient(command.item);
-				const previous = state.pantry.find((item) => item.id === promoted.id);
+				const previous = state.pantry.find((item) => item.id === command.item.id);
+				const promotedBase = promoteSampleIngredient(command.item);
+				let restockQuantity = promotedBase.restockQuantity;
+				if (promotedBase.quantity > 0) {
+					restockQuantity = Math.min(1000000, promotedBase.quantity);
+				} else if (restockQuantity === undefined && previous) {
+					const priorPositive =
+						previous.restockQuantity !== undefined && previous.restockQuantity > 0
+							? previous.restockQuantity
+							: previous.quantity > 0
+								? previous.quantity
+								: undefined;
+					if (priorPositive !== undefined) {
+						const converted = convertCompatibleQuantity(
+							priorPositive,
+							previous.unit,
+							promotedBase.unit
+						);
+						if (converted !== undefined && converted > 0) {
+							restockQuantity = Math.min(1000000, Math.round(converted * 100) / 100);
+						}
+					}
+				}
+				const promoted: Ingredient = {
+					...promotedBase,
+					...(restockQuantity !== undefined && restockQuantity > 0 ? { restockQuantity } : {})
+				};
+				if (restockQuantity === undefined || restockQuantity <= 0) {
+					delete promoted.restockQuantity;
+				}
 				const added = addedNonExpiredPantryItem(previous, promoted, safeNow);
 				pantryMutations.push({
 					kind: 'upsert',

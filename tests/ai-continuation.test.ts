@@ -18,6 +18,7 @@ import {
 	isSupportedScanPhotoType,
 	resolvePostSetupAction,
 	shouldOpenPantryOnScanError,
+	shouldOpenPantryOnScanSuccess,
 	transitionButlerOwner,
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
@@ -234,6 +235,86 @@ test('shouldOpenPantryOnScanError guards unrelated modals, overlays, aborts, and
 	);
 });
 
+test('shouldOpenPantryOnScanSuccess opens modal only on active pantry/discover surfaces and stages off-screen scans', () => {
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: 'pantry',
+			page: 'shopping',
+			hasOverlay: false
+		}),
+		true
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: 'settings',
+			page: 'pantry',
+			hasOverlay: false
+		}),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: '',
+			page: 'pantry',
+			hasOverlay: true
+		}),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: '',
+			page: 'pantry',
+			hasOverlay: false,
+			startedPage: 'pantry',
+			startedInPantryModal: true
+		}),
+		false
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: '',
+			page: 'pantry',
+			hasOverlay: false,
+			startedPage: 'pantry',
+			startedInPantryModal: false
+		}),
+		true
+	);
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: '',
+			page: 'discover',
+			hasOverlay: false,
+			startedPage: 'discover',
+			startedInPantryModal: false
+		}),
+		true
+	);
+	for (const offScreenPage of ['saved', 'planner', 'shopping']) {
+		assert.equal(
+			shouldOpenPantryOnScanSuccess({
+				modal: '',
+				page: offScreenPage,
+				hasOverlay: false,
+				startedPage: 'discover',
+				startedInPantryModal: false
+			}),
+			false,
+			`expected false when user navigated from discover to ${offScreenPage}`
+		);
+	}
+	assert.equal(
+		shouldOpenPantryOnScanSuccess({
+			modal: '',
+			page: 'discover',
+			hasOverlay: false,
+			startedPage: 'pantry',
+			startedInPantryModal: false
+		}),
+		false
+	);
+});
+
 test('guest dietary filter overrides in Generate recipes preserve customized fields without clobbering saved account preferences', () => {
 	assert.equal(captureGenerateGuestFilters(defaultPreferences, defaultPreferences), undefined);
 
@@ -385,6 +466,10 @@ function injectContinuationHook(svelteSource: string): string {
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get scanBusy() { return scanBusy; },
+		get scanReviewReady() { return scanReviewReady; },
+		openScanReview,
+		dismissScanReview,
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryDraft() { return pantryDraft; },
@@ -459,6 +544,10 @@ type PageContinuationApi = {
 	apiKey: string;
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
+	readonly scanBusy: boolean;
+	readonly scanReviewReady: boolean;
+	openScanReview: () => void;
+	dismissScanReview: () => void;
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
 	importSession: {
@@ -1126,6 +1215,76 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		await api.addIngredients();
 		assert.equal(api.stagedScanFile, null);
 		assert.equal(api.modal, '');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('completing scanPantryPhoto while off-screen stages recognized text without opening modal until Review ingredients', async () => {
+	let resolveVision!: () => void;
+	const visionGate = new Promise<void>((resolve) => {
+		resolveVision = resolve;
+	});
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			if (String(input).endsWith('/api/ai')) {
+				await visionGate;
+				return new Response(
+					JSON.stringify({
+						ingredients: [
+							{ name: 'pasta', quantity: 200, unit: 'g', category: 'Grains' },
+							{ name: 'olive oil', quantity: 250, unit: 'ml', category: 'Oils & condiments' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		api.page = 'discover';
+		api.modal = '';
+		api.pantryInput = '';
+
+		const photo = new File([new Uint8Array([1, 2, 3])], 'pantry-shelf.jpg', {
+			type: 'image/jpeg'
+		});
+		const scanPromise = api.scanPantryPhoto(photo);
+		await Promise.resolve();
+		assert.equal(api.scanBusy, true);
+
+		// User navigates to Shopping list while scan is in flight
+		api.page = 'shopping';
+		resolveVision();
+		await scanPromise;
+
+		assert.equal(api.scanBusy, false);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.scanReviewReady, true);
+		assert.match(api.pantryInput, /200 g pasta \[Grains\]/);
+		assert.match(api.pantryInput, /250 ml olive oil \[Oils & condiments\]/);
+
+		// Tapping Review ingredients opens Add ingredients modal and clears scanReviewReady
+		api.openScanReview();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.scanReviewReady, false);
+		assert.match(api.pantryInput, /200 g pasta \[Grains\]/);
 	} finally {
 		harness.dispose();
 	}

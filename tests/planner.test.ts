@@ -104,11 +104,29 @@ function injectPlannerHook(svelteSource: string): string {
 		exportKitchen,
 		exportPendingChanges,
 		startPantryEdit,
+		savePantryEdit,
+		restockPantryItems,
+		scanPantryPhoto,
+		openScanReview,
+		cancelScan,
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get apiKey() { return apiKey; },
+		set apiKey(value: string) { apiKey = value; },
+		get scanBusy() { return scanBusy; },
+		set scanBusy(value: boolean) { scanBusy = value; },
+		get scanReviewReady() { return scanReviewReady; },
+		set scanReviewReady(value: boolean) { scanReviewReady = value; },
+		get pantryInput() { return pantryInput; },
+		set pantryInput(value: string) { pantryInput = value; },
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get toastSecondaryLabel() { return toastSecondaryLabel; },
+		triggerToastSecondary: () => toastSecondaryAction?.(),
+		triggerToastUndo: () => toastUndo?.(),
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -198,9 +216,22 @@ type PlannerHarnessApi = {
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	restockPantryItems: (selectedIds?: string[]) => void;
+	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
+	openScanReview: () => void;
+	cancelScan: (silent?: boolean) => void;
 	setPantryDraftQuantity: (value: string) => void;
+	modal: string;
+	apiKey: string;
+	scanBusy: boolean;
+	scanReviewReady: boolean;
+	pantryInput: string;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	readonly toastSecondaryLabel: string;
+	triggerToastSecondary: () => void;
+	triggerToastUndo: () => void;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -218,7 +249,13 @@ function createModuleMap() {
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
-		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/cover-upload.ts': {
+			...coverUploadMod,
+			prepareAIPhoto: async (_file: File, opts?: { signal?: AbortSignal }) => {
+				opts?.signal?.throwIfAborted();
+				return 'data:image/png;base64,dGVzdA==';
+			}
+		},
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
@@ -447,7 +484,9 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		TypeError,
 		RangeError,
 		DOMException,
+		AbortController,
 		AbortSignal,
+		File,
 		Blob: RecordedBlob,
 		CSS: { escape: (value: string) => value },
 		Promise,
@@ -1221,6 +1260,135 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte renders shared .scan-status across all five primary views and stages off-screen scan completion', async () => {
+	for (const view of ['discover', 'saved', 'pantry', 'planner', 'shopping']) {
+		const busyRender = renderPlannerHtml((api) => {
+			api.page = view;
+			api.scanBusy = true;
+		});
+		const scanStatusMatches = busyRender.html.match(/class="scan-status\b/g) ?? [];
+		assert.equal(
+			scanStatusMatches.length,
+			1,
+			`expected exactly one .scan-status banner on ${view} while scanBusy is true`
+		);
+		assert.match(busyRender.html, /Scanning photo for ingredients…/);
+		assert.match(busyRender.html, />Cancel<\/button>/);
+
+		const reviewRender = renderPlannerHtml((api) => {
+			api.page = view;
+			api.scanBusy = false;
+			api.scanReviewReady = true;
+			api.pantryInput = '200 g pasta [Grains]';
+		});
+		assert.match(
+			reviewRender.html,
+			/>Review ingredients<\/button>/,
+			`expected Review ingredients bar on ${view} when scanReviewReady is true`
+		);
+	}
+
+	let releaseVision!: () => void;
+	const visionPromise = new Promise<void>((resolve) => {
+		releaseVision = resolve;
+	});
+	const harness = createReactivePlanner({
+		fetch: (async (input) => {
+			if (String(input).endsWith('/api/ai')) {
+				await visionPromise;
+				return Response.json({
+					ingredients: [
+						{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', category: 'Canned goods' }
+					]
+				});
+			}
+			return Response.json({ ok: true, providers: [], accounts: [], configured: false });
+		}) as typeof fetch
+	});
+
+	try {
+		const { api } = harness;
+		api.user = {
+			id: 'user-scan',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'house-scan'
+		};
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test';
+		api.page = 'pantry';
+		api.modal = '';
+		api.pantryInput = '';
+
+		const photo = new File([new Uint8Array([1, 2, 3])], 'shelf.png', { type: 'image/png' });
+		const task = api.scanPantryPhoto(photo);
+		await Promise.resolve();
+		assert.equal(api.scanBusy, true);
+
+		// Navigate to Meal planner before vision completes
+		api.page = 'planner';
+		releaseVision();
+		await task;
+
+		assert.equal(api.modal, '');
+		assert.equal(api.scanReviewReady, true);
+		assert.match(api.pantryInput, /1 can \(15 oz\) chickpeas \[Canned goods\]/);
+
+		api.openScanReview();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.scanReviewReady, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte savePantryEdit records restockQuantity and restockPantryItems keeps pantry active with View list and Undo actions', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'pantry';
+		api.kitchen = {
+			...workflowsMod.clearSampleData(dataMod.createInitialState()),
+			pantry: [{ id: 'pasta-1', name: 'pasta', quantity: 200, unit: 'g', category: 'Grains' }],
+			shopping: []
+		};
+
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('0');
+		await api.savePantryEdit(false);
+
+		assert.equal(api.kitchen.pantry[0].quantity, 0);
+		assert.equal(api.kitchen.pantry[0].restockQuantity, 200);
+
+		api.restockPantryItems(['pasta-1']);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.toastActionLabel, 'Undo');
+		assert.equal(api.toastSecondaryLabel, 'View list');
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0].quantity, 200);
+		assert.equal(api.kitchen.shopping[0].unit, 'g');
+		assert.equal(api.kitchen.shopping[0].category, 'Grains');
+
+		// Tapping View list navigates to shopping while keeping the restocked row
+		api.triggerToastSecondary();
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.toast, '');
+
+		// Purchasing and transferring back restores 200 g pasta in Grains
+		api.kitchen = workflowsMod.movePurchasesToPantry({
+			...api.kitchen,
+			shopping: api.kitchen.shopping.map((item) => ({ ...item, checked: true }))
+		});
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0].quantity, 200);
+		assert.equal(api.kitchen.pantry[0].unit, 'g');
+		assert.equal(api.kitchen.pantry[0].category, 'Grains');
 	} finally {
 		harness.dispose();
 	}

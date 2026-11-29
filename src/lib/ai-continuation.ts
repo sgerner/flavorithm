@@ -86,6 +86,21 @@ export function shouldOpenPantryOnScanError(args: {
 	return args.page === 'pantry' || args.fromContinuation;
 }
 
+export function shouldOpenPantryOnScanSuccess(args: {
+	modal: string;
+	page: string;
+	hasOverlay: boolean;
+	startedPage?: string;
+	startedInPantryModal?: boolean;
+}): boolean {
+	if (args.modal === 'pantry') return true;
+	if (args.modal || args.hasOverlay) return false;
+	if (args.startedInPantryModal) return false;
+	if (args.page === 'pantry') return true;
+	if (args.startedPage === 'discover' && args.page === 'discover') return true;
+	return false;
+}
+
 export type ButlerOwnerSnapshot<TMessage = unknown, TDraftRecipe = unknown> = {
 	messages: TMessage[];
 	recipeDrafts: TDraftRecipe[];

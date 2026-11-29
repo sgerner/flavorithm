@@ -106,6 +106,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 				id: 'neg',
 				name: 'garlic',
 				quantity: -12,
+				restockQuantity: 0,
 				unit: 'u'.repeat(60),
 				category: 'Produce'
 			},
@@ -113,6 +114,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 				id: 'huge',
 				name: 'flour',
 				quantity: 9_000_000,
+				restockQuantity: 9_000_000,
 				unit: 'g',
 				category: 'Pantry'
 			},
@@ -177,6 +179,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 				name: 'm'.repeat(240),
 				quantity: null,
 				unit: '',
+				category: `  ${'Dairy & eggs'.padEnd(130, 'x')}  `,
 				checked: 1,
 				sourceKey: 'k'.repeat(250)
 			},
@@ -223,8 +226,10 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.pantry[0].quantity, 0);
 	assert.equal(sanitized.pantry[0].unit, 'piece');
 	assert.equal(sanitized.pantry[1].quantity, 0);
+	assert.equal(sanitized.pantry[1].restockQuantity, undefined);
 	assert.equal(sanitized.pantry[1].unit.length, 40);
 	assert.equal(sanitized.pantry[2].quantity, 1_000_000);
+	assert.equal(sanitized.pantry[2].restockQuantity, 1_000_000);
 	assert.equal(sanitized.recipes.length, 250);
 	assert.equal(sanitized.recipes[0].title, 'Untitled recipe');
 	assert.equal(sanitized.recipes[0].image, '');
@@ -243,7 +248,10 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.shopping.length, 1_000);
 	assert.equal(sanitized.shopping[0].quantity, 0);
 	assert.equal(sanitized.shopping[0].unit, 'piece');
+	assert.equal(sanitized.shopping[0].category?.length, 100);
+	assert.ok(sanitized.shopping[0].category?.startsWith('Dairy & eggs'));
 	assert.equal(sanitized.shopping[1].quantity, 1_000_000);
+	assert.equal(sanitized.shopping[1].category, undefined);
 	assert.equal(sanitized.preferences.maxTime, 45);
 	assert.equal(sanitized.preferences.cuisines?.length, 8);
 	assert.equal(sanitized.preferences.reasoning?.effort, undefined);

@@ -1555,10 +1555,11 @@ textarea[aria-invalid='true'] {
 	z-index: 150;
 	display: flex;
 	align-items: center;
-	gap: 13px;
+	flex-wrap: wrap;
+	gap: 8px 12px;
 	background: var(--ink);
 	color: var(--paper);
-	padding: 16px 20px;
+	padding: 14px 18px;
 	box-shadow: 0 6px 35px #0003;
 	font-size: 14px;
 	width: max-content;
@@ -1568,15 +1569,31 @@ textarea[aria-invalid='true'] {
 	color: var(--paper);
 	font-size: 23px;
 }
-.toast button {
-	display: grid;
-	place-items: center;
-	margin-left: 10px;
+.toast-copy {
+	flex: 1 1 180px;
+	min-width: 0;
 }
-.toast .toast-undo {
+.toast-actions {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-left: auto;
+}
+.toast button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 44px;
+	min-height: 44px;
+	padding: 8px 10px;
+}
+.toast .toast-undo,
+.toast .toast-action {
 	font-weight: 600;
 	text-decoration: underline;
 	text-underline-offset: 3px;
+	white-space: nowrap;
 }
 .recipe-dialog {
 	max-width: 980px;

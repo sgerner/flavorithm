@@ -101,6 +101,7 @@
 		isSupportedScanPhotoType,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
+		shouldOpenPantryOnScanSuccess,
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
 	import {
@@ -113,6 +114,7 @@
 		addPantryItems,
 		backfillSampleData,
 		completeMeal,
+		convertCompatibleQuantity,
 		deleteMeal,
 		deleteRecipe,
 		deleteShoppingItem,
@@ -337,12 +339,35 @@
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
+	let toastSecondaryAction = $state<(() => void) | null>(null);
+	let toastSecondaryLabel = $state('');
 	let toastVersion = 0;
+	function clearToast() {
+		toast = '';
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		toastSecondaryAction = null;
+		toastSecondaryLabel = '';
+	}
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
+	let scanReviewReady = $state(false);
 	let scanController: AbortController | undefined;
 	let scanGeneration = 0;
+	function openScanReview() {
+		scanReviewReady = false;
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
+		butlerOpen = false;
+		modal = 'pantry';
+	}
+	function dismissScanReview() {
+		scanReviewReady = false;
+	}
 	function cancelScan(silent = false) {
 		if (!scanBusy && !stagedScanFile) return;
 		const wasBusy = scanBusy;
@@ -361,6 +386,11 @@
 			window.matchMedia('(max-width: 650px)').matches
 	);
 	let modal = $state('');
+	$effect(() => {
+		if (modal === 'pantry' && scanReviewReady) {
+			scanReviewReady = false;
+		}
+	});
 	const dialogNames: Record<string, string> = {
 		onboarding: 'Recipe preferences',
 		import: 'Import recipe',
@@ -931,6 +961,25 @@
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
 				currentExpires !== normalized.expires;
+			let restockQuantity: number | undefined;
+			if (normalized.quantity > 0) {
+				restockQuantity = normalized.quantity;
+			} else {
+				const priorPositive =
+					item.restockQuantity !== undefined &&
+					Number.isFinite(item.restockQuantity) &&
+					item.restockQuantity > 0
+						? item.restockQuantity
+						: Number.isFinite(item.quantity) && item.quantity > 0
+							? item.quantity
+							: undefined;
+				if (priorPositive !== undefined) {
+					const converted = convertCompatibleQuantity(priorPositive, item.unit, normalized.unit);
+					if (converted !== undefined && converted > 0) {
+						restockQuantity = Math.min(1_000_000, Math.round(converted * 100) / 100);
+					}
+				}
+			}
 			const updated: AppState['pantry'][number] = {
 				...(changed ? promoteSampleIngredient(item) : item),
 				id: item.id,
@@ -939,6 +988,11 @@
 				unit: normalized.unit,
 				category: normalized.category
 			};
+			if (restockQuantity !== undefined && restockQuantity > 0) {
+				updated.restockQuantity = restockQuantity;
+			} else {
+				delete updated.restockQuantity;
+			}
 			if (normalized.expires) updated.expires = normalized.expires;
 			else delete updated.expires;
 			return updated;
@@ -1058,28 +1112,36 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
-	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
+	function notify(
+		message: string,
+		undo?: () => void,
+		actionLabel = 'Undo',
+		secondary?: { label: string; action: () => void }
+	) {
 		toast = message;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
 			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
+					clearToast();
 					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
+				}
+			: null;
+		toastSecondaryLabel = secondary ? secondary.label : '';
+		toastSecondaryAction = secondary
+			? () => {
+					clearToast();
+					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) secondary.action();
 				}
 			: null;
 		const version = ++toastVersion;
 		setTimeout(
 			() => {
 				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
+					clearToast();
 				}
 			},
-			undo ? 10000 : 4200
+			undo || secondary ? 10000 : 4200
 		);
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
@@ -1725,6 +1787,7 @@
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		pantryInput = '';
 		stagedScanFile = null;
+		scanReviewReady = false;
 		modal = '';
 		const acceptedCount = additions.length;
 		const suffix =
@@ -1907,6 +1970,7 @@
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
 		stagedScanFile = null;
+		scanReviewReady = false;
 		if (imageInput) imageInput.value = '';
 	}
 	function clearAIConnectionState() {
@@ -2793,6 +2857,7 @@
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
+		const startedPage = page;
 		stagedScanFile = file;
 		if (!(await needAI())) {
 			if (
@@ -2809,6 +2874,7 @@
 		const currentController = new AbortController();
 		scanController = currentController;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+		scanReviewReady = false;
 		scanBusy = true;
 		try {
 			const image = await prepareAIPhoto(file, { signal: currentController.signal });
@@ -2843,8 +2909,22 @@
 				.join('\n');
 			pantryInput = [pantryInput.trim(), recognized].filter(Boolean).join('\n').slice(0, 20000);
 			if (stagedScanFile === file) stagedScanFile = null;
-			modal = 'pantry';
-			notify('Review what we spotted before adding it.');
+			if (
+				shouldOpenPantryOnScanSuccess({
+					modal,
+					page,
+					hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
+					startedPage,
+					startedInPantryModal
+				})
+			) {
+				scanReviewReady = false;
+				modal = 'pantry';
+				notify('Review what we spotted before adding it.');
+			} else {
+				scanReviewReady = true;
+				notify('Ingredients spotted. Review them when you’re ready.');
+			}
 		} catch (e) {
 			if (generation === scanGeneration) {
 				if (
@@ -3606,19 +3686,30 @@
 			: result.addedCount
 				? `${result.addedCount} depleted item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
 				: 'Depleted items are already on your shopping list.';
-		notify(message, () => {
-			if (
-				JSON.stringify(kitchen.pantry) === appliedPantry &&
-				JSON.stringify(kitchen.shopping) === appliedShopping
-			) {
-				kitchen.pantry = previousPantry;
-				kitchen.shopping = previousShopping;
-				if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-					clearEditingShoppingState();
-			} else {
-				notify('Your kitchen changed again. Review the current items before editing.');
+		notify(
+			message,
+			() => {
+				if (
+					JSON.stringify(kitchen.pantry) === appliedPantry &&
+					JSON.stringify(kitchen.shopping) === appliedShopping
+				) {
+					kitchen.pantry = previousPantry;
+					kitchen.shopping = previousShopping;
+					if (
+						editingShoppingId &&
+						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
+					)
+						clearEditingShoppingState();
+				} else {
+					notify('Your kitchen changed again. Review the current items before editing.');
+				}
+			},
+			'Undo',
+			{
+				label: 'View list',
+				action: () => navigate('shopping')
 			}
-		});
+		);
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
 		commitInlineEdits();
@@ -4585,6 +4676,22 @@
 						}}><X size={13} /></button
 					>
 				</div>{/if}
+			{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
+					<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+				</div>{:else if scanReviewReady && modal !== 'pantry'}<div
+					class="scan-status"
+					role="status"
+					aria-live="polite"
+					in:revealMotion
+				>
+					<span><Sparkles size={17} />Scanned ingredients are ready to review.</span>
+					<div class="scan-status-actions">
+						<button class="secondary" type="button" onclick={openScanReview}
+							>Review ingredients</button
+						><button class="text-button" type="button" onclick={dismissScanReview}>Dismiss</button>
+					</div>
+				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
 				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
 					<div>
@@ -4656,11 +4763,7 @@
 								alt="A colorful bowl of fresh vegetables and greens"
 							/><span class="visual-spark">✳</span>
 						</div>
-					</section>
-					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-						</div>{/if}{/if}
+					</section>{/if}
 				<section class="recipe-section">
 					<div class="section-heading">
 						<div>
@@ -4909,10 +5012,6 @@
 						>
 					</div>
 				</div>
-				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
-						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-						<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
-					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
 						<label class="search-box pantry-search">
@@ -5506,16 +5605,19 @@
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
 {#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
-		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
-				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
-		>
+		<span aria-hidden="true">✳</span>
+		<div class="toast-copy">{toast}</div>
+		<div class="toast-actions">
+			{#if toastSecondaryAction}<button
+					class="toast-action"
+					type="button"
+					onclick={toastSecondaryAction}>{toastSecondaryLabel}</button
+				>{/if}{#if toastUndo}<button class="toast-undo" type="button" onclick={toastUndo}
+					>{toastActionLabel}</button
+				>{/if}<button type="button" onclick={clearToast} aria-label="Dismiss notification"
+				><X size={16} /></button
+			>
+		</div>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
@@ -6580,10 +6682,18 @@
 		min-width: 0;
 		font-weight: 500;
 	}
+	.scan-status-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
 	.scan-status button {
 		min-width: 46px;
 		min-height: 46px;
 		padding: 10px 16px;
+	}
+	.scan-status .secondary {
 		background: var(--surface);
 	}
 	.scan-status :global(.scan-spin) {
