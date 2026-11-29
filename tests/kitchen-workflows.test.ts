@@ -1979,3 +1979,70 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('singular and plural count-scoped containers and herbs reconcile across shopping, pantry transfers, and meal deductions', () => {
+	assert.equal(convertCompatibleQuantity(2, 'jars', 'jar'), 2);
+	assert.equal(convertCompatibleQuantity(3, 'pkgs', 'package'), 3);
+	assert.equal(convertCompatibleQuantity(4, 'sprigs', 'sprig'), 4);
+	assert.equal(convertCompatibleQuantity(2, 'tins', 'can'), 2);
+	assert.equal(convertCompatibleQuantity(1, 'jar', 'each'), undefined);
+	assert.equal(convertCompatibleQuantity(1, 'package', 'oz'), undefined);
+	assert.equal(convertCompatibleQuantity(1, 'stick', 'oz'), undefined);
+
+	const bakedZiti = recipe({
+		id: 'baked-ziti',
+		servings: 4,
+		ingredients: [
+			{ name: 'marinara', quantity: 2, unit: 'jar' },
+			{ name: 'fresh rosemary', quantity: 3, unit: 'sprig' },
+			{ name: 'lasagna noodles', quantity: 1, unit: 'box' },
+			{ name: 'baby spinach', quantity: 2, unit: 'bag' }
+		]
+	});
+
+	const stocked = transferPurchasedItemsToPantry(
+		[
+			pantry('marinara', 1, 'jars'),
+			pantry('rosemary', 5, 'sprigs'),
+			pantry('lasagna noodles', 1, 'boxes')
+		],
+		[
+			shopping('buy-marinara', 'marinara', 1, 'jar', true),
+			shopping('buy-spinach', 'baby spinach', 2, 'bags', true)
+		],
+		() => 'spinach-lot'
+	);
+
+	assert.equal(stocked.find((item) => item.name === 'marinara')?.quantity, 2);
+	assert.equal(stocked.find((item) => item.name === 'marinara')?.unit, 'jars');
+
+	const now = new Date('2026-11-24T12:00:00Z');
+	const meals = [
+		{ id: 'dinner-ziti', date: '2026-11-24', slot: 'Dinner', recipeId: 'baked-ziti', servings: 4 }
+	];
+	assert.deepEqual(buildShoppingList([bakedZiti], stocked, meals, now), []);
+
+	const retired = retireCheckedShoppingItems(
+		[shopping('wk-jar', 'marinara', 2, 'jars', true, 'week:2026-11-23')],
+		[{ name: 'marinara', quantity: 1, unit: 'jar' }],
+		now
+	);
+	assert.equal(retired.length, 1);
+	assert.equal(retired[0].quantity, 1);
+
+	const afterMeal = completeMeal(
+		state({
+			pantry: stocked,
+			recipes: [bakedZiti],
+			meals
+		}),
+		'dinner-ziti',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-24T19:00:00Z')
+	);
+
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'marinara')?.quantity, 0);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'rosemary')?.quantity, 2);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'lasagna noodles')?.quantity, 0);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'baby spinach')?.quantity, 0);
+});

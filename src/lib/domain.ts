@@ -18,8 +18,8 @@ function addUnits(
 	for (const alias of aliases) unitAliases[alias] = info;
 }
 
-addUnits('mass', 'metric', 1, 'g', ['g', 'gram', 'grams']);
-addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilogram', 'kilograms']);
+addUnits('mass', 'metric', 1, 'g', ['g', 'gr', 'gram', 'grams']);
+addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilo', 'kilos', 'kilogram', 'kilograms']);
 addUnits('mass', 'metric', 0.001, 'mg', ['mg', 'milligram', 'milligrams']);
 addUnits('mass', 'customary', 28.349523125, 'oz', ['oz', 'ounce', 'ounces']);
 addUnits('mass', 'customary', 453.59237, 'lb', ['lb', 'lbs', 'pound', 'pounds']);
@@ -31,8 +31,14 @@ addUnits('volume', 'metric', 1, 'ml', [
 	'millilitres'
 ]);
 addUnits('volume', 'metric', 1000, 'l', ['l', 'liter', 'liters', 'litre', 'litres']);
-addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'teaspoon', 'teaspoons']);
-addUnits('volume', 'customary', 14.78676478, 'tbsp', ['tbsp', 'tablespoon', 'tablespoons']);
+addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'tsps', 'teaspoon', 'teaspoons']);
+addUnits('volume', 'customary', 14.78676478, 'tbsp', [
+	'tbsp',
+	'tbs',
+	'tbsps',
+	'tablespoon',
+	'tablespoons'
+]);
 addUnits('volume', 'customary', 236.5882365, 'cup', ['cup', 'cups']);
 addUnits('volume', 'customary', 29.5735295625, 'fl oz', [
 	'fl oz',
@@ -59,6 +65,9 @@ addUnits('count', 'count', 1, 'each', [
 	'large'
 ]);
 addUnits('count:bunch', 'count', 1, 'bunch', ['bunch', 'bunches']);
+addUnits('count:sprig', 'count', 1, 'sprig', ['sprig', 'sprigs']);
+addUnits('count:stalk', 'count', 1, 'stalk', ['stalk', 'stalks']);
+addUnits('count:leaf', 'count', 1, 'leaf', ['leaf', 'leaves']);
 addUnits('count:clove', 'count', 1, 'clove', ['clove', 'cloves']);
 addUnits('count:head', 'count', 1, 'head', [
 	'head',
@@ -68,7 +77,29 @@ addUnits('count:head', 'count', 1, 'head', [
 	'large head'
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
-addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
+addUnits('count:fillet', 'count', 1, 'fillet', ['fillet', 'fillets']);
+addUnits('count:sheet', 'count', 1, 'sheet', ['sheet', 'sheets']);
+addUnits('count:handful', 'count', 1, 'handful', ['handful', 'handfuls']);
+addUnits('count:can', 'count', 1, 'can', ['can', 'cans', 'tin', 'tins']);
+addUnits('count:jar', 'count', 1, 'jar', ['jar', 'jars']);
+addUnits('count:bottle', 'count', 1, 'bottle', ['bottle', 'bottles']);
+addUnits('count:package', 'count', 1, 'package', [
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets',
+	'pack',
+	'packs'
+]);
+addUnits('count:pouch', 'count', 1, 'pouch', ['pouch', 'pouches']);
+addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
+addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
+addUnits('count:carton', 'count', 1, 'carton', ['carton', 'cartons']);
+addUnits('count:tub', 'count', 1, 'tub', ['tub', 'tubs']);
+addUnits('count:container', 'count', 1, 'container', ['container', 'containers']);
+addUnits('count:stick', 'count', 1, 'stick', ['stick', 'sticks']);
 addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
 addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
 
@@ -114,11 +145,17 @@ const ingredientAliases: Record<string, string> = {
 	potatoes: 'potato',
 	'boneless chicken thighs': 'chicken thigh',
 	'chicken thighs': 'chicken thigh',
+	'fresh basil': 'basil',
+	'fresh chives': 'chives',
+	'fresh cilantro': 'cilantro',
+	'fresh dill': 'dill',
+	'fresh mint': 'mint',
+	'fresh oregano': 'oregano',
 	'fresh parsley': 'parsley',
 	'fresh rosemary': 'rosemary',
+	'fresh sage': 'sage',
+	'fresh tarragon': 'tarragon',
 	'fresh thyme': 'thyme',
-	'fresh mint': 'mint',
-	'fresh dill': 'dill',
 	'extra virgin olive oil': 'olive oil',
 	'extra-virgin olive oil': 'olive oil',
 	'plain greek yogurt': 'greek yogurt',
@@ -158,6 +195,11 @@ function cleanText(value: string): string {
 export function normalizeName(name: string): string {
 	const cleaned = cleanText(name);
 	return ingredientAliases[cleaned] ?? singulars[cleaned] ?? cleaned;
+}
+
+export function lookupUnitInfo(unit: string): UnitInfo | undefined {
+	const cleaned = cleanText(unit);
+	return cleaned ? unitAliases[cleaned] : undefined;
 }
 
 export function unitInfo(unit: string): UnitInfo {

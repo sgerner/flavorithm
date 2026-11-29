@@ -2406,3 +2406,66 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('capture and import extract PropertyValue/ItemList ingredients, QuantitativeValue yields, and bound deep nesting', async () => {
+	const multiPartYieldHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Seeded Rye Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'rye flour', value: 400, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 320, unitCode: 'MLT' }
+		],
+		recipeInstructions: ['Mix and ferment.', 'Bake at 220°C.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '190 kcal',
+			proteinContent: '6 g'
+		}
+	})}</script>`;
+
+	let observedPrompt = '';
+	const captureLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/rye-loaf'
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 10 }) } }]
+			});
+		},
+		async () => new Response(multiPartYieldHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(observedPrompt, /400 g rye flour/);
+	assert.match(observedPrompt, /320 ml warm water/);
+	assert.equal(captureLoaf.recipe.nutrition.calories, 190);
+	assert.equal(captureLoaf.recipe.nutrition.protein, 6);
+
+	const deeplyNestedIngredients = '['.repeat(500) + '"1 cup rice"' + ']'.repeat(500);
+	const nestedIngredientsHtml = `<script type="application/ld+json">{"@type":"Recipe","name":"Nested","recipeYield":"2 servings","recipeIngredient":${deeplyNestedIngredients},"recipeInstructions":["Cook."]}</script><main><h1>Fallback Bowl</h1><p>Simmer 1 cup rice.</p></main>`;
+	let fallbackPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/deep-ingredients'
+		},
+		async (_input, init) => {
+			fallbackPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(nestedIngredientsHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.match(fallbackPrompt, /Fallback Bowl/);
+});

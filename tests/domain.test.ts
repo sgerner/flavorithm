@@ -678,3 +678,65 @@ test('quick-add, dictated, and scanned lines match in rankRecipes, buildShopping
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'olive oil')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'parsley')?.quantity, 1);
 });
+
+test('count-scoped container and herb aliases match singular and plural forms without inventing package weights or stripping quick-add commas', () => {
+	const pairs: Array<[string, string, string]> = [
+		['jar', 'jars', 'count:jar'],
+		['bottle', 'bottles', 'count:bottle'],
+		['package', 'packages', 'count:package'],
+		['pkg', 'pkgs', 'count:package'],
+		['packet', 'packets', 'count:package'],
+		['pack', 'packs', 'count:package'],
+		['pouch', 'pouches', 'count:pouch'],
+		['bag', 'bags', 'count:bag'],
+		['box', 'boxes', 'count:box'],
+		['carton', 'cartons', 'count:carton'],
+		['tub', 'tubs', 'count:tub'],
+		['container', 'containers', 'count:container'],
+		['stick', 'sticks', 'count:stick'],
+		['can', 'tins', 'count:can'],
+		['sprig', 'sprigs', 'count:sprig'],
+		['stalk', 'stalks', 'count:stalk'],
+		['leaf', 'leaves', 'count:leaf'],
+		['fillet', 'fillets', 'count:fillet'],
+		['sheet', 'sheets', 'count:sheet'],
+		['handful', 'handfuls', 'count:handful']
+	];
+
+	for (const [singular, plural, expectedDimension] of pairs) {
+		const left = unitInfo(singular);
+		const right = unitInfo(plural);
+		assert.equal(left.dimension, expectedDimension, `dimension mismatch for ${singular}`);
+		assert.deepEqual(right, left, `singular/plural mismatch for ${singular} vs ${plural}`);
+	}
+
+	const marinaraDinner = recipe({
+		servings: 4,
+		ingredients: [
+			{ name: 'marinara', quantity: 2, unit: 'jar' },
+			{ name: 'fresh thyme', quantity: 4, unit: 'sprig' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package' }
+		]
+	});
+
+	// Plural jar/sprig pantry lots cover singular recipe counts, while unweighted package never invents gram/oz weights.
+	const shopping = buildShoppingList(
+		[marinaraDinner],
+		[pantry('marinara', 2, 'jars'), pantry('thyme', 4, 'sprigs'), pantry('firm tofu', 400, 'g')],
+		[{ id: 'm1', date: '2026-11-20', slot: 'Dinner', recipeId: marinaraDinner.id, servings: 4 }],
+		new Date('2026-11-20T12:00:00Z')
+	);
+	assert.deepEqual(
+		shopping.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'firm tofu', quantity: 1, unit: 'package' }]
+	);
+
+	// Pantry quick-add keeps comma splitting and [Category] tags separate from recipe prep-note stripping.
+	assert.deepEqual(
+		parseIngredientLines('2 jars marinara [Pantry, sauces], 4 sprigs fresh basil [Produce]'),
+		[
+			{ name: 'marinara', quantity: 2, unit: 'jar', category: 'Pantry, sauces' },
+			{ name: 'fresh basil', quantity: 4, unit: 'sprig', category: 'Produce' }
+		]
+	);
+});
