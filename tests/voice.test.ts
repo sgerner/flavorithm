@@ -682,6 +682,7 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 	const states: string[] = [];
 	const transcripts: string[] = [];
 	const errors: string[] = [];
+	const statuses: (number | undefined)[] = [];
 	const retainedFlags: boolean[] = [];
 	let resolveIdle: (() => void) | undefined;
 	const waitForIdle = () =>
@@ -697,7 +698,10 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 			}
 		},
 		text: (value) => transcripts.push(value),
-		error: (value) => errors.push(value),
+		error: (value, status) => {
+			errors.push(value);
+			statuses.push(status);
+		},
 		retained: (value) => retainedFlags.push(value)
 	});
 
@@ -712,6 +716,7 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 	assert.equal(retainedFlags.at(-1), true);
 	assert.equal(states.at(-1), 'idle');
 	assert.match(errors.at(-1)!, /rejected its API key/);
+	assert.equal(statuses.at(-1), 401);
 
 	// Manual retries across 429, 502 HTML gateway, 503 empty body, 200 malformed JSON, 200 empty body, and network failure
 	for (const failure of [
@@ -1427,8 +1432,12 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 		set importSession(v: any) { importSession = v; },
 		get voiceProvider() { return voiceProvider; },
 		set voiceProvider(v: any) { voiceProvider = v; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(v: string) { voiceApiKey = v; },
 		get localVoiceAvailable() { return localVoiceAvailable; },
 		set localVoiceAvailable(v: boolean) { localVoiceAvailable = v; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
 		get voiceState() { return voiceState; },
 		get voiceStarting() { return voiceStarting; },
 		get voiceBusy() { return voiceBusy; },
@@ -1443,16 +1452,22 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 		set email(v: string) { email = v; },
 		set password(v: string) { password = v; },
 		startDictation,
+		retryVoiceTranscription,
 		dictate,
 		dictateRecipe,
 		dictateShopping,
 		stopActiveDictation,
+		clearImportVoiceAudio,
+		openImport,
+		importRecipe,
 		addShoppingQuickItem,
 		addIngredients,
 		openVoiceSettings,
 		openVoiceSignIn,
 		openSettings,
 		authenticate,
+		logout,
+		refreshAuth,
 		closeDialog,
 		navigate,
 		cancelVoiceReplace,
@@ -2168,7 +2183,13 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 				assert.equal(api.voiceRetained, false);
 				assert.equal(api.voiceTarget, 'shopping');
 				assert.match(api.voiceError, /Could not process the recorded audio/);
-				api.clearVoiceSession();
+
+				// Opening Basil overlay clears stale non-retained voiceError
+				api.butlerOpen = true;
+				await svelteClient.tick();
+				assert.equal(api.voiceError, '');
+				assert.equal(api.voiceTarget, '');
+				api.butlerOpen = false;
 			} finally {
 				dispose();
 			}
@@ -2182,6 +2203,311 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 			if (previousAudioCtx)
 				Object.defineProperty(globalThis, 'OfflineAudioContext', previousAudioCtx);
 			else Reflect.deleteProperty(globalThis, 'OfflineAudioContext');
+		}
+	}
+
+	// 5. #72 + #117 + #214 coordination: initial upload cancel stays clean, Basil draft-review handoff stays intact, RecipeImport clearVoice discards retained import audio, and 401 passive expiry preserves same-owner recovery while isolating other accounts
+	{
+		let recorderRef: any;
+		let uploadHandler: (signal?: AbortSignal) => Promise<Response> = async () =>
+			Response.json({ text: 'ok' });
+		let serverUser: any = {
+			id: 'u-owner',
+			householdId: 'h-owner',
+			name: 'Owner Chef',
+			email: 'owner@example.test'
+		};
+		const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+		const previousRecorder = Object.getOwnPropertyDescriptor(globalThis, 'MediaRecorder');
+		const previousAudioCtx = Object.getOwnPropertyDescriptor(globalThis, 'OfflineAudioContext');
+		const previousFetch = globalThis.fetch;
+
+		Object.defineProperty(globalThis, 'navigator', {
+			configurable: true,
+			value: {
+				onLine: true,
+				language: 'en-US',
+				mediaDevices: {
+					async getUserMedia() {
+						return { getTracks: () => [{ stop() {} }] };
+					}
+				}
+			}
+		});
+		Object.defineProperty(globalThis, 'MediaRecorder', {
+			configurable: true,
+			value: class {
+				state = 'inactive';
+				mimeType = 'audio/webm;codecs=opus';
+				ondataavailable?: (e: { data: Blob }) => void;
+				onstop?: () => void;
+				constructor() {
+					recorderRef = this;
+				}
+				static isTypeSupported() {
+					return true;
+				}
+				start() {
+					this.state = 'recording';
+				}
+				stop() {
+					this.state = 'inactive';
+					queueMicrotask(() => {
+						this.ondataavailable?.({ data: new Blob(['wav-source']) });
+						this.onstop?.();
+					});
+				}
+			}
+		});
+		Object.defineProperty(globalThis, 'OfflineAudioContext', {
+			configurable: true,
+			value: class {
+				destination = {};
+				async decodeAudioData() {
+					return { duration: 0.1 };
+				}
+				createBufferSource() {
+					return { buffer: null, connect() {}, start() {} };
+				}
+				async startRendering() {
+					return { getChannelData: () => new Float32Array(1600).fill(0.2) };
+				}
+			}
+		});
+		globalThis.fetch = (async (input: any, init?: RequestInit) => {
+			if (String(input).endsWith('/api/voice')) {
+				return uploadHandler(init?.signal ?? undefined);
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch;
+
+		try {
+			const { api, dispose } = mountVoicePage({
+				fetchImpl: async (input: any, init?: RequestInit) => {
+					const url = String(input);
+					if (url.endsWith('/api/voice') && (!init?.method || init.method === 'GET')) {
+						return Response.json({ localAvailable: true });
+					}
+					if (url.endsWith('/api/auth') && init?.method === 'POST') {
+						const body = JSON.parse(String(init.body ?? '{}'));
+						if (body.action === 'logout') {
+							serverUser = null;
+							return Response.json({ ok: true });
+						}
+						return Response.json({ user: serverUser });
+					}
+					if (url.endsWith('/api/auth')) {
+						return Response.json({
+							user: serverUser,
+							authMode: 'local',
+							loginUrl: null,
+							logoutUrl: null,
+							capabilities: { emailDelivery: false, recipeSearch: false }
+						});
+					}
+					if (url.endsWith('/api/state')) {
+						return Response.json({ state: api?.kitchen ?? null });
+					}
+					return Response.json({
+						ok: true,
+						providers: [],
+						accounts: [],
+						configured: false,
+						mode: 'unavailable'
+					});
+				}
+			});
+			try {
+				await svelteClient.tick();
+				api.user = { ...serverUser };
+				await svelteClient.tick();
+				await Promise.resolve();
+				await Promise.resolve();
+				api.voiceProvider = 'local';
+				api.localVoiceAvailable = true;
+
+				// 5a. Closing pantry during an initial in-flight upload cancels cleanly (voiceRetained remains false)
+				let initialAborted = false;
+				uploadHandler = (signal) =>
+					new Promise<Response>((_resolve, reject) => {
+						signal?.addEventListener('abort', () => {
+							initialAborted = true;
+							reject(new DOMException('Aborted', 'AbortError'));
+						});
+					});
+				await api.startDictation('pantry');
+				await svelteClient.tick();
+				recorderRef.stop();
+				await new Promise((r) => setTimeout(r, 20));
+				await svelteClient.tick();
+				assert.equal(api.voiceState, 'transcribing');
+				assert.equal(api.voiceRetained, false);
+				api.closeDialog();
+				await svelteClient.tick();
+				assert.equal(initialAborted, true);
+				assert.equal(api.modal, '');
+				assert.equal(api.voiceState, 'idle');
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.voiceError, '');
+
+				// 5b. #117 Basil dictateRecipe() handoff leaves reviewingDraft intact across settings redirect
+				api.importSession = {
+					...importSessionMod.emptyImportSession(),
+					text: 'Original notes',
+					draft: {
+						id: 'draft-1',
+						title: 'Lemon Pasta',
+						cuisine: 'Italian',
+						time: 20,
+						servings: 2,
+						difficulty: 'Easy',
+						description: 'Bright pasta',
+						image: '',
+						tags: [],
+						ingredients: [{ name: 'pasta', quantity: 200, unit: 'g' }],
+						steps: ['Boil pasta'],
+						nutrition: { calories: 400, protein: 12, carbs: 70, fat: 8 }
+					},
+					reviewingDraft: true
+				};
+				api.modal = '';
+				api.voiceProvider = 'groq';
+				api.voiceApiKey = '';
+				api.dictateRecipe();
+				await svelteClient.tick();
+				await Promise.resolve();
+				assert.equal(api.modal, 'settings');
+				assert.equal(api.importSession.reviewingDraft, true);
+				api.closeDialog();
+				await svelteClient.tick();
+				assert.equal(api.modal, 'import');
+				assert.equal(api.importSession.reviewingDraft, true);
+
+				// 5c. Retained 'import' recording is discarded by clearImportVoiceAudio and openImport(text)
+				api.voiceProvider = 'local';
+				uploadHandler = async () =>
+					new Response(JSON.stringify({ error: 'Temporary failure' }), { status: 503 });
+				await api.startDictation('import');
+				await svelteClient.tick();
+				assert.equal(api.importSession.reviewingDraft, false);
+				recorderRef.stop();
+				await new Promise((r) => setTimeout(r, 20));
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.voiceTarget, 'import');
+				api.clearImportVoiceAudio(true);
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.voiceTarget, '');
+
+				await api.startDictation('import');
+				await svelteClient.tick();
+				recorderRef.stop();
+				await new Promise((r) => setTimeout(r, 20));
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, true);
+				api.openImport('Fresh pasted recipe');
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.importSession.text, 'Fresh pasted recipe');
+
+				// 5d. 401 upload expiry -> passive refreshAuth() keeps retained WAV, voiceApiKey & drafts; same-owner re-auth returns directly to pantry and retries
+				api.modal = 'pantry';
+				api.pantryInput = '1 jar tahini';
+				api.voiceProvider = 'groq';
+				api.voiceApiKey = 'gsk_kept_across_401';
+				serverUser = null;
+				uploadHandler = async () =>
+					new Response(JSON.stringify({ error: 'Authentication required.' }), { status: 401 });
+				await api.startDictation('pantry');
+				await svelteClient.tick();
+				recorderRef.stop();
+				await new Promise((r) => setTimeout(r, 30));
+				await svelteClient.tick();
+				await Promise.resolve();
+				assert.equal(api.user, null);
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.hasRetainedAudio, true);
+				assert.equal(api.pantryInput, '1 jar tahini');
+				assert.equal(api.voiceApiKey, 'gsk_kept_across_401');
+
+				// Clicking Retry while signed out opens auth and returns directly to pantry (not Settings) since voiceApiKey is present
+				await api.retryVoiceTranscription();
+				await svelteClient.tick();
+				assert.equal(api.modal, 'auth');
+				serverUser = {
+					id: 'u-owner',
+					householdId: 'h-owner',
+					name: 'Owner Chef',
+					email: 'owner@example.test'
+				};
+				api.authMode = 'login';
+				api.email = 'owner@example.test';
+				api.password = 'super-secret-passphrase';
+				await api.authenticate({ preventDefault() {} });
+				await svelteClient.tick();
+				await Promise.resolve();
+				assert.equal(api.modal, 'pantry');
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.hasRetainedAudio, true);
+				assert.equal(api.pantryInput, '1 jar tahini');
+				assert.equal(api.voiceApiKey, 'gsk_kept_across_401');
+
+				// 1-click Retry succeeds and appends to preserved pantryInput
+				uploadHandler = async () => Response.json({ text: '2 lemons' });
+				await api.retryVoiceTranscription();
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.pantryInput, '1 jar tahini, 2 lemons');
+
+				// 5e. 401 passive expiry followed by DIFFERENT user sign-in wipes retained WAV, voiceApiKey, and drafts
+				serverUser = null;
+				uploadHandler = async () =>
+					new Response(JSON.stringify({ error: 'Authentication required.' }), { status: 401 });
+				await api.startDictation('pantry');
+				await svelteClient.tick();
+				recorderRef.stop();
+				await new Promise((r) => setTimeout(r, 30));
+				await svelteClient.tick();
+				await Promise.resolve();
+				assert.equal(api.user, null);
+				assert.equal(api.voiceRetained, true);
+
+				api.openVoiceSignIn();
+				await svelteClient.tick();
+				serverUser = {
+					id: 'u-other',
+					householdId: 'h-other',
+					name: 'Other Chef',
+					email: 'other@example.test'
+				};
+				api.authMode = 'login';
+				api.email = 'other@example.test';
+				api.password = 'other-secret-passphrase';
+				await api.authenticate({ preventDefault() {} });
+				await svelteClient.tick();
+				await Promise.resolve();
+				assert.equal(api.user?.id, 'u-other');
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.voiceApiKey, '');
+				assert.equal(api.pantryInput, '');
+			} finally {
+				dispose();
+			}
+		} finally {
+			if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+			else Reflect.deleteProperty(globalThis, 'navigator');
+			if (previousRecorder) Object.defineProperty(globalThis, 'MediaRecorder', previousRecorder);
+			else Reflect.deleteProperty(globalThis, 'MediaRecorder');
+			if (previousAudioCtx)
+				Object.defineProperty(globalThis, 'OfflineAudioContext', previousAudioCtx);
+			else Reflect.deleteProperty(globalThis, 'OfflineAudioContext');
+			globalThis.fetch = previousFetch;
 		}
 	}
 });

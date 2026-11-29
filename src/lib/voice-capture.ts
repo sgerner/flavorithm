@@ -9,9 +9,11 @@ const QUICK_SHOPPING_ITEM_PATTERN =
 	/^(\d+(?:\.\d+)?)(?:\s*(g|grams?|kg|kilograms?|mg|oz|ounces?|lbs?|pounds?|ml|milliliters?|millilitres?|l|liters?|litres?|cups?|tbsp|tablespoons?|tsp|teaspoons?|pt|pints?|qt|quarts?|gal|gallons?|pieces?|whole|each|cans?|cloves?|bunch(?:es)?|heads?|slices?|loaf|loaves|bottles?|packs?|packages?|bags?|boxes?|jars?)\s+(?:of\s+)?|\s+)(.+)$/i;
 
 class VoiceUserError extends Error {
-	constructor(message: string) {
+	readonly status?: number;
+	constructor(message: string, status?: number) {
 		super(message);
 		this.name = 'VoiceUserError';
+		this.status = status;
 	}
 }
 
@@ -449,13 +451,13 @@ export class VoiceCapture {
 	private callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	};
 	constructor(callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	}) {
 		this.callbacks = callbacks;
@@ -743,7 +745,10 @@ export class VoiceCapture {
 					typeof (parsed as { error?: unknown }).error === 'string'
 						? (parsed as { error: string }).error.trim()
 						: '';
-				throw new VoiceUserError(serverMessage || statusFallbackMessage(response.status));
+				throw new VoiceUserError(
+					serverMessage || statusFallbackMessage(response.status),
+					response.status
+				);
 			}
 			if (!validJson || parsed === null || typeof parsed !== 'object') {
 				throw new VoiceUserError(
@@ -771,7 +776,8 @@ export class VoiceCapture {
 				this.callbacks.error(
 					error instanceof VoiceUserError
 						? error.message
-						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.'
+						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.',
+					error instanceof VoiceUserError ? error.status : undefined
 				);
 			}
 		} finally {

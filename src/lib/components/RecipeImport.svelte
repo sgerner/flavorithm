@@ -40,6 +40,7 @@
 		capture,
 		save,
 		dictate,
+		clearVoice,
 		voiceBusy = false,
 		voiceBlocking = voiceBusy,
 		stopVoice
@@ -53,6 +54,7 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		clearVoice?: () => void;
 		voiceBusy?: boolean;
 		voiceBlocking?: boolean;
 		stopVoice?: () => void;
@@ -246,6 +248,29 @@
 		}
 		stopVoice?.();
 		photoInput?.click();
+	}
+	function clearSource() {
+		stopVoice?.();
+		clearVoice?.();
+		clearImportSourceInPlace(session);
+		error = '';
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function discardDraft() {
+		stopVoice?.();
+		clearVoice?.();
+		session = emptyImportSession();
+		error = '';
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = false;
+		retryAvailable = false;
 	}
 
 	async function attachPhoto(file?: File) {
@@ -531,17 +556,7 @@
 						type="button"
 						class="text-button"
 						disabled={busy || reading || voiceBlocking}
-						onclick={() => {
-							stopVoice?.();
-							clearImportSourceInPlace(session);
-							error = '';
-							captureSubmitted = false;
-							draftSubmitted = false;
-							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
-							retryAvailable = false;
-							if (photoInput) photoInput.value = '';
-						}}>Clear</button
+						onclick={clearSource}>Clear</button
 					>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
@@ -847,19 +862,7 @@
 					</FormField>{/each}
 			</div>
 		</details>
-		<button
-			class="text-button"
-			type="button"
-			onclick={() => {
-				session = emptyImportSession();
-				error = '';
-				captureSubmitted = false;
-				draftSubmitted = false;
-				moreDetailsOpen = false;
-				nutritionOpen = false;
-				retryAvailable = false;
-			}}>Discard draft</button
-		>
+		<button class="text-button" type="button" onclick={discardDraft}>Discard draft</button>
 		{#if draft.source}<p class="field-help">
 				<a href={draft.source} target="_blank" rel="noreferrer">Original source</a>
 			</p>{:else}<p class="field-help">
