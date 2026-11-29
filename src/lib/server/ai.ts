@@ -2065,18 +2065,24 @@ function skippedCaptureNutritionNote(
 	if (!sourceRecipe || mergeNutrition) return undefined;
 	if (options?.userText || options?.hasImage) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
-	if (sourceRecipe.servingSize) {
-		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
-		if (!basis.supported) {
-			return normalizeCaptureAssumption(
-				`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
-			);
-		}
-		if (basis.requiredServings !== undefined && basis.requiredServings !== servings) {
-			return normalizeCaptureAssumption(
-				`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings, and estimated values per serving.`
-			);
-		}
+	const reason = skippedNutritionReason(sourceRecipe, servings);
+	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+		);
+	}
+	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings, and estimated values per serving.`
+		);
+	}
+	if (reason === 'inferred_yield') {
+		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
+		return trimmedYield
+			? normalizeCaptureAssumption(
+					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count, and estimated values per serving.`
+				)
+			: 'Skipped page nutrition because servings were not listed on the page, and estimated values per serving.';
 	}
 	return 'Skipped page nutrition because values were not per single serving, and estimated values per serving.';
 }
@@ -2668,18 +2674,24 @@ function skippedScrapedNutritionNote(
 ): string | undefined {
 	if (mergeNutrition) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
-	if (sourceRecipe.servingSize) {
-		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
-		if (!basis.supported) {
-			return normalizeCaptureAssumption(
-				`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
-			);
-		}
-		if (basis.requiredServings !== undefined && basis.requiredServings !== servings) {
-			return normalizeCaptureAssumption(
-				`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings; defaulted to 0 for review.`
-			);
-		}
+	const reason = skippedNutritionReason(sourceRecipe, servings);
+	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
+		);
+	}
+	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings; defaulted to 0 for review.`
+		);
+	}
+	if (reason === 'inferred_yield') {
+		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
+		return trimmedYield
+			? normalizeCaptureAssumption(
+					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
+				)
+			: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.';
 	}
 	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
 }
@@ -2942,7 +2954,15 @@ const CONTAINER_OR_BATCH_UNITS = new Set([
 	'tart',
 	'tarts',
 	'pizza',
-	'pizzas'
+	'pizzas',
+	'quiche',
+	'quiches',
+	'cheesecake',
+	'cheesecakes',
+	'galette',
+	'galettes',
+	'bundt',
+	'bundts'
 ]);
 
 const MEASUREMENT_BASIS_UNIT =
@@ -2982,6 +3002,24 @@ function isAllZeroNutrition(nutrition: Recipe['nutrition']): boolean {
 	);
 }
 
+function skippedNutritionReason(
+	sourceRecipe: ImportedRecipeData,
+	servings: number
+): 'inferred_yield' | 'unsupported_serving_size' | 'servings_mismatch' | 'not_single_serving' {
+	const { inferred: inferredYield } = parseRecipeServings(sourceRecipe.yield);
+	if (sourceRecipe.servingSize) {
+		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield, {
+			ignoreInferredYield: true
+		});
+		if (!basis.supported) return 'unsupported_serving_size';
+		if (basis.requiredServings !== undefined && basis.requiredServings !== servings) {
+			return 'servings_mismatch';
+		}
+	}
+	if (inferredYield) return 'inferred_yield';
+	return 'not_single_serving';
+}
+
 function canMergeSourceNutrition(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
@@ -2989,8 +3027,7 @@ function canMergeSourceNutrition(
 ): sourceRecipe is ImportedRecipeData & { nutrition: Partial<Recipe['nutrition']> } {
 	if (options?.userText || options?.hasImage) return false;
 	if (!sourceRecipe?.nutrition) return false;
-	if (!sourceRecipe.servingSize) return true;
-	const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
+	const basis = parseSingleServingBasis(sourceRecipe.servingSize ?? '', sourceRecipe.yield);
 	if (!basis.supported) return false;
 	if (basis.requiredServings !== undefined && basis.requiredServings !== servings) return false;
 	return true;
@@ -3025,11 +3062,27 @@ function hasUnsupportedNutritionBasis(source: Record<string, unknown>, recipeYie
 	);
 }
 
+function hasContainerServingQualifier(value: string): boolean {
+	for (const match of value.matchAll(/\(([^()]*)\)/g)) {
+		const inner = normalizeBasisUnit(match[1]);
+		if (!inner) continue;
+		if (inner.split(/\s+/).some((word) => CONTAINER_OR_BATCH_UNITS.has(word))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function parseSingleServingBasis(
 	servingSize: string,
-	recipeYield: string
+	recipeYield: string,
+	options?: { ignoreInferredYield?: boolean }
 ): { supported: boolean; requiredServings?: number } {
+	if (!options?.ignoreInferredYield && parseRecipeServings(recipeYield).inferred) {
+		return { supported: false };
+	}
 	const raw = servingSize.replace(/\s+/g, ' ').trim();
+	if (hasContainerServingQualifier(raw)) return { supported: false };
 	if (!raw) return { supported: true };
 	if (
 		/^(?:(?:per|a|one|single)\s+(?:serving|portion)|serving|portion)(?:\s*\([^)]*\))?$/i.test(raw)
@@ -3111,11 +3164,11 @@ function isSingleContainerYield(recipeYield: string): boolean {
 function findMatchingYieldCount(recipeYield: string, servingUnit: string): number | undefined {
 	const targetSingular = singularizeBasisUnit(servingUnit);
 	const strippedSegments = recipeYield
-		.split(/[,;]/)
+		.split(/[,;]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
 		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
 		.filter(Boolean);
 	const parenSegments = recipeYield
-		.split(/[,;()]/)
+		.split(/[,;()]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
 		.map((segment) => segment.trim())
 		.filter(Boolean);
 	const segments = [...strippedSegments, ...parenSegments];

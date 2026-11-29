@@ -610,7 +610,15 @@ const YIELD_CONTAINER_OR_BATCH_UNITS = new Set([
 	'tart',
 	'tarts',
 	'pizza',
-	'pizzas'
+	'pizzas',
+	'quiche',
+	'quiches',
+	'cheesecake',
+	'cheesecakes',
+	'galette',
+	'galettes',
+	'bundt',
+	'bundts'
 ]);
 
 const YIELD_MEASUREMENT_UNIT =
@@ -834,18 +842,30 @@ export function buildStructuredRecipeDraft(
 		protein: 0
 	};
 	let providedNutritionCount = 0;
+	let hasSourceNutrition = false;
 	if (source.nutrition) {
 		for (const key of NUTRITION_KEYS) {
 			const val = source.nutrition[key];
 			if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 1_000_000) {
-				nutrition[key] = val;
-				providedNutritionCount += 1;
+				hasSourceNutrition = true;
+				if (!inferredServings) {
+					nutrition[key] = val;
+					providedNutritionCount += 1;
+				}
 			}
 		}
 	}
 	if (providedNutritionCount === 0) {
+		const trimmedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
+		const ambiguousYieldNote =
+			inferredServings && hasSourceNutrition
+				? trimmedYield
+					? `Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
+					: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.'
+				: undefined;
 		notes.push(
 			source.nutritionNote ??
+				ambiguousYieldNote ??
 				'Per-serving nutrition was not listed on the page; values defaulted to 0 for review.'
 		);
 	} else if (providedNutritionCount < NUTRITION_KEYS.length) {
@@ -883,6 +903,10 @@ export function buildStructuredRecipeDraft(
 		.filter(Boolean)
 		.slice(0, MAX_ASSUMPTIONS);
 
+	const allZeroNutrition = NUTRITION_KEYS.every((key) => nutrition[key] === 0);
+	const nutritionStale =
+		inferredServings || providedNutritionCount < NUTRITION_KEYS.length || allZeroNutrition;
+
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
@@ -897,7 +921,7 @@ export function buildStructuredRecipeDraft(
 			ingredients,
 			steps,
 			nutrition,
-			...(providedNutritionCount < NUTRITION_KEYS.length ? { nutritionStale: true } : {}),
+			...(nutritionStale ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'

@@ -388,7 +388,7 @@ test('capture fetches url while applying prompt as user notes and preserves web-
 	assert.deepEqual(result.assumptions, capturedRecipe.assumptions);
 });
 
-test('capture skips source nutrition merges and skipped-nutrition notes when adapting a URL with notes or a photo, and flags all-zero nutrition stale', async () => {
+test('capture preserves adapted nutrition on notes or image, skips ambiguous container-yield source macros, merges explicit slice counts, and flags all-zero nutrition stale', async () => {
 	const adaptedNutrition = {
 		calories: 510,
 		fat: 18,
@@ -420,41 +420,89 @@ test('capture skips source nutrition merges and skipped-nutrition notes when ada
 		sugarContent: '4 g',
 		proteinContent: '9 g'
 	});
+	const ambiguousLoafCompleteHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Whole Loaf Banana Bread',
+		recipeYield: '1 loaf',
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '2200 kcal',
+			fatContent: '68 g',
+			saturatedFatContent: '36 g',
+			sodiumContent: '1850 mg',
+			carbohydrateContent: '340 g',
+			fiberContent: '14 g',
+			sugarContent: '180 g',
+			proteinContent: '38 g'
+		}
+	})}</script>`;
+	const explicitSliceLoafHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sliced Banana Bread',
+		recipeYield: ['1 loaf', '12 slices'],
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix, bake, and slice into 12 pieces.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '185 kcal',
+			fatContent: '5.5 g',
+			saturatedFatContent: '3 g',
+			sodiumContent: '155 mg',
+			carbohydrateContent: '28 g',
+			fiberContent: '1.2 g',
+			sugarContent: '15 g',
+			proteinContent: '3.2 g'
+		}
+	})}</script>`;
 	const unsupportedBasisHtml = structuredRecipeHtml({
 		servingSize: '100 g',
 		calories: '180 kcal',
 		proteinContent: '6 g'
 	});
 
-	const withNotes = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://recipes.example.test/tofu-bowl',
-			prompt: 'Add 8 oz extra-firm tofu and double the edamame.'
-		},
-		async () =>
-			jsonResponse({
-				choices: [
-					{
-						message: {
-							content: JSON.stringify({
-								...capturedRecipe,
-								nutrition: adaptedNutrition,
-								assumptions: ['Added extra-firm tofu and doubled edamame.']
-							})
+	for (const sourcePageHtml of [
+		perServingSourceHtml,
+		explicitSliceLoafHtml,
+		ambiguousLoafCompleteHtml
+	]) {
+		const withNotes = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/tofu-bowl',
+				prompt: 'Add 8 oz extra-firm tofu and double the edamame.'
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									...capturedRecipe,
+									nutrition: adaptedNutrition,
+									assumptions: ['Added extra-firm tofu and doubled edamame.']
+								})
+							}
 						}
-					}
-				]
-			}),
-		async () => new Response(perServingSourceHtml, { headers: { 'content-type': 'text/html' } })
-	)) as any;
+					]
+				}),
+			async () => new Response(sourcePageHtml, { headers: { 'content-type': 'text/html' } })
+		)) as any;
 
-	assert.deepEqual(withNotes.recipe.nutrition, adaptedNutrition);
-	assert.equal(withNotes.recipe.nutritionStale, undefined);
-	assert.deepEqual(withNotes.assumptions, ['Added extra-firm tofu and doubled edamame.']);
+		assert.deepEqual(withNotes.recipe.nutrition, adaptedNutrition);
+		assert.equal(withNotes.recipe.nutritionStale, undefined);
+		assert.deepEqual(withNotes.assumptions, ['Added extra-firm tofu and doubled edamame.']);
+	}
 
 	const withPhotoOnUnsupportedBasis = (await runAIRequest(
 		{
@@ -492,6 +540,69 @@ test('capture skips source nutrition merges and skipped-nutrition notes when ada
 	assert.deepEqual(withPhotoOnUnsupportedBasis.assumptions, [
 		'Applied handwritten substitutions from photo.'
 	]);
+
+	const unadaptedAmbiguousLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/whole-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			}),
+		async () =>
+			new Response(ambiguousLoafCompleteHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.deepEqual(unadaptedAmbiguousLoaf.recipe.nutrition, capturedRecipe.nutrition);
+	assert.ok(
+		unadaptedAmbiguousLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition.*1 loaf/i.test(note)
+		)
+	);
+
+	const unadaptedExplicitSliceLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/sliced-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({ ...capturedRecipe, servings: 12 })
+						}
+					}
+				]
+			}),
+		async () => new Response(explicitSliceLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.servings, 12);
+	assert.deepEqual(unadaptedExplicitSliceLoaf.recipe.nutrition, {
+		calories: 185,
+		fat: 5.5,
+		saturatedFat: 3,
+		sodium: 155,
+		carbs: 28,
+		fiber: 1.2,
+		sugar: 15,
+		protein: 3.2
+	});
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.nutritionStale, undefined);
+	assert.equal(
+		unadaptedExplicitSliceLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition/i.test(note)
+		),
+		false
+	);
 
 	const zeroMacroCapture = (await runAIRequest(
 		{

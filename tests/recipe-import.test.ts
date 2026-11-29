@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import { createDraftBaseline, shouldOpenDraftNutrition } from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -378,7 +379,7 @@ test('importRecipeFromUrl records dismissible assumptions for missing metadata, 
 	assert.ok(backend.validateAppState(state));
 });
 
-test('importRecipeFromUrl parses piece yields over container yields, strips colon section headers, and flags partial or all-zero nutrition stale', async () => {
+test('importRecipeFromUrl resolves explicit slice counts, treats complete macros on ambiguous yields as unresolved and stale, strips colon headers, and flags partial or zero nutrition stale', async () => {
 	assert.deepEqual(parseRecipeServings('1 loaf, 12 slices'), { servings: 12, inferred: false });
 	assert.deepEqual(parseRecipeServings('1 loaf (12 slices)'), { servings: 12, inferred: false });
 	assert.deepEqual(parseRecipeServings('1 loaf'), { servings: 4, inferred: true });
@@ -386,6 +387,17 @@ test('importRecipeFromUrl parses piece yields over container yields, strips colo
 	assert.deepEqual(parseRecipeServings('500 g'), { servings: 4, inferred: true });
 	assert.deepEqual(parseRecipeServings('4'), { servings: 4, inferred: false });
 	assert.deepEqual(parseRecipeServings('4-6'), { servings: 4, inferred: false });
+
+	const zeroMacros = {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	};
 
 	const loafSlicesHtml = structuredPageHtml({
 		'@context': 'https://schema.org',
@@ -422,9 +434,21 @@ test('importRecipeFromUrl parses piece yields over container yields, strips colo
 			new Response(loafSlicesHtml, { status: 200, headers: { 'content-type': 'text/html' } })
 	);
 	assert.equal(loafSlicesResult.recipe.servings, 12);
-	assert.equal(loafSlicesResult.recipe.nutrition.calories, 210);
-	assert.equal(loafSlicesResult.recipe.nutrition.sugar, 19);
+	assert.deepEqual(loafSlicesResult.recipe.nutrition, {
+		calories: 210,
+		fat: 6,
+		saturatedFat: 3.5,
+		sodium: 165,
+		carbs: 36,
+		fiber: 1,
+		sugar: 19,
+		protein: 3
+	});
 	assert.equal(loafSlicesResult.recipe.nutritionStale, undefined);
+	assert.equal(
+		shouldOpenDraftNutrition(loafSlicesResult.recipe, createDraftBaseline(loafSlicesResult.recipe)),
+		false
+	);
 	assert.deepEqual(loafSlicesResult.recipe.ingredients, [
 		{ name: 'all-purpose flour', quantity: 2, unit: 'cup' },
 		{ name: 'poppy seeds', quantity: 1, unit: 'tbsp' },
@@ -432,14 +456,98 @@ test('importRecipeFromUrl parses piece yields over container yields, strips colo
 		{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
 	]);
 
-	const containerOnlyAndPartialMacrosHtml = structuredPageHtml({
+	for (const ambiguousCase of [
+		{ recipeYield: '1 loaf', servingSize: undefined },
+		{ recipeYield: '1 loaf', servingSize: '1 serving' },
+		{ recipeYield: '2 cups', servingSize: '1 serving' },
+		{ recipeYield: '4 servings', servingSize: '1 serving (1 loaf)' }
+	]) {
+		const ambiguousCompleteMacrosHtml = structuredPageHtml({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'High-Protein Cottage Cheese Bread',
+			recipeYield: ambiguousCase.recipeYield,
+			totalTime: 'PT45M',
+			recipeIngredient: ['2 cups oat flour', '1 cup cottage cheese'],
+			recipeInstructions: ['Blend and bake until golden.'],
+			nutrition: {
+				'@type': 'NutritionInformation',
+				...(ambiguousCase.servingSize ? { servingSize: ambiguousCase.servingSize } : {}),
+				calories: '420 kcal',
+				fatContent: '12 g',
+				saturatedFatContent: '4 g',
+				sodiumContent: '390 mg',
+				carbohydrateContent: '48 g',
+				fiberContent: '3 g',
+				sugarContent: '14 g',
+				proteinContent: '28 g'
+			}
+		});
+
+		const ambiguousResult = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/protein-bread' },
+			async () =>
+				new Response(ambiguousCompleteMacrosHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		);
+		assert.equal(ambiguousResult.recipe.servings, 4, JSON.stringify(ambiguousCase));
+		assert.deepEqual(ambiguousResult.recipe.nutrition, zeroMacros, JSON.stringify(ambiguousCase));
+		assert.equal(ambiguousResult.recipe.nutritionStale, true, JSON.stringify(ambiguousCase));
+		assert.equal(
+			shouldOpenDraftNutrition(ambiguousResult.recipe, createDraftBaseline(ambiguousResult.recipe)),
+			true,
+			JSON.stringify(ambiguousCase)
+		);
+		assert.ok(
+			ambiguousResult.assumptions.some((note) => /Skipped page nutrition/i.test(note)),
+			`expected skipped nutrition note for ${JSON.stringify(ambiguousCase)}`
+		);
+	}
+
+	const directAmbiguousStructured = buildStructuredRecipeDraft(
+		{
+			title: 'Container-Only Banana Loaf',
+			description: '',
+			image: '',
+			yield: '1 loaf',
+			time: 55,
+			ingredients: ['2 cups flour', '3 bananas'],
+			steps: ['Mix and bake.'],
+			nutrition: {
+				calories: 420,
+				fat: 12,
+				saturatedFat: 4,
+				sodium: 390,
+				carbs: 48,
+				fiber: 3,
+				sugar: 14,
+				protein: 28
+			}
+		},
+		'https://recipes.example.com/banana-loaf'
+	);
+	assert.equal(directAmbiguousStructured.recipe.servings, 4);
+	assert.deepEqual(directAmbiguousStructured.recipe.nutrition, zeroMacros);
+	assert.equal(directAmbiguousStructured.recipe.nutritionStale, true);
+	assert.ok(
+		directAmbiguousStructured.assumptions.some((note) =>
+			/Servings were not listed.*defaulted to 4/i.test(note)
+		)
+	);
+	assert.ok(
+		directAmbiguousStructured.assumptions.some((note) => /Skipped page nutrition/i.test(note))
+	);
+
+	const explicitPartialMacrosHtml = structuredPageHtml({
 		'@context': 'https://schema.org',
 		'@type': 'Recipe',
-		name: 'High-Protein Cottage Cheese Bread',
-		recipeYield: '1 loaf',
-		totalTime: 'PT45M',
-		recipeIngredient: ['2 cups oat flour', '1 cup cottage cheese'],
-		recipeInstructions: ['Blend and bake until golden.'],
+		name: 'Cottage Cheese Pancakes',
+		recipeYield: '4 servings',
+		totalTime: 'PT20M',
+		recipeIngredient: ['1 cup oats', '1 cup cottage cheese'],
+		recipeInstructions: ['Blend and cook on a hot griddle.'],
 		nutrition: {
 			'@type': 'NutritionInformation',
 			calories: '195 kcal',
@@ -448,9 +556,9 @@ test('importRecipeFromUrl parses piece yields over container yields, strips colo
 	});
 
 	const partialResult = await importRecipeFromUrl(
-		{ url: 'https://recipes.example.com/protein-bread' },
+		{ url: 'https://recipes.example.com/protein-pancakes' },
 		async () =>
-			new Response(containerOnlyAndPartialMacrosHtml, {
+			new Response(explicitPartialMacrosHtml, {
 				status: 200,
 				headers: { 'content-type': 'text/html' }
 			})
@@ -460,9 +568,6 @@ test('importRecipeFromUrl parses piece yields over container yields, strips colo
 	assert.equal(partialResult.recipe.nutrition.protein, 28);
 	assert.equal(partialResult.recipe.nutrition.fat, 0);
 	assert.equal(partialResult.recipe.nutritionStale, true);
-	assert.ok(
-		partialResult.assumptions.some((note) => /Servings were not listed.*defaulted to 4/i.test(note))
-	);
 	assert.ok(
 		partialResult.assumptions.some((note) => /Some nutrition fields were not listed/i.test(note))
 	);
