@@ -6,6 +6,7 @@ const { transcribeVoice, validateVoiceAudio, localWhisperUrl } =
 const {
 	appendDictatedText,
 	appendVoiceTranscript,
+	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
@@ -14,7 +15,7 @@ const {
 	resolveClosedDialog,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
-const { MAX_WAV_BYTES } = await import('../src/lib/voice-config.ts');
+const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
 const route = await import('../src/routes/api/voice/+server.ts');
 function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	const value = new FormData();
@@ -940,4 +941,260 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 		modal: '',
 		resumeDialog: ''
 	});
+});
+
+test('isVoiceDialog and resolveClosedDialog classify pantry and import dialogs consistently', () => {
+	assert.equal(isVoiceDialog('pantry'), true);
+	assert.equal(isVoiceDialog('import'), true);
+	for (const nonVoice of ['', 'shopping', 'settings', 'auth', 'recover', 'plan']) {
+		assert.equal(isVoiceDialog(nonVoice), false, `expected ${nonVoice} not to be a voice dialog`);
+	}
+	assert.deepEqual(resolveClosedDialog('pantry', 'pantry'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('import', 'import'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('recover', 'import'), { modal: 'import', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('plan', 'pantry'), { modal: '', resumeDialog: 'pantry' });
+});
+
+test('planVoiceStart and planVoiceRetry preserve exact readiness, auth, and browser retry behavior across all 720 VoiceTarget combinations', async (t) => {
+	const browserRetryError =
+		'Browser dictation cannot transcribe a saved recording. Choose Local Whisper, Groq, or Deepgram in Settings to retry, or discard the recording.';
+	assert.equal(browserRetryError.length, 142);
+
+	const targets = ['pantry', 'import', 'shopping'] as const;
+	const modals = ['', 'pantry', 'import', 'settings'] as const;
+	const providers = voiceProviders.map((item) => item.id);
+	const booleans = [false, true] as const;
+	const apiKeys = ['', '   ', 'gsk_valid'] as const;
+
+	let combinations = 0;
+	let sharedMatches = 0;
+	let browserCases = 0;
+
+	for (const target of targets) {
+		for (const modal of modals) {
+			const expectedResume =
+				modal === 'pantry' || modal === 'import' ? modal : target === 'shopping' ? '' : target;
+			for (const provider of providers) {
+				for (const localAvailable of booleans) {
+					for (const signedIn of booleans) {
+						const resolved =
+							provider === 'auto' ? (localAvailable && signedIn ? 'local' : 'browser') : provider;
+						for (const apiKey of apiKeys) {
+							combinations++;
+							const hasKey = Boolean(apiKey.trim());
+							const startPlan = planVoiceStart({
+								target,
+								modal,
+								provider,
+								localAvailable,
+								signedIn,
+								apiKey
+							});
+							const retryPlan = planVoiceRetry({
+								modal,
+								voiceTarget: target,
+								provider,
+								localAvailable,
+								signedIn,
+								apiKey
+							});
+
+							if (resolved === 'browser') {
+								browserCases++;
+								assert.deepEqual(startPlan, {
+									action: 'start',
+									targetDialog: target,
+									provider: 'browser'
+								});
+								if (!signedIn) {
+									assert.deepEqual(retryPlan, {
+										action: 'auth',
+										resumeDialog: expectedResume,
+										message: 'Sign in to retry voice transcription.'
+									});
+								} else {
+									assert.deepEqual(retryPlan, {
+										action: 'error',
+										message: browserRetryError
+									});
+								}
+							} else {
+								sharedMatches++;
+								if (!signedIn) {
+									assert.deepEqual(startPlan, {
+										action: 'auth',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message: 'Sign in to use voice transcription.'
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'auth',
+										resumeDialog: expectedResume,
+										message: 'Sign in to retry voice transcription.'
+									});
+								} else if ((resolved === 'groq' || resolved === 'deepgram') && !hasKey) {
+									const message = 'Add a voice API key in Voice input settings.';
+									assert.deepEqual(startPlan, {
+										action: 'settings',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'settings',
+										resumeDialog: expectedResume,
+										message
+									});
+								} else if (resolved === 'local' && !localAvailable) {
+									const message =
+										'Local Whisper needs an endpoint configured by the server operator.';
+									assert.deepEqual(startPlan, {
+										action: 'settings',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'settings',
+										resumeDialog: expectedResume,
+										message
+									});
+								} else {
+									assert.deepEqual(startPlan, {
+										action: 'start',
+										targetDialog: target,
+										provider: resolved
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'retry',
+										provider: resolved
+									});
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	assert.equal(combinations, 720);
+	assert.equal(sharedMatches, 468);
+	assert.equal(browserCases, 252);
+
+	// Legacy forRecipe fallback remains intact when target is omitted, while explicit target wins
+	assert.equal(
+		planVoiceStart({
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'pantry'
+	);
+	assert.equal(
+		planVoiceStart({
+			forRecipe: true,
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'import'
+	);
+	assert.equal(
+		planVoiceStart({
+			forRecipe: true,
+			target: 'shopping',
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'shopping'
+	);
+
+	// VoiceCapture.retry shares the exact 142-char browser retry error and keeps retained audio
+	const overrides = {
+		navigator: {
+			language: 'en-US',
+			mediaDevices: {
+				getUserMedia: async () => ({
+					getTracks: () => [{ stop() {} }]
+				})
+			}
+		},
+		MediaRecorder: class {
+			state = 'inactive';
+			mimeType = 'audio/webm';
+			ondataavailable?: (event: any) => void;
+			onstop?: () => void;
+			static isTypeSupported() {
+				return true;
+			}
+			start() {
+				this.state = 'recording';
+			}
+			stop() {
+				this.state = 'inactive';
+				queueMicrotask(() => {
+					this.ondataavailable?.({ data: new Blob(['recorded-audio']) });
+					this.onstop?.();
+				});
+			}
+		},
+		OfflineAudioContext: class {
+			destination = {};
+			async decodeAudioData() {
+				return { duration: 0.1 };
+			}
+			createBufferSource() {
+				return { buffer: null, connect() {}, start() {} };
+			}
+			async startRendering() {
+				return { getChannelData: () => new Float32Array(1600).fill(0.25) };
+			}
+		},
+		fetch: async () => new Response('', { status: 503 })
+	};
+	for (const [name, value] of Object.entries(overrides)) {
+		const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+		Object.defineProperty(globalThis, name, { configurable: true, value });
+		t.after(() => {
+			if (previous) Object.defineProperty(globalThis, name, previous);
+			else Reflect.deleteProperty(globalThis, name);
+		});
+	}
+
+	const errors: string[] = [];
+	const retainedNotifications: boolean[] = [];
+	let idleResolve: (() => void) | undefined;
+	const capture = new VoiceCapture({
+		state: (value) => {
+			if (value === 'idle') {
+				idleResolve?.();
+				idleResolve = undefined;
+			}
+		},
+		text: () => assert.fail('unexpected transcript'),
+		error: (value) => errors.push(value),
+		retained: (value) => retainedNotifications.push(value)
+	});
+
+	await capture.start({ provider: 'local', model: '', apiKey: '' });
+	const idle = new Promise<void>((resolve) => {
+		idleResolve = resolve;
+	});
+	capture.stop();
+	await idle;
+	assert.equal(capture.hasRetainedAudio, true);
+	assert.deepEqual(retainedNotifications, [true]);
+
+	await capture.retry({ provider: 'browser', model: '', apiKey: '' });
+	assert.equal(capture.hasRetainedAudio, true);
+	assert.equal(errors.at(-1), browserRetryError);
+	assert.deepEqual(retainedNotifications, [true]);
 });
