@@ -2385,6 +2385,29 @@ function createShoppingPageHarness() {
 		}
 	};
 
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
+	};
+
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2395,40 +2418,13 @@ function createShoppingPageHarness() {
 		};
 	};
 
-	const compileShoppingSsrComponent = (filename: string) => {
-		const code = ts.transpileModule(
-			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const compExports: { default?: unknown } = {};
-		const compSandbox: Record<string, unknown> = {
-			exports: compExports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected shopping primitive dependency ${id}`);
-			}
-		};
-		compSandbox.globalThis = compSandbox;
-		runInNewContext(code, compSandbox);
-		return compExports;
-	};
-	const ssrDialogPrimitives: Record<string, unknown> = {
-		'#lib/components/MobileDrawer.svelte': compileShoppingSsrComponent(
-			'src/lib/components/MobileDrawer.svelte'
-		),
-		'#lib/components/ModalDialog.svelte': compileShoppingSsrComponent(
-			'src/lib/components/ModalDialog.svelte'
-		)
-	};
-
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id in ssrDialogPrimitives) return ssrDialogPrimitives[id];
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
