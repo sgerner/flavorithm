@@ -395,6 +395,7 @@ process.exit(1);
 	await new Promise<void>((resolveListen) => {
 		server.listen(0, '127.0.0.1', () => resolveListen());
 	});
+	server.unref();
 	const address = server.address();
 	assert.ok(address && typeof address === 'object');
 	const apiBaseUrl = `http://127.0.0.1:${address.port}`;
