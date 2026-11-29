@@ -757,6 +757,62 @@
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
 	let resumeDialog = $state<ResumeDialog>('');
+	let settingsFocusTarget = $state<boolean | 'ai' | 'voice'>(false);
+	let aiSettingsTouched = $state(false);
+	let voiceSettingsTouched = $state(false);
+	let settingsInitialAI = $state({
+		provider: '',
+		model: '',
+		chatgptAccountId: undefined as string | undefined
+	});
+	let settingsInitialVoice = $state({
+		provider: 'auto' as VoiceProvider,
+		model: ''
+	});
+	function snapshotSettingsInitialState() {
+		settingsInitialAI = {
+			provider: kitchen.preferences.provider,
+			model: kitchen.preferences.model,
+			chatgptAccountId: kitchen.preferences.chatgptAccountId
+		};
+		settingsInitialVoice = {
+			provider: voiceProvider,
+			model: voiceModel
+		};
+	}
+	let lastSettingsModal = '';
+	$effect(() => {
+		if (modal !== lastSettingsModal) {
+			const openedSettings = modal === 'settings';
+			lastSettingsModal = modal;
+			if (openedSettings) {
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+				snapshotSettingsInitialState();
+			} else {
+				settingsFocusTarget = false;
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+			}
+		}
+	});
+	let aiSetupRequired = $derived(
+		Boolean(pendingAIContinuation) ||
+			settingsFocusTarget === true ||
+			settingsFocusTarget === 'ai' ||
+			aiSettingsTouched ||
+			(modal === 'settings' &&
+				(kitchen.preferences.provider !== settingsInitialAI.provider ||
+					kitchen.preferences.model !== settingsInitialAI.model ||
+					kitchen.preferences.chatgptAccountId !== settingsInitialAI.chatgptAccountId))
+	);
+	let voiceSetupRequired = $derived(
+		settingsFocusTarget === 'voice' ||
+			voiceSettingsTouched ||
+			(modal === 'settings' &&
+				(voiceProvider !== settingsInitialVoice.provider ||
+					voiceModel !== settingsInitialVoice.model))
+	);
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
@@ -2419,6 +2475,11 @@
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
+		settingsFocusTarget = focusTarget;
+		aiSettingsTouched = false;
+		voiceSettingsTouched = false;
+		snapshotSettingsInitialState();
+		lastSettingsModal = 'settings';
 		modal = 'settings';
 		settingsSubmitted = false;
 		error = '';
@@ -2437,7 +2498,16 @@
 				resetAccountForms(user);
 				return result;
 			},
-			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
+			loadConnectionsAndCatalog: async () => {
+				await loadModelCatalog(refreshConnections());
+				if (modal === 'settings' && !aiSettingsTouched) {
+					settingsInitialAI = {
+						provider: kitchen.preferences.provider,
+						model: kitchen.preferences.model,
+						chatgptAccountId: kitchen.preferences.chatgptAccountId
+					};
+				}
+			},
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;
@@ -2454,6 +2524,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
+		if (modal === 'settings') aiSettingsTouched = true;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		connectionAttempt++;
@@ -2490,6 +2561,7 @@
 			openAuthentication();
 			return;
 		}
+		if (modal === 'settings') aiSettingsTouched = true;
 		const currentDevice = chatGPTDevice;
 		const attempt = ++connectionAttempt;
 		const owner = user.id;
@@ -2795,7 +2867,30 @@
 			hasInvalidSettings: aiBudgetInvalid
 		});
 	}
+	function hasInvalidAccountProfileFields(): boolean {
+		if (!user || managedAuth || (!profileDirty && !profileCurrentPassword)) return false;
+		return Boolean(
+			validateRegistrationName(profileName) ||
+			validateEmail(profileEmail, 'register') ||
+			(profileEmailChanged &&
+				(!profileCurrentPassword || validatePassword(profileCurrentPassword, 'login')))
+		);
+	}
+	function hasInvalidPasswordFields(): boolean {
+		if (!user || managedAuth || (!currentPassword && !newPassword && !confirmNewPassword)) {
+			return false;
+		}
+		return Boolean(
+			validatePassword(currentPassword, 'login') ||
+			validatePassword(newPassword, 'register') ||
+			confirmNewPassword !== newPassword ||
+			validatePassword(confirmNewPassword, 'register')
+		);
+	}
 	function hasInvalidSettingsFields(): boolean {
+		if (hasInvalidAccountProfileFields() || hasInvalidPasswordFields()) {
+			return true;
+		}
 		if (
 			!usingHostAI &&
 			kitchen.preferences.reasoning?.enabled !== false &&
@@ -2812,7 +2907,13 @@
 		if (!user) return false;
 		const voiceSpec = voiceProviders.find((item) => item.id === voiceProvider);
 		if (voiceSpec && 'models' in voiceSpec) {
-			if (!(voiceSpec.models as readonly string[]).includes(voiceModel) || !voiceApiKey.trim()) {
+			if (
+				(voiceSetupRequired || Boolean(voiceApiKey.trim())) &&
+				!(voiceSpec.models as readonly string[]).includes(voiceModel)
+			) {
+				return true;
+			}
+			if (voiceSetupRequired && !voiceApiKey.trim()) {
 				return true;
 			}
 		}
@@ -2830,13 +2931,16 @@
 			!connectionModel.provider;
 		if (
 			!subscription &&
+			(aiSetupRequired || Boolean(apiKey.trim())) &&
 			((connectionModel.provider && !connectionModel.provider.supported) || providerOmitted)
 		) {
 			return true;
 		}
 		if (!subscription && (connectionModel.provider?.supported || catalogOutage)) {
-			if (!apiKey.trim()) return true;
-			if (!kitchen.preferences.model.trim()) return true;
+			if (aiSetupRequired && !apiKey.trim()) return true;
+			if ((aiSetupRequired || Boolean(apiKey.trim())) && !kitchen.preferences.model.trim()) {
+				return true;
+			}
 		}
 		if (
 			subscription &&
@@ -2847,13 +2951,17 @@
 		) {
 			return true;
 		}
-		if (pendingAIContinuation && !isAIReady()) {
+		if ((pendingAIContinuation || aiSetupRequired) && !isAIReady()) {
 			return true;
 		}
 		return false;
 	}
 	async function confirmSettings() {
-		if (hasInvalidSettingsFields()) {
+		const invalidProfile = hasInvalidAccountProfileFields();
+		const invalidPassword = hasInvalidPasswordFields();
+		if (invalidProfile) profileSubmitted = true;
+		if (invalidPassword) passwordSubmitted = true;
+		if (invalidProfile || invalidPassword || hasInvalidSettingsFields()) {
 			settingsSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogEl);
@@ -4493,7 +4601,13 @@
 			inviteCode = '';
 			currentInviteId = '';
 		}
-		if (modal === 'settings') resetAccountForms(user);
+		if (modal === 'settings') {
+			resetAccountForms(user);
+			settingsFocusTarget = false;
+			aiSettingsTouched = false;
+			voiceSettingsTouched = false;
+			lastSettingsModal = '';
+		}
 		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
 			clearVoiceSession();
 		}
@@ -4593,7 +4707,9 @@
 									model: kitchen.preferences.model,
 									reasoning: kitchen.preferences.reasoning
 								}
-							: { usePersonalAI: true })
+							: kitchen.preferences.usePersonalAI
+								? { usePersonalAI: true }
+								: {})
 				},
 				'POST',
 				signal
@@ -6775,6 +6891,9 @@
 												maxlength="80"
 												autocomplete="name"
 												bind:value={profileName}
+												oninput={() => {
+													if (profileError) profileError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6793,6 +6912,9 @@
 												maxlength="254"
 												autocomplete="email"
 												bind:value={profileEmail}
+												oninput={() => {
+													if (profileError) profileError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6814,6 +6936,9 @@
 												maxlength="128"
 												autocomplete="current-password"
 												bind:value={profileCurrentPassword}
+												oninput={() => {
+													if (profileError) profileError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6851,6 +6976,9 @@
 												maxlength="128"
 												autocomplete="current-password"
 												bind:value={currentPassword}
+												oninput={() => {
+													if (passwordError) passwordError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6870,6 +6998,9 @@
 												maxlength="128"
 												autocomplete="new-password"
 												bind:value={newPassword}
+												oninput={() => {
+													if (passwordError) passwordError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6888,6 +7019,9 @@
 												maxlength="128"
 												autocomplete="new-password"
 												bind:value={confirmNewPassword}
+												oninput={() => {
+													if (passwordError) passwordError = '';
+												}}
 												{...field}
 											/>
 										{/snippet}
@@ -6908,6 +7042,10 @@
 							localAvailable={localVoiceAvailable}
 							userId={user?.id}
 							submitted={settingsSubmitted}
+							requireComplete={voiceSetupRequired}
+							onedit={() => {
+								voiceSettingsTouched = true;
+							}}
 						/>
 					</div>
 					<div class="settings-section intelligence-settings">
@@ -6927,6 +7065,7 @@
 							authorizationUrl={chatGPTAuthorizationUrl}
 							device={chatGPTDevice}
 							submitted={settingsSubmitted}
+							requireComplete={aiSetupRequired}
 							pendingContinuation={Boolean(pendingAIContinuation)}
 							oncancel={cancelChatGPTDevice}
 							oncopycode={copyChatGPTDeviceCode}
@@ -6936,6 +7075,9 @@
 							ondisconnect={disconnectChatGPT}
 							onrefresh={refreshAISettings}
 							onsignin={openAuthentication}
+							onedit={() => {
+								aiSettingsTouched = true;
+							}}
 							onoverride={() => {
 								void loadModelCatalog();
 							}}

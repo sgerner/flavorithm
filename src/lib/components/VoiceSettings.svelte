@@ -8,7 +8,9 @@
 		apiKey = $bindable(''),
 		localAvailable,
 		userId,
-		submitted = false
+		submitted = false,
+		requireComplete = true,
+		onedit
 	}: {
 		provider: VoiceProvider;
 		model: string;
@@ -16,6 +18,8 @@
 		localAvailable: boolean;
 		userId?: string;
 		submitted?: boolean;
+		requireComplete?: boolean;
+		onedit?: () => void;
 	} = $props();
 	let selected = $derived(voiceProviders.find((item) => item.id === provider)!);
 	let showLocalMissing = $derived(provider === 'local' && !localAvailable);
@@ -23,15 +27,19 @@
 	let modelError = $derived(
 		submitted &&
 			cloudSelected &&
+			(requireComplete || Boolean(apiKey.trim())) &&
 			'models' in selected &&
 			!(selected.models as readonly string[]).includes(model)
 			? 'Choose a voice model.'
 			: ''
 	);
 	let apiKeyError = $derived(
-		submitted && cloudSelected && !apiKey.trim() ? `Enter your ${selected.name} API key.` : ''
+		submitted && requireComplete && cloudSelected && !apiKey.trim()
+			? `Enter your ${selected.name} API key.`
+			: ''
 	);
 	function save() {
+		onedit?.();
 		if (userId) {
 			try {
 				localStorage.setItem(`flavorithm-voice:${userId}`, JSON.stringify({ provider, model }));
@@ -97,6 +105,7 @@
 				<input
 					type="password"
 					bind:value={apiKey}
+					oninput={() => onedit?.()}
 					autocomplete="off"
 					spellcheck="false"
 					placeholder="Paste your provider API key"

@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import { Search, Check, ChevronDown } from '@lucide/svelte';
 	import { revealMotion } from '#lib/motion.ts';
+	import { fieldAria } from '#lib/form-validation.ts';
 	import {
 		PICKER_VISIBLE_LIMIT,
 		activeOptionId,
@@ -25,6 +26,8 @@
 		disabled = false,
 		describedBy,
 		error = '',
+		errorId: externalErrorId,
+		invalid = false,
 		alert = false,
 		onselect
 	}: {
@@ -37,15 +40,21 @@
 		disabled?: boolean;
 		describedBy?: string;
 		error?: string;
+		errorId?: string;
+		invalid?: boolean;
 		alert?: boolean;
 		onselect: (id: string) => void;
 	} = $props();
 	const fallbackId = $props.id();
 	let id = $derived(propId || fallbackId);
 	let hasError = $derived(Boolean(error.trim()));
-	let errorId = $derived(`${id}-error`);
-	let combinedDescribedBy = $derived(
-		[describedBy, hasError ? errorId : undefined].filter(Boolean).join(' ') || undefined
+	let aria = $derived(
+		fieldAria(id, {
+			helpIds: [describedBy],
+			error,
+			errorId: externalErrorId,
+			invalid
+		})
 	);
 	let list = $state<HTMLDivElement>();
 	let open = $state(false);
@@ -91,18 +100,16 @@
 </script>
 
 <div class="search-picker">
-	<label for={id}>{label}</label>
-	<div class="search-control" class:open class:invalid={hasError}>
+	<label id={aria.labelId} for={aria.id}>{label}</label>
+	<div class="search-control" class:open class:invalid={aria.invalid}>
 		<Search size={18} aria-hidden="true" />
 		<input
-			{id}
+			{...aria.props}
 			role="combobox"
 			aria-autocomplete="list"
 			aria-expanded={open && !disabled}
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
-			aria-describedby={combinedDescribedBy}
-			aria-invalid={hasError ? 'true' : 'false'}
 			value={resolvePickerValue({ options, value, fallback, query, filtering })}
 			{placeholder}
 			{disabled}
@@ -173,7 +180,7 @@
 		</div>
 	{/if}
 	{#if hasError}
-		<p class="error field-error" id={errorId} role={alert ? 'alert' : undefined}>{error}</p>
+		<p class="error field-error" id={aria.errorId} role={alert ? 'alert' : undefined}>{error}</p>
 	{/if}
 </div>
 

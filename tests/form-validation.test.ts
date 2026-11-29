@@ -1046,10 +1046,114 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		invalidPickerHtml,
 		'SearchPicker invalid'
 	);
+	assert.equal(getTagById(invalidPickerTags, 'ai-model-label')?.attrs.for, 'ai-model');
 	assert.equal(getTagById(invalidPickerTags, 'ai-model')?.attrs['aria-invalid'], 'true');
 	assert.equal(
 		getTagById(invalidPickerTags, 'ai-model')?.attrs['aria-describedby'],
 		'ai-model-error'
+	);
+
+	// AIConnection catalog-omitted model links #ai-model-omitted-error via SearchPicker fieldAria
+	const omittedModelPrefs = structuredClone(createInitialState().preferences);
+	omittedModelPrefs.provider = 'openai';
+	omittedModelPrefs.model = 'retired-gpt-model';
+	const omittedModelHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: omittedModelPrefs,
+			apiKey: 'sk-live-key',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'openai',
+					models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: false, mode: 'unavailable', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const omittedModelTags = assertValidRenderedAccessibility(
+		omittedModelHtml,
+		'AIConnection SearchPicker omitted model fieldAria'
+	);
+	assert.equal(getTagById(omittedModelTags, 'ai-model')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(omittedModelTags, 'ai-model')?.attrs['aria-describedby'],
+		'ai-model-omitted-error'
+	);
+
+	// #134 explicit personal-AI selection without credentials stays aria-invalid="false" when requireComplete is false
+	const personalOverridePrefs = structuredClone(createInitialState().preferences);
+	personalOverridePrefs.usePersonalAI = true;
+	const personalOverrideHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: personalOverridePrefs,
+			apiKey: '',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'openai',
+					models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+				}
+			],
+			accountModels: [],
+			chatGPT: {
+				configured: true,
+				mode: 'device',
+				host: { model: 'gpt-5.4' },
+				accounts: []
+			},
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			submitted: true,
+			requireComplete: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const personalOverrideTags = assertValidRenderedAccessibility(
+		personalOverrideHtml,
+		'AIConnection #134 personal override without API key'
+	);
+	assert.equal(
+		getTagById(personalOverrideTags, 'ai-host-override')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(personalOverrideTags, 'ai-provider-api-key')?.attrs['aria-invalid'],
+		'false'
 	);
 
 	const invalidVoiceHtml = render(voiceSettingsSsrMod.default, {

@@ -504,6 +504,14 @@ function injectContinuationHook(svelteSource: string): string {
 		set settingsSubmitted(value: boolean) { settingsSubmitted = value; },
 		get aiBudgetInvalid() { return aiBudgetInvalid; },
 		set aiBudgetInvalid(value: boolean) { aiBudgetInvalid = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
+		get profileName() { return profileName; },
+		set profileName(value: string) { profileName = value; },
+		get profileSubmitted() { return profileSubmitted; },
+		get newPassword() { return newPassword; },
+		set newPassword(value: string) { newPassword = value; },
+		get passwordSubmitted() { return passwordSubmitted; },
 		get voiceProvider() { return voiceProvider; },
 		set voiceProvider(value: 'auto' | 'local' | 'groq' | 'deepgram') { voiceProvider = value; },
 		get voiceModel() { return voiceModel; },
@@ -526,6 +534,8 @@ function injectContinuationHook(svelteSource: string): string {
 		isAIReady,
 		restoreAIContinuation,
 		dismissAIContinuation,
+		openSettings,
+		changeConnection,
 		confirmSettings,
 		closeDialog,
 		generate,
@@ -597,6 +607,11 @@ type PageContinuationApi = {
 	authMetadataLoaded: boolean;
 	settingsSubmitted: boolean;
 	aiBudgetInvalid: boolean;
+	chatGPT: any;
+	profileName: string;
+	readonly profileSubmitted: boolean;
+	newPassword: string;
+	readonly passwordSubmitted: boolean;
 	voiceProvider: 'auto' | 'local' | 'groq' | 'deepgram';
 	voiceModel: string;
 	voiceApiKey: string;
@@ -617,6 +632,8 @@ type PageContinuationApi = {
 	isAIReady: () => boolean;
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	changeConnection: (providerId?: string) => Promise<void>;
 	confirmSettings: () => Promise<void>;
 	closeDialog: () => void;
 	generate: () => Promise<void>;
@@ -1876,6 +1893,191 @@ test('confirmSettings blocks Done when AI or Voice settings are invalid, preserv
 		await api.confirmSettings();
 		assert.equal(api.modal, '');
 		assert.equal(api.toastMessage, 'Preferences saved.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('confirmSettings preserves #134 explicit personal-AI selection without credentials, allows reload-safe non-AI Settings saves, and guards openSettings(ai/voice) and #103/#130 account forms', async () => {
+	const recipeImportPayloads: Array<Record<string, unknown>> = [];
+	let serverChatGPT = {
+		configured: true,
+		mode: 'device',
+		host: { model: 'gpt-5.4' } as { model: string } | null,
+		accounts: [] as unknown[]
+	};
+	const providerCatalog = [
+		{
+			id: 'openai',
+			name: 'OpenAI',
+			supported: true,
+			models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+		},
+		{
+			id: 'anthropic',
+			name: 'Anthropic',
+			supported: true,
+			models: [{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', vision: true }]
+		}
+	];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: harness.api?.user ?? null,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: harness.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(JSON.stringify(serverChatGPT), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(JSON.stringify({ providers: providerCatalog }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/recipe-import')) {
+				recipeImportPayloads.push(
+					JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+				);
+				return new Response(JSON.stringify({ recipe: makeRecipe('imp-1', 'Toast') }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		await svelte.tick();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		(harness.storage as unknown as Storage).setItem(
+			`flavorithm-voice:${userA.id}`,
+			JSON.stringify({ provider: 'groq', model: 'whisper-large-v3-turbo' })
+		);
+		api.user = { ...userA };
+		api.apiKey = '';
+		api.voiceApiKey = '';
+		await svelte.tick();
+		assert.equal(api.voiceProvider, 'groq');
+		assert.equal(api.voiceModel, 'whisper-large-v3-turbo');
+
+		// 1. Default without personal-AI override: when client has not loaded Host AI yet and has no credentials,
+		//    captureImport omits usePersonalAI so server-side Host AI fallback remains eligible (#134).
+		serverChatGPT = { configured: true, mode: 'device', host: null, accounts: [] };
+		api.chatGPT = { configured: true, mode: 'device', host: null, accounts: [] };
+		api.kitchen.preferences.usePersonalAI = undefined;
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast'
+		});
+
+		// 2. Host AI active + signed-in user opens Settings, checks "Use a personal AI connection instead" (#134)
+		//    without personal AI credentials, and clicks Done -> succeeds and sends usePersonalAI: true on import.
+		serverChatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		await api.openSettings(false);
+		await svelte.tick();
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.dark = true;
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.settingsSubmitted, false);
+		assert.equal(api.kitchen.preferences.usePersonalAI, true);
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.toastMessage, 'Preferences saved.');
+
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast',
+			usePersonalAI: true
+		});
+
+		// 3. Opening Settings specifically for AI (openSettings(true)) or Voice (openSettings('voice'))
+		//    or actively changing connection requires missing tab-memory API keys before Done.
+		await api.openSettings(true);
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		api.closeDialog();
+
+		await api.openSettings('voice');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 2);
+		api.closeDialog();
+
+		await api.openSettings(false);
+		await svelte.tick();
+		await api.changeConnection('anthropic');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		api.closeDialog();
+
+		// 4. Dirty invalid #103/#130 Account profile or Change password inputs block Done and surface FormField errors.
+		api.kitchen.preferences.usePersonalAI = false;
+		await api.openSettings(false);
+		await svelte.tick();
+		api.profileName = 'A';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.profileSubmitted, true);
+		assert.equal(focusedCount, 4);
+
+		api.profileName = userA.name;
+		api.newPassword = 'short';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.passwordSubmitted, true);
+		assert.equal(focusedCount, 5);
 	} finally {
 		harness.dispose();
 	}

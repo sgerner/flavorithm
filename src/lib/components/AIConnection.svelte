@@ -36,7 +36,9 @@
 		onrefresh,
 		onsignin,
 		onoverride,
+		onedit,
 		submitted = false,
+		requireComplete = true,
 		pendingContinuation = false,
 		budgetInvalid = $bindable(false)
 	}: {
@@ -69,7 +71,9 @@
 		onrefresh: () => void;
 		onsignin: () => void;
 		onoverride?: (enabled: boolean) => void;
+		onedit?: () => void;
 		submitted?: boolean;
+		requireComplete?: boolean;
 		pendingContinuation?: boolean;
 		budgetInvalid?: boolean;
 	} = $props();
@@ -144,10 +148,14 @@
 	});
 	let connectionError = $derived.by(() => {
 		if (!submitted || !signedIn || usingHost) return '';
-		if (!subscription && ((provider && !provider.supported) || providerOmitted)) {
+		if (
+			!subscription &&
+			(requireComplete || Boolean(apiKey.trim())) &&
+			((provider && !provider.supported) || providerOmitted)
+		) {
 			return 'Choose a supported AI connection.';
 		}
-		if (pendingContinuation && subscription) {
+		if ((pendingContinuation || requireComplete) && subscription) {
 			if (!activeAccount?.connected) {
 				return 'Connect your ChatGPT account or choose an API key provider.';
 			}
@@ -155,13 +163,20 @@
 				return 'Enable ChatGPT plan usage or choose another connection.';
 			}
 		}
-		if (pendingContinuation && !subscription && !provider && !catalogOutage && !loading) {
+		if (
+			(pendingContinuation || requireComplete) &&
+			!subscription &&
+			!provider &&
+			!catalogOutage &&
+			(!loading || !preferences.provider.trim())
+		) {
 			return 'Choose an AI connection before continuing.';
 		}
 		return '';
 	});
 	let apiKeyError = $derived(
 		submitted &&
+			requireComplete &&
 			signedIn &&
 			!usingHost &&
 			!subscription &&
@@ -179,12 +194,22 @@
 				(!subscription && Boolean(provider?.supported || catalogOutage)))
 	);
 	let modelError = $derived(
-		submitted && signedIn && modelPickerVisible && models.length > 0 && !preferences.model.trim()
+		submitted &&
+			signedIn &&
+			modelPickerVisible &&
+			models.length > 0 &&
+			(requireComplete || subscription || Boolean(apiKey.trim())) &&
+			!preferences.model.trim()
 			? 'Choose a model.'
 			: ''
 	);
 	let manualModelError = $derived(
-		submitted && signedIn && !usingHost && catalogOutage && !preferences.model.trim()
+		submitted &&
+			signedIn &&
+			!usingHost &&
+			catalogOutage &&
+			(requireComplete || Boolean(apiKey.trim())) &&
+			!preferences.model.trim()
 			? 'Enter a model ID.'
 			: ''
 	);
@@ -204,6 +229,7 @@
 		budgetInvalid = Boolean(budgetError);
 	});
 	function selectModel(id: string) {
+		onedit?.();
 		preferences.model = id;
 		preferences.reasoning = undefined;
 		lastExternalModel = id;
@@ -212,18 +238,21 @@
 		budgetBadInput = false;
 	}
 	function setEffort(value: string) {
+		onedit?.();
 		const next = { ...preferences.reasoning };
 		if (value) next.effort = value;
 		else delete next.effort;
 		preferences.reasoning = Object.keys(next).length ? next : undefined;
 	}
 	function setThinking(value: string) {
+		onedit?.();
 		preferences.reasoning = value === '' ? undefined : { enabled: value === 'on' };
 		lastExternalBudget = undefined;
 		budgetDraft = '';
 		budgetBadInput = false;
 	}
 	function handleBudgetInput(event: Event & { currentTarget: HTMLInputElement }) {
+		onedit?.();
 		const input = event.currentTarget;
 		const raw = input.value;
 		const badInput = Boolean(input.validity?.badInput);
@@ -351,10 +380,11 @@
 			subscription && chatGPT.mode !== 'local' && !chatGPT.configured && signedIn
 				? 'ai-unconfigured-help'
 				: undefined,
-			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined,
-			providerOmitted ? 'ai-omitted-provider-error' : undefined
+			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined
 		)}
 		error={connectionError}
+		errorId={providerOmitted ? 'ai-omitted-provider-error' : undefined}
+		invalid={Boolean(connectionError || providerOmitted)}
 		alert
 		{onselect}
 	/>
@@ -497,6 +527,7 @@
 							spellcheck="false"
 							placeholder={provider?.apiKeyHint || 'Your provider API key'}
 							bind:value={apiKey}
+							oninput={() => onedit?.()}
 							disabled={!signedIn}
 							{...field}
 						/>
@@ -545,11 +576,10 @@
 			}))}
 			value={preferences.model}
 			fallback={preferences.model}
-			describedBy={describeBy(
-				!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined,
-				selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined
-			)}
+			describedBy={selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined}
 			error={modelError}
+			errorId={!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined}
+			invalid={Boolean(modelError || (!loading && resolved.modelOmitted))}
 			alert={!connectionError && !apiKeyError}
 			onselect={selectModel}
 			disabled={!signedIn || !models.length}
@@ -568,6 +598,7 @@
 					bind:value={preferences.model}
 					placeholder="Enter model ID…"
 					disabled={!signedIn}
+					oninput={() => onedit?.()}
 					onchange={() => (preferences.reasoning = undefined)}
 					{...field}
 				/>
