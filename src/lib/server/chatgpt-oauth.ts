@@ -7,7 +7,7 @@ import {
 } from './codex-device.ts';
 import { ChatGPTInferenceError } from './chatgpt-inference.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import type { CompanionConfig } from './chatgpt-companion.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from 'jose';
@@ -115,6 +115,13 @@ type PendingTransaction = {
 
 type LocalPendingTransaction = PendingTransaction & { cleanup: () => void };
 
+type ConnectedChatGPTAccount = ChatGPTAccount & { credentialEnvelope: string };
+
+type LoopbackCallbackServer = ReturnType<typeof createServer> & {
+	flavorithmOAuthHost?: string;
+	flavorithmOAuthUri?: string;
+};
+
 type InFlightRefresh = {
 	promise: Promise<string>;
 	forced: boolean;
@@ -135,12 +142,8 @@ function randomValue(bytes = 32): string {
 	return randomBytes(bytes).toString('base64url');
 }
 
-function sha256(value: string): Buffer {
-	return createHash('sha256').update(value).digest();
-}
-
 function sha256Base64Url(value: string): string {
-	return sha256(value).toString('base64url');
+	return hash('sha256', value, 'base64url');
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -276,6 +279,48 @@ function hostedAuthHeadersAndBody(
 		body.set('client_id', config.clientId);
 	}
 	return { headers, body };
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+async function readJsonObject(response: Response): Promise<Record<string, unknown> | null> {
+	try {
+		const payload: unknown = await response.json();
+		return isJsonObject(payload) ? payload : null;
+	} catch {
+		return null;
+	}
+}
+
+async function postAuthenticatedForm(input: {
+	url: string;
+	mode: OAuthMode;
+	clientId: string;
+	params: Record<string, string>;
+	timeoutMs: number;
+	onAuthConfigError?: () => void;
+}): Promise<Response> {
+	let headers: Headers;
+	let body: URLSearchParams;
+	try {
+		({ headers, body } = hostedAuthHeadersAndBody(
+			input.mode,
+			input.clientId,
+			new URLSearchParams(input.params)
+		));
+	} catch (error) {
+		input.onAuthConfigError?.();
+		throw error;
+	}
+	return fetch(input.url, {
+		method: 'POST',
+		headers,
+		body,
+		redirect: 'error',
+		signal: AbortSignal.timeout(input.timeoutMs)
+	});
 }
 
 function validateAccountForReauthorization(
@@ -585,45 +630,15 @@ export async function finishChatGPTCompanion(input: {
 			'The imported ChatGPT token expired. Authorize again.',
 			'chatgpt_pairing_expired'
 		);
-	const identity = await verifyIdentityToken(
-		parsed.credentials.idToken,
-		imported.clientId,
-		setup.nonce
-	);
-	if (setup.accountId) {
-		const previous = getChatGPTAccount(input.userId, setup.accountId);
-		if (
-			!previous ||
-			previous.mode !== 'local' ||
-			previous.clientId !== imported.clientId ||
-			previous.subject !== identity.sub
-		)
-			throw new ChatGPTOAuthError(
-				401,
-				'Authorize the same ChatGPT account, or add a new account.',
-				'chatgpt_account_mismatch'
-			);
-	}
-	if (!isSessionBindingActive(input.userId, input.sessionBinding))
-		throw new ChatGPTOAuthError(
-			401,
-			'Your Flavorithm session has expired.',
-			'chatgpt_session_expired'
-		);
-	const saved = saveChatGPTAccount({
+	const saved = await verifyAndSaveChatGPTAccount({
 		userId: input.userId,
-		...(setup.accountId ? { accountId: setup.accountId } : {}),
+		sessionBinding: input.sessionBinding,
+		accountId: setup.accountId,
 		mode: 'local',
+		enforceAccountMode: true,
 		clientId: imported.clientId,
-		subject: identity.sub!,
-		email:
-			identity.email_verified === true && typeof identity.email === 'string'
-				? identity.email
-				: null,
-		scopes: parsed.scopes,
-		credentials: parsed.credentials,
-		expiresAt: parsed.expiresAt,
-		earliestRefreshAt: parsed.earliestRefreshAt
+		nonce: setup.nonce,
+		parsed
 	});
 	return {
 		connected: true,
@@ -633,16 +648,12 @@ export async function finishChatGPTCompanion(input: {
 }
 
 function setLoopbackCallbackConfiguration(
-	server: ReturnType<typeof createServer>,
+	server: LoopbackCallbackServer,
 	expectedHost: string,
 	callbackUri: string
 ): void {
-	const marker = server as typeof server & {
-		flavorithmOAuthHost?: string;
-		flavorithmOAuthUri?: string;
-	};
-	marker.flavorithmOAuthHost = expectedHost;
-	marker.flavorithmOAuthUri = callbackUri;
+	server.flavorithmOAuthHost = expectedHost;
+	server.flavorithmOAuthUri = callbackUri;
 }
 
 function htmlResponse(
@@ -700,7 +711,7 @@ function sendNodeHtml(response: ServerResponse, result: Response): Promise<void>
 async function onLoopbackCallback(
 	request: IncomingMessage,
 	response: ServerResponse,
-	pending: PendingTransaction,
+	pending: LocalPendingTransaction,
 	expectedHost: string,
 	callbackUri: string
 ): Promise<void> {
@@ -742,7 +753,14 @@ async function onLoopbackCallback(
 		);
 		return;
 	}
-	const callbackResponse = await finishCallback(url, pending.stateHash, pending);
+	if (!validateCallbackStateHash(url, { expectedStateHash: pending.stateHash })) {
+		await sendNodeHtml(
+			response,
+			htmlResponse('This ChatGPT connection could not be verified.', undefined, false, 400)
+		);
+		return;
+	}
+	const callbackResponse = await finishCallback(url, pending);
 	await sendNodeHtml(response, callbackResponse);
 }
 
@@ -753,83 +771,65 @@ async function exchangeAuthorizationCode(input: {
 	verifier: string;
 	redirectUri: string;
 }): Promise<Record<string, unknown>> {
-	const body = new URLSearchParams({
-		grant_type: 'authorization_code',
-		code: input.code,
-		code_verifier: input.verifier,
-		redirect_uri: input.redirectUri,
-		resource: OPENAI_RESOURCE
-	});
-	const { headers, body: authenticatedBody } = hostedAuthHeadersAndBody(
-		input.mode,
-		input.clientId,
-		body
-	);
 	let response: Response;
 	try {
-		response = await fetch(OPENAI_TOKEN_URL, {
-			method: 'POST',
-			headers,
-			body: authenticatedBody,
-			redirect: 'error',
-			signal: AbortSignal.timeout(15_000)
+		response = await postAuthenticatedForm({
+			url: OPENAI_TOKEN_URL,
+			mode: input.mode,
+			clientId: input.clientId,
+			params: {
+				grant_type: 'authorization_code',
+				code: input.code,
+				code_verifier: input.verifier,
+				redirect_uri: input.redirectUri,
+				resource: OPENAI_RESOURCE
+			},
+			timeoutMs: 15_000
 		});
-	} catch {
+	} catch (error) {
+		if (error instanceof ChatGPTOAuthError) throw error;
 		throw new ChatGPTOAuthError(
 			502,
 			'ChatGPT authorization could not be completed. Please try again.',
 			'chatgpt_token_exchange_failed'
 		);
 	}
-	let payload: unknown;
+	const payload = await readJsonObject(response);
+	if (!response.ok || !payload) {
+		throw new ChatGPTOAuthError(
+			502,
+			'ChatGPT authorization could not be completed. Please try again.',
+			'chatgpt_token_exchange_failed'
+		);
+	}
+	return payload;
+}
+
+async function fetchDiscoveryEndpoint(
+	field: 'jwks_uri' | 'revocation_endpoint',
+	timeoutMs: number
+): Promise<URL | null> {
 	try {
-		payload = await response.json();
+		const response = await fetch(OPENAI_DISCOVERY_URL, {
+			redirect: 'error',
+			signal: AbortSignal.timeout(timeoutMs)
+		});
+		if (!response.ok) return null;
+		const discovery = await readJsonObject(response);
+		if (!discovery || discovery.issuer !== OPENAI_ISSUER) return null;
+		const endpoint = discovery[field];
+		if (typeof endpoint !== 'string') return null;
+		const url = new URL(endpoint);
+		return url.protocol === 'https:' && url.hostname === 'auth.openai.com' ? url : null;
 	} catch {
-		payload = null;
+		return null;
 	}
-	if (!response.ok || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
-		throw new ChatGPTOAuthError(
-			502,
-			'ChatGPT authorization could not be completed. Please try again.',
-			'chatgpt_token_exchange_failed'
-		);
-	}
-	return payload as Record<string, unknown>;
 }
 
 async function getJwks(): Promise<ReturnType<typeof createRemoteJWKSet>> {
 	if (remoteJwks) return remoteJwks;
-	let discovery: unknown;
-	try {
-		const response = await fetch(OPENAI_DISCOVERY_URL, {
-			redirect: 'error',
-			signal: AbortSignal.timeout(10_000)
-		});
-		if (!response.ok) throw new Error('discovery unavailable');
-		discovery = await response.json();
-	} catch {
-		throw new ChatGPTOAuthError(
-			503,
-			'ChatGPT identity verification is temporarily unavailable.',
-			'chatgpt_identity_unavailable'
-		);
-	}
-	const jwksUri =
-		discovery && typeof discovery === 'object' && 'jwks_uri' in discovery
-			? (discovery as { jwks_uri?: unknown }).jwks_uri
-			: null;
-	if (typeof jwksUri !== 'string') {
-		throw new ChatGPTOAuthError(
-			503,
-			'ChatGPT identity verification is temporarily unavailable.',
-			'chatgpt_identity_unavailable'
-		);
-	}
-	const issuer =
-		discovery && typeof discovery === 'object' && 'issuer' in discovery
-			? (discovery as { issuer?: unknown }).issuer
-			: null;
-	if (issuer !== OPENAI_ISSUER) {
+	const jwksUrl = await fetchDiscoveryEndpoint('jwks_uri', 10_000);
+	if (!jwksUrl) {
 		throw new ChatGPTOAuthError(
 			503,
 			'ChatGPT identity verification is temporarily unavailable.',
@@ -837,11 +837,8 @@ async function getJwks(): Promise<ReturnType<typeof createRemoteJWKSet>> {
 		);
 	}
 	try {
-		const url = new URL(jwksUri);
-		if (url.protocol !== 'https:' || url.hostname !== 'auth.openai.com')
-			throw new Error('invalid JWKS host');
-		remoteJwks = createRemoteJWKSet(url, {
-			[customFetch]: (jwksUrl, options) => fetch(jwksUrl, { ...options, redirect: 'error' })
+		remoteJwks = createRemoteJWKSet(jwksUrl, {
+			[customFetch]: (url, options) => fetch(url, { ...options, redirect: 'error' })
 		});
 		return remoteJwks;
 	} catch {
@@ -947,24 +944,87 @@ function takePending(
 	return current;
 }
 
-async function finishCallback(
+function validateCallbackStateHash(
 	url: URL,
-	stateHash: string,
-	transaction?: PendingTransaction
-): Promise<Response> {
+	options?: { maxLength?: number; expectedStateHash?: string }
+): string | null {
 	const state = url.searchParams.get('state');
 	if (
 		!state ||
-		url.searchParams.getAll('state').length !== 1 ||
-		sha256Base64Url(state) !== stateHash
+		(options?.maxLength !== undefined && state.length > options.maxLength) ||
+		url.searchParams.getAll('state').length !== 1
 	) {
-		return htmlResponse('This ChatGPT connection could not be verified.', undefined, false, 400);
+		return null;
 	}
-	const pending = transaction
-		? transaction.mode === 'local'
-			? takePending(stateHash, transaction as LocalPendingTransaction)
-			: transaction
-		: null;
+	const stateHash = sha256Base64Url(state);
+	if (options?.expectedStateHash !== undefined && stateHash !== options.expectedStateHash) {
+		return null;
+	}
+	return stateHash;
+}
+
+async function verifyAndSaveChatGPTAccount(input: {
+	userId: string;
+	sessionBinding: string;
+	accountId?: string;
+	mode: OAuthMode;
+	enforceAccountMode: boolean;
+	clientId: string;
+	nonce: string;
+	parsed: ReturnType<typeof validateTokenResponse>;
+}): Promise<ChatGPTAccount> {
+	const identity = await verifyIdentityToken(
+		input.parsed.credentials.idToken,
+		input.clientId,
+		input.nonce
+	);
+	if (input.accountId) {
+		const previous = getChatGPTAccount(input.userId, input.accountId);
+		if (
+			!previous ||
+			(input.enforceAccountMode && previous.mode !== input.mode) ||
+			previous.clientId !== input.clientId ||
+			previous.subject !== identity.sub
+		) {
+			throw new ChatGPTOAuthError(
+				401,
+				'Authorize the same ChatGPT account, or add a new account.',
+				'chatgpt_account_mismatch'
+			);
+		}
+	}
+	if (!isSessionBindingActive(input.userId, input.sessionBinding)) {
+		throw new ChatGPTOAuthError(
+			401,
+			'Your Flavorithm session has expired.',
+			'chatgpt_session_expired'
+		);
+	}
+	return saveChatGPTAccount({
+		userId: input.userId,
+		...(input.accountId ? { accountId: input.accountId } : {}),
+		mode: input.mode,
+		clientId: input.clientId,
+		subject: identity.sub!,
+		email:
+			identity.email_verified === true && typeof identity.email === 'string'
+				? identity.email
+				: null,
+		scopes: input.parsed.scopes,
+		credentials: input.parsed.credentials,
+		expiresAt: input.parsed.expiresAt,
+		earliestRefreshAt: input.parsed.earliestRefreshAt
+	});
+}
+
+async function finishCallback(
+	url: URL,
+	transaction: PendingTransaction | LocalPendingTransaction
+): Promise<Response> {
+	const pending =
+		transaction.mode === 'local'
+			? takePending(transaction.stateHash, transaction as LocalPendingTransaction)
+			: transaction;
 	if (!pending)
 		return htmlResponse(
 			'This ChatGPT connection has expired or was already used.',
@@ -979,17 +1039,6 @@ async function finishCallback(
 			false,
 			401
 		);
-	}
-	if (pending.mode === 'hosted') {
-		const configured = hostedClientConfig();
-		if (!configured || url.origin + url.pathname !== configured.redirectUri) {
-			return htmlResponse(
-				'This callback could not be matched to the hosted OAuth configuration.',
-				pending.appOrigin,
-				false,
-				400
-			);
-		}
 	}
 	if (
 		url.searchParams.getAll('code').length > 1 ||
@@ -1061,41 +1110,15 @@ async function finishCallback(
 			redirectUri: pending.redirectUri
 		});
 		const parsed = validateTokenResponse(response);
-		const identity = await verifyIdentityToken(parsed.credentials.idToken, clientId, pending.nonce);
-		if (pending.accountId) {
-			const selected = getChatGPTAccount(pending.userId, pending.accountId);
-			if (!selected || selected.clientId !== clientId || selected.subject !== identity.sub) {
-				return htmlResponse(
-					'The signed-in ChatGPT account does not match the selected connection.',
-					pending.appOrigin,
-					false,
-					401
-				);
-			}
-		}
-		const email =
-			identity.email_verified === true && typeof identity.email === 'string'
-				? identity.email
-				: null;
-		if (!isSessionBindingActive(pending.userId, pending.sessionBinding)) {
-			return htmlResponse(
-				'Your Flavorithm session expired. Return to the app and sign in again.',
-				pending.appOrigin,
-				false,
-				401
-			);
-		}
-		saveChatGPTAccount({
+		await verifyAndSaveChatGPTAccount({
 			userId: pending.userId,
-			...(pending.accountId ? { accountId: pending.accountId } : {}),
+			sessionBinding: pending.sessionBinding,
+			accountId: pending.accountId,
 			mode: pending.mode,
+			enforceAccountMode: false,
 			clientId,
-			subject: identity.sub!,
-			email,
-			scopes: parsed.scopes,
-			credentials: parsed.credentials,
-			expiresAt: parsed.expiresAt,
-			earliestRefreshAt: parsed.earliestRefreshAt
+			nonce: pending.nonce,
+			parsed
 		});
 		return htmlResponse(
 			'Your ChatGPT account is connected. Return to Flavorithm to choose it for AI requests.',
@@ -1106,9 +1129,13 @@ async function finishCallback(
 		if (error instanceof ChatGPTOAuthError) {
 			const status = error.status >= 500 ? 502 : error.status;
 			const message =
-				error.status === 401
-					? 'ChatGPT identity could not be verified. Return to Flavorithm and start again.'
-					: 'ChatGPT could not complete the connection. Return to Flavorithm and try again.';
+				error.code === 'chatgpt_account_mismatch'
+					? 'The signed-in ChatGPT account does not match the selected connection.'
+					: error.code === 'chatgpt_session_expired'
+						? 'Your Flavorithm session expired. Return to the app and sign in again.'
+						: error.status === 401
+							? 'ChatGPT identity could not be verified. Return to Flavorithm and start again.'
+							: 'ChatGPT could not complete the connection. Return to Flavorithm and try again.';
 			return htmlResponse(message, pending.appOrigin, false, status);
 		}
 		return htmlResponse(
@@ -1120,16 +1147,12 @@ async function finishCallback(
 	}
 }
 
-function serverCallbackConfiguration(server: ReturnType<typeof createServer>): {
+function serverCallbackConfiguration(server: LoopbackCallbackServer): {
 	host: string;
 	uri: string;
 } | null {
-	const marker = server as typeof server & {
-		flavorithmOAuthHost?: string;
-		flavorithmOAuthUri?: string;
-	};
-	return marker.flavorithmOAuthHost && marker.flavorithmOAuthUri
-		? { host: marker.flavorithmOAuthHost, uri: marker.flavorithmOAuthUri }
+	return server.flavorithmOAuthHost && server.flavorithmOAuthUri
+		? { host: server.flavorithmOAuthHost, uri: server.flavorithmOAuthUri }
 		: null;
 }
 
@@ -1143,8 +1166,8 @@ export async function handleHostedChatGPTCallback(
 	if (url.href.length > 8_192) {
 		return htmlResponse('This callback request could not be accepted.', undefined, false, 413);
 	}
-	const state = url.searchParams.get('state');
-	if (!state || state.length > 256 || url.searchParams.getAll('state').length !== 1) {
+	const stateHash = validateCallbackStateHash(url, { maxLength: 256 });
+	if (!stateHash) {
 		return htmlResponse('This ChatGPT connection could not be verified.', undefined, false, 400);
 	}
 	const expected = hostedClientConfig();
@@ -1156,7 +1179,6 @@ export async function handleHostedChatGPTCallback(
 			400
 		);
 	}
-	const stateHash = sha256Base64Url(state);
 	let consumed: ReturnType<typeof consumeHostedOAuthTransaction>;
 	try {
 		consumed = consumeHostedOAuthTransaction(stateHash);
@@ -1178,10 +1200,8 @@ export async function handleHostedChatGPTCallback(
 	}
 	let pending: PendingTransaction;
 	try {
-		const value: unknown = JSON.parse(consumed.payload);
-		if (!value || typeof value !== 'object' || Array.isArray(value))
-			throw new Error('Invalid payload');
-		const candidate = value as Record<string, unknown>;
+		const candidate: unknown = JSON.parse(consumed.payload);
+		if (!isJsonObject(candidate)) throw new Error('Invalid payload');
 		if (
 			candidate.stateHash !== stateHash ||
 			candidate.userId !== consumed.userId ||
@@ -1210,20 +1230,7 @@ export async function handleHostedChatGPTCallback(
 	if (pending.userId !== context.userId || pending.sessionBinding !== context.sessionBinding) {
 		return htmlResponse('Your Flavorithm session could not be verified.', undefined, false, 401);
 	}
-	return finishCallback(url, stateHash, pending);
-}
-
-function endpointFromDiscovery(value: unknown): string | null {
-	if (!value || typeof value !== 'object') return null;
-	if ((value as { issuer?: unknown }).issuer !== OPENAI_ISSUER) return null;
-	const endpoint = (value as { revocation_endpoint?: unknown }).revocation_endpoint;
-	if (typeof endpoint !== 'string') return null;
-	try {
-		const url = new URL(endpoint);
-		return url.protocol === 'https:' && url.hostname === 'auth.openai.com' ? url.toString() : null;
-	} catch {
-		return null;
-	}
+	return finishCallback(url, pending);
 }
 
 export async function disconnectChatGPTAccount(
@@ -1265,45 +1272,31 @@ export async function disconnectChatGPTAccount(
 			}
 		}
 		if (!credentials?.refreshToken) return { remoteRevoked: false };
-		try {
-			const discoveryResponse = await fetch(OPENAI_DISCOVERY_URL, {
-				redirect: 'error',
-				signal: AbortSignal.timeout(8_000)
-			});
-			const discovery = discoveryResponse.ok ? await discoveryResponse.json() : null;
-			const endpoint = endpointFromDiscovery(discovery);
-			if (endpoint) {
-				for (let attempt = 0; attempt < 3; attempt += 1) {
-					const body = new URLSearchParams({
-						token: credentials.refreshToken,
-						token_type_hint: 'refresh_token'
+		const endpoint =
+			(await fetchDiscoveryEndpoint('revocation_endpoint', 8_000))?.toString() ?? null;
+		if (endpoint) {
+			for (let attempt = 0; attempt < 3; attempt += 1) {
+				try {
+					const response = await postAuthenticatedForm({
+						url: endpoint,
+						mode: account.mode,
+						clientId: account.clientId,
+						params: {
+							token: credentials.refreshToken,
+							token_type_hint: 'refresh_token'
+						},
+						timeoutMs: 8_000
 					});
-					const { headers, body: authenticatedBody } = hostedAuthHeadersAndBody(
-						account.mode,
-						account.clientId,
-						body
-					);
-					try {
-						const response = await fetch(endpoint, {
-							method: 'POST',
-							headers,
-							body: authenticatedBody,
-							redirect: 'error',
-							signal: AbortSignal.timeout(8_000)
-						});
-						if (response.status === 200) {
-							remoteRevoked = true;
-							break;
-						}
-						if (response.status < 500 || attempt === 2) break;
-					} catch {
-						if (attempt === 2) break;
+					if (response.status === 200) {
+						remoteRevoked = true;
+						break;
 					}
-					await delay(150 * (attempt + 1));
+					if (response.status < 500 || attempt === 2) break;
+				} catch (error) {
+					if (error instanceof ChatGPTOAuthError || attempt === 2) break;
 				}
+				await delay(150 * (attempt + 1));
 			}
-		} catch {
-			remoteRevoked = false;
 		}
 	} finally {
 		if (!clearChatGPTCredentials(userId, accountId, leaseToken)) {
@@ -1343,6 +1336,134 @@ function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): 
 	return null;
 }
 
+function requireConnectedAccount(
+	account: ChatGPTAccount | null | undefined
+): ConnectedChatGPTAccount {
+	if (!account?.credentialEnvelope) {
+		throw new ChatGPTOAuthError(
+			401,
+			'Reconnect this ChatGPT account to continue.',
+			'chatgpt_account_reauth_required'
+		);
+	}
+	return account as ConnectedChatGPTAccount;
+}
+
+function decryptAccountCredentials(
+	userId: string,
+	account: ChatGPTAccount | null | undefined
+): ChatGPTCredentials {
+	const connected = requireConnectedAccount(account);
+	try {
+		return decryptChatGPTCredentials(
+			userId,
+			connected.id,
+			connected.mode,
+			connected.credentialEnvelope
+		);
+	} catch {
+		throw new ChatGPTOAuthError(
+			503,
+			'ChatGPT credentials could not be read securely.',
+			'chatgpt_credentials_unavailable'
+		);
+	}
+}
+
+type RefreshGuardResult =
+	| { kind: 'reuse'; accessToken: string }
+	| {
+			kind: 'refresh';
+			account: ConnectedChatGPTAccount;
+			credentials: ChatGPTCredentials;
+			cooldownKey: string;
+	  };
+
+function inspectAccountForRefresh(input: {
+	userId: string;
+	accountId: string;
+	force: boolean;
+	rejectedAccessToken?: string;
+	baselineAccessToken?: string;
+	baselineRefreshToken?: string | null;
+	leaseToken?: string;
+}): RefreshGuardResult {
+	const account = getChatGPTAccount(input.userId, input.accountId);
+	if (!account) {
+		throw new ChatGPTOAuthError(404, 'ChatGPT account was not found.', 'chatgpt_account_not_found');
+	}
+	if (
+		!account.scopes.includes('chatgpt.tokens.use.direct') &&
+		account.clientId !== CODEX_CLIENT_ID
+	) {
+		throw new ChatGPTOAuthError(
+			403,
+			'ChatGPT plan access was not approved for this account.',
+			'chatgpt_plan_scope_missing'
+		);
+	}
+	const credentials = decryptAccountCredentials(input.userId, account);
+	const connected = account as ConnectedChatGPTAccount;
+	const now = Date.now();
+	const cooldownKey = `${input.userId}:${connected.id}`;
+	const activeCooldown = forcedRefreshCooldowns.get(cooldownKey);
+	const inForcedCooldown =
+		activeCooldown !== undefined &&
+		activeCooldown.until > now &&
+		connected.credentialEnvelope === activeCooldown.credentialEnvelope;
+	if (activeCooldown && !inForcedCooldown) {
+		forcedRefreshCooldowns.delete(cooldownKey);
+	}
+	if (input.force) {
+		if (
+			connected.expiresAt > now &&
+			((input.rejectedAccessToken && credentials.accessToken !== input.rejectedAccessToken) ||
+				(input.baselineAccessToken !== undefined &&
+					credentials.accessToken !== input.baselineAccessToken) ||
+				(input.baselineRefreshToken !== undefined &&
+					credentials.refreshToken !== input.baselineRefreshToken))
+		) {
+			return { kind: 'reuse', accessToken: credentials.accessToken };
+		}
+	} else if (
+		connected.expiresAt > now + ACCESS_TOKEN_EARLY_REFRESH_MS ||
+		(connected.expiresAt > now && connected.earliestRefreshAt > now)
+	) {
+		return { kind: 'reuse', accessToken: credentials.accessToken };
+	}
+
+	if (input.leaseToken !== undefined) {
+		if (!credentials.refreshToken) {
+			clearChatGPTCredentials(input.userId, connected.id, input.leaseToken);
+			forcedRefreshCooldowns.delete(cooldownKey);
+			throw new ChatGPTOAuthError(
+				401,
+				'Reconnect this ChatGPT account to continue.',
+				'chatgpt_account_reauth_required'
+			);
+		}
+		if (connected.earliestRefreshAt > now || (input.force && inForcedCooldown)) {
+			throw new ChatGPTOAuthError(
+				503,
+				'ChatGPT access is temporarily waiting to refresh. Please retry shortly.',
+				'chatgpt_refresh_not_ready'
+			);
+		}
+	} else if (
+		credentials.refreshToken &&
+		(connected.earliestRefreshAt > now || (input.force && inForcedCooldown)) &&
+		(connected.refreshLockUntil ?? 0) <= now
+	) {
+		throw new ChatGPTOAuthError(
+			503,
+			'ChatGPT access is temporarily waiting to refresh. Please retry shortly.',
+			'chatgpt_refresh_not_ready'
+		);
+	}
+
+	return { kind: 'refresh', account: connected, credentials, cooldownKey };
+}
+
 async function refreshAccountAccessToken(
 	userId: string,
 	accountId: string,
@@ -1354,86 +1475,18 @@ async function refreshAccountAccessToken(
 	let baselineRefreshToken: string | null | undefined;
 	const deadline = Date.now() + 20_000;
 	while (Date.now() < deadline) {
-		const preLeaseAccount = getChatGPTAccount(userId, accountId);
-		if (!preLeaseAccount)
-			throw new ChatGPTOAuthError(
-				404,
-				'ChatGPT account was not found.',
-				'chatgpt_account_not_found'
-			);
-		if (
-			!preLeaseAccount.scopes.includes('chatgpt.tokens.use.direct') &&
-			preLeaseAccount.clientId !== CODEX_CLIENT_ID
-		) {
-			throw new ChatGPTOAuthError(
-				403,
-				'ChatGPT plan access was not approved for this account.',
-				'chatgpt_plan_scope_missing'
-			);
-		}
-		if (!preLeaseAccount.credentialEnvelope) {
-			throw new ChatGPTOAuthError(
-				401,
-				'Reconnect this ChatGPT account to continue.',
-				'chatgpt_account_reauth_required'
-			);
-		}
-		let preLeaseCredentials: ChatGPTCredentials;
-		try {
-			preLeaseCredentials = decryptChatGPTCredentials(
-				userId,
-				preLeaseAccount.id,
-				preLeaseAccount.mode,
-				preLeaseAccount.credentialEnvelope
-			);
-		} catch {
-			throw new ChatGPTOAuthError(
-				503,
-				'ChatGPT credentials could not be read securely.',
-				'chatgpt_credentials_unavailable'
-			);
-		}
-		const now = Date.now();
-		const cooldownKey = `${userId}:${preLeaseAccount.id}`;
-		const activeCooldown = forcedRefreshCooldowns.get(cooldownKey);
-		const inForcedCooldown =
-			activeCooldown !== undefined &&
-			activeCooldown.until > now &&
-			preLeaseAccount.credentialEnvelope === activeCooldown.credentialEnvelope;
-		if (activeCooldown && !inForcedCooldown) {
-			forcedRefreshCooldowns.delete(cooldownKey);
-		}
-		if (force) {
-			if (
-				preLeaseAccount.expiresAt > now &&
-				((rejectedAccessToken && preLeaseCredentials.accessToken !== rejectedAccessToken) ||
-					(baselineAccessToken !== undefined &&
-						preLeaseCredentials.accessToken !== baselineAccessToken) ||
-					(baselineRefreshToken !== undefined &&
-						preLeaseCredentials.refreshToken !== baselineRefreshToken))
-			) {
-				return preLeaseCredentials.accessToken;
-			}
-		} else {
-			if (preLeaseAccount.expiresAt > now + ACCESS_TOKEN_EARLY_REFRESH_MS)
-				return preLeaseCredentials.accessToken;
-			if (preLeaseAccount.expiresAt > now && preLeaseAccount.earliestRefreshAt > now)
-				return preLeaseCredentials.accessToken;
-		}
-		baselineAccessToken ??= preLeaseCredentials.accessToken;
+		const preLease = inspectAccountForRefresh({
+			userId,
+			accountId,
+			force,
+			rejectedAccessToken,
+			baselineAccessToken,
+			baselineRefreshToken
+		});
+		if (preLease.kind === 'reuse') return preLease.accessToken;
+		baselineAccessToken ??= preLease.credentials.accessToken;
 		if (baselineRefreshToken === undefined) {
-			baselineRefreshToken = preLeaseCredentials.refreshToken;
-		}
-		if (
-			preLeaseCredentials.refreshToken &&
-			(preLeaseAccount.earliestRefreshAt > now || (force && inForcedCooldown)) &&
-			(preLeaseAccount.refreshLockUntil ?? 0) <= now
-		) {
-			throw new ChatGPTOAuthError(
-				503,
-				'ChatGPT access is temporarily waiting to refresh. Please retry shortly.',
-				'chatgpt_refresh_not_ready'
-			);
+			baselineRefreshToken = preLease.credentials.refreshToken;
 		}
 
 		const leaseNow = Date.now();
@@ -1441,7 +1494,7 @@ async function refreshAccountAccessToken(
 		if (
 			!claimChatGPTRefreshLease(
 				userId,
-				preLeaseAccount.id,
+				preLease.account.id,
 				leaseToken,
 				leaseNow + REFRESH_LEASE_MS,
 				leaseNow
@@ -1451,83 +1504,18 @@ async function refreshAccountAccessToken(
 			continue;
 		}
 		try {
-			const account = getChatGPTAccount(userId, preLeaseAccount.id);
-			if (!account) {
-				throw new ChatGPTOAuthError(
-					404,
-					'ChatGPT account was not found.',
-					'chatgpt_account_not_found'
-				);
-			}
-			if (
-				!account.scopes.includes('chatgpt.tokens.use.direct') &&
-				account.clientId !== CODEX_CLIENT_ID
-			) {
-				throw new ChatGPTOAuthError(
-					403,
-					'ChatGPT plan access was not approved for this account.',
-					'chatgpt_plan_scope_missing'
-				);
-			}
-			if (!account.credentialEnvelope) {
-				throw new ChatGPTOAuthError(
-					401,
-					'Reconnect this ChatGPT account to continue.',
-					'chatgpt_account_reauth_required'
-				);
-			}
-			let credentials: ChatGPTCredentials;
-			try {
-				credentials = decryptChatGPTCredentials(
-					userId,
-					account.id,
-					account.mode,
-					account.credentialEnvelope
-				);
-			} catch {
-				throw new ChatGPTOAuthError(
-					503,
-					'ChatGPT credentials could not be read securely.',
-					'chatgpt_credentials_unavailable'
-				);
-			}
-			const leasedNow = Date.now();
-			const leasedCooldown = forcedRefreshCooldowns.get(cooldownKey);
-			const leasedInForcedCooldown =
-				leasedCooldown !== undefined &&
-				leasedCooldown.until > leasedNow &&
-				account.credentialEnvelope === leasedCooldown.credentialEnvelope;
-			if (force) {
-				if (
-					account.expiresAt > leasedNow &&
-					((rejectedAccessToken && credentials.accessToken !== rejectedAccessToken) ||
-						credentials.accessToken !== baselineAccessToken ||
-						credentials.refreshToken !== baselineRefreshToken)
-				) {
-					return credentials.accessToken;
-				}
-			} else {
-				if (account.expiresAt > leasedNow + ACCESS_TOKEN_EARLY_REFRESH_MS)
-					return credentials.accessToken;
-				if (account.expiresAt > leasedNow && account.earliestRefreshAt > leasedNow)
-					return credentials.accessToken;
-			}
-			if (!credentials.refreshToken) {
-				clearChatGPTCredentials(userId, account.id, leaseToken);
-				forcedRefreshCooldowns.delete(cooldownKey);
-				throw new ChatGPTOAuthError(
-					401,
-					'Reconnect this ChatGPT account to continue.',
-					'chatgpt_account_reauth_required'
-				);
-			}
-			if (account.earliestRefreshAt > leasedNow || (force && leasedInForcedCooldown)) {
-				throw new ChatGPTOAuthError(
-					503,
-					'ChatGPT access is temporarily waiting to refresh. Please retry shortly.',
-					'chatgpt_refresh_not_ready'
-				);
-			}
+			const leased = inspectAccountForRefresh({
+				userId,
+				accountId: preLease.account.id,
+				force,
+				rejectedAccessToken,
+				baselineAccessToken,
+				baselineRefreshToken,
+				leaseToken
+			});
+			if (leased.kind === 'reuse') return leased.accessToken;
+			const { account, credentials, cooldownKey } = leased;
+			const refreshToken = credentials.refreshToken!;
 
 			const recordRefreshCooldown = (cooldownMs = REFRESH_FAILURE_COOLDOWN_MS) => {
 				const until = Date.now() + cooldownMs;
@@ -1552,53 +1540,31 @@ async function refreshAccountAccessToken(
 				);
 			};
 
-			const body = new URLSearchParams({
-				grant_type: 'refresh_token',
-				refresh_token: credentials.refreshToken,
-				...(account.clientId === CODEX_CLIENT_ID ? {} : { resource: OPENAI_RESOURCE })
-			});
-			let headers: Headers;
-			let authenticatedBody: URLSearchParams;
-			try {
-				({ headers, body: authenticatedBody } = hostedAuthHeadersAndBody(
-					account.mode,
-					account.clientId,
-					body
-				));
-			} catch (error) {
-				recordRefreshCooldown();
-				throw error;
-			}
 			let response: Response;
 			try {
-				response = await fetch(
-					account.clientId === CODEX_CLIENT_ID ? CODEX_TOKEN_URL : OPENAI_TOKEN_URL,
-					{
-						method: 'POST',
-						headers,
-						body: authenticatedBody,
-						redirect: 'error',
-						signal: AbortSignal.timeout(12_000)
-					}
-				);
-			} catch {
+				response = await postAuthenticatedForm({
+					url: account.clientId === CODEX_CLIENT_ID ? CODEX_TOKEN_URL : OPENAI_TOKEN_URL,
+					mode: account.mode,
+					clientId: account.clientId,
+					params: {
+						grant_type: 'refresh_token',
+						refresh_token: refreshToken,
+						...(account.clientId === CODEX_CLIENT_ID ? {} : { resource: OPENAI_RESOURCE })
+					},
+					timeoutMs: 12_000,
+					onAuthConfigError: () => recordRefreshCooldown()
+				});
+			} catch (error) {
+				if (error instanceof ChatGPTOAuthError) throw error;
 				return failTransientRefresh();
 			}
-			let responseBody: unknown;
-			try {
-				responseBody = await response.json();
-			} catch {
-				responseBody = null;
-			}
+			const responseBody = await readJsonObject(response);
 			if (!response.ok) {
-				const providerError =
-					responseBody && typeof responseBody === 'object' && 'error' in responseBody
-						? (responseBody as { error?: unknown }).error
-						: null;
+				const providerError = responseBody?.error;
 				const errorCode =
 					typeof providerError === 'string'
 						? providerError
-						: providerError && typeof providerError === 'object' && 'code' in providerError
+						: isJsonObject(providerError)
 							? providerError.code
 							: null;
 				if (typeof errorCode === 'string' && TERMINAL_REFRESH_ERROR_CODES.has(errorCode)) {
@@ -1613,13 +1579,7 @@ async function refreshAccountAccessToken(
 							latest.expiresAt > Date.now()
 						) {
 							try {
-								const rotated = decryptChatGPTCredentials(
-									userId,
-									latest.id,
-									latest.mode,
-									latest.credentialEnvelope
-								);
-								return rotated.accessToken;
+								return decryptAccountCredentials(userId, latest).accessToken;
 							} catch {
 								// Fall through if the replacement envelope cannot be decrypted.
 							}
@@ -1635,10 +1595,10 @@ async function refreshAccountAccessToken(
 				}
 				return failTransientRefresh(response.headers.get('retry-after'));
 			}
-			if (!responseBody || typeof responseBody !== 'object' || Array.isArray(responseBody)) {
+			if (!responseBody) {
 				return failTransientRefresh();
 			}
-			const refreshResult = responseBody as Record<string, unknown>;
+			const refreshResult = responseBody;
 			if (typeof refreshResult.access_token !== 'string') {
 				return failTransientRefresh();
 			}
@@ -1697,7 +1657,7 @@ async function refreshAccountAccessToken(
 			}
 			return nextCredentials.accessToken;
 		} finally {
-			releaseChatGPTRefreshLease(userId, preLeaseAccount.id, leaseToken);
+			releaseChatGPTRefreshLease(userId, preLease.account.id, leaseToken);
 		}
 	}
 	throw new ChatGPTOAuthError(
@@ -1766,58 +1726,58 @@ export async function forceRefreshChatGPTAccessToken(
 	}
 }
 
-function clearRejectedChatGPTAccessToken(
-	userId: string,
-	accountId: string,
-	rejectedAccessToken: string
-): void {
-	const account = getChatGPTAccount(userId, accountId);
-	if (!account?.credentialEnvelope) return;
+function clearCredentialsUnderLease(input: {
+	userId: string;
+	accountId: string;
+	skipPreLeaseRead?: boolean;
+	shouldAttemptPreLease?: (account: ConnectedChatGPTAccount) => boolean;
+	shouldClear: (account: ConnectedChatGPTAccount) => boolean;
+}): boolean {
+	if (!input.skipPreLeaseRead) {
+		const account = getChatGPTAccount(input.userId, input.accountId);
+		if (!account?.credentialEnvelope) return false;
+		const connected = account as ConnectedChatGPTAccount;
+		if (input.shouldAttemptPreLease && !input.shouldAttemptPreLease(connected)) {
+			return false;
+		}
+	}
 	const leaseToken = randomUUID();
-	if (!claimChatGPTRefreshLease(userId, accountId, leaseToken, Date.now() + REFRESH_LEASE_MS)) {
-		return;
+	if (
+		!claimChatGPTRefreshLease(
+			input.userId,
+			input.accountId,
+			leaseToken,
+			Date.now() + REFRESH_LEASE_MS
+		)
+	) {
+		return false;
 	}
 	try {
-		const latest = getChatGPTAccount(userId, accountId);
-		if (!latest?.credentialEnvelope) return;
-		const stored = decryptChatGPTCredentials(
-			userId,
-			latest.id,
-			latest.mode,
-			latest.credentialEnvelope
-		);
-		if (stored.accessToken === rejectedAccessToken) {
-			clearChatGPTCredentials(userId, accountId, leaseToken);
+		const latest = getChatGPTAccount(input.userId, input.accountId);
+		if (!latest?.credentialEnvelope) return false;
+		let mayClear = false;
+		try {
+			mayClear = input.shouldClear(latest as ConnectedChatGPTAccount);
+		} catch {
+			// Retain stored credentials on transient decryption errors.
+			return false;
 		}
-	} catch {
-		// Retain stored credentials on transient decryption errors.
+		return mayClear ? clearChatGPTCredentials(input.userId, input.accountId, leaseToken) : false;
 	} finally {
-		releaseChatGPTRefreshLease(userId, accountId, leaseToken);
+		releaseChatGPTRefreshLease(input.userId, input.accountId, leaseToken);
 	}
 }
 
 function clearMissingCodexAccountCredentials(userId: string, accountId: string): void {
-	const leaseToken = randomUUID();
-	if (!claimChatGPTRefreshLease(userId, accountId, leaseToken, Date.now() + REFRESH_LEASE_MS)) {
-		return;
-	}
-	try {
-		const latest = getChatGPTAccount(userId, accountId);
-		if (!latest?.credentialEnvelope || latest.clientId !== CODEX_CLIENT_ID) return;
-		const stored = decryptChatGPTCredentials(
-			userId,
-			latest.id,
-			latest.mode,
-			latest.credentialEnvelope
-		);
-		if (!stored.codexAccountId) {
-			clearChatGPTCredentials(userId, accountId, leaseToken);
-		}
-	} catch {
-		// Retain stored credentials on transient decryption errors.
-	} finally {
-		releaseChatGPTRefreshLease(userId, accountId, leaseToken);
-	}
+	clearCredentialsUnderLease({
+		userId,
+		accountId,
+		skipPreLeaseRead: true,
+		shouldClear: (latest) =>
+			latest.clientId === CODEX_CLIENT_ID &&
+			!decryptChatGPTCredentials(userId, latest.id, latest.mode, latest.credentialEnvelope)
+				.codexAccountId
+	});
 }
 
 export function clearTerminalChatGPTCredentials(
@@ -1827,31 +1787,15 @@ export function clearTerminalChatGPTCredentials(
 	expectedCredentialEnvelope?: string
 ): boolean {
 	if (!isTerminalChatGPTRefreshCode(errorCode)) return false;
-	const account = getChatGPTAccount(userId, accountId);
-	if (!account?.credentialEnvelope) return false;
-	if (
-		expectedCredentialEnvelope !== undefined &&
-		account.credentialEnvelope !== expectedCredentialEnvelope
-	) {
-		return false;
-	}
-	const leaseToken = randomUUID();
-	if (!claimChatGPTRefreshLease(userId, accountId, leaseToken, Date.now() + REFRESH_LEASE_MS)) {
-		return false;
-	}
-	try {
-		const latest = getChatGPTAccount(userId, accountId);
-		if (!latest?.credentialEnvelope) return false;
-		if (
-			expectedCredentialEnvelope !== undefined &&
-			latest.credentialEnvelope !== expectedCredentialEnvelope
-		) {
-			return false;
-		}
-		return clearChatGPTCredentials(userId, accountId, leaseToken);
-	} finally {
-		releaseChatGPTRefreshLease(userId, accountId, leaseToken);
-	}
+	const matchesEnvelope = (account: ConnectedChatGPTAccount) =>
+		expectedCredentialEnvelope === undefined ||
+		account.credentialEnvelope === expectedCredentialEnvelope;
+	return clearCredentialsUnderLease({
+		userId,
+		accountId,
+		shouldAttemptPreLease: matchesEnvelope,
+		shouldClear: matchesEnvelope
+	});
 }
 
 export function clearUnusableChatGPTCredentials(
@@ -1859,30 +1803,14 @@ export function clearUnusableChatGPTCredentials(
 	accountId: string,
 	expectedAccessToken?: string
 ): void {
-	const account = getChatGPTAccount(userId, accountId);
-	if (!account?.credentialEnvelope) return;
-	const leaseToken = randomUUID();
-	if (!claimChatGPTRefreshLease(userId, accountId, leaseToken, Date.now() + REFRESH_LEASE_MS)) {
-		return;
-	}
-	try {
-		const latest = getChatGPTAccount(userId, accountId);
-		if (!latest?.credentialEnvelope) return;
-		if (expectedAccessToken !== undefined) {
-			const stored = decryptChatGPTCredentials(
-				userId,
-				latest.id,
-				latest.mode,
-				latest.credentialEnvelope
-			);
-			if (stored.accessToken !== expectedAccessToken) return;
-		}
-		clearChatGPTCredentials(userId, accountId, leaseToken);
-	} catch {
-		// Retain stored credentials on transient decryption errors.
-	} finally {
-		releaseChatGPTRefreshLease(userId, accountId, leaseToken);
-	}
+	clearCredentialsUnderLease({
+		userId,
+		accountId,
+		shouldClear: (latest) =>
+			expectedAccessToken === undefined ||
+			decryptChatGPTCredentials(userId, latest.id, latest.mode, latest.credentialEnvelope)
+				.accessToken === expectedAccessToken
+	});
 }
 
 export function enforceChatGPTStartRateLimit(userId: string, clientAddress: string): void {
@@ -1896,29 +1824,9 @@ function buildChatGPTConnection(
 	fetcher: typeof fetch,
 	accessToken: string
 ) {
-	const account = getChatGPTAccount(userId, accountId);
-	if (!account?.credentialEnvelope)
-		throw new ChatGPTOAuthError(
-			401,
-			'Reconnect this ChatGPT account to continue.',
-			'chatgpt_account_reauth_required'
-		);
+	const account = requireConnectedAccount(getChatGPTAccount(userId, accountId));
 	if (account.clientId !== CODEX_CLIENT_ID) return { accessToken, fetcher, codex: false };
-	let credentials: ChatGPTCredentials;
-	try {
-		credentials = decryptChatGPTCredentials(
-			userId,
-			account.id,
-			account.mode,
-			account.credentialEnvelope
-		);
-	} catch {
-		throw new ChatGPTOAuthError(
-			503,
-			'ChatGPT credentials could not be read securely.',
-			'chatgpt_credentials_unavailable'
-		);
-	}
+	const credentials = decryptAccountCredentials(userId, account);
 	if (!credentials.codexAccountId) {
 		clearMissingCodexAccountCredentials(userId, account.id);
 		throw new ChatGPTOAuthError(
@@ -1974,7 +1882,7 @@ export async function withChatGPTConnection<T>(
 		} catch (retryError) {
 			if (retryError instanceof ChatGPTInferenceError) {
 				if (retryError.status === 401 && !options?.sharedHost) {
-					clearRejectedChatGPTAccessToken(userId, accountId, refreshedToken);
+					clearUnusableChatGPTCredentials(userId, accountId, refreshedToken);
 				} else if (retryError.code === 'subscription_sharing_invalid_user') {
 					Object.assign(retryError, { rejectedAccessToken: refreshedToken });
 				}
