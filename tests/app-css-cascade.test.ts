@@ -526,14 +526,14 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 	);
 	assert.equal(reducedMotionSidebar.length, 1);
 
-	// Preserved edge-case selectors and properties
-	const starterNoteSpan = rules.find(
-		(rule) => rule.media === '@media (max-width: 650px)' && rule.selector === '.starter-note span'
+	// Preserved edge-case selectors and properties (including #176 reflow invariants)
+	const mobileStarterNoteRules = rules.filter(
+		(rule) => rule.media === '@media (max-width: 650px)' && rule.selector === '.starter-note'
 	);
-	assert.ok(starterNoteSpan);
+	assert.equal(mobileStarterNoteRules.length, 1);
 	assert.deepEqual(
-		starterNoteSpan.declarations.map((d) => `${d.prop}: ${d.value}`),
-		['align-items: flex-start']
+		mobileStarterNoteRules[0].declarations.map((d) => `${d.prop}: ${d.value}`),
+		['min-height: 44px', 'padding: 6px 10px', 'margin-bottom: 12px', 'gap: 4px 8px']
 	);
 
 	const mobilePageHeadingPMaxWidth = rules.find(
@@ -545,7 +545,7 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 	assert.ok(mobilePageHeadingPMaxWidth);
 	assert.deepEqual(
 		mobilePageHeadingPMaxWidth.declarations.map((d) => `${d.prop}: ${d.value}`),
-		['max-width: 310px']
+		['max-width: 65ch']
 	);
 
 	const mobileCalendarMealImg = rules.filter(
