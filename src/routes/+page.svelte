@@ -30,7 +30,7 @@
 
 <script lang="ts">
 	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
 	import { focusTrap } from '#lib/focus.ts';
@@ -350,6 +350,8 @@
 	let toastUndo = $state<(() => void) | null>(null);
 	let toastActionLabel = $state('Undo');
 	let toastVersion = 0;
+	let toastReturnFocus: HTMLElement | null = null;
+	let activeToastNode: HTMLElement | null = null;
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -395,7 +397,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -611,6 +614,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -621,6 +630,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -636,14 +646,31 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -1049,31 +1076,114 @@
 				all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
 		)
 	);
+	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
+	let pantryCategoryOverflow = $state({ left: false, right: false });
+	function syncPantryCategoryOverflow() {
+		if (!pantryCategoryTabs) {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		pantryCategoryOverflow = filterTabsOverflow({
+			scrollLeft: pantryCategoryTabs.scrollLeft,
+			clientWidth: pantryCategoryTabs.clientWidth,
+			scrollWidth: pantryCategoryTabs.scrollWidth
+		});
+	}
+	$effect(() => {
+		const currentPage = page;
+		const currentCategory = pantryCategory;
+		const _categories = pantryCategories;
+		const container = pantryCategoryTabs;
+		if (currentPage !== 'pantry' || !container) return;
+		void _categories;
+		let cancelled = false;
+		void tick().then(() => {
+			if (cancelled || pantryCategoryTabs !== container) return;
+			const targetKey = currentCategory.trim().toLowerCase() || 'all';
+			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+			const pill = buttons.find((button) => button.dataset.category === targetKey);
+			if (pill) {
+				const containerRect = container.getBoundingClientRect();
+				const pillRect = pill.getBoundingClientRect();
+				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
+				const left = filterTabScrollTarget({
+					clientWidth: container.clientWidth,
+					scrollWidth: container.scrollWidth,
+					pillLeft,
+					pillWidth: pillRect.width
+				});
+				if (Math.abs(container.scrollLeft - left) > 1) {
+					container.scrollTo({
+						left,
+						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
+					});
+				}
+			}
+			syncPantryCategoryOverflow();
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+	$effect(() => {
+		const container = pantryCategoryTabs;
+		if (!container || typeof window === 'undefined') {
+			pantryCategoryOverflow = { left: false, right: false };
+			return;
+		}
+		syncPantryCategoryOverflow();
+		const observer =
+			typeof ResizeObserver !== 'undefined'
+				? new ResizeObserver(() => syncPantryCategoryOverflow())
+				: null;
+		observer?.observe(container);
+		window.addEventListener('resize', syncPantryCategoryOverflow);
+		void document.fonts?.ready?.then(() => {
+			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
+		});
+		return () => {
+			observer?.disconnect();
+			window.removeEventListener('resize', syncPantryCategoryOverflow);
+		};
+	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
 			pantryDraft = null;
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			await savePantryEdit(false);
+		}
+		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
 		pantryDraft = {
-			id: item.id,
-			quantity: item.quantity,
-			unit: item.unit,
-			category: item.category.trim() || 'Pantry',
-			expires: item.expires ?? ''
+			id: target.id,
+			name: target.name,
+			fallbackQuantity: target.quantity,
+			quantity: target.quantity,
+			unit: target.unit,
+			category: target.category.trim() || 'Pantry',
+			expires: target.expires ?? ''
 		};
 		await tick();
-		document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
+		(
+			document.querySelector<HTMLInputElement>('.pantry-row.editing .pantry-name-input') ??
+			document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')
+		)?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
+			const normalized = normalizePantryDraft(draft, {
+				name: item.name,
+				quantity: item.quantity
+			});
 			const currentCategory = item.category.trim() || 'Pantry';
 			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 			const changed =
+				item.name !== normalized.name ||
 				item.quantity !== normalized.quantity ||
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
@@ -1081,7 +1191,7 @@
 			const updated: AppState['pantry'][number] = {
 				...(changed ? promoteSampleIngredient(item) : item),
 				id: item.id,
-				name: item.name,
+				name: normalized.name,
 				quantity: normalized.quantity,
 				unit: normalized.unit,
 				category: normalized.category
@@ -1205,25 +1315,130 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
+	function isInsideToast(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			activeToastNode &&
+			(node === activeToastNode ||
+				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	}
+	function isFocusInToast(eventTarget?: unknown): boolean {
+		if (isInsideToast(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideToast(active);
+	}
+	function rememberToastReturnFocus(candidate: unknown) {
+		if (!candidate || typeof candidate !== 'object') return;
+		if (typeof document !== 'undefined') {
+			if (candidate === document.body || candidate === document.documentElement) return;
+		}
+		if (isInsideToast(candidate)) return;
+		const element = candidate as HTMLElement;
+		if (typeof element.focus === 'function') {
+			toastReturnFocus = element;
+		}
+	}
+	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
+		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
+		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
+		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
+		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
+		if ((target as HTMLButtonElement).disabled) return false;
+		return true;
+	}
+	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		const shouldRestoreFocus =
+			Boolean(toast) &&
+			(forceRestoreFocus ||
+				isInsideToast(active) ||
+				(restoreFromBody &&
+					typeof document !== 'undefined' &&
+					(active === document.body || active === document.documentElement)));
+		const returnTarget = toastReturnFocus;
+		toast = '';
+		toastUndo = null;
+		toastActionLabel = 'Undo';
+		toastReturnFocus = null;
+		toastVersion++;
+		if (!activeToastNode && typeof document !== 'undefined') {
+			document.documentElement?.style?.removeProperty?.('--toast-clearance');
+		}
+		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
+			returnTarget.focus({ preventScroll: true });
+		}
+	}
+	function trackToastClearance(node: HTMLElement, _message?: string) {
+		activeToastNode = node;
+		const syncClearance = () => {
+			if (activeToastNode !== node || typeof document === 'undefined') return;
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) return;
+			const computedBottom =
+				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+					? Number.parseFloat(window.getComputedStyle(node).bottom)
+					: Number.NaN;
+			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
+			document.documentElement?.style?.setProperty?.(
+				'--toast-clearance',
+				`${Math.ceil(height + bottom + 12)}px`
+			);
+		};
+		const onToastFocusIn = (event: FocusEvent) => {
+			rememberToastReturnFocus(event.relatedTarget);
+		};
+		syncClearance();
+		const observer =
+			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
+		observer?.observe(node);
+		node.addEventListener?.('focusin', onToastFocusIn);
+		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
+		return {
+			update() {
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				node.removeEventListener?.('focusin', onToastFocusIn);
+				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
+				if (activeToastNode === node) {
+					activeToastNode = null;
+					if (typeof document !== 'undefined') {
+						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+					}
+				}
+			}
+		};
+	}
 	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
+		if (typeof document !== 'undefined') {
+			rememberToastReturnFocus(document.activeElement);
+		}
 		toast = message;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
 			? () => {
-					toastUndo = null;
-					toastActionLabel = 'Undo';
-					toast = '';
+					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
+					dismissToast();
 					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
+					if (!toast && canRestoreFocus(restoreTarget)) {
+						restoreTarget.focus({ preventScroll: true });
+					}
 				}
 			: null;
 		const version = ++toastVersion;
 		setTimeout(
 			() => {
 				if (toastVersion === version) {
-					toast = '';
-					toastUndo = null;
-					toastActionLabel = 'Undo';
+					dismissToast();
 				}
 			},
 			undo ? 10000 : 4200
@@ -1699,7 +1914,9 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
@@ -3607,7 +3824,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -4866,7 +5084,9 @@
 	async function exportList() {
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+			.map(
+				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -4929,11 +5149,33 @@
 			}
 		}
 	}
+	function handleWindowFocusIn(e: FocusEvent) {
+		if (toast) rememberToastReturnFocus(e.target);
+	}
 	function handleWindowKeydown(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
+		if (e.key !== 'Escape' || e.defaultPrevented) return;
+		if (toast && isFocusInToast(e.target)) {
+			e.preventDefault?.();
+			dismissToast(true);
+			return;
+		}
 		const overlayOpen = Boolean(modal || selected || editingRecipe || butlerOpen || mobileNav);
-		if (!overlayOpen && pantryDraft) {
-			void cancelPantryEdit();
+		if (!overlayOpen) {
+			if (pantryDraft) {
+				e.preventDefault?.();
+				void cancelPantryEdit();
+				return;
+			}
+			if (page === 'shopping' && editingShoppingId) {
+				e.preventDefault?.();
+				void cancelEditingShoppingItem();
+				return;
+			}
+			if (toast) {
+				e.preventDefault?.();
+				dismissToast(false, true);
+			}
+			return;
 		}
 		mobileNav = false;
 		if (modal) closeDialog();
@@ -4945,10 +5187,9 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
-		}
-		if (!overlayOpen && !e.defaultPrevented && page === 'shopping' && editingShoppingId) {
-			e.preventDefault();
-			void cancelEditingShoppingItem();
+		} else if (butlerOpen) {
+			if (butlerChat?.close) void butlerChat.close();
+			else butlerOpen = false;
 		}
 	}
 </script>
@@ -5023,7 +5264,7 @@
 	><title>{nav.find((item) => item.id === page)?.name || 'Discover'} · Flavorithm</title
 	></svelte:head
 >
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <input
 	class="visually-hidden"
 	tabindex="-1"
@@ -5218,7 +5459,7 @@
 								>
 							</div>
 						</div>
-						<div class="banner-visual">
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
 							<img
 								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 								alt="A colorful bowl of fresh vegetables and greens"
@@ -5344,6 +5585,7 @@
 								<div class="recipe-image">
 									<button
 										class="image-open"
+										use:recipeCover={recipe}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -5352,7 +5594,6 @@
 										aria-label={`Open ${recipe.title}`}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt={recipe.title}
 											loading={i > 2 ? 'lazy' : 'eager'}
 										/></button
@@ -5483,11 +5724,19 @@
 					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
-						<label class="search-box pantry-search">
-							<Search size={17} aria-hidden="true" /><span class="visually-hidden"
-								>Search pantry</span
-							><input type="search" placeholder="Search pantry" bind:value={pantryQuery} />
-						</label>
+						<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
+							<Search size={17} aria-hidden="true" /><input
+								type="search"
+								aria-label="Search pantry"
+								placeholder="Search pantry"
+								bind:value={pantryQuery}
+							/>{#if pantryQuery}<button
+									type="button"
+									class="search-clear"
+									aria-label="Clear search"
+									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+								>{/if}
+						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
@@ -5503,22 +5752,37 @@
 						</div>
 					</div>
 					{#if pantryCategories.length}<div
-							class="filter-tabs pantry-categories"
-							role="group"
-							aria-label="Filter pantry by category"
+							class="filter-tabs-scroll"
+							class:can-scroll-left={pantryCategoryOverflow.left}
+							class:can-scroll-right={pantryCategoryOverflow.right}
 						>
-							<ToggleButton
-								class={{ active: pantryCategory === 'all' }}
-								pressed={pantryCategory === 'all'}
-								onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
-							>{#each pantryCategories as category (category.key)}<ToggleButton
-									class={{ active: pantryCategory.toLowerCase() === category.key }}
-									pressed={pantryCategory.toLowerCase() === category.key}
-									onclick={() =>
-										(pantryCategory =
-											pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
-									>{category.label}</ToggleButton
-								>{/each}
+							<div
+								class="filter-tabs pantry-categories"
+								role="group"
+								aria-label="Filter pantry by category"
+								bind:this={pantryCategoryTabs}
+								onscroll={syncPantryCategoryOverflow}
+							>
+								<ToggleButton
+									data-category="all"
+									class={{ active: pantryCategory === 'all' }}
+									pressed={pantryCategory === 'all'}
+									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+								>{#each pantryCategories as category (category.key)}<ToggleButton
+										data-category={category.key}
+										class={{ active: pantryCategory.toLowerCase() === category.key }}
+										pressed={pantryCategory.toLowerCase() === category.key}
+										onclick={() =>
+											(pantryCategory =
+												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+											class="category-count"
+											>{category.count}<span class="visually-hidden"
+												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+											></span
+										></ToggleButton
+									>{/each}
+							</div>
 						</div>{/if}
 				</div>
 				<div class="pantry-table">
@@ -5553,10 +5817,20 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(item.name)}</span
+														>{ingredientEmoji(pantryDraft.name || item.name)}</span
 													><span class="ingredient-title-line"
-														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
+															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
+																>{item.name}</span
+															></label
+														><input
+															id={`pantry-name-${itemDomId}`}
+															class="pantry-name-input"
+															type="text"
+															maxlength="200"
+															bind:value={pantryDraft.name}
+															onkeydown={handlePantryInputKeydown}
+														/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 													>
 												</span>
 												<div class="pantry-edit-actions">
@@ -5771,6 +6045,7 @@
 												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
 													<button
 														class="meal-open"
+														use:recipeCover={recipe}
 														onclick={() => {
 															selectedMealServings = meal.servings;
 															selectedDetailTab = 'recipe';
@@ -5778,7 +6053,6 @@
 														}}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
-																onerror={(event) => recipeImageError(event, recipe)}
 																alt=""
 																width="180"
 																height="65"
@@ -5824,10 +6098,9 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row">
+								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
 											alt=""
 											width="54"
 											height="48"
@@ -5999,9 +6272,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -6027,7 +6300,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
+										>{formatRecipeQuantity(item.quantity)}
 										{item.unit}<button
 											type="button"
 											class="text-button"
@@ -6073,16 +6346,15 @@
 <div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
 	{scanBusy ? 'Scanning photo for ingredients…' : toast}
 </div>
-{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+{#if toast}<div
+		class="toast"
+		use:trackToastClearance={toast}
+		transition:revealMotion|global={{ y: 25, duration: 250 }}
+	>
 		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
 				>{toastActionLabel}</button
-			>{/if}<button
-			onclick={() => {
-				toast = '';
-				toastUndo = null;
-				toastActionLabel = 'Undo';
-			}}
-			aria-label="Dismiss notification"><X size={16} /></button
+			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
+			><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
@@ -7394,10 +7666,10 @@
 					<div class="pick-list">
 						{#each kitchen.recipes as recipe}<button
 								type="button"
+								use:recipeCover={recipe}
 								onclick={() => choosePickedRecipe(recipe)}
 								><img
 									src={recipe.image || recipePlaceholder(recipe)}
-									onerror={(event) => recipeImageError(event, recipe)}
 									alt=""
 									width="75"
 									height="60"
@@ -7553,6 +7825,7 @@
 		flex-direction: column;
 		gap: 10px;
 		margin: 18px 0 10px;
+		min-width: 0;
 	}
 	.pantry-filter-bar {
 		display: flex;
@@ -7567,13 +7840,26 @@
 		min-height: 44px;
 	}
 	.pantry-search input {
+		flex: 1 1 auto;
 		width: 100%;
 		min-width: 0;
 		font-size: 14px;
 		padding: 9px 10px;
 	}
 	.pantry-categories {
+		position: relative;
 		padding-bottom: 4px;
+	}
+	.pantry-categories :global(button) {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.pantry-categories .category-count,
+	.expiry-filters .expiry-count {
+		min-width: 22px;
+		padding: 2px 5px;
+		background: color-mix(in srgb, currentColor 12%, transparent);
+		text-align: center;
 	}
 	.expiry-filters {
 		display: flex;
@@ -7597,12 +7883,6 @@
 		color: var(--ink);
 		border: 2px solid var(--chip-active-border);
 		font-weight: 700;
-	}
-	.expiry-filters .expiry-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -7743,6 +8023,25 @@
 		justify-content: space-between;
 		gap: 10px;
 		flex-wrap: wrap;
+	}
+	.pantry-edit-header > .pantry-ingredient {
+		flex: 1 1 220px;
+		min-width: 0;
+	}
+	.pantry-edit-header .ingredient-title-line {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.pantry-name-input {
+		flex: 1 1 160px;
+		min-width: 0;
+		min-height: 40px;
+		padding: 7px 9px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.pantry-edit-actions {
 		display: flex;
@@ -8043,6 +8342,14 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-edit-header > .pantry-ingredient {
+			flex: 1 1 100%;
+		}
+		.pantry-name-input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
 		.pantry-edit-fields {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
@@ -8076,6 +8383,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -8097,7 +8444,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -8122,7 +8470,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {
