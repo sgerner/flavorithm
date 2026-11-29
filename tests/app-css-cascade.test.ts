@@ -522,9 +522,14 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 
 	const reducedMotionSidebar = rules.filter(
 		(rule) =>
-			rule.media === '@media (prefers-reduced-motion: reduce)' && rule.selector === '.sidebar'
+			rule.media === '@media (prefers-reduced-motion: reduce)' && rule.selector.includes('.sidebar')
 	);
 	assert.equal(reducedMotionSidebar.length, 1);
+	assert.equal(reducedMotionSidebar[0].selector, '.sidebar, .sidebar.mobile-open');
+	assert.deepEqual(
+		reducedMotionSidebar[0].declarations.map((d) => `${d.prop}: ${d.value}`),
+		['transition: none']
+	);
 
 	// Preserved edge-case selectors and properties (including #176 reflow invariants)
 	const mobileStarterNoteRules = rules.filter(
