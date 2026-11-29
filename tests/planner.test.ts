@@ -82,6 +82,8 @@ function injectPlannerHook(svelteSource: string): string {
 		formatCompletedDate,
 		openRecipePicker,
 		choosePickedRecipe,
+		planRecipe,
+		addMeal,
 		openCookDialog,
 		markMealCooked,
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
@@ -135,6 +137,9 @@ function injectPlannerHook(svelteSource: string): string {
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
+		setPantryDraftName: (value: string) => {
+			if (pantryDraft) pantryDraft.name = value;
+		},
 		startEditingShoppingItem,
 		finishEditingShoppingItem,
 		cancelEditingShoppingItem,
@@ -152,6 +157,7 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get syncing() { return syncing; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -227,6 +233,8 @@ type PlannerHarnessApi = {
 	) => string;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
+	planRecipe: (recipe: Recipe, servings?: number) => void;
+	addMeal: (event?: SubmitEvent) => Promise<void>;
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
 	showMoreHistory: () => void;
@@ -269,6 +277,7 @@ type PlannerHarnessApi = {
 	guestPersistenceReady: boolean;
 	triggerToastUndo: () => void;
 	setPantryDraftQuantity: (value: string) => void;
+	setPantryDraftName: (value: string) => void;
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	cancelEditingShoppingItem: () => Promise<void>;
@@ -276,6 +285,7 @@ type PlannerHarnessApi = {
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	readonly syncing: boolean;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -1950,6 +1960,141 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		api.setShoppingDraftQuantity(0.5773246);
 		await api.finishEditingShoppingItem(api.kitchen.shopping[0]);
 		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
+
+		// exportList commits an open shopping draft first and blocks on an invalid pantryDraft
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		api.setShoppingDraftQuantity(1.25);
+		await api.exportList();
+		assert.equal(downloads.length, 2);
+		assert.equal(downloads[1].content, '☐ 1.25 cup milk\n✓ 0.005 tsp saffron');
+
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [{ id: 'salt-1', name: 'kosher salt', quantity: 2, unit: 'tbsp', category: 'Spices' }]
+		};
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('');
+		await api.exportList();
+		assert.equal(downloads.length, 2, 'invalid pantryDraft blocks exportList');
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.pantryDraftSubmitted, true);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte guards cooking, meal scheduling, and logout with commitInlineEdits while preserving opt-in deductPantry, #160 culinary units, and #173 inline renames', async () => {
+	const harness = createReactivePlanner({
+		fetch: (async (input) => {
+			if (input === '/api/auth') {
+				return Response.json({ ok: true });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch
+	});
+	try {
+		const { api } = harness;
+		const mondayKey = api.dateKey(api.week[0]);
+		const tuesdayKey = api.dateKey(api.week[1]);
+		const wednesdayKey = api.dateKey(api.week[2]);
+		const recipe: Recipe = {
+			...makeRecipe('crepes', 'Weeknight Crepes'),
+			servings: 2,
+			ingredients: [{ name: 'milk', quantity: 2, unit: 'cup' }]
+		};
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			pantry: [
+				{
+					id: 'milk-sample',
+					name: 'oat milk',
+					quantity: 8,
+					unit: 'tbsp',
+					category: 'Dairy',
+					sample: true
+				}
+			]
+		};
+
+		// 1. Meal scheduling commits #173 inline pantry rename + quantity edit before computing #160 culinary unit shopping remainder
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftName('milk');
+		api.setPantryDraftQuantity('8'); // 8 tbsp = 0.5 cup -> 2 cup recipe leaves 1.5 cup shortage
+		api.openRecipePicker({ date: mondayKey, slot: 'Dinner' });
+		api.choosePickedRecipe(recipe);
+
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0]?.name, 'milk');
+		assert.equal(api.kitchen.pantry[0]?.sample, undefined);
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0]?.unit, 'cup');
+		assert.equal(api.kitchen.shopping[0]?.quantity, 1.5);
+
+		// Invalid pantryDraft blocks addMeal without adding a meal
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('');
+		api.planRecipe(recipe, 2);
+		api.setPlannedDraft(tuesdayKey, 'Dinner', 2);
+		await api.addMeal();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.pantryDraftSubmitted, true);
+		await api.cancelPantryEdit();
+
+		// 2. openCookDialog defaults deductPantry to false; invalid pantryDraft blocks markMealCooked
+		const firstMeal = api.kitchen.meals[0]!;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftName('   ');
+		api.openCookDialog(firstMeal);
+		assert.equal(api.deductPantry, false, 'ordinary UI opens cook dialog with deductPantry=false');
+		await api.markMealCooked();
+		assert.equal(api.kitchen.meals[0]?.completedAt, undefined);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 8);
+		assert.equal(api.pantryDraftSubmitted, true);
+		await api.cancelPantryEdit();
+
+		// 3. Valid pantryDraft commits before markMealCooked; default deductPantry=false preserves pantry stock
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('24'); // 24 tbsp = 1.5 cup
+		api.openCookDialog(api.kitchen.meals[0]!);
+		assert.equal(api.deductPantry, false);
+		await api.markMealCooked();
+		assert.ok(api.kitchen.meals[0]?.completedAt);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(
+			api.kitchen.pantry[0]?.quantity,
+			24,
+			'deductPantry=false leaves committed stock intact'
+		);
+
+		// 4. Explicit opt-in deductPantry=true deducts against newly committed pantryDraft stock
+		api.openRecipePicker({ date: wednesdayKey, slot: 'Dinner' });
+		api.choosePickedRecipe(recipe);
+		const secondMeal = api.kitchen.meals.find((entry) => entry.date === wednesdayKey)!;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('40'); // 40 tbsp = 2.5 cup; cooking 2 cup deducts 32 tbsp -> 8 tbsp left
+		api.openCookDialog(secondMeal);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		await api.markMealCooked();
+		assert.ok(api.kitchen.meals.find((entry) => entry.id === secondMeal.id)?.completedAt);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 8);
+
+		// 5. logout resets syncing to false when flushKitchen aborts on invalid pantryDraft
+		api.user = {
+			id: 'chef-logout',
+			name: 'Chef',
+			email: 'chef@example.test',
+			householdId: 'home-logout'
+		};
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('-1');
+		await api.logout();
+		assert.equal(api.syncing, false);
+		assert.equal(api.user?.id, 'chef-logout');
+		assert.equal(api.toast, 'Fix the highlighted pantry item before continuing.');
 	} finally {
 		harness.dispose();
 	}

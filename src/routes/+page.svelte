@@ -2366,6 +2366,7 @@
 			modal = '';
 			notify('Signed out. Your household is safely saved.');
 		} catch (e) {
+			syncing = false;
 			notify((e as Error).message);
 		}
 	}
@@ -4056,6 +4057,7 @@
 	}
 	function choosePickedRecipe(recipe: Recipe) {
 		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
+			if (!commitInlineEdits()) return;
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const scheduledWeek = weekStartForDate(scheduledDate);
@@ -4124,10 +4126,13 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		if (!commitInlineEdits()) return;
+		const currentMeal = kitchen.meals.find((item) => item.id === editingMealId);
+		if (!currentMeal) return;
 		formSubmitted = false;
 		const updatedDate = mealDate;
 		kitchen = upsertMeal(kitchen, {
-			...meal,
+			...currentMeal,
 			date: updatedDate,
 			slot: mealSlot,
 			servings: Math.round(plannedServings)
@@ -4151,7 +4156,7 @@
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === cookingMealId);
-		if (!meal) return;
+		if (!meal || meal.completedAt) return;
 		if (
 			validateLeftoverServings(leftoverServings, meal.servings) ||
 			typeof leftoverServings !== 'number'
@@ -4161,10 +4166,13 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		if (!commitInlineEdits()) return;
+		const currentMeal = kitchen.meals.find((item) => item.id === cookingMealId);
+		if (!currentMeal || currentMeal.completedAt) return;
 		formSubmitted = false;
-		const recipeId = meal.recipeId;
-		const servingsCooked = meal.servings;
-		kitchen = completeMeal(kitchen, meal.id, {
+		const recipeId = currentMeal.recipeId;
+		const servingsCooked = currentMeal.servings;
+		kitchen = completeMeal(kitchen, currentMeal.id, {
 			deductPantry,
 			leftoverServings: Math.round(leftoverServings)
 		});
@@ -4276,6 +4284,8 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		if (!commitInlineEdits()) return;
+		if (!selected) return;
 		formSubmitted = false;
 		const scheduledDate = mealDate;
 		kitchen = upsertMeal(kitchen, {
@@ -5032,6 +5042,7 @@
 	}
 
 	async function exportList() {
+		if (!commitInlineEdits()) return;
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
 			.map(
