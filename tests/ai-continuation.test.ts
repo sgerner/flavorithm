@@ -1389,6 +1389,21 @@ test('generate stages candidates without mutating kitchen or forcing discover, s
 					headers: { 'content-type': 'application/json' }
 				});
 			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
 			return new Response(JSON.stringify({ ok: true, state: null, user: userA }), {
 				status: 200,
 				headers: { 'content-type': 'application/json' }
@@ -1508,6 +1523,21 @@ test('Cancel, Escape, closeDialog, logout, deleteAccount, and household transiti
 					status: 200,
 					headers: { 'content-type': 'application/json' }
 				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
 			}
 			return new Response(
 				JSON.stringify({
@@ -1650,6 +1680,21 @@ test('refreshNutrition validates flat NutritionSchema, stages diff for captured 
 					status: 200,
 					headers: { 'content-type': 'application/json' }
 				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
 			}
 			return new Response(JSON.stringify({ ok: true, state: null, user: userA }), {
 				status: 200,
