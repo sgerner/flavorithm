@@ -92,6 +92,10 @@ function proxyHeaders(subject: string, email = `${subject}@example.test`): Recor
 	};
 }
 
+function makeUnnamedEventFetch(baseFetcher: typeof fetch): typeof fetch {
+	return (requestInput, requestInit) => baseFetcher(requestInput, requestInit);
+}
+
 async function invokeHookedRoute(input: {
 	path: string;
 	handler: (event: never) => Response | Promise<Response>;
@@ -101,6 +105,7 @@ async function invokeHookedRoute(input: {
 	jar?: CookieJar;
 	clientIp?: string | null;
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(input.path, appOrigin);
 	const headers = new Headers(input.headers);
@@ -114,14 +119,15 @@ async function invokeHookedRoute(input: {
 	const request = new Request(url, {
 		method: input.method ?? (input.body !== undefined ? 'POST' : 'GET'),
 		headers,
-		body: input.body !== undefined ? JSON.stringify(input.body) : undefined
+		body: input.body !== undefined ? JSON.stringify(input.body) : undefined,
+		signal: input.signal
 	});
 	const clientIp = input.clientIp === undefined ? '203.0.113.42' : input.clientIp;
 	const event = {
 		request,
 		url,
 		cookies: jar.cookies,
-		fetch: input.fetcher ?? fetch,
+		fetch: makeUnnamedEventFetch(input.fetcher ?? globalThis.fetch),
 		getClientAddress: () => {
 			if (clientIp === null) throw new Error('ClientAddress cannot be determined');
 			return clientIp;
@@ -135,7 +141,9 @@ async function invokeHookedRoute(input: {
 	return { response, event, jar };
 }
 
-test('/api/models preserves private max-age caching, enforces no-store on errors and ChatGPT queries, and shares cache with runAIRequest', async (t) => {
+test('/api/models preserves private max-age caching, enforces no-store on errors and ChatGPT queries, and shares cache with /api/ai and runAIRequest', async (t) => {
+	ai.resetPublicModelCatalogCache();
+	t.after(() => ai.resetPublicModelCatalogCache());
 	configureMode('local');
 	const { user, token } = await backend.registerUser(
 		'Models Tester',
@@ -147,6 +155,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 		path: '/api/models',
 		handler: modelsRoute.GET
 	});
+	assert.equal(unauthenticated.event.fetch.name, '');
 	assert.equal(unauthenticated.response.status, 401);
 	assert.equal(unauthenticated.response.headers.get('cache-control'), 'no-store, max-age=0');
 	assert.equal(unauthenticated.response.headers.get('pragma'), 'no-cache');
@@ -168,7 +177,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 			}
 		}
 	};
-	const mockFetcher: typeof fetch = async (input, init) => {
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
 		const target = String(input);
 		if (target === 'https://models.dev/api.json') {
 			catalogFetchCount += 1;
@@ -177,7 +186,17 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 			}
 			return Response.json(rawCatalog);
 		}
+		throw new Error(`Unexpected global fetch URL: ${target}`);
+	});
+
+	let openAiInferenceCount = 0;
+	const eventUpstreamFetcher: typeof fetch = async (input, init) => {
+		const target = String(input);
+		if (target === 'https://models.dev/api.json') {
+			throw new Error('Route catalog reads must use globalThis.fetch instead of event.fetch');
+		}
 		if (target === 'https://api.openai.com/v1/chat/completions') {
+			openAiInferenceCount += 1;
 			const payload = JSON.parse(String(init?.body));
 			assert.equal(payload.reasoning_effort, 'high');
 			return Response.json({
@@ -204,15 +223,16 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 				]
 			});
 		}
-		throw new Error(`Unexpected fetch URL: ${target}`);
+		throw new Error(`Unexpected event.fetch URL: ${target}`);
 	};
 
 	const failedCatalog = await invokeHookedRoute({
 		path: '/api/models',
 		handler: modelsRoute.GET,
 		jar: cookieJar({ flavorithm_session: token }),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
+	assert.equal(failedCatalog.event.fetch.name, '');
 	assert.equal(failedCatalog.response.status, 502);
 	assert.equal(failedCatalog.response.headers.get('cache-control'), 'no-store, max-age=0');
 	assert.equal(failedCatalog.response.headers.get('pragma'), 'no-cache');
@@ -224,8 +244,9 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 		path: '/api/models',
 		handler: modelsRoute.GET,
 		jar: cookieJar({ flavorithm_session: token }),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
+	assert.notEqual(cachedLocal.event.fetch, failedCatalog.event.fetch);
 	assert.equal(cachedLocal.response.status, 200);
 	assert.equal(cachedLocal.response.headers.get('cache-control'), 'private, max-age=3600');
 	assert.equal(cachedLocal.response.headers.get('pragma'), null);
@@ -236,14 +257,15 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 	};
 	assert.equal(parsedCatalog.providers[0]?.id, 'openai');
 
-	// Subsequent /api/models requests in proxy and oidc modes also preserve private max-age without refetching.
+	// Subsequent /api/models requests in proxy and oidc modes with fresh unnamed event.fetch closures also preserve private max-age without refetching.
 	configureMode('proxy');
 	const cachedProxy = await invokeHookedRoute({
 		path: '/api/models',
 		handler: modelsRoute.GET,
 		headers: proxyHeaders('models-proxy-user'),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
+	assert.notEqual(cachedProxy.event.fetch, cachedLocal.event.fetch);
 	assert.equal(cachedProxy.response.status, 200);
 	assert.equal(cachedProxy.response.headers.get('cache-control'), 'private, max-age=3600');
 	assert.equal(cachedProxy.response.headers.get('pragma'), null);
@@ -269,7 +291,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 		path: '/api/models',
 		handler: modelsRoute.GET,
 		jar: cookieJar({ flavorithm_session: oidcSession.token }),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
 	assert.equal(cachedOidc.response.status, 200);
 	assert.equal(cachedOidc.response.headers.get('cache-control'), 'private, max-age=3600');
@@ -278,9 +300,29 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 	assert.equal(catalogFetchCount, 2);
 
 	configureMode('local');
-	// runAIRequest with reasoning reuses the same cached public catalog without fetching models.dev again,
-	// even when a request abort signal wraps the provider fetcher, while isolating distinct custom fetchers.
+	// POST /api/ai and runAIRequest with reasoning reuse the same cached public catalog via globalThis.fetch
+	// while routing provider inference through the unnamed per-request event.fetch closure.
 	const activeController = new AbortController();
+	const aiRouteResponse = await invokeHookedRoute({
+		path: '/api/ai',
+		handler: aiRoute.POST,
+		jar: cookieJar({ flavorithm_session: token }),
+		fetcher: eventUpstreamFetcher,
+		signal: activeController.signal,
+		body: {
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-test',
+			apiKey: 'sk-test-key',
+			image: 'data:image/png;base64,aGVsbG8=',
+			reasoning: { effort: 'high' }
+		}
+	});
+	assert.equal(aiRouteResponse.event.fetch.name, '');
+	assert.equal(aiRouteResponse.response.status, 200);
+	assert.equal(openAiInferenceCount, 1);
+	assert.equal(catalogFetchCount, 2);
+
 	await ai.runAIRequest(
 		{
 			action: 'vision',
@@ -290,11 +332,13 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 			image: 'data:image/png;base64,aGVsbG8=',
 			reasoning: { effort: 'high' }
 		},
-		mockFetcher,
+		eventUpstreamFetcher,
 		undefined,
 		undefined,
-		activeController.signal
+		activeController.signal,
+		globalThis.fetch
 	);
+	assert.equal(openAiInferenceCount, 2);
 	assert.equal(catalogFetchCount, 2);
 
 	let alternateCatalogFetchCount = 0;
@@ -344,7 +388,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 		path: '/api/models?connection=chatgpt',
 		handler: modelsRoute.GET,
 		jar: cookieJar({ flavorithm_session: token }),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
 	assert.equal(missingAccount.response.status, 400);
 	assert.equal(missingAccount.response.headers.get('cache-control'), 'no-store, max-age=0');
@@ -369,12 +413,11 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 		expiresAt: Date.now() + 3_600_000,
 		earliestRefreshAt: 0
 	});
-	t.mock.method(globalThis, 'fetch', mockFetcher);
 	const chatgptCatalog = await invokeHookedRoute({
 		path: `/api/models?connection=chatgpt&accountId=${savedAccount.id}`,
 		handler: modelsRoute.GET,
 		jar: cookieJar({ flavorithm_session: token }),
-		fetcher: mockFetcher
+		fetcher: eventUpstreamFetcher
 	});
 	assert.equal(chatgptCatalog.response.status, 200);
 	assert.equal(chatgptCatalog.response.headers.get('cache-control'), 'no-store');
@@ -386,7 +429,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 	assert.deepEqual(chatgptData.providers[0]?.models[0]?.reasoning?.efforts, ['low', 'high']);
 	assert.equal(catalogFetchCount, 2);
 
-	// After the 60-minute TTL expires, getPublicModelCatalog refetches models.dev.
+	// After the 60-minute TTL expires, getPublicModelCatalog refetches models.dev via globalThis.fetch.
 	const realNow = Date.now;
 	const futureNow = realNow() + 60 * 60 * 1000 + 1_000;
 	Date.now = () => futureNow;
@@ -395,7 +438,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 			path: '/api/models',
 			handler: modelsRoute.GET,
 			jar: cookieJar({ flavorithm_session: token }),
-			fetcher: mockFetcher
+			fetcher: eventUpstreamFetcher
 		});
 		assert.equal(refreshed.response.status, 200);
 		assert.equal(refreshed.response.headers.get('cache-control'), 'private, max-age=3600');

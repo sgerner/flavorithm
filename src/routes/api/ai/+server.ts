@@ -107,7 +107,8 @@ export const POST: RequestHandler = async (event) => {
 						resolved.fetcher,
 						undefined,
 						{ accessToken: resolved.accessToken, codex: resolved.codex },
-						event.request.signal
+						event.request.signal,
+						globalThis.fetch
 					),
 				{ sharedHost: usingHostAI }
 			);
@@ -116,7 +117,14 @@ export const POST: RequestHandler = async (event) => {
 			});
 		}
 		return Response.json(
-			await runAIRequest(body, event.fetch, undefined, undefined, event.request.signal),
+			await runAIRequest(
+				body,
+				event.fetch,
+				undefined,
+				undefined,
+				event.request.signal,
+				globalThis.fetch
+			),
 			{
 				headers: { 'cache-control': 'no-store' }
 			}

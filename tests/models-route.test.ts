@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
+const ai = await import('../src/lib/server/ai.ts');
 const db = await import('../src/lib/server/db.ts');
 const storage = await import('../src/lib/server/oauth-storage.ts');
 const modelsRoute = await import('../src/routes/api/models/+server.ts');
+
+beforeEach(() => ai.resetPublicModelCatalogCache());
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -16,26 +19,37 @@ function deferred<T>() {
 	return { promise, resolve, reject };
 }
 
-test('GET /api/models?connection=chatgpt validates accountId before starting publicCatalog', async () => {
+function makeUnnamedEventFetch(handler: typeof fetch): typeof fetch {
+	return (input, init) => handler(input, init);
+}
+
+test('GET /api/models?connection=chatgpt validates accountId before starting publicCatalog', async (t) => {
 	const account = await db.registerUser(
 		'Catalog Validation User',
 		'catalog-validation@example.com',
 		'correct horse battery'
 	);
 	let upstreamCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		upstreamCalls += 1;
+		return Response.json({});
+	});
+	const eventFetch = makeUnnamedEventFetch(async () => {
+		upstreamCalls += 1;
+		return Response.json({});
+	});
+	assert.equal(eventFetch.name, '');
 	const response = await modelsRoute.GET({
 		locals: { user: account.user },
 		url: new URL('https://flavorithm.example/api/models?connection=chatgpt'),
-		fetch: async () => {
-			upstreamCalls += 1;
-			return Response.json({});
-		}
+		fetch: eventFetch
 	} as never);
 	assert.equal(response.status, 400);
 	assert.equal(upstreamCalls, 0);
 });
 
-test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog with OpenAI models and survives models.dev failure', async () => {
+test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog with OpenAI models and survives models.dev failure', async (t) => {
+	ai.resetPublicModelCatalogCache();
 	const account = await db.registerUser(
 		'Catalog Overlap User',
 		'catalog-overlap@example.com',
@@ -59,27 +73,44 @@ test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog 
 
 	// 1. Cold catalog load where models.dev fails: both requests start before OpenAI resolves, and entitled models still return.
 	const openAIGate1 = deferred<Response>();
+	const openAIGate2 = deferred<Response>();
+	const catalogGate2 = deferred<Response>();
+	let catalogAttempt = 0;
 	const started1: string[] = [];
+	const started2: string[] = [];
+
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+		const url = String(input);
+		assert.equal(url, 'https://models.dev/api.json');
+		catalogAttempt += 1;
+		if (catalogAttempt === 1) {
+			started1.push(url);
+			return new Response('upstream outage', { status: 503 });
+		}
+		started2.push(url);
+		return catalogGate2.promise;
+	});
+
+	const eventFetch1 = makeUnnamedEventFetch(async (input: RequestInfo | URL) => {
+		const url = String(input);
+		started1.push(url);
+		if (url === 'https://api.openai.com/v1/models') {
+			return openAIGate1.promise;
+		}
+		throw new Error(`Unexpected event.fetch URL: ${url}`);
+	});
+	assert.equal(eventFetch1.name, '');
+
 	const response1Promise = modelsRoute.GET({
 		locals: { user: account.user },
 		url: new URL(
 			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant.id)}`
 		),
-		fetch: async (input: RequestInfo | URL) => {
-			const url = String(input);
-			started1.push(url);
-			if (url === 'https://models.dev/api.json') {
-				return new Response('upstream outage', { status: 503 });
-			}
-			if (url === 'https://api.openai.com/v1/models') {
-				return openAIGate1.promise;
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		}
+		fetch: eventFetch1
 	} as never);
 
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	// Both models.dev and api.openai.com/v1/models are in flight concurrently before OpenAI resolves.
+	// Both models.dev (via globalThis.fetch) and api.openai.com/v1/models (via unnamed event.fetch) are in flight concurrently before OpenAI resolves.
 	assert.deepEqual(started1, ['https://models.dev/api.json', 'https://api.openai.com/v1/models']);
 
 	openAIGate1.resolve(
@@ -104,21 +135,20 @@ test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog 
 	);
 
 	// 2. Subsequent cold load (since failed publicCatalog evicted cache) enriches reasoning metadata concurrently.
-	const openAIGate2 = deferred<Response>();
-	const catalogGate2 = deferred<Response>();
-	const started2: string[] = [];
+	const eventFetch2 = makeUnnamedEventFetch(async (input: RequestInfo | URL) => {
+		const url = String(input);
+		started2.push(url);
+		if (url === 'https://api.openai.com/v1/models') return openAIGate2.promise;
+		throw new Error(`Unexpected event.fetch URL: ${url}`);
+	});
+	assert.equal(eventFetch2.name, '');
+
 	const response2Promise = modelsRoute.GET({
 		locals: { user: account.user },
 		url: new URL(
 			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant.id)}`
 		),
-		fetch: async (input: RequestInfo | URL) => {
-			const url = String(input);
-			started2.push(url);
-			if (url === 'https://models.dev/api.json') return catalogGate2.promise;
-			if (url === 'https://api.openai.com/v1/models') return openAIGate2.promise;
-			throw new Error(`Unexpected URL: ${url}`);
-		}
+		fetch: eventFetch2
 	} as never);
 
 	await new Promise((resolve) => setTimeout(resolve, 0));
@@ -159,4 +189,17 @@ test('cold GET /api/models?connection=chatgpt overlaps models.dev publicCatalog 
 		efforts: ['low', 'medium', 'high'],
 		toggle: false
 	});
+
+	// 3. Warm public catalog request with a fresh unnamed event.fetch reuses the globalThis.fetch cache entry.
+	const eventFetch3 = makeUnnamedEventFetch(async (input: RequestInfo | URL) => {
+		throw new Error(`Unexpected event.fetch URL on warm catalog read: ${String(input)}`);
+	});
+	const response3 = await modelsRoute.GET({
+		locals: { user: account.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: eventFetch3
+	} as never);
+	assert.equal(response3.status, 200);
+	assert.equal(response3.headers.get('cache-control'), 'private, max-age=3600');
+	assert.equal(catalogAttempt, 2);
 });

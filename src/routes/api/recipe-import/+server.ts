@@ -105,7 +105,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 							provider: 'chatgpt',
 							model: host.model,
 							connection: { accessToken: resolved.accessToken, codex: resolved.codex },
-							fetcher: resolved.fetcher
+							fetcher: resolved.fetcher,
+							catalogFetcher: globalThis.fetch
 						};
 					}
 
@@ -121,7 +122,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 							model,
 							reasoning: payload.reasoning,
 							connection: { accessToken: resolved.accessToken, codex: resolved.codex },
-							fetcher: resolved.fetcher
+							fetcher: resolved.fetcher,
+							catalogFetcher: globalThis.fetch
 						};
 					}
 
@@ -133,7 +135,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 						model,
 						apiKey,
 						reasoning: payload.reasoning,
-						fetcher: event.fetch
+						fetcher: event.fetch,
+						catalogFetcher: globalThis.fetch
 					};
 				}
 			},

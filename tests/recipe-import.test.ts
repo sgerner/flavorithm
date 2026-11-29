@@ -13,6 +13,7 @@ import {
 	AIRequestError,
 	fetchCaptureRecipePage,
 	importRecipeFromUrl,
+	resetPublicModelCatalogCache,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
 
@@ -39,6 +40,10 @@ function structuredPageHtml(recipeNode: Record<string, unknown>, headExtra = '')
 </html>`;
 }
 
+function wrapUnnamedEventFetch(baseFetcher: typeof fetch): typeof fetch {
+	return (input, init) => baseFetcher(input, init);
+}
+
 function createRouteEvent(options: {
 	url?: string;
 	method?: string;
@@ -49,6 +54,7 @@ function createRouteEvent(options: {
 	user?: Record<string, unknown> | null;
 	authMode?: 'local' | 'oidc' | 'proxy' | 'invalid';
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(options.url ?? 'https://kitchen.example.test/api/recipe-import');
 	const headers = new Headers({
@@ -65,7 +71,8 @@ function createRouteEvent(options: {
 	const request = new Request(url, {
 		method: options.method ?? 'POST',
 		headers,
-		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized
+		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized,
+		signal: options.signal
 	});
 	return {
 		url,
@@ -78,7 +85,7 @@ function createRouteEvent(options: {
 			if (options.ip === null) throw new Error('ClientAddress cannot be determined');
 			return options.ip ?? '198.51.100.25';
 		},
-		fetch: options.fetcher ?? fetch,
+		fetch: wrapUnnamedEventFetch(options.fetcher ?? globalThis.fetch),
 		cookies: {
 			get: () => undefined,
 			set: () => undefined,
@@ -378,7 +385,7 @@ test('importRecipeFromUrl records dismissible assumptions for missing metadata, 
 	assert.ok(backend.validateAppState(state));
 });
 
-test('importRecipeFromUrl falls back to connected AI on unstructured pages with a single HTML fetch or returns clear 422 guidance', async () => {
+test('importRecipeFromUrl falls back to connected AI on unstructured pages with a single HTML fetch or returns clear 422 guidance', async (t) => {
 	const unstructuredHtml = `<!doctype html>
 <html>
   <head><link rel="canonical" href="https://blog.example.com/grandmas-chili"></head>
@@ -440,8 +447,81 @@ test('importRecipeFromUrl falls back to connected AI on unstructured pages with 
 		}
 	);
 
+	resetPublicModelCatalogCache();
+	t.after(() => resetPublicModelCatalogCache());
+	let catalogRequests = 0;
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
+		catalogRequests += 1;
+		return Response.json({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-4o-mini': {
+						name: 'GPT-4o mini',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+						modalities: { input: ['text'], output: ['text'] }
+					}
+				}
+			}
+		});
+	});
+
 	let connectedPageFetches = 0;
 	let openAiRequests = 0;
+	const makeUnnamedEventFetch = (): typeof fetch => {
+		return async (input, init) => {
+			if (String(input) === 'https://models.dev/api.json') {
+				throw new Error('Catalog reads must use catalogFetcher instead of per-request event.fetch');
+			}
+			openAiRequests += 1;
+			assert.equal(String(input), 'https://api.openai.com/v1/chat/completions');
+			const body = JSON.parse(String(init?.body));
+			assert.equal(body.reasoning_effort, 'high');
+			assert.match(JSON.stringify(body.messages), /Grandma's Weeknight Chili/);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: "Grandma's Weeknight Chili",
+								description: 'Hearty beef and kidney bean chili.',
+								image: '',
+								time: 35,
+								servings: 4,
+								difficulty: 'Easy',
+								cuisine: 'American',
+								tags: ['Chili', 'Dinner'],
+								ingredients: [
+									{ name: 'ground beef', quantity: 1, unit: 'lb' },
+									{ name: 'kidney beans', quantity: 2, unit: 'can' },
+									{ name: 'chili powder', quantity: 1, unit: 'tbsp' }
+								],
+								steps: [
+									'Brown beef and onion.',
+									'Simmer with beans and chili powder for 30 minutes.'
+								],
+								nutrition: {
+									calories: 410,
+									fat: 16,
+									saturatedFat: 6,
+									sodium: 620,
+									carbs: 32,
+									fiber: 9,
+									sugar: 4,
+									protein: 31
+								},
+								assumptions: ['Estimated servings at 4.']
+							})
+						}
+					}
+				]
+			});
+		};
+	};
+	assert.equal(makeUnnamedEventFetch().name, '');
+
 	const fallbackDraft = await importRecipeFromUrl(
 		{
 			url: 'https://blog.example.com/grandmas-chili?ref=feed',
@@ -450,50 +530,9 @@ test('importRecipeFromUrl falls back to connected AI on unstructured pages with 
 				provider: 'openai',
 				model: 'gpt-4o-mini',
 				apiKey: 'sk-connected-user',
-				fetcher: async (input, init) => {
-					openAiRequests += 1;
-					assert.equal(String(input), 'https://api.openai.com/v1/chat/completions');
-					const body = JSON.parse(String(init?.body));
-					assert.match(JSON.stringify(body.messages), /Grandma's Weeknight Chili/);
-					return Response.json({
-						choices: [
-							{
-								message: {
-									content: JSON.stringify({
-										title: "Grandma's Weeknight Chili",
-										description: 'Hearty beef and kidney bean chili.',
-										image: '',
-										time: 35,
-										servings: 4,
-										difficulty: 'Easy',
-										cuisine: 'American',
-										tags: ['Chili', 'Dinner'],
-										ingredients: [
-											{ name: 'ground beef', quantity: 1, unit: 'lb' },
-											{ name: 'kidney beans', quantity: 2, unit: 'can' },
-											{ name: 'chili powder', quantity: 1, unit: 'tbsp' }
-										],
-										steps: [
-											'Brown beef and onion.',
-											'Simmer with beans and chili powder for 30 minutes.'
-										],
-										nutrition: {
-											calories: 410,
-											fat: 16,
-											saturatedFat: 6,
-											sodium: 620,
-											carbs: 32,
-											fiber: 9,
-											sugar: 4,
-											protein: 31
-										},
-										assumptions: ['Estimated servings at 4.']
-									})
-								}
-							}
-						]
-					});
-				}
+				reasoning: { effort: 'high' },
+				fetcher: makeUnnamedEventFetch(),
+				catalogFetcher: globalThis.fetch
 			})
 		},
 		async () => {
@@ -505,8 +544,39 @@ test('importRecipeFromUrl falls back to connected AI on unstructured pages with 
 		}
 	);
 
-	assert.equal(connectedPageFetches, 1);
-	assert.equal(openAiRequests, 1);
+	// Route-level POST /api/recipe-import with a fresh unnamed event.fetch closure reuses the same globalThis.fetch catalog cache entry.
+	const importCaller = await backend.registerUser(
+		'Fallback Route Importer',
+		'fallback-route-importer@example.test',
+		'a strong fallback route importer password'
+	);
+	const routeEvent = createRouteEvent({
+		ip: '198.51.100.40',
+		user: importCaller.user,
+		fetcher: makeUnnamedEventFetch(),
+		body: {
+			url: 'https://blog.example.com/grandmas-chili?ref=feed',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'sk-connected-user',
+			reasoning: { effort: 'high' }
+		}
+	});
+	assert.equal(routeEvent.fetch.name, '');
+	const routeFallbackResponse = await recipeImportRoute.POST(routeEvent as never, {
+		pageFetcher: async () => {
+			connectedPageFetches += 1;
+			return new Response(unstructuredHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8' }
+			});
+		}
+	});
+	assert.equal(routeFallbackResponse.status, 200);
+
+	assert.equal(catalogRequests, 1);
+	assert.equal(connectedPageFetches, 2);
+	assert.equal(openAiRequests, 2);
 	assert.equal(fallbackDraft.recipe.title, "Grandma's Weeknight Chili");
 	assert.equal(fallbackDraft.recipe.source, 'https://blog.example.com/grandmas-chili');
 	assert.equal(fallbackDraft.recipe.provenance, 'web-import');

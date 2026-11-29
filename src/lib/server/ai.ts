@@ -356,7 +356,8 @@ export async function runAIRequest(
 	fetcher: Fetcher = fetch,
 	pageFetcher: SecureRecipePageFetcher = secureRecipePageFetcher,
 	connection?: { accessToken: string; codex?: boolean },
-	requestSignal?: AbortSignal
+	requestSignal?: AbortSignal,
+	catalogFetcher: Fetcher = fetcher
 ) {
 	const parsed = AIRequestSchema.safeParse(input);
 	if (!parsed.success) throw new AIRequestError('Invalid AI request.');
@@ -381,7 +382,8 @@ export async function runAIRequest(
 		},
 		connection,
 		requestFetcher,
-		requestSignal
+		requestSignal,
+		catalogFetcher
 	);
 	request.reasoning = validated.reasoning;
 	const { provider, selectedModel, selectedApiKey } = validated;
@@ -439,7 +441,8 @@ async function validateProviderAndReasoning(
 	},
 	connection: { accessToken: string; codex?: boolean } | undefined,
 	requestFetcher: Fetcher,
-	requestSignal?: AbortSignal
+	requestSignal?: AbortSignal,
+	catalogFetcher: Fetcher = requestFetcher
 ): Promise<{
 	provider: AIProvider;
 	selectedModel: string;
@@ -460,9 +463,10 @@ async function validateProviderAndReasoning(
 		);
 	const reasoning = input.reasoning ? { ...input.reasoning } : undefined;
 	if (reasoning && Object.keys(reasoning).length) {
+		assertRequestActive(requestSignal);
 		const catalog = connection?.codex
 			? await listChatGPTModels(connection.accessToken, requestFetcher)
-			: await getPublicModelCatalog(requestFetcher);
+			: await raceWithRequestSignal(getPublicModelCatalog(catalogFetcher), requestSignal);
 		assertRequestActive(requestSignal);
 		const metadata: ConnectionModel['reasoning'] = catalog.providers
 			.find(
@@ -639,6 +643,24 @@ function withRequestSignal(fetcher: Fetcher, requestSignal?: AbortSignal): Fetch
 function assertRequestActive(requestSignal?: AbortSignal) {
 	if (requestSignal?.aborted) {
 		throw new AIRequestError('The AI request was cancelled.', 499);
+	}
+}
+
+async function raceWithRequestSignal<T>(
+	promise: Promise<T>,
+	requestSignal?: AbortSignal
+): Promise<T> {
+	assertRequestActive(requestSignal);
+	if (!requestSignal) return promise;
+	let onAbort: (() => void) | undefined;
+	const abortPromise = new Promise<never>((_, reject) => {
+		onAbort = () => reject(new AIRequestError('The AI request was cancelled.', 499));
+		requestSignal.addEventListener('abort', onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([promise, abortPromise]);
+	} finally {
+		if (onAbort) requestSignal.removeEventListener('abort', onAbort);
 	}
 }
 
@@ -1577,6 +1599,7 @@ export type RecipeUrlImportFallback = {
 	reasoning?: ReasoningSettings;
 	connection?: { accessToken: string; codex?: boolean };
 	fetcher?: Fetcher;
+	catalogFetcher?: Fetcher;
 };
 
 function extractHtmlCharset(rawBytes: Uint8Array, contentType: string): string {
@@ -1684,7 +1707,8 @@ export async function importRecipeFromUrl(
 	}
 
 	assertRequestActive(requestSignal);
-	const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
+	const fallbackFetcher = fallback.fetcher ?? fetch;
+	const requestFetcher = withRequestSignal(fallbackFetcher, requestSignal);
 	const { provider, selectedModel, selectedApiKey, reasoning } = await validateProviderAndReasoning(
 		{
 			provider: fallback.provider,
@@ -1693,7 +1717,9 @@ export async function importRecipeFromUrl(
 			reasoning: fallback.reasoning
 		},
 		fallback.connection,
-		requestFetcher
+		requestFetcher,
+		requestSignal,
+		fallback.catalogFetcher ?? fallbackFetcher
 	);
 
 	const prompt = buildCapturePrompt({
@@ -3169,11 +3195,6 @@ type PublicCatalogCacheEntry = {
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
 
-function publicCatalogKey(fetcher: Fetcher): Fetcher {
-	const baseFetcher = underlyingFetchers.get(fetcher) ?? fetcher;
-	return baseFetcher.name === 'server_fetch' ? globalThis.fetch : baseFetcher;
-}
-
 export async function getSupportedModels(
 	fetcher: Fetcher = fetch
 ): Promise<SupportedModelResponse> {
@@ -3195,19 +3216,20 @@ export async function getSupportedModels(
 
 export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
 	const cache = publicCatalogCache;
-	const key = publicCatalogKey(fetcher);
-	const cached = cache.get(key);
+	const baseFetcher = underlyingFetchers.get(fetcher) ?? fetcher;
+	const cached = cache.get(baseFetcher);
 	const now = Date.now();
 	if (cached && now < cached.expiresAt) return cached.pending;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
-	const pending = getSupportedModels(fetcher).catch((error) => {
-		if (cache.get(key)?.pending === pending) {
-			cache.delete(key);
+	const pending = getSupportedModels(baseFetcher).catch((error) => {
+		if (cache.get(baseFetcher)?.pending === pending) {
+			cache.delete(baseFetcher);
 		}
 		throw error;
 	});
-	cache.set(key, { pending, expiresAt });
+	pending.catch(() => undefined);
+	cache.set(baseFetcher, { pending, expiresAt });
 	return pending;
 }
 

@@ -8,6 +8,7 @@ import {
 	fetchRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	importRecipeFromUrl,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -2353,7 +2354,7 @@ test('model endpoint fetch uses the public models.dev catalog URL', async () => 
 	]);
 });
 
-test('getPublicModelCatalog isolates custom fetchers while sharing cache across SvelteKit server_fetch wrappers', async (t) => {
+test('getPublicModelCatalog isolates custom fetchers while sharing global catalog across unnamed wrappers and isolating requestSignal aborts', async (t) => {
 	let firstCalls = 0;
 	const firstFetcher: typeof fetch = async () => {
 		firstCalls += 1;
@@ -2384,25 +2385,216 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(firstCached.providers[0]?.id, 'anthropic');
 	assert.equal(second.providers[0]?.id, 'openai');
 
+	const makeUnnamedEventFetch = (handler: typeof fetch): typeof fetch => {
+		return (input, init) => handler(input, init);
+	};
+	assert.equal(makeUnnamedEventFetch(globalThis.fetch).name, '');
+
+	// 1. If a cold shared catalog lookup fails after its caller detaches via requestSignal abort,
+	// no unhandled rejection occurs and the failed entry is evicted from publicCatalogCache.
 	let globalCalls = 0;
-	t.mock.method(globalThis, 'fetch', async () => {
+	let releaseCatalog!: (response: Response) => void;
+	let markCatalogStarted!: () => void;
+	let catalogStarted = new Promise<void>((resolve) => {
+		markCatalogStarted = resolve;
+	});
+	let observedCatalogSignal: AbortSignal | null | undefined;
+	let mode: 'gated-fail' | 'gated-ok' = 'gated-fail';
+
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
 		globalCalls += 1;
-		return jsonResponse({
-			google: {
-				name: 'Google',
-				models: { 'gemini-shared': { name: 'Gemini Shared', modalities: { input: ['text'] } } }
-			}
+		observedCatalogSignal = init?.signal;
+		markCatalogStarted();
+		return new Promise<Response>((resolve) => {
+			releaseCatalog = resolve;
 		});
 	});
-	const makeServerFetch = (): typeof fetch => {
-		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
-		return server_fetch;
+
+	let eventFetchProviderCalls = 0;
+	const providerHandler: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			throw new Error('Catalog reads must use catalogFetcher instead of per-request event.fetch');
+		}
+		eventFetchProviderCalls += 1;
+		const body = JSON.parse(String(init?.body));
+		assert.equal(body.reasoning_effort, 'high');
+		if (JSON.stringify(body.messages).includes('Skillet Chili')) {
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: 'Skillet Chili',
+								description: 'Quick bean chili.',
+								image: '',
+								time: 20,
+								servings: 2,
+								difficulty: 'Easy',
+								cuisine: 'American',
+								tags: ['Dinner'],
+								ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }],
+								steps: ['Simmer beans with spices.'],
+								nutrition,
+								assumptions: []
+							})
+						}
+					}
+				]
+			});
+		}
+		return jsonResponse({
+			choices: [{ message: { content: JSON.stringify(nutrition) } }]
+		});
 	};
-	const requestOneCatalog = await getPublicModelCatalog(makeServerFetch());
-	const requestTwoCatalog = await getPublicModelCatalog(makeServerFetch());
-	const directGlobalCatalog = await getPublicModelCatalog();
+
+	const detachedAbort = new AbortController();
+	const detachedCall = runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-shared',
+			apiKey: 'sk-detached',
+			recipe: {
+				id: 'r-detached',
+				title: 'Soup',
+				description: 'Warm soup',
+				time: 15,
+				servings: 2,
+				difficulty: 'Easy',
+				cuisine: 'Simple',
+				tags: [],
+				ingredients: [{ name: 'broth', quantity: 2, unit: 'cup' }],
+				steps: ['Heat broth.'],
+				nutrition
+			},
+			reasoning: { effort: 'high' }
+		},
+		makeUnnamedEventFetch(providerHandler),
+		undefined,
+		undefined,
+		detachedAbort.signal,
+		globalThis.fetch
+	);
+	await catalogStarted;
 	assert.equal(globalCalls, 1);
-	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
-	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
-	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+	detachedAbort.abort();
+	await assert.rejects(
+		detachedCall,
+		(error: unknown) => error instanceof AIRequestError && error.status === 499
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+	if (mode === 'gated-fail') {
+		releaseCatalog(new Response('upstream outage', { status: 503 }));
+	}
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	// 2. Next cold catalog lookup is shared across concurrent callers with unnamed event.fetch wrappers;
+	// aborting one caller returns 499 while the concurrent caller and subsequent calls share the single fetch.
+	mode = 'gated-ok';
+	catalogStarted = new Promise<void>((resolve) => {
+		markCatalogStarted = resolve;
+	});
+	const cancelledCaller = new AbortController();
+	const survivingCaller = new AbortController();
+	const recipePayload = {
+		id: 'r-shared',
+		title: 'Soup',
+		description: 'Warm soup',
+		time: 15,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Simple',
+		tags: [],
+		ingredients: [{ name: 'broth', quantity: 2, unit: 'cup' }],
+		steps: ['Heat broth.'],
+		nutrition
+	};
+
+	const cancelledRequest = runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-shared',
+			apiKey: 'sk-cancelled',
+			recipe: recipePayload,
+			reasoning: { effort: 'high' }
+		},
+		makeUnnamedEventFetch(providerHandler),
+		undefined,
+		undefined,
+		cancelledCaller.signal,
+		globalThis.fetch
+	);
+	const survivingImport = importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/skillet-chili',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-shared',
+				apiKey: 'sk-surviving',
+				reasoning: { effort: 'high' },
+				fetcher: makeUnnamedEventFetch(providerHandler),
+				catalogFetcher: globalThis.fetch
+			})
+		},
+		async () =>
+			new Response(
+				'<!doctype html><html><body><article><h1>Skillet Chili</h1><p>Simmer black beans with spices.</p></article></body></html>',
+				{ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }
+			),
+		survivingCaller.signal
+	);
+
+	await catalogStarted;
+	assert.equal(globalCalls, 2);
+	cancelledCaller.abort();
+	await assert.rejects(
+		cancelledRequest,
+		(error: unknown) => error instanceof AIRequestError && error.status === 499
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+
+	releaseCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-shared': {
+						name: 'GPT Shared',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+						modalities: { input: ['text'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+
+	const imported = await survivingImport;
+	assert.equal(imported.recipe.title, 'Skillet Chili');
+
+	const cachedAIResult = await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-shared',
+			apiKey: 'sk-cached',
+			recipe: recipePayload,
+			reasoning: { effort: 'high' }
+		},
+		makeUnnamedEventFetch(providerHandler),
+		undefined,
+		undefined,
+		undefined,
+		globalThis.fetch
+	);
+	assert.deepEqual(cachedAIResult, nutrition);
+
+	const directGlobalCatalog = await getPublicModelCatalog();
+	assert.equal(directGlobalCatalog.providers[0]?.id, 'openai');
+	assert.equal(globalCalls, 2);
+	assert.equal(eventFetchProviderCalls, 2);
 });

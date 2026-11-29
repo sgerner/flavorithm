@@ -104,6 +104,220 @@ try {
 				await new Promise((resolve) => brokenServer.once('exit', resolve));
 			}
 		}
+
+		// Verify the compiled SvelteKit Node handler shares one models.dev/api.json fetch across
+		// /api/models, /api/ai, and /api/recipe-import despite per-request unnamed event.fetch closures.
+		const catalogCheckScript = `
+			import assert from 'node:assert/strict';
+			import { createServer } from 'node:http';
+			import https from 'node:https';
+			import { syncBuiltinESMExports } from 'node:module';
+			import { PassThrough } from 'node:stream';
+
+			const realFetch = globalThis.fetch;
+			let catalogFetches = 0;
+			let providerFetches = 0;
+
+			globalThis.fetch = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url.startsWith('http://127.0.0.1:')) {
+					return realFetch(input, init);
+				}
+				if (url === 'https://models.dev/api.json') {
+					catalogFetches += 1;
+					return Response.json({
+						openai: {
+							name: 'OpenAI',
+							models: {
+								'gpt-smoke': {
+									name: 'GPT Smoke',
+									reasoning: true,
+									reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+									modalities: { input: ['text', 'image'], output: ['text'] }
+								}
+							}
+						}
+					});
+				}
+				if (url === 'https://api.openai.com/v1/chat/completions') {
+					providerFetches += 1;
+					const rawBody =
+						input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
+					const payload = JSON.parse(rawBody);
+					assert.equal(payload.reasoning_effort, 'high');
+					if (JSON.stringify(payload.messages).includes('Smoke Chili')) {
+						return Response.json({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											title: 'Smoke Chili',
+											description: 'Hearty smoke-test chili.',
+											image: '',
+											time: 25,
+											servings: 2,
+											difficulty: 'Easy',
+											cuisine: 'American',
+											tags: ['Dinner'],
+											ingredients: [{ name: 'beans', quantity: 1, unit: 'can' }],
+											steps: ['Simmer beans for 25 minutes.'],
+											nutrition: {
+												calories: 320,
+												fat: 6,
+												saturatedFat: 1,
+												sodium: 410,
+												carbs: 48,
+												fiber: 12,
+												sugar: 4,
+												protein: 18
+											},
+											assumptions: []
+										})
+									}
+								}
+							]
+						});
+					}
+					return Response.json({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										ingredients: [{ name: 'Milk', quantity: 1, unit: 'cup', category: 'Dairy & eggs' }]
+									})
+								}
+							}
+						]
+					});
+				}
+				throw new Error('Unexpected upstream fetch in catalog smoke check: ' + url);
+			};
+
+			https.request = (_url, _options, callback) => {
+				const req = new PassThrough();
+				req.end = () => {
+					const res = Object.assign(new PassThrough(), {
+						statusCode: 200,
+						headers: { 'content-type': 'text/html; charset=utf-8' }
+					});
+					callback(res);
+					res.end(
+						'<!doctype html><html><body><article><h1>Smoke Chili</h1><p>Simmer beans for 25 minutes.</p></article></body></html>'
+					);
+					return req;
+				};
+				return req;
+			};
+			syncBuiltinESMExports();
+
+			process.env.FLAVORITHM_DB_PATH = ':memory:';
+			process.env.FLAVORITHM_AUTH_MODE = 'local';
+			process.env.PROTOCOL_HEADER = 'x-flavorithm-protocol';
+			process.env.HOST_HEADER = 'x-flavorithm-host';
+			process.env.PORT_HEADER = '';
+			process.env.ADDRESS_HEADER = 'x-forwarded-for';
+			process.env.XFF_DEPTH = '1';
+
+			const { handler } = await import('./build/handler.js');
+			const srv = createServer((req, res) => {
+				const hostHeader = req.headers.host || '127.0.0.1';
+				req.headers['x-flavorithm-protocol'] = 'http';
+				req.headers['x-flavorithm-host'] = hostHeader;
+				req.headers['x-forwarded-proto'] = 'http';
+				req.headers['x-forwarded-for'] = '198.51.100.77';
+				Promise.resolve(handler(req, res)).catch((err) => {
+					res.writeHead(500);
+					res.end(String(err));
+				});
+			});
+			await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+			const addr = srv.address();
+			const localOrigin = 'http://127.0.0.1:' + addr.port;
+			process.env.ORIGIN = localOrigin;
+
+			try {
+				let cookie = '';
+				const call = async (path, body) => {
+					const res = await realFetch(localOrigin + path, {
+						method: body === undefined ? 'GET' : 'POST',
+						headers: {
+							Origin: localOrigin,
+							...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+							...(cookie ? { Cookie: cookie } : {})
+						},
+						body: body === undefined ? undefined : JSON.stringify(body)
+					});
+					const setCookie = res.headers.get('set-cookie');
+					if (setCookie) cookie = setCookie.split(';')[0];
+					return res;
+				};
+
+				const reg = await call('/api/auth', {
+					action: 'register',
+					name: 'Catalog Smoke',
+					email: 'catalog-smoke@example.test',
+					password: 'Only a disposable test password 123!'
+				});
+				assert.equal(reg.status, 201);
+
+				const models1 = await call('/api/models');
+				assert.equal(models1.status, 200);
+				assert.equal(models1.headers.get('cache-control'), 'private, max-age=3600');
+				assert.equal(catalogFetches, 1);
+
+				const models2 = await call('/api/models');
+				assert.equal(models2.status, 200);
+				assert.equal(catalogFetches, 1);
+
+				const aiRes = await call('/api/ai', {
+					action: 'vision',
+					provider: 'openai',
+					model: 'gpt-smoke',
+					apiKey: 'sk-smoke',
+					image: 'data:image/png;base64,aGVsbG8=',
+					reasoning: { effort: 'high' }
+				});
+				assert.equal(aiRes.status, 200);
+				assert.equal(catalogFetches, 1);
+
+				const importRes = await call('/api/recipe-import', {
+					url: 'https://93.184.216.34/smoke-chili',
+					provider: 'openai',
+					model: 'gpt-smoke',
+					apiKey: 'sk-smoke',
+					reasoning: { effort: 'high' }
+				});
+				assert.equal(importRes.status, 200);
+				assert.equal((await importRes.json()).recipe.title, 'Smoke Chili');
+				assert.equal(catalogFetches, 1);
+				assert.equal(providerFetches, 2);
+			} finally {
+				await new Promise((resolve) => srv.close(resolve));
+			}
+		`;
+		const catalogCheck = spawn(
+			process.execPath,
+			['--input-type=module', '-e', catalogCheckScript],
+			{
+				env: {
+					...process.env,
+					RESEND_API_KEY: '',
+					BRAVE_SEARCH_API_KEY: ''
+				},
+				stdio: ['ignore', 'pipe', 'pipe']
+			}
+		);
+		let catalogCheckOutput = '';
+		catalogCheck.stdout.on('data', (chunk) => (catalogCheckOutput += chunk));
+		catalogCheck.stderr.on('data', (chunk) => (catalogCheckOutput += chunk));
+		const [catalogExitCode] = await new Promise((resolve) =>
+			catalogCheck.once('exit', (code, signal) => resolve([code, signal]))
+		);
+		assert.equal(
+			catalogExitCode,
+			0,
+			`Catalog cache handler smoke check failed: ${catalogCheckOutput}`
+		);
 	}
 	let anonymous = await fetch(`${baseUrl}/api/state`);
 	assert.equal(anonymous.status, 401);

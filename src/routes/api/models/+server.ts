@@ -32,7 +32,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url }) => {
 			} else {
 				personalAccountId = accountId;
 			}
-			const catalogPromise = getPublicModelCatalog(fetch).catch(() => null);
+			const catalogPromise = getPublicModelCatalog().catch(() => null);
 			const [result, catalogData] = await Promise.all([
 				withChatGPTConnection(
 					hostTarget?.userId ?? currentUser.id,
@@ -53,7 +53,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url }) => {
 				headers: { 'cache-control': 'no-store' }
 			});
 		}
-		return Response.json(await getPublicModelCatalog(fetch), {
+		return Response.json(await getPublicModelCatalog(), {
 			headers: { 'cache-control': 'private, max-age=3600' }
 		});
 	} catch (error) {
