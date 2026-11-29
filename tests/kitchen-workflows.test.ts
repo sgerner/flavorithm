@@ -1,25 +1,50 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ButlerCommandSchema } from '../src/lib/butler.ts';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
+import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as butlerMod from '../src/lib/butler.ts';
+import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
+import * as syncMod from '../src/lib/client-sync.ts';
+import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
+import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import * as dataMod from '../src/lib/data.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import { rankPantryRecipes, rankRecipes } from '../src/lib/discovery.ts';
-import { applyButlerCommands } from '../src/lib/butler.ts';
+import * as domainMod from '../src/lib/domain.ts';
 import {
 	buildShoppingList,
 	normalizeName as normalizeDomainName,
 	unitInfo as domainUnitInfo
 } from '../src/lib/domain.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as guestMod from '../src/lib/guest-storage.ts';
+import * as importSessionMod from '../src/lib/import-session.ts';
+import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import {
 	addPantryItems,
 	backfillSampleData,
 	clearSampleData,
 	completeMeal,
 	convertCompatibleQuantity,
+	countRemainingShoppingItems,
 	deleteMeal,
 	deleteRecipe,
 	deleteShoppingItem,
 	expiryStatus,
 	filterPantryItems,
+	filterShoppingItems,
+	formatShoppingExportText,
 	hasSampleData,
 	listPantryCategories,
 	movePurchasesToPantry,
@@ -33,6 +58,7 @@ import {
 	recipeNeedsNutritionRefresh,
 	reconcileShoppingList,
 	refreshWeekShopping,
+	resolveShoppingFilter,
 	restockDepletedPantryItems,
 	restoreShoppingItem,
 	retireCheckedShoppingItems,
@@ -43,10 +69,28 @@ import {
 	transferPurchasedItemsToPantry,
 	upsertMeal,
 	upsertRecipe,
-	weekStartForDate
+	weekStartForDate,
+	type ShoppingFilter
 } from '../src/lib/kitchen-workflows.ts';
+import * as plannerMod from '../src/lib/planner.ts';
+import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
+import * as coverMod from '../src/lib/recipe-cover.ts';
+import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
-import type { AppState, Ingredient, Preferences, Recipe, ShoppingItem } from '../src/lib/types.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	Preferences,
+	Recipe,
+	ShoppingItem,
+	User
+} from '../src/lib/types.ts';
+import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
+import * as voiceConfigMod from '../src/lib/voice-config.ts';
 
 function recipe(overrides: Partial<Recipe> = {}): Recipe {
 	return {
@@ -2158,4 +2202,743 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	const refreshed = refreshWeekShopping(initial, '2026-10-19', new Date('2026-10-20T12:00:00Z'));
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
+});
+
+test('pure shopping helpers compute remaining counts, filter rows, format exports, and reset empty filters', () => {
+	const items = [
+		shopping('milk', 'milk', 2, 'cups', false),
+		shopping('eggs', 'eggs', 12, 'each', true),
+		shopping('lemons', 'lemons', 3, 'each', false)
+	];
+
+	assert.equal(countRemainingShoppingItems([]), 0);
+	assert.equal(countRemainingShoppingItems(items), 2);
+	assert.equal(countRemainingShoppingItems(items.map((item) => ({ ...item, checked: true }))), 0);
+
+	assert.equal(filterShoppingItems(items, 'all'), items);
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased').map((item) => item.id),
+		['milk', 'lemons']
+	);
+
+	assert.equal(resolveShoppingFilter(items, 'unpurchased'), 'unpurchased');
+	assert.equal(resolveShoppingFilter(items, 'all'), 'all');
+	assert.equal(resolveShoppingFilter([], 'unpurchased'), 'all');
+
+	assert.equal(
+		formatShoppingExportText(filterShoppingItems(items, 'all')),
+		'☐ 2 cups milk\n✓ 12 each eggs\n☐ 3 each lemons'
+	);
+	assert.equal(
+		formatShoppingExportText(filterShoppingItems(items, 'unpurchased')),
+		'☐ 2 cups milk\n☐ 3 each lemons'
+	);
+	assert.equal(
+		formatShoppingExportText([
+			shopping('milk-cup', 'milk', 0.577325, 'cup', false),
+			shopping('saffron-tsp', 'saffron', 0.005, 'tsp', true)
+		]),
+		'☐ 0.58 cup milk\n✓ 0.005 tsp saffron'
+	);
+	assert.equal(formatShoppingExportText([]), '');
+});
+
+type ShoppingHarnessApi = {
+	kitchen: AppState;
+	page: string;
+	user: User | null;
+	shoppingFilter: ShoppingFilter;
+	shoppingText: string;
+	deductPantry: boolean;
+	readonly checkedCount: number;
+	readonly remainingShoppingCount: number;
+	readonly visibleShopping: ShoppingItem[];
+	addShoppingQuickItem: () => void;
+	exportList: () => Promise<void>;
+	movePurchasedToPantry: () => void;
+	removeShoppingItem: (item: ShoppingItem) => void;
+	freshKitchen: () => void;
+	clearHouseholdViewState: () => void;
+	openButlerControl: (target: string) => void;
+	openCookDialog: (meal: Meal) => void;
+	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	applyButler: (commands: butlerMod.ButlerCommand[], expectedSnapshot: string) => string;
+	startEditingShoppingItem: (item: ShoppingItem) => Promise<void>;
+	setEditingDraftName: (name: string) => void;
+};
+
+const shoppingNodeRequire = createRequire(import.meta.url);
+const shoppingSvelteClient = shoppingNodeRequire('svelte/internal/client') as {
+	effect_root: (fn: () => void) => () => void;
+};
+const shoppingSvelteServer = shoppingNodeRequire('svelte/internal/server') as Record<
+	string,
+	unknown
+>;
+
+function createShoppingPageHarness() {
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hook = `
+	(globalThis as any).__onShoppingPageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(value: AppState) { kitchen = value; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get user() { return user; },
+		set user(value: User | null) { user = value; },
+		get shoppingFilter() { return shoppingFilter; },
+		set shoppingFilter(value: ShoppingFilter) { shoppingFilter = value; },
+		get shoppingText() { return shoppingText; },
+		set shoppingText(value: string) { shoppingText = value; },
+		get deductPantry() { return deductPantry; },
+		set deductPantry(value: boolean) { deductPantry = value; },
+		get checkedCount() { return checkedCount; },
+		get remainingShoppingCount() { return remainingShoppingCount; },
+		get visibleShopping() { return visibleShopping; },
+		addShoppingQuickItem,
+		exportList,
+		movePurchasedToPantry,
+		removeShoppingItem,
+		freshKitchen,
+		clearHouseholdViewState,
+		openButlerControl,
+		openCookDialog,
+		markMealCooked,
+		applyButler,
+		startEditingShoppingItem,
+		setEditingDraftName: (nextName: string) => {
+			if (editingShoppingDraft) editingShoppingDraft.name = nextName;
+		}
+	});
+`;
+	const hookedSource =
+		rawPageSource.slice(0, instanceEnd) + hook + rawPageSource.slice(instanceEnd);
+	const serverJs = ts.transpileModule(
+		compile(hookedSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const scriptEnd =
+		hookedSource.indexOf('</script>', hookedSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': shoppingSvelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': shoppingSvelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+
+	const makeStorage = () => {
+		const store = new Map<string, string>();
+		return {
+			getItem: (key: string) => store.get(key) ?? null,
+			setItem: (key: string, value: string) => void store.set(key, value),
+			removeItem: (key: string) => void store.delete(key),
+			clear: () => store.clear()
+		};
+	};
+
+	const compileShoppingSsrComponent = (relPath: string) => {
+		const code = ts.transpileModule(
+			compile(readFileSync(relPath, 'utf8'), { filename: relPath, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const compExports: { default?: unknown } = {};
+		const compSandbox: Record<string, unknown> = {
+			exports: compExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR child dependency ${id}`);
+			}
+		};
+		compSandbox.globalThis = compSandbox;
+		runInNewContext(code, compSandbox);
+		return { __esModule: true, default: compExports.default };
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileShoppingSsrComponent(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileShoppingSsrComponent(
+			'src/lib/components/ModalDialog.svelte'
+		)
+	};
+
+	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
+		const exports: { default?: any } = {};
+		let captured!: ShoppingHarnessApi;
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in ssrModMap) return ssrModMap[id];
+				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				throw new Error(`Unexpected shopping SSR dependency ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: makeStorage(),
+			window: { location: { assign: () => {}, reload: () => {} } },
+			navigator: { onLine: true }
+		};
+		sandbox.globalThis = sandbox;
+		sandbox.__onShoppingPageInit = (api: ShoppingHarnessApi) => {
+			captured = api;
+			api.page = 'shopping';
+			setup(api);
+		};
+		runInNewContext(serverJs, sandbox);
+		const rendered = render(exports.default, {
+			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		});
+		return { html: rendered.body, api: captured };
+	};
+
+	const createReactiveShopping = () => {
+		const exports: { default?: any } = {};
+		let api!: ShoppingHarnessApi;
+		const sharedPayloads: Array<{ title?: string; text?: string }> = [];
+		const copiedTexts: string[] = [];
+		const downloads: Array<{ filename: string; content: string; type: string }> = [];
+		const blobUrls = new Map<string, { content: string; type: string }>();
+		const navigatorState: {
+			onLine: boolean;
+			share?: (data: { title?: string; text?: string }) => Promise<void>;
+			canShare?: (data: { title?: string; text?: string }) => boolean;
+			clipboard?: { writeText: (text: string) => Promise<void> };
+		} = {
+			onLine: true,
+			clipboard: {
+				writeText: async (text: string) => {
+					copiedTexts.push(text);
+				}
+			}
+		};
+		class RecordedBlob {
+			readonly textContent: string;
+			readonly type: string;
+			constructor(parts: Array<string>, init?: { type?: string }) {
+				this.textContent = parts.join('');
+				this.type = init?.type ?? '';
+			}
+		}
+		const customUrl = Object.assign(
+			function URLProxy(input: string | URL, base?: string | URL) {
+				return new URL(input, base);
+			},
+			{
+				createObjectURL: (blob: unknown) => {
+					const token = `blob:shopping-${blobUrls.size + 1}`;
+					const recorded = blob as RecordedBlob;
+					blobUrls.set(token, { content: recorded.textContent, type: recorded.type });
+					return token;
+				},
+				revokeObjectURL: () => {}
+			}
+		);
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				throw new Error(`Unexpected shopping client dependency ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortSignal,
+			Blob: RecordedBlob,
+			CSS: { escape: (value: string) => value },
+			structuredClone,
+			Promise,
+			URL: customUrl,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: makeStorage(),
+			navigator: navigatorState,
+			document: {
+				documentElement: { dataset: {}, classList: { toggle: () => {} } },
+				querySelector: () => null,
+				createElement: (tag: string) => {
+					const anchor = {
+						tag,
+						href: '',
+						download: '',
+						click: () => {
+							const payload = blobUrls.get(anchor.href);
+							downloads.push({
+								filename: anchor.download,
+								content: payload?.content ?? '',
+								type: payload?.type ?? ''
+							});
+						}
+					};
+					return anchor;
+				}
+			},
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {}
+			},
+			fetch: async () =>
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+		};
+		sandbox.globalThis = sandbox;
+		sandbox.__onShoppingPageInit = (instance: ShoppingHarnessApi) => {
+			api = instance;
+		};
+		runInNewContext(clientScriptJs, sandbox);
+		const dispose = shoppingSvelteClient.effect_root(() => {
+			exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		});
+		return { api, navigatorState, sharedPayloads, copiedTexts, downloads, dispose };
+	};
+
+	return { renderShoppingHtml, createReactiveShopping };
+}
+
+test('+page.svelte shopping view renders remaining counts, gates 100% completion, and mounts a clean h2 empty state', () => {
+	const { renderShoppingHtml } = createShoppingPageHarness();
+
+	// 1. Mixed checked/unchecked list: Hide purchased & nav badge show remaining count (2), not checkedCount (1)
+	const partial = renderShoppingHtml((api) => {
+		api.kitchen = state({
+			shopping: [
+				shopping('milk', 'Milk', 2, 'cups', false),
+				shopping('eggs', 'Eggs', 12, 'each', true),
+				shopping('garlic', 'Garlic', 4, 'cloves', false)
+			]
+		});
+	});
+	assert.match(partial.html, /<span>Shopping list<\/span>(?:<!--[^>]*-->)*<small>2<\/small>/);
+	assert.match(partial.html, /1 of 3 purchased/);
+	assert.match(partial.html, /Show all<span class="filter-count">3<\/span>/);
+	assert.match(partial.html, /Hide purchased<span class="filter-count">2<\/span>/);
+	assert.doesNotMatch(partial.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
+	assert.match(partial.html, /class="text-button shopping-transfer"/);
+
+	// 2. 100% completion under Hide purchased: Share list disabled, .shopping-complete shown, .shopping-transfer omitted
+	const completedHidden = renderShoppingHtml((api) => {
+		api.kitchen = state({
+			shopping: [
+				shopping('milk', 'Milk', 2, 'cups', true),
+				shopping('eggs', 'Eggs', 12, 'each', true)
+			]
+		});
+		api.shoppingFilter = 'unpurchased';
+	});
+	assert.doesNotMatch(completedHidden.html, /<span>Shopping list<\/span>(?:<!--[^>]*-->)*<small>/);
+	assert.match(completedHidden.html, /Show all<span class="filter-count">2<\/span>/);
+	assert.match(completedHidden.html, /Hide purchased<span class="filter-count">0<\/span>/);
+	assert.match(completedHidden.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
+	assert.match(completedHidden.html, /class="shopping-complete"/);
+	assert.doesNotMatch(completedHidden.html, /class="text-button shopping-transfer"/);
+
+	// 3. 100% completion under Show all: Share list remains enabled and .shopping-transfer stays mounted
+	const completedAll = renderShoppingHtml((api) => {
+		api.kitchen = state({
+			shopping: [shopping('milk', 'Milk', 2, 'cups', true)]
+		});
+		api.shoppingFilter = 'all';
+	});
+	assert.doesNotMatch(completedAll.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
+	assert.match(completedAll.html, /class="text-button shopping-transfer"/);
+
+	// 4. Empty list: progress, filters, and .shopping-transfer unmounted; .inline-add mounted; h2 in .empty-state
+	const empty = renderShoppingHtml((api) => {
+		api.kitchen = state({ shopping: [] });
+	});
+	assert.match(empty.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
+	assert.doesNotMatch(empty.html, /class="section-line"[\s\S]*?Items to buy/);
+	assert.doesNotMatch(empty.html, /class="shopping-progress"/);
+	assert.doesNotMatch(empty.html, /class="shopping-filters"/);
+	assert.doesNotMatch(empty.html, /class="shopping-complete"/);
+	assert.doesNotMatch(empty.html, /class="text-button shopping-transfer"/);
+	assert.match(empty.html, /class="inline-add"/);
+	assert.match(empty.html, /aria-label="Add shopping item"/);
+	assert.match(
+		empty.html,
+		/<div class="empty-state">[\s\S]*?<h2>Your shopping list is empty<\/h2>/
+	);
+	assert.doesNotMatch(empty.html, /<h3>Your shopping list is empty<\/h3>/);
+});
+
+test('+page.svelte exportList serializes visibleShopping, gates empty views, and resets shoppingFilter when emptied', async () => {
+	const { createReactiveShopping } = createShoppingPageHarness();
+	const harness = createReactiveShopping();
+	try {
+		const { api, navigatorState, sharedPayloads, copiedTexts, downloads } = harness;
+		api.page = 'shopping';
+		api.kitchen = state({
+			shopping: [
+				shopping('milk', 'Milk', 2, 'cups', false),
+				shopping('eggs', 'Eggs', 12, 'each', true),
+				shopping('lemons', 'Lemons', 3, 'each', false)
+			]
+		});
+
+		// Show all exports both unchecked and checked rows
+		api.shoppingFilter = 'all';
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 2 cups Milk\n✓ 12 each Eggs\n☐ 3 each Lemons']);
+		copiedTexts.length = 0;
+
+		// Hide purchased commits inline edits and exports only visible unpurchased rows across clipboard, share, and download
+		api.shoppingFilter = 'unpurchased';
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setEditingDraftName('Oat milk');
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 2 cups Oat milk\n☐ 3 each Lemons']);
+		copiedTexts.length = 0;
+
+		navigatorState.share = async (data) => {
+			sharedPayloads.push({ title: data.title, text: data.text });
+		};
+		await api.exportList();
+		assert.deepEqual(sharedPayloads, [
+			{ title: 'Shopping list', text: '☐ 2 cups Oat milk\n☐ 3 each Lemons' }
+		]);
+		sharedPayloads.length = 0;
+		delete navigatorState.share;
+		delete navigatorState.clipboard;
+
+		await api.exportList();
+		assert.deepEqual(downloads, [
+			{
+				filename: 'flavorithm-shopping.txt',
+				content: '☐ 2 cups Oat milk\n☐ 3 each Lemons',
+				type: 'text/plain'
+			}
+		]);
+		downloads.length = 0;
+
+		// Partial transfer to pantry preserves shoppingFilter === 'unpurchased' while unpurchased rows remain
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 2);
+		assert.equal(api.shoppingFilter, 'unpurchased');
+
+		// Marking remaining items purchased (100% completion under Hide purchased) gates exportList & Basil export-shopping
+		for (const item of api.kitchen.shopping) item.checked = true;
+		assert.equal(api.visibleShopping.length, 0);
+		await api.exportList();
+		api.openButlerControl('export-shopping');
+		assert.equal(downloads.length, 0);
+
+		// Switching to Show all at 100% completion exports all checked items
+		api.shoppingFilter = 'all';
+		await api.exportList();
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0]!.content, '✓ 2 cups Oat milk\n✓ 3 each Lemons');
+		downloads.length = 0;
+
+		// Full transfer to pantry empties kitchen.shopping and resets shoppingFilter to 'all'
+		api.shoppingFilter = 'unpurchased';
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.shoppingFilter, 'all');
+
+		// Partial deletion keeps 'unpurchased'; deleting the last item resets shoppingFilter to 'all'
+		const first = shopping('a', 'Apples', 4, 'each', false);
+		const second = shopping('b', 'Bananas', 6, 'each', false);
+		api.kitchen = state({ shopping: [first, second] });
+		api.shoppingFilter = 'unpurchased';
+		api.removeShoppingItem(first);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.shoppingFilter, 'unpurchased');
+		api.removeShoppingItem(second);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.shoppingFilter, 'all');
+
+		// Sample cleanup emptying a sample weekly shopping list and session resets restore 'all'
+		const sampleRecipe = recipe({
+			id: 'sample-soup',
+			servings: 2,
+			ingredients: [{ name: 'celery', quantity: 2, unit: 'stalk' }]
+		});
+		api.kitchen = state({
+			recipes: [sampleRecipe],
+			meals: [
+				{
+					id: 'sample-dinner',
+					date: '2026-10-21',
+					slot: 'Dinner',
+					recipeId: 'sample-soup',
+					servings: 2,
+					sample: true
+				}
+			],
+			shopping: [shopping('wk-celery', 'celery', 2, 'stalk', false, 'week:2026-10-19')]
+		});
+		api.shoppingFilter = 'unpurchased';
+		api.freshKitchen();
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.shoppingFilter, 'all');
+
+		api.kitchen = state({ shopping: [shopping('salt', 'Salt', 1, 'box', false)] });
+		api.shoppingFilter = 'unpurchased';
+		api.clearHouseholdViewState();
+		assert.equal(api.shoppingFilter, 'all');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction and checked-row behavior across filters and exports', async () => {
+	const { createReactiveShopping } = createShoppingPageHarness();
+	const harness = createReactiveShopping();
+	try {
+		const { api, copiedTexts } = harness;
+		api.page = 'shopping';
+		const pasta = recipe({
+			id: 'pasta',
+			title: 'Garlic Pasta',
+			servings: 2,
+			ingredients: [
+				{ name: 'pasta', quantity: 200, unit: 'g' },
+				{ name: 'garlic', quantity: 4, unit: 'clove' }
+			]
+		});
+		const plannedDinner: Meal = {
+			id: 'dinner-1',
+			date: '2026-11-30',
+			slot: 'Dinner',
+			recipeId: 'pasta',
+			servings: 2
+		};
+
+		api.kitchen = refreshWeekShopping(
+			state({
+				recipes: [pasta],
+				pantry: [
+					{ id: 'p-garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' }
+				],
+				meals: [plannedDinner],
+				shopping: [
+					shopping('manual-bought', 'Butter', 1, 'stick', true),
+					shopping('manual-open', 'Lemon', 2, 'each', false)
+				]
+			}),
+			'2026-11-30',
+			new Date('2026-11-30T12:00:00Z')
+		);
+
+		// #79: unchecked retained + generated rows precede checked rows; quick-add inserts ahead of checked rows
+		api.shoppingText = 'Parsley';
+		api.addShoppingQuickItem();
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => ({ name: item.name, checked: item.checked })),
+			[
+				{ name: 'Lemon', checked: false },
+				{ name: 'pasta', checked: false },
+				{ name: 'Parsley', checked: false },
+				{ name: 'Butter', checked: true }
+			]
+		);
+
+		api.shoppingFilter = 'all';
+		await api.exportList();
+		assert.deepEqual(copiedTexts, [
+			'☐ 2 each Lemon\n☐ 200 g pasta\n☐ 1 piece Parsley\n✓ 1 stick Butter'
+		]);
+		copiedTexts.length = 0;
+
+		// #85/#97: UI openCookDialog defaults deductPantry to false; completing without deduction preserves checked weekly rows
+		const pastaRow = api.kitchen.shopping.find((item) => item.name === 'pasta');
+		assert.ok(pastaRow);
+		pastaRow.checked = true;
+		api.shoppingFilter = 'unpurchased';
+
+		api.openCookDialog(plannedDinner);
+		assert.equal(api.deductPantry, false);
+		await api.markMealCooked();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 6);
+		assert.ok(api.kitchen.shopping.some((item) => item.name === 'pasta' && item.checked));
+		assert.equal(api.shoppingFilter, 'unpurchased');
+
+		// #85/#97: Basil meal.complete requires explicit deductPantry and retires checked rows when pantry stock is replenished
+		const secondDinner: Meal = {
+			id: 'dinner-2',
+			date: '2026-12-01',
+			slot: 'Dinner',
+			recipeId: 'pasta',
+			servings: 2
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [...api.kitchen.meals, secondDinner],
+			shopping: [shopping('wk-pasta-checked', 'pasta', 400, 'g', true, 'week:2026-11-30')]
+		};
+		api.shoppingFilter = 'unpurchased';
+		api.applyButler(
+			[
+				{
+					type: 'meal.complete',
+					id: 'dinner-2',
+					deductPantry: true,
+					leftoverServings: 1
+				}
+			],
+			JSON.stringify(api.kitchen)
+		);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 2);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0]?.quantity, 200);
+		assert.equal(api.kitchen.shopping[0]?.checked, true);
+		assert.equal(api.shoppingFilter, 'unpurchased');
+
+		// Replenishing pantry stock via Basil retires the remaining 200g checked weekly row and resets shoppingFilter to 'all'
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: { id: 'p-pasta', name: 'pasta', quantity: 200, unit: 'g', category: 'Pantry' }
+				}
+			],
+			JSON.stringify(api.kitchen)
+		);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.shoppingFilter, 'all');
+
+		// #160: weekly scope refresh preserves culinary demand units over larger pantry units and formats remainders in exportList
+		const pancakes = recipe({
+			id: 'pancakes',
+			title: 'Pancakes',
+			servings: 2,
+			ingredients: [{ name: 'milk', quantity: 1, unit: 'cup' }]
+		});
+		api.kitchen = refreshWeekShopping(
+			state({
+				recipes: [pancakes],
+				pantry: [
+					{ id: 'p-milk', name: 'milk', quantity: 0.026417, unit: 'gal', category: 'Dairy' }
+				],
+				meals: [
+					{
+						id: 'breakfast-1',
+						date: '2026-12-02',
+						slot: 'Breakfast',
+						recipeId: 'pancakes',
+						servings: 2
+					}
+				],
+				shopping: [shopping('bought-eggs', 'Eggs', 12, 'each', true)]
+			}),
+			'2026-11-30',
+			new Date('2026-11-30T12:00:00Z')
+		);
+		assert.equal(api.kitchen.shopping[0]?.unit, 'cup');
+		assert.equal(api.kitchen.shopping[0]?.checked, false);
+		assert.equal(api.kitchen.shopping[1]?.id, 'bought-eggs');
+		api.shoppingFilter = 'unpurchased';
+		copiedTexts.length = 0;
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 0.58 cup milk']);
+	} finally {
+		harness.dispose();
+	}
 });
