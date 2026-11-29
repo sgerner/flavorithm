@@ -7,7 +7,9 @@ import {
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
-	isValidServings
+	isPublicHttpsUrl,
+	isValidServings,
+	parseDraftTags
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
@@ -217,6 +219,7 @@ export type RecipeDraftValidation = {
 	difficulty: string;
 	description: string;
 	image: string;
+	source: string;
 	tags: string;
 	ingredientsList: string;
 	ingredients: IngredientFieldErrors[];
@@ -239,6 +242,7 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		difficulty: '',
 		description: '',
 		image: '',
+		source: '',
 		tags: '',
 		ingredientsList: '',
 		ingredients: [],
@@ -313,34 +317,30 @@ export function validateRecipeDraftFields(
 	if (options.checkImage) {
 		const image = draft.image.trim();
 		if (image && !(options.coverPathPattern && options.coverPathPattern.test(image))) {
-			let validUrl = false;
-			try {
-				const parsed = new URL(image);
-				validUrl = parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-			} catch {
-				validUrl = false;
-			}
-			if (!validUrl || image.length > 4_000) {
+			if (!isPublicHttpsUrl(image)) {
 				result.image = 'Use a public HTTPS image URL, or leave it blank.';
+				result.hasDetailErrors = true;
 				record('Image URL');
 			}
 		}
 	}
 
+	const source = (draft.source ?? '').trim();
+	if (source && !isPublicHttpsUrl(source)) {
+		result.source = 'Use a public HTTPS source link, or leave it blank.';
+		result.hasDetailErrors = true;
+		record('Source link');
+	}
+
 	if (options.tagsText !== undefined) {
-		const tags = [
-			...new Set(
-				options.tagsText
-					.split(',')
-					.map((tag) => tag.trim())
-					.filter(Boolean)
-			)
-		];
+		const tags = parseDraftTags(options.tagsText);
 		if (tags.length > 30) {
 			result.tags = 'Use 30 tags or fewer.';
+			result.hasDetailErrors = true;
 			record('Tags');
 		} else if (tags.some((tag) => tag.length > 100)) {
 			result.tags = 'Keep each tag under 100 characters.';
+			result.hasDetailErrors = true;
 			record('Tags');
 		}
 	}

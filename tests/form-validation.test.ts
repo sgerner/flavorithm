@@ -55,6 +55,9 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	user_effect: (fn: () => void | (() => void)) => void;
+	tick: () => Promise<void>;
+	untrack: <T>(fn: () => T) => T;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -182,6 +185,7 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 	broken.time = 0;
 	broken.servings = 0;
 	broken.image = 'http://insecure.example/photo.jpg';
+	broken.source = 'http://insecure.example/recipe';
 	broken.ingredients[0] = { name: '', quantity: -2, unit: '' };
 	broken.steps[0] = '   ';
 	broken.nutrition.calories = -10;
@@ -193,11 +197,13 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 		coverPathPattern: COVER_PATH
 	});
 	assert.equal(result.hasErrors, true);
+	assert.equal(result.hasDetailErrors, true);
 	assert.equal(result.hasNutritionErrors, true);
 	assert.match(result.title, /recipe title/);
 	assert.match(result.time, /cooking time/);
 	assert.match(result.servings, /servings/);
 	assert.match(result.image, /HTTPS image URL/);
+	assert.match(result.source, /HTTPS source link/);
 	assert.match(result.tags, /30 tags/);
 	assert.match(result.ingredients[0].name ?? '', /ingredient 1/i);
 	assert.match(result.ingredients[0].quantity ?? '', /ingredient 1/i);
@@ -207,6 +213,17 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 	assert.match(result.nutrition.sodium ?? '', /sodium/i);
 	assert.equal(result.nutrition.protein, undefined);
 	assert.match(result.summary, /^Fix \d+ fields before saving:/);
+
+	const sourceOnlyInvalid = structuredClone(base);
+	sourceOnlyInvalid.source = 'javascript:alert(1)';
+	const sourceResult = validateRecipeDraftFields(sourceOnlyInvalid, {
+		tagsText: base.tags.join(', '),
+		checkImage: true,
+		coverPathPattern: COVER_PATH
+	});
+	assert.equal(sourceResult.hasErrors, true);
+	assert.equal(sourceResult.hasDetailErrors, true);
+	assert.match(sourceResult.source, /HTTPS source link/);
 });
 
 test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the field row, and focuses with preventScroll', () => {
@@ -694,6 +711,8 @@ test('rendered components resolve every aria-describedby and label[for] without 
 			submitInvalid() {
 				submitted = true;
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
+				pasteIngredientsOpen = true;
+				pasteIngredientsError = 'Enter at least one valid ingredient with a quantity above zero.';
 			}
 		});`
 	);
@@ -719,6 +738,7 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	brokenRecipe.time = 0;
 	brokenRecipe.servings = 0;
 	brokenRecipe.image = 'http://insecure.example/cover.jpg';
+	brokenRecipe.source = 'http://insecure.example/original';
 	brokenRecipe.ingredients = [{ name: '', quantity: 0, unit: '' }];
 	brokenRecipe.steps = ['   '];
 	brokenRecipe.nutrition.calories = -5;
@@ -739,6 +759,14 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	);
 	assert.equal(getTagById(editorInvalidTags, 'editor-title')?.attrs['aria-invalid'], 'true');
 	assert.equal(
+		getTagById(editorInvalidTags, 'editor-source')?.attrs['aria-describedby'],
+		'editor-source-help editor-source-error'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-paste-ingredients')?.attrs['aria-describedby'],
+		'editor-paste-ingredients-help editor-paste-ingredients-error'
+	);
+	assert.equal(
 		getTagById(editorInvalidTags, 'editor-tags')?.attrs['aria-describedby'],
 		'editor-tags-help editor-tags-error'
 	);
@@ -758,7 +786,13 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		rawImport,
 		`(globalThis as any).__onImportInit?.({
 			markCaptureInvalid() { captureSubmitted = true; error = 'Could not read that link.'; },
-			markDraftInvalid() { draftSubmitted = true; }
+			markDraftInvalid() {
+				draftSubmitted = true;
+				moreDetailsOpen = true;
+				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
+				pasteIngredientsOpen = true;
+				pasteIngredientsError = 'Enter at least one ingredient line to add.';
+			}
 		});`
 	);
 	const importCompiled = compileServerModule(
@@ -802,6 +836,7 @@ test('rendered components resolve every aria-describedby and label[for] without 
 				draft: structuredClone(brokenRecipe),
 				reviewingDraft: true
 			},
+			canUploadCover: true,
 			capture: async () => null,
 			save: () => {},
 			dictate: () => {}
@@ -817,6 +852,52 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'expected exactly one #recipe-import-title in draft review view'
 	);
 	assert.equal(getTagById(importDraftTags, 'import-title')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(importDraftTags, 'import-tags')?.attrs['aria-describedby'],
+		'import-tags-help import-tags-error'
+	);
+	assert.equal(
+		getTagById(importDraftTags, 'import-image')?.attrs['aria-describedby'],
+		'import-image-help import-image-error'
+	);
+	assert.equal(
+		getTagById(importDraftTags, 'import-source')?.attrs['aria-describedby'],
+		'import-source-help import-source-error'
+	);
+	assert.equal(
+		getTagById(importDraftTags, 'import-paste-ingredients')?.attrs['aria-describedby'],
+		'import-paste-ingredients-help import-paste-ingredients-error'
+	);
+	assert.equal(
+		importDraftTags.some((t) => t.tag === 'a'),
+		false,
+		'insecure draft.source must not render as an anchor href'
+	);
+
+	importCompiled.sandbox.__onImportInit = undefined;
+	const validSourcedDraft = structuredClone(sampleRecipe);
+	validSourcedDraft.source = 'https://example.com/recipes/skillet-chickpeas';
+	const importValidHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: validSourcedDraft,
+				reviewingDraft: true
+			},
+			canUploadCover: false,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importValidTags = assertValidRenderedAccessibility(
+		importValidHtml,
+		'RecipeImport draft valid signed-out'
+	);
+	assert.equal(
+		importValidTags.find((t) => t.tag === 'a')?.attrs.href,
+		'https://example.com/recipes/skillet-chickpeas'
+	);
 
 	// 4. VoiceSettings & AIConnection
 	assertValidRenderedAccessibility(
@@ -955,6 +1036,14 @@ const pageHookCode = `
 		set dialogFormEl(value: HTMLFormElement) { dialogFormEl = value; },
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
+		get editingRecipe() { return editingRecipe; },
+		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
+		get editingRecipeMode() { return editingRecipeMode; },
+		openNewRecipe,
+		openRecipeEditor,
+		saveEditedRecipe,
+		saveImportedRecipe,
+		handleWindowKeydown,
 		authenticate,
 		recover,
 		openOnboarding,
@@ -1003,6 +1092,13 @@ type PageFormApi = {
 	dialogFormEl: HTMLFormElement;
 	readonly authEmailError: string;
 	readonly authPasswordError: string;
+	editingRecipe: Recipe | null;
+	readonly editingRecipeMode: 'create' | 'edit';
+	openNewRecipe: () => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (recipe: Recipe) => void;
+	saveImportedRecipe: (recipe: Recipe) => void;
+	handleWindowKeydown: (event: KeyboardEvent) => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -1367,5 +1463,614 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
 	} finally {
 		dispose();
+	}
+});
+
+function compileClientScriptModule(
+	filename: string,
+	svelteSource: string,
+	hookCode: string,
+	extraModules: Record<string, unknown> = {},
+	extraGlobals: Record<string, unknown> = {}
+) {
+	const hooked = injectScriptHook(svelteSource, hookCode);
+	const scriptEnd =
+		hooked.indexOf('</script>', hooked.indexOf('<script lang="ts">')) + '</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hooked.slice(0, scriptEnd), {
+			filename,
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const activeTimeouts = new Set<ReturnType<typeof setTimeout>>();
+	const activeIntervals = new Set<ReturnType<typeof setInterval>>();
+
+	const clientSvelteMod = {
+		...svelte,
+		tick: svelteClient.tick,
+		untrack: svelteClient.untrack,
+		onMount: () => {},
+		onDestroy: (fn: () => unknown) => {
+			svelteClient.user_effect(() => () => {
+				svelteClient.untrack(fn);
+			});
+		}
+	};
+
+	const modMap: Record<string, unknown> = {
+		svelte: clientSvelteMod,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'./FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		},
+		...extraModules
+	};
+
+	const exports: Record<string, any> = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id} in ${filename}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		Blob,
+		crypto,
+		console,
+		setTimeout: ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			const id = setTimeout(
+				(...a: unknown[]) => {
+					activeTimeouts.delete(id);
+					fn(...a);
+				},
+				ms,
+				...args
+			);
+			activeTimeouts.add(id);
+			return id;
+		}) as typeof setTimeout,
+		clearTimeout: ((id?: ReturnType<typeof setTimeout>) => {
+			if (id !== undefined) activeTimeouts.delete(id);
+			clearTimeout(id);
+		}) as typeof clearTimeout,
+		setInterval: ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			const id = setInterval(fn, ms, ...args);
+			activeIntervals.add(id);
+			return id;
+		}) as typeof setInterval,
+		clearInterval: ((id?: ReturnType<typeof setInterval>) => {
+			if (id !== undefined) activeIntervals.delete(id);
+			clearInterval(id);
+		}) as typeof clearInterval,
+		localStorage: makeMemoryStorage(),
+		window: {
+			location: {
+				href: 'http://127.0.0.1:4173/',
+				origin: 'http://127.0.0.1:4173',
+				pathname: '/',
+				search: '',
+				assign: () => {},
+				reload: () => {}
+			},
+			scrollTo: () => {}
+		},
+		navigator: { onLine: true },
+		fetch: async () =>
+			new Response(JSON.stringify({}), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			}),
+		...extraGlobals
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(clientScriptJs, sandbox);
+	const clearTimers = () => {
+		for (const id of activeTimeouts) clearTimeout(id);
+		activeTimeouts.clear();
+		for (const id of activeIntervals) clearInterval(id);
+		activeIntervals.clear();
+	};
+	return { exports, sandbox, clearTimers };
+}
+
+test('RecipeEditor and +page Escape handling guard unsaved drafts, parse multi-line pastes and fractions, and edit/clear source links', async () => {
+	let pageApi!: PageFormApi;
+	const pageCompiled = compileClientScriptModule(
+		'src/routes/+page.svelte',
+		rawPageSource,
+		pageHookCode
+	);
+	pageCompiled.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+		pageApi = captured;
+	};
+
+	const rawEditorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	type EditorApi = {
+		readonly draft: Recipe;
+		tagsText: string;
+		readonly quantityInputs: string[];
+		pasteIngredientsText: string;
+		readonly pasteIngredientsOpen: boolean;
+		readonly pasteIngredientsError: string;
+		readonly confirmingDiscard: boolean;
+		readonly validation: formValidationMod.RecipeDraftValidation;
+		keepEditingButton: HTMLButtonElement | undefined;
+		cancelButton: HTMLButtonElement | undefined;
+		handleDialogKeydown: (event: KeyboardEvent) => void;
+		keepEditing: () => Promise<void>;
+		updateIngredientQuantity: (index: number, raw: string) => void;
+		normalizeIngredientQuantity: (index: number) => void;
+		addPastedIngredients: () => Promise<void>;
+		handleIngredientNamePaste: (event: ClipboardEvent, index: number) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+	const editorCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeEditor.svelte',
+		rawEditorSource,
+		`(globalThis as any).__onEditorMount?.({
+			get draft() { return draft; },
+			get tagsText() { return tagsText; },
+			set tagsText(v: string) { tagsText = v; },
+			get quantityInputs() { return quantityInputs; },
+			get pasteIngredientsText() { return pasteIngredientsText; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			get pasteIngredientsOpen() { return pasteIngredientsOpen; },
+			get pasteIngredientsError() { return pasteIngredientsError; },
+			get confirmingDiscard() { return confirmingDiscard; },
+			get validation() { return validation; },
+			set keepEditingButton(el: HTMLButtonElement | undefined) { keepEditingButton = el; },
+			set cancelButton(el: HTMLButtonElement | undefined) { cancelButton = el; },
+			handleDialogKeydown,
+			keepEditing,
+			updateIngredientQuantity,
+			normalizeIngredientQuantity,
+			addPastedIngredients,
+			handleIngredientNamePaste,
+			saveDraft
+		});`
+	);
+
+	const makeEscapeEvent = (repeat = false) => {
+		let prevented = false;
+		return {
+			key: 'Escape',
+			repeat,
+			get defaultPrevented() {
+				return prevented;
+			},
+			preventDefault() {
+				prevented = true;
+			}
+		} as unknown as KeyboardEvent;
+	};
+
+	const disposePage = svelteClient.effect_root(() => {
+		pageCompiled.exports.default(
+			{},
+			{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		);
+	});
+
+	try {
+		// 1. Clean New recipe closes immediately on first Escape.
+		pageApi.openNewRecipe();
+		assert.ok(pageApi.editingRecipe);
+		let editorApi!: EditorApi;
+		editorCompiled.sandbox.__onEditorMount = (captured: EditorApi) => {
+			editorApi = captured;
+		};
+		const disposeCleanEditor = svelteClient.effect_root(() => {
+			editorCompiled.exports.default(
+				{},
+				{
+					recipe: pageApi.editingRecipe!,
+					mode: pageApi.editingRecipeMode,
+					canUploadCover: false,
+					cancel: () => {
+						pageApi.editingRecipe = null;
+					},
+					save: (updated: Recipe) => pageApi.saveEditedRecipe(updated)
+				}
+			);
+		});
+		try {
+			const cleanEsc = makeEscapeEvent();
+			editorApi.handleDialogKeydown(cleanEsc);
+			pageApi.handleWindowKeydown(cleanEsc);
+			assert.equal(cleanEsc.defaultPrevented, true);
+			assert.equal(pageApi.editingRecipe, null);
+		} finally {
+			disposeCleanEditor();
+		}
+
+		// 2. Dirty New recipe intercepts Escape, keeps editingRecipe open, focuses Keep editing,
+		//    parses multi-line pastes & fractional quantities, and saves/clears HTTPS source links.
+		pageApi.openNewRecipe();
+		assert.ok(pageApi.editingRecipe);
+		let keepEditingFocusCount = 0;
+		let cancelFocusCount = 0;
+		const disposeDirtyEditor = svelteClient.effect_root(() => {
+			editorCompiled.exports.default(
+				{},
+				{
+					recipe: pageApi.editingRecipe!,
+					mode: pageApi.editingRecipeMode,
+					canUploadCover: false,
+					cancel: () => {
+						pageApi.editingRecipe = null;
+					},
+					save: (updated: Recipe) => pageApi.saveEditedRecipe(updated)
+				}
+			);
+		});
+		try {
+			editorApi.keepEditingButton = {
+				scrollIntoView: () => {},
+				focus: () => {
+					keepEditingFocusCount += 1;
+				}
+			} as unknown as HTMLButtonElement;
+			editorApi.cancelButton = {
+				focus: () => {
+					cancelFocusCount += 1;
+				}
+			} as unknown as HTMLButtonElement;
+
+			editorApi.draft.title = 'Garlic Olive Oil Pasta';
+			editorApi.draft.steps[0] = 'Warm olive oil and garlic gently, then toss with pasta.';
+
+			// Multi-line paste into Ingredient 1 replaces the blank default row with structured items.
+			let pastePrevented = false;
+			await editorApi.handleIngredientNamePaste(
+				{
+					clipboardData: {
+						getData: (type: string) =>
+							type === 'text/plain' ? '1/2 cup olive oil\n2 cloves garlic' : ''
+					},
+					preventDefault: () => {
+						pastePrevented = true;
+					}
+				} as unknown as ClipboardEvent,
+				0
+			);
+			assert.equal(pastePrevented, true);
+			assert.deepEqual(editorApi.draft.ingredients, [
+				{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+				{ name: 'garlic', quantity: 2, unit: 'clove' }
+			]);
+			assert.deepEqual(editorApi.quantityInputs, ['0.5', '2']);
+
+			// Typing fractions directly updates numeric quantities without browser validation errors.
+			editorApi.updateIngredientQuantity(0, '3/4');
+			assert.equal(editorApi.draft.ingredients[0].quantity, 0.75);
+			editorApi.updateIngredientQuantity(1, '1 1/2');
+			assert.equal(editorApi.draft.ingredients[1].quantity, 1.5);
+			editorApi.normalizeIngredientQuantity(1);
+			assert.equal(editorApi.quantityInputs[1], '1.5');
+
+			// Escape with unsaved edits prevents window dismissal and opens Discard unsaved changes?.
+			const firstEsc = makeEscapeEvent();
+			editorApi.handleDialogKeydown(firstEsc);
+			pageApi.handleWindowKeydown(firstEsc);
+			await svelteClient.tick();
+			await Promise.resolve();
+			assert.equal(firstEsc.defaultPrevented, true);
+			assert.notEqual(pageApi.editingRecipe, null);
+			assert.equal(editorApi.confirmingDiscard, true);
+			assert.equal(keepEditingFocusCount, 1);
+
+			// Key repeat Escape does not auto-confirm discard.
+			const repeatEsc = makeEscapeEvent(true);
+			editorApi.handleDialogKeydown(repeatEsc);
+			pageApi.handleWindowKeydown(repeatEsc);
+			assert.notEqual(pageApi.editingRecipe, null);
+			assert.equal(editorApi.confirmingDiscard, true);
+
+			// Keep editing restores focus to Cancel; Escape -> second Escape confirms discard if desired.
+			await editorApi.keepEditing();
+			assert.equal(editorApi.confirmingDiscard, false);
+			assert.equal(cancelFocusCount, 1);
+
+			// Rejects insecure source URL, then saves valid HTTPS source URL cleanly.
+			editorApi.draft.source = 'http://insecure.example/pasta';
+			await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+			assert.match(editorApi.validation.source, /HTTPS source link/);
+			assert.notEqual(pageApi.editingRecipe, null);
+
+			editorApi.draft.source = 'https://example.com/garlic-pasta';
+			await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+			assert.equal(pageApi.editingRecipe, null);
+			const created = pageApi.kitchen.recipes[0];
+			assert.equal(created.title, 'Garlic Olive Oil Pasta');
+			assert.equal(created.source, 'https://example.com/garlic-pasta');
+			assert.deepEqual(JSON.parse(JSON.stringify(created.ingredients)), [
+				{ name: 'olive oil', quantity: 0.75, unit: 'cup' },
+				{ name: 'garlic', quantity: 1.5, unit: 'clove' }
+			]);
+		} finally {
+			disposeDirtyEditor();
+		}
+
+		// 3. Second non-repeat Escape while confirmingDiscard is open discards draft,
+		//    and editing an existing recipe can clear source cleanly to undefined.
+		const savedRecipe = pageApi.kitchen.recipes[0];
+		pageApi.openRecipeEditor(savedRecipe);
+		assert.ok(pageApi.editingRecipe);
+		const disposeEditExisting = svelteClient.effect_root(() => {
+			editorCompiled.exports.default(
+				{},
+				{
+					recipe: pageApi.editingRecipe!,
+					mode: pageApi.editingRecipeMode,
+					canUploadCover: false,
+					cancel: () => {
+						pageApi.editingRecipe = null;
+					},
+					save: (updated: Recipe) => pageApi.saveEditedRecipe(updated)
+				}
+			);
+		});
+		try {
+			editorApi.draft.source = '   ';
+			const escPrompt = makeEscapeEvent();
+			editorApi.handleDialogKeydown(escPrompt);
+			pageApi.handleWindowKeydown(escPrompt);
+			await svelteClient.tick();
+			await Promise.resolve();
+			assert.equal(editorApi.confirmingDiscard, true);
+			assert.notEqual(pageApi.editingRecipe, null);
+
+			// Keep editing and save cleared source -> source key omitted on saved recipe.
+			await editorApi.keepEditing();
+			await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+			assert.equal(pageApi.editingRecipe, null);
+			const reloaded = pageApi.kitchen.recipes.find((item) => item.id === savedRecipe.id);
+			assert.ok(reloaded);
+			assert.equal(reloaded.source, undefined);
+			assert.equal('source' in reloaded, false);
+		} finally {
+			disposeEditExisting();
+		}
+
+		// Verify second Escape confirms discard when confirmingDiscard is active.
+		pageApi.openNewRecipe();
+		const disposeConfirmEsc = svelteClient.effect_root(() => {
+			editorCompiled.exports.default(
+				{},
+				{
+					recipe: pageApi.editingRecipe!,
+					mode: pageApi.editingRecipeMode,
+					canUploadCover: false,
+					cancel: () => {
+						pageApi.editingRecipe = null;
+					},
+					save: (updated: Recipe) => pageApi.saveEditedRecipe(updated)
+				}
+			);
+		});
+		try {
+			editorApi.draft.title = 'Unsaved Sketch';
+			const first = makeEscapeEvent();
+			editorApi.handleDialogKeydown(first);
+			pageApi.handleWindowKeydown(first);
+			await svelteClient.tick();
+			await Promise.resolve();
+			assert.equal(editorApi.confirmingDiscard, true);
+			assert.notEqual(pageApi.editingRecipe, null);
+
+			const second = makeEscapeEvent();
+			editorApi.handleDialogKeydown(second);
+			pageApi.handleWindowKeydown(second);
+			assert.equal(second.defaultPrevented, true);
+			assert.equal(pageApi.editingRecipe, null);
+		} finally {
+			disposeConfirmEsc();
+		}
+	} finally {
+		disposePage();
+		editorCompiled.clearTimers();
+		pageCompiled.clearTimers();
+	}
+});
+
+test('RecipeImport review parses multi-line pastes and fractions and saves tags, cover image, and HTTPS source in one pass', async () => {
+	const uploadedCoverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
+	let coverUploadCount = 0;
+
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	type ImportApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly tagsText: string;
+		readonly quantityInputs: string[];
+		pasteIngredientsText: string;
+		readonly moreDetailsOpen: boolean;
+		readonly draftValidation: formValidationMod.RecipeDraftValidation;
+		updateTagsText: (raw: string) => void;
+		updateIngredientQuantity: (index: number, raw: string) => void;
+		addPastedIngredients: () => Promise<void>;
+		uploadCover: (event: Event) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const importClientCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onImportMount?.({
+			get session() { return session; },
+			get tagsText() { return tagsText; },
+			get quantityInputs() { return quantityInputs; },
+			get pasteIngredientsText() { return pasteIngredientsText; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			get moreDetailsOpen() { return moreDetailsOpen; },
+			get draftValidation() { return draftValidation; },
+			updateTagsText,
+			updateIngredientQuantity,
+			addPastedIngredients,
+			uploadCover,
+			saveDraft
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCover: async () => new Blob(['cover'], { type: 'image/jpeg' })
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					coverUploadCount += 1;
+					return new Response(JSON.stringify({ image: uploadedCoverPath }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({}), { status: 200 });
+			}
+		}
+	);
+
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.image = '';
+	baseDraft.tags = ['dinner'];
+	delete baseDraft.source;
+	baseDraft.ingredients = [{ name: '', quantity: 1, unit: 'piece' }];
+
+	const session: importSessionMod.ImportSession = {
+		...importSessionMod.emptyImportSession(),
+		draft: baseDraft,
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	};
+
+	const savedRecipes: Recipe[] = [];
+	let importApi!: ImportApi;
+	importClientCompiled.sandbox.__onImportMount = (captured: ImportApi) => {
+		importApi = captured;
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importClientCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: true,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		// Paste multi-line ingredients via Paste ingredient lines disclosure.
+		importApi.pasteIngredientsText = '1/2 cup olive oil\n2 cloves garlic';
+		await importApi.addPastedIngredients();
+		assert.deepEqual(session.draft?.ingredients, [
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		]);
+		assert.deepEqual(importApi.quantityInputs, ['0.5', '2']);
+
+		// Edit tags and upload a cover photo during draft review.
+		importApi.updateTagsText('mediterranean, quick, mediterranean');
+		assert.deepEqual(session.draft?.tags, ['mediterranean', 'quick']);
+
+		await importApi.uploadCover({
+			currentTarget: {
+				files: [{ name: 'cover.jpg', type: 'image/jpeg', size: 1024 }],
+				value: 'C:\\fakepath\\cover.jpg'
+			}
+		} as unknown as Event);
+		assert.equal(coverUploadCount, 1);
+		assert.equal(session.draft?.image, uploadedCoverPath);
+
+		// Invalid non-HTTPS source opens More recipe details and blocks saving.
+		session.draft!.source = 'http://example.com/not-https';
+		await importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(importApi.moreDetailsOpen, true);
+		assert.match(importApi.draftValidation.source, /HTTPS source link/);
+
+		// Fix source to valid HTTPS link and save in a single pass.
+		session.draft!.source = 'https://example.com/olive-oil-garlic';
+		await importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedRecipes.length, 1);
+		const savedRecipe = savedRecipes[0];
+		assert.deepEqual(savedRecipe.tags, ['mediterranean', 'quick']);
+		assert.equal(savedRecipe.image, uploadedCoverPath);
+		assert.equal(savedRecipe.source, 'https://example.com/olive-oil-garlic');
+		assert.deepEqual(savedRecipe.ingredients, [
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		]);
+	} finally {
+		dispose();
+		importClientCompiled.clearTimers();
 	}
 });

@@ -4371,8 +4371,10 @@
 		mobileNav = false;
 		if (modal) closeDialog();
 		else if (editingRecipe) {
-			editingRecipe = null;
-			editingRecipeMode = 'edit';
+			if (!e.defaultPrevented) {
+				editingRecipe = null;
+				editingRecipeMode = 'edit';
+			}
 		} else if (selected) {
 			selected = null;
 			selectedMealServings = undefined;
@@ -5601,6 +5603,7 @@
 						save={saveImportedRecipe}
 						dictate={dictateRecipe}
 						{voiceBusy}
+						canUploadCover={Boolean(user) && online}
 					/>{:else if modal === 'onboarding'}
 					<span class="dialog-spark">✷</span>
 					<h2>Recipe preferences</h2>
