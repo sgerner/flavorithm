@@ -1,10 +1,9 @@
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { listChatGPTModels } from '#lib/server/chatgpt-inference.ts';
 import { ApiError, assertIdentityPreconditions } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
-import { getPublicModelCatalog } from '#lib/server/ai.ts';
+import { getPublicModelCatalog, resolveChatGPTModelCatalog } from '#lib/server/ai.ts';
 
 export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 	if (!locals.user) return sessionExpiredResponse();
@@ -34,22 +33,18 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 				personalAccountId = accountId;
 			}
 			const catalogPromise = getPublicModelCatalog(fetch).catch(() => null);
-			const [result, catalogData] = await Promise.all([
-				withChatGPTConnection(
-					hostTarget?.userId ?? currentUser.id,
-					hostTarget?.accountId ?? accountId,
-					fetch,
-					(connection) => listChatGPTModels(connection.accessToken, connection.fetcher),
-					{ sharedHost: usingHostAI }
-				),
-				catalogPromise
-			]);
-			const openai = catalogData?.providers.find((provider) => provider.id === 'openai');
-			for (const model of result.providers[0].models) {
-				const metadata = openai?.models.find((candidate) => candidate.id === model.id);
-				if (metadata?.reasoning && !model.reasoning)
-					Object.assign(model, { reasoning: metadata.reasoning });
-			}
+			const result = await withChatGPTConnection(
+				hostTarget?.userId ?? currentUser.id,
+				hostTarget?.accountId ?? accountId,
+				fetch,
+				(connection) =>
+					resolveChatGPTModelCatalog(
+						connection.accessToken,
+						connection.fetcher,
+						() => catalogPromise
+					),
+				{ sharedHost: usingHostAI }
+			);
 			return Response.json(result, {
 				headers: { 'cache-control': 'no-store' }
 			});

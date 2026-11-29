@@ -9,6 +9,7 @@
 	import type { Preferences } from '#lib/types.ts';
 	import {
 		HOST_CONNECTION_ID,
+		hasReasoningControls,
 		resolveConnectionModel,
 		searchConnections,
 		type ConnectionModel,
@@ -108,7 +109,9 @@
 	let providerOmitted = $derived(
 		!subscription && providers.length > 0 && Boolean(preferences.provider) && !provider
 	);
-	let reasoning = $derived(selectedModel?.reasoning);
+	let reasoning = $derived(
+		hasReasoningControls(selectedModel?.reasoning) ? selectedModel?.reasoning : undefined
+	);
 	function togglePersonalOverride(enabled: boolean) {
 		preferences.usePersonalAI = enabled;
 		onoverride?.(enabled);
@@ -382,7 +385,7 @@
 			options={models.map((model) => ({
 				id: model.id,
 				label: model.name,
-				detail: `${model.id}${model.vision ? ' · image input' : ''}${model.reasoning ? ' · reasoning' : ''}`
+				detail: `${model.id}${model.vision ? ' · image input' : ''}${hasReasoningControls(model.reasoning) ? ' · reasoning' : ''}`
 			}))}
 			value={preferences.model}
 			fallback={preferences.model}
