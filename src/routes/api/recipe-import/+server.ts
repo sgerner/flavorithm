@@ -152,7 +152,11 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 									event.fetch,
 									(resolved) =>
 										fn({
-											connection: { accessToken: resolved.accessToken, codex: resolved.codex },
+											connection: {
+												accessToken: resolved.accessToken,
+												codex: resolved.codex,
+												catalogFetcher: event.fetch
+											},
 											fetcher: resolved.fetcher
 										}),
 									{ sharedHost: true }
@@ -204,7 +208,11 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 							runWithConnection: (fn) =>
 								withChatGPTConnection(currentUser.id, accountId, event.fetch, (resolved) =>
 									fn({
-										connection: { accessToken: resolved.accessToken, codex: resolved.codex },
+										connection: {
+											accessToken: resolved.accessToken,
+											codex: resolved.codex,
+											catalogFetcher: event.fetch
+										},
 										fetcher: resolved.fetcher
 									})
 								)

@@ -344,3 +344,86 @@ test('isolateButlerChatResult drops recipe.upsert commands with unsafe source sc
 		assert.ok(validateAppState(applied));
 	}
 });
+
+test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+
+	let observedSchema: any;
+	const anthropicChat = (await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-butler-key'
+		},
+		async (_url, init) => {
+			observedSchema = JSON.parse(String(init?.body)).output_config.format.schema;
+			return new Response(
+				JSON.stringify({
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								reply: 'I have noted your fondness for the risotto and skipped the invalid rating.',
+								commands: [
+									{
+										type: 'preferences.update',
+										preferences: {
+											diet: 'Mediterranean',
+											ratings: [
+												{ recipeId: 'risotto-1', rating: 5 },
+												{ recipeId: 'broth-2', rating: 2 }
+											]
+										}
+									},
+									{
+										type: 'preferences.update',
+										preferences: {
+											ratings: [{ recipeId: 'risotto-1', rating: 9 }]
+										}
+									}
+								]
+							})
+						}
+					]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			);
+		}
+	)) as { reply: string; commands: any[]; droppedCommands?: number };
+
+	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
+	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
+	assert.equal(commandVariants.length, 14);
+	const prefVariant = commandVariants.find(
+		(variant) => variant.properties?.type?.const === 'preferences.update'
+	);
+	assert.ok(prefVariant);
+	const wireRatings = prefVariant.properties.preferences.properties.ratings;
+	assert.equal(wireRatings.type, 'array');
+	assert.equal(wireRatings.items.type, 'object');
+	assert.equal(wireRatings.items.additionalProperties, false);
+	assert.deepEqual(wireRatings.items.required, ['recipeId', 'rating']);
+	assert.match(wireRatings.items.properties.recipeId.description, /minLength: 1/);
+	assert.match(wireRatings.items.properties.rating.description, /minimum: 0, maximum: 5/);
+
+	assert.equal(anthropicChat.commands.length, 1);
+	assert.equal(anthropicChat.droppedCommands, 1);
+	assert.deepEqual(anthropicChat.commands[0], {
+		type: 'preferences.update',
+		preferences: {
+			diet: 'Mediterranean',
+			ratings: { 'risotto-1': 5, 'broth-2': 2 }
+		}
+	});
+
+	const applied = applyButlerCommands(kitchen, anthropicChat.commands);
+	assert.equal(applied.state.preferences.diet, 'Mediterranean');
+	assert.deepEqual(applied.state.preferences.ratings, {
+		...(kitchen.preferences.ratings ?? {}),
+		'risotto-1': 5,
+		'broth-2': 2
+	});
+});
