@@ -1,6 +1,7 @@
 <script module lang="ts">
 	const COOKED_HISTORY_PAGE_SIZE = 20;
 	const MEAL_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+	type MealSlot = (typeof MEAL_SLOTS)[number];
 	const weekdayFormatter = new Intl.DateTimeFormat('en', { weekday: 'short' });
 	const cookedBadgeFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
@@ -11,6 +12,10 @@
 		month: 'short',
 		day: 'numeric'
 	});
+
+	function isMealSlot(slot: string): slot is MealSlot {
+		return (MEAL_SLOTS as readonly string[]).includes(slot);
+	}
 
 	function mealSlotKey(date: string, slot: string) {
 		return `${date}:${slot}`;
@@ -3780,6 +3785,30 @@
 		deductPantry = false;
 		leftoverServings = 0;
 	}
+	function hasValidMealForm(servings: number | null): servings is number {
+		return (
+			!validateMealDate(mealDate) &&
+			!validatePlannedServings(servings) &&
+			typeof servings === 'number'
+		);
+	}
+	async function focusInvalidMealField() {
+		formSubmitted = true;
+		await tick();
+		focusFirstInvalid(dialogFormEl);
+	}
+	function finishScheduledMeal(scheduledDate: string) {
+		pruneEditingShoppingState();
+		weekOffset = weekOffsetForDate(scheduledDate);
+		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		selected = null;
+		resetMealDialogState();
+		modal = '';
+		page = 'planner';
+		void scrollCalendarToDate(scheduledDate);
+	}
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
@@ -3938,7 +3967,7 @@
 		modal = 'pickRecipe';
 	}
 	function choosePickedRecipe(recipe: Recipe) {
-		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
+		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const scheduledWeek = weekStartForDate(scheduledDate);
@@ -3951,16 +3980,7 @@
 				servings
 			};
 			kitchen = upsertMeal(kitchen, created);
-			pruneEditingShoppingState();
-			weekOffset = weekOffsetForDate(scheduledDate);
-			if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-			selected = null;
-			resetMealDialogState();
-			modal = '';
-			page = 'planner';
-			void scrollCalendarToDate(scheduledDate);
+			finishScheduledMeal(scheduledDate);
 			notify(`${recipe.title} scheduled.`, () => {
 				const existing = kitchen.meals.find((entry) => entry.id === created.id);
 				if (!existing) return;
@@ -3996,15 +4016,9 @@
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
-		if (!meal || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
-		if (
-			validateMealDate(mealDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!meal || !isMealSlot(mealSlot)) return;
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
@@ -4148,15 +4162,9 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!selected || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
-		if (
-			validateMealDate(mealDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!selected || !isMealSlot(mealSlot)) return;
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
@@ -4168,16 +4176,7 @@
 			recipeId: selected.id,
 			servings: Math.round(plannedServings)
 		});
-		pruneEditingShoppingState();
-		weekOffset = weekOffsetForDate(scheduledDate);
-		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		selected = null;
-		resetMealDialogState();
-		modal = '';
-		page = 'planner';
-		void scrollCalendarToDate(scheduledDate);
+		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
 	function applyHouseholdRoster(data: {
@@ -5077,6 +5076,39 @@
 		</div>{/if}
 {/snippet}
 
+{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
+	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
+		{#snippet children(field)}
+			<input type="date" bind:value={mealDate} {...field} />
+		{/snippet}
+	</FormField>
+	<FormField id={`${idPrefix}-slot`} label="Meal">
+		{#snippet children(field)}
+			<select bind:value={mealSlot} {...field}
+				>{#each MEAL_SLOTS as slot}<option>{slot}</option>{/each}</select
+			>
+		{/snippet}
+	</FormField>
+	<FormField
+		id={`${idPrefix}-servings`}
+		label="Servings"
+		help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+		error={mealServingsError}
+		alert={!mealDateError}
+	>
+		{#snippet children(field)}
+			<input
+				type="number"
+				min="1"
+				max={MAX_SERVINGS}
+				step="1"
+				bind:value={plannedServings}
+				{...field}
+			/>
+		{/snippet}
+	</FormField>
+{/snippet}
+
 {#if ready}
 	<div inert={!!modal || !!selected || !!editingRecipe}>
 		<ButlerChat
@@ -5576,7 +5608,7 @@
 									pressed={pantryFilter === option.id}
 									onclick={() => (pantryFilter = option.id)}
 									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-										class="expiry-count"
+										class="filter-count"
 										>{option.count}<span class="visually-hidden"
 											>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 										></span
@@ -6026,7 +6058,7 @@
 											}
 										}
 										shoppingFilter = option.id;
-									}}>{option.label}<span>{option.count}</span></button
+									}}>{option.label}<span class="filter-count">{option.count}</span></button
 								>{/each}
 						</div>
 						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
@@ -7250,36 +7282,7 @@
 					<h2>Edit planned meal</h2>
 					<p class="muted">{editingMealRecipe?.title}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
-						<FormField id="edit-meal-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="edit-meal-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="edit-meal-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('edit-meal')}
 						<div class="dialog-actions">
 							<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
 								type="submit"
@@ -7335,36 +7338,7 @@
 					<h2>Schedule a recipe</h2>
 					<p class="muted">{selected?.title}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
-						<FormField id="plan-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="plan-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="plan-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('plan')}
 						<button type="submit" class="primary full"
 							><CalendarDays size={17} /> Put it on the calendar</button
 						>
@@ -7562,35 +7536,11 @@
 		min-width: 44px;
 		min-height: 44px;
 	}
-	.pantry-categories .category-count,
-	.expiry-filters .expiry-count {
+	.pantry-categories .category-count {
 		min-width: 22px;
 		padding: 2px 5px;
 		background: color-mix(in srgb, currentColor 12%, transparent);
 		text-align: center;
-	}
-	.expiry-filters {
-		display: flex;
-		gap: 8px;
-		flex-wrap: wrap;
-		margin: 0;
-	}
-	.expiry-filters :global(button) {
-		min-height: 44px;
-		display: inline-flex;
-		align-items: center;
-		gap: 9px;
-		padding: 8px 12px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 14px;
-	}
-	.expiry-filters :global(button.active) {
-		padding: 7px 11px;
-		background: var(--chip-active-bg);
-		color: var(--ink);
-		border: 2px solid var(--chip-active-border);
-		font-weight: 700;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -7992,20 +7942,6 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
-		.expiry-filters {
-			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
-			width: 100%;
-		}
-		.expiry-filters :global(button) {
-			justify-content: center;
-			gap: 5px;
-			padding-inline: 6px;
-			font-size: 12px;
-		}
-		.expiry-filters :global(button.active) {
-			padding-inline: 5px;
-		}
 		.ingredient-meta {
 			flex-direction: row;
 			flex-wrap: wrap;
@@ -8188,23 +8124,23 @@
 		justify-content: space-between;
 		flex-wrap: wrap;
 		gap: 10px;
+		min-width: 0;
 		margin: 12px 0;
 		padding: 10px 12px;
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.staged-scan > span,
+	.staged-scan b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.staged-scan-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 8px;
-	}
-	@media (forced-colors: active) {
-		.expiry-filters :global(button.active) {
-			background: Highlight;
-			color: HighlightText;
-			border: 1px solid Highlight;
-			forced-color-adjust: none;
-		}
+		min-width: 0;
 	}
 </style>
