@@ -1369,3 +1369,97 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		dispose();
 	}
 });
+
+test('validateRecipeDraftFields, RecipeEditor, and RecipeImport validate prepTime, cookTime, and total >= prep + cook', () => {
+	const base = structuredClone(createInitialState().recipes[0]);
+
+	// Cleared null/undefined optional sub-times pass cleanly.
+	const cleared = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: null as unknown as number,
+		cookTime: undefined
+	});
+	assert.equal(cleared.hasErrors, false);
+
+	// Out-of-range or fractional prepTime and cookTime report field errors.
+	const badSubTimes = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: -5,
+		cookTime: 12.5,
+		time: 40
+	});
+	assert.equal(badSubTimes.hasErrors, true);
+	assert.match(badSubTimes.prepTime, /prep time between 0 and 100,000/);
+	assert.match(badSubTimes.cookTime, /cook time between 0 and 100,000/);
+	assert.equal(badSubTimes.time, '');
+
+	// Rejects total time smaller than prepTime + cookTime.
+	const mismatch = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 20,
+		cookTime: 15,
+		time: 25
+	});
+	assert.equal(mismatch.hasErrors, true);
+	assert.equal(mismatch.prepTime, '');
+	assert.equal(mismatch.cookTime, '');
+	assert.match(mismatch.time, /at least 35 minutes/);
+
+	// Rendered RecipeEditor and RecipeImport expose accessible prep/cook/total error states.
+	const formFieldMod = compileServerModule(
+		'src/lib/components/FormField.svelte',
+		readFileSync('src/lib/components/FormField.svelte', 'utf8')
+	).exports;
+	const hookedEditor = injectScriptHook(
+		readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8'),
+		`(globalThis as any).__onEditorPrepInit?.({ markSubmitted() { submitted = true; } });`
+	);
+	const editorCompiled = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		hookedEditor,
+		{ './FormField.svelte': formFieldMod }
+	);
+	editorCompiled.sandbox.__onEditorPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const invalidRecipe = { ...structuredClone(base), prepTime: 20, cookTime: 20, time: 30 };
+	const editorHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: invalidRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorTags = assertValidRenderedAccessibility(editorHtml, 'RecipeEditor prep+cook > time');
+	assert.equal(getTagById(editorTags, 'editor-prep-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-cook-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-time')?.attrs['aria-invalid'], 'true');
+
+	const hookedImport = injectScriptHook(
+		readFileSync('src/lib/components/RecipeImport.svelte', 'utf8'),
+		`(globalThis as any).__onImportPrepInit?.({ markSubmitted() { draftSubmitted = true; } });`
+	);
+	const importCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		hookedImport,
+		{ './FormField.svelte': formFieldMod }
+	);
+	importCompiled.sandbox.__onImportPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const importHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: { ...structuredClone(base), prepTime: -1, cookTime: 25, time: 20 },
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importTags = assertValidRenderedAccessibility(importHtml, 'RecipeImport prepTime invalid');
+	assert.equal(getTagById(importTags, 'import-prep-time')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importTags, 'import-cook-time')?.attrs['aria-invalid'], 'false');
+});

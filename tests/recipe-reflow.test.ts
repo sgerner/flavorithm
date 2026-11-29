@@ -149,4 +149,14 @@ test('RecipeDetail renders Hidden visibility badge and dietary recipe.tags besid
 		bodyMarkup,
 		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li class="recipe-badge">\{tag\}<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
 	);
+
+	// Compact card duration stays inside the first .recipe-meta <span> so <=650px CSS keeps it visible.
+	const cardMetaMatch = pageSource.match(/<div class="recipe-meta">\s*<span>([\s\S]*?)<\/span>/);
+	assert.ok(cardMetaMatch);
+	assert.match(cardMetaMatch[1], /formatCompactRecipeTime\(recipe\)/);
+
+	// RecipeDetail renders prep/cook/total badges inside .detail-meta before servings and difficulty.
+	const detailMetaMatch = bodyMarkup.match(/<div class="detail-meta">([\s\S]*?)<\/div>/);
+	assert.ok(detailMetaMatch);
+	assert.match(detailMetaMatch[1], /recipeDetailTimeBadges\(recipe\)/);
 });

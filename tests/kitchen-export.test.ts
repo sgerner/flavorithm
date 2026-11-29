@@ -843,3 +843,94 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 	});
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
 });
+
+test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits distinctly from preferences.maxTime', () => {
+	const rawSyncSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
+	const scriptEnd = rawSyncSource.indexOf('</script>');
+	const openReviewSource =
+		rawSyncSource.slice(0, scriptEnd) + `\n\treview = true;\n` + rawSyncSource.slice(scriptEnd);
+	const openReviewJs = ts.transpileModule(
+		compile(openReviewSource, {
+			filename: 'src/lib/components/SyncStatus.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const exports: { default?: any } = {};
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/components/DisclosureButton.svelte': noopComponent
+	};
+	runInNewContext(openReviewJs, {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected SyncStatus dependency ${id}`);
+		},
+		Map,
+		Object,
+		Array,
+		String,
+		Boolean,
+		RegExp
+	});
+
+	const kitchen = createNewUserState();
+	kitchen.recipes = [
+		{
+			id: 'oats',
+			title: 'Overnight Oats',
+			description: '',
+			image: '',
+			prepTime: 10,
+			cookTime: 0,
+			time: 490,
+			servings: 2,
+			difficulty: 'Easy',
+			cuisine: 'American',
+			tags: [],
+			ingredients: [{ name: 'oats', quantity: 1, unit: 'cup' }],
+			steps: ['Mix.'],
+			nutrition: {
+				calories: 250,
+				fat: 5,
+				saturatedFat: 1,
+				sodium: 80,
+				carbs: 42,
+				fiber: 6,
+				sugar: 8,
+				protein: 9
+			},
+			saved: true
+		}
+	];
+
+	const html = render(exports.default, {
+		props: {
+			kitchen,
+			online: true,
+			ready: true,
+			pending: true,
+			syncing: false,
+			conflicts: [
+				{ path: 'kitchen.recipes[oats].time', local: 490, remote: 500 },
+				{ path: 'kitchen.recipes[oats].prepTime', local: 10, remote: 15 },
+				{ path: 'kitchen.recipes[oats].cookTime', local: 0, remote: 5 },
+				{ path: 'kitchen.preferences.maxTime', local: 30, remote: 45 }
+			],
+			retry: () => {},
+			resolve: () => {},
+			exportPending: () => {}
+		}
+	}).body;
+
+	assert.match(html, /Overnight Oats · Total time/);
+	assert.match(html, /Overnight Oats · Prep time/);
+	assert.match(html, /Overnight Oats · Cook time/);
+	assert.match(html, />Cooking time</);
+});

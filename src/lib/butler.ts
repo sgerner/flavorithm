@@ -48,6 +48,8 @@ const recipe = z.object({
 			'Use an HTTP image URL or a recipe cover.'
 		),
 	time: quantity,
+	prepTime: z.number().int().min(0).max(100000).optional(),
+	cookTime: z.number().int().min(0).max(100000).optional(),
 	servings: z.number().min(1).max(10000),
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),

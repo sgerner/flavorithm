@@ -153,7 +153,11 @@
 		MAX_RECIPES,
 		resetRecipeFilterState
 	} from '#lib/recipe-collection.ts';
-	import { applyRecipeRating } from '#lib/recipe-detail.ts';
+	import {
+		applyRecipeRating,
+		formatCompactRecipeTime,
+		recipeHandsOnTime
+	} from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
@@ -862,7 +866,7 @@
 					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
 						.toLowerCase()
 						.includes(query.toLowerCase())) &&
-				(filter !== 'Quick & easy' || r.time <= 30) &&
+				(filter !== 'Quick & easy' || recipeHandsOnTime(r) <= 30) &&
 				(filter !== 'Plant-powered' || r.tags.some((t) => /vegetarian|vegan|plant/i.test(t))) &&
 				(filter !== 'Comfort food' || r.tags.some((t) => /comfort/i.test(t))) &&
 				(filter !== 'High protein' || (!r.nutritionStale && r.nutrition.protein >= 25))
@@ -4816,8 +4820,8 @@
 											{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
-										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
-												><ChefHat size={14} />{recipe.difficulty}</span
+										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
+										>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
 											>{/if}<span class="pantry-match"
 											><Leaf size={13} />{recipe.ingredients.filter((i) =>
 												availablePantryNames.has(normalizeName(i.name))
@@ -5217,7 +5221,7 @@
 																loading="lazy"
 																decoding="async"
 															/>{/if}<b>{recipe.title}</b><small
-															>{recipe.time} min · {meal.servings} servings</small
+															>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
 														></button
 													>
 													<div class="calendar-meal-actions">
@@ -6470,7 +6474,9 @@
 									loading="lazy"
 									decoding="async"
 								/><span
-									><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+									><b>{recipe.title}</b><small
+										>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}</small
+									></span
 								><Plus size={17} /></button
 							>{/each}
 					</div>

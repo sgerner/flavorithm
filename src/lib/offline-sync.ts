@@ -569,6 +569,20 @@ function mergeKitchenStatesDetailed(
 				);
 				if (value !== undefined) result[name] = value;
 			}
+			if (
+				path.startsWith('kitchen.recipes[') &&
+				path.endsWith(']') &&
+				typeof result.time === 'number' &&
+				(typeof result.prepTime === 'number' || typeof result.cookTime === 'number') &&
+				!conflicts.some((entry) => entry.path === `${path}.time`)
+			) {
+				const combined =
+					(typeof result.prepTime === 'number' ? result.prepTime : 0) +
+					(typeof result.cookTime === 'number' ? result.cookTime : 0);
+				if (combined > result.time) {
+					result.time = Math.min(100_000, combined);
+				}
+			}
 			return result;
 		}
 		if (Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) {

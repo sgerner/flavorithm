@@ -41,6 +41,8 @@ export const recipeSchema = z.object({
 	description: z.string().max(10_000),
 	image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
 	time: z.number().min(0).max(100_000),
+	prepTime: z.number().int().min(0).max(100_000).optional(),
+	cookTime: z.number().int().min(0).max(100_000).optional(),
 	servings: z.number().min(1).max(10_000),
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),

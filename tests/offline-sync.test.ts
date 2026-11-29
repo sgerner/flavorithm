@@ -921,3 +921,62 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 		}
 	]);
 });
+
+test('mergeKitchenStates merges disjoint prepTime and cookTime edits and reports field conflicts on concurrent edits', () => {
+	const base = createNewUserState();
+	base.recipes = [
+		{
+			id: 'chili',
+			title: 'Weeknight Chili',
+			description: 'Hearty chili.',
+			image: '',
+			time: 30,
+			servings: 4,
+			difficulty: 'Easy',
+			cuisine: 'American',
+			tags: [],
+			ingredients: [{ name: 'beans', quantity: 2, unit: 'can' }],
+			steps: ['Simmer.'],
+			nutrition: {
+				calories: 300,
+				fat: 8,
+				saturatedFat: 2,
+				sodium: 400,
+				carbs: 40,
+				fiber: 10,
+				sugar: 4,
+				protein: 18
+			},
+			saved: true
+		}
+	];
+
+	// 1. Disjoint prepTime + cookTime edits merge cleanly and bump total time if needed.
+	const localDisjoint = structuredClone(base);
+	localDisjoint.recipes[0].prepTime = 15;
+	const remoteDisjoint = structuredClone(base);
+	remoteDisjoint.recipes[0].cookTime = 25;
+
+	const mergedDisjoint = mergeKitchenStates(base, localDisjoint, remoteDisjoint);
+	assert.equal(mergedDisjoint.conflicts.length, 0);
+	assert.equal(mergedDisjoint.state.recipes[0].prepTime, 15);
+	assert.equal(mergedDisjoint.state.recipes[0].cookTime, 25);
+	assert.equal(mergedDisjoint.state.recipes[0].time, 40);
+
+	// 2. Concurrent conflicting edits to prepTime, cookTime, and time surface distinct paths.
+	const localConflict = structuredClone(base);
+	localConflict.recipes[0].prepTime = 10;
+	localConflict.recipes[0].cookTime = 20;
+	localConflict.recipes[0].time = 45;
+	const remoteConflict = structuredClone(base);
+	remoteConflict.recipes[0].prepTime = 15;
+	remoteConflict.recipes[0].cookTime = 25;
+	remoteConflict.recipes[0].time = 60;
+
+	const mergedConflict = mergeKitchenStates(base, localConflict, remoteConflict);
+	assert.deepEqual(mergedConflict.conflicts.map((c) => c.path).sort(), [
+		'kitchen.recipes[chili].cookTime',
+		'kitchen.recipes[chili].prepTime',
+		'kitchen.recipes[chili].time'
+	]);
+});

@@ -1179,3 +1179,93 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
+
+test('structured URL imports retain prepTime, cookTime (including PT0M), and totalTime while inferring Easy from hands-on work', async () => {
+	const cases = [
+		{
+			name: 'Overnight Chia Oats',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Overnight Chia Oats',
+				description: 'Stir oats and chill overnight.',
+				recipeYield: '2 servings',
+				prepTime: 'PT10M',
+				cookTime: 'PT0M',
+				totalTime: 'PT8H10M',
+				recipeIngredient: ['1 cup rolled oats', '1 cup milk', '1 tbsp chia seeds'],
+				recipeInstructions: ['Stir ingredients in jars.', 'Refrigerate overnight for 8 hours.']
+			},
+			expected: { prepTime: 10, cookTime: 0, time: 490, difficulty: 'Easy' }
+		},
+		{
+			name: 'Marinated Lemon Chicken',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Marinated Lemon Chicken',
+				description: 'Citrus herb marinade with quick grill.',
+				recipeYield: '4 servings',
+				prepTime: 'PT15M',
+				cookTime: 'PT12M',
+				totalTime: 'PT4H27M',
+				recipeIngredient: ['1.5 lb chicken thighs', '2 tbsp lemon juice', '1 tbsp olive oil'],
+				recipeInstructions: [
+					'Whisk marinade and coat chicken.',
+					'Chill for 4 hours.',
+					'Grill 6 minutes per side.'
+				]
+			},
+			expected: { prepTime: 15, cookTime: 12, time: 267, difficulty: 'Easy' }
+		},
+		{
+			name: 'Slow-Cooker Weeknight Chili',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Slow-Cooker Weeknight Chili',
+				description: 'Hands-off slow cooker chili.',
+				recipeYield: '6 servings',
+				prepTime: 'PT15M',
+				cookTime: 'PT8H',
+				totalTime: 'PT8H15M',
+				recipeIngredient: ['1 lb ground beef', '2 cans pinto beans', '1 cup salsa'],
+				recipeInstructions: [
+					'Brown beef for 10 minutes.',
+					'Add all ingredients to slow cooker and cook on low for 8 hours.'
+				]
+			},
+			expected: { prepTime: 15, cookTime: 480, time: 495, difficulty: 'Easy' }
+		}
+	];
+
+	for (const entry of cases) {
+		const html = structuredPageHtml(entry.jsonLd);
+		const imported = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/make-ahead', authenticated: true },
+			async () =>
+				new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })
+		);
+		assert.equal(imported.recipe.prepTime, entry.expected.prepTime, entry.name);
+		assert.equal(imported.recipe.cookTime, entry.expected.cookTime, entry.name);
+		assert.equal(imported.recipe.time, entry.expected.time, entry.name);
+		assert.equal(imported.recipe.difficulty, entry.expected.difficulty, entry.name);
+	}
+
+	// Genuinely long active cooking (>75 min hands-on) still infers Hard.
+	const activeRoast = buildStructuredRecipeDraft(
+		{
+			title: 'Hand-Stirred Risotto & Reduction',
+			description: 'Continuous stovetop reduction and stirring.',
+			image: '',
+			yield: '4 servings',
+			prepTime: 35,
+			cookTime: 50,
+			time: 85,
+			ingredients: ['2 cups arborio rice', '6 cups stock'],
+			steps: ['Reduce stock.', 'Toast rice and ladle stock continuously.']
+		},
+		'https://recipes.example.com/risotto'
+	);
+	assert.equal(activeRoast.recipe.difficulty, 'Hard');
+});

@@ -1979,3 +1979,86 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('rankRecipes and rankPantryRecipes compare hands-on effort against maxTime and learnedTimeSignal without penalizing make-ahead recipes', () => {
+	const now = new Date(2026, 9, 22);
+	const favoriteQuick = recipe({
+		id: 'fav-quick',
+		title: 'Quick Stir-Fry',
+		time: 20,
+		rating: 5,
+		ingredients: [{ name: 'soy sauce', quantity: 1, unit: 'tbsp' }]
+	});
+	const stockedMakeAhead = recipe({
+		id: 'marinated-tofu',
+		title: 'Marinated Crispy Tofu',
+		prepTime: 15,
+		cookTime: 10,
+		time: 265, // 4h passive marinating, 25m active
+		difficulty: 'Easy',
+		ingredients: [{ name: 'tofu', quantity: 1, unit: 'block' }]
+	});
+	const slowCooker = recipe({
+		id: 'slow-chili',
+		title: 'Slow-Cooker Bean Chili',
+		prepTime: 15,
+		cookTime: 480,
+		time: 495, // 15m active, 8h passive appliance
+		difficulty: 'Easy',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	});
+	const longActiveLegacy = recipe({
+		id: 'long-legacy',
+		title: 'Four-Hour Braised Ragù',
+		time: 240, // legacy single time => 240m hands-on
+		difficulty: 'Hard',
+		ingredients: [{ name: 'tofu', quantity: 1, unit: 'block' }]
+	});
+	const unstockedQuick = recipe({
+		id: 'unstocked-quick',
+		title: 'Salmon Bowl',
+		time: 25,
+		difficulty: 'Easy',
+		ingredients: [{ name: 'salmon', quantity: 1, unit: 'lb' }]
+	});
+
+	const pantryItems = [
+		pantry('tofu', 1, 'block', '2026-10-24'),
+		pantry('black beans', 2, 'can', '2026-10-30')
+	];
+	const prefs = preferences({ maxTime: 30, complexity: 'Easy' });
+
+	const ranked = rankRecipes(
+		[longActiveLegacy, unstockedQuick, stockedMakeAhead, slowCooker, favoriteQuick],
+		pantryItems,
+		prefs,
+		now
+	);
+
+	// Stocked make-ahead (25m active <= 30m maxTime) and slow-cooker (15m active <= 30m maxTime)
+	// avoid the -6 maxTime penalty and beat both unstocked quick and legacy 240m recipes.
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'marinated-tofu') <
+			ranked.findIndex((r) => r.id === 'unstocked-quick')
+	);
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'slow-chili') <
+			ranked.findIndex((r) => r.id === 'unstocked-quick')
+	);
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'unstocked-quick') <
+			ranked.findIndex((r) => r.id === 'long-legacy')
+	);
+
+	const pantryRanked = rankPantryRecipes(
+		[longActiveLegacy, stockedMakeAhead],
+		pantryItems,
+		prefs,
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		pantryRanked.map((r) => r.id),
+		['marinated-tofu', 'long-legacy']
+	);
+});

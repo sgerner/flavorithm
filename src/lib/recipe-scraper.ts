@@ -1,4 +1,5 @@
 import { unitInfo } from './domain.ts';
+import { recipeHandsOnTime } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -7,6 +8,8 @@ export type ScrapedRecipeMetadata = {
 	image: string;
 	yield: string;
 	time: number;
+	prepTime?: number;
+	cookTime?: number;
 	cuisine?: string;
 	tags?: string[];
 	ingredients: string[];
@@ -648,9 +651,22 @@ export function buildStructuredRecipeDraft(
 
 	const notes: string[] = [];
 
+	const prepTime =
+		typeof source.prepTime === 'number' && Number.isFinite(source.prepTime) && source.prepTime >= 0
+			? Math.min(100_000, Math.round(source.prepTime))
+			: undefined;
+	const cookTime =
+		typeof source.cookTime === 'number' && Number.isFinite(source.cookTime) && source.cookTime >= 0
+			? Math.min(100_000, Math.round(source.cookTime))
+			: undefined;
+	const combinedSubTimes =
+		prepTime !== undefined || cookTime !== undefined
+			? Math.min(100_000, (prepTime ?? 0) + (cookTime ?? 0))
+			: 0;
 	const rawTime = Number.isFinite(source.time) ? Math.round(source.time) : 0;
-	const time = rawTime > 0 ? Math.min(100_000, rawTime) : DEFAULT_TIME_MINUTES;
-	if (rawTime <= 0) {
+	const effectiveRawTime = Math.max(rawTime, combinedSubTimes);
+	const time = effectiveRawTime > 0 ? Math.min(100_000, effectiveRawTime) : DEFAULT_TIME_MINUTES;
+	if (effectiveRawTime <= 0) {
 		notes.push(
 			`Cooking time was not listed on the page; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
 		);
@@ -702,7 +718,16 @@ export function buildStructuredRecipeDraft(
 				.filter(Boolean)
 		)
 	].slice(0, 30);
-	const difficulty = inferDifficulty(time, steps.length, ingredients.length);
+	const handsOnMinutes = recipeHandsOnTime({
+		time,
+		prepTime,
+		cookTime,
+		title,
+		description,
+		tags,
+		steps
+	});
+	const difficulty = inferDifficulty(handsOnMinutes, steps.length, ingredients.length);
 
 	const uniqueIngredientNotes = [...new Set(ingredientNotes)];
 	const availableIngredientSlots = Math.max(0, MAX_ASSUMPTIONS - notes.length);
@@ -728,6 +753,8 @@ export function buildStructuredRecipeDraft(
 			description,
 			image: safeHttpsImage(source.image),
 			time,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {}),
 			servings,
 			difficulty,
 			cuisine,

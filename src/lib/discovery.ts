@@ -4,6 +4,7 @@ import {
 	expiryStatus,
 	normalizeIngredientName
 } from './kitchen-workflows.ts';
+import { recipeHandsOnTime } from './recipe-draft.ts';
 
 function normalized(value: string): string {
 	return value.toLowerCase().trim().replace(/\s+/g, ' ');
@@ -67,9 +68,10 @@ function pantryScores(
 }
 
 function learnedTimeSignal(recipe: Recipe, rated: RatedRecipe[]): number {
+	const candidateTime = recipeHandsOnTime(recipe);
 	let weighted = 0;
 	for (const entry of rated) {
-		const distance = Math.abs(recipe.time - entry.recipe.time);
+		const distance = Math.abs(candidateTime - recipeHandsOnTime(entry.recipe));
 		const weight = 1 / (1 + distance / 20);
 		weighted += entry.signal * weight;
 	}
@@ -105,11 +107,12 @@ function scoreRecipe(
 		score += 5;
 
 	if (Number.isFinite(preferences.maxTime) && preferences.maxTime > 0) {
-		if (recipe.time <= preferences.maxTime) score += 2;
+		const activeTime = recipeHandsOnTime(recipe);
+		if (activeTime <= preferences.maxTime) score += 2;
 		else
 			score -= Math.min(
 				6,
-				((recipe.time - preferences.maxTime) / Math.max(15, preferences.maxTime)) * 6
+				((activeTime - preferences.maxTime) / Math.max(15, preferences.maxTime)) * 6
 			);
 	}
 

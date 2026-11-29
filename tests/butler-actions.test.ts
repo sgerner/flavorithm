@@ -341,3 +341,40 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.match(deletePreview, new RegExp(recipe.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 	assert.doesNotMatch(deletePreview, /Kitchen update/);
 });
+
+test('recipe.upsert preserves optional prepTime and cookTime and summarizes hands-on plus total duration', () => {
+	const kitchen = createInitialState();
+	const base = structuredClone(kitchen.recipes[0]);
+	const makeAhead = {
+		...base,
+		id: 'overnight- oats-butler',
+		title: 'Overnight Berry Oats',
+		prepTime: 10,
+		cookTime: 0,
+		time: 490,
+		servings: 2
+	};
+	const legacy = {
+		...base,
+		id: 'quick-soup-butler',
+		title: 'Quick Tomato Soup',
+		time: 25,
+		servings: 4
+	};
+
+	const actions = buildButlerActions(
+		[
+			{ type: 'recipe.upsert', recipe: makeAhead },
+			{ type: 'recipe.upsert', recipe: legacy }
+		],
+		kitchen
+	);
+	assert.equal(actions[0].summary, '10 min active · 8 hr 10 min total · 2 servings');
+	assert.equal(actions[1].summary, '25 min · 4 servings');
+
+	const applied = applyButlerCommands(kitchen, actions[0].commands).state;
+	const saved = applied.recipes.find((r) => r.id === makeAhead.id)!;
+	assert.equal(saved.prepTime, 10);
+	assert.equal(saved.cookTime, 0);
+	assert.equal(saved.time, 490);
+});

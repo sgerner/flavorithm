@@ -16,6 +16,8 @@ export type Recipe = {
 	description: string;
 	image: string;
 	time: number;
+	prepTime?: number;
+	cookTime?: number;
 	servings: number;
 	difficulty: string;
 	cuisine: string;

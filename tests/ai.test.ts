@@ -2406,3 +2406,140 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('AI schemas support nullable prepTime and cookTime in Anthropic json_schema mode and retain PT0M in JSON-LD prompts', async () => {
+	// 1. Anthropic json_schema mode lists prepTime and cookTime as nullable integers in required.
+	let anthropicSchema: any;
+	const genResult = (await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'anthropic',
+			model: 'claude-3-5-haiku-latest',
+			apiKey: 'ant-key',
+			pantry: [],
+			preferences: {
+				diet: 'None',
+				allergies: '',
+				maxTime: 30,
+				complexity: 'Easy',
+				cuisines: ['Mediterranean'],
+				theme: 'sage',
+				dark: false,
+				provider: 'anthropic',
+				model: 'claude-3-5-haiku-latest'
+			},
+			recipes: [{ id: 'r1', ...generatedRecipe, prepTime: 10, cookTime: 15, rating: 5 }]
+		},
+		async (url, init) => {
+			if (String(url).includes('models.dev')) {
+				return jsonResponse({
+					anthropic: {
+						name: 'Anthropic',
+						models: {
+							'claude-3-5-haiku-latest': {
+								name: 'Claude 3.5 Haiku',
+								modalities: { input: ['text'] }
+							}
+						}
+					}
+				});
+			}
+			const payload = JSON.parse(String(init?.body));
+			anthropicSchema = payload.output_config.format.schema;
+			assert.match(payload.messages[0].content, /"prepTime":10/);
+			assert.match(payload.messages[0].content, /"cookTime":15/);
+			return jsonResponse({
+				content: [
+					{
+						type: 'text',
+						text: JSON.stringify({
+							recipes: [
+								{
+									...generatedRecipe,
+									prepTime: 15,
+									cookTime: 10,
+									time: 20 // clamped up to 25 (prep + cook)
+								},
+								{
+									...generatedRecipe,
+									title: 'Legacy Null Times',
+									prepTime: null,
+									cookTime: null,
+									time: 30
+								}
+							]
+						})
+					}
+				]
+			});
+		}
+	)) as any;
+
+	const itemSchema = anthropicSchema.properties.recipes.items;
+	assert.deepEqual(itemSchema.properties.prepTime, {
+		type: ['integer', 'null'],
+		minimum: 0,
+		maximum: 100_000
+	});
+	assert.deepEqual(itemSchema.properties.cookTime, {
+		type: ['integer', 'null'],
+		minimum: 0,
+		maximum: 100_000
+	});
+	assert.ok(itemSchema.required.includes('prepTime'));
+	assert.ok(itemSchema.required.includes('cookTime'));
+
+	assert.equal(genResult.recipes[0].prepTime, 15);
+	assert.equal(genResult.recipes[0].cookTime, 10);
+	assert.equal(genResult.recipes[0].time, 25);
+	assert.equal('prepTime' in genResult.recipes[1], false);
+	assert.equal('cookTime' in genResult.recipes[1], false);
+	assert.equal(genResult.recipes[1].time, 30);
+
+	// 2. JSON-LD extraction retains PT0M on cookTime while keeping totalTime: P0DT0M fallback.
+	let observedCapturePrompt = '';
+	const overnightHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Overnight Oats',
+		description: 'No-cook oats.',
+		recipeYield: '2 servings',
+		prepTime: 'PT10M',
+		cookTime: 'PT0M',
+		totalTime: 'PT8H10M',
+		recipeIngredient: ['1 cup oats'],
+		recipeInstructions: ['Mix and chill overnight.']
+	})}</script>`;
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/overnight-oats'
+		},
+		async (_input, init) => {
+			observedCapturePrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								prepTime: 10,
+								cookTime: 0,
+								time: 490
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(overnightHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedCapturePrompt, /"prepTime":10\b/);
+	assert.match(observedCapturePrompt, /"cookTime":0\b/);
+	assert.match(observedCapturePrompt, /"time":490\b/);
+});

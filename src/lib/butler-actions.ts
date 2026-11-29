@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ButlerCommandSchema, type ButlerCommand } from './butler.ts';
+import { formatCompactRecipeTime } from './recipe-draft.ts';
 import type { AppState } from './types.ts';
 
 export type ButlerAction = {
@@ -312,7 +313,7 @@ function describe(
 			return {
 				label: exists ? 'Save recipe' : 'Add recipe',
 				title: recipe.title,
-				summary: `${recipe.time} min · ${recipe.servings} servings`
+				summary: `${formatCompactRecipeTime(recipe)} · ${recipe.servings} servings`
 			};
 		}
 		case 'recipe.delete': {
