@@ -514,15 +514,7 @@ type PageContinuationApi = {
 	stagedScanFile: File | null;
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
-	importSession: {
-		url: string;
-		text: string;
-		photo: string;
-		photoName: string;
-		draft: Recipe | null;
-		baseline: Recipe | null;
-		assumptions: string[];
-	};
+	importSession: importSessionMod.ImportSession;
 	resumeDialog: ResumeDialog;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
@@ -1943,6 +1935,46 @@ test('submits, Basil, recipe overlays, and non-recovery dialogs release retained
 		assert.equal(api.voiceRetained, false);
 		assert.equal(unrelatedModalCapture.cancelled, true);
 		assert.equal(api.resumeDialog, '');
+
+		// 5. Preserve #72 discard behavior and #117 voice-target handoff without dropping reviewed drafts
+		const reviewedDraft = makeRecipe('draft-1', 'Reviewed Pasta');
+		api.modal = '';
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'Existing source notes',
+			draft: reviewedDraft,
+			reviewingDraft: true
+		};
+		api.voiceProvider = 'groq';
+		api.voiceApiKey = '';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.importSession.reviewingDraft, true);
+		assert.equal(api.importSession.draft?.id, 'draft-1');
+
+		api.modal = '';
+		api.resumeDialog = '';
+		api.voiceApiKey = 'gsk_test_key';
+		api.dictateRecipe();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'import');
+		assert.equal(api.voiceTarget, 'import');
+		assert.equal(api.importSession.reviewingDraft, false);
+		assert.equal(api.importSession.draft?.id, 'draft-1');
+
+		const handoffCapture = MockVoiceCapture.instances.at(-1)!;
+		handoffCapture.failWithRetainedAudio('Transient failure');
+		assert.equal(api.voiceRetained, true);
+		api.discardVoiceRecording();
+		assert.equal(handoffCapture.discarded, true);
+		assert.equal(handoffCapture.cancelled, true);
+		assert.equal(api.voiceRetained, false);
+		assert.equal(api.voiceError, '');
+		assert.equal(api.voiceTarget, '');
+		assert.equal(api.importSession.text, 'Existing source notes');
+		assert.equal(api.importSession.draft?.id, 'draft-1');
 	} finally {
 		harness.dispose();
 	}

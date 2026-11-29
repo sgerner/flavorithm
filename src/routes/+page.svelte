@@ -3726,6 +3726,9 @@
 					const endedTarget = voiceTarget;
 					const restoreEl =
 						endedTarget === 'shopping' ? (shoppingMicButton ?? voiceReturnFocus) : voiceReturnFocus;
+					voiceCapture = undefined;
+					voiceSessionOwner = null;
+					activeVoiceImportSession = undefined;
 					voiceTarget = '';
 					voiceReturnFocus = null;
 					if (focusInVoiceUi) {
