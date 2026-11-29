@@ -180,6 +180,7 @@
 		},
 		request: (prompt, history, signal, drafts, snapshot) =>
 			request(prompt, history, signal, drafts, snapshot),
+		timeoutMs: 100_000,
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
