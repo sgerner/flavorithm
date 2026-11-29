@@ -257,6 +257,28 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
 		);
 		rmSync(join(dir, 'oauth.key'), { force: true });
 		now += 6000;
+		// Another user or an active worker lease cannot delete the unreadable attempt; once unleased, the owner's poll cleans it up with 404.
+		runStep(
+			dir,
+			now,
+			`
+ const stranger = await db.registerUser('Stranger','stranger@example.com','correct horse battery');
+ await assert.rejects(
+  device.pollCodexDevice(
+   {userId:stranger.user.id,sessionBinding:db.getSessionBinding(stranger.token),appUrl:new URL('https://flavorithm.example'),loginId:input.loginId},
+   fetcher
+  ),
+  {status:404}
+ );
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ assert.equal(storage.claimCodexDeviceAttempt(input.loginId,'active-worker',Date.now()+5000),true);
+ await assert.rejects(device.pollCodexDevice(input,fetcher),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ console.log('{}');`,
+			unreadableAttempt,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		now += 91_000;
 		runStep(
 			dir,
 			now,

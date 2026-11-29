@@ -721,10 +721,35 @@ export function getCodexDeviceAttempt(id: string) {
 		exchanging: Boolean(row.exchanging)
 	};
 }
-export function deleteCodexDeviceAttempt(id: string, leaseToken?: string) {
+export function getCodexDeviceAttemptMeta(id: string) {
+	const row = db
+		.prepare(
+			'SELECT user_id, expires_at, next_poll, lease_token, lease_until, exchanging FROM codex_device_attempts WHERE id = ?'
+		)
+		.get(id) as
+		| {
+				user_id: string;
+				expires_at: number;
+				next_poll: number;
+				lease_token: string | null;
+				lease_until: number;
+				exchanging: number;
+		  }
+		| undefined;
+	if (!row) return null;
+	return {
+		userId: row.user_id,
+		expiresAt: row.expires_at,
+		nextPoll: row.next_poll,
+		leaseToken: row.lease_token,
+		leaseUntil: row.lease_until,
+		exchanging: Boolean(row.exchanging)
+	};
+}
+export function deleteCodexDeviceAttempt(id: string, leaseToken?: string, maxLeaseUntil?: number) {
 	db.prepare(
-		'DELETE FROM codex_device_attempts WHERE id = ? AND (? IS NULL OR lease_token = ?)'
-	).run(id, leaseToken ?? null, leaseToken ?? null);
+		'DELETE FROM codex_device_attempts WHERE id = ? AND (? IS NULL OR lease_token = ?) AND (? IS NULL OR lease_until <= ?)'
+	).run(id, leaseToken ?? null, leaseToken ?? null, maxLeaseUntil ?? null, maxLeaseUntil ?? null);
 }
 export function claimCodexDeviceAttempt(id: string, leaseToken: string, nextPoll: number) {
 	const now = Date.now();

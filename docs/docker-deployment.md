@@ -201,15 +201,16 @@ unreachable and keeps `Automatic` voice input on browser dictation until
 
 The updater copies itself into an isolated `0700` temporary directory
 (`mktemp -d`) at startup and checks the public `main` branch every 15 minutes
-without requiring GitHub credentials. Private forks (or deployments needing
-authenticated GitHub API rate limits) can optionally set
+without requiring GitHub credentials. Private deployments (or deployments
+needing authenticated GitHub API rate limits) can optionally set
 `FLAVORITHM_GITHUB_TOKEN` in `.env` using a fine-grained token scoped to the
-repository with read-only **Checks** and **Actions** permissions (plus
-read-only **Contents** when fetching a private repository over HTTPS). When a
-new commit differs from the deployed SHA in `deployed-state` and `failed-sha`,
-it queries GitHub's Check Runs and Actions APIs and deploys only after the
-`.github/workflows/ci.yml` `verify` check-run completes with `success`. It then
-fetches and checks out the verified commit, validates Compose syntax with
+repository with read-only **Actions** permission (plus read-only **Contents**
+for private HTTPS clones). When a new commit differs from the deployed SHA in
+`deployed-state` and `failed-sha`, it queries GitHub's Actions workflow-runs API
+and deploys only after the latest `push` runs on `main` for both `CI`
+(`.github/workflows/ci.yml`) and `Security` (`.github/workflows/security.yml`)
+complete with `success` on the non-fork repository. It then fetches and checks
+out the verified commit, validates Compose syntax with
 `docker compose config --quiet`, rebuilds `flavorithm:local`, and atomically
 writes both the deployed SHA and image ID to `deployed-state` (clearing
 `rollback-pending` and tagging `flavorithm:rollback` non-fatally) only after the

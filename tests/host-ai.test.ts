@@ -1000,12 +1000,24 @@ test('unreadable host-chatgpt envelopes deactivate Host AI cleanly without HTTP 
 		} as any);
 		assert.equal(personalApiKeyRes.status, 200);
 
-		// SQLite rows remain intact; setting the matching FLAVORITHM_OAUTH_ENCRYPTION_KEY immediately recovers Host AI via fallback decryption.
+		// SQLite rows remain intact; setting the matching FLAVORITHM_OAUTH_ENCRYPTION_KEY immediately recovers Host AI via fallback decryption while preserving the FLAVORITHM_HOST_AI_SHARED opt-in boundary.
 		assert.equal(
 			storage.getChatGPTAccount(admin.user.id, hostGrant.id)?.credentialEnvelope,
 			envEncryptedEnvelope
 		);
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
 		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = envKey.toString('base64');
+		assert.deepEqual(host.getHostAIFor(admin.user.id), {
+			userId: admin.user.id,
+			accountId: hostGrant.id,
+			model: 'gpt-5-codex'
+		});
+		assert.equal(
+			host.getHostAIFor(member.user.id),
+			null,
+			'fallback recovery keeps non-admin sharing off until FLAVORITHM_HOST_AI_SHARED=true'
+		);
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
 		assert.deepEqual(host.getHostAIFor(member.user.id), {
 			userId: admin.user.id,
 			accountId: hostGrant.id,

@@ -7,6 +7,7 @@ import {
 	saveChatGPTAccount,
 	storeCodexDeviceAttempt,
 	getCodexDeviceAttempt,
+	getCodexDeviceAttemptMeta,
 	deleteCodexDeviceAttempt,
 	claimCodexDeviceAttempt,
 	markCodexDeviceExchange,
@@ -173,12 +174,19 @@ export async function startCodexDevice(
 }
 function owned(input: { userId: string; sessionBinding: string; appUrl: URL; loginId: string }) {
 	live(input.userId, input.sessionBinding);
+	const meta = getCodexDeviceAttemptMeta(input.loginId);
+	if (!meta || meta.userId !== input.userId)
+		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
+	if (meta.expiresAt <= Date.now()) {
+		deleteCodexDeviceAttempt(input.loginId);
+		fail(410, 'ChatGPT authorization expired. Start again.');
+	}
 	let a: Attempt | null;
 	try {
 		const stored = getCodexDeviceAttempt(input.loginId);
 		a = stored ? (JSON.parse(stored.payload) as Attempt) : null;
 	} catch {
-		deleteCodexDeviceAttempt(input.loginId);
+		deleteCodexDeviceAttempt(input.loginId, undefined, Date.now());
 		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
 	}
 	if (
