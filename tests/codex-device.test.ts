@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -107,11 +111,17 @@ test('device login honors polling, verifies PKCE and identity, and stores isolat
 	const f = fixture();
 	let now = Date.now();
 	t.mock.method(Date, 'now', () => now);
+	const decipherSpy = t.mock.method(crypto, 'createDecipheriv');
+	const cipherSpy = t.mock.method(crypto, 'createCipheriv');
 	const start = await device.startCodexDevice(owner, f.fetcher);
 	assert.equal(start.verificationUrl, 'https://auth.openai.com/codex/device');
 	assert.equal(JSON.stringify(start).includes('server-only-device-id'), false);
 	const input = { ...owner, loginId: start.loginId };
+	decipherSpy.mock.resetCalls();
+	cipherSpy.mock.resetCalls();
 	assert.deepEqual(await device.pollCodexDevice(input, f.fetcher), { pending: true });
+	assert.equal(decipherSpy.mock.callCount(), 1, 'early pending poll decrypts attempt once');
+	assert.equal(cipherSpy.mock.callCount(), 0);
 	assert.equal(f.state.calls.length, 1);
 	await assert.rejects(
 		device.pollCodexDevice(
@@ -126,13 +136,29 @@ test('device login honors polling, verifies PKCE and identity, and stores isolat
 	);
 	f.state.pending = true;
 	now += 6000;
+	decipherSpy.mock.resetCalls();
+	cipherSpy.mock.resetCalls();
 	assert.deepEqual(await device.pollCodexDevice(input, f.fetcher), { pending: true });
+	assert.equal(decipherSpy.mock.callCount(), 1, 'claimed pending poll decrypts attempt once');
+	assert.equal(cipherSpy.mock.callCount(), 0);
 	f.state.pending = false;
 	now += 6000;
+	decipherSpy.mock.resetCalls();
+	cipherSpy.mock.resetCalls();
 	const result = await device.pollCodexDevice(input, f.fetcher);
 	assert.equal('connected' in result, true);
+	assert.equal(decipherSpy.mock.callCount(), 1, 'completing poll decrypts attempt once');
+	assert.equal(
+		cipherSpy.mock.callCount(),
+		2,
+		'completing poll encrypts account credentials and completed attempt once each'
+	);
 	if (!('accountId' in result)) throw new Error('Expected saved account');
+	decipherSpy.mock.resetCalls();
+	cipherSpy.mock.resetCalls();
 	assert.deepEqual(await device.pollCodexDevice(input, f.fetcher), result);
+	assert.equal(decipherSpy.mock.callCount(), 1, 'idempotent completed poll decrypts once');
+	assert.equal(cipherSpy.mock.callCount(), 0);
 	const saved = storage.getChatGPTAccount(owner.userId, result.accountId)!;
 	assert.equal(saved.credentialEnvelope!.includes('test-access'), false);
 	assert.equal(oauth.listChatGPTAccounts(owner.userId)[0].planEnabled, true);
@@ -145,6 +171,15 @@ test('device login honors polling, verifies PKCE and identity, and stores isolat
 	);
 	assert.equal(credentials.codexAccountId, 'account-1');
 	assert.equal(await oauth.getChatGPTAccessToken(owner.userId, saved.id), 'test-access');
+	decipherSpy.mock.resetCalls();
+	const resolvedConnection = await oauth.getChatGPTConnection(owner.userId, saved.id, f.fetcher);
+	assert.equal(resolvedConnection.accessToken, 'test-access');
+	assert.equal(resolvedConnection.codex, true);
+	assert.equal(
+		decipherSpy.mock.callCount(),
+		1,
+		'getChatGPTConnection decrypts Codex credentials once'
+	);
 	// The fixed public Codex client can register a separate account/workspace for the same app user.
 	f.state.subject = 'subject-2';
 	f.state.account = 'account-2';
@@ -679,4 +714,134 @@ test('missing codexAccountId clears credentials only after claiming the refresh 
 	const cleared = storage.getChatGPTAccount(owner.userId, broken.id)!;
 	assert.equal(cleared.credentialEnvelope, null);
 	assert.equal(cleared.refreshLockToken, null);
+});
+
+test('disk-backed device polling runs zero steady-state oauth.key syscalls and aborts with 401/409/410 on mid-exchange session, lease, or attempt expiry', async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), 'flavorithm-codex-disk-key-'));
+	const previousDbPath = process.env.FLAVORITHM_DB_PATH;
+	process.env.FLAVORITHM_DB_PATH = join(dir, 'codex.sqlite');
+	storage.resetOAuthKeyCacheForTests();
+
+	const existsSpy = t.mock.method(fs, 'existsSync');
+	const readSpy = t.mock.method(fs, 'readFileSync');
+	const chmodSpy = t.mock.method(fs, 'chmodSync');
+	const writeSpy = t.mock.method(fs, 'writeFileSync');
+	const decipherSpy = t.mock.method(crypto, 'createDecipheriv');
+	const keyPath = join(dir, 'oauth.key');
+	const countKeySyscalls = () =>
+		[existsSpy, readSpy, chmodSpy, writeSpy].reduce(
+			(sum, spy) =>
+				sum + spy.mock.calls.filter((call) => String(call.arguments[0]) === keyPath).length,
+			0
+		);
+	const resetSpies = () => {
+		existsSpy.mock.resetCalls();
+		readSpy.mock.resetCalls();
+		chmodSpy.mock.resetCalls();
+		writeSpy.mock.resetCalls();
+		decipherSpy.mock.resetCalls();
+	};
+
+	try {
+		const owner = await user();
+		const f = fixture();
+		let now = Date.now();
+		t.mock.method(Date, 'now', () => now);
+
+		resetSpies();
+		const started = await device.startCodexDevice(owner, f.fetcher);
+		assert.equal(((await stat(keyPath)).mode & 0o777) === 0o600, true);
+		assert.equal(countKeySyscalls(), 4);
+
+		const pollInput = { ...owner, loginId: started.loginId };
+		f.state.pending = true;
+		now += 6_000;
+		resetSpies();
+		assert.deepEqual(await device.pollCodexDevice(pollInput, f.fetcher), { pending: true });
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+
+		f.state.pending = false;
+		now += 6_000;
+		resetSpies();
+		const connected = await device.pollCodexDevice(pollInput, f.fetcher);
+		if (!('accountId' in connected)) throw new Error('Expected saved Codex account');
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+
+		resetSpies();
+		for (let i = 0; i < 20; i += 1) {
+			const conn = await oauth.getChatGPTConnection(owner.userId, connected.accountId, f.fetcher);
+			assert.equal(conn.accessToken, 'test-access');
+		}
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 20);
+
+		// Mid-exchange stale lease aborts with 409 and cleans up the attempt without extra decrypts.
+		const staleAttempt = await device.startCodexDevice(owner, f.fetcher);
+		now += 6_000;
+		resetSpies();
+		await assert.rejects(
+			device.pollCodexDevice({ ...owner, loginId: staleAttempt.loginId }, (async (
+				inputUrl: any,
+				init: any
+			) => {
+				if (String(inputUrl) === device.CODEX_TOKEN_URL) {
+					now += 91_000;
+				}
+				return f.fetcher(inputUrl, init);
+			}) as typeof fetch),
+			{ status: 409 }
+		);
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+		assert.equal(storage.getCodexDeviceAttemptMeta(staleAttempt.loginId), null);
+
+		// Mid-exchange attempt expiry aborts with 410 and deletes the attempt without extra decrypts.
+		const expiringAttempt = await device.startCodexDevice(owner, f.fetcher);
+		now += 6_000;
+		resetSpies();
+		await assert.rejects(
+			device.pollCodexDevice({ ...owner, loginId: expiringAttempt.loginId }, (async (
+				inputUrl: any,
+				init: any
+			) => {
+				if (String(inputUrl) === device.CODEX_TOKEN_URL) {
+					now = expiringAttempt.expiresAt + 1;
+				}
+				return f.fetcher(inputUrl, init);
+			}) as typeof fetch),
+			{ status: 410 }
+		);
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+		assert.equal(storage.getCodexDeviceAttemptMeta(expiringAttempt.loginId), null);
+
+		// Mid-exchange session expiry aborts with 401 and deletes the attempt without saving credentials.
+		const sessionOwner = await user();
+		const sessionAttempt = await device.startCodexDevice(sessionOwner, f.fetcher);
+		now += 6_000;
+		resetSpies();
+		await assert.rejects(
+			device.pollCodexDevice({ ...sessionOwner, loginId: sessionAttempt.loginId }, (async (
+				inputUrl: any,
+				init: any
+			) => {
+				if (String(inputUrl) === device.CODEX_TOKEN_URL) {
+					db.deleteSession(sessionOwner.token);
+				}
+				return f.fetcher(inputUrl, init);
+			}) as typeof fetch),
+			{ status: 401 }
+		);
+		assert.equal(countKeySyscalls(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+		assert.equal(storage.getCodexDeviceAttemptMeta(sessionAttempt.loginId), null);
+		assert.deepEqual(oauth.listChatGPTAccounts(sessionOwner.userId), []);
+	} finally {
+		if (previousDbPath === undefined) delete process.env.FLAVORITHM_DB_PATH;
+		else process.env.FLAVORITHM_DB_PATH = previousDbPath;
+		storage.resetOAuthKeyCacheForTests();
+		await rm(dir, { recursive: true, force: true });
+	}
 });

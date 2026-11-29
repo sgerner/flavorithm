@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { getDatabase } from '#lib/server/db.ts';
 
@@ -92,7 +92,17 @@ type AccountRow = {
 	updated_at: number;
 };
 
+type CachedLocalKey =
+	{ source: 'file'; key: Buffer } | { source: 'env'; envKey: string; key: Buffer };
+
 let memoryLocalKey: Buffer | undefined;
+const localKeysByPath = new Map<string, CachedLocalKey>();
+
+/** Clear cached local OAuth encryption keys so same-path tests remain isolated. */
+export function resetOAuthKeyCacheForTests(): void {
+	memoryLocalKey = undefined;
+	localKeysByPath.clear();
+}
 
 export function decodeHostedEncryptionKey(): Buffer | null {
 	const configured = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim();
@@ -112,33 +122,46 @@ function keyFor(mode: OAuthMode): Buffer {
 	}
 
 	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
-		memoryLocalKey ??= randomBytes(32);
+		memoryLocalKey ??= crypto.randomBytes(32);
 		return memoryLocalKey;
 	}
 
 	const dbPath =
 		process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
 	const keyPath = resolve(dirname(dbPath), 'oauth.key');
-	if (existsSync(keyPath)) {
-		const key = readFileSync(keyPath);
+	const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
+	const cached = localKeysByPath.get(keyPath);
+	if (cached) {
+		if (cached.source === 'file') return cached.key;
+		if (configuredEnv && cached.envKey === configuredEnv) return cached.key;
+		localKeysByPath.delete(keyPath);
+	}
+
+	if (fs.existsSync(keyPath)) {
+		const key = fs.readFileSync(keyPath);
 		if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
-		chmodSync(keyPath, 0o600);
+		fs.chmodSync(keyPath, 0o600);
+		localKeysByPath.set(keyPath, { source: 'file', key });
 		return key;
 	}
 
 	const fallbackKey = decodeHostedEncryptionKey();
-	if (fallbackKey) return fallbackKey;
+	if (fallbackKey) {
+		localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: fallbackKey });
+		return fallbackKey;
+	}
 
-	mkdirSync(dirname(keyPath), { recursive: true });
-	const freshKey = randomBytes(32);
+	fs.mkdirSync(dirname(keyPath), { recursive: true });
+	const freshKey = crypto.randomBytes(32);
 	try {
-		writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
+		fs.writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
 	}
-	const key = readFileSync(keyPath);
+	const key = fs.readFileSync(keyPath);
 	if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
-	chmodSync(keyPath, 0o600);
+	fs.chmodSync(keyPath, 0o600);
+	localKeysByPath.set(keyPath, { source: 'file', key });
 	return key;
 }
 
@@ -151,8 +174,8 @@ function pendingAad(userId: string, stateHash: string, mode: OAuthMode): Buffer 
 }
 
 function encryptEnvelope(mode: OAuthMode, associatedData: Buffer, value: string): string {
-	const iv = randomBytes(12);
-	const cipher = createCipheriv('aes-256-gcm', keyFor(mode), iv);
+	const iv = crypto.randomBytes(12);
+	const cipher = crypto.createCipheriv('aes-256-gcm', keyFor(mode), iv);
 	cipher.setAAD(associatedData);
 	const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
 	return JSON.stringify({
@@ -177,7 +200,11 @@ export function decipherOAuthEnvelope(
 	) {
 		throw new Error('OAuth envelope is invalid.');
 	}
-	const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64url'));
+	const decipher = crypto.createDecipheriv(
+		'aes-256-gcm',
+		key,
+		Buffer.from(envelope.iv, 'base64url')
+	);
 	decipher.setAAD(associatedData);
 	decipher.setAuthTag(Buffer.from(envelope.tag, 'base64url'));
 	return Buffer.concat([
@@ -403,7 +430,7 @@ export function saveChatGPTAccount(input: {
 	}
 
 	const now = Date.now();
-	const accountId = existing?.id ?? randomUUID();
+	const accountId = existing?.id ?? crypto.randomUUID();
 	const label = input.email?.trim() || existing?.label || 'ChatGPT account';
 	const envelope = encryptChatGPTCredentials(
 		input.userId,
@@ -568,7 +595,7 @@ export function ensureChatGPTHostId(): string {
 		.prepare('SELECT ext_agent_host_id FROM chatgpt_oauth_settings WHERE id = 1')
 		.get() as { ext_agent_host_id: string } | undefined;
 	if (row) return row.ext_agent_host_id;
-	const value = `urn:uuid:${randomUUID()}`;
+	const value = `urn:uuid:${crypto.randomUUID()}`;
 	db.prepare(
 		'INSERT OR IGNORE INTO chatgpt_oauth_settings(id, ext_agent_host_id) VALUES (1, ?)'
 	).run(value);
@@ -637,6 +664,31 @@ export function getCodexDeviceAttempt(id: string) {
 		expiresAt: row.expires_at,
 		nextPoll: row.next_poll,
 		payload: decryptHostedPending(row.user_id, `device:${id}`, row.envelope, 'local'),
+		leaseToken: row.lease_token,
+		leaseUntil: row.lease_until,
+		exchanging: Boolean(row.exchanging)
+	};
+}
+export function getCodexDeviceAttemptMeta(id: string) {
+	const row = db
+		.prepare(
+			'SELECT user_id, expires_at, next_poll, lease_token, lease_until, exchanging FROM codex_device_attempts WHERE id = ?'
+		)
+		.get(id) as
+		| {
+				user_id: string;
+				expires_at: number;
+				next_poll: number;
+				lease_token: string | null;
+				lease_until: number;
+				exchanging: number;
+		  }
+		| undefined;
+	if (!row) return null;
+	return {
+		userId: row.user_id,
+		expiresAt: row.expires_at,
+		nextPoll: row.next_poll,
 		leaseToken: row.lease_token,
 		leaseUntil: row.lease_until,
 		exchanging: Boolean(row.exchanging)

@@ -115,8 +115,14 @@ type PendingTransaction = {
 
 type LocalPendingTransaction = PendingTransaction & { cleanup: () => void };
 
+type ResolvedChatGPTAccess = {
+	accessToken: string;
+	clientId: string;
+	codexAccountId?: string;
+};
+
 type InFlightRefresh = {
-	promise: Promise<string>;
+	promise: Promise<ResolvedChatGPTAccess>;
 	forced: boolean;
 	rejectedAccessToken?: string;
 };
@@ -1347,7 +1353,7 @@ async function refreshAccountAccessToken(
 	userId: string,
 	accountId: string,
 	options?: { force?: boolean; rejectedAccessToken?: string }
-): Promise<string> {
+): Promise<ResolvedChatGPTAccess> {
 	const force = Boolean(options?.force);
 	const rejectedAccessToken = options?.rejectedAccessToken;
 	let baselineAccessToken: string | undefined;
@@ -1412,13 +1418,25 @@ async function refreshAccountAccessToken(
 					(baselineRefreshToken !== undefined &&
 						preLeaseCredentials.refreshToken !== baselineRefreshToken))
 			) {
-				return preLeaseCredentials.accessToken;
+				return {
+					accessToken: preLeaseCredentials.accessToken,
+					clientId: preLeaseAccount.clientId,
+					codexAccountId: preLeaseCredentials.codexAccountId
+				};
 			}
 		} else {
 			if (preLeaseAccount.expiresAt > now + ACCESS_TOKEN_EARLY_REFRESH_MS)
-				return preLeaseCredentials.accessToken;
+				return {
+					accessToken: preLeaseCredentials.accessToken,
+					clientId: preLeaseAccount.clientId,
+					codexAccountId: preLeaseCredentials.codexAccountId
+				};
 			if (preLeaseAccount.expiresAt > now && preLeaseAccount.earliestRefreshAt > now)
-				return preLeaseCredentials.accessToken;
+				return {
+					accessToken: preLeaseCredentials.accessToken,
+					clientId: preLeaseAccount.clientId,
+					codexAccountId: preLeaseCredentials.codexAccountId
+				};
 		}
 		baselineAccessToken ??= preLeaseCredentials.accessToken;
 		if (baselineRefreshToken === undefined) {
@@ -1504,13 +1522,25 @@ async function refreshAccountAccessToken(
 						credentials.accessToken !== baselineAccessToken ||
 						credentials.refreshToken !== baselineRefreshToken)
 				) {
-					return credentials.accessToken;
+					return {
+						accessToken: credentials.accessToken,
+						clientId: account.clientId,
+						codexAccountId: credentials.codexAccountId
+					};
 				}
 			} else {
 				if (account.expiresAt > leasedNow + ACCESS_TOKEN_EARLY_REFRESH_MS)
-					return credentials.accessToken;
+					return {
+						accessToken: credentials.accessToken,
+						clientId: account.clientId,
+						codexAccountId: credentials.codexAccountId
+					};
 				if (account.expiresAt > leasedNow && account.earliestRefreshAt > leasedNow)
-					return credentials.accessToken;
+					return {
+						accessToken: credentials.accessToken,
+						clientId: account.clientId,
+						codexAccountId: credentials.codexAccountId
+					};
 			}
 			if (!credentials.refreshToken) {
 				clearChatGPTCredentials(userId, account.id, leaseToken);
@@ -1619,7 +1649,11 @@ async function refreshAccountAccessToken(
 									latest.mode,
 									latest.credentialEnvelope
 								);
-								return rotated.accessToken;
+								return {
+									accessToken: rotated.accessToken,
+									clientId: latest.clientId,
+									codexAccountId: rotated.codexAccountId
+								};
 							} catch {
 								// Fall through if the replacement envelope cannot be decrypted.
 							}
@@ -1695,7 +1729,11 @@ async function refreshAccountAccessToken(
 					'chatgpt_plan_scope_missing'
 				);
 			}
-			return nextCredentials.accessToken;
+			return {
+				accessToken: nextCredentials.accessToken,
+				clientId: account.clientId,
+				codexAccountId: nextCredentials.codexAccountId
+			};
 		} finally {
 			releaseChatGPTRefreshLease(userId, preLeaseAccount.id, leaseToken);
 		}
@@ -1707,7 +1745,10 @@ async function refreshAccountAccessToken(
 	);
 }
 
-export async function getChatGPTAccessToken(userId: string, accountId: string): Promise<string> {
+async function resolveChatGPTAccess(
+	userId: string,
+	accountId: string
+): Promise<ResolvedChatGPTAccess> {
 	const key = `${userId}:${accountId}`;
 	const existing = refreshPromises.get(key);
 	if (existing) return existing.promise;
@@ -1723,11 +1764,15 @@ export async function getChatGPTAccessToken(userId: string, accountId: string): 
 	}
 }
 
-export async function forceRefreshChatGPTAccessToken(
+export async function getChatGPTAccessToken(userId: string, accountId: string): Promise<string> {
+	return (await resolveChatGPTAccess(userId, accountId)).accessToken;
+}
+
+async function forceRefreshChatGPTAccess(
 	userId: string,
 	accountId: string,
 	rejectedAccessToken?: string
-): Promise<string> {
+): Promise<ResolvedChatGPTAccess> {
 	const key = `${userId}:${accountId}`;
 	const matchesForcedTarget = (entry: InFlightRefresh) =>
 		entry.forced &&
@@ -1741,7 +1786,7 @@ export async function forceRefreshChatGPTAccessToken(
 			return existing.promise;
 		}
 		const candidate = await existing.promise;
-		if (!rejectedAccessToken || candidate !== rejectedAccessToken) {
+		if (!rejectedAccessToken || candidate.accessToken !== rejectedAccessToken) {
 			return candidate;
 		}
 		const afterWait = refreshPromises.get(key);
@@ -1764,6 +1809,14 @@ export async function forceRefreshChatGPTAccessToken(
 	} finally {
 		if (refreshPromises.get(key) === entry) refreshPromises.delete(key);
 	}
+}
+
+export async function forceRefreshChatGPTAccessToken(
+	userId: string,
+	accountId: string,
+	rejectedAccessToken?: string
+): Promise<string> {
+	return (await forceRefreshChatGPTAccess(userId, accountId, rejectedAccessToken)).accessToken;
 }
 
 function clearRejectedChatGPTAccessToken(
@@ -1894,33 +1947,13 @@ function buildChatGPTConnection(
 	userId: string,
 	accountId: string,
 	fetcher: typeof fetch,
-	accessToken: string
+	resolved: ResolvedChatGPTAccess
 ) {
-	const account = getChatGPTAccount(userId, accountId);
-	if (!account?.credentialEnvelope)
-		throw new ChatGPTOAuthError(
-			401,
-			'Reconnect this ChatGPT account to continue.',
-			'chatgpt_account_reauth_required'
-		);
-	if (account.clientId !== CODEX_CLIENT_ID) return { accessToken, fetcher, codex: false };
-	let credentials: ChatGPTCredentials;
-	try {
-		credentials = decryptChatGPTCredentials(
-			userId,
-			account.id,
-			account.mode,
-			account.credentialEnvelope
-		);
-	} catch {
-		throw new ChatGPTOAuthError(
-			503,
-			'ChatGPT credentials could not be read securely.',
-			'chatgpt_credentials_unavailable'
-		);
+	if (resolved.clientId !== CODEX_CLIENT_ID) {
+		return { accessToken: resolved.accessToken, fetcher, codex: false };
 	}
-	if (!credentials.codexAccountId) {
-		clearMissingCodexAccountCredentials(userId, account.id);
+	if (!resolved.codexAccountId) {
+		clearMissingCodexAccountCredentials(userId, accountId);
 		throw new ChatGPTOAuthError(
 			401,
 			'Reconnect your Codex subscription.',
@@ -1928,9 +1961,9 @@ function buildChatGPTConnection(
 		);
 	}
 	return {
-		accessToken,
+		accessToken: resolved.accessToken,
 		codex: true,
-		fetcher: codexSubscriptionFetch(accessToken, credentials.codexAccountId, fetcher)
+		fetcher: codexSubscriptionFetch(resolved.accessToken, resolved.codexAccountId, fetcher)
 	};
 }
 
@@ -1939,8 +1972,8 @@ export async function getChatGPTConnection(
 	accountId: string,
 	fetcher: typeof fetch
 ) {
-	const accessToken = await getChatGPTAccessToken(userId, accountId);
-	return buildChatGPTConnection(userId, accountId, fetcher, accessToken);
+	const resolved = await resolveChatGPTAccess(userId, accountId);
+	return buildChatGPTConnection(userId, accountId, fetcher, resolved);
 }
 
 export async function withChatGPTConnection<T>(
@@ -1963,12 +1996,9 @@ export async function withChatGPTConnection<T>(
 			}
 			throw error;
 		}
-		const refreshedToken = await forceRefreshChatGPTAccessToken(
-			userId,
-			accountId,
-			connection.accessToken
-		);
-		connection = buildChatGPTConnection(userId, accountId, fetcher, refreshedToken);
+		const refreshed = await forceRefreshChatGPTAccess(userId, accountId, connection.accessToken);
+		const refreshedToken = refreshed.accessToken;
+		connection = buildChatGPTConnection(userId, accountId, fetcher, refreshed);
 		try {
 			return await operation(connection);
 		} catch (retryError) {

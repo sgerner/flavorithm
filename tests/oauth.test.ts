@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { createHash, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import crypto, { createHash, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import type { CompanionConfig } from '../src/lib/server/chatgpt-companion.ts';
 
@@ -394,7 +395,7 @@ test('the callback refuses to save credentials after its initiating app session 
 	assert.deepEqual(oauth.listChatGPTAccounts(user.user.id), []);
 });
 
-test('hosted OAuth uses the exact configured callback and encrypted server credentials', async () => {
+test('hosted OAuth uses the exact configured callback and encrypted server credentials', async (t) => {
 	const storage = await import('../src/lib/server/oauth-storage.ts');
 	const user = await createLocalUser('oauth-hosted@example.com');
 	const validKeyBytes = Buffer.alloc(32, 9);
@@ -613,12 +614,66 @@ test('hosted OAuth uses the exact configured callback and encrypted server crede
 		const previousDbPath = process.env.FLAVORITHM_DB_PATH;
 		process.env.FLAVORITHM_DB_PATH = join(emptyKeyDir, 'test.sqlite');
 		try {
+			const existsSpy = t.mock.method(fs, 'existsSync');
+			const readSpy = t.mock.method(fs, 'readFileSync');
+			const chmodSpy = t.mock.method(fs, 'chmodSync');
+			const writeSpy = t.mock.method(fs, 'writeFileSync');
+			const decipherSpy = t.mock.method(crypto, 'createDecipheriv');
+			const keyFilePath = join(emptyKeyDir, 'oauth.key');
+			const countKeySyscalls = () =>
+				[existsSpy, readSpy, chmodSpy, writeSpy].reduce(
+					(sum, spy) =>
+						sum + spy.mock.calls.filter((call) => String(call.arguments[0]) === keyFilePath).length,
+					0
+				);
 			assert.throws(
 				() => storage.decryptChatGPTCredentials(user.user.id, account.id, 'local', '{}'),
 				/OAuth credentials are unavailable\./
 			);
-			await assert.rejects(stat(join(emptyKeyDir, 'oauth.key')), { code: 'ENOENT' });
+			assert.equal(countKeySyscalls(), 0);
+			await assert.rejects(stat(keyFilePath), { code: 'ENOENT' });
+
+			// Initial local encrypt creates a 0o600 oauth.key once, and steady-state calls run zero oauth.key syscalls.
+			const localAcct = storage.saveChatGPTAccount({
+				userId: user.user.id,
+				mode: 'local',
+				clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+				subject: 'steady-state-codex-sub',
+				email: 'steady@example.com',
+				scopes: ['codex.subscription'],
+				credentials: {
+					accessToken: 'steady-codex-access',
+					refreshToken: 'steady-codex-refresh',
+					idToken: 'steady-codex-id',
+					codexAccountId: 'steady-codex-acct'
+				},
+				expiresAt: Date.now() + 3_600_000,
+				earliestRefreshAt: 0
+			});
+			assert.equal(((await stat(keyFilePath)).mode & 0o777) === 0o600, true);
+			assert.equal(countKeySyscalls() > 0, true);
+
+			existsSpy.mock.resetCalls();
+			readSpy.mock.resetCalls();
+			chmodSpy.mock.resetCalls();
+			writeSpy.mock.resetCalls();
+			decipherSpy.mock.resetCalls();
+
+			const resolvedConn = await oauth.getChatGPTConnection(
+				user.user.id,
+				localAcct.id,
+				nativeFetch
+			);
+			assert.equal(resolvedConn.accessToken, 'steady-codex-access');
+			assert.equal(resolvedConn.codex, true);
+			assert.equal(countKeySyscalls(), 0, 'steady-state getChatGPTConnection runs 0 key syscalls');
+			assert.equal(
+				decipherSpy.mock.callCount(),
+				1,
+				'getChatGPTConnection decrypts credentials once per request'
+			);
 		} finally {
+			t.mock.restoreAll();
 			if (previousDbPath === undefined) delete process.env.FLAVORITHM_DB_PATH;
 			else process.env.FLAVORITHM_DB_PATH = previousDbPath;
 			await rm(emptyKeyDir, { recursive: true, force: true });
@@ -1729,4 +1784,326 @@ test('mapSignedInAIRouteError enforces one signed-in 401/409/503 error contract 
 	assert.equal(rateLimited.status, 429);
 	assert.equal(rateLimited.headers.get('retry-after'), '9');
 	assert.equal((await rateLimited.json()).code, 'rate_limited');
+});
+
+test('local OAuth key cache isolates FLAVORITHM_DB_PATH, preserves oauth.key precedence and 0o600 permissions, invalidates env fallback, and deduplicates connection decrypts', async (t) => {
+	const storage = await import('../src/lib/server/oauth-storage.ts');
+	const { ChatGPTInferenceError } = await import('../src/lib/server/chatgpt-inference.ts');
+	const user = await createLocalUser('oauth-key-cache@example.com');
+	const dirA = await mkdtemp(join(tmpdir(), 'flavorithm-key-a-'));
+	const dirB = await mkdtemp(join(tmpdir(), 'flavorithm-key-b-'));
+	const dirEnv = await mkdtemp(join(tmpdir(), 'flavorithm-key-env-'));
+	const dirInvalid = await mkdtemp(join(tmpdir(), 'flavorithm-key-invalid-'));
+	const previousDbPath = process.env.FLAVORITHM_DB_PATH;
+	const previousEnvKey = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+
+	const existsSpy = t.mock.method(fs, 'existsSync');
+	const readSpy = t.mock.method(fs, 'readFileSync');
+	const chmodSpy = t.mock.method(fs, 'chmodSync');
+	const writeSpy = t.mock.method(fs, 'writeFileSync');
+	const cipherSpy = t.mock.method(crypto, 'createCipheriv');
+	const decipherSpy = t.mock.method(crypto, 'createDecipheriv');
+
+	const resetSpies = () => {
+		existsSpy.mock.resetCalls();
+		readSpy.mock.resetCalls();
+		chmodSpy.mock.resetCalls();
+		writeSpy.mock.resetCalls();
+		cipherSpy.mock.resetCalls();
+		decipherSpy.mock.resetCalls();
+	};
+	const keySyscallsFor = (targetKeyPath?: string) =>
+		[existsSpy, readSpy, chmodSpy, writeSpy].reduce(
+			(sum, spy) =>
+				sum +
+				spy.mock.calls.filter((call) => {
+					const arg = String(call.arguments[0]);
+					return targetKeyPath ? arg === targetKeyPath : arg.endsWith('oauth.key');
+				}).length,
+			0
+		);
+
+	try {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		storage.resetOAuthKeyCacheForTests();
+
+		// 1. Path A: initial creation sets 0o600; steady-state Codex & SIWC connections do 0 key syscalls and 1 decrypt.
+		const keyPathA = join(dirA, 'oauth.key');
+		process.env.FLAVORITHM_DB_PATH = join(dirA, 'db-a.sqlite');
+		resetSpies();
+		const codexAccount = storage.saveChatGPTAccount({
+			userId: user.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'cache-codex-sub',
+			email: 'cache-codex@example.com',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'codex-token-1',
+				refreshToken: 'codex-refresh-1',
+				idToken: 'codex-id-1',
+				codexAccountId: 'codex-acct-1'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		assert.equal(((await stat(keyPathA)).mode & 0o777) === 0o600, true);
+		assert.equal(keySyscallsFor(keyPathA), 4);
+
+		const siwcAccount = storage.saveChatGPTAccount({
+			userId: user.user.id,
+			mode: 'local',
+			clientId: 'oaiapp_cache_siwc',
+			subject: 'cache-siwc-sub',
+			email: 'cache-siwc@example.com',
+			scopes: [...requestedScopes],
+			credentials: {
+				accessToken: 'siwc-token-1',
+				refreshToken: 'siwc-refresh-1',
+				idToken: 'siwc-id-1'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		assert.equal(keySyscallsFor(keyPathA), 4, 'second save on Path A reuses cached key');
+
+		// Relative FLAVORITHM_DB_PATH resolving to dirA hits the same cached keyPath entry.
+		process.env.FLAVORITHM_DB_PATH = relative(process.cwd(), join(dirA, 'db-a.sqlite'));
+		resetSpies();
+		for (let i = 0; i < 25; i += 1) {
+			const conn = await oauth.getChatGPTConnection(user.user.id, codexAccount.id, nativeFetch);
+			assert.equal(conn.accessToken, 'codex-token-1');
+			assert.equal(conn.codex, true);
+		}
+		assert.equal(keySyscallsFor(), 0, '25 Codex getChatGPTConnection calls run 0 key syscalls');
+		assert.equal(decipherSpy.mock.callCount(), 25, '25 calls run exactly 25 decrypts (1/call)');
+
+		resetSpies();
+		const siwcConn = await oauth.getChatGPTConnection(user.user.id, siwcAccount.id, nativeFetch);
+		assert.equal(siwcConn.accessToken, 'siwc-token-1');
+		assert.equal(siwcConn.codex, false);
+		assert.equal(keySyscallsFor(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+
+		// Concurrent getChatGPTConnection + getChatGPTAccessToken share a single refreshPromises decrypt.
+		resetSpies();
+		const [sharedConn, sharedToken] = await Promise.all([
+			oauth.getChatGPTConnection(user.user.id, codexAccount.id, nativeFetch),
+			oauth.getChatGPTAccessToken(user.user.id, codexAccount.id)
+		]);
+		assert.equal(sharedConn.accessToken, 'codex-token-1');
+		assert.equal(sharedToken, 'codex-token-1');
+		assert.equal(keySyscallsFor(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 1);
+
+		// Mid-TTL 401 retry in withChatGPTConnection reuses refreshed credentials without a 4th decrypt or any key syscalls.
+		resetSpies();
+		let attempts = 0;
+		const retriedValue = await oauth.withChatGPTConnection(
+			user.user.id,
+			siwcAccount.id,
+			nativeFetch,
+			async (conn) => {
+				attempts += 1;
+				if (attempts === 1) {
+					assert.equal(conn.accessToken, 'siwc-token-1');
+					throw new ChatGPTInferenceError('Revoked mid-TTL', 401, 'token_expired');
+				}
+				assert.match(conn.accessToken, /^access-refreshed-/);
+				return 'recovered';
+			}
+		);
+		assert.equal(retriedValue, 'recovered');
+		assert.equal(keySyscallsFor(), 0);
+		assert.equal(decipherSpy.mock.callCount(), 3);
+		assert.equal(cipherSpy.mock.callCount(), 1);
+
+		// 2. Switching FLAVORITHM_DB_PATH to Path B isolates keys per resolved path.
+		const keyPathB = join(dirB, 'oauth.key');
+		process.env.FLAVORITHM_DB_PATH = join(dirB, 'db-b.sqlite');
+		const envelopeB = storage.encryptChatGPTCredentials(user.user.id, 'acct-b', 'local', {
+			accessToken: 'b-access',
+			refreshToken: 'b-refresh',
+			idToken: 'b-id'
+		});
+		assert.equal(((await stat(keyPathB)).mode & 0o777) === 0o600, true);
+		assert.throws(() =>
+			storage.decryptChatGPTCredentials(
+				user.user.id,
+				codexAccount.id,
+				'local',
+				codexAccount.credentialEnvelope!
+			)
+		);
+		process.env.FLAVORITHM_DB_PATH = join(dirA, 'db-a.sqlite');
+		resetSpies();
+		assert.equal(
+			storage.decryptChatGPTCredentials(
+				user.user.id,
+				codexAccount.id,
+				'local',
+				codexAccount.credentialEnvelope!
+			).accessToken,
+			'codex-token-1'
+		);
+		assert.equal(keySyscallsFor(), 0);
+		process.env.FLAVORITHM_DB_PATH = join(dirB, 'db-b.sqlite');
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-b', 'local', envelopeB).accessToken,
+			'b-access'
+		);
+
+		// 3. Existing oauth.key takes precedence over FLAVORITHM_OAUTH_ENCRYPTION_KEY; resetOAuthKeyCacheForTests re-verifies 0o600 once.
+		process.env.FLAVORITHM_DB_PATH = join(dirA, 'db-a.sqlite');
+		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = Buffer.alloc(32, 0x55).toString('base64');
+		await chmod(keyPathA, 0o644);
+		resetSpies();
+		assert.equal(
+			storage.decryptChatGPTCredentials(
+				user.user.id,
+				codexAccount.id,
+				'local',
+				codexAccount.credentialEnvelope!
+			).accessToken,
+			'codex-token-1'
+		);
+		assert.equal(keySyscallsFor(keyPathA), 0, 'cached file key skips disk syscalls');
+
+		storage.resetOAuthKeyCacheForTests();
+		resetSpies();
+		assert.equal(
+			storage.decryptChatGPTCredentials(
+				user.user.id,
+				codexAccount.id,
+				'local',
+				codexAccount.credentialEnvelope!
+			).accessToken,
+			'codex-token-1'
+		);
+		assert.equal(keySyscallsFor(keyPathA), 3, 'cache reset reloads and re-chmods oauth.key once');
+		assert.equal(((await stat(keyPathA)).mode & 0o777) === 0o600, true);
+		resetSpies();
+		storage.decryptChatGPTCredentials(
+			user.user.id,
+			codexAccount.id,
+			'local',
+			codexAccount.credentialEnvelope!
+		);
+		assert.equal(keySyscallsFor(keyPathA), 0);
+
+		// 4. Absent oauth.key caches FLAVORITHM_OAUTH_ENCRYPTION_KEY fallback without creating oauth.key and invalidates on env changes.
+		const keyPathEnv = join(dirEnv, 'oauth.key');
+		const envKeyOne = Buffer.alloc(32, 0x11).toString('base64');
+		const envKeyTwo = Buffer.alloc(32, 0x22).toString('base64');
+		process.env.FLAVORITHM_DB_PATH = join(dirEnv, 'db-env.sqlite');
+		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = envKeyOne;
+		resetSpies();
+		const envEnvelopeOne = storage.encryptChatGPTCredentials(user.user.id, 'acct-env', 'local', {
+			accessToken: 'env-one-access',
+			refreshToken: null,
+			idToken: 'env-one-id'
+		});
+		assert.equal(keySyscallsFor(keyPathEnv), 1, 'initial fallback checks existsSync once');
+		await assert.rejects(stat(keyPathEnv), { code: 'ENOENT' });
+
+		resetSpies();
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-env', 'local', envEnvelopeOne)
+				.accessToken,
+			'env-one-access'
+		);
+		assert.equal(keySyscallsFor(keyPathEnv), 0, 'cached env fallback runs 0 syscalls');
+		await assert.rejects(stat(keyPathEnv), { code: 'ENOENT' });
+
+		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = envKeyTwo;
+		assert.throws(() =>
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-env', 'local', envEnvelopeOne)
+		);
+		const envEnvelopeTwo = storage.encryptChatGPTCredentials(user.user.id, 'acct-env', 'local', {
+			accessToken: 'env-two-access',
+			refreshToken: null,
+			idToken: 'env-two-id'
+		});
+		resetSpies();
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-env', 'local', envEnvelopeTwo)
+				.accessToken,
+			'env-two-access'
+		);
+		assert.equal(keySyscallsFor(keyPathEnv), 0);
+		await assert.rejects(stat(keyPathEnv), { code: 'ENOENT' });
+
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		const generatedAfterEnvDelete = storage.encryptChatGPTCredentials(
+			user.user.id,
+			'acct-env',
+			'local',
+			{
+				accessToken: 'disk-generated-access',
+				refreshToken: null,
+				idToken: 'disk-generated-id'
+			}
+		);
+		assert.equal(((await stat(keyPathEnv)).mode & 0o777) === 0o600, true);
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-env', 'local', generatedAfterEnvDelete)
+				.accessToken,
+			'disk-generated-access'
+		);
+
+		// 5. Invalid-length oauth.key fails before caching and recovers once replaced; :memory: key resets via resetOAuthKeyCacheForTests.
+		const invalidKeyPath = join(dirInvalid, 'oauth.key');
+		await writeFile(invalidKeyPath, Buffer.alloc(16, 0xaa), { mode: 0o600 });
+		process.env.FLAVORITHM_DB_PATH = join(dirInvalid, 'db-invalid.sqlite');
+		assert.throws(
+			() =>
+				storage.encryptChatGPTCredentials(user.user.id, 'acct-invalid', 'local', {
+					accessToken: 'nope',
+					refreshToken: null,
+					idToken: 'nope'
+				}),
+			/Local OAuth encryption is unavailable\./
+		);
+		await writeFile(invalidKeyPath, Buffer.alloc(32, 0xbb), { mode: 0o644 });
+		const recoveredInvalid = storage.encryptChatGPTCredentials(
+			user.user.id,
+			'acct-invalid',
+			'local',
+			{
+				accessToken: 'recovered-access',
+				refreshToken: null,
+				idToken: 'recovered-id'
+			}
+		);
+		assert.equal(((await stat(invalidKeyPath)).mode & 0o777) === 0o600, true);
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-invalid', 'local', recoveredInvalid)
+				.accessToken,
+			'recovered-access'
+		);
+
+		process.env.FLAVORITHM_DB_PATH = ':memory:';
+		const memEnvelope = storage.encryptChatGPTCredentials(user.user.id, 'acct-mem', 'local', {
+			accessToken: 'mem-access',
+			refreshToken: null,
+			idToken: 'mem-id'
+		});
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-mem', 'local', memEnvelope).accessToken,
+			'mem-access'
+		);
+		storage.resetOAuthKeyCacheForTests();
+		assert.throws(() =>
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-mem', 'local', memEnvelope)
+		);
+	} finally {
+		if (previousDbPath === undefined) delete process.env.FLAVORITHM_DB_PATH;
+		else process.env.FLAVORITHM_DB_PATH = previousDbPath;
+		if (previousEnvKey === undefined) delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		else process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = previousEnvKey;
+		await rm(dirA, { recursive: true, force: true });
+		await rm(dirB, { recursive: true, force: true });
+		await rm(dirEnv, { recursive: true, force: true });
+		await rm(dirInvalid, { recursive: true, force: true });
+	}
 });

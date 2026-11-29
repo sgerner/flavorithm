@@ -7,6 +7,7 @@ import {
 	saveChatGPTAccount,
 	storeCodexDeviceAttempt,
 	getCodexDeviceAttempt,
+	getCodexDeviceAttemptMeta,
 	deleteCodexDeviceAttempt,
 	claimCodexDeviceAttempt,
 	markCodexDeviceExchange,
@@ -174,19 +175,44 @@ export async function startCodexDevice(
 function owned(input: { userId: string; sessionBinding: string; appUrl: URL; loginId: string }) {
 	live(input.userId, input.sessionBinding);
 	const stored = getCodexDeviceAttempt(input.loginId);
-	const a = stored ? (JSON.parse(stored.payload) as Attempt) : null;
+	const attempt = stored ? (JSON.parse(stored.payload) as Attempt) : null;
 	if (
-		!a ||
-		a.userId !== input.userId ||
-		a.session !== input.sessionBinding ||
-		a.origin !== input.appUrl.origin
+		!stored ||
+		!attempt ||
+		attempt.userId !== input.userId ||
+		attempt.session !== input.sessionBinding ||
+		attempt.origin !== input.appUrl.origin
 	)
 		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
-	if (a.expiresAt <= Date.now()) {
+	if (attempt.expiresAt <= Date.now()) {
 		deleteCodexDeviceAttempt(input.loginId);
 		fail(410, 'ChatGPT authorization expired. Start again.');
 	}
-	return a;
+	return { attempt, stored };
+}
+function recheckOwnedAttempt(
+	input: { userId: string; sessionBinding: string; appUrl: URL; loginId: string },
+	attempt: Attempt,
+	leaseToken: string
+) {
+	live(input.userId, input.sessionBinding);
+	if (
+		attempt.userId !== input.userId ||
+		attempt.session !== input.sessionBinding ||
+		attempt.origin !== input.appUrl.origin
+	)
+		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
+	const meta = getCodexDeviceAttemptMeta(input.loginId);
+	if (!meta || meta.userId !== input.userId)
+		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
+	const now = Date.now();
+	if (meta.expiresAt <= now || attempt.expiresAt <= now) {
+		deleteCodexDeviceAttempt(input.loginId);
+		fail(410, 'ChatGPT authorization expired. Start again.');
+	}
+	if (meta.leaseToken !== leaseToken || meta.leaseUntil <= now) {
+		fail(409, 'ChatGPT token exchange was interrupted. Start again.');
+	}
 }
 export function cancelCodexDevice(input: {
 	userId: string;
@@ -202,9 +228,8 @@ export async function pollCodexDevice(
 	input: { userId: string; sessionBinding: string; appUrl: URL; loginId: string },
 	fetcher: typeof fetch = fetch
 ) {
-	const a = owned(input);
+	const { attempt: a, stored } = owned(input);
 	if (a.result) return a.result;
-	const stored = getCodexDeviceAttempt(input.loginId)!;
 	if (stored.exchanging && stored.leaseUntil <= Date.now()) {
 		deleteCodexDeviceAttempt(input.loginId);
 		fail(409, 'ChatGPT token exchange was interrupted. Start again.');
@@ -235,7 +260,7 @@ export async function pollCodexDevice(
 		)
 			fail(502, 'ChatGPT returned an invalid authorization exchange.');
 		// Persist the irreversible exchange boundary so a restarted worker never replays a consumed code.
-		owned(input);
+		recheckOwnedAttempt(input, a, leaseToken);
 		if (!markCodexDeviceExchange(input.loginId, leaseToken))
 			fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
 		const token = await providerJson(
@@ -289,7 +314,7 @@ export async function pollCodexDevice(
 			fail(502, 'ChatGPT did not identify a Codex account.');
 		const expiresAt = codexTokenExpiry(t.access_token, t.expires_in);
 		// Recheck binding after every asynchronous provider operation and before saving.
-		owned(input);
+		recheckOwnedAttempt(input, a, leaseToken);
 		if (a.accountId) {
 			const selected = getChatGPTAccount(a.userId, a.accountId);
 			if (!selected || selected.subject !== `${identity.sub}:${account}`)
@@ -299,7 +324,7 @@ export async function pollCodexDevice(
 				);
 		}
 		completeCodexDeviceAttempt(input.loginId, leaseToken, () => {
-			owned(input);
+			recheckOwnedAttempt(input, a, leaseToken);
 			const saved = saveChatGPTAccount({
 				userId: a.userId,
 				accountId: a.accountId,
