@@ -1014,10 +1014,13 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 			set kitchen(v: AppState) { kitchen = v; },
 			get providers() { return providers; },
 			get accountModels() { return accountModels; },
+			get connectionModel() { return connectionModel; },
 			get modal() { return modal; },
 			set syncReady(v: boolean) { syncReady = v; },
 			openSettings,
 			changeConnection,
+			loadModelCatalog,
+			ensureModelCatalog,
 			refreshAISettings,
 			clearAIConnectionState,
 			closeDialog
@@ -1039,6 +1042,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
+	let hostState: { model: string } | null = null;
 	const accountCatalogRequests: string[] = [];
 	const observedCaches: Array<string | undefined> = [];
 
@@ -1048,7 +1052,10 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 				id: 'openai',
 				name: 'OpenAI',
 				supported: true,
-				models: [{ id: 'gpt-4.1', name: 'GPT-4.1', vision: true }]
+				models: [
+					{ id: 'gpt-4.1', name: 'GPT-4.1', vision: true },
+					{ id: 'o3-mini', name: 'o3-mini', vision: false }
+				]
 			},
 			{
 				id: 'anthropic',
@@ -1070,10 +1077,13 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		kitchen: AppState;
 		readonly providers: import('../src/lib/ai-connections.ts').CatalogProvider[];
 		readonly accountModels: import('../src/lib/ai-connections.ts').ConnectionModel[];
+		readonly connectionModel: import('../src/lib/ai-connections.ts').ResolvedConnectionModel;
 		readonly modal: string;
 		syncReady: boolean;
 		openSettings: () => Promise<void>;
 		changeConnection: (providerId?: string) => Promise<void>;
+		loadModelCatalog: (connectionsTask?: Promise<void>, force?: boolean) => Promise<void>;
+		ensureModelCatalog: () => Promise<void>;
 		refreshAISettings: () => Promise<void>;
 		clearAIConnectionState: () => void;
 		closeDialog: () => void;
@@ -1154,8 +1164,18 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 			return Response.json({
 				configured: true,
 				mode: 'local',
-				host: null,
+				host: hostState,
 				accounts: [
+					...(hostState
+						? [
+								{
+									id: aiConnectionsMod.HOST_CONNECTION_ID,
+									label: 'Host ChatGPT connection',
+									connected: true,
+									planEnabled: true
+								}
+							]
+						: []),
 					{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
 					{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
 				]
@@ -1317,6 +1337,51 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		await api.openSettings();
 		assert.equal(catalogParses, 3);
 		assert.equal(chatgptStatusRequests, 4);
+
+		// #127 guards: ensureModelCatalog reuses loaded compact providers; connectionModel tracks omitted & text-only models.
+		api.kitchen.preferences.model = 'retired-gpt';
+		await api.ensureModelCatalog();
+		assert.equal(catalogParses, 3);
+		assert.equal(api.connectionModel.catalogLoaded, true);
+		assert.equal(api.connectionModel.modelOmitted, true);
+		api.kitchen.preferences.model = 'o3-mini';
+		assert.equal(api.connectionModel.modelOmitted, false);
+		assert.equal(api.connectionModel.selectedModel?.vision, false);
+
+		// #100/#134 Host AI vs personal override rules: Host AI preserves personal preferences and skips
+		// personal/host account catalog fetches until usePersonalAI is enabled, reusing cached compact providers.
+		hostState = { model: 'gpt-5-codex' };
+		api.clearAIConnectionState();
+		api.kitchen.preferences.provider = 'chatgpt';
+		api.kitchen.preferences.chatgptAccountId = 'acct-1';
+		api.kitchen.preferences.model = 'codex-acct-1';
+		api.kitchen.preferences.reasoning = { effort: 'high' };
+		api.kitchen.preferences.usePersonalAI = undefined;
+		const priorAccountCalls = accountCatalogRequests.length;
+
+		await api.openSettings();
+		assert.equal(catalogParses, 4);
+		assert.equal(chatgptStatusRequests, 5);
+		assert.equal(
+			accountCatalogRequests.length,
+			priorAccountCalls,
+			'Host AI default must not query personal or host ChatGPT account models'
+		);
+		assert.equal(api.kitchen.preferences.chatgptAccountId, 'acct-1');
+		assert.equal(api.kitchen.preferences.model, 'codex-acct-1');
+		assert.deepEqual(api.kitchen.preferences.reasoning, { effort: 'high' });
+
+		// Enabling personal AI override loads personal ChatGPT models while reusing cached /api/models and /api/connections/chatgpt.
+		api.kitchen.preferences.usePersonalAI = true;
+		await api.loadModelCatalog();
+		assert.equal(catalogParses, 4, 'personal override must reuse cached compact /api/models');
+		assert.equal(chatgptStatusRequests, 5, 'personal override must reuse loaded chatGPT status');
+		assert.equal(accountCatalogRequests.length, priorAccountCalls + 1);
+		assert.equal(accountCatalogRequests.at(-1), 'acct-1');
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-1']
+		);
 	} finally {
 		cleanup();
 	}
