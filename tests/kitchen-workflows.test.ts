@@ -2876,6 +2876,41 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 		);
 		assert.equal(api.kitchen.shopping.length, 0);
 		assert.equal(api.shoppingFilter, 'all');
+
+		// #160: weekly scope refresh preserves culinary demand units over larger pantry units and formats remainders in exportList
+		const pancakes = recipe({
+			id: 'pancakes',
+			title: 'Pancakes',
+			servings: 2,
+			ingredients: [{ name: 'milk', quantity: 1, unit: 'cup' }]
+		});
+		api.kitchen = refreshWeekShopping(
+			state({
+				recipes: [pancakes],
+				pantry: [
+					{ id: 'p-milk', name: 'milk', quantity: 0.026417, unit: 'gal', category: 'Dairy' }
+				],
+				meals: [
+					{
+						id: 'breakfast-1',
+						date: '2026-12-02',
+						slot: 'Breakfast',
+						recipeId: 'pancakes',
+						servings: 2
+					}
+				],
+				shopping: [shopping('bought-eggs', 'Eggs', 12, 'each', true)]
+			}),
+			'2026-11-30',
+			new Date('2026-11-30T12:00:00Z')
+		);
+		assert.equal(api.kitchen.shopping[0]?.unit, 'cup');
+		assert.equal(api.kitchen.shopping[0]?.checked, false);
+		assert.equal(api.kitchen.shopping[1]?.id, 'bought-eggs');
+		api.shoppingFilter = 'unpurchased';
+		copiedTexts.length = 0;
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 0.58 cup milk']);
 	} finally {
 		harness.dispose();
 	}
