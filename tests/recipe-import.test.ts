@@ -5,9 +5,11 @@ import { buildShoppingList } from '../src/lib/domain.ts';
 import { completeMeal } from '../src/lib/kitchen-workflows.ts';
 import {
 	buildStructuredRecipeDraft,
+	extractRecipeUrlFromText,
 	isStandaloneRecipeUrl,
 	parseRecipeIngredientLine,
-	parseRecipeServings
+	parseRecipeServings,
+	stripDuplicateRecipeTitles
 } from '../src/lib/recipe-scraper.ts';
 import {
 	AIRequestError,
@@ -87,12 +89,71 @@ function createRouteEvent(options: {
 	};
 }
 
-test('isStandaloneRecipeUrl recognizes standalone HTTP/HTTPS links and rejects freeform text', () => {
+test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly for share strings, wrappers, and multi-link inputs', () => {
 	assert.equal(isStandaloneRecipeUrl('https://www.seriouseats.com/lemon-pasta-recipe'), true);
 	assert.equal(isStandaloneRecipeUrl('  https://example.com/recipes/soup?print=1  '), true);
 	assert.equal(isStandaloneRecipeUrl('Make soup from https://example.com/recipes/soup'), false);
 	assert.equal(isStandaloneRecipeUrl('https://example.com/one\nhttps://example.com/two'), false);
 	assert.equal(isStandaloneRecipeUrl('2 cups flour\n1 tsp salt'), false);
+
+	assert.deepEqual(
+		extractRecipeUrlFromText(
+			'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'
+		),
+		{
+			url: 'https://recipes.example.com/smashed-potatoes',
+			urlCount: 1,
+			notes: 'Crispy Smashed Potatoes',
+			hasUnsupportedScheme: false
+		}
+	);
+	assert.deepEqual(
+		extractRecipeUrlFromText(
+			'Dinner tonight: [Lemon Pasta](https://recipes.example.com/lemon-pasta?utm=1). Halve the salt!'
+		),
+		{
+			url: 'https://recipes.example.com/lemon-pasta?utm=1',
+			urlCount: 1,
+			notes: 'Dinner tonight: Lemon Pasta\nHalve the salt!',
+			hasUnsupportedScheme: false
+		}
+	);
+	assert.deepEqual(extractRecipeUrlFromText('https://example.com/a and https://example.com/b'), {
+		url: null,
+		urlCount: 2,
+		notes: 'https://example.com/a and https://example.com/b',
+		hasUnsupportedScheme: false
+	});
+	assert.deepEqual(extractRecipeUrlFromText('ftp://invalid.example/recipe'), {
+		url: null,
+		urlCount: 0,
+		notes: 'ftp://invalid.example/recipe',
+		hasUnsupportedScheme: true
+	});
+
+	assert.deepEqual(
+		stripDuplicateRecipeTitles('Crispy Smashed Potatoes\nHalve the salt', [
+			'Crispy Smashed Potatoes | Serious Eats'
+		]),
+		['Halve the salt']
+	);
+	assert.deepEqual(
+		stripDuplicateRecipeTitles('Crispy Smashed Potatoes - Example Kitchen', [
+			'Crispy Smashed Potatoes'
+		]),
+		[]
+	);
+
+	const pathological = `${'word '.repeat(5_000)} ${'a'.repeat(50_000)} https://recipes.example.com/fast`;
+	const start = performance.now();
+	const extracted = extractRecipeUrlFromText(pathological);
+	const malformedSpam = `${'http://'.repeat(4_000)} https://recipes.example.com/fast`;
+	const malformedResult = extractRecipeUrlFromText(malformedSpam);
+	assert.ok(performance.now() - start < 200, 'expected linear-time URL token scan');
+	assert.equal(extracted.url, 'https://recipes.example.com/fast');
+	assert.equal(extracted.urlCount, 1);
+	assert.equal(malformedResult.urlCount, 2);
+	assert.equal(malformedResult.url, null);
 });
 
 test('parseRecipeIngredientLine produces positive quantities, canonical units, and shopping-compatible names', () => {
@@ -1178,4 +1239,280 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('importRecipeFromUrl and POST /api/recipe-import handle share strings, preserve notes on structured pages, and forward notes on unstructured AI fallback', async () => {
+	const structuredHtml = `<!doctype html>
+<html>
+  <head>
+    <title>Crispy Smashed Potatoes | Example Kitchen</title>
+    <script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Crispy Smashed Potatoes',
+			description: 'Golden oven-roasted smashed potatoes.',
+			image: 'https://images.example.com/potatoes.jpg',
+			recipeYield: '4 servings',
+			totalTime: 'PT45M',
+			nutrition: {
+				'@type': 'NutritionInformation',
+				calories: '280 kcal',
+				fatContent: '10 g',
+				saturatedFatContent: '1.5 g',
+				sodiumContent: '420 mg',
+				carbohydrateContent: '40 g',
+				fiberContent: '4 g',
+				sugarContent: '2 g',
+				proteinContent: '5 g'
+			},
+			recipeIngredient: ['1.5 lbs baby potatoes', '2 tbsp olive oil', '1 tsp sea salt'],
+			recipeInstructions: ['Boil potatoes.', 'Smash and roast until crisp.']
+		})}</script>
+  </head>
+  <body><h1>Crispy Smashed Potatoes</h1></body>
+</html>`;
+
+	let structuredFetches = 0;
+	const shareMember = await backend.registerUser(
+		'Share String Cook',
+		'share-string-cook@example.test',
+		'a strong share string cook password'
+	);
+
+	// 1. Share string with duplicate title + personal note imports deterministically without AI and records only remaining note.
+	const shareResponse = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.40',
+			user: shareMember.user,
+			body: {
+				url: 'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes',
+				notes: 'Crispy Smashed Potatoes | Example Kitchen\nHalve the salt and add rosemary.'
+			}
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				structuredFetches += 1;
+				assert.equal(url, 'https://recipes.example.com/smashed-potatoes');
+				return new Response(structuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(shareResponse.status, 200);
+	assert.equal(structuredFetches, 1);
+	const sharePayload = await shareResponse.json();
+	assert.equal(sharePayload.recipe.title, 'Crispy Smashed Potatoes');
+	assert.equal(sharePayload.recipe.provenance, 'web-import');
+	assert.equal(sharePayload.recipe.source, 'https://recipes.example.com/smashed-potatoes');
+	assert.ok(
+		sharePayload.assumptions.some((note: string) => /Halve the salt and add rosemary/i.test(note)),
+		`expected user note in assumptions, got: ${JSON.stringify(sharePayload.assumptions)}`
+	);
+	assert.equal(
+		sharePayload.assumptions.some((note: string) => /Example Kitchen/i.test(note)),
+		false
+	);
+	assert.equal(
+		sharePayload.assumptions.some((note: string) => /not fetched/i.test(note)),
+		false
+	);
+
+	// 2. Unstructured URL with accompanying notes forwards notes into buildCapturePrompt.
+	const unstructuredHtml = `<!doctype html>
+<html>
+  <head><title>Weeknight Garlic Noodles - Food Blog</title></head>
+  <body><article><h1>Weeknight Garlic Noodles</h1><p>Boil 8 oz noodles and toss with garlic butter.</p></article></body>
+</html>`;
+	let observedAiPrompt = '';
+	let unstructuredFetches = 0;
+	const unstructuredNotesResponse = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.41',
+			user: shareMember.user,
+			body: {
+				url: 'https://blog.example.com/garlic-noodles',
+				notes: 'Weeknight Garlic Noodles\nUse tamari instead of soy sauce and add chili crisp.',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-notes-fallback'
+			},
+			fetcher: async (_input, init) => {
+				const parsed = JSON.parse(String(init?.body));
+				observedAiPrompt = parsed.messages[1].content;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Weeknight Garlic Noodles',
+									description: 'Savory garlic noodles with chili crisp.',
+									image: '',
+									time: 20,
+									servings: 2,
+									difficulty: 'Easy',
+									cuisine: 'Asian',
+									tags: ['Noodles'],
+									ingredients: [
+										{ name: 'noodles', quantity: 8, unit: 'oz' },
+										{ name: 'tamari', quantity: 2, unit: 'tbsp' }
+									],
+									steps: ['Boil noodles.', 'Toss with garlic, tamari, and chili crisp.'],
+									nutrition: {
+										calories: 420,
+										fat: 14,
+										saturatedFat: 6,
+										sodium: 680,
+										carbs: 62,
+										fiber: 3,
+										sugar: 4,
+										protein: 11
+									},
+									assumptions: ['Substituted tamari per user notes.']
+								})
+							}
+						}
+					]
+				});
+			}
+		}) as never,
+		{
+			pageFetcher: async () => {
+				unstructuredFetches += 1;
+				return new Response(unstructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(unstructuredNotesResponse.status, 200);
+	assert.equal(unstructuredFetches, 1);
+	assert.match(observedAiPrompt, /User notes for the fetched recipe:/);
+	assert.match(observedAiPrompt, /Use tamari instead of soy sauce and add chili crisp\./);
+});
+
+test('importRecipeFromUrl and POST /api/recipe-import extract HTML5 microdata schema.org/Recipe scopes without AI and handle void elements safely', async () => {
+	const microdataBlogHtml = `<!doctype html>
+<html>
+  <head>
+    <link rel="canonical" href="https://blog.example.com/microdata-gnocchi">
+    <title>Brown Butter Sage Gnocchi</title>
+  </head>
+  <body>
+    <div itemscope itemtype="http://schema.org/Recipe">
+      <meta itemprop="recipeCuisine" content="Italian">
+      <meta itemprop="recipeCategory" content="Dinner, Pasta">
+      <meta itemprop="keywords" content="autumn, vegetarian">
+      <link itemprop="url" href="https://blog.example.com/microdata-gnocchi">
+      <header>
+        <h1 itemprop="name">Brown Butter &amp; Sage Gnocchi</h1>
+        <div itemprop="author" itemscope itemtype="https://schema.org/Person">
+          <meta itemprop="name" content="Nonna Rosa">
+          <img itemprop="image" src="https://cdn.example.com/author-avatar.jpg" alt="Author">
+        </div>
+      </header>
+      <picture>
+        <source srcset="https://cdn.example.com/gnocchi.webp" type="image/webp">
+        <img itemprop="image" src="https://cdn.example.com/gnocchi.jpg" alt="Gnocchi">
+      </picture>
+      <p itemprop="description">Crisp pan-seared potato gnocchi tossed in nutty brown butter.</p>
+      <input type="hidden" itemprop="recipeYield" value="4 servings">
+      <time itemprop="prepTime" datetime="PT10M">10m</time>
+      <time itemprop="cookTime" datetime="PT15M">15m</time>
+      <ul>
+        <li itemprop="ingredients">1 lb shelf-stable potato gnocchi</li>
+        <li itemprop="recipeIngredient">3 tbsp unsalted butter</li>
+        <li itemprop="recipeIngredient">12 fresh sage leaves</li>
+      </ul>
+      <section itemprop="recipeInstructions" itemscope itemtype="https://schema.org/HowToSection">
+        <h2 itemprop="name">Sear and Finish</h2>
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Step 1: Sear gnocchi in a skillet.<br>Transfer to a warm plate.</p>
+        </div>
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">2. Melt butter with sage until nutty and toss with gnocchi.</p>
+        </div>
+      </section>
+      <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+        <meta itemprop="servingSize" content="1 serving">
+        <meta itemprop="calories" content="390 calories">
+        <span itemprop="fatContent">12 g</span>
+        <span itemprop="saturatedFatContent">7 g</span>
+        <span itemprop="sodiumContent">430 mg</span>
+        <span itemprop="carbohydrateContent">61 g</span>
+        <span itemprop="fiberContent">4 g</span>
+        <span itemprop="sugarContent">2 g</span>
+        <span itemprop="proteinContent">8 g</span>
+      </div>
+    </div>
+  </body>
+</html>`;
+
+	const microdataUser = await backend.registerUser(
+		'Microdata Importer',
+		'microdata-importer@example.test',
+		'a strong microdata importer password'
+	);
+	const routeRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.45',
+			user: microdataUser.user,
+			body: { url: 'https://blog.example.com/microdata-gnocchi' },
+			fetcher: async () => {
+				throw new Error('AI must not be invoked when HTML5 microdata Recipe is present');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(microdataBlogHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(routeRes.status, 200);
+	const payload = await routeRes.json();
+	assert.equal(payload.recipe.title, 'Brown Butter & Sage Gnocchi');
+	assert.equal(
+		payload.recipe.description,
+		'Crisp pan-seared potato gnocchi tossed in nutty brown butter.'
+	);
+	assert.equal(payload.recipe.image, 'https://cdn.example.com/gnocchi.jpg');
+	assert.equal(payload.recipe.servings, 4);
+	assert.equal(payload.recipe.time, 25);
+	assert.equal(payload.recipe.cuisine, 'Italian');
+	assert.deepEqual(payload.recipe.tags, ['Dinner', 'Pasta', 'autumn', 'vegetarian']);
+	assert.equal(payload.recipe.provenance, 'web-import');
+	assert.equal(payload.recipe.source, 'https://blog.example.com/microdata-gnocchi');
+	assert.equal(payload.recipe.nutritionStale, undefined);
+	assert.deepEqual(payload.recipe.nutrition, {
+		calories: 390,
+		fat: 12,
+		saturatedFat: 7,
+		sodium: 430,
+		carbs: 61,
+		fiber: 4,
+		sugar: 2,
+		protein: 8
+	});
+	assert.deepEqual(payload.recipe.steps, [
+		'Sear gnocchi in a skillet. Transfer to a warm plate.',
+		'Melt butter with sage until nutty and toss with gnocchi.'
+	]);
+	assert.equal(payload.recipe.ingredients.length, 3);
+	assert.equal(payload.recipe.ingredients[0].name, 'shelf-stable potato gnocchi');
+
+	// Verify microdata per-100g nutrition is skipped just like JSON-LD.
+	const per100gMicrodataHtml = microdataBlogHtml.replace(
+		'content="1 serving"',
+		'content="100 grams"'
+	);
+	const per100gResult = await importRecipeFromUrl(
+		{ url: 'https://blog.example.com/microdata-gnocchi' },
+		async () =>
+			new Response(per100gMicrodataHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(per100gResult.recipe.nutrition.calories, 0);
+	assert.equal(per100gResult.recipe.nutritionStale, true);
+	assert.ok(per100gResult.assumptions.some((note) => /100 grams/i.test(note)));
 });

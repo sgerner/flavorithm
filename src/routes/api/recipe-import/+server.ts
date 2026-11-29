@@ -15,6 +15,7 @@ const MAX_IMPORT_REQUEST_BYTES = 64_000;
 
 const recipeImportRequestSchema = z.object({
 	url: z.string().trim().min(1).max(2_048),
+	notes: z.string().trim().max(20_000).optional(),
 	provider: z
 		.string()
 		.regex(/^[a-z0-9-]{1,100}$/)
@@ -79,6 +80,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 		const result = await importRecipeFromUrl(
 			{
 				url: payload.url,
+				...(payload.notes ? { notes: payload.notes } : {}),
 				authenticated: true,
 				resolveFallback: async (): Promise<RecipeUrlImportFallback | null> => {
 					const host = getHostAIFor(user.id);

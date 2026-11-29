@@ -4,7 +4,17 @@
 
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
-	import { ArrowDown, ArrowUp, Camera, Mic, Plus, X, Check, ChevronLeft } from '@lucide/svelte';
+	import {
+		ArrowDown,
+		ArrowUp,
+		Camera,
+		Mic,
+		Plus,
+		Settings,
+		X,
+		Check,
+		ChevronLeft
+	} from '@lucide/svelte';
 	import { prepareAIPhoto } from '#lib/cover-upload.ts';
 	import {
 		emptyRecipeDraftValidation,
@@ -31,6 +41,7 @@
 		NUTRITION_FIELDS,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
+	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
@@ -38,6 +49,7 @@
 		capture,
 		save,
 		dictate,
+		openSettings,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
@@ -47,11 +59,13 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		openSettings?: () => void;
 		voiceBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
 	let retryAvailable = $state(false);
+	let needsAISettings = $state(false);
 	let error = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
@@ -71,7 +85,10 @@
 			: emptyRecipeDraftValidation()
 	);
 	let showLinkFallbackHelp = $derived(
-		Boolean(error && (session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim())))
+		Boolean(error && (session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1))
+	);
+	let showSettingsRecovery = $derived(
+		Boolean(error && (needsAISettings || /connect a model in settings/i.test(error)))
 	);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
@@ -203,6 +220,7 @@
 			moreDetailsOpen = false;
 			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
 			error = '';
+			needsAISettings = false;
 			retryAvailable = false;
 		}
 		if (session.draft !== null && session.baseline === null) {
@@ -222,6 +240,7 @@
 		}
 		reading = true;
 		error = '';
+		needsAISettings = false;
 		const targetSession = session;
 		try {
 			const photo = await prepareAIPhoto(file, {
@@ -288,6 +307,7 @@
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
 		error = '';
+		needsAISettings = false;
 		if (validateRecipeLink(session.url)) {
 			captureSubmitted = true;
 			await tick();
@@ -324,6 +344,12 @@
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
+				needsAISettings =
+					!currentController.signal.aborted &&
+					e instanceof Error &&
+					(((e as { status?: unknown }).status === 422 &&
+						!/does not contain readable recipe content/i.test(e.message)) ||
+						/connect a model in settings/i.test(e.message));
 				error = currentController.signal.aborted
 					? 'Request cancelled. Your input is still here; try again when you’re ready.'
 					: e instanceof Error
@@ -348,6 +374,7 @@
 		controller?.abort();
 		controller = undefined;
 		busy = false;
+		needsAISettings = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
 	}
@@ -423,7 +450,11 @@
 			>
 				{#snippet children(field)}
 					<input
-						type="url"
+						type="text"
+						inputmode="url"
+						autocapitalize="off"
+						autocorrect="off"
+						spellcheck="false"
 						bind:value={session.url}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
@@ -481,6 +512,7 @@
 						onclick={() => {
 							clearImportSourceInPlace(session);
 							error = '';
+							needsAISettings = false;
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
@@ -509,6 +541,11 @@
 				</p>{/if}{/if}
 		<div class="capture-actions">
 			{#if busy}<button class="secondary" type="button" onclick={cancelPrepare}>Cancel</button>{/if}
+			{#if showSettingsRecovery}<button
+					class="secondary full"
+					type="button"
+					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
+				>{/if}
 			<button
 				class="primary full"
 				type="submit"
@@ -528,6 +565,7 @@
 				disabled={voiceBusy}
 				onclick={() => {
 					error = '';
+					needsAISettings = false;
 					captureSubmitted = false;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
@@ -787,6 +825,7 @@
 			onclick={() => {
 				session = emptyImportSession();
 				error = '';
+				needsAISettings = false;
 				captureSubmitted = false;
 				draftSubmitted = false;
 				moreDetailsOpen = false;
@@ -812,6 +851,7 @@
 					session.reviewingDraft = false;
 					draftSubmitted = false;
 					error = '';
+					needsAISettings = false;
 				}}><ChevronLeft size={18} />Back</button
 			><button class="primary" type="submit" disabled={voiceBusy}
 				><Check size={18} />Save recipe</button
