@@ -231,7 +231,7 @@
 		min-height: 42px;
 		font-size: 14px;
 	}
-	@media (max-width: 650px) {
+	@media (max-width: 650px), (pointer: coarse) {
 		.search-picker.compact .search-control input,
 		.search-picker.compact .search-control input:focus,
 		.search-picker.compact .search-control input:focus-visible {
