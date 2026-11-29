@@ -362,7 +362,8 @@
 	let mobileCalendar = $state(
 		typeof window !== 'undefined' &&
 			typeof window.matchMedia === 'function' &&
-			window.matchMedia('(max-width: 650px)').matches
+			window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				.matches
 	);
 	let modal = $state('');
 	const dialogNames: Record<string, string> = {
@@ -555,6 +556,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -565,6 +572,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -580,14 +588,31 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
@@ -1829,7 +1854,9 @@
 			else if (managedAuth) clearManagedIdentity();
 		};
 		const mobileMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const syncMobileViewport = () => {
 			mobileViewport = Boolean(mobileMedia?.matches);
 			if (!mobileMedia?.matches && mobileNav) mobileNav = false;
@@ -1837,7 +1864,9 @@
 		syncMobileViewport();
 		mobileMedia?.addEventListener('change', syncMobileViewport);
 		const calendarMedia =
-			typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 650px)') : null;
+			typeof window.matchMedia === 'function'
+				? window.matchMedia('(max-width: 650px), (max-height: 500px) and (orientation: landscape)')
+				: null;
 		const calendarMediaChanged = () => {
 			mobileCalendar = Boolean(calendarMedia?.matches);
 		};
@@ -3694,7 +3723,8 @@
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px)').matches ||
+			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
+				.matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -8026,6 +8056,46 @@
 			justify-content: flex-start;
 		}
 	}
+	@media (pointer: coarse) {
+		.pantry-search input {
+			font-size: 16px;
+		}
+		.use-first,
+		.restock-item {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 6px 4px;
+		}
+		.pantry-edit-button,
+		.pantry-done-button,
+		.pantry-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.pantry-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
+		}
+		.calendar-meal-actions .text-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
+		}
+		.calendar-meal-actions .remove-meal {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -8047,7 +8117,8 @@
 		overflow-wrap: anywhere;
 	}
 	.member-remove {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 		font-size: 13px;
 	}
@@ -8072,7 +8143,8 @@
 		font-size: 14px;
 	}
 	.invite-row button {
-		min-height: 40px;
+		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 6px;
 	}
 	.staged-scan {

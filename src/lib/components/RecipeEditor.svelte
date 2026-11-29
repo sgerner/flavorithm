@@ -644,4 +644,10 @@
 			padding: 28px 16px 20px;
 		}
 	}
+	@media (max-height: 500px) {
+		:global(.flavor-dialog.wide.recipe-editor-dialog),
+		.recipe-editor-dialog {
+			padding: 20px 16px 20px;
+		}
+	}
 </style>
