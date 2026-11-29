@@ -124,16 +124,12 @@ class CdpSession {
 }
 
 /**
- * Build a server preload script that mocks external upstream HTTPS endpoints offline
+ * Server preload script that mocks external upstream HTTPS endpoints offline
  * while leaving all local HTTP, SQLite, CSRF, ETag, and session routes untouched.
- *
- * @param {string} eventsPath
- * @returns {string}
  */
-function buildUpstreamMockSource(eventsPath) {
-	return `import { appendFileSync } from 'node:fs';
+const UPSTREAM_MOCK_SOURCE = `import { appendFileSync } from 'node:fs';
 
-const eventsPath = ${JSON.stringify(eventsPath)};
+const eventsPath = process.env.FLAVORITHM_UPSTREAM_EVENTS_PATH ?? '';
 const realFetch = globalThis.fetch.bind(globalThis);
 
 function recordEvent(event) {
@@ -270,7 +266,6 @@ globalThis.fetch = async (input, init = {}) => {
 	return realFetch(input, init);
 };
 `;
-}
 
 if (!existsSync(resolve('build/handler.js'))) {
 	throw new Error('Build output missing at build/handler.js. Run `npm run build` first.');
@@ -288,7 +283,7 @@ const profileDir = join(workDir, 'chrome-profile');
 const tinyPngPath = join(workDir, 'scan-sample.png');
 
 writeFileSync(eventsPath, '', 'utf8');
-writeFileSync(preloadPath, buildUpstreamMockSource(eventsPath), 'utf8');
+writeFileSync(preloadPath, UPSTREAM_MOCK_SOURCE, 'utf8');
 mkdirSync(profileDir, { recursive: true });
 // Valid 1x1 transparent PNG for photo scan input testing.
 writeFileSync(
@@ -353,6 +348,7 @@ const server = spawn(
 			PORT: String(port),
 			ORIGIN: baseUrl,
 			FLAVORITHM_DB_PATH: dbPath,
+			FLAVORITHM_UPSTREAM_EVENTS_PATH: eventsPath,
 			FLAVORITHM_AUTH_MODE: 'local',
 			FLAVORITHM_CHATGPT_AUTH_FLOW: 'local',
 			RESEND_API_KEY: 're_mock_browser_test',
@@ -494,16 +490,45 @@ try {
 	}
 
 	/**
-	 * @param {string} expression
+	 * Evaluate a function in the page context with structured JSON arguments via CDP
+	 * without interpolating dynamic values into JS source strings.
+	 *
+	 * @param {(...args: any[]) => unknown} pageFn
+	 * @param {...unknown} args
+	 * @returns {Promise<any>}
+	 */
+	async function callInPage(pageFn, ...args) {
+		const globalObj = await session.send('Runtime.evaluate', { expression: 'globalThis' });
+		const objectId = globalObj.result?.objectId;
+		if (!objectId) throw new Error('Could not resolve page globalThis objectId');
+		const outcome = await session.send('Runtime.callFunctionOn', {
+			objectId,
+			functionDeclaration: pageFn.toString(),
+			arguments: args.map((value) => ({ value })),
+			awaitPromise: true,
+			returnByValue: true
+		});
+		if (outcome.exceptionDetails) {
+			const desc =
+				outcome.exceptionDetails.exception?.description ||
+				outcome.exceptionDetails.text ||
+				'Runtime callFunctionOn error';
+			throw new Error(desc);
+		}
+		return outcome.result?.value;
+	}
+
+	/**
+	 * @param {string | (() => Promise<any>)} check
 	 * @param {string} label
 	 * @param {number} [timeoutMs]
 	 */
-	async function waitFor(expression, label, timeoutMs = 10_000) {
+	async function waitFor(check, label, timeoutMs = 10_000) {
 		const deadline = Date.now() + timeoutMs;
 		let lastError = '';
 		while (Date.now() < deadline) {
 			try {
-				const value = await evalInPage(expression);
+				const value = typeof check === 'function' ? await check() : await evalInPage(check);
 				if (value) return value;
 			} catch (err) {
 				lastError = err instanceof Error ? err.message : String(err);
@@ -562,12 +587,18 @@ try {
 	 */
 	async function clickSelector(selector) {
 		await waitFor(
-			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return Boolean(el && !el.disabled); })()`,
+			() =>
+				callInPage((sel) => {
+					const el = /** @type {HTMLButtonElement | null} */ (document.querySelector(sel));
+					return Boolean(el && !el.disabled);
+				}, selector),
 			`clickable ${selector}`
 		);
-		await evalInPage(
-			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.click(); return true; })()`
-		);
+		await callInPage((sel) => {
+			const el = /** @type {HTMLElement | null} */ (document.querySelector(sel));
+			el?.click();
+			return true;
+		}, selector);
 	}
 
 	/**
@@ -575,19 +606,22 @@ try {
 	 * @param {string} [rootSelector]
 	 */
 	async function clickButtonByText(text, rootSelector = 'document') {
-		const rootExpr =
-			rootSelector === 'document'
-				? 'document'
-				: `document.querySelector(${JSON.stringify(rootSelector)})`;
 		await waitFor(
-			`(() => {
-				const root = ${rootExpr};
-				if (!root) return false;
-				const btn = [...root.querySelectorAll('button')].find((b) => !b.disabled && b.textContent?.replace(/\\s+/g, ' ').trim().includes(${JSON.stringify(text)}));
-				if (!btn) return false;
-				btn.click();
-				return true;
-			})()`,
+			() =>
+				callInPage(
+					(buttonText, rootSel) => {
+						const root = rootSel === 'document' ? document : document.querySelector(rootSel);
+						if (!root) return false;
+						const btn = [...root.querySelectorAll('button')].find(
+							(b) => !b.disabled && b.textContent?.replace(/\s+/g, ' ').trim().includes(buttonText)
+						);
+						if (!btn) return false;
+						btn.click();
+						return true;
+					},
+					text,
+					rootSelector
+				),
 			`button "${text}" in ${rootSelector}`
 		);
 	}
@@ -598,18 +632,26 @@ try {
 	 */
 	async function setInputValue(selector, value) {
 		await waitFor(
-			`Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+			() => callInPage((sel) => Boolean(document.querySelector(sel)), selector),
 			`input ${selector}`
 		);
-		await evalInPage(`(() => {
-			const el = document.querySelector(${JSON.stringify(selector)});
-			const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-			const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-			desc?.set?.call(el, ${JSON.stringify(value)});
-			el.dispatchEvent(new Event('input', { bubbles: true }));
-			el.dispatchEvent(new Event('change', { bubbles: true }));
-			return true;
-		})()`);
+		await callInPage(
+			(sel, nextVal) => {
+				const el = document.querySelector(sel);
+				if (!el) return false;
+				const proto =
+					el instanceof HTMLTextAreaElement
+						? HTMLTextAreaElement.prototype
+						: HTMLInputElement.prototype;
+				const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+				desc?.set?.call(el, nextVal);
+				el.dispatchEvent(new Event('input', { bubbles: true }));
+				el.dispatchEvent(new Event('change', { bubbles: true }));
+				return true;
+			},
+			selector,
+			value
+		);
 	}
 
 	/**
@@ -644,12 +686,13 @@ try {
 			return true;
 		})()`);
 		await waitFor(
-			`(() => {
-				const card = [...document.querySelectorAll('article.recipe-card')].find((el) =>
-					el.textContent?.includes('Lemon-herb chicken')
-				);
-				return card?.querySelector('button.save-recipe')?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)};
-			})()`,
+			() =>
+				callInPage((label) => {
+					const card = [...document.querySelectorAll('article.recipe-card')].find((el) =>
+						el.textContent?.includes('Lemon-herb chicken')
+					);
+					return card?.querySelector('button.save-recipe')?.getAttribute('aria-label') === label;
+				}, expectedLabel),
 			`Lemon-herb chicken bookmark -> ${expectedLabel}`
 		);
 	}
@@ -1033,8 +1076,9 @@ try {
 		`document.querySelector('aside.sidebar button.profile-button')?.textContent?.includes('Ben Baker')`,
 		'Ben hydrated in shared household after reload'
 	);
-	await evalInPage(
-		`localStorage.setItem(${JSON.stringify(`flavorithm-voice:${benUserId}`)}, '{"provider":"groq"}')`
+	await callInPage(
+		(storageKey) => localStorage.setItem(storageKey, '{"provider":"groq"}'),
+		`flavorithm-voice:${benUserId}`
 	);
 
 	// Open My pantry and leave an inline edit uncommitted (eggs quantity 12 -> 24), then immediately delete account!
@@ -1061,7 +1105,10 @@ try {
 	);
 
 	assert.equal(
-		await evalInPage(`localStorage.getItem(${JSON.stringify(`flavorithm-voice:${benUserId}`)})`),
+		await callInPage(
+			(storageKey) => localStorage.getItem(storageKey),
+			`flavorithm-voice:${benUserId}`
+		),
 		null
 	);
 
