@@ -3063,6 +3063,13 @@ test('unhydrated sessions preserve #129 quarantined journal alerts across failLo
 	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Could not load your kitchen\./);
 	assert.ok(unhydratedTab.controller.exportBackup());
 
+	// Repeated prepare/failLoad cycles (such as reconnectKitchen -> refreshAuth) keep quarantined alerts active.
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	unhydratedTab.controller.failLoad('Gateway Timeout');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Gateway Timeout/);
+
 	await unhydratedTab.controller.sync();
 	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
 	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /503 Service Unavailable/);
@@ -3075,10 +3082,12 @@ test('unhydrated sessions preserve #129 quarantined journal alerts across failLo
 	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
 	assert.ok(unhydratedTab.controller.exportBackup());
 
-	// Verify #121 offline base is preserved when pending records exist without a stored confirmed baseline.
+	// Verify #121 offline base and provisionalBase are preserved across repeated prepare() and reloads.
 	const signupStorage = memoryStorage();
 	const signupTab = harness({ user, storage: signupStorage });
 	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	assert.equal(signupTab.controller.prepare(user), true);
+	assert.equal(signupTab.controller.canEdit(), true);
 	const guestEdit = createNewUserState();
 	guestEdit.pantry.push({
 		id: 'guest-olive-oil',

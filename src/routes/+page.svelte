@@ -2035,8 +2035,11 @@
 				retrySync: () => retrySync()
 			});
 		} catch (e) {
-			kitchenSync?.failLoad((e as Error).message);
-			syncErrors = (e as Error).message;
+			if (user && kitchenSync) {
+				kitchenSync.failLoad((e as Error).message);
+			} else {
+				syncErrors = (e as Error).message;
+			}
 			if (managedAuth) {
 				clearManagedIdentity();
 				renewManagedSession(e);
@@ -5763,7 +5766,7 @@
 									pressed={pantryFilter === option.id}
 									onclick={() => (pantryFilter = option.id)}
 									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-										class="expiry-count"
+										class="filter-count"
 										>{option.count}<span class="visually-hidden"
 											>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 										></span
@@ -6225,7 +6228,7 @@
 											}
 										}
 										shoppingFilter = option.id;
-									}}>{option.label}<span>{option.count}</span></button
+									}}>{option.label}<span class="filter-count">{option.count}</span></button
 								>{/each}
 						</div>
 						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
@@ -7727,35 +7730,11 @@
 		min-width: 44px;
 		min-height: 44px;
 	}
-	.pantry-categories .category-count,
-	.expiry-filters .expiry-count {
+	.pantry-categories .category-count {
 		min-width: 22px;
 		padding: 2px 5px;
 		background: color-mix(in srgb, currentColor 12%, transparent);
 		text-align: center;
-	}
-	.expiry-filters {
-		display: flex;
-		gap: 8px;
-		flex-wrap: wrap;
-		margin: 0;
-	}
-	.expiry-filters :global(button) {
-		min-height: 44px;
-		display: inline-flex;
-		align-items: center;
-		gap: 9px;
-		padding: 8px 12px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 14px;
-	}
-	.expiry-filters :global(button.active) {
-		padding: 7px 11px;
-		background: var(--chip-active-bg);
-		color: var(--ink);
-		border: 2px solid var(--chip-active-border);
-		font-weight: 700;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -8157,20 +8136,6 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
-		.expiry-filters {
-			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
-			width: 100%;
-		}
-		.expiry-filters :global(button) {
-			justify-content: center;
-			gap: 5px;
-			padding-inline: 6px;
-			font-size: 12px;
-		}
-		.expiry-filters :global(button.active) {
-			padding-inline: 5px;
-		}
 		.ingredient-meta {
 			flex-direction: row;
 			flex-wrap: wrap;
@@ -8363,13 +8328,5 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
-	}
-	@media (forced-colors: active) {
-		.expiry-filters :global(button.active) {
-			background: Highlight;
-			color: HighlightText;
-			border: 1px solid Highlight;
-			forced-color-adjust: none;
-		}
 	}
 </style>

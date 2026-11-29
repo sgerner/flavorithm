@@ -783,6 +783,7 @@ export function createKitchenSync(options: {
 	}
 
 	function prepare(user: User, prepareOptions?: { newAccountBaseline?: AppState }): boolean {
+		const previous = active;
 		const context = activate(user);
 		if (!context) return false;
 		context.loading = true;
@@ -794,10 +795,26 @@ export function createKitchenSync(options: {
 				isKitchenState(candidate) || !isKitchenStateShape(candidate)
 					? candidate
 					: sanitizeKitchenState(candidate);
+		} else if (
+			previous &&
+			previous.key === context.key &&
+			!previous.initializedOnline &&
+			previous.provisionalBase
+		) {
+			context.provisionalBase = clone(previous.provisionalBase);
 		}
+		const carriedQuarantine =
+			previous &&
+			previous.key === context.key &&
+			(!previous.initializedOnline || !!previous.pending) &&
+			previous.storageAlert.includes('quarantined')
+				? previous.storageAlert
+				: '';
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
 		syncInitialOwnDurable(context, loaded);
+		const quarantineAlert = loaded.error || carriedQuarantine;
+		if (quarantineAlert) context.storageAlert = quarantineAlert;
 		const firstPending = firstActivePending(loaded.records) ?? loaded.records[0]?.pending;
 		const seed = loaded.records.length
 			? baseline?.state || firstPending?.base || context.provisionalBase || createNewUserState()
@@ -810,8 +827,7 @@ export function createKitchenSync(options: {
 			context.reviewedEtag = null;
 			context.reviewedState = null;
 			context.viewState = clone(seed);
-			if (loaded.error) context.storageAlert = loaded.error;
-			context.error = loaded.error;
+			context.error = quarantineAlert;
 			context.blockedByStorage = loaded.blocked;
 			setContextState(context, seed);
 		}
@@ -890,12 +906,20 @@ export function createKitchenSync(options: {
 	}
 
 	function restore(user: User): boolean {
+		const previous = active;
 		const context = activate(user);
 		if (!context) return false;
+		const carriedQuarantine =
+			previous &&
+			previous.key === context.key &&
+			(!previous.initializedOnline || !!previous.pending) &&
+			previous.storageAlert.includes('quarantined')
+				? previous.storageAlert
+				: '';
 		const baseline = refreshBaseline(context);
 		const loaded = loadJournal(context);
 		syncInitialOwnDurable(context, loaded);
-		context.storageAlert = loaded.error;
+		context.storageAlert = loaded.error || carriedQuarantine;
 		if (loaded.records.length) {
 			const first = firstActivePending(loaded.records) ?? loaded.records[0].pending;
 			const seed = baseline?.state || first.base || createNewUserState();
@@ -920,7 +944,7 @@ export function createKitchenSync(options: {
 		context.reviewedEtag = null;
 		context.reviewedState = null;
 		context.viewState = clone(unhydrated);
-		context.error = loaded.error;
+		context.error = loaded.error || context.storageAlert;
 		context.blockedByStorage = loaded.blocked;
 		setContextState(context, unhydrated);
 		emitStatus(context);
@@ -1616,7 +1640,7 @@ export function createKitchenSync(options: {
 			context.reviewedState = null;
 			if (
 				!context.confirmed &&
-				!loaded.error &&
+				(!loaded.error || loaded.error.includes('quarantined')) &&
 				(!context.storageAlert || context.storageAlert.includes('quarantined'))
 			) {
 				context.syncing = true;
