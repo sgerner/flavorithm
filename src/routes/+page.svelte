@@ -111,21 +111,25 @@
 		addPantryItems,
 		backfillSampleData,
 		completeMeal,
+		countRemainingShoppingItems,
 		deleteMeal,
 		deleteRecipe,
 		deleteShoppingItem,
 		expiryStatus,
 		filterPantryItems,
+		filterShoppingItems,
+		formatShoppingExportText,
+		gatePantryIntake,
 		hasSampleData,
 		listPantryCategories,
 		movePurchasesToPantry,
-		normalizeIngredientName,
 		normalizePantryDraft,
 		promoteSampleIngredient,
 		normalizeShoppingItem,
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
 		refreshWeekShopping,
+		resolveShoppingFilter,
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
@@ -136,6 +140,7 @@
 		upsertMeal,
 		weekStartForDate,
 		type PantryDraft,
+		type ShoppingFilter,
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
@@ -776,7 +781,11 @@
 	let pantryQuery = $state('');
 	let pantryCategory = $state('all');
 	let pantryDraft = $state<PantryDraft | null>(null);
-	let shoppingFilter = $state<'all' | 'unpurchased'>('all');
+	let shoppingFilter = $state<ShoppingFilter>('all');
+	$effect(() => {
+		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+		if (shoppingFilter !== next) shoppingFilter = next;
+	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
 	let editingShoppingDraft = $state<(ShoppingItemDraft & { id: string }) | null>(null);
@@ -1206,12 +1215,9 @@
 				.filter(Boolean)
 		)
 	);
-	let checkedCount = $derived(kitchen.shopping.filter((item) => item.checked).length);
-	let visibleShopping = $derived(
-		shoppingFilter === 'unpurchased'
-			? kitchen.shopping.filter((item) => !item.checked)
-			: kitchen.shopping
-	);
+	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
+	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
+	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
 	let week = $derived.by(() => {
 		const d = new Date();
 		d.setHours(12, 0, 0, 0);
@@ -1401,6 +1407,7 @@
 	function pruneEditingShoppingState() {
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
+		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
 		if (editingShoppingId && editingShoppingId !== item.id) {
@@ -1440,13 +1447,11 @@
 		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		notify(`${item.name} removed.`, () => {
 			if (editingShoppingId === removed.id) clearEditingShoppingState();
 			kitchen.shopping = restoreShoppingItem(kitchen, removed);
-			if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-				clearEditingShoppingState();
+			pruneEditingShoppingState();
 		});
 	}
 	function consumeLeftoverServing(meal: Meal) {
@@ -1638,6 +1643,7 @@
 				pendingSyncEchoJson = serialized;
 				unmodifiedSyncEchoJson = serialized;
 				kitchen = sanitized;
+				shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 			},
 			onStatus: (status) => {
 				syncReady = status.ready;
@@ -1923,6 +1929,7 @@
 			kitchenSync.initialize(snapshotUser, sanitized, stateEtag || '');
 			saveLastAccount(snapshotUser);
 		} else kitchen = sanitized;
+		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 	}
 	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
 		if (!online || !user || !kitchenSync) return;
@@ -2007,11 +2014,13 @@
 			onCleaned: () => {
 				pantryDraft = null;
 				resetPantryFilters();
+				shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 			},
 			onUndoRestore: (restored) => {
 				pantryDraft = null;
 				clearEditingShoppingState();
 				kitchen = restored;
+				shoppingFilter = resolveShoppingFilter(restored.shopping, shoppingFilter);
 			},
 			getShowStarter: () => showStarter,
 			setShowStarter: (show) => {
@@ -2048,40 +2057,10 @@
 		const parsed = parseIngredientLines(boundedInput);
 		const rejectedInput = Math.max(0, segments.length - parsed.length);
 		commitInlineEdits();
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
-		const existingKeys = new Set(
-			kitchen.pantry
-				.filter((item) => !item.sample && !item.expires?.trim())
-				.map(
-					(item) => `${normalizeIngredientName(item.name)}\u0000${unitInfo(item.unit).dimension}`
-				)
-		);
-		let lotCount = kitchen.pantry.length;
-		let skippedCapacity = 0;
-		const additions: AppState['shopping'] = [];
-		for (const item of parsed) {
-			const name = item.name.trim().slice(0, 200);
-			const unit = item.unit.trim().slice(0, 40) || 'each';
-			const key = `${normalizeIngredientName(name)}\u0000${unitInfo(unit).dimension}`;
-			if (!existingKeys.has(key)) {
-				if (lotCount >= 1_000) {
-					skippedCapacity += 1;
-					continue;
-				}
-				existingKeys.add(key);
-				lotCount += 1;
-			}
-			additions.push({
-				id: crypto.randomUUID(),
-				name,
-				quantity: Math.min(1_000_000, item.quantity),
-				unit,
-				category: item.category.slice(0, 100),
-				checked: true
-			});
-		}
-		if (!additions.length) {
+		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, parsed, {
+			fallbackUnit: 'each'
+		});
+		if (!accepted.length) {
 			notify(
 				skippedCapacity > 0 && rejectedInput === 0
 					? 'Your pantry can hold up to 1,000 ingredients.'
@@ -2089,11 +2068,20 @@
 			);
 			return;
 		}
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		const additions: AppState['shopping'] = accepted.map((item) => ({
+			id: crypto.randomUUID(),
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category.slice(0, 100),
+			checked: true
+		}));
 		const updated = addPantryItems(kitchen, additions);
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		pantryInput = '';
@@ -2115,11 +2103,7 @@
 				) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
-					if (
-						editingShoppingId &&
-						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
-					)
-						clearEditingShoppingState();
+					pruneEditingShoppingState();
 				} else notify('Your pantry changed again. Review the current quantities before editing.');
 			}
 		);
@@ -3884,35 +3868,10 @@
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
 		}
-		const existingKeys = new Set(
-			kitchen.pantry
-				.filter((item) => !item.sample && !item.expires?.trim())
-				.map(
-					(item) => `${normalizeIngredientName(item.name)}\u0000${unitInfo(item.unit).dimension}`
-				)
-		);
-		let lotCount = kitchen.pantry.length;
-		const accepted: AppState['shopping'] = [];
-		for (const item of checked) {
-			const name = item.name.trim().slice(0, 200);
-			const unit = item.unit.trim().slice(0, 40);
-			if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity <= 0) continue;
-			const key = `${normalizeIngredientName(name)}\u0000${unitInfo(unit).dimension}`;
-			if (!existingKeys.has(key)) {
-				if (lotCount >= 1_000) continue;
-				existingKeys.add(key);
-				lotCount += 1;
-			}
-			accepted.push({
-				...item,
-				name,
-				unit,
-				quantity: Math.min(1_000_000, item.quantity)
-			});
-		}
+		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, checked);
 		if (!accepted.length) {
 			notify(
-				kitchen.pantry.length >= 1_000
+				skippedCapacity > 0
 					? 'Your pantry can hold up to 1,000 ingredients.'
 					: 'Enter a quantity above zero before moving purchased items.'
 			);
@@ -3923,8 +3882,7 @@
 		const updated = movePurchasesToPantry(kitchen);
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		notify(
@@ -3936,11 +3894,7 @@
 				) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
-					if (
-						editingShoppingId &&
-						!kitchen.shopping.some((entry) => entry.id === editingShoppingId)
-					)
-						clearEditingShoppingState();
+					pruneEditingShoppingState();
 				} else {
 					notify('Your kitchen changed again. Review the current values before editing.');
 				}
@@ -3956,8 +3910,7 @@
 		const additions = buildShoppingList(items, kitchen.pantry, meals);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
+		pruneEditingShoppingState();
 		selected = null;
 		page = 'shopping';
 		notify(
@@ -4117,8 +4070,7 @@
 			) {
 				kitchen.pantry = previousPantry;
 				kitchen.shopping = previousShopping;
-				if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-					clearEditingShoppingState();
+				pruneEditingShoppingState();
 			} else {
 				notify('Your kitchen changed again. Review the current items before editing.');
 			}
@@ -4988,12 +4940,9 @@
 	}
 
 	async function exportList() {
-		if (!kitchen.shopping.length) return;
-		const text = kitchen.shopping
-			.map(
-				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
-			)
-			.join('\n');
+		commitInlineEdits();
+		if (!visibleShopping.length) return;
+		const text = formatShoppingExportText(visibleShopping);
 		const shareData = { title: 'Shopping list', text };
 		if (
 			typeof navigator.share === 'function' &&
@@ -5198,8 +5147,8 @@
 					aria-current={page === item.id ? 'page' : undefined}
 					onclick={() => navigate(item.id)}
 					><item.icon size={19} strokeWidth={1.65} /><span>{item.name}</span
-					>{#if item.id === 'shopping' && kitchen.shopping.filter((i) => !i.checked).length}<small
-							>{kitchen.shopping.filter((i) => !i.checked).length}</small
+					>{#if item.id === 'shopping' && remainingShoppingCount}<small
+							>{remainingShoppingCount}</small
 						>{/if}</button
 				>{/each}
 		</nav>
@@ -6053,47 +6002,49 @@
 							visible until that source is refreshed.
 						</p>
 					</div>
-					<button class="secondary" disabled={!kitchen.shopping.length} onclick={exportList}
+					<button class="secondary" disabled={!visibleShopping.length} onclick={exportList}
 						><Share2 size={17} /> Share list</button
 					>
 				</section>
 				<div class="shopping-layout">
 					<div>
-						<div class="section-line">
-							<h2>Items to buy</h2>
-							<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
-						</div>
-						<div
-							class="shopping-progress"
-							role="progressbar"
-							aria-label="Shopping progress"
-							aria-valuemin={0}
-							aria-valuemax={kitchen.shopping.length}
-							aria-valuenow={checkedCount}
-						>
-							<span
-								style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
-							></span>
-						</div>
-						<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-							{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
-									type="button"
-									class:active={shoppingFilter === option.id}
-									aria-pressed={shoppingFilter === option.id}
-									onclick={() => {
-										if (option.id === 'unpurchased' && editingShoppingId) {
-											const active = kitchen.shopping.find(
-												(entry) => entry.id === editingShoppingId
-											);
-											if (active?.checked) {
-												applyShoppingEdit(active);
-												clearEditingShoppingState();
+						{#if kitchen.shopping.length}
+							<div class="section-line">
+								<h2>Items to buy</h2>
+								<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
+							</div>
+							<div
+								class="shopping-progress"
+								role="progressbar"
+								aria-label="Shopping progress"
+								aria-valuemin={0}
+								aria-valuemax={kitchen.shopping.length}
+								aria-valuenow={checkedCount}
+							>
+								<span
+									style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
+								></span>
+							</div>
+							<div class="shopping-filters" role="group" aria-label="Filter shopping list">
+								{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: remainingShoppingCount }] as option}<button
+										type="button"
+										class:active={shoppingFilter === option.id}
+										aria-pressed={shoppingFilter === option.id}
+										onclick={() => {
+											if (option.id === 'unpurchased' && editingShoppingId) {
+												const active = kitchen.shopping.find(
+													(entry) => entry.id === editingShoppingId
+												);
+												if (active?.checked) {
+													applyShoppingEdit(active);
+													clearEditingShoppingState();
+												}
 											}
-										}
-										shoppingFilter = option.id;
-									}}>{option.label}<span class="filter-count">{option.count}</span></button
-								>{/each}
-						</div>
+											shoppingFilter = option.id;
+										}}>{option.label}<span class="filter-count">{option.count}</span></button
+									>{/each}
+							</div>
+						{/if}
 						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
 						<form
 							class="inline-add"
@@ -6216,7 +6167,7 @@
 								>
 							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 								<ShoppingBasket size={40} />
-								<h3>Your shopping list is empty</h3>
+								<h2>Your shopping list is empty</h2>
 								<p>Add a recipe or shop your meal plan to make a list.</p>
 								<button class="secondary" onclick={() => navigate('discover')}
 									>Browse recipes <ArrowRight size={16} /></button
@@ -6230,7 +6181,7 @@
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
 								>
 							</div>{/if}
-						{#if !kitchen.shopping.length || visibleShopping.length}<button
+						{#if visibleShopping.length}<button
 								class="text-button shopping-transfer"
 								onclick={movePurchasedToPantry}
 								>Put purchased items in my pantry <ArrowRight size={16} /></button
