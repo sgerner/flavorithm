@@ -1485,6 +1485,148 @@ test('covers nut/peanut expansions, span-scoped exemptions, seafood/fish species
 	);
 });
 
+test('scopes negative labels to the exact product or tag phrase without hiding positive allergens elsewhere in the field', () => {
+	// 1. Tag `free-range chicken` contains `free` and `chicken` — must still alert for poultry/chicken allergies and vegetarian/vegan diets.
+	const freeRangeChickenTagged = recipe({
+		id: 'free-range-chicken-tag',
+		tags: ['free-range chicken'],
+		ingredients: [{ name: 'jasmine rice', quantity: 1, unit: 'cup' }]
+	});
+	const poultryTagReport = evaluateRecipeConflicts(freeRangeChickenTagged, {
+		diet: 'none',
+		allergies: 'poultry'
+	});
+	assert.equal(poultryTagReport.hasConflict, true);
+	assert.deepEqual(poultryTagReport.allergenMatches, ['poultry']);
+	assert.equal(poultryTagReport.badge, 'Allergen alert');
+
+	const chickenTagReport = evaluateRecipeConflicts(freeRangeChickenTagged, {
+		diet: 'none',
+		allergies: 'chicken'
+	});
+	assert.equal(chickenTagReport.hasConflict, true);
+	assert.deepEqual(chickenTagReport.allergenMatches, ['chicken']);
+	assert.equal(
+		evaluateRecipeConflicts(freeRangeChickenTagged, { diet: 'vegetarian', allergies: '' })
+			.hasConflict,
+		true
+	);
+
+	// Unrelated `*-free`, `no-*`, and `without-*` tags must never short-circuit positive allergen matches.
+	for (const [tag, allergy] of [
+		['cage-free eggs', 'eggs'],
+		['fat-free milk', 'dairy'],
+		['lactose-free milk', 'dairy'],
+		['sugar-free peanut butter', 'peanuts'],
+		['gluten-free chicken', 'poultry'],
+		['no-bake peanut butter', 'peanuts'],
+		['no-knead wheat bread', 'wheat'],
+		['without-sugar almond cake', 'tree nuts'],
+		['chicken-free-with-turkey', 'poultry'],
+		['fish-free-shrimp', 'seafood'],
+		['peanut-free-almond-cake', 'nuts']
+	] as const) {
+		const taggedDish = recipe({
+			id: `tag-${tag}`,
+			tags: [tag],
+			ingredients: [{ name: 'water', quantity: 1, unit: 'cup' }]
+		});
+		const report = evaluateRecipeConflicts(taggedDish, { diet: 'none', allergies: allergy });
+		assert.equal(
+			report.hasConflict,
+			true,
+			`expected tag "${tag}" to raise conflict for "${allergy}"`
+		);
+	}
+
+	// Exact negated tags remain safe when no positive allergen appears elsewhere.
+	for (const [tag, allergy] of [
+		['chicken-free', 'poultry'],
+		['poultry-free', 'poultry'],
+		['no-peanuts', 'peanuts'],
+		['without-peanuts', 'peanuts'],
+		['free-from-peanuts', 'peanuts'],
+		['peanut-and-nut-free', 'nuts'],
+		['gluten-and-dairy-free', 'dairy']
+	] as const) {
+		const safeTagged = recipe({
+			id: `safe-tag-${tag}`,
+			tags: [tag],
+			ingredients: [{ name: 'water', quantity: 1, unit: 'cup' }]
+		});
+		assert.equal(
+			evaluateRecipeConflicts(safeTagged, { diet: 'none', allergies: allergy }).hasConflict,
+			false,
+			`expected exact negated tag "${tag}" to stay safe for "${allergy}"`
+		);
+	}
+
+	// 2. Ingredient `vegan fish sauce with shrimp` scopes `vegan` to `fish sauce` and still flags `shrimp` for seafood/shellfish/shrimp/vegetarian/vegan.
+	const veganFishSauceWithShrimp = recipe({
+		id: 'vegan-fish-sauce-shrimp',
+		ingredients: [{ name: 'vegan fish sauce with shrimp', quantity: 2, unit: 'tbsp' }]
+	});
+	for (const allergy of ['seafood', 'shellfish', 'shrimp'] as const) {
+		const report = evaluateRecipeConflicts(veganFishSauceWithShrimp, {
+			diet: 'none',
+			allergies: allergy
+		});
+		assert.equal(report.hasConflict, true, `expected "${allergy}" conflict`);
+		assert.deepEqual(report.allergenMatches, [allergy]);
+		assert.deepEqual(report.matchingIngredientIndices, [0]);
+		assert.equal(report.badge, 'Allergen alert');
+	}
+	for (const diet of ['vegetarian', 'vegan'] as const) {
+		const report = evaluateRecipeConflicts(veganFishSauceWithShrimp, { diet, allergies: '' });
+		assert.equal(report.hasConflict, true, `expected "${diet}" diet conflict`);
+		assert.deepEqual(report.dietCategories, ['seafood']);
+		assert.deepEqual(report.matchingIngredientIndices, [0]);
+	}
+	// Because the fish sauce itself is vegan and shrimp is shellfish (not finfish), a finfish-only allergy stays safe, while standalone `vegan fish sauce` is safe for seafood too.
+	assert.equal(
+		evaluateRecipeConflicts(veganFishSauceWithShrimp, { diet: 'none', allergies: 'fish' })
+			.hasConflict,
+		false
+	);
+	const standaloneVeganFishSauce = recipe({
+		id: 'vegan-fish-sauce-only',
+		ingredients: [{ name: 'vegan fish sauce', quantity: 1, unit: 'tbsp' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(standaloneVeganFishSauce, { diet: 'vegan', allergies: 'seafood' })
+			.hasConflict,
+		false
+	);
+
+	// Additional compound-ingredient exemptions must scope to the modified product phrase only.
+	for (const [ingredientName, prefs, expectConflict] of [
+		['vegan fish sauce shrimp', { diet: 'none', allergies: 'shellfish' }, true],
+		['shrimp in vegan fish sauce', { diet: 'none', allergies: 'seafood' }, true],
+		['vegan butter poached lobster', { diet: 'none', allergies: 'dairy' }, false],
+		['vegan butter poached lobster', { diet: 'none', allergies: 'shellfish' }, true],
+		['gluten-free soy sauce glazed udon', { diet: 'none', allergies: 'gluten' }, true],
+		['gluten-free tamari with rolled oats', { diet: 'gluten-free', allergies: '' }, true],
+		['rolled oats (certified gluten-free)', { diet: 'gluten-free', allergies: 'celiac' }, false],
+		['rolled oats, gluten-free', { diet: 'gluten-free', allergies: 'celiac' }, false],
+		['wheat flour and rolled oats (gluten-free)', { diet: 'none', allergies: 'gluten' }, true],
+		['butter (vegan optional)', { diet: 'vegan', allergies: 'dairy' }, true],
+		['peanut-free granola with roasted peanuts', { diet: 'none', allergies: 'peanuts' }, true],
+		['peanut-free almond granola', { diet: 'none', allergies: 'nuts' }, true],
+		['non-vegan cheddar cheese', { diet: 'vegan', allergies: 'dairy' }, true],
+		['not gluten-free bread', { diet: 'gluten-free', allergies: 'gluten' }, true]
+	] as const) {
+		const dish = recipe({
+			id: `scoped-${ingredientName}`,
+			ingredients: [{ name: ingredientName, quantity: 1, unit: 'serving' }]
+		});
+		assert.equal(
+			evaluateRecipeConflicts(dish, prefs).hasConflict,
+			expectConflict,
+			`unexpected conflict result for "${ingredientName}" with ${JSON.stringify(prefs)}`
+		);
+	}
+});
+
 test('evaluates deterministic meat, poultry, seafood, dairy, egg, honey, gluten, and carb rules', () => {
 	const steakBowl = recipe({
 		id: 'steak',
