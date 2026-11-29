@@ -23,11 +23,11 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 5. `npm run test:smoke` — start `server.mjs` against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test production HTTP routes (requires `npm run build` first when starting locally because `server.mjs` imports `./build/handler.js`).
 6. `npm run test:sso` — start `server.mjs` (or target a running container via `FLAVORITHM_SMOKE_URL`) and smoke-test SSO and trusted-proxy authentication (requires `npm run build` first when starting locally).
 7. `docker build --tag flavorithm:ci .` — verify the production container image build (requires a running Docker daemon); CI also runs `npm run readiness` and runs `npm run test:smoke` and `npm run test:sso` against hardened `flavorithm:ci` containers via `FLAVORITHM_SMOKE_URL`.
-8. `npm audit --omit=dev --audit-level=high` — audit production dependencies for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; both the CI and Security workflows run `npm ci --ignore-scripts`).
+8. `npm audit --audit-level=high` — audit the full lockfile (including bundled dependencies) for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; both the CI and Security workflows run `npm ci --ignore-scripts`).
 
 ### Notes and edge cases
 
 - Rebase after `main` advances: because open pull requests are not queued via `merge_group`, each `main` merge requires rebasing or updating remaining pull-request branches and re-running checks against the updated base.
 - Rebuild after edits: editing source files after `npm run build` leaves stale output in `build/`, so re-run `npm run build` before re-running `npm run test:smoke` or `npm run test:sso`.
 - Docker availability: environments without a running Docker daemon cannot run `docker build --tag flavorithm:ci .`.
-- Network and GitHub credentials: offline or credential-less sandboxes cannot run `git fetch origin main`, reach the npm registry during `npm audit --omit=dev --audit-level=high`, or query live GitHub refs via `scripts/verify-pr-freshness.mjs` without `GITHUB_TOKEN` (`tests/pr-freshness.test.ts` exercises freshness checks locally against a mock HTTP server).
+- Network and GitHub credentials: offline or credential-less sandboxes cannot run `git fetch origin main`, reach the npm registry during `npm audit --audit-level=high`, or query live GitHub refs via `scripts/verify-pr-freshness.mjs` without `GITHUB_TOKEN` (`tests/pr-freshness.test.ts` exercises freshness checks locally against a mock HTTP server).
