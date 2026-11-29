@@ -1831,3 +1831,262 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
 });
+
+test('pagehide reloads reuse one writerId and hold ~0.90 MiB on a 308.32 KiB state while duplicated tabs and post-restore peer edits allocate new slots', async () => {
+	const user = makeUser('reload-user', 'reload-home');
+	const largeBase = createNewUserState();
+	largeBase.pantry = Array.from({ length: 250 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Pantry lot ${i}`,
+		quantity: (i % 8) + 1,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+	largeBase.recipes = Array.from({ length: 32 }, (_, r) => ({
+		...largeBase.recipes[0],
+		id: `recipe-${r}`,
+		title: `Recipe ${r}`,
+		description: 'Hearty winter meal '.repeat(410)
+	}));
+	const initialBytes = Buffer.byteLength(JSON.stringify(largeBase), 'utf8');
+	if (initialBytes < 315_720) {
+		largeBase.recipes[0].description += 'x'.repeat(315_720 - initialBytes);
+	}
+	requireValidState(largeBase);
+
+	const storage = memoryStorage();
+	const tabASession = memoryStorage();
+	const mockWindow = new EventTarget() as EventTarget & {
+		sessionStorage: ReturnType<typeof memoryStorage>;
+	};
+	mockWindow.sessionStorage = tabASession;
+	const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+	const originalSessionDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+
+	try {
+		Object.defineProperty(globalThis, 'window', { configurable: true, value: mockWindow });
+		Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: tabASession });
+
+		let serverState = structuredClone(largeBase);
+		let putCount = 0;
+		const transport = () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: 'etag-1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next: AppState) => {
+				putCount += 1;
+				serverState = requireValidState(next);
+				return { state: structuredClone(serverState), etag: 'etag-2' };
+			}
+		});
+
+		// Initial mount + 6 offline pagehide reloads in a single tab.
+		let activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+		activeTab.controller.initialize(user, largeBase, 'etag-1');
+		const firstEdit = structuredClone(largeBase);
+		firstEdit.pantry[0].quantity = 50;
+		activeTab.controller.stage(firstEdit);
+
+		const journalPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
+		const initialSlots = [...storage.values.keys()].filter((k) => k.startsWith(journalPrefix));
+		assert.equal(initialSlots.length, 1);
+		const originalSlotKey = initialSlots[0];
+
+		for (let reload = 1; reload <= 6; reload += 1) {
+			mockWindow.dispatchEvent(new Event('pagehide'));
+			assert.ok(tabASession.getItem('flavorithm-writer-id:v1'));
+			activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+			// Immediately cleared on mount so a duplicated live tab cannot inherit it.
+			assert.equal(tabASession.getItem('flavorithm-writer-id:v1'), null);
+			assert.equal(activeTab.controller.restore(user), true);
+			const nextEdit = structuredClone(activeTab.state);
+			nextEdit.pantry[reload].quantity = 50 + reload;
+			activeTab.controller.stage(nextEdit);
+		}
+
+		const afterSixReloadSlots = [...storage.values.keys()].filter((k) =>
+			k.startsWith(journalPrefix)
+		);
+		assert.deepEqual(afterSixReloadSlots, [originalSlotKey]);
+
+		let totalStorageBytes = 0;
+		for (const [k, v] of storage.values) {
+			totalStorageBytes += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8');
+		}
+		const storageMiB = totalStorageBytes / (1024 * 1024);
+		assert.ok(
+			storageMiB > 0.85 && storageMiB < 1.0,
+			`Expected ~0.90 MiB localStorage across 6 reloads, got ${storageMiB.toFixed(2)} MiB`
+		);
+
+		// Verify bfcache pagehide + pageshow reclaims the slot, and a duplicated tab with cloned sessionStorage gets its own slot.
+		mockWindow.dispatchEvent(new Event('pagehide'));
+		mockWindow.dispatchEvent(new Event('pageshow'));
+		assert.equal(tabASession.getItem('flavorithm-writer-id:v1'), null);
+
+		const clonedSessionForDuplicate = memoryStorage();
+		for (const [k, v] of tabASession.values) clonedSessionForDuplicate.setItem(k, v);
+		// Even if a browser cloned the raw writer ID while activeTab is still live, liveWriterIds blocks collision.
+		clonedSessionForDuplicate.setItem(
+			'flavorithm-writer-id:v1',
+			decodeURIComponent(originalSlotKey.slice(journalPrefix.length))
+		);
+		const duplicatedTab = harness({
+			user,
+			storage,
+			sessionStorage: clonedSessionForDuplicate,
+			transport
+		});
+		assert.equal(duplicatedTab.controller.restore(user), true);
+		const dupEdit = structuredClone(duplicatedTab.state);
+		dupEdit.shopping.push({
+			id: 'dup-lemons',
+			name: 'lemons',
+			quantity: 4,
+			unit: 'piece',
+			checked: false
+		});
+		duplicatedTab.controller.stage(dupEdit);
+
+		const slotsAfterDuplicate = [...storage.values.keys()].filter((k) =>
+			k.startsWith(journalPrefix)
+		);
+		assert.equal(slotsAfterDuplicate.length, 2);
+
+		// Reloading activeTab now merges the peer slot in restore(), rotating writerId so post-restore edits allocate a 3rd slot.
+		mockWindow.dispatchEvent(new Event('pagehide'));
+		activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+		assert.equal(activeTab.controller.restore(user), true);
+		assert.deepEqual(
+			activeTab.state.shopping.map((item) => item.id),
+			['dup-lemons']
+		);
+		const postRestoreEdit = structuredClone(activeTab.state);
+		postRestoreEdit.preferences.maxTime = 22;
+		activeTab.controller.stage(postRestoreEdit);
+
+		const slotsAfterPostRestoreEdit = [...storage.values.keys()].filter((k) =>
+			k.startsWith(journalPrefix)
+		);
+		assert.equal(slotsAfterPostRestoreEdit.length, 3);
+		assert.ok(slotsAfterPostRestoreEdit.includes(originalSlotKey));
+
+		await activeTab.controller.sync();
+		assert.equal(putCount, 1);
+		assert.equal(serverState.pantry[0].quantity, 50);
+		assert.equal(serverState.pantry[6].quantity, 56);
+		assert.equal(serverState.preferences.maxTime, 22);
+		assert.deepEqual(
+			serverState.shopping.map((item) => item.id),
+			['dup-lemons']
+		);
+		assert.equal(activeTab.controller.hasPending(), false);
+	} finally {
+		if (originalWindowDescriptor) {
+			Object.defineProperty(globalThis, 'window', originalWindowDescriptor);
+		} else {
+			Reflect.deleteProperty(globalThis, 'window');
+		}
+		if (originalSessionDescriptor) {
+			Object.defineProperty(globalThis, 'sessionStorage', originalSessionDescriptor);
+		} else {
+			Reflect.deleteProperty(globalThis, 'sessionStorage');
+		}
+	}
+});
+
+test('hasPending finishes in under 1 ms without merging states and stage/snapshot/sync reuse memoized aggregates', async () => {
+	const user = makeUser('memo-user', 'memo-home');
+	const base = createNewUserState();
+	base.pantry = Array.from({ length: 200 }, (_, i) => ({
+		id: `item-${i}`,
+		name: `Ingredient ${i}`,
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+
+	let keyCalls = 0;
+	const rawStorage = memoryStorage();
+	const storage = {
+		values: rawStorage.values,
+		get length() {
+			return rawStorage.length;
+		},
+		key: (index: number) => {
+			keyCalls += 1;
+			return rawStorage.key(index);
+		},
+		getItem: (k: string) => rawStorage.getItem(k),
+		setItem: (k: string, v: string) => rawStorage.setItem(k, v),
+		removeItem: (k: string) => rawStorage.removeItem(k)
+	};
+
+	let serverState = structuredClone(base);
+	const tabA = harness({
+		user,
+		storage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: 'etag-1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next) => {
+				serverState = structuredClone(next);
+				return { state: structuredClone(serverState), etag: 'etag-2' };
+			}
+		})
+	});
+	const tabB = harness({ user, storage });
+	tabA.controller.initialize(user, base, 'etag-1');
+	tabB.controller.initialize(user, base, 'etag-1');
+	assert.equal(tabA.controller.hasPending(), false);
+
+	const editB = structuredClone(base);
+	editB.shopping.push({ id: 'peer-tea', name: 'tea', quantity: 1, unit: 'box', checked: false });
+	tabB.controller.stage(editB);
+
+	// Verify stage() only enumerates storage keys once (no second loadJournal pass).
+	const keysBeforeStage = keyCalls;
+	const totalEntriesBeforeStage = rawStorage.length;
+	const editA = structuredClone(base);
+	editA.pantry[0].quantity = 9;
+	tabA.controller.stage(editA);
+	assert.equal(keyCalls - keysBeforeStage, totalEntriesBeforeStage);
+
+	// Warm & measure hasPending() latency: must finish well under 1 ms without merging states.
+	assert.equal(tabA.controller.hasPending(), true);
+	const checkStart = performance.now();
+	for (let iter = 0; iter < 20; iter += 1) {
+		assert.equal(tabA.controller.hasPending(), true);
+	}
+	const avgPendingMs = (performance.now() - checkStart) / 20;
+	assert.ok(
+		avgPendingMs < 1,
+		`Expected hasPending() under 1 ms, got ${avgPendingMs.toFixed(3)} ms`
+	);
+
+	// Repeated snapshot() calls reuse the memoized aggregate and immediately reflect peer edits.
+	const snap1 = tabA.controller.snapshot();
+	const snap2 = tabA.controller.snapshot();
+	assert.equal(snap1?.local.pantry[0].quantity, 9);
+	assert.deepEqual(
+		snap2?.local.shopping.map((item) => item.id),
+		['peer-tea']
+	);
+
+	const editB2 = structuredClone(editB);
+	editB2.preferences.maxTime = 18;
+	tabB.controller.stage(editB2);
+	assert.equal(tabA.controller.snapshot()?.local.preferences.maxTime, 18);
+
+	await tabA.controller.sync();
+	assert.equal(tabA.controller.hasPending(), false);
+});

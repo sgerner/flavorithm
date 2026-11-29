@@ -919,3 +919,112 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		['acct-salt']
 	);
 });
+
+test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and runs one server merge on reconnect', async () => {
+	const storage = memoryStorage();
+	const user: User = {
+		id: 'reconnect-fast',
+		householdId: 'home-fast',
+		name: 'Fast Cook',
+		email: 'fast@example.test'
+	};
+	const base = createNewUserState();
+	base.pantry = Array.from({ length: 150 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Item ${i}`,
+		quantity: 3,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+
+	let serverState = structuredClone(base);
+	serverState.shopping.push({
+		id: 'server-garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
+	});
+	let uiState = structuredClone(base);
+	let stateGets = 0;
+	let statePuts = 0;
+	let remotePantryReads = 0;
+
+	const sync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => uiState,
+		setState: (next) => {
+			uiState = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => {
+				stateGets += 1;
+				const cloned = structuredClone(serverState);
+				const rawPantry = cloned.pantry;
+				Object.defineProperty(cloned, 'pantry', {
+					configurable: true,
+					enumerable: true,
+					get() {
+						remotePantryReads += 1;
+						return rawPantry;
+					}
+				});
+				return {
+					state: cloned,
+					etag: 'etag-2',
+					userId: owner.id,
+					householdId: owner.householdId
+				};
+			},
+			put: async (next) => {
+				statePuts += 1;
+				serverState = structuredClone(next);
+				return { state: structuredClone(serverState), etag: 'etag-3' };
+			}
+		})
+	});
+
+	sync.initialize(user, base, 'etag-1');
+	const offlineEdit = structuredClone(base);
+	offlineEdit.pantry[0].quantity = 10;
+	sync.stage(offlineEdit);
+
+	let pendingCheckElapsedMs = 0;
+	await runReconnectWorkflow({
+		hadPreviousUser: true,
+		refreshAuth: async () => ({ stateLoaded: false }),
+		getCurrentUser: () => user,
+		onSignedOut: () => sync.clearContext(),
+		restoreContext: (u) => sync.restore(u),
+		hasPendingEdits: () => {
+			const t0 = performance.now();
+			const has = Boolean(sync.hasPending());
+			pendingCheckElapsedMs = performance.now() - t0;
+			return has;
+		},
+		fetchState: async () => {
+			stateGets += 1;
+			return { state: serverState };
+		},
+		adoptState: (latest) => sync.initialize(user, latest.state!, 'etag-2'),
+		retrySync: () => sync.sync()
+	});
+
+	assert.ok(
+		pendingCheckElapsedMs < 1,
+		`Expected hasPending() under 1 ms, got ${pendingCheckElapsedMs.toFixed(3)} ms`
+	);
+	assert.equal(stateGets, 1);
+	assert.equal(statePuts, 1);
+	// Verify remote.state was reconciled in a single server merge (1 equal check + 1 pantry merge read = 2 property reads, plus prepareMergedStateForPut schema check = 3; never re-merged).
+	assert.ok(remotePantryReads >= 1 && remotePantryReads <= 4);
+	assert.equal(sync.hasPending(), false);
+	assert.equal(serverState.pantry[0].quantity, 10);
+	assert.deepEqual(
+		serverState.shopping.map((item) => item.id),
+		['server-garlic']
+	);
+});
