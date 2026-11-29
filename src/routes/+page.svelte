@@ -105,6 +105,7 @@
 	} from '#lib/ai-continuation.ts';
 	import {
 		buildShoppingList,
+		formatRecipeQuantity,
 		normalizeName,
 		parseIngredientLines,
 		preferenceSummary
@@ -4764,7 +4765,9 @@
 	async function exportList() {
 		if (!kitchen.shopping.length) return;
 		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+			.map(
+				(i) => `${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)} ${i.unit} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -5950,9 +5953,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -5978,7 +5981,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
+										>{formatRecipeQuantity(item.quantity)}
 										{item.unit}<button
 											type="button"
 											class="text-button"
