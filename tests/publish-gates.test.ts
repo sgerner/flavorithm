@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,12 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
+const workflowsDirectory = resolve('.github/workflows');
+const ciWorkflowPath = resolve('.github/workflows/ci.yml');
+const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
+const dockerfilePath = resolve('Dockerfile');
+const agentsDocPath = resolve('AGENTS.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -809,6 +814,37 @@ test('publish gate validates workflow_dispatch ref, commit_sha format, main ance
 			assert.equal(requests.length, 4);
 		}
 	);
+
+	for (const malformedRunOverride of [
+		{ head_sha: 'ffffffffffffffffffffffffffffffffffffffff' },
+		{ head_sha: undefined },
+		{ event: 'pull_request' },
+		{ event: undefined },
+		{ head_branch: 'feature/other' },
+		{ head_branch: undefined },
+		{ head_repository: { full_name: defaultRepository, fork: true } },
+		{ head_repository: { full_name: 'attacker/flavorithm', fork: false } },
+		{ head_repository: undefined }
+	] as Array<Partial<WorkflowRunFixture>>) {
+		await withMockApis(
+			{
+				pages: [[makeRun('CI', malformedRunOverride), makeRun('Security')]]
+			},
+			async ({ baseUrl, requests }) => {
+				const rejected = await runGate({
+					event: buildEvent(),
+					env: { GITHUB_API_URL: baseUrl, GHCR_URL: baseUrl }
+				});
+				assert.equal(rejected.status, 0, rejected.stderr);
+				assert.equal(rejected.outputFile, 'ready=false\n');
+				assert.equal(
+					requests.length,
+					1,
+					'missing or mismatched exact-SHA push-gate provenance must reject before GHCR'
+				);
+			}
+		);
+	}
 });
 
 test('container workflow filters gate and publish, supports workflow_dispatch recovery, and isolates write permissions', () => {
@@ -849,14 +885,28 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 	assert.match(publishSection, /needs:\s*gate/);
 	assert.match(publishSection, /needs\.gate\.outputs\.ready == 'true'/);
 	assert.match(publishSection, /needs\.gate\.outputs\.commit_sha != ''/);
+	assert.match(
+		publishSection,
+		/needs\.gate\.outputs\.commit_sha == github\.event\.workflow_run\.head_sha/
+	);
+	assert.match(
+		publishSection,
+		/needs\.gate\.outputs\.commit_sha == github\.event\.inputs\.commit_sha/
+	);
 	assert.match(publishSection, /github\.event_name == 'workflow_dispatch'/);
-	assert.match(publishSection, /ref:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/);
+
+	const [, publishStepsSection = ''] = publishSection.split(/\n    steps:\n/);
+	assert.match(publishStepsSection, /ref:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/);
 	assert.equal(
-		(publishSection.match(/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g) ?? [])
-			.length,
+		(
+			publishStepsSection.match(
+				/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g
+			) ?? []
+		).length,
 		2
 	);
-	assert.doesNotMatch(publishSection, /github\.event\.workflow_run\.head_sha/);
+	assert.doesNotMatch(publishStepsSection, /github\.event\.workflow_run\.head_sha/);
+	assert.doesNotMatch(publishStepsSection, /github\.event\.inputs\.commit_sha/);
 
 	const extractIfExpression = (section: string): string => {
 		const lines = section.split('\n');
@@ -885,21 +935,31 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 			}
 			return current ?? null;
 		};
-		const jsExpr = expression
-			.replace(
-				/\b(github|needs)((?:\.[A-Za-z0-9_]+)+)/g,
-				(_match, rootName: string, rest: string) =>
-					`get(${JSON.stringify(rootName)}, ${JSON.stringify(rest.slice(1))})`
-			)
-			.replace(/!=|==/g, (op) => (op === '==' ? '===' : '!=='));
-		const fn = new Function('get', `return Boolean(${jsExpr});`) as (
-			get: (rootName: string, path: string) => unknown
+		const eq = (left: unknown, right: unknown): boolean => {
+			if (typeof left === 'string' && typeof right === 'string') {
+				return left.toLowerCase() === right.toLowerCase();
+			}
+			return left === right;
+		};
+		const tokenExpr = expression.replace(
+			/\b(github|needs)((?:\.[A-Za-z0-9_]+)+)/g,
+			(_match, rootName: string, rest: string) =>
+				`get(${JSON.stringify(rootName)}, ${JSON.stringify(rest.slice(1))})`
+		);
+		const jsExpr = tokenExpr.replace(
+			/(get\("[^"]+",\s*"[^"]+"\)|'[^']*'|true|false|null)\s*(==|!=)\s*(get\("[^"]+",\s*"[^"]+"\)|'[^']*'|true|false|null)/g,
+			(_match, lhs: string, op: string, rhs: string) =>
+				op === '==' ? `eq(${lhs}, ${rhs})` : `!eq(${lhs}, ${rhs})`
+		);
+		const fn = new Function('get', 'eq', `return Boolean(${jsExpr});`) as (
+			get: (rootName: string, path: string) => unknown,
+			eqFn: (left: unknown, right: unknown) => boolean
 		) => boolean;
 		const roots: Record<string, unknown> = {
 			github: context.github,
 			needs: context.needs ?? {}
 		};
-		return fn((rootName, path) => getPath(roots[rootName], path));
+		return fn((rootName, path) => getPath(roots[rootName], path), eq);
 	};
 
 	const gateIf = extractIfExpression(gateSection);
@@ -911,6 +971,7 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		ref: 'refs/heads/main',
 		event: {
 			workflow_run: {
+				head_sha: defaultSha,
 				conclusion: 'success',
 				event: 'push',
 				head_branch: 'main',
@@ -929,6 +990,20 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 			needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
 		}),
 		true
+	);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingWorkflowRun,
+			needs: {
+				gate: {
+					outputs: {
+						ready: 'true',
+						commit_sha: 'ffffffffffffffffffffffffffffffffffffffff'
+					}
+				}
+			}
+		}),
+		false
 	);
 	assert.equal(
 		evalWorkflowIf(publishIf, {
@@ -971,7 +1046,7 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		repository: defaultRepository,
 		ref: 'refs/heads/main',
 		event: {
-			inputs: { commit_sha: defaultSha }
+			inputs: { commit_sha: defaultSha.toUpperCase() }
 		}
 	};
 	assert.equal(evalWorkflowIf(gateIf, { github: qualifyingDispatch }), true);
@@ -981,6 +1056,20 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 			needs: { gate: { outputs: { ready: 'true', commit_sha: defaultSha } } }
 		}),
 		true
+	);
+	assert.equal(
+		evalWorkflowIf(publishIf, {
+			github: qualifyingDispatch,
+			needs: {
+				gate: {
+					outputs: {
+						ready: 'true',
+						commit_sha: 'ffffffffffffffffffffffffffffffffffffffff'
+					}
+				}
+			}
+		}),
+		false
 	);
 	assert.equal(
 		evalWorkflowIf(publishIf, {
@@ -1004,4 +1093,127 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 			false
 		);
 	}
+});
+
+function isAllowedWorkflowUsesSpec(rawSpec: string): boolean {
+	const trimmed = rawSpec.trim();
+	const withoutComment = trimmed.replace(/\s+#.*$/, '').trim();
+	const unquotedTarget = withoutComment.replace(/^(['"])(.*)\1$/, '$2');
+	if (unquotedTarget.startsWith('./') && !unquotedTarget.includes('@')) {
+		return true;
+	}
+	return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}\s+#\s*v\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?$/.test(
+		trimmed
+	);
+}
+
+test('all GitHub Actions workflows pin external uses steps to 40-character commit SHAs with version comments', () => {
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'),
+		true
+	);
+	assert.equal(isAllowedWorkflowUsesSpec('./.github/actions/local-helper'), true);
+	assert.equal(isAllowedWorkflowUsesSpec('actions/checkout@v7'), false);
+	assert.equal(isAllowedWorkflowUsesSpec('actions/checkout@v7.0.1'), false);
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1 # v7.0.1'),
+		false
+	);
+	assert.equal(
+		isAllowedWorkflowUsesSpec('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'),
+		false
+	);
+
+	const workflowFiles = readdirSync(workflowsDirectory)
+		.filter((file) => /\.ya?ml$/.test(file))
+		.sort();
+	assert.ok(workflowFiles.length >= 3, 'expected workflow YAML files in .github/workflows');
+
+	let externalStepCount = 0;
+	for (const file of workflowFiles) {
+		const content = readFileSync(join(workflowsDirectory, file), 'utf8');
+		const codeqlShas = new Set<string>();
+		for (const [index, line] of content.split(/\r?\n/).entries()) {
+			const match = line.match(/^\s*(?:-\s*)?uses:\s*(.+)$/);
+			if (!match) continue;
+			const spec = match[1]!;
+			assert.ok(
+				isAllowedWorkflowUsesSpec(spec),
+				`${file}:${index + 1} must pin external action to 40-char lowercase commit SHA with "# v..." comment (got: ${spec.trim()})`
+			);
+			if (!spec.trim().startsWith('./')) {
+				externalStepCount += 1;
+			}
+			const codeqlMatch = spec
+				.trim()
+				.match(/^github\/codeql-action\/[A-Za-z0-9_.-]+@([0-9a-f]{40})\b/);
+			if (codeqlMatch) {
+				codeqlShas.add(codeqlMatch[1]!);
+			}
+		}
+		assert.ok(
+			codeqlShas.size <= 1,
+			`${file} must pin all github/codeql-action steps to the same commit SHA`
+		);
+	}
+	assert.ok(
+		externalStepCount >= 10,
+		`expected at least 10 pinned external uses steps, got ${externalStepCount}`
+	);
+});
+
+function extractNpmCiCommands(source: string): string[] {
+	const withoutComments = source
+		.split(/\r?\n/)
+		.filter((line) => !/^\s*#/.test(line))
+		.join('\n')
+		.replace(/\\\n\s*/g, ' ');
+	return withoutComments
+		.split(/\n|&&|\|\||;|\|/)
+		.map((segment) => segment.trim())
+		.filter((segment) => /\bnpm\s+ci\b/.test(segment));
+}
+
+test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
+	const targets = [
+		{ label: '.github/workflows/ci.yml', path: ciWorkflowPath, minCommands: 1 },
+		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 1 },
+		{ label: 'Dockerfile', path: dockerfilePath, minCommands: 2 }
+	];
+
+	for (const target of targets) {
+		const content = readFileSync(target.path, 'utf8');
+		const commands = extractNpmCiCommands(content);
+		assert.ok(
+			commands.length >= target.minCommands,
+			`Expected at least ${target.minCommands} npm ci command(s) in ${target.label}, found ${commands.length}`
+		);
+		for (const command of commands) {
+			assert.match(
+				command,
+				/(?:^|\s)--ignore-scripts(?:\s|$)/,
+				`Expected --ignore-scripts in ${target.label}: ${command}`
+			);
+		}
+	}
+});
+
+test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+
+	assert.match(
+		securityWorkflow,
+		/audit:\s[\s\S]*?run:\s*npm ci --ignore-scripts[\s\S]*?run:\s*npm audit --audit-level=high(?:\s|$)/
+	);
+	assert.doesNotMatch(
+		securityWorkflow,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+
+	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
+	assert.doesNotMatch(
+		agentsDoc,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
 });

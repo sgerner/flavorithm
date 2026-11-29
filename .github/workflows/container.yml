@@ -46,11 +46,11 @@ jobs:
       commit_sha: ${{ steps.verify.outputs.commit_sha }}
     steps:
       - name: Check out gate script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
       - name: Verify CI, Security, and registry gates
@@ -73,12 +73,14 @@ jobs:
           github.event.workflow_run.event == 'push' &&
           github.event.workflow_run.head_branch == 'main' &&
           github.event.workflow_run.head_repository.fork == false &&
-          github.event.workflow_run.head_repository.full_name == github.repository
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          needs.gate.outputs.commit_sha == github.event.workflow_run.head_sha
         ) || (
           github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' &&
           github.event.inputs.commit_sha != null &&
-          github.event.inputs.commit_sha != ''
+          github.event.inputs.commit_sha != '' &&
+          needs.gate.outputs.commit_sha == github.event.inputs.commit_sha
         )
       )
     runs-on: ubuntu-24.04
@@ -87,7 +89,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.gate.outputs.commit_sha }}
           persist-credentials: false

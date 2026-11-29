@@ -618,12 +618,14 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 			/** @type {Record<string, unknown> & { head_repository?: { fork?: unknown; full_name?: unknown } | null }} */ (
 				rawRun
 			);
-		if (typeof run.head_sha === 'string' && run.head_sha.toLowerCase() !== headSha) continue;
-		if (typeof run.event === 'string' && run.event !== 'push') continue;
-		if (typeof run.head_branch === 'string' && run.head_branch !== 'main') continue;
-		if (run.head_repository?.fork === true) continue;
+		if (typeof run.head_sha !== 'string' || run.head_sha.toLowerCase() !== headSha) continue;
+		if (run.event !== 'push') continue;
+		if (run.head_branch !== 'main') continue;
 		if (
-			typeof run.head_repository?.full_name === 'string' &&
+			!run.head_repository ||
+			typeof run.head_repository !== 'object' ||
+			run.head_repository.fork === true ||
+			typeof run.head_repository.full_name !== 'string' ||
 			run.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
 		) {
 			continue;
