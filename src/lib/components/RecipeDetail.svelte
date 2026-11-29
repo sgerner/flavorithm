@@ -37,7 +37,8 @@
 		Star,
 		ArrowUpRight,
 		ChefHat,
-		Check
+		Check,
+		MessageSquare
 	} from '@lucide/svelte';
 	let {
 		recipe,
@@ -50,6 +51,7 @@
 		edit,
 		remove,
 		toggleHidden,
+		onaskbasil,
 		busy,
 		initialServings,
 		completedSteps = $bindable<number[]>([]),
@@ -65,6 +67,7 @@
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
 		completedSteps?: number[];
@@ -194,6 +197,10 @@
 					onclick={() => {
 						if (isValidServings(servingCount)) shop(servingCount);
 					}}><ShoppingBasket size={17} /> Shopping list</button
+				><button
+					type="button"
+					class="secondary recipe-manage-button"
+					onclick={() => onaskbasil?.(activeServings)}><MessageSquare size={17} /> Ask Basil</button
 				><button
 					class:active={recipe.saved}
 					class="icon-button"
@@ -429,6 +436,9 @@
 </div>
 
 <style>
+	.detail-actions {
+		flex-wrap: wrap;
+	}
 	.recipe-manage-button {
 		min-height: 44px;
 		padding-inline: 12px;

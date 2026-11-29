@@ -435,6 +435,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipe = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
@@ -1875,6 +1876,7 @@
 			await flushKitchen();
 			await request('/api/auth', { action: 'logout' });
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
@@ -2402,10 +2404,26 @@
 				prompt = continuation.prompt;
 				modal = 'generate';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				if (recipe) {
+					pinnedButlerRecipeId = recipe.id;
+					resumeSelectedServings = continuation.servings;
+					pinnedButlerBaseServings = continuation.baseServings ?? recipe.servings;
+					pinnedButlerFromMeal = Boolean(continuation.fromMeal);
+					resumeSelectedDetailTab = continuation.tab ?? 'recipe';
+				} else {
+					clearPinnedButlerRecipe();
+				}
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
 				modal = '';
 				void butlerChat?.reopen(continuation.prompt);
 				break;
+			}
 			case 'scan':
 				modal = 'pantry';
 				if (stagedScanFile && isAIReady()) {
@@ -2437,9 +2455,24 @@
 				prompt = continuation.prompt;
 				modal = '';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				clearPinnedButlerRecipe();
+				selectedMealServings = recipe
+					? resolveRestoredButlerServings(
+							recipe,
+							continuation.servings,
+							continuation.baseServings,
+							Boolean(continuation.fromMeal)
+						)
+					: undefined;
+				selectedDetailTab = recipe ? (continuation.tab ?? 'recipe') : 'recipe';
+				selected = recipe;
 				modal = '';
 				break;
+			}
 			case 'scan':
 				if (continuation.returnToPantryModal) {
 					modal = 'pantry';
@@ -2572,6 +2605,68 @@
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
 	let selectedMealServings = $state<number | undefined>();
+	let pinnedButlerRecipeId = $state<string | undefined>();
+	let resumeSelectedServings = $state<number | undefined>();
+	let pinnedButlerBaseServings = $state<number | undefined>();
+	let pinnedButlerFromMeal = $state(false);
+	let resumeSelectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let activeButlerRecipe = $derived(
+		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
+	);
+	function clearPinnedButlerRecipe() {
+		pinnedButlerRecipeId = undefined;
+		resumeSelectedServings = undefined;
+		pinnedButlerBaseServings = undefined;
+		pinnedButlerFromMeal = false;
+		resumeSelectedDetailTab = 'recipe';
+	}
+	function resolveRestoredButlerServings(
+		recipe: Recipe,
+		targetServings: number | undefined,
+		baseServings: number | undefined,
+		fromMeal: boolean
+	) {
+		if (
+			!fromMeal &&
+			baseServings !== undefined &&
+			targetServings === baseServings &&
+			recipe.servings !== baseServings
+		) {
+			return undefined;
+		}
+		return targetServings;
+	}
+	function askBasilFromRecipe(recipe: Recipe, servings: number) {
+		pinnedButlerRecipeId = recipe.id;
+		resumeSelectedServings = servings;
+		pinnedButlerBaseServings = recipe.servings;
+		pinnedButlerFromMeal = selectedMealServings !== undefined;
+		resumeSelectedDetailTab = selectedDetailTab;
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		void butlerChat?.reopen();
+	}
+	function restorePinnedButlerRecipe() {
+		if (!pinnedButlerRecipeId) return;
+		const targetId = pinnedButlerRecipeId;
+		const targetServings = resumeSelectedServings;
+		const baseServings = pinnedButlerBaseServings;
+		const fromMeal = pinnedButlerFromMeal;
+		const targetTab = resumeSelectedDetailTab;
+		clearPinnedButlerRecipe();
+		if (modal || editingRecipe) return;
+		const recipe = recipesById.get(targetId) ?? null;
+		if (!recipe) return;
+		selectedMealServings = resolveRestoredButlerServings(
+			recipe,
+			targetServings,
+			baseServings,
+			fromMeal
+		);
+		selectedDetailTab = targetTab;
+		selected = recipe;
+	}
 	let cookingSessionKey = $derived(
 		`${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${selected?.id ?? ''}`
 	);
@@ -2585,11 +2680,37 @@
 		recipeDrafts: Recipe[] = []
 	) {
 		if (!(await needAI())) {
-			if (recordAIContinuation({ kind: 'butler', prompt: message })) {
-				void butlerChat?.close();
+			const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
+			const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
+			const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
+			const continuationFromMeal = selected
+				? selectedMealServings !== undefined
+				: pinnedButlerFromMeal;
+			const continuationTab = selected ? selectedDetailTab : resumeSelectedDetailTab;
+			if (
+				recordAIContinuation({
+					kind: 'butler',
+					prompt: message,
+					...(continuationRecipeId
+						? {
+								recipeId: continuationRecipeId,
+								servings: continuationServings,
+								baseServings: continuationBaseServings,
+								fromMeal: continuationFromMeal,
+								tab: continuationTab
+							}
+						: {})
+				})
+			) {
+				clearPinnedButlerRecipe();
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+				void butlerChat?.close({ restoreRecipe: false });
 				return null;
 			}
-			butlerChat?.close();
+			await butlerChat?.close();
+			restorePinnedButlerRecipe();
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
@@ -2602,7 +2723,9 @@
 			availableThemes: themes,
 			recipeDrafts,
 			selectedRecipeId:
-				selected?.id ?? (editingRecipeMode === 'edit' ? editingRecipe?.id : undefined),
+				selected?.id ??
+				(editingRecipeMode === 'edit' ? editingRecipe?.id : undefined) ??
+				activeButlerRecipe?.id,
 			userName: user?.name?.trim().slice(0, 80),
 			page
 		});
@@ -2636,10 +2759,21 @@
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
 		kitchen = result.state;
 		pruneEditingShoppingState();
+		if (
+			pinnedButlerRecipeId &&
+			!kitchen.recipes.some((recipe) => recipe.id === pinnedButlerRecipeId)
+		) {
+			clearPinnedButlerRecipe();
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
-				butlerChat?.close();
+				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
+				const savedServings = resumeSelectedServings;
+				const savedBaseServings = pinnedButlerBaseServings;
+				const savedFromMeal = pinnedButlerFromMeal;
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
@@ -2653,12 +2787,21 @@
 						selected = recipe;
 					}
 				} else {
-					selectedMealServings = undefined;
+					selectedMealServings =
+						recipe && wasPinnedSameRecipe
+							? resolveRestoredButlerServings(
+									recipe,
+									savedServings,
+									savedBaseServings,
+									savedFromMeal
+								)
+							: undefined;
 					selectedDetailTab = 'recipe';
 					selected = recipe ?? null;
 				}
 			} else if (effect.type === 'ui') {
-				butlerChat?.close();
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				openButlerControl(effect.action);
 			}
 		}
@@ -3187,6 +3330,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'create';
 		editingRecipe = createBlankRecipe();
 	}
@@ -3195,6 +3339,7 @@
 		if (!draft) return;
 		selected = null;
 		selectedMealServings = undefined;
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'edit';
 		editingRecipe = draft;
 	}
@@ -3308,6 +3453,7 @@
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
+		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
@@ -4170,6 +4316,7 @@
 				}
 			}
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			try {
 				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
@@ -4370,7 +4517,10 @@
 		}
 		mobileNav = false;
 		if (modal) closeDialog();
-		else if (editingRecipe) {
+		else if (butlerOpen) {
+			void butlerChat?.close();
+			restorePinnedButlerRecipe();
+		} else if (editingRecipe) {
 			editingRecipe = null;
 			editingRecipeMode = 'edit';
 		} else if (selected) {
@@ -4441,6 +4591,13 @@
 			bind:this={butlerChat}
 			bind:open={butlerOpen}
 			{kitchen}
+			activeRecipe={activeButlerRecipe}
+			onreturn={() => {
+				void butlerChat?.close();
+				restorePinnedButlerRecipe();
+			}}
+			onclearcontext={clearPinnedButlerRecipe}
+			onclose={restorePinnedButlerRecipe}
 			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 			request={askButler}
 			apply={applyButler}
@@ -5540,6 +5697,7 @@
 				`recipe:${selected!.id}`
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
+		onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
