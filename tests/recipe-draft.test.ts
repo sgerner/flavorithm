@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { buildShoppingList } from '#lib/domain.ts';
-import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
+import { recipeNeedsNutritionRefresh, reconcileShoppingList } from '#lib/kitchen-workflows.ts';
+import { createBlankRecipe } from '#lib/recipe-collection.ts';
 import {
+	applyPastedIngredients,
+	applyPastedSteps,
 	createDraftBaseline,
 	describeInvalidControl,
+	formatIngredientQuantity,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
@@ -20,8 +24,10 @@ import {
 	moveDraftItem,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
+	parseIngredientQuantity,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
+import { formatQuantityText, parseQuantityText } from '#lib/recipe-scraper.ts';
 import type { Recipe } from '#lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -381,4 +387,212 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 			shopping
 		})
 	);
+});
+
+test('fraction parsing and formatting support ASCII, mixed, Unicode, and decimal quantities and reject out-of-range values', () => {
+	const validCases: readonly [string, number, string][] = [
+		['1/2', 0.5, '1/2'],
+		['1 1/2', 1.5, '1 1/2'],
+		['¾', 0.75, '3/4'],
+		['2 1/4', 2.25, '2 1/4'],
+		['1/3', 0.333333, '1/3'],
+		['⅔', 0.666667, '2/3'],
+		['0.5', 0.5, '1/2'],
+		['1-3/8', 1.375, '1 3/8'],
+		['⅛', 0.125, '1/8'],
+		['0.3', 0.3, '0.3'],
+		['1000000', 1_000_000, '1000000']
+	];
+	for (const [raw, expectedNumeric, expectedFormatted] of validCases) {
+		assert.equal(parseQuantityText(raw), expectedNumeric, `parseQuantityText(${raw})`);
+		assert.equal(parseIngredientQuantity(raw), expectedNumeric, `parseIngredientQuantity(${raw})`);
+		assert.equal(formatQuantityText(expectedNumeric), expectedFormatted);
+		assert.equal(formatIngredientQuantity(expectedNumeric), expectedFormatted);
+
+		const draft = sampleDraft({
+			ingredients: [{ name: 'Flour', quantity: raw as unknown as number, unit: 'cup' }]
+		});
+		const validated = validateRecipeDraft(draft);
+		assert.equal(validated.ok, true, `validateRecipeDraft should accept ${raw}`);
+		if (validated.ok) {
+			assert.equal(validated.recipe.ingredients[0].quantity, expectedNumeric);
+			assert.ok(validateAppState({ ...createNewUserState(), recipes: [validated.recipe] }));
+		}
+	}
+
+	for (const invalid of ['0', '-2', '1/0', 'abc', '1000001', '', '1 2/0']) {
+		assert.equal(
+			parseIngredientQuantity(invalid),
+			null,
+			`expected null for invalid quantity "${invalid}"`
+		);
+		const draft = sampleDraft({
+			ingredients: [{ name: 'Flour', quantity: invalid as unknown as number, unit: 'cup' }]
+		});
+		const validated = validateRecipeDraft(draft);
+		assert.equal(validated.ok, false);
+
+		const invalidControl = {
+			type: 'text',
+			value: invalid,
+			className: 'ingredient-quantity',
+			getAttribute: (name: string) => {
+				if (name === 'aria-label') return 'Quantity for ingredient 1';
+				if (name === 'inputmode') return 'decimal';
+				if (name === 'class') return 'ingredient-quantity';
+				return null;
+			},
+			closest: () => null
+		};
+		assert.equal(
+			describeInvalidControl(invalidControl),
+			'Enter a quantity greater than 0 and up to 1,000,000 for Quantity for ingredient 1.'
+		);
+	}
+});
+
+test('typing 1/2 over 0.5 keeps hasRecipeEditorChanges false and preserves baseline nutritionStale state', () => {
+	const base = sampleDraft({
+		ingredients: [
+			{ name: 'Butter', quantity: 0.5, unit: 'cup' },
+			{ name: 'Milk', quantity: 1 / 3, unit: 'cup' }
+		],
+		nutritionStale: false
+	});
+	const baseline = createDraftBaseline(base);
+	const initialSnapshot = {
+		draft: structuredClone(base),
+		tagsText: base.tags.join(', '),
+		quantityInputs: ['0.5', '1/3']
+	};
+
+	const editedEquivalent = structuredClone(base);
+	editedEquivalent.ingredients[0].quantity = parseIngredientQuantity('1/2')!;
+	editedEquivalent.ingredients[1].quantity = parseIngredientQuantity('1/3')!;
+
+	assert.equal(
+		hasRecipeEditorChanges(initialSnapshot, {
+			draft: editedEquivalent,
+			tagsText: base.tags.join(', '),
+			quantityInputs: ['1/2', '1/3']
+		}),
+		false
+	);
+	assert.equal(isDraftNutritionStale(editedEquivalent, baseline), false);
+	assert.equal(recipeNeedsNutritionRefresh(base, editedEquivalent), false);
+
+	const staleBase = { ...structuredClone(base), nutritionStale: true };
+	const staleEdited = { ...structuredClone(editedEquivalent), nutritionStale: true };
+	assert.equal(isDraftNutritionStale(staleEdited, createDraftBaseline(staleBase)), true);
+
+	const invalidSnapshotDraft = structuredClone(base);
+	invalidSnapshotDraft.ingredients[0].quantity = Number.NaN;
+	assert.equal(
+		hasRecipeEditorChanges(initialSnapshot, {
+			draft: invalidSnapshotDraft,
+			tagsText: base.tags.join(', '),
+			quantityInputs: ['abc', '1/3']
+		}),
+		true
+	);
+});
+
+test('applyPastedIngredients and applyPastedSteps parse multi-line lists, skip headers, preserve preparation commas, replace blank starters, and cap limits', () => {
+	const blank = createBlankRecipe();
+	const tenIngredientPaste = [
+		'For the pancakes:',
+		'1 1/2 cups all-purpose flour',
+		'3 1/2 tsp baking powder',
+		'¾ tsp kosher salt',
+		'1 tbsp granulated sugar',
+		'1 1/4 cups whole milk',
+		'2 large eggs, beaten',
+		'3 tbsp unsalted butter, melted',
+		'1 tsp vanilla extract',
+		'--- For serving ---',
+		'1/2 cup maple syrup',
+		'⅔ cup fresh blueberries'
+	].join('\n');
+
+	const pastedIngredients = applyPastedIngredients(blank.ingredients, tenIngredientPaste);
+	assert.ok(pastedIngredients);
+	assert.equal(pastedIngredients.firstInsertedIndex, 0);
+	assert.equal(pastedIngredients.items.length, 10);
+	assert.deepEqual(pastedIngredients.items[0], {
+		name: 'all-purpose flour',
+		quantity: 1.5,
+		unit: 'cup'
+	});
+	assert.deepEqual(pastedIngredients.items[2], {
+		name: 'kosher salt',
+		quantity: 0.75,
+		unit: 'tsp'
+	});
+	assert.deepEqual(pastedIngredients.items[5], {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each'
+	});
+	assert.deepEqual(pastedIngredients.items[9], {
+		name: 'fresh blueberries',
+		quantity: 0.666667,
+		unit: 'cup'
+	});
+
+	const appendedIngredients = applyPastedIngredients(
+		[{ name: 'Lemon zest', quantity: 1, unit: 'tsp' }],
+		'1/4 cup cheddar, gruyere\n1 pinch nutmeg'
+	);
+	assert.ok(appendedIngredients);
+	assert.equal(appendedIngredients.firstInsertedIndex, 1);
+	assert.equal(appendedIngredients.items.length, 3);
+	assert.equal(appendedIngredients.items[1].name, 'cheddar, gruyere');
+
+	const nearIngredientCap = Array.from({ length: MAX_DRAFT_INGREDIENTS - 1 }, (_, idx) => ({
+		name: `Item ${idx + 1}`,
+		quantity: 1,
+		unit: 'cup'
+	}));
+	const cappedIngredients = applyPastedIngredients(
+		nearIngredientCap,
+		'1 cup oats\n2 cups water\n1 pinch salt'
+	);
+	assert.ok(cappedIngredients);
+	assert.equal(cappedIngredients.items.length, MAX_DRAFT_INGREDIENTS);
+	assert.equal(cappedIngredients.firstInsertedIndex, MAX_DRAFT_INGREDIENTS - 1);
+	assert.equal(applyPastedIngredients(cappedIngredients.items, '1 cup extra'), null);
+
+	const sixStepPaste = [
+		'Directions:',
+		'1. Whisk the flour, baking powder, salt, and sugar in a large bowl.',
+		'2) Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.',
+		'Step 3: Whisk until the batter is mostly smooth with a few small lumps.',
+		'4. Heat a lightly oiled griddle over medium-high heat.',
+		'5 - Pour 1/4 cup batter per pancake onto the griddle.',
+		'6. Cook until bubbles form and flip until golden brown on both sides.'
+	].join('\n');
+
+	const pastedSteps = applyPastedSteps(blank.steps, sixStepPaste);
+	assert.ok(pastedSteps);
+	assert.equal(pastedSteps.firstInsertedIndex, 0);
+	assert.equal(pastedSteps.items.length, 6);
+	assert.equal(
+		pastedSteps.items[0],
+		'Whisk the flour, baking powder, salt, and sugar in a large bowl.'
+	);
+	assert.equal(
+		pastedSteps.items[1],
+		'Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.'
+	);
+	assert.equal(
+		pastedSteps.items[2],
+		'Whisk until the batter is mostly smooth with a few small lumps.'
+	);
+
+	const nearStepCap = Array.from({ length: MAX_DRAFT_STEPS - 1 }, (_, idx) => `Step ${idx + 1}`);
+	const cappedSteps = applyPastedSteps(nearStepCap, '1. Finish dish.\n2. Extra step.');
+	assert.ok(cappedSteps);
+	assert.equal(cappedSteps.items.length, MAX_DRAFT_STEPS);
+	assert.equal(cappedSteps.firstInsertedIndex, MAX_DRAFT_STEPS - 1);
+	assert.equal(applyPastedSteps(cappedSteps.items, '1. Overflow step.'), null);
 });

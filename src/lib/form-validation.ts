@@ -3,11 +3,11 @@ import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
-	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
-	isValidServings
+	isValidServings,
+	parseIngredientQuantity
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
@@ -364,12 +364,7 @@ export function validateRecipeDraftFields(
 			row.name = `Keep ingredient ${index + 1} under 100 characters.`;
 			record(`Ingredient ${index + 1}`);
 		}
-		if (
-			typeof item.quantity !== 'number' ||
-			!Number.isFinite(item.quantity) ||
-			item.quantity <= 0 ||
-			item.quantity > MAX_INGREDIENT_QUANTITY
-		) {
+		if (parseIngredientQuantity(item.quantity) === null) {
 			row.quantity = `Enter a quantity above 0 (up to 1,000,000) for ingredient ${index + 1}.`;
 			record(`Quantity for ingredient ${index + 1}`);
 		}

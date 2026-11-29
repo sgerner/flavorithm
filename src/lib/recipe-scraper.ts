@@ -37,11 +37,28 @@ const VULGAR_FRACTIONS: Record<string, string> = {
 	'⅘': '4/5',
 	'⅙': '1/6',
 	'⅚': '5/6',
+	'⅐': '1/7',
 	'⅛': '1/8',
 	'⅜': '3/8',
 	'⅝': '5/8',
-	'⅞': '7/8'
+	'⅞': '7/8',
+	'⅑': '1/9',
+	'⅒': '1/10'
 };
+
+const DISPLAY_FRACTIONS: ReadonlyArray<readonly [number, string]> = [
+	[1 / 8, '1/8'],
+	[1 / 6, '1/6'],
+	[1 / 4, '1/4'],
+	[1 / 3, '1/3'],
+	[3 / 8, '3/8'],
+	[1 / 2, '1/2'],
+	[5 / 8, '5/8'],
+	[2 / 3, '2/3'],
+	[3 / 4, '3/4'],
+	[5 / 6, '5/6'],
+	[7 / 8, '7/8']
+];
 
 const NAMED_HTML_ENTITIES: Record<string, string> = {
 	amp: '&',
@@ -250,14 +267,82 @@ function canonicalUnit(token: string): string | undefined {
 	return unitInfo(mapped).display;
 }
 
-function normalizeFractions(input: string): string {
+export function roundRecipeQuantity(value: number): number {
+	const rounded = Math.round(value * 1_000_000) / 1_000_000;
+	return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function normalizeFractions(input: string): string {
 	let result = input.replace(/\u2044/g, '/');
 	for (const [glyph, ascii] of Object.entries(VULGAR_FRACTIONS)) {
 		result = result
-			.replace(new RegExp(`(\\d)\\s*${glyph}`, 'g'), `$1 ${ascii}`)
-			.replace(new RegExp(glyph, 'g'), ascii);
+			.replace(new RegExp(`(\\d)[ \\t]*${glyph}`, 'g'), `$1 ${ascii}`)
+			.replaceAll(glyph, ascii);
 	}
 	return result;
+}
+
+export function parseQuantityText(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 64 || trimmed.startsWith('-')) return null;
+	const normalized = normalizeFractions(trimmed).replace(/\s+/g, ' ').trim();
+
+	const mixed = /^(\d+)[ -](\d+) ?\/ ?(\d+)$/.exec(normalized);
+	if (mixed) {
+		const whole = Number(mixed[1]);
+		const num = Number(mixed[2]);
+		const den = Number(mixed[3]);
+		if (!Number.isFinite(whole) || !Number.isFinite(num) || !Number.isFinite(den)) return null;
+		if (den <= 0 || num <= 0 || num >= den) return null;
+		const resolved = roundRecipeQuantity(whole + num / den);
+		return resolved > 0 ? resolved : null;
+	}
+
+	const simple = /^(\d+) ?\/ ?(\d+)$/.exec(normalized);
+	if (simple) {
+		const num = Number(simple[1]);
+		const den = Number(simple[2]);
+		if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+		const resolved = roundRecipeQuantity(num / den);
+		return resolved > 0 ? resolved : null;
+	}
+
+	let decimalText: string | null = null;
+	if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized)) {
+		decimalText = normalized;
+	} else if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(normalized)) {
+		decimalText = normalized.replace(/,/g, '');
+	} else if (/^\d+,\d{1,2}$/.test(normalized)) {
+		decimalText = normalized.replace(',', '.');
+	}
+	if (decimalText !== null) {
+		const value = Number(decimalText);
+		if (!Number.isFinite(value) || value <= 0) return null;
+		const resolved = roundRecipeQuantity(value);
+		return resolved > 0 ? resolved : null;
+	}
+
+	return null;
+}
+
+export function formatQuantityText(value: number): string {
+	if (!Number.isFinite(value) || value <= 0) return '';
+	const rounded = roundRecipeQuantity(value);
+	if (rounded <= 0) return '';
+	const whole = Math.floor(rounded + 5e-7);
+	const frac = rounded - whole;
+	if (Math.abs(frac) <= 5e-7) {
+		return String(whole);
+	}
+	for (const [target, label] of DISPLAY_FRACTIONS) {
+		if (Math.abs(frac - target) <= 5e-4) {
+			return whole > 0 ? `${whole} ${label}` : label;
+		}
+	}
+	let fixed = rounded.toFixed(6);
+	while (fixed.endsWith('0')) fixed = fixed.slice(0, -1);
+	if (fixed.endsWith('.')) fixed = fixed.slice(0, -1);
+	return fixed;
 }
 
 function parseLeadingNumber(text: string): { value: number; rest: string } | undefined {
@@ -389,8 +474,8 @@ function cleanIngredientName(raw: string, fallback: string): string {
 function clampPositiveQuantity(value: number): number {
 	if (!Number.isFinite(value) || value <= 0) return 1;
 	const clamped = Math.min(1_000_000, value);
-	const rounded = Math.round(clamped * 1000) / 1000;
-	return rounded > 0 ? rounded : Number(clamped.toFixed(6)) || 0.01;
+	const rounded = roundRecipeQuantity(clamped);
+	return rounded > 0 ? rounded : 0.01;
 }
 
 export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine {
@@ -570,23 +655,30 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 	};
 }
 
-function isSectionHeaderLine(line: string): boolean {
+export function isSectionHeaderLine(line: string): boolean {
 	const trimmed = decodeRecipeText(line).trim();
 	if (!trimmed) return true;
 	if (/^[-–—*=_\s]+$/.test(trimmed)) return true;
-	if (/^(?:for\s+the\s+|for\s+)[^:\d]{1,50}:$/i.test(trimmed)) return true;
+	if (/^#{1,6}\s+\S/.test(trimmed)) return true;
+	if (/^(?:[-–—]{2,}|={2,})\s*[a-zA-Z][a-zA-Z\s'’&-]{1,48}\s*(?:[-–—]{2,}|={2,})$/.test(trimmed)) {
+		return true;
+	}
+	const unwrapped = unwrapHeadingText(trimmed);
+	if (/^(?:recipe\s+)?ingredients?$/i.test(unwrapped)) return true;
+	if (/^(?:for\s+the\s+|for\s+)[^:\d]{1,50}:$/i.test(unwrapped)) return true;
+	if (!/\d/.test(unwrapped) && /^[a-zA-Z][a-zA-Z\s'’&-]{1,48}:$/.test(unwrapped)) return true;
 	return false;
 }
 
-function normalizeSteps(rawSteps: string[]): string[] {
+export function normalizeSteps(rawSteps: string[]): string[] {
 	const expanded =
-		rawSteps.length === 1 && rawSteps[0].includes('\n') ? rawSteps[0].split(/\n+/) : rawSteps;
+		rawSteps.length === 1 && /\r?\n/.test(rawSteps[0]) ? rawSteps[0].split(/\r?\n+/) : rawSteps;
 	const cleaned = expanded
 		.map((step) =>
 			decodeRecipeText(step)
 				.replace(/\s+/g, ' ')
 				.trim()
-				.replace(/^(?:step\s*\d+\s*[:.)-]|\d+\s*[.)])\s+/i, '')
+				.replace(/^(?:step\s*\d+\s*[:.)\-–—]?|\(\d+\)|\d+\s*[:.)]|[•*▪◦\-–—]+)\s+/i, '')
 				.trim()
 				.slice(0, 10_000)
 		)
@@ -624,8 +716,15 @@ const NUTRITION_KEYS: Array<keyof Recipe['nutrition']> = [
 
 export function buildStructuredRecipeDraft(
 	source: ScrapedRecipeMetadata,
-	sourceUrl: string
+	sourceUrl: string,
+	options?: {
+		provenance?: Recipe['provenance'];
+		sourceLabel?: 'on the page' | 'in the pasted text';
+		extraAssumptions?: string[];
+	}
 ): { recipe: Recipe; assumptions: string[] } {
+	const sourceLabel = options?.sourceLabel ?? 'on the page';
+	const provenance = options?.provenance ?? 'web-import';
 	const title = decodeRecipeText(source.title).replace(/\s+/g, ' ').trim().slice(0, 200);
 	const description = decodeRecipeText(source.description)
 		.replace(/\s+/g, ' ')
@@ -646,19 +745,21 @@ export function buildStructuredRecipeDraft(
 		.map((entry) => entry.inferredNote)
 		.filter((note): note is string => Boolean(note));
 
-	const notes: string[] = [];
+	const notes: string[] = [...(options?.extraAssumptions ?? [])];
 
 	const rawTime = Number.isFinite(source.time) ? Math.round(source.time) : 0;
 	const time = rawTime > 0 ? Math.min(100_000, rawTime) : DEFAULT_TIME_MINUTES;
 	if (rawTime <= 0) {
 		notes.push(
-			`Cooking time was not listed on the page; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
+			`Cooking time was not listed ${sourceLabel}; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
 		);
 	}
 
 	const { servings, inferred: inferredServings } = parseRecipeServings(source.yield);
 	if (inferredServings) {
-		notes.push(`Servings were not listed on the page; defaulted to ${DEFAULT_SERVINGS} servings.`);
+		notes.push(
+			`Servings were not listed ${sourceLabel}; defaulted to ${DEFAULT_SERVINGS} servings.`
+		);
 	}
 
 	const nutrition: Recipe['nutrition'] = {
@@ -684,10 +785,10 @@ export function buildStructuredRecipeDraft(
 	if (providedNutritionCount === 0) {
 		notes.push(
 			source.nutritionNote ??
-				'Per-serving nutrition was not listed on the page; values defaulted to 0 for review.'
+				`Per-serving nutrition was not listed ${sourceLabel}; values defaulted to 0 for review.`
 		);
 	} else if (providedNutritionCount < NUTRITION_KEYS.length) {
-		notes.push('Some nutrition fields were not listed on the page and defaulted to 0.');
+		notes.push(`Some nutrition fields were not listed ${sourceLabel} and defaulted to 0.`);
 	}
 
 	const cuisine =
@@ -738,8 +839,338 @@ export function buildStructuredRecipeDraft(
 			...(providedNutritionCount === 0 ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
-			provenance: 'web-import'
+			provenance
 		},
 		assumptions
 	};
+}
+
+function unwrapHeadingText(line: string): string {
+	let text = line.trim();
+	while (text.startsWith('#')) text = text.slice(1);
+	text = text.trim();
+	while (
+		(text.startsWith('*') && text.endsWith('*') && text.length > 2) ||
+		(text.startsWith('_') && text.endsWith('_') && text.length > 2)
+	) {
+		text = text.slice(1, -1).trim();
+	}
+	return text;
+}
+
+function isIngredientsSectionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return heading === 'ingredient' || heading === 'ingredients' || heading === 'recipe ingredients';
+}
+
+function isStepsSectionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return (
+		heading === 'direction' ||
+		heading === 'directions' ||
+		heading === 'instruction' ||
+		heading === 'instructions' ||
+		heading === 'step' ||
+		heading === 'steps' ||
+		heading === 'method' ||
+		heading === 'preparation' ||
+		heading === 'cooking directions' ||
+		heading === 'cooking instructions' ||
+		heading === 'how to make' ||
+		heading === 'how to make it'
+	);
+}
+
+function isNotesOrNutritionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return (
+		heading === 'note' ||
+		heading === 'notes' ||
+		heading === 'tip' ||
+		heading === 'tips' ||
+		heading === "cook's notes" ||
+		heading === 'cooks notes' ||
+		heading === 'nutrition' ||
+		heading === 'nutrition facts' ||
+		heading === 'nutrition information'
+	);
+}
+
+function isNumberedStepLine(line: string): boolean {
+	return /^(?:step\s*\d+\s*[:.)\-–—]?|\(\d+\)|\d+\s*[.)])\s+\S/i.test(line.trim());
+}
+
+function looksLikeMeasuredIngredientLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed || trimmed.length > 160 || trimmed.endsWith('.')) return false;
+	const withoutBullet = trimmed.replace(/^[•*▪◦\-–—]+\s*/, '').trim();
+	const normalized = normalizeFractions(withoutBullet);
+	const leading = parseLeadingNumber(normalized);
+	if (leading && leading.value > 0 && leading.rest.length > 0) return true;
+	const articleMatch = /^(?:a|an)\s+(.+)$/i.exec(normalized);
+	if (articleMatch && matchLeadingUnit(articleMatch[1], false)) return true;
+	return false;
+}
+
+function parseDurationMinutes(value: string): number {
+	const trimmed = value.trim().slice(0, 120);
+	if (!trimmed) return 0;
+	let total = 0;
+	const hourMatch = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/i.exec(trimmed);
+	if (hourMatch) {
+		const hours = Number(hourMatch[1]);
+		if (Number.isFinite(hours) && hours > 0) total += hours * 60;
+	}
+	const minMatch = /(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/i.exec(trimmed);
+	if (minMatch) {
+		const mins = Number(minMatch[1]);
+		if (Number.isFinite(mins) && mins > 0) total += mins;
+	}
+	return total > 0 ? Math.min(100_000, Math.round(total)) : 0;
+}
+
+type ExtractedTextMeta = {
+	yieldText: string;
+	totalMinutes: number;
+	prepMinutes: number;
+	cookMinutes: number;
+	cuisine: string;
+	sourceUrl: string;
+};
+
+function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
+	const unwrapped = unwrapHeadingText(line);
+	if (!unwrapped || unwrapped.length > 240) return false;
+	const sourceMatch = /^source(?:\s+url)?\s*:\s*(\S+)$/i.exec(unwrapped);
+	if (sourceMatch) {
+		const candidate = safeHttpsImage(sourceMatch[1]);
+		if (candidate && !meta.sourceUrl) meta.sourceUrl = candidate;
+		return true;
+	}
+	const segments = unwrapped
+		.split(/[|•·]/)
+		.map((part) => part.trim())
+		.filter(Boolean);
+	if (segments.length === 0) return false;
+
+	let matchedCount = 0;
+	for (const segment of segments) {
+		const cuisineMatch = /^cuisine\s*:\s*(.+)$/i.exec(segment);
+		if (cuisineMatch) {
+			if (!meta.cuisine) meta.cuisine = cuisineMatch[1].trim();
+			matchedCount += 1;
+			continue;
+		}
+		if (/^(?:difficulty|skill(?:\s+level)?|course|category|author)\s*:\s*.+$/i.test(segment)) {
+			matchedCount += 1;
+			continue;
+		}
+		const yieldMatch = /^(?:servings?|serves?|yields?|makes|portions?)\s*[:\-–—]?\s*(.+)$/i.exec(
+			segment
+		);
+		if (yieldMatch) {
+			const candidate = yieldMatch[1].trim();
+			if (!parseRecipeServings(candidate).inferred) {
+				if (!meta.yieldText) meta.yieldText = candidate;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		if (/^\d+(?:\s*(?:[-–—]|to)\s*\d+)?\s+(?:servings?|portions?)$/i.test(segment)) {
+			if (!meta.yieldText) meta.yieldText = segment;
+			matchedCount += 1;
+			continue;
+		}
+		const prepMatch = /^prep(?:\s+time)?\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		if (prepMatch) {
+			const mins = parseDurationMinutes(prepMatch[1]);
+			if (mins > 0) {
+				meta.prepMinutes += mins;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const cookMatch = /^cook(?:\s+time)?\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		if (cookMatch) {
+			const mins = parseDurationMinutes(cookMatch[1]);
+			if (mins > 0) {
+				meta.cookMinutes += mins;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const totalMatch = /^(?:total(?:\s+time)?|time|ready\s+in)\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		if (totalMatch) {
+			const mins = parseDurationMinutes(totalMatch[1]);
+			if (mins > 0) {
+				meta.totalMinutes = mins;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const bareDuration = parseDurationMinutes(segment);
+		if (
+			bareDuration > 0 &&
+			/^(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|h)\s*)?(?:\d+(?:\.\d+)?\s*(?:minutes?|mins?|min|m))?$/i.test(
+				segment
+			)
+		) {
+			if (!meta.totalMinutes) meta.totalMinutes = bareDuration;
+			matchedCount += 1;
+			continue;
+		}
+	}
+
+	return matchedCount === segments.length;
+}
+
+export function parseStructuredRecipeText(
+	rawText: string
+): { recipe: Recipe; assumptions: string[] } | null {
+	const bounded = rawText.slice(0, 20_000);
+	const lines = bounded
+		.split(/\r?\n/)
+		.map((line) => decodeRecipeText(line).replace(/\s+/g, ' ').trim().slice(0, 2_000));
+
+	if (lines.filter(Boolean).length < 3) return null;
+
+	const meta: ExtractedTextMeta = {
+		yieldText: '',
+		totalMinutes: 0,
+		prepMinutes: 0,
+		cookMinutes: 0,
+		cuisine: '',
+		sourceUrl: ''
+	};
+
+	let hasIngredientsHeading = false;
+	let hasStepsHeading = false;
+	for (const line of lines) {
+		if (!line) continue;
+		if (isIngredientsSectionHeading(line)) hasIngredientsHeading = true;
+		else if (isStepsSectionHeading(line)) hasStepsHeading = true;
+	}
+
+	const preambleLines: string[] = [];
+	let ingredientLines: string[] = [];
+	let stepLines: string[] = [];
+
+	if (hasIngredientsHeading || hasStepsHeading) {
+		let section: 'preamble' | 'ingredients' | 'steps' | 'notes' = 'preamble';
+		for (const line of lines) {
+			if (!line) continue;
+			if (isIngredientsSectionHeading(line)) {
+				section = 'ingredients';
+				continue;
+			}
+			if (isStepsSectionHeading(line)) {
+				section = 'steps';
+				continue;
+			}
+			if (isNotesOrNutritionHeading(line)) {
+				section = 'notes';
+				continue;
+			}
+			if (consumeMetadataLine(line, meta)) continue;
+			if (section === 'preamble') preambleLines.push(line);
+			else if (section === 'ingredients') ingredientLines.push(line);
+			else if (section === 'steps') stepLines.push(line);
+		}
+
+		if (hasIngredientsHeading && !hasStepsHeading) {
+			const firstNumberedIdx = ingredientLines.findIndex((line) => isNumberedStepLine(line));
+			if (
+				firstNumberedIdx > 0 &&
+				ingredientLines.length - firstNumberedIdx >= 2 &&
+				ingredientLines.slice(firstNumberedIdx).every((line) => isNumberedStepLine(line))
+			) {
+				stepLines = ingredientLines.slice(firstNumberedIdx);
+				ingredientLines = ingredientLines.slice(0, firstNumberedIdx);
+			} else {
+				return null;
+			}
+		} else if (!hasIngredientsHeading && hasStepsHeading) {
+			if (preambleLines.length < 2) return null;
+			let firstIngredientIdx = preambleLines.findIndex((line, idx) =>
+				idx > 0 ? looksLikeMeasuredIngredientLine(line) : false
+			);
+			if (firstIngredientIdx === -1 && looksLikeMeasuredIngredientLine(preambleLines[0])) {
+				firstIngredientIdx = 0;
+			}
+			if (firstIngredientIdx === -1 || preambleLines.length - firstIngredientIdx < 2) {
+				return null;
+			}
+			ingredientLines = preambleLines.splice(firstIngredientIdx);
+		}
+	} else {
+		const nonEmpty: string[] = [];
+		for (const line of lines) {
+			if (!line) continue;
+			if (isNotesOrNutritionHeading(line)) break;
+			if (consumeMetadataLine(line, meta)) continue;
+			nonEmpty.push(line);
+		}
+		let stepStart = nonEmpty.length;
+		while (stepStart > 0 && isNumberedStepLine(nonEmpty[stepStart - 1])) {
+			stepStart -= 1;
+		}
+		const trailingStepCount = nonEmpty.length - stepStart;
+		if (trailingStepCount < 2 || stepStart < 2) return null;
+
+		stepLines = nonEmpty.slice(stepStart);
+		const beforeSteps = nonEmpty.slice(0, stepStart);
+		let firstIngredientIdx = beforeSteps.findIndex((line) => looksLikeMeasuredIngredientLine(line));
+		if (firstIngredientIdx === -1) return null;
+		if (firstIngredientIdx > 2) return null;
+		preambleLines.push(...beforeSteps.slice(0, firstIngredientIdx));
+		ingredientLines = beforeSteps.slice(firstIngredientIdx);
+		const measuredCount = ingredientLines.filter((line) =>
+			looksLikeMeasuredIngredientLine(line)
+		).length;
+		if (ingredientLines.length < 2 || measuredCount < 2) return null;
+	}
+
+	const filteredIngredientLines = ingredientLines.filter((line) => !isSectionHeaderLine(line));
+	const filteredStepLines = stepLines.filter(
+		(line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line)
+	);
+	const normalizedSteps = normalizeSteps(filteredStepLines);
+	if (filteredIngredientLines.length === 0 || normalizedSteps.length === 0) {
+		return null;
+	}
+
+	const extraAssumptions: string[] = [];
+	let title = preambleLines.length > 0 ? unwrapHeadingText(preambleLines[0]) : '';
+	const descriptionLines = preambleLines.length > 1 ? preambleLines.slice(1) : [];
+	if (!title) {
+		title = 'Imported recipe';
+		extraAssumptions.push(
+			'Recipe title was not listed in the pasted text; defaulted to "Imported recipe".'
+		);
+	}
+	const time =
+		meta.totalMinutes > 0
+			? meta.totalMinutes
+			: meta.prepMinutes + meta.cookMinutes > 0
+				? Math.min(100_000, meta.prepMinutes + meta.cookMinutes)
+				: 0;
+
+	return buildStructuredRecipeDraft(
+		{
+			title,
+			description: descriptionLines.join(' '),
+			image: '',
+			yield: meta.yieldText,
+			time,
+			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
+			ingredients: filteredIngredientLines,
+			steps: normalizedSteps
+		},
+		meta.sourceUrl,
+		{
+			provenance: 'manual',
+			sourceLabel: 'in the pasted text',
+			extraAssumptions
+		}
+	);
 }

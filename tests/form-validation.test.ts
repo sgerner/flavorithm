@@ -694,6 +694,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 			submitInvalid() {
 				submitted = true;
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
+			},
+			openPastePanels() {
+				pasteIngredientsOpen = true;
+				pasteStepsOpen = true;
+				pasteIngredientsError = 'Paste at least one ingredient line.';
 			}
 		});`
 	);
@@ -751,6 +756,33 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		getTagById(editorInvalidTags, 'editor-nutrition-calories')?.attrs['aria-invalid'],
 		'true'
 	);
+	assert.equal(getTagById(editorInvalidTags, 'editor-ingredient-0-quantity')?.attrs.type, 'text');
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-quantity')?.attrs.inputmode,
+		'decimal'
+	);
+
+	editorCompiled.sandbox.__onEditorInit = (api: { openPastePanels: () => void }) =>
+		api.openPastePanels();
+	const editorPasteOpenHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: sampleRecipe,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorPasteTags = assertValidRenderedAccessibility(
+		editorPasteOpenHtml,
+		'RecipeEditor paste panels open'
+	);
+	assert.equal(
+		getTagById(editorPasteTags, 'editor-paste-ingredients')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.ok(getTagById(editorPasteTags, 'editor-paste-ingredients-panel'));
+	assert.ok(getTagById(editorPasteTags, 'editor-paste-steps-panel'));
 
 	// 3. RecipeImport capture & draft-review states (including unique #recipe-import-title)
 	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
@@ -758,7 +790,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		rawImport,
 		`(globalThis as any).__onImportInit?.({
 			markCaptureInvalid() { captureSubmitted = true; error = 'Could not read that link.'; },
-			markDraftInvalid() { draftSubmitted = true; }
+			markDraftInvalid() { draftSubmitted = true; },
+			openDraftPastePanels() {
+				pasteIngredientsOpen = true;
+				pasteStepsOpen = true;
+			}
 		});`
 	);
 	const importCompiled = compileServerModule(
@@ -817,6 +853,32 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'expected exactly one #recipe-import-title in draft review view'
 	);
 	assert.equal(getTagById(importDraftTags, 'import-title')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importDraftTags, 'import-ingredient-0-quantity')?.attrs.type, 'text');
+	assert.equal(
+		getTagById(importDraftTags, 'import-ingredient-0-quantity')?.attrs.inputmode,
+		'decimal'
+	);
+
+	importCompiled.sandbox.__onImportInit = (api: { openDraftPastePanels: () => void }) =>
+		api.openDraftPastePanels();
+	const importPasteOpenHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: structuredClone(sampleRecipe),
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importPasteTags = assertValidRenderedAccessibility(
+		importPasteOpenHtml,
+		'RecipeImport paste panels open'
+	);
+	assert.ok(getTagById(importPasteTags, 'import-paste-ingredients-panel'));
+	assert.ok(getTagById(importPasteTags, 'import-paste-steps-panel'));
 
 	// 4. VoiceSettings & AIConnection
 	assertValidRenderedAccessibility(
@@ -1367,5 +1429,391 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
 	} finally {
 		dispose();
+	}
+});
+
+test('RecipeEditor and RecipeImport interactively save fractions, focus invalid quantities, bulk-paste lists, and ignore equivalent fraction edits on cancel', async () => {
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorClientInit?.({
+			get draft() { return draft; },
+			get validation() { return validation; },
+			get confirmingDiscard() { return confirmingDiscard; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			set formEl(v: HTMLFormElement) { formEl = v; },
+			updateIngredientQuantity,
+			normalizeIngredientQuantityOnBlur,
+			togglePasteIngredients,
+			commitPastedIngredients,
+			togglePasteSteps,
+			commitPastedSteps,
+			requestCancel,
+			saveDraft
+		});`
+	);
+	const editorScriptEnd =
+		hookedEditor.indexOf('</script>', hookedEditor.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditor.slice(0, editorScriptEnd), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImport = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportClientInit?.({
+			get session() { return session; },
+			get draftValidation() { return draftValidation; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			set draftFormEl(v: HTMLFormElement) { draftFormEl = v; },
+			updateIngredientQuantity,
+			normalizeIngredientQuantityOnBlur,
+			togglePasteIngredients,
+			commitPastedIngredients,
+			togglePasteSteps,
+			commitPastedSteps,
+			saveDraft
+		});`
+	);
+	const importScriptStart = hookedImport.indexOf('<script lang="ts">');
+	const importScriptEnd = hookedImport.indexOf('</script>', importScriptStart) + '</script>'.length;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImport.slice(importScriptStart, importScriptEnd), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const sharedClientMods: Record<string, unknown> = {
+		svelte: { ...svelte, onDestroy: () => {} },
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'@lucide/svelte': new Proxy({}, { get: () => () => {} }),
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({})
+		},
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'./FormField.svelte': { default: () => {} }
+	};
+
+	const fractionSamples: readonly [string, number][] = [
+		['1/2', 0.5],
+		['1 1/2', 1.5],
+		['¾', 0.75],
+		['2 1/4', 2.25],
+		['1/3', 0.333333],
+		['⅔', 0.666667],
+		['0.5', 0.5]
+	];
+	const invalidSamples = ['0', '-2', '1/0', 'abc', '1000001'];
+
+	const tenLineIngredients = [
+		'For the dough:',
+		'1 1/2 cups flour',
+		'1/2 tsp instant yeast',
+		'¾ tsp kosher salt',
+		'2/3 cup warm water',
+		'1 tbsp olive oil',
+		'For the topping:',
+		'2 large eggs, beaten',
+		'1/4 cup grated parmesan',
+		'2 cloves garlic, minced',
+		'1/3 cup cherry tomatoes',
+		'1 pinch flaky sea salt'
+	].join('\n');
+
+	const sixLineSteps = [
+		'1. Stir flour, yeast, and kosher salt in a bowl.',
+		'2) Add warm water and olive oil until a shaggy dough forms.',
+		'Step 3: Knead for 5 minutes and let rise until doubled.',
+		'4. Stretch dough onto an oiled sheet pan.',
+		'5. Brush with beaten eggs and scatter toppings evenly.',
+		'6. Bake at 450F until crisp and golden.'
+	].join('\n');
+
+	function makeFakeForm(
+		getValidation: () => ReturnType<typeof validateRecipeDraftFields>,
+		onFocus: (label: string) => void
+	): HTMLFormElement {
+		return {
+			querySelectorAll: (selector: string) => {
+				if (selector === '.draft-ingredient') {
+					return Array.from({ length: 12 }, (_, idx) => ({
+						scrollIntoView: () => {},
+						querySelector: () => ({
+							scrollIntoView: () => {},
+							focus: () => onFocus(`ingredient-name-${idx}`)
+						})
+					}));
+				}
+				if (selector === '.draft-step') {
+					return Array.from({ length: 12 }, (_, idx) => ({
+						scrollIntoView: () => {},
+						querySelector: () => ({
+							scrollIntoView: () => {},
+							focus: () => onFocus(`step-textarea-${idx}`)
+						})
+					}));
+				}
+				return [];
+			},
+			querySelector: (selector: string) => {
+				if (selector.includes('aria-invalid')) {
+					const v = getValidation();
+					const badIdx = v.ingredients.findIndex((row) => Boolean(row?.quantity));
+					if (badIdx !== -1) {
+						return {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => onFocus(`ingredient-quantity-${badIdx}`)
+						};
+					}
+				}
+				return null;
+			}
+		} as unknown as HTMLFormElement;
+	}
+
+	// --- 1. RecipeEditor interactive test ---
+	const editorExports: { default?: any } = {};
+	let editorApi!: any;
+	const editorSandbox: Record<string, unknown> = {
+		exports: editorExports,
+		require: (id: string) => {
+			if (id in sharedClientMods) return sharedClientMods[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		Set,
+		Error,
+		Promise,
+		console
+	};
+	editorSandbox.globalThis = editorSandbox;
+	editorSandbox.__onEditorClientInit = (captured: any) => {
+		editorApi = captured;
+	};
+	runInNewContext(editorClientJs, editorSandbox);
+
+	let savedEditorRecipes: Recipe[] = [];
+	let editorCancelled = 0;
+	let editorFocused: string[] = [];
+	const blankForEditor = recipeCollectionMod.createBlankRecipe();
+	blankForEditor.title = 'Sheet Pan Flatbread';
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorExports.default(
+			{},
+			{
+				recipe: blankForEditor,
+				mode: 'create',
+				canUploadCover: false,
+				cancel: () => {
+					editorCancelled += 1;
+				},
+				save: (saved: Recipe) => {
+					savedEditorRecipes.push(saved);
+				}
+			}
+		);
+	});
+
+	try {
+		editorApi.formEl = makeFakeForm(
+			() => editorApi.validation,
+			(label) => editorFocused.push(label)
+		);
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+		// Bulk paste 10 ingredients (replaces blank starter) and 6 steps (replaces blank starter)
+		await editorApi.togglePasteIngredients();
+		editorApi.pasteIngredientsText = tenLineIngredients;
+		await editorApi.commitPastedIngredients();
+		assert.equal(editorApi.draft.ingredients.length, 10);
+		assert.deepEqual(editorApi.draft.ingredients[5], {
+			name: 'eggs',
+			quantity: 2,
+			unit: 'each'
+		});
+		assert.equal(editorFocused.at(-1), 'ingredient-name-0');
+
+		await editorApi.togglePasteSteps();
+		editorApi.pasteStepsText = sixLineSteps;
+		await editorApi.commitPastedSteps();
+		assert.equal(editorApi.draft.steps.length, 6);
+		assert.equal(editorApi.draft.steps[0], 'Stir flour, yeast, and kosher salt in a bowl.');
+		assert.equal(editorFocused.at(-1), 'step-textarea-0');
+
+		// Invalid quantities fail inline validation, focus .ingredient-quantity, and show range error
+		for (const bad of invalidSamples) {
+			editorFocused = [];
+			editorApi.updateIngredientQuantity(0, bad);
+			await editorApi.saveDraft(submitEvent);
+			assert.equal(savedEditorRecipes.length, 0);
+			assert.equal(
+				editorApi.validation.ingredients[0]?.quantity,
+				'Enter a quantity above 0 (up to 1,000,000) for ingredient 1.'
+			);
+			assert.equal(editorFocused.at(-1), 'ingredient-quantity-0');
+		}
+
+		// Valid fraction strings resolve and save positive numeric quantities
+		for (const [fractionStr, expectedValue] of fractionSamples) {
+			savedEditorRecipes = [];
+			editorApi.updateIngredientQuantity(0, fractionStr);
+			editorApi.normalizeIngredientQuantityOnBlur(0);
+			await editorApi.saveDraft(submitEvent);
+			assert.equal(savedEditorRecipes.length, 1);
+			assert.equal(savedEditorRecipes[0].ingredients[0].quantity, expectedValue);
+		}
+	} finally {
+		disposeEditor();
+	}
+
+	// Verify typing 1/2 over 0.5 in RecipeEditor keeps hasRecipeEditorChanges false on Cancel
+	const halfRecipe = structuredClone(createInitialState().recipes[0]);
+	halfRecipe.ingredients[0].quantity = 0.5;
+	editorCancelled = 0;
+	const disposeHalfEditor = svelteClient.effect_root(() => {
+		editorExports.default(
+			{},
+			{
+				recipe: halfRecipe,
+				mode: 'edit',
+				canUploadCover: false,
+				cancel: () => {
+					editorCancelled += 1;
+				},
+				save: () => {}
+			}
+		);
+	});
+	try {
+		editorApi.updateIngredientQuantity(0, '1/2');
+		editorApi.normalizeIngredientQuantityOnBlur(0);
+		await editorApi.requestCancel();
+		assert.equal(editorCancelled, 1);
+		assert.equal(editorApi.confirmingDiscard, false);
+	} finally {
+		disposeHalfEditor();
+	}
+
+	// --- 2. RecipeImport interactive test ---
+	const importExports: { default?: any } = {};
+	let importApi!: any;
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in sharedClientMods) return sharedClientMods[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		AbortController,
+		URL,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		Set,
+		Error,
+		Promise,
+		console
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onImportClientInit = (captured: any) => {
+		importApi = captured;
+	};
+	runInNewContext(importClientJs, importSandbox);
+
+	let savedImportRecipes: Recipe[] = [];
+	let importFocused: string[] = [];
+	const importStarterDraft = recipeCollectionMod.createBlankRecipe();
+	importStarterDraft.title = 'Imported Focaccia';
+	const session = {
+		...importSessionMod.emptyImportSession(),
+		draft: importStarterDraft,
+		baseline: recipeDraftMod.createDraftBaseline(importStarterDraft),
+		reviewingDraft: true
+	};
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(
+			{},
+			{
+				session,
+				capture: async () => null,
+				save: (saved: Recipe) => {
+					savedImportRecipes.push(saved);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		importApi.draftFormEl = makeFakeForm(
+			() => importApi.draftValidation,
+			(label) => importFocused.push(label)
+		);
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+		await importApi.togglePasteIngredients();
+		importApi.pasteIngredientsText = tenLineIngredients;
+		await importApi.commitPastedIngredients();
+		assert.equal(importApi.session.draft.ingredients.length, 10);
+		assert.deepEqual(importApi.session.draft.ingredients[5], {
+			name: 'eggs',
+			quantity: 2,
+			unit: 'each'
+		});
+		assert.equal(importFocused.at(-1), 'ingredient-name-0');
+
+		await importApi.togglePasteSteps();
+		importApi.pasteStepsText = sixLineSteps;
+		await importApi.commitPastedSteps();
+		assert.equal(importApi.session.draft.steps.length, 6);
+		assert.equal(importFocused.at(-1), 'step-textarea-0');
+
+		for (const bad of invalidSamples) {
+			importFocused = [];
+			importApi.updateIngredientQuantity(0, bad);
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedImportRecipes.length, 0);
+			assert.equal(
+				importApi.draftValidation.ingredients[0]?.quantity,
+				'Enter a quantity above 0 (up to 1,000,000) for ingredient 1.'
+			);
+			assert.equal(importFocused.at(-1), 'ingredient-quantity-0');
+		}
+
+		for (const [fractionStr, expectedValue] of fractionSamples) {
+			savedImportRecipes = [];
+			importApi.updateIngredientQuantity(0, fractionStr);
+			importApi.normalizeIngredientQuantityOnBlur(0);
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedImportRecipes.length, 1);
+			assert.equal(savedImportRecipes[0].ingredients[0].quantity, expectedValue);
+		}
+	} finally {
+		disposeImport();
 	}
 });

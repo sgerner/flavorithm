@@ -214,7 +214,7 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
+	import { isStandaloneRecipeUrl, parseStructuredRecipeText } from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -4041,6 +4041,13 @@
 				'POST',
 				signal
 			);
+		}
+		if (!input.image && !explicitUrl && trimmedPrompt) {
+			const localDraft = parseStructuredRecipeText(trimmedPrompt);
+			if (localDraft) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return localDraft;
+			}
 		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });

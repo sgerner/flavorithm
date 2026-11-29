@@ -420,7 +420,10 @@ function injectContinuationHook(svelteSource: string): string {
 		closeDialog,
 		generate,
 		askButler,
+		openImport,
 		captureImport,
+		openRecipeEditor,
+		saveEditedRecipe,
 		refreshNutrition,
 		scan,
 		scanPantryPhoto,
@@ -497,10 +500,13 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
+	openImport: (text?: string) => void;
 	captureImport: (
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) => Promise<unknown>;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe) => void;
 	refreshNutrition: () => Promise<void>;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
@@ -1335,6 +1341,122 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.pantryDraft, null);
 		await new Promise((resolve) => setTimeout(resolve, 0));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('captureImport parses structured recipe text locally for guests and non-AI households while preserving needAI for freeform prompts and nutritionStale on 1/2 edits', async () => {
+	let aiCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				aiCalls += 1;
+				return Response.json({
+					recipe: makeRecipe('ai-dinner', 'Quick Chickpea Skillet'),
+					assumptions: ['Generated from idea prompt.']
+				});
+			}
+			return Response.json({
+				ok: true,
+				providers: [],
+				accounts: [],
+				configured: false,
+				mode: 'unavailable'
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const structuredText = `Herbed Flatbread
+Serves 4
+Prep: 10 min | Cook: 15 min
+
+Ingredients:
+1 1/2 cups bread flour
+¾ tsp kosher salt
+1/2 cup warm water
+1 tbsp olive oil
+
+Directions:
+1. Mix flour, salt, water, and olive oil into a smooth dough.
+2. Roll thin and cook in a hot cast-iron skillet until blistered.`;
+
+		// 1. Guest without sign-in imports structured recipe text locally without needAI()
+		api.user = null;
+		api.openImport(structuredText);
+		assert.equal(api.modal, 'import');
+		const guestDraft = (await api.captureImport(
+			{ prompt: structuredText },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(guestDraft);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(aiCalls, 0);
+		assert.equal(guestDraft.recipe.title, 'Herbed Flatbread');
+		assert.equal(guestDraft.recipe.servings, 4);
+		assert.equal(guestDraft.recipe.time, 25);
+		assert.equal(guestDraft.recipe.provenance, 'manual');
+		assert.equal(guestDraft.recipe.ingredients.length, 4);
+		assert.equal(guestDraft.recipe.steps.length, 2);
+
+		// 2. Signed-in household without AI connected also imports structured text locally without Settings redirect
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+		api.openImport(structuredText);
+		const householdDraft = (await api.captureImport(
+			{ prompt: structuredText },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(householdDraft);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(aiCalls, 0);
+
+		// 3. Freeform idea prompt still invokes needAI() when unconfigured, and calls AI capture when connected
+		const freeformPrompt = 'chickpeas, tomatoes, spinach. Make a quick dinner for two.';
+		api.openImport(freeformPrompt);
+		const gatedResult = await api.captureImport(
+			{ prompt: freeformPrompt },
+			new AbortController().signal
+		);
+		assert.equal(gatedResult, null);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.equal(aiCalls, 0);
+
+		api.apiKey = 'sk-connected-key';
+		assert.equal(api.isAIReady(), true);
+		api.openImport(freeformPrompt);
+		const aiResult = (await api.captureImport(
+			{ prompt: freeformPrompt },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(aiResult);
+		assert.equal(aiCalls, 1);
+		assert.equal(aiResult.recipe.id, 'ai-dinner');
+
+		// 4. Saving an edited recipe where 1/2 replaces 0.5 preserves baseline nutritionStale in +page.svelte
+		const existing = makeRecipe('butter-biscuits', 'Butter Biscuits');
+		existing.saved = true;
+		existing.nutritionStale = false;
+		existing.ingredients = [{ name: 'Unsalted butter', quantity: 0.5, unit: 'cup' }];
+		api.kitchen.recipes = [existing];
+		api.openRecipeEditor(existing);
+		assert.ok(api.editingRecipe);
+		const updated = JSON.parse(JSON.stringify(api.editingRecipe)) as Recipe;
+		updated.ingredients[0].quantity = recipeDraftMod.parseIngredientQuantity('1/2')!;
+		api.saveEditedRecipe(updated);
+		const saved = api.kitchen.recipes.find((item) => item.id === 'butter-biscuits')!;
+		assert.equal(saved.ingredients[0].quantity, 0.5);
+		assert.equal(saved.nutritionStale, false);
+		assert.equal(api.toastMessage, 'Recipe updated.');
 	} finally {
 		harness.dispose();
 	}

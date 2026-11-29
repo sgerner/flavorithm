@@ -968,7 +968,11 @@ export function recipeNeedsNutritionRefresh(
 	if (previous.ingredients.length !== updated.ingredients.length) return true;
 	return previous.ingredients.some((item, index) => {
 		const next = updated.ingredients[index];
-		return item.name !== next.name || item.quantity !== next.quantity || item.unit !== next.unit;
+		const quantityChanged =
+			!Number.isFinite(item.quantity) ||
+			!Number.isFinite(next.quantity) ||
+			Math.abs(item.quantity - next.quantity) > 5e-7;
+		return item.name !== next.name || quantityChanged || item.unit !== next.unit;
 	});
 }
 

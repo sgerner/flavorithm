@@ -7,7 +7,8 @@ import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
 	parseRecipeIngredientLine,
-	parseRecipeServings
+	parseRecipeServings,
+	parseStructuredRecipeText
 } from '../src/lib/recipe-scraper.ts';
 import {
 	AIRequestError,
@@ -1178,4 +1179,85 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('parseStructuredRecipeText extracts structured recipes locally and returns null for freeform prompts', () => {
+	const structuredWithHeadings = `Lemon Ricotta Pancakes
+Serves: 4
+Prep time: 10 mins
+Cook time: 15 minutes
+
+Light, fluffy pancakes brightened with fresh lemon zest.
+
+Ingredients:
+For the batter:
+1 1/2 cups all-purpose flour
+¾ cup whole-milk ricotta
+2 large eggs, beaten
+1/2 cup milk
+1 tbsp lemon zest
+
+Directions:
+1. Whisk flour and lemon zest together in a bowl.
+2. Whisk ricotta, beaten eggs, and milk until smooth, then fold into dry ingredients.
+3. Cook spoonfuls on a buttered skillet until golden on both sides.`;
+
+	const parsed = parseStructuredRecipeText(structuredWithHeadings);
+	assert.ok(parsed);
+	assert.equal(parsed.recipe.title, 'Lemon Ricotta Pancakes');
+	assert.equal(parsed.recipe.servings, 4);
+	assert.equal(parsed.recipe.time, 25);
+	assert.equal(parsed.recipe.provenance, 'manual');
+	assert.equal(parsed.recipe.nutritionStale, true);
+	assert.equal(
+		parsed.recipe.description,
+		'Light, fluffy pancakes brightened with fresh lemon zest.'
+	);
+	assert.deepEqual(parsed.recipe.ingredients, [
+		{ name: 'all-purpose flour', quantity: 1.5, unit: 'cup' },
+		{ name: 'whole-milk ricotta', quantity: 0.75, unit: 'cup' },
+		{ name: 'eggs', quantity: 2, unit: 'each' },
+		{ name: 'milk', quantity: 0.5, unit: 'cup' },
+		{ name: 'lemon zest', quantity: 1, unit: 'tbsp' }
+	]);
+	assert.deepEqual(parsed.recipe.steps, [
+		'Whisk flour and lemon zest together in a bowl.',
+		'Whisk ricotta, beaten eggs, and milk until smooth, then fold into dry ingredients.',
+		'Cook spoonfuls on a buttered skillet until golden on both sides.'
+	]);
+	assert.ok(
+		backend.validateAppState({
+			...createNewUserState(),
+			recipes: [{ ...parsed.recipe, saved: true }]
+		})
+	);
+
+	const headerlessStructured = `Weeknight Garlic Pasta
+Yield: 2 servings | Total Time: 20 min
+8 oz spaghetti
+3 cloves garlic, thinly sliced
+1/4 cup olive oil
+1/2 tsp red pepper flakes
+
+1. Boil spaghetti in salted water until al dente.
+2. Gently toast garlic and red pepper flakes in olive oil, then toss with pasta.`;
+
+	const headerless = parseStructuredRecipeText(headerlessStructured);
+	assert.ok(headerless);
+	assert.equal(headerless.recipe.title, 'Weeknight Garlic Pasta');
+	assert.equal(headerless.recipe.servings, 2);
+	assert.equal(headerless.recipe.time, 20);
+	assert.equal(headerless.recipe.ingredients.length, 4);
+	assert.equal(headerless.recipe.steps.length, 2);
+
+	assert.equal(
+		parseStructuredRecipeText('chickpeas, tomatoes, spinach. Make a quick dinner for two.'),
+		null
+	);
+	assert.equal(parseStructuredRecipeText('1 cup flour'), null);
+	assert.equal(parseStructuredRecipeText('https://recipes.example.com/pancakes'), null);
+	assert.equal(
+		parseStructuredRecipeText('Quick dinner idea:\nSomething warm with lentils and curry.'),
+		null
+	);
 });
