@@ -52,6 +52,7 @@
 		toggleHidden,
 		busy,
 		initialServings,
+		focusRating = false,
 		completedSteps = $bindable<number[]>([]),
 		tab = $bindable<RecipeTab>('recipe')
 	}: {
@@ -67,6 +68,7 @@
 		toggleHidden: () => void;
 		busy: boolean;
 		initialServings?: number;
+		focusRating?: boolean;
 		completedSteps?: number[];
 		tab?: RecipeTab;
 	} = $props();
@@ -111,7 +113,24 @@
 	);
 	let recipeTabButton = $state<HTMLButtonElement | null>(null);
 	let nutritionTabButton = $state<HTMLButtonElement | null>(null);
+	let ratingBoxEl = $state<HTMLDivElement | null>(null);
 	let starButtons = $state<Array<HTMLButtonElement | null>>([]);
+	let previousFocusRatingKey = '';
+	$effect(() => {
+		const key = focusRating ? `${recipe.id}:rating` : '';
+		if (key && key !== previousFocusRatingKey) {
+			previousFocusRatingKey = key;
+			queueMicrotask(() => {
+				ratingBoxEl?.scrollIntoView?.({ block: 'nearest' });
+				const activeIndex = RATING_STARS.findIndex(
+					(star) => ratingTabIndex(recipe.rating, star) === 0
+				);
+				starButtons[activeIndex >= 0 ? activeIndex : 0]?.focus({ preventScroll: true });
+			});
+		} else if (!key) {
+			previousFocusRatingKey = '';
+		}
+	});
 
 	function adjustServings(delta: -1 | 1) {
 		const next = stepServings(servingCount, delta, lastValidServings);
@@ -133,6 +152,7 @@
 		event.preventDefault();
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
+		queueMicrotask(() => ratingBoxEl?.scrollIntoView?.({ block: 'nearest' }));
 	}
 </script>
 
@@ -386,21 +406,31 @@
 						>Refresh nutrition estimate with AI</button
 					>
 				</div>{/if}
-			<div class="rating-box">
+			<div class="rating-box" bind:this={ratingBoxEl}>
 				<div>
 					<h3 id="recipe-rating-heading">Rate this recipe</h3>
 					<p class="muted">Ratings personalize future recipes.</p>
 				</div>
 				<div class="rating-controls">
 					<div class="stars" role="radiogroup" aria-labelledby="recipe-rating-heading">
-						{#each RATING_STARS as n, index}<button
+						{#each RATING_STARS as n, index}{@const starTabIndex = ratingTabIndex(
+								recipe.rating,
+								n
+							)}<button
 								bind:this={starButtons[index]}
 								type="button"
 								role="radio"
-								tabindex={ratingTabIndex(recipe.rating, n)}
+								tabindex={starTabIndex}
+								data-autofocus={focusRating && starTabIndex === 0 ? '' : undefined}
 								aria-checked={recipe.rating === n}
 								aria-label={starRatingLabel(n)}
-								onclick={() => rate(toggleRecipeRating(recipe.rating, n))}
+								onclick={() => {
+									const nextRating = toggleRecipeRating(recipe.rating, n);
+									rate(nextRating);
+									if (nextRating !== undefined) {
+										queueMicrotask(() => ratingBoxEl?.scrollIntoView?.({ block: 'nearest' }));
+									}
+								}}
 								onkeydown={(event) => handleRatingKeydown(event, n)}
 								><Star
 									size={25}

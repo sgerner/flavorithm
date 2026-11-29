@@ -1583,6 +1583,7 @@ textarea[aria-invalid='true'] {
 	width: 100%;
 	max-height: calc(100dvh - 56px);
 	overflow: auto;
+	scroll-padding-bottom: calc(8.5rem + env(safe-area-inset-bottom));
 	background: var(--paper);
 	box-shadow: 0 25px 100px #0003;
 }
@@ -1600,7 +1601,7 @@ textarea[aria-invalid='true'] {
 	color: var(--ink);
 }
 .detail-body {
-	padding: 35px;
+	padding: 35px 35px calc(6.5rem + env(safe-area-inset-bottom));
 }
 .detail-body > h2 {
 	font-size: 34px;
@@ -1759,6 +1760,7 @@ textarea[aria-invalid='true'] {
 	gap: 20px;
 	padding: 25px 0 0;
 	margin-top: 25px;
+	scroll-margin-bottom: calc(8.5rem + env(safe-area-inset-bottom));
 	border-top: 1px solid var(--line);
 }
 .rating-box h3 {
@@ -2351,7 +2353,7 @@ textarea[aria-invalid='true'] {
 		height: 210px;
 	}
 	.detail-body {
-		padding: 25px 22px;
+		padding: 25px 22px calc(7.5rem + env(safe-area-inset-bottom));
 	}
 	.detail-body > h2 {
 		font-size: 29px;
@@ -3256,7 +3258,7 @@ textarea[aria-invalid='true'] {
 	}
 
 	.detail-body {
-		padding: 22px 16px;
+		padding: 22px 16px calc(8.5rem + env(safe-area-inset-bottom));
 	}
 
 	.detail-meta {

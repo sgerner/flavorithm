@@ -12,7 +12,11 @@ export function focusTrap(node: HTMLElement) {
 			)
 		).filter((el) => el.offsetParent !== null);
 	queueMicrotask(() => {
-		(controls()[0] || node).focus();
+		const elements = controls();
+		const preferred = elements.find(
+			(el) => el.hasAttribute('data-autofocus') && el.getAttribute('data-autofocus') !== 'false'
+		);
+		(preferred || elements[0] || node).focus();
 	});
 	function keydown(event: KeyboardEvent) {
 		if (event.key !== 'Tab') return;

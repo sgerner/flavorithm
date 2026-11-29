@@ -1079,29 +1079,40 @@ export function upsertMeal(
 	state: AppState,
 	meal: Meal,
 	now: Date = new Date(),
-	options?: { preserveSample?: boolean }
+	options?: { preserveSample?: boolean; preserveCompletion?: boolean }
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.meals.find((item) => item.id === meal.id);
 	const sourceMeal = options?.preserveSample ? meal : promoteSampleMeal(meal);
 	const {
-		completedAt: _completedAt,
+		completedAt: requestedCompletedAt,
 		leftoverServings: requestedLeftovers,
 		...baseMeal
 	} = sourceMeal;
-	if (previous?.completedAt) {
-		const rawLeftovers = requestedLeftovers ?? previous.leftoverServings;
-		const servingsLimit = Number.isFinite(baseMeal.servings) ? Math.max(0, baseMeal.servings) : 0;
+	const completedAt =
+		previous?.completedAt || (options?.preserveCompletion ? requestedCompletedAt : undefined);
+	if (completedAt) {
+		const { sample: _sample, ...completedBase } = baseMeal;
+		const rawLeftovers = requestedLeftovers ?? previous?.leftoverServings;
+		const servingsLimit = Number.isFinite(completedBase.servings)
+			? Math.max(0, completedBase.servings)
+			: 0;
 		const leftoverServings =
 			rawLeftovers === undefined || !Number.isFinite(rawLeftovers)
 				? undefined
 				: roundQuantity(Math.min(servingsLimit, Math.max(0, rawLeftovers)));
 		const nextMeal: Meal = {
-			...baseMeal,
-			completedAt: previous.completedAt,
+			...completedBase,
+			completedAt,
 			...(leftoverServings !== undefined ? { leftoverServings } : {})
 		};
-		const meals = state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item));
+		const meals = previous
+			? state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
+			: [...state.meals, nextMeal];
+		if (previous && !previous.completedAt) {
+			const weeksToRefresh = affectedWeekStarts(state.shopping, [previous.date]);
+			return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
+		}
 		return { ...state, meals };
 	}
 	const nextMeal: Meal = { ...baseMeal };
@@ -1113,12 +1124,13 @@ export function upsertMeal(
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
 }
 
-/** Remove a planned or completed meal and refresh its weekly shopping scope. */
+/** Remove a planned or completed meal and refresh its weekly shopping scope when planned. */
 export function deleteMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const removed = state.meals.find((meal) => meal.id === mealId);
 	if (!removed) return state;
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
+	if (removed.completedAt) return { ...state, meals };
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const weeksToRefresh = affectedWeekStarts(state.shopping, [removed.date]);
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
 }

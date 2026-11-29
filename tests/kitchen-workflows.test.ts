@@ -46,7 +46,14 @@ import {
 	weekStartForDate
 } from '../src/lib/kitchen-workflows.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
-import type { AppState, Ingredient, Preferences, Recipe, ShoppingItem } from '../src/lib/types.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	Preferences,
+	Recipe,
+	ShoppingItem
+} from '../src/lib/types.ts';
 
 function recipe(overrides: Partial<Recipe> = {}): Recipe {
 	return {
@@ -1198,6 +1205,127 @@ test('UI workflows and Basil commands produce identical shopping and kitchen sta
 	assert.deepEqual(
 		deleteRecipe(withSecond, 'stew', now),
 		applyButlerCommands(withSecond, [{ type: 'recipe.delete', id: 'stew' }], now).state
+	);
+});
+
+test('cooked meal deletion skips weekly shopping refresh and preserveCompletion undo restores completion and clamped leftovers', () => {
+	const now = new Date('2026-10-20T18:00:00Z');
+	const stew = recipe({
+		id: 'stew',
+		title: 'Autumn Stew',
+		servings: 4,
+		saved: true,
+		ingredients: [
+			{ name: 'carrots', quantity: 400, unit: 'g' },
+			{ name: 'vegetable broth', quantity: 500, unit: 'ml' }
+		]
+	});
+	const cookedMeal: Meal = {
+		id: 'cooked-1',
+		date: '2026-10-21',
+		slot: 'Dinner',
+		recipeId: 'stew',
+		servings: 6,
+		completedAt: '2026-10-20T17:30:00.000Z',
+		leftoverServings: 2
+	};
+	const plannedMeal: Meal = {
+		id: 'planned-2',
+		date: '2026-10-23',
+		slot: 'Dinner',
+		recipeId: 'stew',
+		servings: 4
+	};
+	const customWeeklyRow: ShoppingItem = {
+		id: 'week-edited-carrots',
+		name: 'rainbow carrots (edited)',
+		quantity: 999,
+		unit: 'g',
+		checked: false,
+		sourceKey: 'week:2026-10-19'
+	};
+	const stateWithCookedAndEditedWeek: AppState = {
+		...createNewUserState(),
+		recipes: [stew],
+		pantry: [{ id: 'p-salt', name: 'kosher salt', quantity: 100, unit: 'g', category: 'Spices' }],
+		meals: [cookedMeal, plannedMeal],
+		shopping: [customWeeklyRow]
+	};
+
+	// Deleting a cooked meal leaves weekly shopping rows (including inline edits) untouched in both UI and Basil.
+	const afterDelete = deleteMeal(stateWithCookedAndEditedWeek, cookedMeal.id, now);
+	const basilAfterDelete = applyButlerCommands(
+		stateWithCookedAndEditedWeek,
+		[{ type: 'meal.delete', id: cookedMeal.id }],
+		now
+	).state;
+	assert.deepEqual(afterDelete, basilAfterDelete);
+	assert.equal(afterDelete.meals.length, 1);
+	assert.equal(afterDelete.meals[0].id, plannedMeal.id);
+	assert.deepEqual(afterDelete.shopping, [customWeeklyRow]);
+
+	// Even when combined with an unrelated pantry edit in a single Basil proposal on an inactive week,
+	// deleting a cooked meal does not add its week to touchedWeeks or generate weekly shopping rows.
+	const cookedOnlyWeekState: AppState = {
+		...createNewUserState(),
+		recipes: [stew],
+		pantry: [{ id: 'p-salt', name: 'kosher salt', quantity: 100, unit: 'g', category: 'Spices' }],
+		meals: [cookedMeal],
+		shopping: []
+	};
+	const basilCombined = applyButlerCommands(
+		cookedOnlyWeekState,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-salt', name: 'kosher salt', quantity: 80, unit: 'g', category: 'Spices' }
+			},
+			{ type: 'meal.delete', id: cookedMeal.id }
+		],
+		now
+	).state;
+	assert.deepEqual(basilCombined.shopping, []);
+
+	// Undoing cooked meal removal with preserveCompletion restores completedAt and leftoverServings
+	// without refreshing or regenerating weekly shopping rows.
+	const restored = upsertMeal(afterDelete, cookedMeal, now, {
+		preserveSample: true,
+		preserveCompletion: true
+	});
+	assert.equal(restored.meals.length, 2);
+	const restoredCooked = restored.meals.find((meal) => meal.id === cookedMeal.id);
+	assert.deepEqual(restoredCooked, cookedMeal);
+	assert.deepEqual(restored.shopping, [customWeeklyRow]);
+
+	// Leftovers exceeding servings (and sample flags) are normalized when restoring a cooked meal.
+	const oversizedCooked: Meal = {
+		...cookedMeal,
+		id: 'cooked-oversized',
+		servings: 3,
+		leftoverServings: 8,
+		sample: true
+	};
+	const clampedRestored = upsertMeal(afterDelete, oversizedCooked, now, {
+		preserveSample: true,
+		preserveCompletion: true
+	});
+	const clampedMeal = clampedRestored.meals.find((meal) => meal.id === 'cooked-oversized');
+	assert.equal(clampedMeal?.completedAt, cookedMeal.completedAt);
+	assert.equal(clampedMeal?.leftoverServings, 3);
+	assert.equal(clampedMeal?.sample, undefined);
+
+	// Without preserveCompletion (default false), new meals via upsertMeal or Basil meal.upsert strip completedAt.
+	const unpreserved = upsertMeal(cookedOnlyWeekState, { ...cookedMeal, id: 'new-meal' }, now);
+	const createdMeal = unpreserved.meals.find((meal) => meal.id === 'new-meal');
+	assert.equal(createdMeal?.completedAt, undefined);
+	assert.equal(createdMeal?.leftoverServings, undefined);
+	assert.deepEqual(
+		unpreserved,
+		applyButlerCommands(
+			cookedOnlyWeekState,
+			[{ type: 'meal.upsert', meal: { ...cookedMeal, id: 'new-meal' } }],
+			now
+		).state
 	);
 });
 

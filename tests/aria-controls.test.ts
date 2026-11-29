@@ -608,6 +608,103 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		pressedButtons.map((btn) => accessibleName(btn, pressedIds)),
 		expectedNames
 	);
+
+	// Default RecipeDetail open (focusRating false/omitted) omits data-autofocus on all controls.
+	assert.equal(queryAll(unpressedDoc, (el) => el.attrs.has('data-autofocus')).length, 0);
+
+	// Unrated RecipeDetail with focusRating=true sets data-autofocus on Rate 1 star (tabindex=0).
+	const unratedFocusDoc = parseHtml(
+		render(RecipeDetailServer, { props: { ...baseProps, focusRating: true } }).body
+	);
+	const unratedAutofocus = queryAll(unratedFocusDoc, (el) => el.attrs.has('data-autofocus'));
+	assert.equal(unratedAutofocus.length, 1);
+	assert.equal(unratedAutofocus[0]!.attrs.get('aria-label'), 'Rate 1 star');
+	assert.equal(unratedAutofocus[0]!.attrs.get('tabindex'), '0');
+
+	// Rated RecipeDetail with focusRating=true sets data-autofocus on the selected star radio button.
+	const ratedFocusDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: { ...baseProps, recipe: { ...recipe, rating: 4 }, focusRating: true }
+		}).body
+	);
+	const ratedAutofocus = queryAll(ratedFocusDoc, (el) => el.attrs.has('data-autofocus'));
+	assert.equal(ratedAutofocus.length, 1);
+	assert.equal(ratedAutofocus[0]!.attrs.get('aria-label'), 'Rate 4 stars');
+	assert.equal(ratedAutofocus[0]!.attrs.get('tabindex'), '0');
+	assert.equal(ratedAutofocus[0]!.attrs.get('aria-checked'), 'true');
+});
+
+test('focusTrap focuses visible [data-autofocus] control before controls()[0] and restores trigger focus', async () => {
+	const { focusTrap } = await import('../src/lib/focus.ts');
+	const prevDoc = (globalThis as any).document;
+	try {
+		let focused: unknown = null;
+		const trigger = {
+			id: 'trigger',
+			isConnected: true,
+			closest: () => null,
+			focus: () => {
+				focused = trigger;
+			}
+		};
+		const closeBtn = {
+			id: 'close',
+			offsetParent: {},
+			hasAttribute: () => false,
+			getAttribute: () => null,
+			focus: () => {
+				focused = closeBtn;
+			}
+		};
+		const hiddenAutofocus = {
+			id: 'hidden-star',
+			offsetParent: null,
+			hasAttribute: (attr: string) => attr === 'data-autofocus',
+			getAttribute: (attr: string) => (attr === 'data-autofocus' ? '' : null),
+			focus: () => {
+				focused = hiddenAutofocus;
+			}
+		};
+		const activeStar = {
+			id: 'star-4',
+			offsetParent: {},
+			hasAttribute: (attr: string) => attr === 'data-autofocus',
+			getAttribute: (attr: string) => (attr === 'data-autofocus' ? '' : null),
+			focus: () => {
+				focused = activeStar;
+			}
+		};
+		let controlsList = [closeBtn, hiddenAutofocus, activeStar];
+		(globalThis as any).document = {
+			activeElement: trigger,
+			body: { style: { overflow: '' } }
+		};
+		const dialogNode = {
+			querySelectorAll: () => controlsList,
+			addEventListener: () => {},
+			removeEventListener: () => {},
+			focus: () => {
+				focused = dialogNode;
+			}
+		} as unknown as HTMLElement;
+
+		const handle = focusTrap(dialogNode);
+		await new Promise<void>((resolve) => queueMicrotask(resolve));
+		assert.equal(focused, activeStar);
+		handle.destroy();
+		await new Promise<void>((resolve) => queueMicrotask(resolve));
+		assert.equal(focused, trigger);
+
+		// Without visible [data-autofocus], focusTrap focuses controls()[0] (Close recipe).
+		controlsList = [closeBtn, hiddenAutofocus];
+		const fallbackHandle = focusTrap(dialogNode);
+		await new Promise<void>((resolve) => queueMicrotask(resolve));
+		assert.equal(focused, closeBtn);
+		fallbackHandle.destroy();
+		await new Promise<void>((resolve) => queueMicrotask(resolve));
+	} finally {
+		(globalThis as any).document = prevDoc;
+	}
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {

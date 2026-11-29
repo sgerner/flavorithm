@@ -435,6 +435,8 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = false;
+		pendingCookedUndo = null;
 		editingRecipe = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
@@ -516,6 +518,8 @@
 
 	let selected = $state<Recipe | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let selectedFocusRating = $state(false);
+	let pendingCookedUndo = $state<{ recipeId: string; undo: () => void } | null>(null);
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
 	let recipeToDelete = $state<Recipe | null>(null);
@@ -1060,6 +1064,7 @@
 	}
 	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
 		toast = message;
+		if (!undo) pendingCookedUndo = null;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		toastActionLabel = undo ? actionLabel : 'Undo';
 		toastUndo = undo
@@ -1077,6 +1082,7 @@
 					toast = '';
 					toastUndo = null;
 					toastActionLabel = 'Undo';
+					pendingCookedUndo = null;
 				}
 			},
 			undo ? 10000 : 4200
@@ -1170,15 +1176,19 @@
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
-		const removed = structuredClone($state.snapshot(meal));
+		const removed = JSON.parse(JSON.stringify($state.snapshot(meal))) as Meal;
+		const wasCooked = Boolean(removed.completedAt);
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
-		notify('Planned meal removed.', () => {
+		notify(wasCooked ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
 			if (
 				kitchen.recipes.some((recipe) => recipe.id === removed.recipeId) &&
 				!kitchen.meals.some((entry) => entry.id === removed.id)
 			) {
-				kitchen = upsertMeal(kitchen, removed, undefined, { preserveSample: true });
+				kitchen = upsertMeal(kitchen, removed, undefined, {
+					preserveSample: true,
+					preserveCompletion: true
+				});
 				pruneEditingShoppingState();
 			}
 		});
@@ -2416,6 +2426,7 @@
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
+				selectedFocusRating = false;
 				selected = recipe;
 				modal = '';
 				break;
@@ -2452,6 +2463,7 @@
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
+				selectedFocusRating = false;
 				selected = recipe;
 				modal = '';
 				break;
@@ -2576,7 +2588,15 @@
 		`${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${selected?.id ?? ''}`
 	);
 	$effect(() => {
-		if (selected && !cookingSteps[cookingSessionKey]) cookingSteps[cookingSessionKey] = [];
+		if (!selected) {
+			selectedFocusRating = false;
+			pendingCookedUndo = null;
+		} else {
+			if (!cookingSteps[cookingSessionKey]) cookingSteps[cookingSessionKey] = [];
+			if (pendingCookedUndo && pendingCookedUndo.recipeId !== selected.id) {
+				pendingCookedUndo = null;
+			}
+		}
 	});
 	async function askButler(
 		message: string,
@@ -2650,11 +2670,13 @@
 					else {
 						selectedMealServings = undefined;
 						selectedDetailTab = 'recipe';
+						selectedFocusRating = false;
 						selected = recipe;
 					}
 				} else {
 					selectedMealServings = undefined;
 					selectedDetailTab = 'recipe';
+					selectedFocusRating = false;
 					selected = recipe ?? null;
 				}
 			} else if (effect.type === 'ui') {
@@ -3172,6 +3194,7 @@
 			item.id === recipe.id ? { ...item, hidden } : item
 		);
 		selected = null;
+		selectedFocusRating = false;
 		notify(
 			hidden
 				? `${recipe.title} hidden. Show hidden recipes to find it again.`
@@ -3187,6 +3210,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = false;
 		editingRecipeMode = 'create';
 		editingRecipe = createBlankRecipe();
 	}
@@ -3195,6 +3219,7 @@
 		if (!draft) return;
 		selected = null;
 		selectedMealServings = undefined;
+		selectedFocusRating = false;
 		editingRecipeMode = 'edit';
 		editingRecipe = draft;
 	}
@@ -3206,6 +3231,7 @@
 			editingRecipeMode = 'edit';
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
+			selectedFocusRating = false;
 			selected = kitchen.recipes.find((item) => item.id === saved.id) ?? saved;
 			page = 'saved';
 			priorityPantryIds = [];
@@ -3241,6 +3267,7 @@
 		if (!recipe.saved) return;
 		recipeToDelete = recipe;
 		selected = null;
+		selectedFocusRating = false;
 		modal = 'deleteRecipe';
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
@@ -3440,6 +3467,7 @@
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
 		selected = null;
+		selectedFocusRating = false;
 		page = 'shopping';
 		notify(
 			uncheckedCount
@@ -3452,6 +3480,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = false;
 		if (slotTarget) {
 			pickingForSlot = true;
 			mealDate = slotTarget.date;
@@ -3481,6 +3510,7 @@
 			if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
+			selectedFocusRating = false;
 			selected = null;
 			resetMealDialogState();
 			modal = '';
@@ -3502,6 +3532,7 @@
 	function planRecipe(r: Recipe, servings = r.servings) {
 		resetMealDialogState();
 		plannedServings = servings;
+		selectedFocusRating = false;
 		selected = r;
 		mealDate = dateKey(new Date());
 		mealSlot = 'Dinner';
@@ -3572,18 +3603,50 @@
 		formSubmitted = false;
 		const recipeId = meal.recipeId;
 		const servingsCooked = meal.servings;
+		const previousMeals = JSON.parse(JSON.stringify(kitchen.meals)) as AppState['meals'];
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		kitchen = completeMeal(kitchen, meal.id, {
 			deductPantry,
 			leftoverServings: Math.round(leftoverServings)
 		});
 		pruneEditingShoppingState();
+		const appliedMeals = JSON.stringify(kitchen.meals);
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
 		resetMealDialogState();
 		modal = '';
 		const recipe = kitchen.recipes.find((item) => item.id === recipeId);
 		selectedMealServings = servingsCooked;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = Boolean(recipe);
 		if (recipe) selected = recipe;
-		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
+		const undoCooked = () => {
+			pendingCookedUndo = null;
+			if (
+				JSON.stringify(kitchen.meals) === appliedMeals &&
+				JSON.stringify(kitchen.pantry) === appliedPantry &&
+				JSON.stringify(kitchen.shopping) === appliedShopping
+			) {
+				kitchen.meals = previousMeals;
+				kitchen.pantry = previousPantry;
+				kitchen.shopping = previousShopping;
+				pruneEditingShoppingState();
+				if (selected?.id === recipeId) {
+					selected = null;
+					selectedMealServings = undefined;
+					selectedDetailTab = 'recipe';
+					selectedFocusRating = false;
+				}
+			} else {
+				notify('Your kitchen changed again. Review the current values before editing.');
+			}
+		};
+		pendingCookedUndo = recipe ? { recipeId, undo: undoCooked } : null;
+		notify(
+			recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.',
+			undoCooked
+		);
 	}
 	function restockPantryItems(selectedIds?: string[]) {
 		commitInlineEdits();
@@ -3688,6 +3751,7 @@
 		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = false;
 		selected = null;
 		resetMealDialogState();
 		modal = '';
@@ -3926,6 +3990,7 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
+			selectedFocusRating = false;
 		}
 		if (
 			modal === 'plan' ||
@@ -4063,7 +4128,9 @@
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
 		modal = '';
+		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedFocusRating = false;
 		selected = applied.saved;
 		page = 'saved';
 		query = '';
@@ -4083,6 +4150,7 @@
 				if (selected?.id === applied.saved.id) {
 					selected = null;
 					selectedMealServings = undefined;
+					selectedFocusRating = false;
 				}
 				if (editingRecipeMode === 'edit' && editingRecipe?.id === applied.saved.id) {
 					editingRecipe = null;
@@ -4377,6 +4445,7 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
+			selectedFocusRating = false;
 		}
 		if (!overlayOpen && !e.defaultPrevented && page === 'shopping' && editingShoppingId) {
 			e.preventDefault();
@@ -4779,6 +4848,7 @@
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
+											selectedFocusRating = false;
 											selected = recipe;
 										}}
 										aria-label={`Open ${recipe.title}`}
@@ -4807,6 +4877,7 @@
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
+											selectedFocusRating = false;
 											selected = recipe;
 										}}>{recipe.title}<ArrowUpRight size={18} /></button
 									>
@@ -5206,6 +5277,7 @@
 														onclick={() => {
 															selectedMealServings = meal.servings;
 															selectedDetailTab = 'recipe';
+															selectedFocusRating = false;
 															selected = recipe;
 														}}
 														>{#if !mobileCalendar}<img
@@ -5235,7 +5307,9 @@
 															>{/if}
 														<button
 															class="remove-meal"
-															aria-label="Remove planned meal"
+															aria-label={meal.completedAt
+																? 'Remove cooked meal'
+																: 'Remove planned meal'}
 															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
 														>
 													</div>
@@ -5251,29 +5325,42 @@
 				<section class="cooked-history">
 					<div class="section-line">
 						<h2>Cooked history</h2>
-						<span class="muted">{completedMeals.length} meals</span>
+						<span class="muted"
+							>{completedMeals.length} {completedMeals.length === 1 ? 'meal' : 'meals'}</span
+						>
 					</div>
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
 								)}{#if recipe}<article class="cooked-history-row">
-										<img
-											src={recipe.image || recipePlaceholder(recipe)}
-											onerror={(event) => recipeImageError(event, recipe)}
-											alt=""
-											width="54"
-											height="48"
-											loading="lazy"
-											decoding="async"
-										/>
-										<div>
-											<b>{recipe.title}</b><span
-												>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
-												servings{meal.leftoverServings
-													? ` · ${meal.leftoverServings} leftover`
-													: ''}</span
-											>
-										</div>
+										<button
+											type="button"
+											class="cooked-history-open"
+											onclick={() => {
+												selectedMealServings = meal.servings;
+												selectedDetailTab = 'recipe';
+												selectedFocusRating = false;
+												selected = recipe;
+											}}
+										>
+											<img
+												src={recipe.image || recipePlaceholder(recipe)}
+												onerror={(event) => recipeImageError(event, recipe)}
+												alt=""
+												width="54"
+												height="48"
+												loading="lazy"
+												decoding="async"
+											/>
+											<div>
+												<b>{recipe.title}</b><span
+													>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+													servings{meal.leftoverServings
+														? ` · ${meal.leftoverServings} leftover`
+														: ''}</span
+												>
+											</div>
+										</button>
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
@@ -5287,8 +5374,9 @@
 												>{/if}<button
 												class="text-button"
 												onclick={() => {
-													selectedMealServings = undefined;
+													selectedMealServings = meal.servings;
 													selectedDetailTab = 'recipe';
+													selectedFocusRating = true;
 													selected = recipe;
 												}}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
@@ -5513,6 +5601,7 @@
 				toast = '';
 				toastUndo = null;
 				toastActionLabel = 'Undo';
+				pendingCookedUndo = null;
 			}}
 			aria-label="Dismiss notification"><X size={16} /></button
 		>
@@ -5520,6 +5609,7 @@
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
 		initialServings={selectedMealServings ?? selected.servings}
+		focusRating={selectedFocusRating}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
 			() => cookingSteps[cookingSessionKey] ?? [],
@@ -5531,6 +5621,7 @@
 			selected = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
+			selectedFocusRating = false;
 		}}
 		save={() => saveRecipe(selected!)}
 		shop={(servings) =>
@@ -5546,6 +5637,10 @@
 		toggleHidden={() => toggleRecipeHidden(selected!)}
 		{busy}
 		rate={(n) => {
+			const preservedUndo =
+				pendingCookedUndo && toastUndo && selected?.id === pendingCookedUndo.recipeId
+					? pendingCookedUndo.undo
+					: undefined;
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
 			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
 			if (stored && stored !== selected!) {
@@ -5553,7 +5648,10 @@
 			}
 			kitchen.recipes = [...kitchen.recipes];
 			notify(
-				n === undefined ? 'Rating cleared.' : 'Rating saved. Future recipes will use your feedback.'
+				n === undefined
+					? 'Rating cleared.'
+					: 'Rating saved. Future recipes will use your feedback.',
+				preservedUndo
 			);
 		}}
 	/>{/if}
@@ -6926,7 +7024,7 @@
 		font-weight: 600;
 	}
 	.cooked-history {
-		margin: 38px 0 12px;
+		margin: 38px 0 84px;
 	}
 	.cooked-history .section-line {
 		padding-bottom: 12px;
@@ -6941,18 +7039,28 @@
 	}
 	.cooked-history-row {
 		display: grid;
-		grid-template-columns: 54px minmax(0, 1fr) auto;
+		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		gap: 12px;
 		padding: 12px 0;
 		border-bottom: 1px solid var(--line);
+	}
+	.cooked-history-open {
+		min-width: 0;
+		min-height: 44px;
+		display: grid;
+		grid-template-columns: 54px minmax(0, 1fr);
+		align-items: center;
+		gap: 12px;
+		padding: 0;
+		text-align: left;
 	}
 	.cooked-history-row img {
 		width: 54px;
 		height: 48px;
 		object-fit: cover;
 	}
-	.cooked-history-row > div {
+	.cooked-history-open > div {
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
@@ -7111,15 +7219,19 @@
 			margin-left: 44px !important;
 		}
 		.cooked-history-row {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 8px;
+		}
+		.cooked-history-open {
 			grid-template-columns: 46px minmax(0, 1fr);
-			gap: 8px 10px;
+			gap: 10px;
 		}
 		.cooked-history-row img {
 			width: 46px;
 			height: 44px;
 		}
 		.cooked-history-actions {
-			grid-column: 2;
+			padding-left: 56px;
 			justify-content: flex-start;
 		}
 	}

@@ -70,6 +70,14 @@ function injectPlannerHook(svelteSource: string): string {
 		set weekOffset(value: number) { weekOffset = value; },
 		get deductPantry() { return deductPantry; },
 		set deductPantry(value: boolean) { deductPantry = value; },
+		get leftoverServings() { return leftoverServings; },
+		set leftoverServings(value: number) { leftoverServings = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(value: number | undefined) { selectedMealServings = value; },
+		get selectedFocusRating() { return selectedFocusRating; },
+		set selectedFocusRating(value: boolean) { selectedFocusRating = value; },
 		get cookedHistoryLimit() { return cookedHistoryLimit; },
 		set cookedHistoryLimit(value: number) { cookedHistoryLimit = value; },
 		get recipesById() { return recipesById; },
@@ -84,6 +92,8 @@ function injectPlannerHook(svelteSource: string): string {
 		choosePickedRecipe,
 		openCookDialog,
 		markMealCooked,
+		removePlannedMeal,
+		handleWindowKeydown,
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
 		editPlannedMeal,
 		saveMealChanges,
@@ -109,6 +119,7 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		get toast() { return toast; },
 		get toastActionLabel() { return toastActionLabel; },
+		get toastUndo() { return toastUndo; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -169,6 +180,10 @@ type PlannerHarnessApi = {
 	readonly week: Date[];
 	weekOffset: number;
 	deductPantry: boolean;
+	leftoverServings: number;
+	selected: Recipe | null;
+	selectedMealServings: number | undefined;
+	selectedFocusRating: boolean;
 	cookedHistoryLimit: number;
 	readonly recipesById: Map<string, Recipe>;
 	readonly mealsByDateSlot: Map<string, Meal[]>;
@@ -186,6 +201,8 @@ type PlannerHarnessApi = {
 	choosePickedRecipe: (recipe: Recipe) => void;
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	removePlannedMeal: (meal: Meal) => void;
+	handleWindowKeydown: (event: KeyboardEvent) => void;
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
 	saveMealChanges: () => void;
@@ -201,6 +218,7 @@ type PlannerHarnessApi = {
 	setPantryDraftQuantity: (value: string) => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	readonly toastUndo: (() => void) | null;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -317,6 +335,13 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 
 function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?: unknown) {
 	const modMap = createModuleMap();
+	const renderedDetailProps: Array<Record<string, any>> = [];
+	modMap['#lib/components/RecipeDetail.svelte'] = {
+		__esModule: true,
+		default: (_payload: unknown, props: Record<string, any>) => {
+			renderedDetailProps.push(props);
+		}
+	};
 	const exports: { default?: any } = {};
 	let captured!: PlannerHarnessApi;
 	const sandbox: Record<string, unknown> = {
@@ -366,7 +391,7 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 	const rendered = render(exports.default, {
 		props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 	});
-	return { html: rendered.body, api: captured };
+	return { html: rendered.body, api: captured, renderedDetailProps };
 }
 
 function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolean }) {
@@ -455,6 +480,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
 		clearTimeout,
@@ -1221,6 +1247,263 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('cooked history pluralizes 1 meal, wraps rows in .cooked-history-open, labels Remove cooked meal, and passes focusRating and cooked servings to RecipeDetail', () => {
+	const recipe = makeRecipe('r-chickpeas', 'Creamy Tuscan Chickpeas');
+	recipe.servings = 2;
+
+	const zeroHistory = renderPlannerHtml((planner) => {
+		const monday = planner.dateKey(planner.week[0]);
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: [{ id: 'm-plan', date: monday, slot: 'Dinner', recipeId: recipe.id, servings: 6 }]
+		};
+	});
+	assert.match(zeroHistory.html, />0 meals</);
+	assert.match(zeroHistory.html, /aria-label="Remove planned meal"/);
+	assert.doesNotMatch(zeroHistory.html, /aria-label="Remove cooked meal"/);
+
+	const singleHistory = renderPlannerHtml((planner) => {
+		const monday = planner.dateKey(planner.week[0]);
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: [
+				{
+					id: 'm-cooked-1',
+					date: monday,
+					slot: 'Dinner',
+					recipeId: recipe.id,
+					servings: 6,
+					leftoverServings: 2,
+					completedAt: '2026-11-23T19:00:00.000Z'
+				},
+				{
+					id: 'm-planned-2',
+					date: monday,
+					slot: 'Lunch',
+					recipeId: recipe.id,
+					servings: 4
+				}
+			]
+		};
+		planner.selected = recipe;
+		planner.selectedMealServings = 6;
+		planner.selectedFocusRating = true;
+	});
+
+	assert.match(singleHistory.html, />1 meal</);
+	assert.doesNotMatch(singleHistory.html, />1 meals</);
+	assert.match(singleHistory.html, /aria-label="Remove cooked meal"/);
+	assert.match(singleHistory.html, /aria-label="Remove planned meal"/);
+	assert.match(
+		singleHistory.html,
+		/<article class="cooked-history-row[^"]*">\s*<button[^>]*type="button"[^>]*class="cooked-history-open[^"]*"[^>]*>\s*<img[^>]*src="\/covers\/r-chickpeas\.jpg"[\s\S]*?<b[^>]*>Creamy Tuscan Chickpeas<\/b><span[^>]*>[^<]*· 6\s+servings · 2 leftover<\/span>\s*<\/div>\s*<\/button>/
+	);
+	assert.equal(singleHistory.renderedDetailProps.length, 1);
+	assert.equal(singleHistory.renderedDetailProps[0].initialServings, 6);
+	assert.equal(singleHistory.renderedDetailProps[0].focusRating, true);
+
+	// Verify template handlers in +page.svelte set cooked servings and appropriate focusRating flags.
+	assert.match(
+		rawPageSource,
+		/class="cooked-history-open"\s+onclick=\{\(\)\s*=>\s*\{\s*selectedMealServings\s*=\s*meal\.servings;\s*selectedDetailTab\s*=\s*'recipe';\s*selectedFocusRating\s*=\s*false;\s*selected\s*=\s*recipe;\s*\}\}/
+	);
+	assert.match(
+		rawPageSource,
+		/onclick=\{\(\)\s*=>\s*\{\s*selectedMealServings\s*=\s*meal\.servings;\s*selectedDetailTab\s*=\s*'recipe';\s*selectedFocusRating\s*=\s*true;\s*selected\s*=\s*recipe;\s*\}\}\s*>\{recipe\.rating\s*\?\s*'View rating'\s*:\s*'Rate recipe'\}/
+	);
+});
+
+test('markMealCooked sets cooked servings and focusRating, restores snapshots after rating on Undo, and guards stale edits', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('r-salmon', 'Sheet-Pan Harissa Salmon');
+		recipe.servings = 2;
+		recipe.ingredients = [
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		];
+		const meal: Meal = {
+			id: 'meal-salmon',
+			date: '2026-11-23',
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 6
+		};
+		const secondMeal: Meal = {
+			id: 'meal-salmon-2',
+			date: '2026-11-24',
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 4
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 5, unit: 'tbsp', category: 'Pantry' }],
+			recipes: [recipe],
+			meals: [meal, secondMeal],
+			shopping: [
+				{
+					id: 'checked-garlic',
+					name: 'garlic',
+					quantity: 6,
+					unit: 'clove',
+					checked: true,
+					sourceKey: 'week:2026-11-23'
+				}
+			]
+		};
+
+		api.openCookDialog(meal);
+		api.deductPantry = true;
+		api.leftoverServings = 2;
+		await api.markMealCooked();
+
+		assert.equal(api.selected?.id, recipe.id);
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedFocusRating, true);
+		assert.match(api.toast, /Marked cooked\. How did you like Sheet-Pan Harissa Salmon\?/);
+		assert.equal(typeof api.toastUndo, 'function');
+		assert.equal(api.kitchen.pantry[0].quantity, 2);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-garlic'),
+			false
+		);
+
+		// Rating the recipe mutates recipes and preferences, but Undo still restores meals, pantry, and shopping and closes RecipeDetail.
+		const undoFirst = api.toastUndo!;
+		api.rateRecipe(api.kitchen.recipes[0], 5);
+		assert.equal(api.kitchen.recipes[0].rating, 5);
+		undoFirst();
+
+		assert.equal(api.kitchen.meals.find((entry) => entry.id === meal.id)?.completedAt, undefined);
+		assert.equal(
+			api.kitchen.meals.find((entry) => entry.id === meal.id)?.leftoverServings,
+			undefined
+		);
+		assert.equal(api.kitchen.pantry[0].quantity, 5);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 6);
+		assert.equal(api.kitchen.recipes[0].rating, 5);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedFocusRating, false);
+
+		// Stale-state check: changing pantry, meals, or shopping before Undo shows standard notice instead of overwriting.
+		api.openCookDialog(secondMeal);
+		api.deductPantry = true;
+		await api.markMealCooked();
+		assert.equal(api.selectedFocusRating, true);
+		const undoSecond = api.toastUndo!;
+		api.kitchen.pantry = [
+			...api.kitchen.pantry,
+			{ id: 'p-lemon', name: 'lemon', quantity: 2, unit: 'whole', category: 'Produce' }
+		];
+		undoSecond();
+		assert.match(
+			api.toast,
+			/Your kitchen changed again\. Review the current values before editing\./
+		);
+		assert.ok(api.kitchen.meals.find((entry) => entry.id === secondMeal.id)?.completedAt);
+		assert.equal(api.kitchen.pantry.length, 2);
+
+		// Escape resets selectedFocusRating when closing RecipeDetail.
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			preventDefault: () => {}
+		} as KeyboardEvent);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedFocusRating, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('removePlannedMeal announces Cooked meal removed, preserves completion and clamped leftovers on Undo, and guards deleted recipes or duplicate IDs', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('r-chili', 'Smoky Bean Chili');
+		const cookedMeal: Meal = {
+			id: 'cooked-chili',
+			date: '2026-11-23',
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 4,
+			completedAt: '2026-11-23T19:30:00.000Z',
+			leftoverServings: 9
+		};
+		const plannedMeal: Meal = {
+			id: 'planned-chili',
+			date: '2026-11-25',
+			slot: 'Lunch',
+			recipeId: recipe.id,
+			servings: 2,
+			sample: true
+		};
+		const untouchedShopping = [
+			{
+				id: 'custom-week-row',
+				name: 'olive oil (custom)',
+				quantity: 3,
+				unit: 'tbsp',
+				checked: false,
+				sourceKey: 'week:2026-11-23'
+			}
+		];
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: [cookedMeal, plannedMeal],
+			shopping: structuredClone(untouchedShopping)
+		};
+
+		api.removePlannedMeal(cookedMeal);
+		assert.equal(api.toast, 'Cooked meal removed.');
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.deepEqual(api.kitchen.shopping, untouchedShopping);
+
+		api.toastUndo?.();
+		const restoredCooked = api.kitchen.meals.find((entry) => entry.id === cookedMeal.id);
+		assert.ok(restoredCooked);
+		assert.equal(restoredCooked.completedAt, '2026-11-23T19:30:00.000Z');
+		assert.equal(restoredCooked.leftoverServings, 4);
+		assert.deepEqual(api.kitchen.shopping, untouchedShopping);
+
+		// Skipping Undo when meal ID already exists or recipe was deleted.
+		api.removePlannedMeal(restoredCooked);
+		const duplicateUndo = api.toastUndo!;
+		api.kitchen.meals = [...api.kitchen.meals, { ...restoredCooked, leftoverServings: 1 }];
+		duplicateUndo();
+		assert.equal(
+			api.kitchen.meals.find((entry) => entry.id === cookedMeal.id)?.leftoverServings,
+			1
+		);
+
+		api.removePlannedMeal(api.kitchen.meals.find((entry) => entry.id === cookedMeal.id)!);
+		const deletedRecipeUndo = api.toastUndo!;
+		api.kitchen.recipes = [];
+		deletedRecipeUndo();
+		assert.equal(
+			api.kitchen.meals.some((entry) => entry.id === cookedMeal.id),
+			false
+		);
+
+		// Planned meal removal still announces Planned meal removed. and preserves sample on Undo.
+		api.kitchen.recipes = [recipe];
+		api.removePlannedMeal(plannedMeal);
+		assert.equal(api.toast, 'Planned meal removed.');
+		api.toastUndo?.();
+		const restoredPlanned = api.kitchen.meals.find((entry) => entry.id === plannedMeal.id);
+		assert.equal(restoredPlanned?.sample, true);
+		assert.equal(restoredPlanned?.completedAt, undefined);
 	} finally {
 		harness.dispose();
 	}
