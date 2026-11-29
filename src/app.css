@@ -1213,14 +1213,25 @@ main {
 	background: var(--green);
 	transition: width 0.35s;
 }
-.shopping-filters {
+.shopping-filters,
+.stock-filters,
+.expiry-filters {
 	display: flex;
 	gap: 8px;
 	flex-wrap: wrap;
+}
+.shopping-filters {
 	margin: 0 0 6px;
 }
-.shopping-filters button {
+.stock-filters,
+.expiry-filters {
+	margin: 0;
+}
+.shopping-filters button,
+.stock-filters button,
+.expiry-filters button {
 	min-height: 44px;
+	min-width: 44px;
 	display: inline-flex;
 	align-items: center;
 	gap: 9px;
@@ -1229,14 +1240,18 @@ main {
 	background: var(--surface);
 	font-size: 14px;
 }
-.shopping-filters button.active {
+.shopping-filters button.active,
+.stock-filters button.active,
+.expiry-filters button.active {
 	padding: 7px 11px;
 	background: var(--chip-active-bg);
 	color: var(--ink);
 	border: 2px solid var(--chip-active-border);
 	font-weight: 700;
 }
-.shopping-filters button span {
+.shopping-filters .filter-count,
+.stock-filters .filter-count,
+.expiry-filters .filter-count {
 	min-width: 22px;
 	padding: 2px 5px;
 	background: color-mix(in srgb, currentColor 12%, transparent);
@@ -3147,22 +3162,51 @@ textarea[aria-invalid='true'] {
 		margin: 14px 0 12px;
 	}
 
-	.shopping-filters {
+	.shopping-filters,
+	.stock-filters,
+	.expiry-filters {
 		display: grid;
+	}
+
+	.shopping-filters {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		margin: 0 0 4px;
 	}
 
-	.shopping-filters button {
+	.stock-filters,
+	.expiry-filters {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		width: 100%;
+	}
+
+	.shopping-filters button,
+	.stock-filters button,
+	.expiry-filters button {
 		min-height: 44px;
+		min-width: 44px;
 		justify-content: center;
+	}
+
+	.shopping-filters button {
 		gap: 6px;
 		padding-inline: 8px;
 		font-size: 13px;
 	}
 
+	.stock-filters button,
+	.expiry-filters button {
+		gap: 5px;
+		padding-inline: 6px;
+		font-size: 12px;
+	}
+
 	.shopping-filters button.active {
 		padding-inline: 7px;
+	}
+
+	.stock-filters button.active,
+	.expiry-filters button.active {
+		padding-inline: 5px;
 	}
 
 	.shopping-row {
@@ -5092,6 +5136,8 @@ textarea[aria-invalid='true'] {
 	.filter-tabs button.active,
 	.theme-grid button.active,
 	.shopping-filters button.active,
+	.stock-filters button.active,
+	.expiry-filters button.active,
 	.steps-list li button.done,
 	.check-box.checked,
 	.quiz-options.quiz-time input:checked + span {
