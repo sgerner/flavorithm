@@ -1,4 +1,4 @@
-import { chatGPTResponse, listChatGPTModels } from './chatgpt-inference.ts';
+import { chatGPTResponse, listChatGPTModels, unwrapCatalogFetcher } from './chatgpt-inference.ts';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
@@ -12,9 +12,10 @@ import {
 	type ScrapedRecipeMetadata
 } from '#lib/recipe-scraper.ts';
 import type { Ingredient, Preferences, Recipe } from '#lib/types.ts';
-import { PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
+import { getCompatibleCapabilities, PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
 import {
 	formatRetryWait,
+	hasReasoningControls,
 	modelMetadata,
 	parseRetryAfter,
 	type ConnectionProvider,
@@ -395,6 +396,179 @@ function nutritionJsonSchema() {
 	};
 }
 
+function appendSchemaDescription(existing: string | undefined, note: string): string {
+	const trimmed = existing?.trim() ?? '';
+	if (!trimmed) return note;
+	return `${trimmed} (${note})`;
+}
+
+export function normalizeAnthropicJsonSchema(
+	schema: unknown,
+	propertyName?: string
+): Record<string, unknown> {
+	if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return {};
+	const node = schema as Record<string, unknown>;
+
+	if (
+		node.type === 'object' &&
+		!node.properties &&
+		node.additionalProperties !== undefined &&
+		node.additionalProperties !== false
+	) {
+		const keyField = propertyName === 'ratings' ? 'recipeId' : 'key';
+		const valueField = propertyName === 'ratings' ? 'rating' : 'value';
+		const keySchema = normalizeAnthropicJsonSchema(
+			node.propertyNames && typeof node.propertyNames === 'object'
+				? node.propertyNames
+				: { type: 'string' }
+		);
+		const valueSchema = normalizeAnthropicJsonSchema(
+			typeof node.additionalProperties === 'object' ? node.additionalProperties : { type: 'string' }
+		);
+		const note =
+			keyField === 'recipeId'
+				? 'Array of { recipeId, rating } entries.'
+				: `Array of { ${keyField}, ${valueField} } entries.`;
+		return {
+			type: 'array',
+			description: appendSchemaDescription(
+				typeof node.description === 'string' ? node.description : undefined,
+				note
+			),
+			items: {
+				type: 'object',
+				properties: {
+					[keyField]: keySchema,
+					[valueField]: valueSchema
+				},
+				required: [keyField, valueField],
+				additionalProperties: false
+			}
+		};
+	}
+
+	const result: Record<string, unknown> = {};
+	const constraints: string[] = [];
+
+	for (const boundKey of [
+		'minimum',
+		'maximum',
+		'exclusiveMinimum',
+		'exclusiveMaximum',
+		'multipleOf',
+		'minLength',
+		'maxLength',
+		'maxItems',
+		'minProperties',
+		'maxProperties'
+	] as const) {
+		if (typeof node[boundKey] === 'number') {
+			constraints.push(`${boundKey}: ${node[boundKey]}`);
+		}
+	}
+	if (typeof node.minItems === 'number') {
+		if (node.minItems === 0 || node.minItems === 1) {
+			result.minItems = node.minItems;
+		} else {
+			constraints.push(`minItems: ${node.minItems}`);
+		}
+	}
+	if (node.uniqueItems === true) {
+		constraints.push('uniqueItems: true');
+	}
+
+	for (const passthroughKey of [
+		'type',
+		'const',
+		'enum',
+		'format',
+		'pattern',
+		'default',
+		'title',
+		'$ref'
+	] as const) {
+		if (node[passthroughKey] !== undefined) {
+			result[passthroughKey] = Array.isArray(node[passthroughKey])
+				? [...(node[passthroughKey] as unknown[])]
+				: node[passthroughKey];
+		}
+	}
+
+	if (Array.isArray(node.required)) {
+		result.required = [...node.required];
+	}
+
+	if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
+		result.properties = Object.fromEntries(
+			Object.entries(node.properties as Record<string, unknown>).map(([key, propSchema]) => [
+				key,
+				normalizeAnthropicJsonSchema(propSchema, key)
+			])
+		);
+	}
+
+	if (Array.isArray(node.items)) {
+		result.items = node.items.map((item) => normalizeAnthropicJsonSchema(item));
+	} else if (node.items && typeof node.items === 'object') {
+		result.items = normalizeAnthropicJsonSchema(node.items);
+	}
+
+	const unionBranches = [
+		...(Array.isArray(node.anyOf) ? node.anyOf : []),
+		...(Array.isArray(node.oneOf) ? node.oneOf : [])
+	].map((branch) => normalizeAnthropicJsonSchema(branch));
+	if (unionBranches.length > 0) {
+		result.anyOf = unionBranches;
+	}
+
+	if (Array.isArray(node.allOf)) {
+		result.allOf = node.allOf.map((branch) => normalizeAnthropicJsonSchema(branch));
+	}
+
+	for (const defsKey of ['$defs', 'definitions'] as const) {
+		const defs = node[defsKey];
+		if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
+			result[defsKey] = Object.fromEntries(
+				Object.entries(defs as Record<string, unknown>).map(([key, defSchema]) => [
+					key,
+					normalizeAnthropicJsonSchema(defSchema)
+				])
+			);
+		}
+	}
+
+	const isObjectType =
+		node.type === 'object' ||
+		(Array.isArray(node.type) && node.type.includes('object')) ||
+		result.properties !== undefined;
+	if (isObjectType) {
+		result.additionalProperties = false;
+	}
+
+	const existingDescription = typeof node.description === 'string' ? node.description : undefined;
+	if (constraints.length > 0) {
+		result.description = appendSchemaDescription(
+			existingDescription,
+			`Constraints: ${constraints.join(', ')}.`
+		);
+	} else if (existingDescription !== undefined) {
+		result.description = existingDescription;
+	}
+
+	return result;
+}
+
+const ANTHROPIC_JSON_SCHEMAS: Record<
+	keyof typeof SUPPORTED_JSON_SCHEMAS,
+	Record<string, unknown>
+> = {
+	chat: normalizeAnthropicJsonSchema(SUPPORTED_JSON_SCHEMAS.chat),
+	generate: normalizeAnthropicJsonSchema(SUPPORTED_JSON_SCHEMAS.generate),
+	capture: normalizeAnthropicJsonSchema(SUPPORTED_JSON_SCHEMAS.capture),
+	vision: normalizeAnthropicJsonSchema(SUPPORTED_JSON_SCHEMAS.vision),
+	nutrition: normalizeAnthropicJsonSchema(SUPPORTED_JSON_SCHEMAS.nutrition)
+};
+
 type AIRequest = z.infer<typeof AIRequestSchema>;
 type ModelResultSchema = keyof typeof SUPPORTED_JSON_SCHEMAS;
 type Fetcher = typeof fetch;
@@ -542,11 +716,17 @@ export function validateAIRequest(
 	return request;
 }
 
+export type ChatGPTConnectionContext = {
+	accessToken: string;
+	codex?: boolean;
+	catalogFetcher?: Fetcher;
+};
+
 export async function runAIRequest(
 	input: unknown,
 	fetcher: Fetcher = fetch,
 	pageFetcher: SecureRecipePageFetcher = secureRecipePageFetcher,
-	connection?: { accessToken: string; codex?: boolean },
+	connection?: ChatGPTConnectionContext,
 	requestSignal?: AbortSignal,
 	onValidated?: () => void
 ) {
@@ -616,6 +796,48 @@ export async function runAIRequest(
 	return validateResult(request.action, modelResult);
 }
 
+export function enrichChatGPTModelCatalog<
+	T extends { providers: Array<{ id: string; name: string; models: ConnectionModel[] }> }
+>(accountCatalog: T, publicCatalog: SupportedModelResponse | null | undefined): T {
+	const openai = publicCatalog?.providers.find((provider) => provider.id === 'openai');
+	if (!openai) return accountCatalog;
+	for (const provider of accountCatalog.providers) {
+		for (const model of provider.models) {
+			if (hasReasoningControls(model.reasoning)) continue;
+			const metadata = openai.models.find((candidate) => candidate.id === model.id);
+			if (metadata?.reasoning?.efforts.length) {
+				model.reasoning = {
+					efforts: [...metadata.reasoning.efforts],
+					toggle: false
+				};
+			} else {
+				delete model.reasoning;
+			}
+		}
+	}
+	return accountCatalog;
+}
+
+export async function resolveChatGPTModelCatalog(
+	accessToken: string,
+	accountFetcher: Fetcher,
+	loadPublicCatalog: () => Promise<SupportedModelResponse | null>,
+	targetModelId?: string
+): Promise<Awaited<ReturnType<typeof listChatGPTModels>>> {
+	const accountCatalog = await listChatGPTModels(accessToken, accountFetcher);
+	const models = accountCatalog.providers[0]?.models ?? [];
+	const needsEnrichment =
+		targetModelId !== undefined
+			? (() => {
+					const matched = models.find((candidate) => candidate.id === targetModelId);
+					return Boolean(matched && !hasReasoningControls(matched.reasoning));
+				})()
+			: models.some((candidate) => !hasReasoningControls(candidate.reasoning));
+	if (!needsEnrichment) return accountCatalog;
+	const publicCatalog = await loadPublicCatalog();
+	return enrichChatGPTModelCatalog(accountCatalog, publicCatalog);
+}
+
 async function validateProviderAndReasoning(
 	input: {
 		provider?: string;
@@ -623,7 +845,7 @@ async function validateProviderAndReasoning(
 		apiKey?: string;
 		reasoning?: ReasoningSettings;
 	},
-	connection: { accessToken: string; codex?: boolean } | undefined,
+	connection: ChatGPTConnectionContext | undefined,
 	requestFetcher: Fetcher,
 	requestSignal?: AbortSignal,
 	onBeforeCatalogFetch?: () => void
@@ -655,18 +877,24 @@ async function validateProviderAndReasoning(
 	}
 	if (reasoning && Object.keys(reasoning).length) {
 		onBeforeCatalogFetch?.();
-		const catalog = connection?.codex
-			? await listChatGPTModels(connection.accessToken, requestFetcher)
-			: await getPublicModelCatalog(requestFetcher);
+		const baseCatalogFetcher = connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher);
+		const catalog = await awaitWithRequestSignal(
+			provider === 'chatgpt'
+				? resolveChatGPTModelCatalog(
+						selectedApiKey,
+						requestFetcher,
+						() => getPublicModelCatalog(baseCatalogFetcher).catch(() => null),
+						selectedModel
+					)
+				: getPublicModelCatalog(baseCatalogFetcher),
+			requestSignal
+		);
 		assertRequestActive(requestSignal);
 		const metadata: ConnectionModel['reasoning'] = catalog.providers
-			.find(
-				(p) =>
-					p.id === (connection?.codex ? 'chatgpt' : provider === 'chatgpt' ? 'openai' : provider)
-			)
+			.find((p) => p.id === (provider === 'chatgpt' ? 'chatgpt' : provider))
 			?.models.find((m) => m.id === selectedModel)?.reasoning;
 		if (
-			!metadata ||
+			!hasReasoningControls(metadata) ||
 			(reasoning.effort && !metadata.efforts.includes(reasoning.effort)) ||
 			(reasoning.enabled !== undefined && !metadata.toggle) ||
 			(reasoning.budgetTokens !== undefined &&
@@ -822,6 +1050,16 @@ function parseDataImage(image: string | undefined) {
 
 const underlyingFetchers = new WeakMap<Fetcher, Fetcher>();
 
+function unwrapBaseFetcher(fetcher: Fetcher): Fetcher {
+	let current = fetcher;
+	for (let depth = 0; depth < 8; depth += 1) {
+		const next = underlyingFetchers.get(current) ?? unwrapCatalogFetcher(current);
+		if (!next || next === current) break;
+		current = next;
+	}
+	return current;
+}
+
 function withRequestSignal(fetcher: Fetcher, requestSignal?: AbortSignal): Fetcher {
 	if (!requestSignal) return fetcher;
 	const wrapped: Fetcher = async (input, init) => {
@@ -843,6 +1081,27 @@ function withRequestSignal(fetcher: Fetcher, requestSignal?: AbortSignal): Fetch
 function assertRequestActive(requestSignal?: AbortSignal) {
 	if (requestSignal?.aborted) {
 		throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
+	}
+}
+
+async function awaitWithRequestSignal<T>(
+	pending: Promise<T>,
+	requestSignal?: AbortSignal
+): Promise<T> {
+	if (!requestSignal) return pending;
+	assertRequestActive(requestSignal);
+	let onAbort: (() => void) | undefined;
+	const aborted = new Promise<never>((_, reject) => {
+		onAbort = () =>
+			reject(
+				new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' })
+			);
+		requestSignal.addEventListener('abort', onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([pending, aborted]);
+	} finally {
+		if (onAbort) requestSignal.removeEventListener('abort', onAbort);
 	}
 }
 
@@ -874,17 +1133,20 @@ export function compatibleReasoning(
 		(!settings.effort && settings.enabled === undefined && settings.budgetTokens === undefined)
 	)
 		return {};
-	if (provider === 'openrouter')
-		return {
-			reasoning: {
-				...(settings.effort ? { effort: settings.effort } : {}),
-				...(settings.enabled !== undefined ? { enabled: settings.enabled } : {}),
-				...(settings.budgetTokens !== undefined ? { max_tokens: settings.budgetTokens } : {})
-			}
+	if (provider === 'openrouter') {
+		const reasoning = {
+			...(settings.effort ? { effort: settings.effort } : {}),
+			...(settings.enabled !== undefined ? { enabled: settings.enabled } : {}),
+			...(settings.budgetTokens !== undefined ? { max_tokens: settings.budgetTokens } : {})
 		};
+		return Object.keys(reasoning).length ? { reasoning } : {};
+	}
+	const capabilities = getCompatibleCapabilities(provider);
 	return {
-		...(settings.effort ? { reasoning_effort: settings.effort } : {}),
-		...(provider === 'deepseek' && settings.enabled !== undefined
+		...(capabilities?.reasoningEffort && settings.effort
+			? { reasoning_effort: settings.effort }
+			: {}),
+		...(capabilities?.thinkingToggle && settings.enabled !== undefined
 			? { thinking: { type: settings.enabled ? 'enabled' : 'disabled' } }
 			: {})
 	};
@@ -1082,7 +1344,7 @@ async function callOpenAICompatible(
 					{ role: 'system', content: promptFor(action) },
 					{ role: 'user', content: userContent }
 				],
-				...(['openai', 'openrouter'].includes(provider)
+				...(getCompatibleCapabilities(provider)?.jsonObject
 					? { response_format: { type: 'json_object' } }
 					: {}),
 				[provider === 'openai' ? 'max_completion_tokens' : 'max_tokens']: outputTokenBudget(
@@ -1179,7 +1441,7 @@ async function callAnthropic(
 					...(reasoning?.effort ? { effort: reasoning.effort } : {}),
 					format: {
 						type: 'json_schema',
-						schema: SUPPORTED_JSON_SCHEMAS[action]
+						schema: ANTHROPIC_JSON_SCHEMAS[action]
 					}
 				}
 			}),
@@ -1209,21 +1471,248 @@ async function callAnthropic(
 	const content = Array.isArray(body?.content)
 		? body.content.find((block: any) => block?.type === 'text')?.text
 		: undefined;
-	return parseModelJson(content);
+	const parsed = parseModelJson(content);
+	return action === 'chat' ? normalizeAnthropicChatResult(parsed) : parsed;
 }
 
-function parseModelJson(value: unknown): unknown {
+function normalizeAnthropicChatResult(value: unknown): unknown {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+	const envelope = value as Record<string, unknown>;
+	if (!Array.isArray(envelope.commands)) return value;
+	const commands = envelope.commands.map((command) => {
+		if (!command || typeof command !== 'object' || Array.isArray(command)) return command;
+		const cmdRecord = command as Record<string, unknown>;
+		if (cmdRecord.type !== 'preferences.update') return command;
+		const prefs = cmdRecord.preferences;
+		if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) return command;
+		const prefsRecord = prefs as Record<string, unknown>;
+		if (!Array.isArray(prefsRecord.ratings)) return command;
+		const ratingsEntries = new Map<string, unknown>();
+		for (const entry of prefsRecord.ratings) {
+			if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+				return command;
+			}
+			const entryRecord = entry as Record<string, unknown>;
+			if (typeof entryRecord.recipeId !== 'string' || !('rating' in entryRecord)) {
+				return command;
+			}
+			ratingsEntries.set(entryRecord.recipeId, entryRecord.rating);
+		}
+		return {
+			...cmdRecord,
+			preferences: {
+				...prefsRecord,
+				ratings: Object.fromEntries(ratingsEntries)
+			}
+		};
+	});
+	return {
+		...envelope,
+		commands
+	};
+}
+
+function tryParseJson(source: string): { ok: true; value: unknown } | { ok: false } {
+	if (!source) return { ok: false };
+	try {
+		return { ok: true, value: JSON.parse(source) };
+	} catch {
+		return { ok: false };
+	}
+}
+
+function unwrapSingleOuterFence(source: string): string | undefined {
+	if (!source.startsWith('```') || !source.endsWith('```') || source.length < 6) return undefined;
+	const bodyEnd = source.length - 3;
+	const firstLineBreak = source.indexOf('\n', 3);
+	let bodyStart = 3;
+	if (firstLineBreak !== -1 && firstLineBreak < bodyEnd) {
+		const lang = source.slice(3, firstLineBreak).trim();
+		if (lang.includes('`')) return undefined;
+		bodyStart = firstLineBreak + 1;
+	} else {
+		const afterTicks = source.slice(3, bodyEnd);
+		if (afterTicks.toLowerCase().startsWith('json')) {
+			const nextChar = afterTicks[4];
+			if (
+				nextChar === ' ' ||
+				nextChar === '\t' ||
+				nextChar === '\r' ||
+				nextChar === '{' ||
+				nextChar === '['
+			) {
+				bodyStart = 7;
+			}
+		}
+	}
+	if (bodyStart > bodyEnd) return undefined;
+	return source.slice(bodyStart, bodyEnd).trim();
+}
+
+function findReasoningTag(
+	lower: string,
+	tags: readonly ('<think>' | '<thinking>' | '</think>' | '</thinking>')[],
+	fromIndex: number
+): { index: number; tag: string } | undefined {
+	let bestIndex = -1;
+	let bestTag = '';
+	for (const tag of tags) {
+		const idx = lower.indexOf(tag, fromIndex);
+		if (idx !== -1 && (bestIndex === -1 || idx < bestIndex)) {
+			bestIndex = idx;
+			bestTag = tag;
+		}
+	}
+	return bestIndex === -1 ? undefined : { index: bestIndex, tag: bestTag };
+}
+
+function stripReasoningBlocks(source: string): string {
+	const lower = source.toLowerCase();
+	const parts: string[] = [];
+	let cursor = 0;
+	let seenVisibleText = false;
+
+	while (cursor < source.length) {
+		const nextOpen = findReasoningTag(lower, ['<think>', '<thinking>'], cursor);
+		const nextClose = findReasoningTag(lower, ['</think>', '</thinking>'], cursor);
+		if (!nextOpen && !nextClose) {
+			parts.push(source.slice(cursor));
+			break;
+		}
+		if (nextClose && (!nextOpen || nextClose.index < nextOpen.index)) {
+			if (!seenVisibleText) {
+				// Chat templates that prefill `<think>` emit reasoning followed by an orphan `</think>`.
+				parts.length = 0;
+			} else {
+				const segment = source.slice(cursor, nextClose.index);
+				if (segment.trim()) seenVisibleText = true;
+				parts.push(segment);
+			}
+			cursor = nextClose.index + nextClose.tag.length;
+			continue;
+		}
+		if (nextOpen) {
+			const before = source.slice(cursor, nextOpen.index);
+			if (before.trim()) seenVisibleText = true;
+			parts.push(before);
+			const expectedClose = nextOpen.tag === '<thinking>' ? '</thinking>' : '</think>';
+			const closeIdx = lower.indexOf(expectedClose, nextOpen.index + nextOpen.tag.length);
+			if (closeIdx === -1) {
+				// Truncated/unclosed reasoning block: ignore incomplete trailing thought text.
+				break;
+			}
+			cursor = closeIdx + expectedClose.length;
+		}
+	}
+
+	return parts.join('');
+}
+
+function extractBalancedJsonObject(source: string): { ok: true; value: unknown } | { ok: false } {
+	let depth = 0;
+	let start = -1;
+	let inString = false;
+	let escaped = false;
+
+	for (let index = 0; index < source.length; index += 1) {
+		const ch = source[index];
+		if (depth === 0) {
+			if (ch === '{') {
+				depth = 1;
+				start = index;
+				inString = false;
+				escaped = false;
+			}
+			continue;
+		}
+		if (inString) {
+			if (escaped) {
+				escaped = false;
+			} else if (ch === '\\') {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+		} else if (ch === '{') {
+			depth += 1;
+		} else if (ch === '}') {
+			depth -= 1;
+			if (depth === 0) {
+				const parsed = tryParseJson(source.slice(start, index + 1));
+				if (parsed.ok) return parsed;
+				start = -1;
+			}
+		}
+	}
+	return { ok: false };
+}
+
+function parseInnerFencedJson(source: string): { ok: true; value: unknown } | { ok: false } {
+	let cursor = 0;
+	while (cursor < source.length) {
+		const fenceStart = source.indexOf('```', cursor);
+		if (fenceStart === -1) break;
+		const afterOpen = fenceStart + 3;
+		const fenceEnd = source.indexOf('```', afterOpen);
+		if (fenceEnd === -1) break;
+		const lineBreak = source.indexOf('\n', afterOpen);
+		let bodyStart = afterOpen;
+		if (lineBreak !== -1 && lineBreak < fenceEnd) {
+			bodyStart = lineBreak + 1;
+		} else {
+			const rawFence = source.slice(afterOpen, fenceEnd);
+			if (rawFence.toLowerCase().startsWith('json')) {
+				bodyStart = afterOpen + 4;
+			}
+		}
+		const candidate = source.slice(bodyStart, fenceEnd).trim();
+		const direct = tryParseJson(candidate);
+		if (direct.ok) return direct;
+		const balanced = extractBalancedJsonObject(candidate);
+		if (balanced.ok) return balanced;
+		cursor = fenceEnd + 3;
+	}
+	return { ok: false };
+}
+
+export function parseModelJson(value: unknown): unknown {
 	if (typeof value !== 'string')
 		throw new AIRequestError('The AI provider returned an invalid response.', 502);
-	const trimmed = value
-		.trim()
-		.replace(/^```(?:json)?\s*/i, '')
-		.replace(/\s*```$/, '');
-	try {
-		return JSON.parse(trimmed);
-	} catch {
-		throw new AIRequestError('The AI provider returned an invalid response.', 502);
+	const raw = value.trim();
+	if (!raw) throw new AIRequestError('The AI provider returned an invalid response.', 502);
+
+	const directRaw = tryParseJson(raw);
+	if (directRaw.ok) return directRaw.value;
+
+	const outerUnwrappedRaw = unwrapSingleOuterFence(raw);
+	if (outerUnwrappedRaw !== undefined) {
+		const directOuter = tryParseJson(outerUnwrappedRaw);
+		if (directOuter.ok) return directOuter.value;
 	}
+
+	const cleaned = stripReasoningBlocks(raw).trim();
+	if (!cleaned) throw new AIRequestError('The AI provider returned an invalid response.', 502);
+
+	const directCleaned = tryParseJson(cleaned);
+	if (directCleaned.ok) return directCleaned.value;
+
+	const outerUnwrappedCleaned = unwrapSingleOuterFence(cleaned);
+	if (outerUnwrappedCleaned !== undefined) {
+		const parsedOuterCleaned = tryParseJson(outerUnwrappedCleaned);
+		if (parsedOuterCleaned.ok) return parsedOuterCleaned.value;
+	}
+
+	const innerFenced = parseInnerFencedJson(cleaned);
+	if (innerFenced.ok) return innerFenced.value;
+
+	const balanced = extractBalancedJsonObject(cleaned);
+	if (balanced.ok) return balanced.value;
+
+	throw new AIRequestError('The AI provider returned an invalid response.', 502);
 }
 
 const ButlerChatEnvelopeSchema = z.object({
@@ -1889,7 +2378,7 @@ export type RecipeUrlImportFallback = {
 	model?: string;
 	apiKey?: string;
 	reasoning?: ReasoningSettings;
-	connection?: { accessToken: string; codex?: boolean };
+	connection?: ChatGPTConnectionContext;
 	fetcher?: Fetcher;
 };
 
@@ -3484,8 +3973,16 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 					}
 				].map((entry) => {
 					if (entry.reasoning) {
-						if (!['anthropic', 'openrouter', 'deepseek'].includes(providerId))
+						const compatible = getCompatibleCapabilities(providerId);
+						if (!['anthropic', 'openrouter'].includes(providerId) && !compatible?.thinkingToggle) {
 							entry.reasoning.toggle = false;
+						}
+						if (
+							!['anthropic', 'openrouter', 'google'].includes(providerId) &&
+							!compatible?.reasoningEffort
+						) {
+							entry.reasoning.efforts = [];
+						}
 						if (
 							!['anthropic', 'openrouter', 'google'].includes(providerId) ||
 							(providerId === 'google' && entry.reasoning.efforts.length)
@@ -3493,12 +3990,9 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 							delete entry.reasoning.budgetMin;
 							delete entry.reasoning.budgetMax;
 						}
-						if (
-							!entry.reasoning.efforts.length &&
-							!entry.reasoning.toggle &&
-							entry.reasoning.budgetMin === undefined
-						)
+						if (!hasReasoningControls(entry.reasoning)) {
 							delete entry.reasoning;
+						}
 					}
 					return entry;
 				});
@@ -3535,9 +4029,16 @@ type PublicCatalogCacheEntry = {
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
 
+function isSvelteKitServerFetch(fetcher: Fetcher): boolean {
+	if (fetcher.name === 'server_fetch') return true;
+	if (fetcher.name !== '') return false;
+	const source = Function.prototype.toString.call(fetcher);
+	return source.includes('server_fetch(input, init)') && source.includes('.catch(noop)');
+}
+
 function publicCatalogKey(fetcher: Fetcher): Fetcher {
-	const baseFetcher = underlyingFetchers.get(fetcher) ?? fetcher;
-	return baseFetcher.name === 'server_fetch' ? globalThis.fetch : baseFetcher;
+	const baseFetcher = unwrapBaseFetcher(fetcher);
+	return isSvelteKitServerFetch(baseFetcher) ? globalThis.fetch : baseFetcher;
 }
 
 export async function getSupportedModels(
@@ -3571,13 +4072,14 @@ export async function getSupportedModels(
 
 export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
 	const cache = publicCatalogCache;
-	const key = publicCatalogKey(fetcher);
+	const baseFetcher = unwrapBaseFetcher(fetcher);
+	const key = publicCatalogKey(baseFetcher);
 	const cached = cache.get(key);
 	const now = Date.now();
 	if (cached && now < cached.expiresAt) return cached.pending;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
-	const pending = getSupportedModels(fetcher).catch((error) => {
+	const pending = getSupportedModels(baseFetcher).catch((error) => {
 		if (cache.get(key)?.pending === pending) {
 			cache.delete(key);
 		}

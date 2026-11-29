@@ -5,6 +5,7 @@ import type { AppState } from '#lib/types.ts';
 
 function isPublicHttpsUrl(value: string): boolean {
 	if (!value) return true;
+	if (!/^https:/i.test(value)) return false;
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && !url.username && !url.password;

@@ -228,6 +228,51 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 	};
 }
 
+type CachedJournalSlot = {
+	raw: string;
+	userId: string;
+	householdId: string;
+	pending: PendingKitchen;
+};
+const journalSlotCache = new WeakMap<StorageLike, Map<string, CachedJournalSlot>>();
+
+function readCachedPendingSlot(
+	storage: StorageLike,
+	storageKey: string,
+	raw: string,
+	user: User
+): PendingKitchen | null {
+	let slotMap = journalSlotCache.get(storage);
+	const cached = slotMap?.get(storageKey);
+	if (
+		cached &&
+		cached.raw === raw &&
+		cached.userId === user.id &&
+		cached.householdId === user.householdId
+	) {
+		return cloneKitchenValue(cached.pending);
+	}
+	const pending = parsePending(JSON.parse(raw), user);
+	if (!pending) {
+		slotMap?.delete(storageKey);
+		return null;
+	}
+	if (!slotMap) {
+		slotMap = new Map();
+		journalSlotCache.set(storage, slotMap);
+	} else if (slotMap.size >= 64 && !slotMap.has(storageKey)) {
+		const oldestKey = slotMap.keys().next().value;
+		if (oldestKey !== undefined) slotMap.delete(oldestKey);
+	}
+	slotMap.set(storageKey, {
+		raw,
+		userId: user.id,
+		householdId: user.householdId,
+		pending: cloneKitchenValue(pending)
+	});
+	return pending;
+}
+
 /** Read every per-writer durable delta, plus the old single-slot format for migration. */
 export function readPendingJournal(storage: StorageLike, user: User): PendingJournalRead {
 	const byWriter = new Map<string, PendingJournalRecord>();
@@ -235,11 +280,12 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
 		let serialized: string | null = null;
 		try {
-			serialized = storage.getItem(key(user));
+			const mainKey = key(user);
+			serialized = storage.getItem(mainKey);
 			if (serialized === null) return { records: [], error: '' };
-			const pending = parsePending(JSON.parse(serialized), user);
+			const pending = readCachedPendingSlot(storage, mainKey, serialized, user);
 			if (!pending) {
-				quarantineSlot(storage, user, key(user), 'legacy-main', serialized);
+				quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 				return {
 					records: [],
 					error: 'A saved offline snapshot could not be read safely and was quarantined.'
@@ -250,7 +296,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 					{
 						writerId: pending.writerId || 'legacy-main',
 						pending,
-						keys: [{ key: key(user), pending }]
+						keys: [{ key: mainKey, pending }]
 					}
 				],
 				error: ''
@@ -274,7 +320,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 				raw = storage.getItem(storageKey);
 				if (raw === null) continue;
 				const writerId = decodeURIComponent(rawSuffix);
-				const pending = parsePending(JSON.parse(raw), user);
+				const pending = readCachedPendingSlot(storage, storageKey, raw, user);
 				if (!writerId || !pending || pending.writerId !== writerId) {
 					quarantineSlot(storage, user, storageKey, writerId || rawSuffix || 'empty', raw);
 					error ||= 'A saved offline journal entry could not be read safely and was quarantined.';
@@ -295,7 +341,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 		try {
 			serialized = storage.getItem(mainKey);
 			if (serialized !== null) {
-				const pending = parsePending(JSON.parse(serialized), user);
+				const pending = readCachedPendingSlot(storage, mainKey, serialized, user);
 				if (!pending) {
 					quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 					error ||= 'A saved offline snapshot could not be read safely and was quarantined.';
@@ -344,6 +390,28 @@ export function writePendingJournal(storage: StorageLike, pending: PendingKitche
 	);
 }
 
+export function writeValidatedPendingJournal(storage: StorageLike, pending: PendingKitchen): void {
+	if (!pending.writerId)
+		throw new Error('A writer ID is required for a durable offline journal entry.');
+	const storageKey = `${journalPrefix({ id: pending.userId, householdId: pending.householdId })}${encodeURIComponent(pending.writerId)}`;
+	const serialized = JSON.stringify(pending);
+	storage.setItem(storageKey, serialized);
+	let slotMap = journalSlotCache.get(storage);
+	if (!slotMap) {
+		slotMap = new Map();
+		journalSlotCache.set(storage, slotMap);
+	} else if (slotMap.size >= 64 && !slotMap.has(storageKey)) {
+		const oldestKey = slotMap.keys().next().value;
+		if (oldestKey !== undefined) slotMap.delete(oldestKey);
+	}
+	slotMap.set(storageKey, {
+		raw: serialized,
+		userId: pending.userId,
+		householdId: pending.householdId,
+		pending: cloneKitchenValue(pending)
+	});
+}
+
 function sameJournalVersion(current: PendingKitchen, expected: PendingKitchen): boolean {
 	if (current.writerId && expected.writerId && current.writerId !== expected.writerId) return false;
 	if (current.writeId && expected.writeId) return current.writeId === expected.writeId;
@@ -364,19 +432,32 @@ export function clearPendingJournalRecords(
 ): void {
 	let firstError: unknown = null;
 	let hasError = false;
+	const slotMap = journalSlotCache.get(storage);
 	for (const record of records) {
 		for (const captured of record.keys) {
 			try {
 				const raw = storage.getItem(captured.key);
 				if (raw === null) continue;
+				const cached = slotMap?.get(captured.key);
 				let current: PendingKitchen | null = null;
-				try {
-					current = parsePending(JSON.parse(raw), user);
-				} catch {
-					current = null;
+				if (
+					cached &&
+					cached.raw === raw &&
+					cached.userId === user.id &&
+					cached.householdId === user.householdId
+				) {
+					current = cached.pending;
+				} else {
+					try {
+						current = readCachedPendingSlot(storage, captured.key, raw, user);
+					} catch {
+						current = null;
+					}
 				}
-				if (current && sameJournalVersion(current, captured.pending))
+				if (current && sameJournalVersion(current, captured.pending)) {
 					storage.removeItem(captured.key);
+					slotMap?.delete(captured.key);
+				}
 			} catch (error) {
 				if (!hasError) {
 					hasError = true;
@@ -389,6 +470,7 @@ export function clearPendingJournalRecords(
 }
 
 export function jsonEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
 	if (a && typeof a === 'object' && typeof (a as { toJSON?: unknown }).toJSON === 'function') {
 		a = (a as { toJSON: () => unknown }).toJSON();
 	}
@@ -433,6 +515,43 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
+
+function clonePlain<T>(value: T, depth: number): T {
+	if (value === null || typeof value !== 'object') return value;
+	if (depth > 64) return structuredClone(value);
+	if (Array.isArray(value)) {
+		const length = value.length;
+		const copy = new Array(length);
+		for (let i = 0; i < length; i += 1) {
+			copy[i] = clonePlain(value[i], depth + 1);
+		}
+		return copy as T;
+	}
+	const proto = Object.getPrototypeOf(value);
+	if (proto !== Object.prototype && proto !== null) {
+		return structuredClone(value);
+	}
+	const source = value as Record<string, unknown>;
+	const keys = Object.keys(source);
+	const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
+	for (let i = 0; i < keys.length; i += 1) {
+		const key = keys[i];
+		copy[key] = clonePlain(source[key], depth + 1);
+	}
+	return copy as T;
+}
+
+export function cloneKitchenValue<T>(value: T): T {
+	try {
+		return clonePlain(value, 0);
+	} catch {
+		try {
+			return structuredClone(value);
+		} catch {
+			return JSON.parse(JSON.stringify(value)) as T;
+		}
+	}
+}
 
 function isIdRecord(item: unknown): item is Record<string, unknown> & { id: string } {
 	return object(item) && typeof item.id === 'string';
@@ -566,7 +685,7 @@ function assignChild(target: unknown, segment: PathSegment, value: unknown): voi
 	if (segment.kind === 'prop') {
 		if (!object(target)) return;
 		if (value === undefined) delete target[segment.key];
-		else target[segment.key] = structuredClone(value);
+		else target[segment.key] = cloneKitchenValue(value);
 		return;
 	}
 	if (!Array.isArray(target)) return;
@@ -574,9 +693,9 @@ function assignChild(target: unknown, segment: PathSegment, value: unknown): voi
 	if (value === undefined) {
 		if (index !== -1) target.splice(index, 1);
 	} else if (index !== -1) {
-		target[index] = structuredClone(value);
+		target[index] = cloneKitchenValue(value);
 	} else {
-		target.push(structuredClone(value));
+		target.push(cloneKitchenValue(value));
 	}
 }
 
@@ -590,7 +709,7 @@ function getAtSegments(root: AppState, segments: PathSegment[]): unknown {
 		current = readChild(current, segment);
 		if (current === undefined) return undefined;
 	}
-	return structuredClone(current);
+	return cloneKitchenValue(current);
 }
 
 function restoreFromRemote(state: AppState, remote: AppState, segments: PathSegment[]): void {
@@ -656,7 +775,7 @@ function reconcileOrphanedMeals(
 		const recipe = candidates.find((item) => item.id === meal.recipeId);
 		if (recipe) {
 			if (!recipeIds.has(recipe.id)) {
-				state.recipes.push(structuredClone(recipe));
+				state.recipes.push(cloneKitchenValue(recipe));
 			}
 			recipeIds.add(recipe.id);
 		}
@@ -701,8 +820,8 @@ function mergeKitchenStatesDetailed(
 	const conflict = (path: string, segments: PathSegment[], mine: unknown, theirs: unknown) => {
 		conflicts.push({
 			path,
-			local: mine === undefined ? undefined : structuredClone(mine),
-			remote: theirs === undefined ? undefined : structuredClone(theirs),
+			local: mine === undefined ? undefined : cloneKitchenValue(mine),
+			remote: theirs === undefined ? undefined : cloneKitchenValue(theirs),
 			segments
 		});
 		return prefer === 'local' ? mine : theirs;
@@ -811,7 +930,7 @@ function mergeKitchenStatesDetailed(
 		}
 		return conflict(path, segments, mine, theirs);
 	};
-	const state = structuredClone(merge(base, local, remote, 'kitchen', [])) as AppState;
+	const state = cloneKitchenValue(merge(base, local, remote, 'kitchen', [])) as AppState;
 	reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
 	return { state, conflicts };
 }
@@ -1157,8 +1276,8 @@ function composeDeltaPair(
 	): { base: unknown; local: unknown } => {
 		conflicts.push({
 			path,
-			local: l2 === undefined ? undefined : structuredClone(l2),
-			remote: l1 === undefined ? undefined : structuredClone(l1),
+			local: l2 === undefined ? undefined : cloneKitchenValue(l2),
+			remote: l1 === undefined ? undefined : cloneKitchenValue(l1),
 			segments
 		});
 		return prefer === 'local'
@@ -1269,8 +1388,8 @@ function composeDeltaPair(
 	};
 
 	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
-	const base = structuredClone(composed.base) as AppState;
-	const local = structuredClone(composed.local) as AppState;
+	const base = cloneKitchenValue(composed.base) as AppState;
+	const local = cloneKitchenValue(composed.local) as AppState;
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
 	return { base, local, conflicts };
 }
@@ -1287,8 +1406,16 @@ function composePendingKitchenJournalDetailed(
 	const unfolded = filterUnfoldedJournalRecords(records);
 	if (!unfolded.length) return null;
 	const ordered = orderPendingJournalRecords(unfolded);
-	let effectiveBase = structuredClone(ordered[0].pending.base);
-	let effectiveLocal = structuredClone(ordered[0].pending.local);
+	if (ordered.length === 1) {
+		return {
+			ordered,
+			base: cloneKitchenValue(ordered[0].pending.base),
+			local: cloneKitchenValue(ordered[0].pending.local),
+			conflicts: []
+		};
+	}
+	let effectiveBase = ordered[0].pending.base;
+	let effectiveLocal = ordered[0].pending.local;
 	const rawConflicts: DetailedConflict[] = [];
 	for (let index = 1; index < ordered.length; index += 1) {
 		const record = ordered[index];
@@ -1344,7 +1471,7 @@ export function mergePendingKitchenJournal(
 	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: SyncConflict[] } {
 	const composed = composePendingKitchenJournalDetailed(records, 'local');
-	if (!composed) return { state: structuredClone(remote), conflicts: [] };
+	if (!composed) return { state: cloneKitchenValue(remote), conflicts: [] };
 	const {
 		ordered,
 		base: composedBase,
@@ -1376,7 +1503,7 @@ export function mergePendingKitchenJournal(
 		}
 		localConflicts.push(candidate);
 	}
-	const state = structuredClone(remoteMerged.state);
+	const state = cloneKitchenValue(remoteMerged.state);
 	const combined: DetailedConflict[] = [];
 	for (const localConflict of localConflicts) {
 		if (
@@ -1388,11 +1515,11 @@ export function mergePendingKitchenJournal(
 		}
 		if (localConflict.orphanedMeal) {
 			const { mealId, recipeId } = localConflict.orphanedMeal;
-			const localPreview = structuredClone(composedLocal);
+			const localPreview = cloneKitchenValue(composedLocal);
 			const localMeals = ordered.flatMap((record) => record.pending.local.meals);
 			const plannedMeal = localMeals.find((item) => item.id === mealId);
 			if (plannedMeal && !localPreview.meals.some((item) => item.id === mealId)) {
-				localPreview.meals.push(structuredClone(plannedMeal));
+				localPreview.meals.push(cloneKitchenValue(plannedMeal));
 			}
 			combined.push({
 				...localConflict,
@@ -1410,7 +1537,7 @@ export function mergePendingKitchenJournal(
 				]);
 			} else if (!prefer) {
 				if (plannedMeal && !state.meals.some((item) => item.id === mealId)) {
-					state.meals.push(structuredClone(plannedMeal));
+					state.meals.push(cloneKitchenValue(plannedMeal));
 				}
 				const candidates = [
 					...ordered.flatMap((record) => record.pending.local.recipes),
@@ -1418,7 +1545,7 @@ export function mergePendingKitchenJournal(
 				];
 				const recipe = candidates.find((item) => item.id === recipeId);
 				if (recipe && !state.recipes.some((item) => item.id === recipeId)) {
-					state.recipes.push(structuredClone(recipe));
+					state.recipes.push(cloneKitchenValue(recipe));
 				}
 			}
 		} else {
@@ -1486,7 +1613,7 @@ export async function syncPendingKitchenJournal(
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: structuredClone(remote.state)
+				remoteState: cloneKitchenValue(remote.state)
 			};
 		}
 		const resolved = mergePendingKitchenJournal(records, remote.state, prefer);
@@ -1508,7 +1635,7 @@ export async function syncPendingKitchenJournal(
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: structuredClone(latest.state)
+				remoteState: cloneKitchenValue(latest.state)
 			};
 		}
 	}
@@ -1523,7 +1650,7 @@ export async function syncPendingKitchenJournal(
 				etag: remote.etag,
 				conflicts: merged.conflicts,
 				saved: false,
-				remoteState: structuredClone(remote.state)
+				remoteState: cloneKitchenValue(remote.state)
 			};
 		}
 		try {
