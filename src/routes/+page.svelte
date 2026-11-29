@@ -144,14 +144,19 @@
 	import { rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
+		createDuplicateRecipeDraft,
 		DEFAULT_RECIPE_FILTER,
 		filterTabScrollTarget,
 		filterTabsOverflow,
 		finalizeManualRecipe,
+		formatRecipeShareText,
 		hasActiveRecipeFilters,
+		hasZeroNutrition,
 		insertRecipes,
 		MAX_RECIPES,
-		resetRecipeFilterState
+		recipeShareFilename,
+		resetRecipeFilterState,
+		sharePlainText
 	} from '#lib/recipe-collection.ts';
 	import { applyRecipeRating } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
@@ -222,7 +227,12 @@
 		isReviewingImportDraft,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
-	import { isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
+	import {
+		createDraftBaseline,
+		isValidServings,
+		MAX_SERVINGS,
+		type RecipeDraftBaseline
+	} from '#lib/recipe-draft.ts';
 	type AuthMode = 'local' | 'oidc' | 'proxy' | 'invalid';
 	let { data }: { data: PageData } = $props();
 	let kitchen = $state<AppState>(createInitialState());
@@ -436,6 +446,7 @@
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		editingRecipe = null;
+		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
 		resetMealDialogState();
@@ -517,6 +528,7 @@
 	let selected = $state<Recipe | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
+	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
 	let recipeToDelete = $state<Recipe | null>(null);
 	let pantryInput = $state('');
@@ -2657,6 +2669,14 @@
 					selectedDetailTab = 'recipe';
 					selected = recipe ?? null;
 				}
+			} else if (effect.type === 'recipe.duplicate') {
+				butlerChat?.close();
+				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
+				if (recipe) openDuplicateRecipe(recipe, effect.servings);
+			} else if (effect.type === 'recipe.share') {
+				butlerChat?.close();
+				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
+				if (recipe) void shareRecipe(recipe, effect.servings);
 			} else if (effect.type === 'ui') {
 				butlerChat?.close();
 				openButlerControl(effect.action);
@@ -3179,6 +3199,7 @@
 		);
 	}
 	function openNewRecipe() {
+		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -3188,7 +3209,26 @@
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		editingRecipeMode = 'create';
-		editingRecipe = createBlankRecipe();
+		editingRecipeBaseline = createDraftBaseline(blank);
+		editingRecipe = blank;
+	}
+	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
+		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
+		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
+		let nextId = crypto.randomUUID();
+		while (existingIds.has(nextId)) nextId = crypto.randomUUID();
+		const draft = createDuplicateRecipeDraft(source, { id: nextId, servings });
+		mobileNav = false;
+		resetMealDialogState();
+		resumeDialog = '';
+		modal = '';
+		error = '';
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		editingRecipeMode = 'create';
+		editingRecipeBaseline = createDraftBaseline(draft);
+		editingRecipe = draft;
 	}
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
@@ -3196,13 +3236,15 @@
 		selected = null;
 		selectedMealServings = undefined;
 		editingRecipeMode = 'edit';
+		editingRecipeBaseline = null;
 		editingRecipe = draft;
 	}
 	function saveEditedRecipe(updated: Recipe) {
 		if (editingRecipeMode === 'create') {
-			const saved = finalizeManualRecipe(updated);
+			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
 			editingRecipe = null;
+			editingRecipeBaseline = null;
 			editingRecipeMode = 'edit';
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
@@ -3211,7 +3253,11 @@
 			priorityPantryIds = [];
 			query = '';
 			filter = 'For you';
-			notify('Recipe saved to your collection.');
+			notify(
+				saved.nutritionStale && !hasZeroNutrition(saved.nutrition)
+					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
+					: 'Recipe saved to your collection.'
+			);
 			return;
 		}
 		const previous = kitchen.recipes.find((item) => item.id === updated.id);
@@ -3226,6 +3272,7 @@
 		kitchen = applyEditedRecipe(kitchen, updated);
 		pruneEditingShoppingState();
 		editingRecipe = null;
+		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		notify(
 			!wasSaved
@@ -4086,6 +4133,7 @@
 				}
 				if (editingRecipeMode === 'edit' && editingRecipe?.id === applied.saved.id) {
 					editingRecipe = null;
+					editingRecipeBaseline = null;
 					editingRecipeMode = 'edit';
 				}
 				importSession = rolledBack.session;
@@ -4314,28 +4362,24 @@
 		const text = kitchen.shopping
 			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
 			.join('\n');
-		const shareData = { title: 'Shopping list', text };
-		if (
-			typeof navigator.share === 'function' &&
-			(typeof navigator.canShare !== 'function' || navigator.canShare(shareData))
-		) {
-			try {
-				await navigator.share(shareData);
-				return;
-			} catch (e) {
-				if ((e as { name?: string })?.name === 'AbortError') return;
-			}
-		}
-		if (typeof navigator.clipboard?.writeText === 'function') {
-			try {
-				await navigator.clipboard.writeText(text);
-				notify('Shopping list copied.');
-				return;
-			} catch {
-				/* Fall back to file download when clipboard access is unavailable. */
-			}
-		}
-		download(text, 'flavorithm-shopping.txt', 'text/plain');
+		const outcome = await sharePlainText(
+			{ title: 'Shopping list', text, filename: 'flavorithm-shopping.txt' },
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Shopping list copied.');
+	}
+	async function shareRecipe(recipe: Recipe, servings?: number) {
+		const target = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
+		const text = formatRecipeShareText(target, servings);
+		const outcome = await sharePlainText(
+			{
+				title: target.title.trim() || 'Recipe',
+				text,
+				filename: recipeShareFilename(target.title)
+			},
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Recipe copied.');
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -4372,6 +4416,7 @@
 		if (modal) closeDialog();
 		else if (editingRecipe) {
 			editingRecipe = null;
+			editingRecipeBaseline = null;
 			editingRecipeMode = 'edit';
 		} else if (selected) {
 			selected = null;
@@ -5540,6 +5585,8 @@
 				`recipe:${selected!.id}`
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
+		share={(servings) => void shareRecipe(selected!, servings)}
+		duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
@@ -5563,6 +5610,7 @@
 			canUploadCover={Boolean(user) && online}
 			cancel={() => {
 				editingRecipe = null;
+				editingRecipeBaseline = null;
 				editingRecipeMode = 'edit';
 			}}
 			save={saveEditedRecipe}

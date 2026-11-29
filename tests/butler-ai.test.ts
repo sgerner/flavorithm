@@ -161,6 +161,8 @@ test('butler chat cascade-drops dependent commands while counting only per-comma
 					recipe: { id: 'broken-soup', title: 'Broken Soup', servings: 0 }
 				},
 				{ type: 'recipe.open', id: 'broken-soup', mode: 'detail' },
+				{ type: 'recipe.duplicate', id: 'broken-soup', servings: 4 },
+				{ type: 'recipe.share', id: 'broken-soup', servings: 4 },
 				{ type: 'recipe.delete', id: 'broken-soup' },
 				{ type: 'meal.complete', id: 'dinner-1', deductPantry: true },
 				validPantryCommand

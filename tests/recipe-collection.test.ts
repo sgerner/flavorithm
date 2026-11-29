@@ -2,17 +2,24 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import {
+	COPY_RECIPE_SUFFIX,
 	createBlankRecipe,
+	createDuplicateRecipeDraft,
 	DEFAULT_RECIPE_FILTER,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
+	formatDuplicateRecipeTitle,
+	formatRecipeShareText,
 	hasActiveRecipeFilters,
 	hasZeroNutrition,
 	insertRecipes,
 	MAX_RECIPES,
-	resetRecipeFilterState
+	recipeShareFilename,
+	resetRecipeFilterState,
+	sharePlainText
 } from '#lib/recipe-collection.ts';
+import { createDraftBaseline, MAX_DRAFT_INGREDIENTS, MAX_DRAFT_STEPS } from '#lib/recipe-draft.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const { validateAppState } = await import('#lib/server/db.ts');
@@ -169,4 +176,251 @@ test('finalizeManualRecipe sets manual provenance, saved flag, and stale nutriti
 
 	const full = collection(MAX_RECIPES);
 	assert.throws(() => insertRecipes(full, [savedZero]), /250 recipes/);
+});
+
+test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingredients, clears personal flags, and clamps editor limits', () => {
+	const coverHash = 'a'.repeat(64);
+	const source = {
+		...structuredClone(seedRecipes[0]),
+		id: 'source-dish',
+		title: 'Lemon Herb Chicken',
+		image: `/api/recipe-covers/${coverHash}`,
+		source: 'https://example.com/recipes/lemon-herb-chicken',
+		servings: 2,
+		ingredients: [
+			{ name: 'Chicken thighs', quantity: 12, unit: 'oz' },
+			{ name: 'Baking powder', quantity: 0.125, unit: 'tsp' }
+		],
+		rating: 5,
+		hidden: true,
+		saved: true,
+		sampleSaved: true
+	};
+
+	// Unscaled duplicate keeps exact quantities while clearing rating/hidden/saved/sampleSaved
+	const unscaled = createDuplicateRecipeDraft(source, { id: 'dup-unscaled' });
+	assert.equal(unscaled.id, 'dup-unscaled');
+	assert.equal(unscaled.title, 'Lemon Herb Chicken (Copy)');
+	assert.equal(unscaled.servings, 2);
+	assert.equal(unscaled.ingredients[0].quantity, 12);
+	assert.equal(unscaled.ingredients[1].quantity, 0.125);
+	assert.equal(unscaled.image, `/api/recipe-covers/${coverHash}`);
+	assert.equal(unscaled.source, 'https://example.com/recipes/lemon-herb-chicken');
+	assert.equal(unscaled.saved, false);
+	assert.equal('rating' in unscaled, false);
+	assert.equal('hidden' in unscaled, false);
+	assert.equal('sampleSaved' in unscaled, false);
+
+	// Scaled duplicate scales ingredient quantities to target servings
+	const scaled = createDuplicateRecipeDraft(source, { id: 'dup-scaled', servings: 5 });
+	assert.equal(scaled.servings, 5);
+	assert.equal(scaled.ingredients[0].quantity, 30);
+	assert.equal(scaled.ingredients[1].quantity, 0.31);
+
+	// Long title, >60 ingredients, >40 steps, >30 tags, and insecure URLs are clamped/sanitized
+	const oversizedTitle = 'Spicy Weeknight Sheet-Pan '.repeat(10);
+	assert.equal(formatDuplicateRecipeTitle(oversizedTitle).length <= 200, true);
+	assert.equal(formatDuplicateRecipeTitle(oversizedTitle).endsWith(COPY_RECIPE_SUFFIX), true);
+	assert.equal(formatDuplicateRecipeTitle('   '), 'Recipe (Copy)');
+
+	const oversized = createDuplicateRecipeDraft(
+		{
+			...source,
+			title: oversizedTitle,
+			image: 'http://insecure.example/photo.jpg',
+			source: 'https://user:secret@example.com/private',
+			tags: Array.from({ length: 45 }, (_, i) => `tag-${i}`),
+			ingredients: Array.from({ length: 75 }, (_, i) => ({
+				name: `Ingredient ${i}`,
+				quantity: 1,
+				unit: 'cup'
+			})),
+			steps: Array.from({ length: 55 }, (_, i) => `Step ${i + 1}`)
+		},
+		{ id: 'dup-clamped' }
+	);
+	assert.equal(oversized.title.length <= 200, true);
+	assert.equal(oversized.title.endsWith(' (Copy)'), true);
+	assert.equal(oversized.ingredients.length, MAX_DRAFT_INGREDIENTS);
+	assert.equal(oversized.steps.length, MAX_DRAFT_STEPS);
+	assert.equal(oversized.tags.length, 30);
+	assert.equal(oversized.image, '');
+	assert.equal(oversized.source, undefined);
+
+	const finalized = finalizeManualRecipe(scaled, createDraftBaseline(scaled));
+	assert.equal(finalized.saved, true);
+	assert.equal(finalized.provenance, 'manual');
+	assert.equal(finalized.nutritionStale, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [source, finalized] }));
+});
+
+test('finalizeManualRecipe uses draft baseline to mark nutritionStale when servings or ingredients change without nutrition edits', () => {
+	const duplicateDraft = createDuplicateRecipeDraft(seedRecipes[0], {
+		id: 'dup-nutrition',
+		servings: 4
+	});
+	const baseline = createDraftBaseline(duplicateDraft);
+
+	// Title/step tweak only -> nutritionStale remains false
+	const titleTweak = finalizeManualRecipe(
+		{ ...duplicateDraft, title: 'Garlicky Lemon Chicken' },
+		baseline
+	);
+	assert.equal(titleTweak.nutritionStale, false);
+
+	// Ingredient edit without nutrition update -> nutritionStale becomes true
+	const editedIngredients = structuredClone(duplicateDraft);
+	editedIngredients.ingredients[0].quantity += 4;
+	const savedStaleFromIngredient = finalizeManualRecipe(editedIngredients, baseline);
+	assert.equal(savedStaleFromIngredient.nutritionStale, true);
+
+	// Servings edit inside editor without nutrition update -> nutritionStale becomes true
+	const editedServings = { ...structuredClone(duplicateDraft), servings: 6 };
+	const savedStaleFromServings = finalizeManualRecipe(editedServings, baseline);
+	assert.equal(savedStaleFromServings.nutritionStale, true);
+
+	// Ingredient edit accompanied by updated non-zero nutrition -> nutritionStale stays false
+	const editedWithNutrition = structuredClone(editedIngredients);
+	editedWithNutrition.nutrition.calories += 90;
+	const savedFreshNutrition = finalizeManualRecipe(editedWithNutrition, baseline);
+	assert.equal(savedFreshNutrition.nutritionStale, false);
+});
+
+test('formatRecipeShareText and sharePlainText format scaled plain text, omit private metadata, and respect share/clipboard/download fallbacks', async () => {
+	const dish = {
+		...structuredClone(seedRecipes[0]),
+		id: 'private-recipe-id-99',
+		title: 'Sesame Ginger Noodles',
+		description: 'Fast weeknight noodles.',
+		image: `/api/recipe-covers/${'b'.repeat(64)}`,
+		time: 20,
+		servings: 2,
+		cuisine: 'Asian-inspired',
+		difficulty: 'Easy',
+		tags: ['quick', 'vegetarian'],
+		ingredients: [
+			{ name: 'Rice noodles', quantity: 200, unit: 'g' },
+			{ name: 'Sesame oil', quantity: 0.75, unit: 'tbsp' }
+		],
+		steps: ['Boil the noodles.', 'Toss with sesame dressing.'],
+		source: 'https://example.com/sesame-noodles',
+		rating: 5,
+		hidden: true
+	};
+
+	const text = formatRecipeShareText(dish, 3);
+	assert.match(text, /^Sesame Ginger Noodles\n\nFast weeknight noodles\./);
+	assert.match(text, /20 min · 3 servings · Asian-inspired · Easy/);
+	assert.match(text, /Tags: quick, vegetarian/);
+	assert.match(text, /Ingredients\n- 300 g Rice noodles\n- 1\.13 tbsp Sesame oil/);
+	assert.match(text, /Steps\n1\. Boil the noodles\.\n2\. Toss with sesame dressing\./);
+	assert.match(text, /Source: https:\/\/example\.com\/sesame-noodles$/);
+	assert.doesNotMatch(text, /private-recipe-id-99|recipe-covers|rating|Hidden|5 stars/i);
+
+	// Credentialed URLs are stripped from shared text
+	const credentialedText = formatRecipeShareText({
+		...dish,
+		source: 'https://chef:token123@example.com/secret'
+	});
+	assert.doesNotMatch(credentialedText, /token123|Source:/);
+
+	assert.equal(
+		recipeShareFilename('Sesame Ginger Noodles!'),
+		'flavorithm-sesame-ginger-noodles.txt'
+	);
+	assert.equal(recipeShareFilename('   ***   '), 'flavorithm-recipe.txt');
+
+	const payload = {
+		title: dish.title,
+		text,
+		filename: recipeShareFilename(dish.title)
+	};
+
+	// 1. Web Share succeeds first
+	const sharedCalls: Array<{ title?: string; text?: string }> = [];
+	let clipboardCalls = 0;
+	let downloadCalls = 0;
+	const sharedOutcome = await sharePlainText(payload, {
+		navigator: {
+			canShare: () => true,
+			share: async (data) => {
+				sharedCalls.push(data);
+			},
+			clipboard: {
+				writeText: async () => {
+					clipboardCalls += 1;
+				}
+			}
+		},
+		download: () => {
+			downloadCalls += 1;
+		}
+	});
+	assert.equal(sharedOutcome, 'shared');
+	assert.equal(sharedCalls.length, 1);
+	assert.equal(clipboardCalls, 0);
+	assert.equal(downloadCalls, 0);
+
+	// 2. Native share AbortError exits cleanly without clipboard or download fallback
+	const abortedOutcome = await sharePlainText(payload, {
+		navigator: {
+			share: async () => {
+				const abort = new Error('Share sheet dismissed');
+				abort.name = 'AbortError';
+				throw abort;
+			},
+			clipboard: {
+				writeText: async () => {
+					clipboardCalls += 1;
+				}
+			}
+		},
+		download: () => {
+			downloadCalls += 1;
+		}
+	});
+	assert.equal(abortedOutcome, 'aborted');
+	assert.equal(clipboardCalls, 0);
+	assert.equal(downloadCalls, 0);
+
+	// 3. Non-AbortError share failure or canShare=false falls back to clipboard
+	let copiedText = '';
+	const copiedOutcome = await sharePlainText(payload, {
+		navigator: {
+			canShare: () => false,
+			share: async () => {
+				throw new Error('Should not run when canShare is false');
+			},
+			clipboard: {
+				writeText: async (value) => {
+					copiedText = value;
+				}
+			}
+		},
+		download: () => {
+			downloadCalls += 1;
+		}
+	});
+	assert.equal(copiedOutcome, 'copied');
+	assert.equal(copiedText, text);
+	assert.equal(downloadCalls, 0);
+
+	// 4. Clipboard unavailability or rejection falls back to .txt download
+	const downloads: Array<{ content: string; filename: string; type: string }> = [];
+	const downloadedOutcome = await sharePlainText(payload, {
+		navigator: {
+			clipboard: {
+				writeText: async () => {
+					throw new Error('Clipboard permission denied');
+				}
+			}
+		},
+		download: (content, filename, type) => {
+			downloads.push({ content, filename, type });
+		}
+	});
+	assert.equal(downloadedOutcome, 'downloaded');
+	assert.deepEqual(downloads, [
+		{ content: text, filename: 'flavorithm-sesame-ginger-noodles.txt', type: 'text/plain' }
+	]);
 });

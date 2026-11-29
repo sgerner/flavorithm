@@ -34,6 +34,8 @@
 		Bookmark,
 		ShoppingBasket,
 		CalendarPlus,
+		Share2,
+		Copy,
 		Star,
 		ArrowUpRight,
 		ChefHat,
@@ -45,6 +47,8 @@
 		save,
 		shop,
 		plan,
+		share = () => {},
+		duplicate = () => {},
 		rate,
 		nutrition,
 		edit,
@@ -60,6 +64,8 @@
 		save: () => void;
 		shop: (servings: number) => void;
 		plan: (servings: number) => void;
+		share?: (servings: number) => void;
+		duplicate?: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
 		edit: () => void;
@@ -195,6 +201,24 @@
 						if (isValidServings(servingCount)) shop(servingCount);
 					}}><ShoppingBasket size={17} /> Shopping list</button
 				><button
+					class="secondary recipe-manage-button"
+					disabled={!validServings}
+					aria-describedby={!validServings
+						? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+						: undefined}
+					onclick={() => {
+						if (isValidServings(servingCount)) share(servingCount);
+					}}><Share2 size={17} /> Share</button
+				><button
+					class="secondary recipe-manage-button"
+					disabled={!validServings}
+					aria-describedby={!validServings
+						? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+						: undefined}
+					onclick={() => {
+						if (isValidServings(servingCount)) duplicate(servingCount);
+					}}><Copy size={17} /> Duplicate</button
+				><button
 					class:active={recipe.saved}
 					class="icon-button"
 					onclick={save}
@@ -209,7 +233,8 @@
 					><button class="text-button recipe-manage-button" onclick={remove}>Delete</button>{/if}
 			</div>
 			<p class="field-help" id="servings-help">
-				Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, plan, or shop.
+				Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, plan, shop,
+				share, or duplicate.
 			</p>
 			{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 					{servingsError}
