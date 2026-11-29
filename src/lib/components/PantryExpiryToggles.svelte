@@ -31,18 +31,9 @@
 		pressed={pantryFilter === option.id}
 		onclick={() => (pantryFilter = option.id)}
 		><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
-			class="expiry-count"
+			class="filter-count"
 			>{option.count}<span class="visually-hidden"
 				>{` ${option.count === 1 ? 'item' : 'items'}`}</span
 			></span
 		></ToggleButton
 	>{/each}
-
-<style>
-	.expiry-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
-	}
-</style>

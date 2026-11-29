@@ -199,7 +199,7 @@ test('scan MIME allowlist matches ScanPhotoInput accept attribute and excludes g
 		stagedScanFile: stagedPhoto,
 		scanBusy: true
 	});
-	assert.match(pantryModal.html, /Photo staged:\s*<b>farmers-market\.jpg<\/b>/);
+	assert.match(pantryModal.html, /Photo staged:\s*<b(?:\s[^>]*)?>farmers-market\.jpg<\/b>/);
 	assert.match(pantryModal.html, /Scanning photo for ingredients…/);
 });
 

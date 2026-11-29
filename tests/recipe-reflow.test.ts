@@ -43,12 +43,23 @@ function extractCssRules(css: string): CssRule[] {
 	return rules;
 }
 
+function extractSvelteStyle(source: string): string {
+	const match = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
+	return match ? match[1] : '';
+}
+
 const appCss = readFileSync('src/app.css', 'utf8');
 const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 const detailSource = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+const aiConnectionSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+const pantryAddModalSource = readFileSync('src/lib/components/PantryAddModal.svelte', 'utf8');
 
-test('responsive CSS keeps recipe badges and section headings visible while reflowing below 650px', () => {
+test('responsive CSS keeps recipe badges, section headings, and page-heading descriptions visible while reflowing banners and status pills below 650px', () => {
 	const rules = extractCssRules(appCss);
+	const pageRules = [pageSource, pantryAddModalSource].flatMap((source) =>
+		extractCssRules(extractSvelteStyle(source))
+	);
+	const aiConnectionRules = extractCssRules(extractSvelteStyle(aiConnectionSource));
 
 	const hiddenBadges = rules.filter(
 		(rule) => rule.selector.includes('.recipe-badge') && /display\s*:\s*none\b/.test(rule.body)
@@ -62,6 +73,19 @@ test('responsive CSS keeps recipe badges and section headings visible while refl
 			/display\s*:\s*none\b/.test(rule.body)
 	);
 	assert.deepEqual(hiddenSectionHeadings, []);
+
+	const hiddenPageHeadingCopy = rules.filter(
+		(rule) =>
+			rule.selector.includes('.page-heading') &&
+			/\bp\b/.test(rule.selector) &&
+			/display\s*:\s*none\b/.test(rule.body)
+	);
+	assert.deepEqual(hiddenPageHeadingCopy, []);
+
+	const pixelCappedPageHeadingCopy = rules.filter(
+		(rule) => rule.selector === '.page-heading p' && /max-width\s*:\s*\d+px\b/.test(rule.body)
+	);
+	assert.deepEqual(pixelCappedPageHeadingCopy, []);
 
 	const baseCard = rules.find((rule) => rule.media === null && rule.selector === '.recipe-card');
 	assert.ok(baseCard);
@@ -77,8 +101,111 @@ test('responsive CSS keeps recipe badges and section headings visible while refl
 	assert.match(baseBadge.body, /min-width\s*:\s*0\b/);
 	assert.match(baseBadge.body, /overflow-wrap\s*:\s*anywhere\b/);
 
+	const nowrapStarterNotes = rules.filter(
+		(rule) =>
+			rule.selector.startsWith('.starter-note') &&
+			(/flex-wrap\s*:\s*nowrap\b/.test(rule.body) || /white-space\s*:\s*nowrap\b/.test(rule.body))
+	);
+	assert.deepEqual(nowrapStarterNotes, []);
+
+	const undersizedStarterButtons = rules.filter(
+		(rule) =>
+			rule.selector.startsWith('.starter-note') &&
+			rule.selector.includes('button') &&
+			/min-(?:width|height)\s*:\s*(?:[0-3]?\d|4[0-3])px\b/.test(rule.body)
+	);
+	assert.deepEqual(undersizedStarterButtons, []);
+
+	const baseStarterNote = rules.find(
+		(rule) => rule.media === null && rule.selector === '.starter-note'
+	);
+	assert.ok(baseStarterNote);
+	assert.match(baseStarterNote.body, /display\s*:\s*flex\b/);
+	assert.match(baseStarterNote.body, /flex-wrap\s*:\s*wrap\b/);
+	assert.match(baseStarterNote.body, /min-width\s*:\s*0\b/);
+
+	const baseStarterSpan = rules.find(
+		(rule) => rule.media === null && rule.selector === '.starter-note > span'
+	);
+	assert.ok(baseStarterSpan);
+	assert.match(baseStarterSpan.body, /min-width\s*:\s*0\b/);
+	assert.match(baseStarterSpan.body, /white-space\s*:\s*normal\b/);
+	assert.match(baseStarterSpan.body, /overflow-wrap\s*:\s*anywhere\b/);
+
+	const baseStarterButton = rules.find(
+		(rule) => rule.media === null && rule.selector === '.starter-note button'
+	);
+	assert.ok(baseStarterButton);
+	assert.match(baseStarterButton.body, /white-space\s*:\s*normal\b/);
+	assert.match(baseStarterButton.body, /min-width\s*:\s*44px\b/);
+	assert.match(baseStarterButton.body, /min-height\s*:\s*44px\b/);
+
+	const nowrapConnectionStatuses = [...rules, ...aiConnectionRules].filter(
+		(rule) =>
+			rule.selector.includes('.connection-status') && /white-space\s*:\s*nowrap\b/.test(rule.body)
+	);
+	assert.deepEqual(nowrapConnectionStatuses, []);
+
+	const globalConnectionStatus = rules.find(
+		(rule) => rule.media === null && rule.selector === '.connection-status'
+	);
+	assert.ok(globalConnectionStatus);
+	assert.match(globalConnectionStatus.body, /min-width\s*:\s*0\b/);
+	assert.match(globalConnectionStatus.body, /white-space\s*:\s*normal\b/);
+	assert.match(globalConnectionStatus.body, /overflow-wrap\s*:\s*anywhere\b/);
+
+	const globalConnectionIcon = rules.find(
+		(rule) => rule.media === null && rule.selector === '.connection-status svg'
+	);
+	assert.ok(globalConnectionIcon);
+	assert.match(globalConnectionIcon.body, /flex-shrink\s*:\s*0\b/);
+
+	const componentConnectionStatus = aiConnectionRules.find(
+		(rule) => rule.media === null && rule.selector === '.connection-status'
+	);
+	assert.ok(componentConnectionStatus);
+	assert.match(componentConnectionStatus.body, /min-width\s*:\s*0\b/);
+	assert.match(componentConnectionStatus.body, /white-space\s*:\s*normal\b/);
+	assert.match(componentConnectionStatus.body, /overflow-wrap\s*:\s*anywhere\b/);
+
+	const componentConnectionIcon = aiConnectionRules.find(
+		(rule) => rule.media === null && rule.selector === '.connection-status :global(svg)'
+	);
+	assert.ok(componentConnectionIcon);
+	assert.match(componentConnectionIcon.body, /flex-shrink\s*:\s*0\b/);
+
+	const stagedScan = pageRules.find(
+		(rule) => rule.media === null && rule.selector === '.staged-scan'
+	);
+	assert.ok(stagedScan);
+	assert.match(stagedScan.body, /flex-wrap\s*:\s*wrap\b/);
+	assert.match(stagedScan.body, /min-width\s*:\s*0\b/);
+
+	for (const selector of ['.staged-scan > span', '.staged-scan b']) {
+		const stagedCopy = pageRules.find((rule) => rule.media === null && rule.selector === selector);
+		assert.ok(stagedCopy, `Expected rule for ${selector}`);
+		assert.match(stagedCopy.body, /min-width\s*:\s*0\b/);
+		assert.match(stagedCopy.body, /overflow-wrap\s*:\s*anywhere\b/);
+	}
+
+	const stagedActions = pageRules.find(
+		(rule) => rule.media === null && rule.selector === '.staged-scan-actions'
+	);
+	assert.ok(stagedActions);
+	assert.match(stagedActions.body, /flex-wrap\s*:\s*wrap\b/);
+
 	const mobileRules = rules.filter(
 		(rule) => rule.media !== null && rule.media.includes('max-width: 650px')
+	);
+	assert.ok(
+		mobileRules.some(
+			(rule) => rule.selector === '.page-heading p' && /max-width\s*:\s*65ch\b/.test(rule.body)
+		)
+	);
+	assert.ok(
+		mobileRules.some(
+			(rule) => rule.selector === '.page-heading p' && /font-size\s*:\s*14px\b/.test(rule.body)
+		)
 	);
 	assert.ok(
 		mobileRules.some(

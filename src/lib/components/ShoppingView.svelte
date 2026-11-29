@@ -107,7 +107,7 @@
 							}
 						}
 						shoppingFilter = option.id;
-					}}>{option.label}<span>{option.count}</span></button
+					}}>{option.label}<span class="filter-count">{option.count}</span></button
 				>{/each}
 		</div>
 		{#if showVoiceSession && voiceSession}{@render voiceSession()}{/if}
