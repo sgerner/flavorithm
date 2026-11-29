@@ -4,6 +4,7 @@ import type { AppState, User } from '#lib/types.ts';
 import {
 	causallyIncludesDelta,
 	clearPendingJournalRecords,
+	cloneValue,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
@@ -15,6 +16,7 @@ import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
 	orderPendingJournalRecords,
+	primeParsedPendingCache,
 	readPendingJournal,
 	readQuarantinedJournal,
 	repairLegacyKitchenState,
@@ -113,13 +115,7 @@ const STAGE_QUOTA_ALERT =
 const confirmedKey = (identity: Identity) =>
 	`flavorithm-confirmed:v1:${encodeURIComponent(identity.userId)}:${encodeURIComponent(identity.householdId)}`;
 const identityKey = (identity: Identity) => `${identity.userId}\u0000${identity.householdId}`;
-const clone = <T>(value: T): T => {
-	try {
-		return structuredClone(value);
-	} catch {
-		return JSON.parse(JSON.stringify(value)) as T;
-	}
-};
+const clone = cloneValue;
 const equal = jsonEqual;
 const enumerableStorage = (
 	storage: StorageLike
@@ -162,9 +158,25 @@ function firstActivePending(records: PendingJournalRecord[]): PendingKitchen | u
 	return unfolded.length ? orderPendingJournalRecords(unfolded)[0].pending : undefined;
 }
 
+const MAX_PARSED_CONFIRMED_CACHE = 32;
+const parsedConfirmedCache = new Map<string, ConfirmedKitchen>();
+
 function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitchen | null {
 	try {
-		const value = JSON.parse(storage.getItem(confirmedKey(identity)) || 'null');
+		const raw = storage.getItem(confirmedKey(identity));
+		if (!raw) return null;
+		const cacheKey = `${identity.userId}\u0000${identity.householdId}\u0000${raw}`;
+		const cached = parsedConfirmedCache.get(cacheKey);
+		if (cached) {
+			parsedConfirmedCache.delete(cacheKey);
+			parsedConfirmedCache.set(cacheKey, cached);
+			return {
+				...cached,
+				state: clone(cached.state),
+				...(cached.rawState ? { rawState: clone(cached.rawState) } : {})
+			};
+		}
+		const value = JSON.parse(raw);
 		if (
 			value?.userId !== identity.userId ||
 			value?.householdId !== identity.householdId ||
@@ -173,9 +185,9 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 		) {
 			return null;
 		}
-		const rawState = clone(value.state);
+		const rawState = value.state as AppState;
 		const normalizedState = isKitchenState(rawState) ? rawState : sanitizeKitchenState(rawState);
-		return {
+		const confirmed: ConfirmedKitchen = {
 			userId: value.userId,
 			householdId: value.householdId,
 			state: normalizedState,
@@ -183,6 +195,16 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 			etag: value.etag,
 			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
 		};
+		if (parsedConfirmedCache.size >= MAX_PARSED_CONFIRMED_CACHE) {
+			const oldest = parsedConfirmedCache.keys().next().value;
+			if (oldest !== undefined) parsedConfirmedCache.delete(oldest);
+		}
+		parsedConfirmedCache.set(cacheKey, {
+			...confirmed,
+			state: clone(confirmed.state),
+			...(confirmed.rawState ? { rawState: clone(confirmed.rawState) } : {})
+		});
+		return confirmed;
 	} catch {
 		return null;
 	}
@@ -523,7 +545,12 @@ export function createKitchenSync(options: {
 					memory.set(id, { record: clone(chosen), durable: true });
 				} else {
 					byWriter.set(id, stored);
-					memory.set(id, { record: clone(stored), durable: true });
+					if (
+						cached.record.keys.length !== stored.keys.length ||
+						cached.record.keys.some((entry, idx) => entry.key !== stored.keys[idx]?.key)
+					) {
+						memory.set(id, { record: clone(stored), durable: true });
+					}
 				}
 			} else {
 				blocked = true;
@@ -656,16 +683,27 @@ export function createKitchenSync(options: {
 		else context.legacyReference = null;
 		baselines.set(context.key, baseline);
 		try {
-			options.storage.setItem(
-				confirmedKey(context.identity),
-				JSON.stringify({
-					userId: baseline.userId,
-					householdId: baseline.householdId,
-					state: baseline.state,
-					etag: baseline.etag,
-					updatedAt: baseline.updatedAt
-				})
-			);
+			const serialized = JSON.stringify({
+				userId: baseline.userId,
+				householdId: baseline.householdId,
+				state: baseline.state,
+				etag: baseline.etag,
+				updatedAt: baseline.updatedAt
+			});
+			options.storage.setItem(confirmedKey(context.identity), serialized);
+			if (!baseline.rawState && isKitchenState(baseline.state)) {
+				const cacheKey = `${baseline.userId}\u0000${baseline.householdId}\u0000${serialized}`;
+				if (parsedConfirmedCache.has(cacheKey)) {
+					parsedConfirmedCache.delete(cacheKey);
+				} else if (parsedConfirmedCache.size >= MAX_PARSED_CONFIRMED_CACHE) {
+					const oldest = parsedConfirmedCache.keys().next().value;
+					if (oldest !== undefined) parsedConfirmedCache.delete(oldest);
+				}
+				parsedConfirmedCache.set(cacheKey, {
+					...baseline,
+					state: clone(baseline.state)
+				});
+			}
 			unpersistedBaselines.delete(context.key);
 		} catch (error) {
 			unpersistedBaselines.add(context.key);
@@ -1126,13 +1164,16 @@ export function createKitchenSync(options: {
 			const candidateIds = new Set(candidates.map((record) => record.writerId));
 			const remainingPeers = peers.filter((record) => !candidateIds.has(record.writerId));
 			const composed = composePendingKitchenJournal([...candidates, syntheticStep]);
-			const uncompactedAll = composePendingKitchenJournal([
-				...peers,
-				{
-					...syntheticStep,
-					pending: { ...syntheticStep.pending, base: defaultBaseSource, local: next }
-				}
-			]);
+			const uncompactedAll =
+				!remainingPeers.length && defaultBaseSource === viewBase
+					? composed
+					: composePendingKitchenJournal([
+							...peers,
+							{
+								...syntheticStep,
+								pending: { ...syntheticStep.pending, base: defaultBaseSource, local: next }
+							}
+						]);
 			if (!composed || composed.conflicts.length > 0 || !uncompactedAll) {
 				return {
 					foldableAncestors: [],
@@ -1148,24 +1189,30 @@ export function createKitchenSync(options: {
 					? alignRevertedBaselinePantryQuantities(composed.base, priorLocal, next, baseline.state)
 					: composed.base;
 				const onBaseline = mergeKitchenStates(alignedComposedBase, composed.local, baseline.state);
-				const compactedAnchored = composePendingKitchenJournal([
-					...remainingPeers,
-					{
-						...syntheticStep,
-						pending: {
-							...syntheticStep.pending,
+				const compactedAnchored = !remainingPeers.length
+					? {
+							ordered: [syntheticStep],
 							base: baseline.state,
 							local: next,
-							etag: baseline.etag,
-							...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
+							conflicts: [] as SyncConflict[]
 						}
-					}
-				]);
-				const expectedOnBaseline = mergeKitchenStates(
-					uncompactedAll.base,
-					uncompactedAll.local,
-					baseline.state
-				);
+					: composePendingKitchenJournal([
+							...remainingPeers,
+							{
+								...syntheticStep,
+								pending: {
+									...syntheticStep.pending,
+									base: baseline.state,
+									local: next,
+									etag: baseline.etag,
+									...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
+								}
+							}
+						]);
+				const expectedOnBaseline =
+					uncompactedAll === composed && alignedComposedBase === composed.base
+						? onBaseline
+						: mergeKitchenStates(uncompactedAll.base, uncompactedAll.local, baseline.state);
 				if (
 					!onBaseline.conflicts.length &&
 					equal(onBaseline.state, next) &&
@@ -1268,7 +1315,7 @@ export function createKitchenSync(options: {
 			return;
 		}
 		const baseline = refreshBaseline(context);
-		const trackedBeforeLoad = context.ownDurable ? clone(context.ownDurable) : null;
+		const trackedBeforeLoad = context.ownDurable;
 		const loaded = loadJournal(context);
 		if (loaded.error) context.storageAlert ||= loaded.error;
 		const unfoldedRecords = filterUnfoldedJournalRecords(loaded.records);
@@ -1433,12 +1480,13 @@ export function createKitchenSync(options: {
 		let durable = false;
 		let persistenceError = '';
 		try {
-			if (enumerableStorage(options.storage)) {
-				writePendingJournal(options.storage, pending);
-			} else {
-				// Minimal Storage shims retain the single-slot legacy format; real localStorage journals
-				// use one full snapshot per writer to avoid doubling storage usage.
-				writePending(options.storage, pending);
+			const raw = enumerableStorage(options.storage)
+				? writePendingJournal(options.storage, pending)
+				: // Minimal Storage shims retain the single-slot legacy format; real localStorage journals
+					// use one full snapshot per writer to avoid doubling storage usage.
+					writePending(options.storage, pending);
+			if (!context.legacyReference) {
+				primeParsedPendingCache(raw, pending);
 			}
 			durable = true;
 		} catch {
