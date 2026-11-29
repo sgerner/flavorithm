@@ -5,14 +5,17 @@
 	import { escapeSelectorValue, focusFirstMatching, hasLostFocus } from '#lib/focus.ts';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import {
+		countRemainingShoppingItems,
 		deleteShoppingItem,
+		filterShoppingItems,
 		normalizeShoppingItem,
+		resolveShoppingFilter,
 		restoreShoppingItem,
+		type ShoppingFilter,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
 	import {
-		countPurchasedItems,
-		filterShoppingItems,
+		addQuickShoppingItems,
 		MIN_SHOPPING_QUANTITY,
 		MAX_SHOPPING_QUANTITY,
 		resolveNextSurvivingRowId,
@@ -20,12 +23,10 @@
 		shoppingProgressPercent,
 		shoppingSourceLabel,
 		switchShoppingDraft,
-		type ShoppingDraftWithId,
-		type ShoppingFilter
+		type ShoppingDraftWithId
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import type { AppState } from '#lib/types.ts';
-	import { parseQuickShoppingItems } from '#lib/voice-capture.ts';
 
 	let {
 		kitchen = $bindable<AppState>(),
@@ -45,6 +46,8 @@
 		onDictateShopping,
 		onMovePurchasedToPantry,
 		onBrowseRecipes,
+		onAddQuickItem,
+		onRemoveItem,
 		onStartEdit,
 		onFinishEdit
 	}: {
@@ -65,11 +68,14 @@
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: () => void;
 		onBrowseRecipes: () => void;
+		onAddQuickItem?: () => void;
+		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onStartEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onFinishEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
 	} = $props();
 
-	let checkedCount = $derived(countPurchasedItems(kitchen.shopping));
+	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
+	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
 	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
 	let progressPercent = $derived(shoppingProgressPercent(checkedCount, kitchen.shopping.length));
 
@@ -139,17 +145,23 @@
 	}
 
 	async function removeShoppingItem(item: AppState['shopping'][number]) {
+		if (onRemoveItem) {
+			await onRemoveItem(item);
+			return;
+		}
 		const previousIds = visibleShopping.map((entry) => entry.id);
 		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
+		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		notify(`${item.name} removed.`, () => {
 			if (editingShoppingId === removed.id) clearEditingShoppingState();
 			kitchen.shopping = restoreShoppingItem(kitchen, removed);
 			if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 				clearEditingShoppingState();
+			shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		});
 		const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter).map(
 			(entry) => entry.id
@@ -160,32 +172,16 @@
 	}
 
 	function addShoppingQuickItem() {
-		const raw = shoppingText.trim();
-		if (!raw) return;
-		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
-		if (parsed.error) {
-			notify(parsed.error);
+		if (onAddQuickItem) {
+			onAddQuickItem();
 			return;
 		}
-		const additions = parsed.items;
-		if (!additions.length) return;
-		if (kitchen.shopping.length >= 1_000) {
-			notify('Your shopping list can hold up to 1,000 items.');
-			return;
+		const result = addQuickShoppingItems(kitchen.shopping, shoppingText, shoppingVoiceInput);
+		if (result.cleared) {
+			shoppingText = '';
+			shoppingVoiceInput = false;
 		}
-		const available = 1_000 - kitchen.shopping.length;
-		const accepted = additions.slice(0, available);
-		const firstCheckedIndex = kitchen.shopping.findIndex((item) => item.checked);
-		if (firstCheckedIndex === -1) {
-			kitchen.shopping.push(...accepted);
-		} else {
-			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
-		}
-		shoppingText = '';
-		shoppingVoiceInput = false;
-		if (accepted.length < additions.length) {
-			notify('Your shopping list can hold up to 1,000 items.');
-		}
+		if (result.notice) notify(result.notice);
 	}
 
 	async function handleMovePurchased() {
@@ -210,43 +206,45 @@
 			until that source is refreshed.
 		</p>
 	</div>
-	<button class="secondary" disabled={!kitchen.shopping.length} onclick={onExportList}
+	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}
 		><Share2 size={17} /> Share list</button
 	>
 </section>
 <div class="shopping-layout">
 	<div>
-		<div class="section-line">
-			<h2>Items to buy</h2>
-			<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
-		</div>
-		<div
-			class="shopping-progress"
-			role="progressbar"
-			aria-label="Shopping progress"
-			aria-valuemin={0}
-			aria-valuemax={kitchen.shopping.length}
-			aria-valuenow={checkedCount}
-		>
-			<span style={`width:${progressPercent}%`}></span>
-		</div>
-		<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-			{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: checkedCount }] as option}<button
-					type="button"
-					class:active={shoppingFilter === option.id}
-					aria-pressed={shoppingFilter === option.id}
-					onclick={() => {
-						if (option.id === 'unpurchased' && editingShoppingId) {
-							const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
-							if (active?.checked) {
-								applyShoppingEdit(active);
-								clearEditingShoppingState();
+		{#if kitchen.shopping.length}
+			<div class="section-line">
+				<h2>Items to buy</h2>
+				<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
+			</div>
+			<div
+				class="shopping-progress"
+				role="progressbar"
+				aria-label="Shopping progress"
+				aria-valuemin={0}
+				aria-valuemax={kitchen.shopping.length}
+				aria-valuenow={checkedCount}
+			>
+				<span style={`width:${progressPercent}%`}></span>
+			</div>
+			<div class="shopping-filters" role="group" aria-label="Filter shopping list">
+				{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: remainingShoppingCount }] as option}<button
+						type="button"
+						class:active={shoppingFilter === option.id}
+						aria-pressed={shoppingFilter === option.id}
+						onclick={() => {
+							if (option.id === 'unpurchased' && editingShoppingId) {
+								const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+								if (active?.checked) {
+									applyShoppingEdit(active);
+									clearEditingShoppingState();
+								}
 							}
-						}
-						shoppingFilter = option.id;
-					}}>{option.label}<span class="filter-count">{option.count}</span></button
-				>{/each}
-		</div>
+							shoppingFilter = option.id;
+						}}>{option.label}<span class="filter-count">{option.count}</span></button
+					>{/each}
+			</div>
+		{/if}
 		{#if showVoiceBanner && voiceSession}{@render voiceSession()}{/if}
 		<form
 			class="inline-add"
@@ -377,7 +375,7 @@
 				>
 			</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 				<ShoppingBasket size={40} />
-				<h3>Your shopping list is empty</h3>
+				<h2>Your shopping list is empty</h2>
 				<p>Add a recipe or shop your meal plan to make a list.</p>
 				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}
 					>Browse recipes <ArrowRight size={16} /></button
@@ -394,7 +392,7 @@
 					>Put purchased items in my pantry <ArrowRight size={16} /></button
 				>
 			</div>{/if}
-		{#if !kitchen.shopping.length || visibleShopping.length}<button
+		{#if visibleShopping.length}<button
 				class="text-button shopping-transfer"
 				onclick={() => void handleMovePurchased()}
 				>Put purchased items in my pantry <ArrowRight size={16} /></button

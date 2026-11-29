@@ -1,21 +1,33 @@
 import { escapeSelectorValue } from './focus.ts';
 import {
+	countRemainingShoppingItems,
 	expiryStatus,
+	filterShoppingItems,
 	MIN_SHOPPING_QUANTITY,
 	normalizePantryDraft,
 	normalizeShoppingItem,
 	promoteSampleIngredient,
+	resolveShoppingFilter,
 	snapshotShoppingItem,
 	type ExpiryStatus,
 	type PantryCategoryOption,
 	type PantryDraft,
+	type ShoppingFilter,
 	type ShoppingItemDraft,
 	type ShoppingItemSnapshot
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import type { Ingredient, ShoppingItem } from './types.ts';
+import { parseQuickShoppingItems } from './voice-capture.ts';
 
-export { MIN_SHOPPING_QUANTITY, MAX_SHOPPING_QUANTITY };
+export {
+	countRemainingShoppingItems,
+	filterShoppingItems,
+	MIN_SHOPPING_QUANTITY,
+	MAX_SHOPPING_QUANTITY,
+	resolveShoppingFilter,
+	type ShoppingFilter
+};
 
 export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = [
 	'Produce',
@@ -26,8 +38,6 @@ export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = [
 	'Spices',
 	'Pantry'
 ] as const;
-
-export type ShoppingFilter = 'all' | 'unpurchased';
 
 export type ShoppingDraftWithId = ShoppingItemDraft & { id: string };
 
@@ -148,14 +158,38 @@ export function ingredientEmoji(name: string): string {
 }
 
 export function countPurchasedItems(shopping: readonly ShoppingItem[]): number {
-	return shopping.filter((item) => item.checked).length;
+	return shopping.length - countRemainingShoppingItems(shopping);
 }
 
-export function filterShoppingItems<T extends Pick<ShoppingItem, 'checked'>>(
-	shopping: T[],
-	filter: ShoppingFilter
-): T[] {
-	return filter === 'unpurchased' ? shopping.filter((item) => !item.checked) : shopping;
+export function addQuickShoppingItems(
+	shopping: ShoppingItem[],
+	rawText: string,
+	splitVoiceInput: boolean
+): { cleared: boolean; notice?: string } {
+	const raw = rawText.trim();
+	if (!raw) return { cleared: false };
+	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
+	if (parsed.error) return { cleared: false, notice: parsed.error };
+	const additions = parsed.items;
+	if (!additions.length) return { cleared: false };
+	if (shopping.length >= 1_000) {
+		return { cleared: false, notice: 'Your shopping list can hold up to 1,000 items.' };
+	}
+	const available = 1_000 - shopping.length;
+	const accepted = additions.slice(0, available);
+	const firstCheckedIndex = shopping.findIndex((item) => item.checked);
+	if (firstCheckedIndex === -1) {
+		shopping.push(...accepted);
+	} else {
+		shopping.splice(firstCheckedIndex, 0, ...accepted);
+	}
+	return {
+		cleared: true,
+		notice:
+			accepted.length < additions.length
+				? 'Your shopping list can hold up to 1,000 items.'
+				: undefined
+	};
 }
 
 export function shoppingProgressPercent(checkedCount: number, totalCount: number): number {
