@@ -494,19 +494,30 @@
 		min-width: 0;
 	}
 	.plan-status {
+		min-width: 0;
 		margin-top: 8px;
 	}
 	.connection-status {
 		display: inline-flex;
 		gap: 7px;
-		align-items: center;
+		align-items: flex-start;
+		max-width: 100%;
+		min-width: 0;
 		font-size: 15px;
+		line-height: 1.4;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	.connection-status :global(svg) {
+		flex-shrink: 0;
+		margin-top: 0.18em;
 	}
 	.connection-status.connected {
 		color: var(--green);
 		font-weight: 600;
 	}
 	.host-default-banner {
+		min-width: 0;
 		margin-block: 16px;
 		padding: 14px 16px;
 		background: var(--wash);
@@ -537,6 +548,8 @@
 		display: flex;
 		flex-direction: column;
 		gap: 3px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.host-override small {
 		color: var(--muted);
