@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
+	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
@@ -97,17 +98,28 @@
 		const field = path.replace(/^kitchen\.preferences\./, '').split('.')[0];
 		return names[field] || 'Kitchen preferences';
 	}
-	function valueText(value: unknown): string {
+	function valueText(value: unknown, path = ''): string {
 		if (value === undefined || value === null) return 'Removed';
 		if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-		if (Array.isArray(value)) return value.length ? value.map(valueText).join('; ') : 'None';
+		if (typeof value === 'number' && (path === 'quantity' || path.endsWith('.quantity')))
+			return formatRecipeQuantity(value);
+		if (Array.isArray(value))
+			return value.length ? value.map((entry) => valueText(entry)).join('; ') : 'None';
 		if (typeof value === 'object') {
 			const item = value as Record<string, unknown>;
 			if (typeof item.title === 'string') return item.title;
-			if (typeof item.name === 'string')
-				return `${item.name}${item.quantity !== undefined ? ` · ${item.quantity} ${item.unit || ''}` : ''}`;
+			if (typeof item.name === 'string') {
+				const unit = typeof item.unit === 'string' ? item.unit.trim() : '';
+				const quantity =
+					typeof item.quantity === 'number'
+						? formatRecipeQuantity(item.quantity)
+						: item.quantity !== undefined
+							? String(item.quantity)
+							: undefined;
+				return `${item.name}${quantity !== undefined ? ` · ${quantity}${unit ? ` ${unit}` : ''}` : ''}`;
+			}
 			return Object.entries(item)
-				.map(([key, entry]) => `${key}: ${valueText(entry)}`)
+				.map(([key, entry]) => `${key}: ${valueText(entry, key)}`)
 				.join('; ');
 		}
 		return String(value);
@@ -169,27 +181,30 @@
 				>
 					<ul>
 						{#each conflicts as conflict, i}{@const label =
-								conflictLabels[i] ?? describe(conflict.path)}
+								conflictLabels[i] ?? describe(conflict.path)}{@const localText = valueText(
+								conflict.local,
+								conflict.path
+							)}{@const remoteText = valueText(conflict.remote, conflict.path)}
 							<li>
 								<strong>{describe(conflict.path)}</strong>
-								<div>Your value: {valueText(conflict.local)?.slice(0, 180)}</div>
+								<div>Your value: {localText?.slice(0, 180)}</div>
 								<div>
-									Household value: {valueText(conflict.remote)?.slice(0, 180)}
+									Household value: {remoteText?.slice(0, 180)}
 								</div>
-								{#if (valueText(conflict.local)?.length || 0) > 180 || (valueText(conflict.remote)?.length || 0) > 180}<details
-									>
+								{#if (localText?.length || 0) > 180 || (remoteText?.length || 0) > 180}<details>
 										<summary>Show complete values</summary>
 										<p>Your value</p>
 										<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable conflict value needs keyboard focus.) -->
-										<pre tabindex="0" role="region" aria-label={`${label}: your value`}>{valueText(
-												conflict.local
-											)}</pre>
+										<pre
+											tabindex="0"
+											role="region"
+											aria-label={`${label}: your value`}>{localText}</pre>
 										<p>Household value</p>
 										<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable conflict value needs keyboard focus.) -->
 										<pre
 											tabindex="0"
 											role="region"
-											aria-label={`${label}: household value`}>{valueText(conflict.remote)}</pre>
+											aria-label={`${label}: household value`}>{remoteText}</pre>
 									</details>{/if}
 							</li>{/each}
 					</ul>

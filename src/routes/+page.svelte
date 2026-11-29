@@ -105,6 +105,7 @@
 	} from '#lib/ai-continuation.ts';
 	import {
 		buildShoppingList,
+		formatRecipeQuantity,
 		normalizeName,
 		parseIngredientLines,
 		preferenceSummary
@@ -4310,9 +4311,12 @@
 	}
 
 	async function exportList() {
-		if (!kitchen.shopping.length) return;
-		const text = kitchen.shopping
-			.map((i) => `${i.checked ? '✓' : '☐'} ${i.quantity} ${i.unit} ${i.name}`)
+		if (!visibleShopping.length) return;
+		const text = visibleShopping
+			.map(
+				(i) =>
+					`${i.checked ? '✓' : '☐'} ${formatRecipeQuantity(i.quantity)}${i.unit ? ` ${i.unit}` : ''} ${i.name}`
+			)
 			.join('\n');
 		const shareData = { title: 'Shopping list', text };
 		if (
@@ -5090,7 +5094,7 @@
 												></span
 											>
 										</span><span class="pantry-amount"
-											>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+											>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 										><span class="pantry-expiry"
 											><small
 												class="expiry-badge"
@@ -5314,7 +5318,7 @@
 							visible until that source is refreshed.
 						</p>
 					</div>
-					<button class="secondary" disabled={!kitchen.shopping.length} onclick={exportList}
+					<button class="secondary" disabled={!visibleShopping.length} onclick={exportList}
 						><Share2 size={17} /> Share list</button
 					>
 				</section>
@@ -5431,9 +5435,9 @@
 											><input
 												aria-label={`Quantity of ${item.name}`}
 												type="number"
-												min="0.01"
+												min="0.000001"
 												max="1000000"
-												step="0.01"
+												step="any"
 												bind:value={editingShoppingDraft.quantity}
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
@@ -5459,8 +5463,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{item.quantity}
-										{item.unit}<button
+										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}

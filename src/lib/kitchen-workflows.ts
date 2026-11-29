@@ -251,6 +251,8 @@ export interface ShoppingItemDraft {
 	unit: string;
 }
 
+const MIN_SHOPPING_QUANTITY = 0.000001;
+
 /** Clamp and trim a shopping item's editable fields so inline edits remain valid. */
 export function normalizeShoppingItem(
 	item: ShoppingItem,
@@ -268,13 +270,16 @@ export function normalizeShoppingItem(
 			: Number(rawQuantity);
 	const fallbackQuantity =
 		Number.isFinite(item.quantity) &&
-		item.quantity >= 0.01 &&
+		item.quantity >= MIN_SHOPPING_QUANTITY &&
 		item.quantity <= MAX_SHOPPING_QUANTITY
-			? item.quantity
+			? roundShoppingQuantity(item.quantity)
 			: 1;
-	const quantity = Number.isFinite(parsed)
-		? Math.max(0.01, Math.min(parsed, MAX_SHOPPING_QUANTITY))
-		: fallbackQuantity;
+	const quantity =
+		Number.isFinite(parsed) && parsed > 0
+			? roundShoppingQuantity(
+					Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+				)
+			: fallbackQuantity;
 	item.name = name;
 	item.unit = unit;
 	item.quantity = quantity;

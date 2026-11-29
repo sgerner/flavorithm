@@ -1691,7 +1691,7 @@ test('recipe ranking skips malformed expiry dates, keeps blank lots usable, and 
 	);
 });
 
-test('normalizeShoppingItem trims, bounds lengths, and clamps or defaults quantities', () => {
+test('normalizeShoppingItem trims, bounds lengths, preserves sub-cent quantities, and falls back on non-positive or blank edits', () => {
 	const blank = shopping('blank', '   ', null as unknown as number, '  ', false, 'recipe:soup');
 	normalizeShoppingItem(blank);
 	assert.equal(blank.name, 'Shopping item');
@@ -1710,30 +1710,56 @@ test('normalizeShoppingItem trims, bounds lengths, and clamps or defaults quanti
 	assert.equal(oversized.unit, 'u'.repeat(40));
 	assert.equal(oversized.quantity, 1_000_000);
 
-	const tiny = shopping('tiny', ' garlic ', 0, ' cloves ', false);
-	normalizeShoppingItem(tiny);
-	assert.equal(tiny.name, 'garlic');
-	assert.equal(tiny.unit, 'cloves');
-	assert.equal(tiny.quantity, 0.01);
+	const zero = shopping('zero', ' garlic ', 0, ' cloves ', false);
+	normalizeShoppingItem(zero);
+	assert.equal(zero.name, 'garlic');
+	assert.equal(zero.unit, 'cloves');
+	assert.equal(zero.quantity, 1);
+
+	const negative = shopping('negative', 'onion', -3, 'each', false);
+	normalizeShoppingItem(negative);
+	assert.equal(negative.quantity, 1);
+
+	const subMicro = shopping('sub-micro', 'saffron', 1e-7, 'tsp', false);
+	normalizeShoppingItem(subMicro);
+	assert.equal(subMicro.quantity, 0.000001);
+
+	const subCent = shopping('sub-cent', 'saffron', 0.0025, 'tsp', false);
+	normalizeShoppingItem(subCent);
+	assert.equal(subCent.quantity, 0.0025);
+
+	const sevenDecimals = shopping('precise', 'cumin', 0.1234567, 'tsp', false);
+	normalizeShoppingItem(sevenDecimals);
+	assert.equal(sevenDecimals.quantity, 0.123457);
 
 	const nonFinite = shopping('nan', 'salt', Number.NaN, 'tsp', false);
 	normalizeShoppingItem(nonFinite);
 	assert.equal(nonFinite.quantity, 1);
 
 	const withDraft = shopping('draft-item', 'San Marzano tomatoes', 2.5, 'cans', false);
-	const validDraft = { name: '  Roma tomatoes  ', quantity: 4, unit: ' lb ' };
+	const validDraft = { name: '  Roma tomatoes  ', quantity: 0.0025, unit: ' lb ' };
 	normalizeShoppingItem(withDraft, validDraft);
 	assert.equal(withDraft.name, 'Roma tomatoes');
-	assert.equal(withDraft.quantity, 4);
+	assert.equal(withDraft.quantity, 0.0025);
 	assert.equal(withDraft.unit, 'lb');
-	assert.deepEqual(validDraft, { name: 'Roma tomatoes', quantity: 4, unit: 'lb' });
+	assert.deepEqual(validDraft, { name: 'Roma tomatoes', quantity: 0.0025, unit: 'lb' });
 
 	const clearedDraft = { name: '   ', quantity: null, unit: '   ' };
 	normalizeShoppingItem(withDraft, clearedDraft);
 	assert.equal(withDraft.name, 'Roma tomatoes');
-	assert.equal(withDraft.quantity, 4);
+	assert.equal(withDraft.quantity, 0.0025);
 	assert.equal(withDraft.unit, 'piece');
-	assert.deepEqual(clearedDraft, { name: 'Roma tomatoes', quantity: 4, unit: 'piece' });
+	assert.deepEqual(clearedDraft, { name: 'Roma tomatoes', quantity: 0.0025, unit: 'piece' });
+
+	const zeroDraft = { name: 'Roma tomatoes', quantity: 0, unit: 'lb' };
+	normalizeShoppingItem(withDraft, zeroDraft);
+	assert.equal(withDraft.quantity, 0.0025);
+	assert.equal(zeroDraft.quantity, 0.0025);
+
+	const negativeDraft = { name: 'Roma tomatoes', quantity: -2, unit: 'lb' };
+	normalizeShoppingItem(withDraft, negativeDraft);
+	assert.equal(withDraft.quantity, 0.0025);
+	assert.equal(negativeDraft.quantity, 0.0025);
 });
 
 test('snapshotShoppingItem and revertShoppingItem restore pre-edit fields while keeping row metadata', () => {

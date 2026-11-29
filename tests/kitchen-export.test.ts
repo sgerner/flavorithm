@@ -11,6 +11,7 @@ import * as svelte from 'svelte';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
+const domainMod = await import('../src/lib/domain.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
@@ -34,8 +35,17 @@ const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unk
 const noopComponent = () => {};
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
+const rawSyncStatusSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
+const syncStatusScriptEnd = rawSyncStatusSource.indexOf(
+	'</script>',
+	rawSyncStatusSource.indexOf('<script lang="ts">')
+);
+const hookedSyncStatusSource =
+	rawSyncStatusSource.slice(0, syncStatusScriptEnd) +
+	`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
+	rawSyncStatusSource.slice(syncStatusScriptEnd);
 const syncStatusServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/SyncStatus.svelte', 'utf8'), {
+	compile(hookedSyncStatusSource, {
 		filename: 'src/lib/components/SyncStatus.svelte',
 		generate: 'server'
 	}).js.code,
@@ -50,6 +60,7 @@ function renderSyncStatusHtml(props: {
 	syncing: boolean;
 	conflicts: SyncConflict[];
 	error?: string;
+	review?: boolean;
 }): string {
 	const exports: { default?: any } = {};
 	const modMap: Record<string, unknown> = {
@@ -57,10 +68,11 @@ function renderSyncStatusHtml(props: {
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
+		'#lib/domain.ts': domainMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
-	runInNewContext(syncStatusServerJs, {
+	const sandbox: Record<string, unknown> = {
 		exports,
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
@@ -71,11 +83,17 @@ function renderSyncStatusHtml(props: {
 		Array,
 		String,
 		Boolean,
-		RegExp
-	});
+		RegExp,
+		__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
+			if (props.review) api.setReview(true);
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(syncStatusServerJs, sandbox);
+	const { review: _review, ...componentProps } = props;
 	return render(exports.default, {
 		props: {
-			...props,
+			...componentProps,
 			retry: () => {},
 			resolve: () => {},
 			exportPending: () => {}
@@ -842,4 +860,65 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 		error: 'A saved offline journal entry could not be read safely and was quarantined.'
 	});
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
+});
+
+test('SyncStatus formats scalar .quantity and object item.quantity conflicts without trailing spaces on empty units', () => {
+	const kitchen = createNewUserState();
+	kitchen.pantry = [
+		{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', category: 'Pantry' },
+		{ id: 'eggs', name: 'Eggs', quantity: 0.333333, unit: '', category: 'Dairy' }
+	];
+	kitchen.shopping = [
+		{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: false }
+	];
+	kitchen.meals = [
+		{ id: 'dinner', date: '2026-11-28', slot: 'Dinner', recipeId: 'r1', servings: 4 }
+	];
+
+	const reviewHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{ path: 'kitchen.pantry[oil].quantity', local: 0.333333, remote: 1.666667 },
+			{ path: 'kitchen.shopping[saffron].quantity', local: 0.0025, remote: 0.001667 },
+			{
+				path: 'kitchen.pantry[eggs]',
+				local: { id: 'eggs', name: 'Eggs', quantity: 0.333333, unit: '', category: 'Dairy' },
+				remote: undefined
+			},
+			{
+				path: 'kitchen.pantry[oil]',
+				local: {
+					id: 'oil',
+					name: 'Olive oil',
+					quantity: 1.666667,
+					unit: 'cup',
+					category: 'Pantry'
+				},
+				remote: {
+					id: 'oil',
+					name: 'Olive oil',
+					quantity: 0.333333,
+					unit: 'cup',
+					category: 'Pantry'
+				}
+			},
+			{ path: 'kitchen.meals[dinner].servings', local: 4, remote: 2 }
+		]
+	});
+
+	assert.match(reviewHtml, /Your value: 0\.33<\/div>/);
+	assert.match(reviewHtml, /Household value: 1\.67<\/div>/);
+	assert.match(reviewHtml, /Your value: 0\.0025<\/div>/);
+	assert.match(reviewHtml, /Household value: 0\.0017<\/div>/);
+	assert.match(reviewHtml, /Your value: Eggs · 0\.33<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Eggs · 0\.33 /);
+	assert.match(reviewHtml, /Your value: Olive oil · 1\.67 cup<\/div>/);
+	assert.match(reviewHtml, /Household value: Olive oil · 0\.33 cup<\/div>/);
+	assert.match(reviewHtml, /Your value: 4<\/div>/);
+	assert.doesNotMatch(reviewHtml, /0\.333333|1\.666667|0\.001667/);
 });
