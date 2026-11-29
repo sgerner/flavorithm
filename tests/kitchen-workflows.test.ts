@@ -1979,3 +1979,152 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	assert.equal(refreshed.shopping.length, 1);
 	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
 });
+
+test('rankRecipes penalizes allergen and diet conflicts beyond the +13 pantry ceiling while keeping all starter recipes visible', () => {
+	const starter = createInitialState();
+	const now = new Date('2026-11-22T12:00:00Z');
+	const ranked = rankRecipes(
+		starter.recipes,
+		starter.pantry,
+		{
+			...starter.preferences,
+			diet: 'dairy-free',
+			allergies: 'salmon, sesame, soy, chicken',
+			maxTime: 120,
+			complexity: 'Adventurous',
+			cuisines: ['Indian', 'Japanese']
+		},
+		now
+	);
+
+	assert.equal(ranked.length, starter.recipes.length);
+	const indexOf = (id: string) => ranked.findIndex((item) => item.id === id);
+	assert.equal(ranked[0].id, 'coconut-red-lentil-dal');
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('sesame-salmon-bowls'));
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('maple-chili-tofu'));
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('lemon-herb-chicken'));
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('lemon-chickpea-orzo'));
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('roasted-veg-farro'));
+	assert.ok(indexOf('coconut-red-lentil-dal') < indexOf('tomato-butter-beans'));
+	// Single-diet-conflict recipes (dairy-only) still rank above multi-allergen recipes:
+	assert.ok(indexOf('tomato-butter-beans') < indexOf('sesame-salmon-bowls'));
+	assert.ok(indexOf('roasted-veg-farro') < indexOf('lemon-herb-chicken'));
+
+	// Even when a conflicting recipe has 100% expiring pantry coverage (+13 ceiling), an allergen or diet conflict ranks below a safe 0-pantry recipe.
+	const expiringPantry: Ingredient[] = [
+		{
+			id: 'p1',
+			name: 'salmon fillets',
+			quantity: 2,
+			unit: 'piece',
+			category: 'Seafood',
+			expires: '2026-11-23'
+		},
+		{
+			id: 'p2',
+			name: 'sesame oil',
+			quantity: 4,
+			unit: 'tbsp',
+			category: 'Oils',
+			expires: '2026-11-23'
+		}
+	];
+	const conflictingPantryFull = recipe({
+		id: 'allergen-full-pantry',
+		title: 'Sesame glazed salmon',
+		cuisine: 'Japanese',
+		time: 20,
+		difficulty: 'Easy',
+		ingredients: [
+			{ name: 'salmon fillets', quantity: 2, unit: 'piece' },
+			{ name: 'sesame oil', quantity: 1, unit: 'tbsp' }
+		]
+	});
+	const safeZeroPantry = recipe({
+		id: 'safe-zero-pantry',
+		title: 'Steamed jasmine rice & herbs',
+		cuisine: 'Thai',
+		time: 25,
+		difficulty: 'Medium',
+		tags: ['vegan', 'dairy-free', 'gluten-free'],
+		ingredients: [{ name: 'jasmine rice', quantity: 1, unit: 'cup' }]
+	});
+	const ceilingCheck = rankRecipes(
+		[conflictingPantryFull, safeZeroPantry],
+		expiringPantry,
+		preferences({
+			diet: 'dairy-free',
+			allergies: 'salmon, sesame',
+			cuisines: ['Japanese'],
+			maxTime: 30,
+			complexity: 'Easy'
+		}),
+		now
+	);
+	assert.deepEqual(
+		ceilingCheck.map((item) => item.id),
+		['safe-zero-pantry', 'allergen-full-pantry']
+	);
+
+	// rankPantryRecipes also demotes allergen/diet conflicts below safe pantry-matching recipes.
+	const sharedRicePantry: Ingredient[] = [
+		...expiringPantry,
+		{
+			id: 'p3',
+			name: 'jasmine rice',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Grains',
+			expires: '2026-12-10'
+		}
+	];
+	const pantryRanked = rankPantryRecipes(
+		[conflictingPantryFull, safeZeroPantry],
+		sharedRicePantry,
+		preferences({ allergies: 'salmon' }),
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		pantryRanked.map((item) => item.id),
+		['safe-zero-pantry', 'allergen-full-pantry']
+	);
+});
+
+test('rankRecipes matches -inspired and South Asian-inspired cuisines to Indian and maps Adventurous complexity to Hard', () => {
+	const southAsianHard = recipe({
+		id: 'south-asian-hard',
+		title: 'Braised jackfruit biryani',
+		cuisine: 'South Asian-inspired',
+		difficulty: 'Hard',
+		time: 60
+	});
+	const japaneseInspired = recipe({
+		id: 'japanese-inspired',
+		title: 'Miso mushroom udon',
+		cuisine: 'Japanese-inspired',
+		difficulty: 'Medium',
+		time: 60
+	});
+	const frenchEasy = recipe({
+		id: 'french-easy',
+		title: 'Simple herb omelet',
+		cuisine: 'French',
+		difficulty: 'Easy',
+		time: 60
+	});
+
+	const indianAdventurous = rankRecipes(
+		[frenchEasy, japaneseInspired, southAsianHard],
+		[],
+		preferences({ cuisines: ['Indian'], complexity: 'Adventurous', maxTime: 120 })
+	);
+	assert.equal(indianAdventurous[0].id, 'south-asian-hard');
+
+	const japaneseMatch = rankRecipes(
+		[frenchEasy, japaneseInspired],
+		[],
+		preferences({ cuisines: ['Japanese'], complexity: 'Balanced', maxTime: 120 })
+	);
+	assert.equal(japaneseMatch[0].id, 'japanese-inspired');
+});

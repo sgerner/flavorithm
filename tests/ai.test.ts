@@ -2406,3 +2406,112 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
 });
+
+test('runAIRequest accepts 600 to 2,000 allergy characters across generate, search, nutrition, and vision and rejects >2,000', async () => {
+	const allergies900 = 'salmon, sesame, soy, chicken, peanuts, '.repeat(24).slice(0, 900);
+	const allergies2000 = 'tree nuts, shellfish, dairy, '.repeat(75).slice(0, 2_000);
+	assert.equal(allergies900.length, 900);
+	assert.equal(allergies2000.length, 2_000);
+
+	for (const allergies of [allergies900, allergies2000]) {
+		const prefs = { ...preferences, diet: 'dairy-free', allergies };
+
+		const genResult = (await runAIRequest(
+			{
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				preferences: prefs,
+				prompt: 'Quick weeknight lentils'
+			},
+			async () =>
+				jsonResponse({
+					choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
+				})
+		)) as any;
+		assert.equal(genResult.recipes.length, 1);
+
+		const nutritionResult = (await runAIRequest(
+			{
+				action: 'nutrition',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				preferences: prefs,
+				recipe: { id: 'dal-1', ...generatedRecipe }
+			},
+			async () =>
+				jsonResponse({
+					choices: [{ message: { content: JSON.stringify(nutrition) } }]
+				})
+		)) as any;
+		assert.equal(nutritionResult.calories, nutrition.calories);
+
+		const visionResult = (await runAIRequest(
+			{
+				action: 'vision',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				preferences: prefs,
+				image: 'data:image/jpeg;base64,aGVsbG8='
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									ingredients: [{ name: 'lime', quantity: 2, unit: 'whole', category: 'Produce' }]
+								})
+							}
+						}
+					]
+				})
+		)) as any;
+		assert.equal(visionResult.ingredients.length, 1);
+	}
+
+	const savedBraveKey = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	try {
+		const searchResult = (await runAIRequest(
+			{
+				action: 'search',
+				prompt: 'coconut lentil dal',
+				preferences: { ...preferences, allergies: allergies2000 }
+			},
+			async () =>
+				jsonResponse({
+					web: {
+						results: [
+							{
+								title: 'Coconut Dal',
+								url: 'https://www.seriouseats.com/coconut-dal',
+								description: 'Rich red lentil dal.'
+							}
+						]
+					}
+				})
+		)) as any;
+		assert.equal(searchResult.results.length, 1);
+	} finally {
+		if (savedBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = savedBraveKey;
+	}
+
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				preferences: { ...preferences, allergies: 'x'.repeat(2_001) }
+			},
+			async () => jsonResponse({})
+		),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+});

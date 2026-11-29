@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { AppState, Ingredient } from './types.ts';
+import { MAX_ALLERGIES_LENGTH, normalizeDiet } from './preferences.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import {
 	activeWeeklyScopes,
@@ -115,12 +116,12 @@ const shopping = z.object({
 const preferences = z
 	.object({
 		diet: z.string().max(200),
-		allergies: z.string().max(500),
+		allergies: z.string().max(MAX_ALLERGIES_LENGTH),
 		maxTime: z.number().nonnegative().max(100000),
-		complexity: z.string().max(80),
+		complexity: z.string().max(100),
 		cuisines: z.array(z.string().max(80)).max(8),
 		onboardingStatus: z.enum(['completed', 'skipped']),
-		theme: z.string().max(80),
+		theme: z.string().max(100),
 		dark: z.boolean(),
 		provider: z.string().max(100),
 		model: z.string().max(200),
@@ -431,7 +432,16 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'preferences.update':
-				state = { ...state, preferences: { ...state.preferences, ...command.preferences } };
+				state = {
+					...state,
+					preferences: {
+						...state.preferences,
+						...command.preferences,
+						...(command.preferences.diet !== undefined
+							? { diet: normalizeDiet(command.preferences.diet, state.preferences.diet) }
+							: {})
+					}
+				};
 				break;
 			case 'recipe.open':
 				requireId(state.recipes, command.id);

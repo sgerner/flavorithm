@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
+import { MAX_ALLERGIES_LENGTH } from '#lib/preferences.ts';
 import {
 	buildStructuredRecipeDraft,
 	isStandaloneRecipeUrl,
@@ -51,11 +52,11 @@ const IngredientInputSchema = z.object({
 
 const PreferencesInputSchema = z.object({
 	diet: z.string().max(200),
-	allergies: z.string().max(500),
+	allergies: z.string().max(MAX_ALLERGIES_LENGTH),
 	maxTime: z.number().nonnegative(),
-	complexity: z.string().max(80),
+	complexity: z.string().max(100),
 	cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
-	theme: z.string().max(80),
+	theme: z.string().max(100),
 	dark: z.boolean(),
 	provider: z.string().max(100),
 	model: z.string().max(200)

@@ -1363,6 +1363,7 @@ main {
 .field input,
 .field select,
 .field textarea {
+	min-height: 44px;
 	padding: 12px;
 	font-size: 14px;
 	width: 100%;
@@ -1438,6 +1439,7 @@ textarea[aria-invalid='true'] {
 .settings-section > p {
 	font-size: 14px;
 	margin-top: 8px;
+	overflow-wrap: anywhere;
 }
 .theme-grid {
 	display: grid;
@@ -2578,7 +2580,7 @@ textarea[aria-invalid='true'] {
 }
 
 .quiz-options.quiz-time {
-	grid-template-columns: repeat(4, minmax(0, 1fr));
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .quiz-options.quiz-cuisines {

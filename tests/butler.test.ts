@@ -1256,3 +1256,64 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('Butler preferences.update accepts up to 2,000 allergy characters and normalizes canonical diet names', () => {
+	const current = createInitialState();
+	const allergies1200 = 'salmon, sesame, soy, chicken, tree nuts, '.repeat(30).slice(0, 1_200);
+	const allergies2000 = 'peanuts, shellfish, dairy, '.repeat(80).slice(0, 2_000);
+	assert.equal(allergies1200.length, 1_200);
+	assert.equal(allergies2000.length, 2_000);
+
+	const parsed = ButlerResponseSchema.safeParse({
+		reply: 'Updated your dietary preferences.',
+		commands: [
+			{
+				type: 'preferences.update',
+				preferences: {
+					diet: 'Dairy-free',
+					allergies: allergies2000,
+					maxTime: 120,
+					complexity: 'Adventurous'
+				}
+			}
+		]
+	});
+	assert.equal(parsed.success, true);
+
+	const updated = applyButlerCommands(current, [
+		{
+			type: 'preferences.update',
+			preferences: {
+				diet: 'Dairy-free',
+				allergies: allergies1200,
+				maxTime: 120,
+				complexity: 'Adventurous'
+			}
+		}
+	]).state;
+	assert.equal(updated.preferences.diet, 'dairy-free');
+	assert.equal(updated.preferences.allergies, allergies1200);
+	assert.equal(updated.preferences.maxTime, 120);
+	assert.equal(updated.preferences.complexity, 'Adventurous');
+
+	const clearedDiet = applyButlerCommands(updated, [
+		{
+			type: 'preferences.update',
+			preferences: { diet: 'A bit of everything' }
+		}
+	]).state;
+	assert.equal(clearedDiet.preferences.diet, 'none');
+
+	assert.equal(
+		ButlerResponseSchema.safeParse({
+			reply: 'Too long.',
+			commands: [
+				{
+					type: 'preferences.update',
+					preferences: { allergies: 'a'.repeat(2_001) }
+				}
+			]
+		}).success,
+		false
+	);
+});
