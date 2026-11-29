@@ -776,7 +776,7 @@ test('recipe.complete and cook-mode recipe.open produce clear action cards and g
 					category: 'Produce'
 				}
 			},
-			{ type: 'recipe.complete', id: 'tomato-butter-beans', deductPantry: true },
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 4, deductPantry: true },
 			{ type: 'preferences.update', preferences: { ratings: { 'tomato-butter-beans': 5 } } }
 		],
 		kitchen
@@ -784,9 +784,145 @@ test('recipe.complete and cook-mode recipe.open produce clear action cards and g
 	assert.equal(groupedWithPantryAndRating.length, 1);
 	const applied = applyButlerCommands(kitchen, groupedWithPantryAndRating[0].commands).state;
 	assert.equal(applied.preferences.ratings?.['tomato-butter-beans'], 5);
+	assert.equal(applied.pantry.find((item) => item.id === 'extra-spinach')?.quantity, 0);
 	assert.ok(
 		applied.meals.some(
 			(meal) => meal.recipeId === 'tomato-butter-beans' && meal.slot === 'Unscheduled'
 		)
 	);
+});
+
+test('recipe.complete with deductPantry groups genuinely dependent stock additions while leaving unrelated pantry edits unapplied', () => {
+	const kitchen = createInitialState();
+	const now = new Date('2026-11-29T18:00:00.000Z');
+	const dependentBeans = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'pantry-beans',
+			name: 'cannellini beans',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const unrelatedCoffee = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'extra-coffee',
+			name: 'coffee beans',
+			quantity: 250,
+			unit: 'g',
+			category: 'Pantry'
+		}
+	};
+	const unrelatedDelete = {
+		type: 'pantry.delete' as const,
+		id: 'pantry-eggs'
+	};
+	const surplusSpinach = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'surplus-spinach',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce'
+		}
+	};
+	const completeBeans = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+
+	const actions = buildButlerActions(
+		[dependentBeans, unrelatedCoffee, unrelatedDelete, surplusSpinach, completeBeans],
+		kitchen,
+		now
+	);
+	assert.equal(actions.length, 4);
+
+	const cookAction = actions[0];
+	assert.equal(cookAction.label, 'Apply 2 changes');
+	assert.equal(cookAction.destructive, false);
+	assert.deepEqual(cookAction.commands, [dependentBeans, completeBeans]);
+
+	assert.equal(actions[1].label, 'Add item');
+	assert.equal(actions[1].title, 'coffee beans');
+	assert.deepEqual(actions[1].commands, [unrelatedCoffee]);
+
+	assert.equal(actions[2].label, 'Remove item');
+	assert.equal(actions[2].title, 'eggs');
+	assert.equal(actions[2].destructive, true);
+	assert.deepEqual(actions[2].commands, [unrelatedDelete]);
+
+	assert.equal(actions[3].label, 'Add item');
+	assert.equal(actions[3].title, 'baby spinach');
+	assert.deepEqual(actions[3].commands, [surplusSpinach]);
+
+	// Applying only the cook card deducts from the dependent stock addition while leaving unrelated edits unapplied.
+	const afterCook = applyButlerCommands(kitchen, cookAction.commands, now).state;
+	assert.ok(
+		afterCook.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.completedAt === now.toISOString()
+		)
+	);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-beans')?.quantity, 1);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-spinach')?.quantity, 0);
+	assert.equal(
+		afterCook.pantry.some((item) => item.id === 'extra-coffee'),
+		false
+	);
+	assert.equal(
+		afterCook.pantry.some((item) => item.id === 'surplus-spinach'),
+		false
+	);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-eggs')?.quantity, 4);
+
+	// Preceding expiry adjustment that shifts which lot consumePantry deducts is also grouped as dependent.
+	const expiryKitchen = createInitialState();
+	expiryKitchen.pantry = [
+		{
+			id: 'spinach-lot-a',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'spinach-lot-b',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce',
+			expires: '2026-12-05'
+		}
+	];
+	const expiryShiftActions = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'spinach-lot-a',
+					name: 'baby spinach',
+					quantity: 2,
+					unit: 'cups',
+					category: 'Produce',
+					expires: '2026-12-10'
+				}
+			},
+			unrelatedCoffee,
+			completeBeans
+		],
+		expiryKitchen,
+		now
+	);
+	assert.equal(expiryShiftActions.length, 2);
+	assert.equal(expiryShiftActions[0].commands.length, 2);
+	assert.deepEqual(expiryShiftActions[1].commands, [unrelatedCoffee]);
 });

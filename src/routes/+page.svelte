@@ -4103,6 +4103,11 @@
 		selectedMealServings = normalizedServings;
 		modal = 'cookMeal';
 	}
+	function setCompleteTodaysPlan(next: boolean) {
+		if (completeTodaysPlan === next) return;
+		completeTodaysPlan = next;
+		deductPantry = false;
+	}
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
 		const scheduledMeal = cookingMealId
@@ -7448,7 +7453,7 @@
 										cookPlanError && 'cook-todays-plan-error'
 									)}
 									aria-invalid={cookPlanError ? 'true' : 'false'}
-									bind:checked={completeTodaysPlan}
+									bind:checked={() => completeTodaysPlan, setCompleteTodaysPlan}
 								/><span
 									><b>Complete today’s planned {plannedCookSlotLabel}</b><small
 										id="cook-todays-plan-help"

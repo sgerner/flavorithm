@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
-import { compile } from 'svelte/compiler';
+import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
@@ -72,7 +72,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set deductPantry(value: boolean) { deductPantry = value; },
 		get plannedCookMealId() { return plannedCookMealId; },
 		get completeTodaysPlan() { return completeTodaysPlan; },
-		set completeTodaysPlan(value: boolean) { completeTodaysPlan = value; },
+		set completeTodaysPlan(value: boolean) { setCompleteTodaysPlan(value); },
+		setCompleteTodaysPlan,
 		get cookPlanError() { return cookPlanError; },
 		get cookedHistoryLimit() { return cookedHistoryLimit; },
 		set cookedHistoryLimit(value: number) { cookedHistoryLimit = value; },
@@ -218,6 +219,7 @@ type PlannerHarnessApi = {
 	deductPantry: boolean;
 	readonly plannedCookMealId: string;
 	completeTodaysPlan: boolean;
+	setCompleteTodaysPlan: (next: boolean) => void;
 	readonly cookPlanError: string;
 	cookedHistoryLimit: number;
 	readonly recipesById: Map<string, Recipe>;
@@ -1439,6 +1441,40 @@ test('direct recipe cook dialog revalidates the captured planned meal ID on remo
 		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
 		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
 
+		// Verify #cook-todays-plan template checkbox binds through setCompleteTodaysPlan (not raw completeTodaysPlan).
+		const pageAst = parse(rawPageSource, { modern: true });
+		let foundCookTodaysPlanSetter = false;
+		const walkAst = (node: unknown) => {
+			if (!node || typeof node !== 'object') return;
+			if (Array.isArray(node)) {
+				for (const item of node) walkAst(item);
+				return;
+			}
+			const record = node as Record<string, any>;
+			if (record.type === 'RegularElement' && record.name === 'input') {
+				const idAttr = (record.attributes ?? []).find(
+					(attr: any) => attr.type === 'Attribute' && attr.name === 'id'
+				);
+				const idVal = Array.isArray(idAttr?.value) ? idAttr.value[0]?.data : idAttr?.value?.data;
+				if (idVal === 'cook-todays-plan') {
+					const bindAttr = (record.attributes ?? []).find(
+						(attr: any) => attr.type === 'BindDirective' && attr.name === 'checked'
+					);
+					if (
+						bindAttr?.expression?.type === 'SequenceExpression' &&
+						bindAttr.expression.expressions?.[1]?.name === 'setCompleteTodaysPlan'
+					) {
+						foundCookTodaysPlanSetter = true;
+					}
+				}
+			}
+			for (const value of Object.values(record)) {
+				if (value && typeof value === 'object') walkAst(value);
+			}
+		};
+		walkAst(pageAst.fragment);
+		assert.equal(foundCookTodaysPlanSetter, true);
+
 		// Verify rendered dialog keeps the captured lunch checkbox visible (never disappearing or switching to dinner).
 		const staleCapturedRender = renderPlannerHtml((planner) => {
 			planner.kitchen = {
@@ -1454,21 +1490,101 @@ test('direct recipe cook dialog revalidates the captured planned meal ID on remo
 		assert.ok(staleCapturedRender.html.includes('Complete today’s planned lunch'));
 		assert.equal(staleCapturedRender.html.includes('Complete today’s planned dinner'), false);
 		assert.ok(staleCapturedRender.html.includes('id="cook-todays-plan-error"'));
+		assert.match(staleCapturedRender.html, /<input[^>]*id="cook-deduct"[^>]*checked/);
 
-		// Explicit switch to unscheduled completion clears the error and allows logging an unscheduled cook.
+		// Switching the completion target in rendered dialog clears #cook-deduct without touching deductPantry.
+		const switchedTargetRender = renderPlannerHtml((planner) => {
+			planner.kitchen = {
+				...JSON.parse(JSON.stringify(api.kitchen)),
+				meals: [{ ...firstPlan }, { ...secondPlan }]
+			};
+			planner.openRecipeCookDialog(recipe, 4);
+			planner.deductPantry = true;
+			planner.kitchen = JSON.parse(JSON.stringify(api.kitchen));
+			planner.formSubmitted = true;
+			planner.completeTodaysPlan = false;
+		});
+		assert.doesNotMatch(switchedTargetRender.html, /<input[^>]*id="cook-deduct"[^>]*checked/);
+
+		// Switch from the stale plan and submit WITHOUT touching deductPantry:
+		// changing the completion target clears deductPantry so pantry stock and checked rows stay preserved.
+		assert.equal(api.deductPantry, true);
 		api.completeTodaysPlan = false;
-		api.deductPantry = false;
+		assert.equal(api.deductPantry, false);
 		assert.equal(api.cookPlanError, '');
 		await api.markMealCooked();
 		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.meals.length, 3);
 		assert.equal(api.kitchen.meals[2].slot, 'Unscheduled');
+		assert.ok(api.kitchen.meals[2].completedAt);
 		assert.equal(
 			api.kitchen.meals.find((meal) => meal.id === secondPlan.id)?.completedAt,
 			undefined
 		);
 		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
 		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+
+		// Cover a fresh opt-in separately after switching from a stale plan to an unscheduled cook.
+		const staleOptInPlan: Meal = {
+			id: 'meal-today-snack',
+			date: today,
+			slot: 'Lunch',
+			recipeId: recipe.id,
+			servings: 4
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [api.kitchen.meals[0], staleOptInPlan, secondPlan, api.kitchen.meals[2]]
+		};
+		api.openRecipeCookDialog(recipe, 4);
+		assert.equal(api.plannedCookMealId, staleOptInPlan.id);
+		assert.equal(api.completeTodaysPlan, true);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.map((meal) =>
+				meal.id === staleOptInPlan.id
+					? { ...meal, completedAt: '2026-11-29T12:20:00.000Z', leftoverServings: 0 }
+					: meal
+			)
+		};
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /already marked cooked/i);
+
+		// Switching clears deductPantry; toggling back to planned also clears any unscheduled opt-in.
+		api.completeTodaysPlan = false;
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		api.completeTodaysPlan = true;
+		assert.equal(api.deductPantry, false);
+		api.completeTodaysPlan = false;
+		assert.equal(api.deductPantry, false);
+
+		// Explicit fresh opt-in on the unscheduled cook deducts pantry stock and retires uncovered recipe:* checked rows.
+		api.deductPantry = true;
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 5);
+		assert.equal(api.kitchen.meals[4].slot, 'Unscheduled');
+		assert.ok(api.kitchen.meals[4].completedAt);
+		assert.equal(
+			api.kitchen.meals.find((meal) => meal.id === secondPlan.id)?.completedAt,
+			undefined
+		);
+		assert.equal(api.kitchen.pantry[0].quantity, 2);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'checked-week-garlic')?.quantity,
+			2
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-recipe-garlic'),
+			false
+		);
+
+		const pantryAfterFreshOptIn = JSON.stringify(api.kitchen.pantry);
+		const shoppingAfterFreshOptIn = JSON.stringify(api.kitchen.shopping);
 
 		// 2. Remote move (date or slot changed) while dialog is open alongside another matching meal today.
 		const extraPlan: Meal = {
@@ -1498,8 +1614,8 @@ test('direct recipe cook dialog revalidates the captured planned meal ID on remo
 		assert.equal(api.modal, 'cookMeal');
 		assert.match(api.cookPlanError, /was moved/i);
 		assert.equal(JSON.stringify(api.kitchen.meals), slotMovedMealsSnapshot);
-		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
-		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
 
 		api.kitchen = {
 			...api.kitchen,
@@ -1512,8 +1628,8 @@ test('direct recipe cook dialog revalidates the captured planned meal ID on remo
 		assert.equal(api.modal, 'cookMeal');
 		assert.match(api.cookPlanError, /was moved/i);
 		assert.equal(JSON.stringify(api.kitchen.meals), movedMealsSnapshot);
-		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
-		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
 
 		// 3. Remote deletion while dialog is open alongside another matching meal today.
 		api.openRecipeCookDialog(recipe, 4);
@@ -1529,8 +1645,8 @@ test('direct recipe cook dialog revalidates the captured planned meal ID on remo
 		assert.equal(api.modal, 'cookMeal');
 		assert.match(api.cookPlanError, /was deleted/i);
 		assert.equal(JSON.stringify(api.kitchen.meals), deletedMealsSnapshot);
-		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
-		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
 	} finally {
 		harness.dispose();
 	}
