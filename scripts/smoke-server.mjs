@@ -602,7 +602,9 @@ export async function waitForExternalServer(baseUrl, options = {}) {
 			if (response.ok) return;
 			lastDetail = ` (last status ${response.status})`;
 		} catch (error) {
-			lastDetail = error instanceof Error ? ` (${error.message})` : '';
+			if (!controller.signal.aborted || !lastDetail) {
+				lastDetail = error instanceof Error ? ` (${error.message})` : '';
+			}
 		} finally {
 			clearTimeout(attemptTimer);
 		}
