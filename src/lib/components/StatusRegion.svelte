@@ -95,8 +95,15 @@
 	function trackToastNode(node: HTMLElement, toastId: number) {
 		const onEnter = () => setToastHovered(true);
 		const onLeave = () => setToastHovered(false);
+		const onKeydown = (event: KeyboardEvent) => {
+			if (event.key === 'Escape' && !event.defaultPrevented) {
+				event.preventDefault();
+				dismissToast(true);
+			}
+		};
 		node.addEventListener('pointerenter', onEnter);
 		node.addEventListener('pointerleave', onLeave);
+		node.addEventListener('keydown', onKeydown);
 		const unsubscribe = statusStore.subscribe((snap) => {
 			const activeForScope = isModal ? snap.activeScope === scopeId : snap.activeScope === 'root';
 			if (!activeForScope || !snap.toast || snap.toast.id !== toastId) {
@@ -108,6 +115,7 @@
 				unsubscribe();
 				node.removeEventListener('pointerenter', onEnter);
 				node.removeEventListener('pointerleave', onLeave);
+				node.removeEventListener('keydown', onKeydown);
 			}
 		};
 	}
