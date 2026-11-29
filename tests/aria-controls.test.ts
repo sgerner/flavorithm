@@ -733,6 +733,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		modal: string;
 		pantryDraft: {
 			id: string;
+			name?: string;
 			quantity: number;
 			unit: string;
 			category: string;
@@ -940,6 +941,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		api.kitchen.pantry = structuredClone(samplePantry);
 		api.pantryDraft = {
 			id: 'olive oil#1',
+			name: 'Olive oil',
 			quantity: 2,
 			unit: 'tbsp',
 			category: 'Oils',
@@ -956,7 +958,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	assert.equal(accessibleName(editFieldsGroup, editIds), 'Olive oil');
 
 	const editInputs = queryAll(editFieldsGroup, (el) => el.tag === 'input');
-	assert.equal(editInputs.length, 4);
+	assert.equal(editInputs.length, 5);
 
 	const labelsByFor = new Map<string, HtmlElement[]>();
 	for (const label of queryAll(pantryEditDoc, (el) => el.tag === 'label')) {
@@ -982,6 +984,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	});
 
 	assert.deepEqual(boundFields, [
+		{ type: 'text', visibleLabel: 'Ingredient', accessibleLabel: 'Ingredient for Olive oil' },
 		{ type: 'number', visibleLabel: 'Amount', accessibleLabel: 'Amount of Olive oil' },
 		{ type: 'text', visibleLabel: 'Unit', accessibleLabel: 'Unit for Olive oil' },
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },

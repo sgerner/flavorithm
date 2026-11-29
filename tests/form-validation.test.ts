@@ -160,8 +160,12 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('1,000 ml milk'), '');
+	assert.equal(validatePantryInput('1,500 g flour, sifted [Baking]'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('0,000 ml milk'), /quantity above zero/);
+	assert.match(validatePantryInput('0-2 eggs'), /quantity above zero/);
 
 	assert.equal(validateInviteCode('INV-123'), '');
 	assert.match(validateInviteCode('   '), /invitation code/);

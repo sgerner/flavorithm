@@ -596,4 +596,45 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.equal(validated.pantry[0].unit.length, 40);
 	assert.equal(validated.pantry[0].category.length, 100);
 	assert.equal(validated.pantry[0].expires, undefined);
+
+	const withBlankName = structuredClone(state) as Record<string, unknown>;
+	(withBlankName.pantry as Array<Record<string, unknown>>)[0].name = '   ';
+	assert.equal(backend.validateAppState(withBlankName), null);
+
+	const originalName = state.pantry[0].name;
+	const fallbackDraft = normalizePantryDraft(
+		{
+			name: '   ',
+			quantity: 3,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: ''
+		},
+		originalName
+	);
+	state.pantry[0] = {
+		id: state.pantry[0].id,
+		...fallbackDraft
+	};
+	const validatedFallback = backend.validateAppState(state);
+	assert.ok(validatedFallback);
+	assert.equal(validatedFallback.pantry[0].name, originalName);
+
+	const clampedNameDraft = normalizePantryDraft(
+		{
+			name: `  ${'k'.repeat(260)}  `,
+			quantity: 1,
+			unit: 'loaf',
+			category: 'Bakery',
+			expires: ''
+		},
+		originalName
+	);
+	state.pantry[0] = {
+		id: state.pantry[0].id,
+		...clampedNameDraft
+	};
+	const validatedClamped = backend.validateAppState(state);
+	assert.ok(validatedClamped);
+	assert.equal(validatedClamped.pantry[0].name.length, 200);
 });

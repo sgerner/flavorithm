@@ -1542,6 +1542,60 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.quantity, 1.5);
 	assert.equal(longUnit.unit.length, 40);
 	assert.equal(longUnit.category.length, 100);
+	assert.equal('name' in longUnit, false);
+
+	assert.deepEqual(
+		normalizePantryDraft(
+			{
+				name: '  Extra-virgin olive oil  ',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			'Olive oil'
+		),
+		{
+			name: 'Extra-virgin olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			category: 'Oils'
+		}
+	);
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: '   ',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			'Olive oil'
+		).name,
+		'Olive oil'
+	);
+	assert.equal(
+		normalizePantryDraft({
+			name: '   ',
+			quantity: 1,
+			unit: 'each',
+			category: 'Pantry',
+			expires: ''
+		}).name,
+		'Ingredient'
+	);
+	const clampedName = normalizePantryDraft(
+		{
+			name: `  ${'n'.repeat(240)}  `,
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: ''
+		},
+		'Marinara'
+	);
+	assert.equal(clampedName.name.length, 200);
 });
 
 test('filterPantryItems and listPantryCategories combine search text, category, and expiry filters', () => {

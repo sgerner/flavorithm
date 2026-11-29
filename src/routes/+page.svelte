@@ -107,7 +107,8 @@
 		buildShoppingList,
 		normalizeName,
 		parseIngredientLines,
-		preferenceSummary
+		preferenceSummary,
+		splitIngredientSegments
 	} from '#lib/domain.ts';
 	import {
 		addPantryItems,
@@ -910,23 +911,25 @@
 	async function startPantryEdit(item: AppState['pantry'][number]) {
 		pantryDraft = {
 			id: item.id,
+			name: item.name,
 			quantity: item.quantity,
 			unit: item.unit,
 			category: item.category.trim() || 'Pantry',
 			expires: item.expires ?? ''
 		};
 		await tick();
-		document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')?.focus();
+		document.querySelector<HTMLInputElement>('.pantry-row.editing input')?.focus();
 	}
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
 		if (!draft) return;
-		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
+			const normalized = normalizePantryDraft(draft, item.name);
 			const currentCategory = item.category.trim() || 'Pantry';
 			const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 			const changed =
+				item.name !== normalized.name ||
 				item.quantity !== normalized.quantity ||
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
@@ -934,7 +937,7 @@
 			const updated: AppState['pantry'][number] = {
 				...(changed ? promoteSampleIngredient(item) : item),
 				id: item.id,
-				name: item.name,
+				name: normalized.name,
 				quantity: normalized.quantity,
 				unit: normalized.unit,
 				category: normalized.category
@@ -1668,10 +1671,7 @@
 		}
 		formSubmitted = false;
 		const boundedInput = pantryInput.slice(0, 20_000);
-		const segments = boundedInput
-			.split(/[,;\r\n]+(?![^\[\]]*\])/)
-			.map((value) => value.trim())
-			.filter(Boolean);
+		const segments = splitIngredientSegments(boundedInput);
 		const parsed = parseIngredientLines(boundedInput);
 		const rejectedInput = Math.max(0, segments.length - parsed.length);
 		commitInlineEdits();
@@ -2835,7 +2835,17 @@
 						.replace(/[\[\]\r\n]+/g, ' ')
 						.replace(/\s+/g, ' ')
 						.trim();
-					const displayUnit = unitInfo(String(i.unit ?? '')).display;
+					const resolvedUnit = unitInfo(String(i.unit ?? ''));
+					const cleanCustomUnit = resolvedUnit.display
+						.replace(/[(),;\[\]\r\n]+/g, ' ')
+						.replace(/\s+/g, ' ')
+						.trim();
+					const displayUnit =
+						resolvedUnit.system === 'custom' &&
+						cleanCustomUnit &&
+						unitInfo(cleanCustomUnit).system === 'custom'
+							? `(${cleanCustomUnit})`
+							: resolvedUnit.display;
 					return cleanCategory
 						? `${i.quantity} ${displayUnit} ${cleanName} [${cleanCategory}]`
 						: `${i.quantity} ${displayUnit} ${cleanName}`;
@@ -4985,7 +4995,7 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(item.name)}</span
+														>{ingredientEmoji(pantryDraft.name?.trim() || item.name)}</span
 													><span class="ingredient-title-line"
 														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
 														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
@@ -5011,6 +5021,19 @@
 												role="group"
 												aria-labelledby={`pantry-item-${itemDomId}`}
 											>
+												<div class="pantry-field pantry-name-field">
+													<label class="pantry-field-label" for={`pantry-name-${itemDomId}`}
+														><span>Ingredient</span><span class="visually-hidden"
+															>{` for ${item.name}`}</span
+														></label
+													><input
+														id={`pantry-name-${itemDomId}`}
+														type="text"
+														maxlength="200"
+														bind:value={pantryDraft.name}
+														onkeydown={handlePantryInputKeydown}
+													/>
+												</div>
 												<div class="pantry-field">
 													<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
 														><span>Amount</span><span class="visually-hidden"
@@ -6805,11 +6828,25 @@
 	}
 	.pantry-edit-fields {
 		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
+		grid-template-columns:
+			minmax(130px, 1.45fr)
+			minmax(76px, 0.7fr)
+			minmax(88px, 0.85fr)
+			minmax(115px, 1.05fr)
+			minmax(132px, 1.1fr);
 		gap: 10px;
+	}
+	@media (max-width: 960px) {
+		.pantry-edit-fields {
+			grid-template-columns:
+				minmax(84px, 0.8fr)
+				minmax(92px, 1fr)
+				minmax(120px, 1.2fr)
+				minmax(132px, 1.2fr);
+		}
+		.pantry-name-field {
+			grid-column: 1 / -1;
+		}
 	}
 	.pantry-field {
 		display: flex;

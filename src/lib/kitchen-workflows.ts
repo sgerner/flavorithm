@@ -17,6 +17,7 @@ export {
 	normalizeName as normalizeIngredientName,
 	parseIngredientLine,
 	parseIngredientLines,
+	splitIngredientSegments,
 	unitInfo,
 	type ParsedIngredient
 } from './domain.ts';
@@ -74,6 +75,7 @@ export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 
 export type PantryDraft = {
 	id: string;
+	name?: string;
 	quantity: number | string | null;
 	unit: string;
 	category: string;
@@ -87,8 +89,27 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & { name: string },
+	fallbackName?: string
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+	},
+	fallbackName: string
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+	},
+	fallbackName?: string
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+	},
+	fallbackName?: string
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
 	const rawQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
@@ -102,7 +123,15 @@ export function normalizePantryDraft(
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	return expires ? { quantity, unit, category, expires } : { quantity, unit, category };
+	const base = expires ? { quantity, unit, category, expires } : { quantity, unit, category };
+	if (draft.name === undefined && fallbackName === undefined) {
+		return base;
+	}
+	const trimmedDraftName =
+		typeof draft.name === 'string' ? draft.name.trim().slice(0, 200).trim() : '';
+	const trimmedFallback = (fallbackName ?? '').trim().slice(0, 200).trim();
+	const name = trimmedDraftName || trimmedFallback || 'Ingredient';
+	return { name, ...base };
 }
 
 export function listPantryCategories(

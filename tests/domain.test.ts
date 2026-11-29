@@ -10,6 +10,7 @@ import {
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
+	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
 import {
@@ -485,8 +486,8 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 	assert.equal(parseIngredientLine('1/0 cup milk'), undefined);
 });
 
-test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
-	const allAliases = [
+test('parseIngredientLine recognizes all 112 registered unit aliases while keeping egg prefixes intact', () => {
+	const prefixUnitAliases = [
 		'g',
 		'gram',
 		'grams',
@@ -542,8 +543,6 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		'piece',
 		'pieces',
 		'whole',
-		'egg',
-		'eggs',
 		'small',
 		'medium',
 		'large',
@@ -556,6 +555,9 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		'small head',
 		'medium head',
 		'large head',
+		'small heads',
+		'medium heads',
+		'large heads',
 		'slice',
 		'slices',
 		'can',
@@ -563,16 +565,254 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		'pinch',
 		'pinches',
 		'dash',
-		'dashes'
+		'dashes',
+		'stalk',
+		'stalks',
+		'jar',
+		'jars',
+		'loaf',
+		'loaves',
+		'bag',
+		'bags',
+		'bottle',
+		'bottles',
+		'box',
+		'boxes',
+		'package',
+		'packages',
+		'pkg',
+		'pkgs',
+		'packet',
+		'packets',
+		'sprig',
+		'sprigs',
+		'stick',
+		'sticks',
+		'carton',
+		'cartons',
+		'tub',
+		'tubs',
+		'ear',
+		'ears',
+		'fillet',
+		'fillets',
+		'filet',
+		'filets'
 	];
-	assert.equal(allAliases.length, 77);
-	for (const alias of allAliases) {
+	const nonPrefixCountAliases = ['egg', 'eggs'];
+	assert.equal(prefixUnitAliases.length + nonPrefixCountAliases.length, 112);
+	for (const alias of prefixUnitAliases) {
 		const parsed = parseIngredientLine(`2 ${alias} test ingredient`);
 		assert.ok(parsed, `expected ${alias} to parse`);
 		assert.equal(parsed.quantity, 2);
 		assert.equal(parsed.unit, unitInfo(alias).display);
 		assert.equal(parsed.name, 'test ingredient');
 	}
+	for (const alias of nonPrefixCountAliases) {
+		assert.equal(unitInfo(alias).display, 'each');
+		assert.equal(unitInfo(alias).dimension, 'count');
+		assert.deepEqual(parseIngredientLine(`2 ${alias} whites`), {
+			name: `${alias} whites`,
+			quantity: 2,
+			unit: 'each',
+			category: 'Pantry'
+		});
+	}
+});
+
+test('parseIngredientLines handles thousands commas, preparation clauses, ranges, multipliers, size-modified units, and parenthesized custom units', () => {
+	// Thousands commas & preparation clauses
+	assert.deepEqual(
+		parseIngredientLines(
+			[
+				'1,500 g chicken breast, finely diced [Protein]',
+				'1,000 ml whole milk',
+				'1 bell pepper, cored, seeded, and diced [Produce]',
+				'1 lb pork shoulder, cut into 1-inch cubes, 2 tbsp olive oil, plus more for the pan'
+			].join('\n')
+		),
+		[
+			{ name: 'chicken breast', quantity: 1500, unit: 'g', category: 'Protein' },
+			{ name: 'whole milk', quantity: 1000, unit: 'ml', category: 'Pantry' },
+			{ name: 'bell pepper', quantity: 1, unit: 'each', category: 'Produce' },
+			{ name: 'pork shoulder', quantity: 1, unit: 'lb', category: 'Pantry' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp', category: 'Pantry' }
+		]
+	);
+	assert.deepEqual(parseIngredientLines('2 eggs, crushed tomatoes'), [
+		{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' },
+		{ name: 'crushed tomatoes', quantity: 1, unit: 'each', category: 'Pantry' }
+	]);
+	assert.deepEqual(splitIngredientSegments('1 onion, finely chopped, 0 g flour; 1,000 ml milk'), [
+		'1 onion',
+		'0 g flour',
+		'1,000 ml milk'
+	]);
+
+	// Hyphen, en-dash, and 'to' ranges vs mixed fractions and hyphenated names
+	assert.deepEqual(parseIngredientLine('2-3 cloves garlic'), {
+		name: 'garlic',
+		quantity: 2,
+		unit: 'clove',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2\u20133 stalks celery [Produce]'), {
+		name: 'celery',
+		quantity: 2,
+		unit: 'stalk',
+		category: 'Produce'
+	});
+	assert.deepEqual(parseIngredientLine('1 to 2 lbs chicken thighs'), {
+		name: 'chicken thighs',
+		quantity: 1,
+		unit: 'lb',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1,000-1,500 g chuck roast'), {
+		name: 'chuck roast',
+		quantity: 1000,
+		unit: 'g',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1/2 to 1 cup coconut milk'), {
+		name: 'coconut milk',
+		quantity: 0.5,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1-1/2 cups broth'), {
+		name: 'broth',
+		quantity: 1.5,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 tofu steaks'), {
+		name: 'tofu steaks',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2-liter bottle sparkling water'), {
+		name: '2-liter bottle sparkling water',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.equal(parseIngredientLine('0-2 eggs'), undefined);
+	assert.equal(parseIngredientLine('0,000 ml milk'), undefined);
+	assert.equal(parseIngredientLine('1,000'), undefined);
+	assert.equal(parseIngredientLine('1-2'), undefined);
+	assert.equal(parseIngredientLine('1 to 2'), undefined);
+
+	// Multipliers
+	assert.deepEqual(parseIngredientLine('2 x cans black beans'), {
+		name: 'black beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2x jars marinara sauce'), {
+		name: 'marinara sauce',
+		quantity: 2,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 \u00d7 avocados'), {
+		name: 'avocados',
+		quantity: 3,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('4\u00d7 large eggs'), {
+		name: 'eggs',
+		quantity: 4,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 xanthan gum'), {
+		name: 'xanthan gum',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.equal(parseIngredientLine('2 x'), undefined);
+	assert.equal(parseIngredientLine('2 \u00d7'), undefined);
+
+	// Egg, compound whole names, and size-modified units
+	assert.deepEqual(parseIngredientLine('2 egg whites'), {
+		name: 'egg whites',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 egg noodles'), {
+		name: 'egg noodles',
+		quantity: 3,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 whole wheat tortillas'), {
+		name: 'whole wheat tortillas',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole grain bread'), {
+		name: 'whole grain bread',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole milk'), {
+		name: 'whole milk',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 whole lemons'), {
+		name: 'lemons',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 large carrots'), {
+		name: 'carrots',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 large heads of broccoli'), {
+		name: 'broccoli',
+		quantity: 2,
+		unit: 'head',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 medium stalks of celery'), {
+		name: 'celery',
+		quantity: 3,
+		unit: 'stalk',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole loaf of whole wheat bread'), {
+		name: 'whole wheat bread',
+		quantity: 1,
+		unit: 'loaf',
+		category: 'Pantry'
+	});
+
+	// Parenthesized custom units from vision scans
+	assert.deepEqual(parseIngredientLine('2 (punnet) strawberries [Produce]'), {
+		name: 'strawberries',
+		quantity: 2,
+		unit: 'punnet',
+		category: 'Produce'
+	});
+	assert.deepEqual(parseIngredientLine('1 (pack) large tortillas [Bakery]'), {
+		name: 'large tortillas',
+		quantity: 1,
+		unit: 'pack',
+		category: 'Bakery'
+	});
 });
 
 test('quick-add, dictated, and scanned lines match in rankRecipes, buildShoppingList, and completeMeal', () => {
