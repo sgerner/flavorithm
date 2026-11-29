@@ -1628,9 +1628,18 @@ test('importRecipeFromUrl and captureRecipe extract validated HTTPS Open Graph a
 		assert.equal(unsafeCaptured.recipe.image, '', `expected empty image for ${unsafeImageUrl}`);
 	}
 
-	// Verify zero remote image URLs were ever fetched.
+	// Verify only the page URLs and OpenAI chat completions endpoint were fetched (never any meta image URL).
+	assert.deepEqual(
+		new Set(fetchedUrls),
+		new Set([
+			'https://blog.example.com/broccolini-pasta',
+			'https://api.openai.com/v1/chat/completions',
+			'https://recipes.example.com/scallion-pancakes',
+			'https://blog.example.com/unsafe-meta'
+		])
+	);
 	assert.equal(
-		fetchedUrls.some((url) => url.includes('cdn.example.com') || url.endsWith('.jpg')),
+		fetchedUrls.some((entry) => new URL(entry).pathname.endsWith('.jpg')),
 		false
 	);
 });

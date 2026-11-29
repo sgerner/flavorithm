@@ -1366,7 +1366,7 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 
 test('standalone URL captureImport omits usePersonalAI when override is off, refreshes connections on host/auth failures, and recovers via openImportAISettings', async () => {
 	const importBodies: Array<Record<string, unknown>> = [];
-	let connectionChecks = 0;
+	let connectionChecks: number = 0;
 	let hostState: { model: string } | null = null;
 	let nextImportResponse: () => Response = () =>
 		new Response(
@@ -1531,7 +1531,7 @@ test('standalone URL captureImport omits usePersonalAI when override is off, ref
 			{ status: 409, code: 'provider_auth', error: 'Invalid API key.' },
 			{ status: 401, code: 'session_expired', error: 'Authentication required' }
 		]) {
-			const before = connectionChecks;
+			const checksBeforeAuthFailure: number = connectionChecks;
 			nextImportResponse = () =>
 				new Response(JSON.stringify({ error: authError.error, code: authError.code }), {
 					status: authError.status,
@@ -1543,7 +1543,11 @@ test('standalone URL captureImport omits usePersonalAI when override is off, ref
 					new AbortController().signal
 				)
 			);
-			assert.equal(connectionChecks, before + 1, `expected refresh for ${authError.code}`);
+			assert.equal(
+				connectionChecks,
+				checksBeforeAuthFailure + 1,
+				`expected refresh for ${authError.code}`
+			);
 		}
 	} finally {
 		harness.dispose();
