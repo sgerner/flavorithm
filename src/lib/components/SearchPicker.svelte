@@ -23,6 +23,7 @@
 		fallback = '',
 		disabled = false,
 		describedBy,
+		open = $bindable(false),
 		onselect
 	}: {
 		label: string;
@@ -32,11 +33,11 @@
 		fallback?: string;
 		disabled?: boolean;
 		describedBy?: string;
+		open?: boolean;
 		onselect: (id: string) => void;
 	} = $props();
 	const id = $props.id();
 	let list = $state<HTMLDivElement>();
-	let open = $state(false);
 	let filtering = $state(false);
 	let query = $state('');
 	let active = $state(-1);

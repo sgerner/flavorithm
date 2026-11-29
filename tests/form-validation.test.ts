@@ -29,6 +29,7 @@ import { emptyImportSession } from '../src/lib/import-session.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import {
 	assertValidRenderedAccessibility,
+	compileInlineServerComponent,
 	findElementTextById,
 	getTagById,
 	loadServerComponent,
@@ -692,6 +693,112 @@ test('rendered detail, editor, import, voice, and AI connection components resol
 		'AIConnection personal ChatGPT override empty catalog'
 	);
 	assert.equal(aiOverrideEmptySubHtml.includes('Refresh account models'), true);
+
+	// Empty reasoning metadata ({ efforts: [], toggle: false }) hides `· reasoning` and `.reasoning-fields`, whereas active controls render them.
+	const realSearchPicker = loadServerComponent('#lib/components/SearchPicker.svelte').component;
+	const openModelPickerOverride = compileInlineServerComponent(
+		`<script lang="ts">
+			const RealSearchPicker = (globalThis as any).__RealSearchPicker;
+			let props = $props();
+		</script>
+		<RealSearchPicker {...props} open={props.label === 'Model'} />`,
+		'open-model-picker-wrapper.svelte',
+		{ extraGlobals: { __RealSearchPicker: realSearchPicker } }
+	).exports;
+
+	const baseConnPrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'openai',
+		model: 'empty-reasoning-model'
+	};
+	const emptyReasoningHtml = renderComponent(
+		'#lib/components/AIConnection.svelte',
+		{
+			preferences: baseConnPrefs,
+			apiKey: 'sk-test',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					models: [
+						{
+							id: 'empty-reasoning-model',
+							name: 'Empty Reasoning Model',
+							vision: true,
+							reasoning: { efforts: [], toggle: false }
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: true, mode: 'popup', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		},
+		{ moduleOverrides: { '#lib/components/SearchPicker.svelte': openModelPickerOverride } }
+	).html;
+	assertValidRenderedAccessibility(emptyReasoningHtml, 'AIConnection empty reasoning');
+	assert.match(emptyReasoningHtml, /empty-reasoning-model · image input/);
+	assert.doesNotMatch(emptyReasoningHtml, /· reasoning/);
+	assert.doesNotMatch(emptyReasoningHtml, /reasoning-fields/);
+
+	const activeReasoningHtml = renderComponent(
+		'#lib/components/AIConnection.svelte',
+		{
+			preferences: { ...baseConnPrefs, model: 'capable-reasoning-model' },
+			apiKey: 'sk-test',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					models: [
+						{
+							id: 'capable-reasoning-model',
+							name: 'Capable Reasoning Model',
+							vision: true,
+							reasoning: { efforts: ['low', 'medium', 'high'], toggle: false }
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: true, mode: 'popup', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		},
+		{ moduleOverrides: { '#lib/components/SearchPicker.svelte': openModelPickerOverride } }
+	).html;
+	assertValidRenderedAccessibility(activeReasoningHtml, 'AIConnection active reasoning');
+	assert.match(activeReasoningHtml, /capable-reasoning-model · image input · reasoning/);
+	assert.match(activeReasoningHtml, /reasoning-fields/);
 });
 
 test('extracted modal components resolve aria-describedby and keep unique IDs across error states', () => {
