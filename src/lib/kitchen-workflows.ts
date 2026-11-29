@@ -74,10 +74,17 @@ export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 
 export type PantryDraft = {
 	id: string;
+	name?: string;
+	fallbackQuantity?: number;
 	quantity: number | string | null;
 	unit: string;
 	category: string;
 	expires: string;
+};
+
+export type PantryDraftFallback = {
+	name?: string;
+	quantity?: number;
 };
 
 export type PantryCategoryOption = {
@@ -87,22 +94,64 @@ export type PantryCategoryOption = {
 };
 
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> {
-	const rawQuantity =
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name: string;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback: { name: string; quantity?: number }
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		name?: string | null;
+		fallbackQuantity?: number;
+	},
+	fallback?: PantryDraftFallback
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
+	const rawFallbackQuantity = fallback?.quantity ?? draft.fallbackQuantity;
+	const clampedFallbackQuantity =
+		typeof rawFallbackQuantity === 'number' && Number.isFinite(rawFallbackQuantity)
+			? Math.max(0, Math.min(rawFallbackQuantity, 1_000_000))
+			: 0;
+	const defaultQuantity = Object.is(clampedFallbackQuantity, -0) ? 0 : clampedFallbackQuantity;
+	const parsedQuantity =
 		draft.quantity === null ||
 		draft.quantity === undefined ||
 		(typeof draft.quantity === 'string' && draft.quantity.trim() === '')
-			? 0
+			? Number.NaN
 			: Number(draft.quantity);
-	const clampedQuantity = Number.isFinite(rawQuantity)
-		? Math.max(0, Math.min(rawQuantity, 1_000_000))
-		: 0;
+	const clampedQuantity = Number.isFinite(parsedQuantity)
+		? Math.max(0, Math.min(parsedQuantity, 1_000_000))
+		: defaultQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	return expires ? { quantity, unit, category, expires } : { quantity, unit, category };
+	const hasName = draft.name !== undefined || fallback?.name !== undefined;
+	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200);
+	const name = hasName
+		? (draft.name ?? '').trim().slice(0, 200) || fallbackName || 'Ingredient'
+		: undefined;
+	return {
+		...(name !== undefined ? { name } : {}),
+		quantity,
+		unit,
+		category,
+		...(expires ? { expires } : {})
+	};
 }
 
 export function listPantryCategories(

@@ -1544,6 +1544,137 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.category.length, 100);
 });
 
+test('normalizePantryDraft preserves fallbackQuantity on blank inputs, keeps explicit 0, and normalizes editable names', () => {
+	assert.deepEqual(
+		normalizePantryDraft(
+			{
+				name: '  black beans  ',
+				quantity: '',
+				unit: ' can ',
+				category: ' Canned goods ',
+				expires: ''
+			},
+			{ name: '15-oz cans black beans', quantity: 3 }
+		),
+		{
+			name: 'black beans',
+			quantity: 3,
+			unit: 'can',
+			category: 'Canned goods'
+		}
+	);
+
+	assert.equal(
+		normalizePantryDraft({
+			name: 'Olive oil',
+			fallbackQuantity: 2.5,
+			quantity: null,
+			unit: 'tbsp',
+			category: 'Oils',
+			expires: ''
+		}).quantity,
+		2.5
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: '   ',
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 1.25 }
+		).quantity,
+		1.25
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: '0',
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 4 }
+		).quantity,
+		0
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: 'Olive oil',
+				quantity: 0,
+				unit: 'tbsp',
+				category: 'Oils',
+				expires: ''
+			},
+			{ name: 'Olive oil', quantity: 4 }
+		).quantity,
+		0
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: '   ',
+				quantity: 2,
+				unit: 'can',
+				category: 'Canned goods',
+				expires: ''
+			},
+			{ name: '15-oz cans black beans', quantity: 2 }
+		).name,
+		'15-oz cans black beans'
+	);
+
+	assert.equal(
+		normalizePantryDraft(
+			{
+				name: `  ${'n'.repeat(240)}  `,
+				quantity: 1,
+				unit: 'piece',
+				category: 'Pantry',
+				expires: ''
+			},
+			{ name: 'Salt', quantity: 1 }
+		).name.length,
+		200
+	);
+
+	const chili = recipe({
+		id: 'bean-chili',
+		title: 'Black Bean Chili',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	});
+	const beforeRename: Ingredient = {
+		id: 'beans-1',
+		name: '15-oz cans black beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods'
+	};
+	assert.equal(rankPantryRecipes([chili], [beforeRename], preferences()).length, 0);
+
+	const renamed = normalizePantryDraft(
+		{
+			name: 'black beans',
+			quantity: '',
+			unit: beforeRename.unit,
+			category: beforeRename.category,
+			expires: ''
+		},
+		{ name: beforeRename.name, quantity: beforeRename.quantity }
+	);
+	const afterRename: Ingredient = { id: beforeRename.id, ...renamed };
+	assert.equal(afterRename.quantity, 2);
+	assert.equal(rankPantryRecipes([chili], [afterRename], preferences()).length, 1);
+});
+
 test('filterPantryItems and listPantryCategories combine search text, category, and expiry filters', () => {
 	const now = new Date(2026, 10, 21, 12, 0);
 	const items: Ingredient[] = [
