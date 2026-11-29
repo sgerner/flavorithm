@@ -235,11 +235,17 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 	assert.doesNotMatch(rawExportText, /Peanuts|shellfish|second-account@example\.test/i);
 	assert.equal(JSON.parse(rawExportText).code, IDENTITY_MISMATCH_CODE);
 
-	// Session-bound POST /api/auth actions (logout, deleteAccount, requestEmailVerification) reject stale tabs
-	// without revoking the active session or consuming rate-limit buckets.
+	// Session-bound POST /api/auth actions (logout, deleteAccount, changePassword, updateAccountProfile,
+	// requestEmailVerification) reject stale tabs without revoking the active session or consuming rate-limit buckets.
 	for (const body of [
 		{ action: 'logout' },
 		{ action: 'deleteAccount', password: 'second-password-long' },
+		{
+			action: 'changePassword',
+			currentPassword: 'second-password-long',
+			newPassword: 'replacement passphrase long'
+		},
+		{ action: 'updateAccountProfile', name: 'Renamed By Stale Tab' },
 		{ action: 'requestEmailVerification' }
 	]) {
 		const res = await dispatchThroughHooks({
@@ -259,15 +265,22 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 		assert.equal(res.headers.get('cache-control'), 'no-store, max-age=0');
 		assert.equal((await res.json()).code, IDENTITY_MISMATCH_CODE);
 		assert.equal(backend.getUserFromSession(otherReg.token)?.id, otherReg.user.id);
+		assert.equal(backend.getUserFromSession(otherReg.token)?.name, otherReg.user.name);
 	}
 
-	// Verify rate-limit buckets for verify-request and delete-account were NOT touched by 409 rejections
-	// (a limit=1 probe succeeds only when the bucket has 0 prior hits).
+	// Verify rate-limit buckets for verify-request, delete-account, change-password, and account-profile were NOT touched
+	// by 409 rejections (a limit=1 probe succeeds only when the bucket has 0 prior hits).
 	assert.doesNotThrow(() =>
 		backend.consumeRateLimit(`verify-email:${otherReg.user.id}`, 1, 60_000)
 	);
 	assert.doesNotThrow(() =>
 		backend.consumeRateLimit(`delete-account:${otherReg.user.id}`, 1, 60_000)
+	);
+	assert.doesNotThrow(() =>
+		backend.consumeRateLimit(`change-password:${otherReg.user.id}`, 1, 60_000)
+	);
+	assert.doesNotThrow(() =>
+		backend.consumeRateLimit(`account-profile:${otherReg.user.id}`, 1, 60_000)
 	);
 
 	// Exempt auth endpoints succeed even when stale X-Flavorithm-* headers are sent.
