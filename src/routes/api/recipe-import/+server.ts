@@ -162,12 +162,6 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 				{ status: error.status, headers: { 'cache-control': 'no-store' } }
 			);
 		}
-		if (error instanceof AIRequestError && error.status !== 401) {
-			return Response.json(
-				{ error: error.message, ...(error.code ? { code: error.code } : {}) },
-				{ status: error.status, headers: { 'cache-control': 'no-store' } }
-			);
-		}
 		if (user) {
 			const response = mapSignedInAIRouteError(error, {
 				userId: user.id,
