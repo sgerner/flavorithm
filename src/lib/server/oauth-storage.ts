@@ -186,6 +186,37 @@ export function decipherOAuthEnvelope(
 	]).toString('utf8');
 }
 
+function decryptionKeysFor(mode: OAuthMode): Buffer[] {
+	if (mode === 'hosted') {
+		const key = decodeHostedEncryptionKey();
+		if (!key) throw new Error('Hosted OAuth encryption is unavailable.');
+		return [key];
+	}
+
+	const keys: Buffer[] = [];
+	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
+		if (memoryLocalKey) keys.push(memoryLocalKey);
+	} else {
+		const dbPath =
+			process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
+		const keyPath = resolve(dirname(dbPath), 'oauth.key');
+		try {
+			const fileKey = readFileSync(keyPath);
+			if (fileKey.length === 32) keys.push(fileKey);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+		}
+	}
+
+	const fallbackKey = decodeHostedEncryptionKey();
+	if (fallbackKey && !keys.some((existing) => existing.equals(fallbackKey))) {
+		keys.push(fallbackKey);
+	}
+
+	if (keys.length === 0) throw new Error('Local OAuth encryption is unavailable.');
+	return keys;
+}
+
 function decryptEnvelope(
 	mode: OAuthMode,
 	associatedData: Buffer,
@@ -205,11 +236,16 @@ function decryptEnvelope(
 	) {
 		throw new Error(unavailableMessage);
 	}
-	return decipherOAuthEnvelope(
-		{ iv: parsed.iv, tag: parsed.tag, data: parsed.data },
-		keyFor(mode),
-		associatedData
-	);
+	const candidate = { iv: parsed.iv, tag: parsed.tag, data: parsed.data };
+	let lastError: unknown;
+	for (const key of decryptionKeysFor(mode)) {
+		try {
+			return decipherOAuthEnvelope(candidate, key, associatedData);
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	throw lastError ?? new Error(unavailableMessage);
 }
 
 function encryptHostedPending(
@@ -310,6 +346,49 @@ export function decryptChatGPTCredentials(
 		throw new Error('OAuth credentials are unavailable.');
 	}
 	return credentials as ChatGPTCredentials;
+}
+
+export function canDecryptChatGPTCredentials(
+	account: Pick<ChatGPTAccount, 'userId' | 'id' | 'mode' | 'credentialEnvelope'> | null | undefined
+): boolean;
+export function canDecryptChatGPTCredentials(
+	userId: string,
+	accountId: string,
+	mode: OAuthMode,
+	envelope: string | null | undefined
+): boolean;
+export function canDecryptChatGPTCredentials(
+	accountOrUserId:
+		| Pick<ChatGPTAccount, 'userId' | 'id' | 'mode' | 'credentialEnvelope'>
+		| string
+		| null
+		| undefined,
+	accountId?: string,
+	mode?: OAuthMode,
+	envelope?: string | null
+): boolean {
+	if (!accountOrUserId) return false;
+	if (typeof accountOrUserId === 'object') {
+		if (!accountOrUserId.credentialEnvelope) return false;
+		try {
+			decryptChatGPTCredentials(
+				accountOrUserId.userId,
+				accountOrUserId.id,
+				accountOrUserId.mode,
+				accountOrUserId.credentialEnvelope
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	if (!accountId || !mode || !envelope) return false;
+	try {
+		decryptChatGPTCredentials(accountOrUserId, accountId, mode, envelope);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function toAccount(row: AccountRow): ChatGPTAccount {

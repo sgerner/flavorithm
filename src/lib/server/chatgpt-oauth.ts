@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from 'jose';
 import { ApiError, consumeRateLimit } from '#lib/server/db.ts';
 import {
+	canDecryptChatGPTCredentials,
 	claimChatGPTRefreshLease,
 	clearChatGPTCredentials,
 	consumeHostedOAuthTransaction,
@@ -241,7 +242,7 @@ export function listChatGPTAccounts(userId: string): PublicChatGPTAccount[] {
 		subject: account.subject,
 		planEnabled:
 			account.scopes.includes('chatgpt.tokens.use.direct') || account.scopes.includes(CODEX_SCOPE),
-		connected: Boolean(account.credentialEnvelope),
+		connected: canDecryptChatGPTCredentials(account),
 		updatedAt: account.updatedAt
 	}));
 }
@@ -1388,9 +1389,9 @@ async function refreshAccountAccessToken(
 			);
 		} catch {
 			throw new ChatGPTOAuthError(
-				503,
-				'ChatGPT credentials could not be read securely.',
-				'chatgpt_credentials_unavailable'
+				401,
+				'Reconnect this ChatGPT account to continue.',
+				'chatgpt_account_reauth_required'
 			);
 		}
 		const now = Date.now();
@@ -1486,9 +1487,9 @@ async function refreshAccountAccessToken(
 				);
 			} catch {
 				throw new ChatGPTOAuthError(
-					503,
-					'ChatGPT credentials could not be read securely.',
-					'chatgpt_credentials_unavailable'
+					401,
+					'Reconnect this ChatGPT account to continue.',
+					'chatgpt_account_reauth_required'
 				);
 			}
 			const leasedNow = Date.now();
@@ -1914,9 +1915,9 @@ function buildChatGPTConnection(
 		);
 	} catch {
 		throw new ChatGPTOAuthError(
-			503,
-			'ChatGPT credentials could not be read securely.',
-			'chatgpt_credentials_unavailable'
+			401,
+			'Reconnect this ChatGPT account to continue.',
+			'chatgpt_account_reauth_required'
 		);
 	}
 	if (!credentials.codexAccountId) {

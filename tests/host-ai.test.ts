@@ -847,3 +847,219 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 	assert.equal(sanitizedLegacy.preferences.model, '');
 	assert.deepEqual(sanitizedLegacy.preferences.reasoning, { effort: 'medium' });
 });
+
+test('unreadable host-chatgpt envelopes deactivate Host AI cleanly without HTTP 503 or wiping SQLite rows, and recover with FLAVORITHM_OAUTH_ENCRYPTION_KEY', async () => {
+	const { createCipheriv, randomBytes } = await import('node:crypto');
+	const admin = await db.registerUser(
+		'Host Admin Restore',
+		'host-admin-restore@example.com',
+		'correct horse battery'
+	);
+	const member = await db.registerUser(
+		'Member Restore',
+		'host-member-restore@example.com',
+		'correct horse battery'
+	);
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = admin.user.id;
+	process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+
+	try {
+		const hostGrant = storage.saveChatGPTAccount({
+			userId: admin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'restore-host:restore-codex-acct',
+			email: 'restore-admin@example.com',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'restored-host-access',
+				refreshToken: 'restored-host-refresh',
+				idToken: 'restored-host-id',
+				codexAccountId: 'restore-codex-acct'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		host.configureHostAI(admin.user.id, hostGrant.id, 'gpt-5-codex');
+		assert.ok(host.getHostAIFor(member.user.id));
+
+		// Simulate a restored credential_envelope encrypted with FLAVORITHM_OAUTH_ENCRYPTION_KEY while the process holds a different local key.
+		const envKey = randomBytes(32);
+		const iv = randomBytes(12);
+		const cipher = createCipheriv('aes-256-gcm', envKey, iv);
+		cipher.setAAD(Buffer.from(`flavorithm:chatgpt:local:${admin.user.id}:${hostGrant.id}`));
+		const ciphertext = Buffer.concat([
+			cipher.update(
+				JSON.stringify({
+					accessToken: 'env-host-access',
+					refreshToken: 'env-host-refresh',
+					idToken: 'env-host-id',
+					codexAccountId: 'restore-codex-acct'
+				}),
+				'utf8'
+			),
+			cipher.final()
+		]);
+		const envEncryptedEnvelope = JSON.stringify({
+			iv: iv.toString('base64url'),
+			tag: cipher.getAuthTag().toString('base64url'),
+			data: ciphertext.toString('base64url')
+		});
+		db.getDatabase()
+			.prepare('UPDATE chatgpt_oauth_accounts SET credential_envelope = ? WHERE id = ?')
+			.run(envEncryptedEnvelope, hostGrant.id);
+
+		// Without FLAVORITHM_OAUTH_ENCRYPTION_KEY, the envelope is unreadable: Host AI deactivates without deleting SQLite rows.
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		assert.equal(host.getHostAI(), null);
+		assert.equal(host.getHostAIFor(admin.user.id), null);
+		assert.equal(host.getHostAIFor(member.user.id), null);
+		assert.throws(
+			() => host.configureHostAI(admin.user.id, hostGrant.id, 'gpt-5-codex'),
+			(err: any) =>
+				err?.status === 400 && /Connect a Codex device-code account first/.test(err.message)
+		);
+
+		const connectionsRoute = await import('../src/routes/api/connections/chatgpt/+server.ts');
+		const modelsRoute = await import('../src/routes/api/models/+server.ts');
+		const aiRoute = await import('../src/routes/api/ai/+server.ts');
+
+		const adminConnections = await (
+			await connectionsRoute.GET({
+				locals: { user: admin.user },
+				url: new URL('https://flavorithm.example/api/connections/chatgpt'),
+				getClientAddress: () => '127.0.0.1'
+			} as any)
+		).json();
+		assert.equal(adminConnections.host, null);
+		assert.equal(
+			adminConnections.accounts.some((a: { id: string }) => a.id === host.HOST_CONNECTION_ID),
+			false
+		);
+		assert.equal(
+			adminConnections.accounts.find((a: { id: string }) => a.id === hostGrant.id)?.connected,
+			false
+		);
+
+		const hostModelsRes = await modelsRoute.GET({
+			locals: { user: member.user },
+			fetch,
+			url: new URL(
+				'https://flavorithm.example/api/models?connection=chatgpt&accountId=host-chatgpt'
+			)
+		} as any);
+		assert.equal(hostModelsRes.status, 200);
+		assert.deepEqual(await hostModelsRes.json(), {
+			providers: [{ id: 'chatgpt', name: 'ChatGPT plan', models: [] }]
+		});
+
+		const explicitHostAiRes = await aiRoute.POST({
+			locals: { user: member.user },
+			fetch,
+			request: new Request('https://flavorithm.example/api/ai', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					action: 'chat',
+					usePersonalAI: false,
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: 'host-chatgpt',
+					messages: [{ role: 'user', content: 'Hello' }]
+				})
+			})
+		} as any);
+		assert.equal(explicitHostAiRes.status, 400);
+
+		const personalApiKeyRes = await aiRoute.POST({
+			locals: { user: member.user },
+			fetch: (async (url: any) => {
+				assert.equal(String(url), 'https://api.openai.com/v1/chat/completions');
+				return Response.json({
+					choices: [{ message: { content: JSON.stringify({ reply: 'Ready.', commands: [] }) } }]
+				});
+			}) as typeof fetch,
+			request: new Request('https://flavorithm.example/api/ai', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					action: 'chat',
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'sk-member-key',
+					messages: [{ role: 'user', content: 'Hello' }],
+					context: JSON.stringify({
+						recipes: [],
+						meals: [],
+						pantry: [],
+						shopping: [],
+						today: '2026-10-23'
+					})
+				})
+			})
+		} as any);
+		assert.equal(personalApiKeyRes.status, 200);
+
+		// SQLite rows remain intact; setting the matching FLAVORITHM_OAUTH_ENCRYPTION_KEY immediately recovers Host AI via fallback decryption.
+		assert.equal(
+			storage.getChatGPTAccount(admin.user.id, hostGrant.id)?.credentialEnvelope,
+			envEncryptedEnvelope
+		);
+		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = envKey.toString('base64');
+		assert.deepEqual(host.getHostAIFor(member.user.id), {
+			userId: admin.user.id,
+			accountId: hostGrant.id,
+			model: 'gpt-5-codex'
+		});
+		const recoveredAiRes = await aiRoute.POST({
+			locals: { user: member.user },
+			fetch: (async (input: any, init: any) => {
+				const headers = new Headers(init?.headers);
+				assert.equal(headers.get('authorization'), 'Bearer env-host-access');
+				assert.equal(headers.get('chatgpt-account-id'), 'restore-codex-acct');
+				return new Response(
+					'data: ' +
+						JSON.stringify({
+							type: 'response.completed',
+							response: {
+								status: 'completed',
+								output: [
+									{
+										content: [
+											{
+												type: 'output_text',
+												text: JSON.stringify({ reply: 'Recovered.', commands: [] })
+											}
+										]
+									}
+								]
+							}
+						}) +
+						'\n\n',
+					{ headers: { 'content-type': 'text/event-stream' } }
+				);
+			}) as typeof fetch,
+			request: new Request('https://flavorithm.example/api/ai', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					action: 'chat',
+					messages: [{ role: 'user', content: 'Hello' }],
+					context: JSON.stringify({
+						recipes: [],
+						meals: [],
+						pantry: [],
+						shopping: [],
+						today: '2026-10-23'
+					})
+				})
+			})
+		} as any);
+		assert.equal(recoveredAiRes.status, 200);
+	} finally {
+		host.configureHostAI(admin.user.id);
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+	}
+});

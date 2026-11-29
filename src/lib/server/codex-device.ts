@@ -173,8 +173,14 @@ export async function startCodexDevice(
 }
 function owned(input: { userId: string; sessionBinding: string; appUrl: URL; loginId: string }) {
 	live(input.userId, input.sessionBinding);
-	const stored = getCodexDeviceAttempt(input.loginId);
-	const a = stored ? (JSON.parse(stored.payload) as Attempt) : null;
+	let a: Attempt | null;
+	try {
+		const stored = getCodexDeviceAttempt(input.loginId);
+		a = stored ? (JSON.parse(stored.payload) as Attempt) : null;
+	} catch {
+		deleteCodexDeviceAttempt(input.loginId);
+		fail(404, 'This ChatGPT connection attempt is unavailable. Start again.');
+	}
 	if (
 		!a ||
 		a.userId !== input.userId ||
