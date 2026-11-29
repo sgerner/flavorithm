@@ -1,6 +1,7 @@
 <script module lang="ts">
 	const COOKED_HISTORY_PAGE_SIZE = 20;
 	const MEAL_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+	type MealSlot = (typeof MEAL_SLOTS)[number];
 	const weekdayFormatter = new Intl.DateTimeFormat('en', { weekday: 'short' });
 	const cookedBadgeFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
@@ -11,6 +12,10 @@
 		month: 'short',
 		day: 'numeric'
 	});
+
+	function isMealSlot(slot: string): slot is MealSlot {
+		return (MEAL_SLOTS as readonly string[]).includes(slot);
+	}
 
 	function mealSlotKey(date: string, slot: string) {
 		return `${date}:${slot}`;
@@ -3824,6 +3829,30 @@
 		deductPantry = false;
 		leftoverServings = 0;
 	}
+	function hasValidMealForm(servings: number | null): servings is number {
+		return (
+			!validateMealDate(mealDate) &&
+			!validatePlannedServings(servings) &&
+			typeof servings === 'number'
+		);
+	}
+	async function focusInvalidMealField() {
+		formSubmitted = true;
+		await tick();
+		focusFirstInvalid(dialogFormEl);
+	}
+	function finishScheduledMeal(scheduledDate: string) {
+		pruneEditingShoppingState();
+		weekOffset = weekOffsetForDate(scheduledDate);
+		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		selectedId = null;
+		resetMealDialogState();
+		modal = '';
+		page = 'planner';
+		void scrollCalendarToDate(scheduledDate);
+	}
 	function confirmDeleteRecipe() {
 		const id = recipeToDeleteId;
 		const recipe = id ? kitchen.recipes.find((item) => item.id === id) : undefined;
@@ -3983,7 +4012,7 @@
 		modal = 'pickRecipe';
 	}
 	function choosePickedRecipe(recipe: Recipe) {
-		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
+		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const scheduledWeek = weekStartForDate(scheduledDate);
@@ -4008,16 +4037,7 @@
 			const currentTitle =
 				kitchen.recipes.find((item) => item.id === recipe.id)?.title ?? recipe.title;
 			kitchen = result.state;
-			pruneEditingShoppingState();
-			weekOffset = weekOffsetForDate(scheduledDate);
-			if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-			selectedId = null;
-			resetMealDialogState();
-			modal = '';
-			page = 'planner';
-			void scrollCalendarToDate(scheduledDate);
+			finishScheduledMeal(scheduledDate);
 			notify(`${currentTitle} scheduled.`, () => {
 				const existing = kitchen.meals.find((entry) => entry.id === created.id);
 				if (!existing) return;
@@ -4072,16 +4092,10 @@
 			);
 			return;
 		}
-		if (!['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
+		if (!isMealSlot(mealSlot)) return;
 		const updatedDate = mealDate;
-		if (
-			validateMealDate(updatedDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		const result = savePlannedMealChanges(kitchen, {
@@ -4091,9 +4105,7 @@
 			servings: plannedServings
 		});
 		if (result.status !== 'updated') {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
@@ -4245,52 +4257,37 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!selectedId || !kitchen.recipes.some((item) => item.id === selectedId)) {
-			formSubmitted = false;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-			selectedId = null;
-			resetMealDialogState();
-			modal = '';
-			notify('That recipe is no longer in your kitchen.');
+		if (!selected) {
+			if (selectedId || modal === 'plan') {
+				formSubmitted = false;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+				selectedId = null;
+				resetMealDialogState();
+				modal = '';
+				notify('That recipe is no longer in your kitchen.');
+			}
 			return;
 		}
-		if (!['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
+		if (!isMealSlot(mealSlot)) return;
 		const scheduledDate = mealDate;
-		if (
-			validateMealDate(scheduledDate) ||
-			validatePlannedServings(plannedServings) ||
-			typeof plannedServings !== 'number'
-		) {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+		if (!hasValidMealForm(plannedServings)) {
+			await focusInvalidMealField();
 			return;
 		}
 		const result = schedulePlannedMeal(kitchen, {
-			recipeId: selectedId,
+			recipeId: selected.id,
 			date: scheduledDate,
 			slot: mealSlot,
 			servings: Math.round(plannedServings)
 		});
 		if (result.status !== 'scheduled') {
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
+			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
 		kitchen = result.state;
-		pruneEditingShoppingState();
-		weekOffset = weekOffsetForDate(scheduledDate);
-		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		selectedId = null;
-		resetMealDialogState();
-		modal = '';
-		page = 'planner';
-		void scrollCalendarToDate(scheduledDate);
+		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
 	function applyHouseholdRoster(data: {
@@ -5201,6 +5198,39 @@
 				>
 			</div>
 		</div>{/if}
+{/snippet}
+
+{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
+	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
+		{#snippet children(field)}
+			<input type="date" bind:value={mealDate} {...field} />
+		{/snippet}
+	</FormField>
+	<FormField id={`${idPrefix}-slot`} label="Meal">
+		{#snippet children(field)}
+			<select bind:value={mealSlot} {...field}
+				>{#each MEAL_SLOTS as slot}<option>{slot}</option>{/each}</select
+			>
+		{/snippet}
+	</FormField>
+	<FormField
+		id={`${idPrefix}-servings`}
+		label="Servings"
+		help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+		error={mealServingsError}
+		alert={!mealDateError}
+	>
+		{#snippet children(field)}
+			<input
+				type="number"
+				min="1"
+				max={MAX_SERVINGS}
+				step="1"
+				bind:value={plannedServings}
+				{...field}
+			/>
+		{/snippet}
+	</FormField>
 {/snippet}
 
 {#if ready}
@@ -7371,36 +7401,7 @@
 					<h2>Edit planned meal</h2>
 					<p class="muted">{editingMealRecipe?.title}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
-						<FormField id="edit-meal-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="edit-meal-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="edit-meal-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('edit-meal')}
 						<div class="dialog-actions">
 							<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
 								type="submit"
@@ -7456,36 +7457,7 @@
 					<h2>Schedule a recipe</h2>
 					<p class="muted">{selected?.title ?? 'This recipe is no longer available.'}</p>
 					<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
-						<FormField id="plan-date" label="When are we cooking?" error={mealDateError} alert>
-							{#snippet children(field)}
-								<input type="date" bind:value={mealDate} {...field} />
-							{/snippet}
-						</FormField>
-						<FormField id="plan-slot" label="Meal">
-							{#snippet children(field)}
-								<select bind:value={mealSlot} {...field}
-									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
-								>
-							{/snippet}
-						</FormField>
-						<FormField
-							id="plan-servings"
-							label="Servings"
-							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-							error={mealServingsError}
-							alert={!mealDateError}
-						>
-							{#snippet children(field)}
-								<input
-									type="number"
-									min="1"
-									max={MAX_SERVINGS}
-									step="1"
-									bind:value={plannedServings}
-									{...field}
-								/>
-							{/snippet}
-						</FormField>
+						{@render mealPlanFields('plan')}
 						<button type="submit" class="primary full"
 							><CalendarDays size={17} /> Put it on the calendar</button
 						>
