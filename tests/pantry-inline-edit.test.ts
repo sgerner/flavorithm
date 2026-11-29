@@ -66,12 +66,28 @@ function injectPantryHook(svelteSource: string): string {
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get pantryEditSubmitted() { return pantryEditSubmitted; },
 		get pantryCategoryOverflow() { return pantryCategoryOverflow; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get pantryInput() { return pantryInput; },
+		set pantryInput(value: string) { pantryInput = value; },
+		get toast() { return toast; },
+		get prompt() { return prompt; },
 		setPantryCategoryTabs: (el: HTMLDivElement | null) => { pantryCategoryTabs = el; },
 		syncPantryCategoryOverflow,
 		startPantryEdit,
 		savePantryEdit,
 		cancelPantryEdit,
-		handlePantryInputKeydown
+		handlePantryInputKeydown,
+		commitInlineEdits,
+		movePurchasedToPantry,
+		restockPantryItems,
+		navigate,
+		freshKitchen,
+		addIngredients,
+		shoppingFor,
+		useFirstIngredients,
+		cookFromPantry,
+		flushKitchen
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -101,6 +117,10 @@ type PantryTestApi = {
 	pantryDraft: PantryDraft | null;
 	readonly pantryEditSubmitted: boolean;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
+	modal: string;
+	pantryInput: string;
+	readonly toast: string;
+	readonly prompt: string;
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
@@ -109,6 +129,16 @@ type PantryTestApi = {
 	) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
+	commitInlineEdits: (options?: { focusInvalid?: boolean; message?: string }) => boolean;
+	movePurchasedToPantry: () => void;
+	restockPantryItems: (selectedIds?: string[]) => void;
+	navigate: (id: string) => void;
+	freshKitchen: () => void;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
+	useFirstIngredients: (items: AppState['pantry']) => void;
+	cookFromPantry: () => void;
+	flushKitchen: () => Promise<void>;
 };
 
 const noopComponent = () => {};
@@ -202,6 +232,7 @@ function createPantryHarness() {
 		RangeError,
 		DOMException,
 		AbortSignal,
+		structuredClone,
 		CSS: { escape: (value: string) => value },
 		Promise,
 		URL,
@@ -463,6 +494,278 @@ test('syncPantryCategoryOverflow updates left/right cues and auto-scrolls active
 		scrollLeft = 280;
 		api.syncPantryCategoryOverflow();
 		assert.deepEqual(api.pantryCategoryOverflow, { left: true, right: false });
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('invalid pantry draft causes commitInlineEdits to return false and stops movePurchasedToPantry from proceeding or later being overwritten', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		const base = dataMod.createNewUserState();
+		base.pantry = [
+			{
+				id: 'olive-oil',
+				name: 'Olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils'
+			}
+		];
+		base.shopping = [
+			{
+				id: 'shop-oil',
+				name: 'Olive oil',
+				quantity: 4,
+				unit: 'tbsp',
+				category: 'Oils',
+				checked: true
+			}
+		];
+		api.kitchen = base;
+		api.page = 'pantry';
+
+		// Open inline edit on Olive oil (qty 2) and introduce an invalid draft value
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.name = '   ';
+		api.pantryDraft!.quantity = 2;
+
+		// commitInlineEdits reports false and leaves the draft open with submitted validation state
+		assert.equal(api.commitInlineEdits(), false);
+		assert.equal(api.pantryEditSubmitted, true);
+		assert.equal(api.pantryDraft?.id, 'olive-oil');
+
+		// Navigation away from pantry is blocked while the draft is invalid
+		api.navigate('shopping');
+		assert.equal(api.page, 'pantry');
+
+		// Even if called from the shopping view, movePurchasedToPantry stops without mutating pantry or shopping
+		api.page = 'shopping';
+		focusedSelectors.length = 0;
+		api.movePurchasedToPantry();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		assert.equal(api.kitchen.pantry[0]!.quantity, 2);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.kitchen.shopping[0]!.id, 'shop-oil');
+		assert.equal(api.kitchen.shopping[0]!.checked, true);
+		assert.equal(api.kitchen.shopping[0]!.quantity, 4);
+		assert.equal(api.pantryDraft?.id, 'olive-oil');
+		assert.equal(api.pantryEditSubmitted, true);
+		assert.equal(api.page, 'pantry');
+		assert.match(
+			api.toast,
+			/fix or cancel your unsaved pantry edit before moving purchased items/i
+		);
+		assert.ok(focusedSelectors.includes('.pantry-row.editing [aria-invalid="true"]'));
+
+		// Resolution 1: fixing and saving the draft (qty -> 3), then moving purchased (+4) yields 7, never overwritten to 2
+		api.pantryDraft!.name = 'Olive oil';
+		api.pantryDraft!.quantity = 3;
+		const saved = await api.savePantryEdit();
+		assert.equal(saved, true);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
+
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 7);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// Resolution 2: cancelling an invalid draft and then moving purchased items adds onto current stock with no stale draft left open
+		api.kitchen.shopping = [
+			{
+				id: 'shop-oil-2',
+				name: 'Olive oil',
+				quantity: 5,
+				unit: 'tbsp',
+				category: 'Oils',
+				checked: true
+			}
+		];
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = 1;
+		api.pantryDraft!.expires = '2026-02-30'; // invalid calendar date
+
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 7);
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(api.pantryDraft?.id, 'olive-oil');
+
+		await api.cancelPantryEdit();
+		assert.equal(api.pantryDraft, null);
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 12);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.pantryDraft, null);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('invalid pantry draft blocks restockPantryItems and other state-changing callers so stale drafts cannot overwrite restocked or added stock', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+		const base = dataMod.createNewUserState();
+		base.pantry = [
+			{
+				id: 'milk',
+				name: 'Milk',
+				quantity: 0,
+				unit: 'qt',
+				category: 'Dairy',
+				sample: true
+			},
+			{
+				id: 'flour',
+				name: 'Flour',
+				quantity: 0,
+				unit: 'lb',
+				category: 'Baking'
+			},
+			{
+				id: 'spinach',
+				name: 'Spinach',
+				quantity: 2,
+				unit: 'bag',
+				category: 'Produce',
+				expires: soonDate
+			}
+		];
+		base.recipes = [
+			{
+				id: 'crepes',
+				title: 'Simple Crepes',
+				description: 'Thin pancakes.',
+				image: '',
+				time: 15,
+				servings: 2,
+				difficulty: 'Easy',
+				cuisine: 'French',
+				tags: ['Quick'],
+				ingredients: [{ name: 'Milk', quantity: 1, unit: 'qt' }],
+				steps: ['Whisk and cook.'],
+				nutrition: {
+					calories: 220,
+					fat: 6,
+					saturatedFat: 3,
+					sodium: 180,
+					carbs: 32,
+					fiber: 1,
+					sugar: 4,
+					protein: 8
+				}
+			}
+		];
+		api.kitchen = base;
+		api.page = 'pantry';
+
+		// Start editing depleted Milk (0 -> 2 qt) with an invalid Best before date
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = 2;
+		api.pantryDraft!.expires = '2026-02-30';
+
+		// Single-row and bulk restockPantryItems both stop without mutating pantry or shopping
+		focusedSelectors.length = 0;
+		api.restockPantryItems(['milk']);
+		assert.equal(api.kitchen.pantry.length, 3);
+		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.pantryDraft?.id, 'milk');
+		assert.equal(api.pantryEditSubmitted, true);
+		assert.match(api.toast, /fix or cancel your unsaved pantry edit before restocking items/i);
+
+		api.restockPantryItems();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.kitchen.pantry.length, 3);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.ok(focusedSelectors.includes('.pantry-row.editing [aria-invalid="true"]'));
+
+		// Other state-changing callers also stop while the draft is invalid:
+		// 1) freshKitchen does not delete sample Milk while user is editing it
+		api.freshKitchen();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'milk'),
+			true
+		);
+		assert.match(api.toast, /fix or cancel your unsaved pantry edit before clearing sample data/i);
+
+		// 2) addIngredients stops without mutating Milk or discarding pantryInput
+		api.modal = 'pantry';
+		api.pantryInput = '1 qt Milk';
+		await api.addIngredients();
+		assert.equal(api.modal, '');
+		assert.equal(api.pantryInput, '1 qt Milk');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'milk')?.quantity, 0);
+
+		// 3) shoppingFor, useFirstIngredients, cookFromPantry, and flushKitchen stop on invalid draft
+		api.shoppingFor(api.kitchen.recipes, undefined, 'recipe:crepes');
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.page, 'pantry');
+
+		api.useFirstIngredients([api.kitchen.pantry[2]!]);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.prompt, '');
+
+		api.cookFromPantry();
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.prompt, '');
+
+		await assert.rejects(
+			() => api.flushKitchen(),
+			/fix or cancel your unsaved pantry edit before switching accounts or households/i
+		);
+
+		// Fix the invalid date and save Milk (qty 2, promoted from sample); now restock only moves genuinely depleted Flour
+		api.pantryDraft!.expires = '';
+		const savedMilk = await api.savePantryEdit();
+		assert.equal(savedMilk, true);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'milk')?.quantity, 2);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'milk')?.sample, undefined);
+
+		api.restockPantryItems();
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
+			[
+				{ id: 'milk', quantity: 2 },
+				{ id: 'spinach', quantity: 2 }
+			]
+		);
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => ({
+				name: item.name,
+				quantity: item.quantity,
+				unit: item.unit,
+				checked: item.checked
+			})),
+			[{ name: 'Flour', quantity: 1, unit: 'lb', checked: false }]
+		);
+
+		// Even when editing stocked Milk with an invalid negative quantity, restocked Flour marked purchased cannot be moved and later overwritten
+		api.kitchen.shopping[0]!.checked = true;
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = -3;
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 1);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.name === 'Flour'),
+			false
+		);
+
+		await api.cancelPantryEdit();
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => ({ name: item.name, quantity: item.quantity })),
+			[
+				{ name: 'Milk', quantity: 2 },
+				{ name: 'Spinach', quantity: 2 },
+				{ name: 'Flour', quantity: 1 }
+			]
+		);
 	} finally {
 		harness.dispose();
 	}

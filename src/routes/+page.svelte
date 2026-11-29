@@ -1216,38 +1216,36 @@
 			)?.focus();
 		}
 	}
-	async function savePantryEdit(
-		options: boolean | { restoreFocus?: boolean; focusInvalid?: boolean } = true
-	): Promise<boolean> {
-		const restoreFocus = typeof options === 'boolean' ? options : (options.restoreFocus ?? true);
-		const focusInvalid = typeof options === 'boolean' ? options : (options.focusInvalid ?? true);
+	function commitPantryDraft(): {
+		committed: boolean;
+		editedId?: string;
+		previousIndex: number;
+	} {
 		const draft = pantryDraft;
-		if (!draft) return true;
+		if (!draft) return { committed: true, previousIndex: -1 };
 		const currentItem = kitchen.pantry.find((entry) => entry.id === draft.id);
+		if (!currentItem) {
+			pantryDraft = null;
+			pantryEditSubmitted = false;
+			return { committed: true, previousIndex: -1 };
+		}
 		const validation = validatePantryDraft({
 			...draft,
-			name: draft.name ?? currentItem?.name ?? ''
+			name: draft.name ?? currentItem.name
 		});
 		if (validation.hasErrors) {
 			pantryEditSubmitted = true;
-			if (focusInvalid) {
-				await tick();
-				focusFirstInvalid(
-					pantryEditFormEl ??
-						(typeof document !== 'undefined' ? document.querySelector('.pantry-row.editing') : null)
-				);
-			}
-			return false;
+			return { committed: false, previousIndex: -1 };
 		}
 		const previousIndex = visiblePantry.findIndex((entry) => entry.id === draft.id);
 		const normalized = normalizePantryDraft(
 			{
 				...draft,
-				name: draft.name ?? currentItem?.name ?? ''
+				name: draft.name ?? currentItem.name
 			},
 			{
-				name: currentItem?.name,
-				quantity: currentItem?.quantity
+				name: currentItem.name,
+				quantity: currentItem.quantity
 			}
 		);
 		kitchen.pantry = kitchen.pantry.map((item) => {
@@ -1281,8 +1279,40 @@
 		const editedId = draft.id;
 		pantryDraft = null;
 		pantryEditSubmitted = false;
-		if (!restoreFocus) return true;
-		await restorePantryFocus(editedId, previousIndex);
+		return { committed: true, editedId, previousIndex };
+	}
+	async function focusInvalidPantryField() {
+		await tick();
+		focusFirstInvalid(
+			pantryEditFormEl ??
+				(typeof document !== 'undefined' ? document.querySelector('.pantry-row.editing') : null)
+		);
+	}
+	function revealInvalidPantryDraft(message?: string) {
+		if (!modal && !selected && !editingRecipe) {
+			if (page !== 'pantry') page = 'pantry';
+			mobileNav = false;
+			const draftId = pantryDraft?.id;
+			if (draftId && !visiblePantry.some((entry) => entry.id === draftId)) {
+				resetPantryFilters();
+			}
+			void focusInvalidPantryField();
+		}
+		if (message) notify(message);
+	}
+	async function savePantryEdit(
+		options: boolean | { restoreFocus?: boolean; focusInvalid?: boolean } = true
+	): Promise<boolean> {
+		const restoreFocus = typeof options === 'boolean' ? options : (options.restoreFocus ?? true);
+		const focusInvalid = typeof options === 'boolean' ? options : (options.focusInvalid ?? true);
+		const result = commitPantryDraft();
+		if (!result.committed) {
+			if (focusInvalid) await focusInvalidPantryField();
+			return false;
+		}
+		if (restoreFocus && result.editedId) {
+			await restorePantryFocus(result.editedId, result.previousIndex);
+		}
 		return true;
 	}
 	async function cancelPantryEdit() {
@@ -2109,7 +2139,11 @@
 		void exportKitchen();
 	}
 	async function flushKitchen() {
-		commitInlineEdits();
+		if (!commitInlineEdits({ focusInvalid: false })) {
+			throw new Error(
+				'Fix or cancel your unsaved pantry edit before switching accounts or households.'
+			);
+		}
 		clearTimeout(saveTimer);
 		await writeChain;
 		if (user && kitchenSync) {
@@ -2132,8 +2166,18 @@
 	function freshKitchen() {
 		runSampleCleanupWorkflow({
 			commitInlineEdits: () => {
-				commitInlineEdits();
+				if (
+					!commitInlineEdits({
+						focusInvalid: false,
+						message: 'Fix or cancel your unsaved pantry edit before clearing sample data.'
+					})
+				) {
+					if (modal === 'settings') closeDialog();
+					revealInvalidPantryDraft();
+					return false;
+				}
 				clearEditingShoppingState();
+				return true;
 			},
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
@@ -2165,7 +2209,7 @@
 		});
 	}
 	function navigate(id: string) {
-		commitInlineEdits();
+		if (!commitInlineEdits()) return;
 		page = id;
 		mobileNav = false;
 	}
@@ -2186,7 +2230,11 @@
 			.filter(Boolean);
 		const parsed = parseIngredientLines(boundedInput);
 		const rejectedInput = Math.max(0, segments.length - parsed.length);
-		commitInlineEdits();
+		if (!commitInlineEdits({ focusInvalid: false })) {
+			modal = '';
+			revealInvalidPantryDraft('Fix or cancel your unsaved pantry edit before adding ingredients.');
+			return;
+		}
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		const existingKeys = new Set(
@@ -2279,7 +2327,13 @@
 		busy = true;
 		try {
 			syncing = true;
-			commitInlineEdits();
+			if (authMode === 'register') {
+				if (!commitInlineEdits({ focusInvalid: false })) {
+					throw new Error('Fix or cancel your unsaved pantry edit before creating an account.');
+				}
+			} else {
+				commitInlineEdits({ focusInvalid: false });
+			}
 			clearTimeout(saveTimer);
 			const isRegister = authMode === 'register';
 			const {
@@ -2409,6 +2463,7 @@
 			modal = '';
 			notify('Signed out. Your household is safely saved.');
 		} catch (e) {
+			syncing = false;
 			notify((e as Error).message);
 		}
 	}
@@ -3977,13 +4032,24 @@
 		if (sourceKey?.startsWith('week:')) return 'Meal plan';
 		return 'Added by you';
 	}
-	function commitInlineEdits() {
-		if (pantryDraft) void savePantryEdit({ restoreFocus: false, focusInvalid: false });
-		if (editingShoppingId) {
-			const item = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
-			if (item) applyShoppingEdit(item);
-			clearEditingShoppingState();
+	function commitShoppingEdit() {
+		if (!editingShoppingId) return;
+		const item = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+		if (item) applyShoppingEdit(item);
+		clearEditingShoppingState();
+	}
+	function commitInlineEdits(options?: { focusInvalid?: boolean; message?: string }): boolean {
+		const focusInvalid = options?.focusInvalid ?? true;
+		if (pantryDraft) {
+			const result = commitPantryDraft();
+			if (!result.committed) {
+				if (focusInvalid) revealInvalidPantryDraft(options?.message);
+				else if (options?.message) notify(options.message);
+				return false;
+			}
 		}
+		commitShoppingEdit();
+		return true;
 	}
 	function addShoppingQuickItem() {
 		const raw = shoppingText.trim();
@@ -4014,7 +4080,13 @@
 		}
 	}
 	function movePurchasedToPantry() {
-		commitInlineEdits();
+		if (
+			!commitInlineEdits({
+				message: 'Fix or cancel your unsaved pantry edit before moving purchased items.'
+			})
+		) {
+			return;
+		}
 		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
 			notify('Mark items purchased first to move them to your pantry.');
@@ -4083,7 +4155,13 @@
 			notify('Enter a valid serving count before making a shopping list.');
 			return;
 		}
-		commitInlineEdits();
+		if (!commitInlineEdits({ focusInvalid: false })) {
+			selected = null;
+			revealInvalidPantryDraft(
+				'Fix or cancel your unsaved pantry edit before making a shopping list.'
+			);
+			return;
+		}
 		const additions = buildShoppingList(items, kitchen.pantry, meals);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
@@ -4220,7 +4298,13 @@
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
-		commitInlineEdits();
+		if (
+			!commitInlineEdits({
+				message: 'Fix or cancel your unsaved pantry edit before restocking items.'
+			})
+		) {
+			return;
+		}
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		const result = restockDepletedPantryItems(kitchen.pantry, kitchen.shopping, selectedIds);
@@ -4254,7 +4338,13 @@
 		});
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
-		commitInlineEdits();
+		if (
+			!commitInlineEdits({
+				message: 'Fix or cancel your unsaved pantry edit before finding recipes.'
+			})
+		) {
+			return;
+		}
 		const targetIds = new Set(items.map((item) => item.id));
 		const targets = kitchen.pantry.filter(
 			(item) =>
@@ -4277,7 +4367,13 @@
 		navigate('discover');
 	}
 	function cookFromPantry() {
-		commitInlineEdits();
+		if (
+			!commitInlineEdits({
+				message: 'Fix or cancel your unsaved pantry edit before finding recipes.'
+			})
+		) {
+			return;
+		}
 		const stockedNames = kitchen.pantry
 			.filter(
 				(item) =>
@@ -4807,7 +4903,7 @@
 		if (exporting) return;
 		exporting = true;
 		try {
-			commitInlineEdits();
+			commitInlineEdits({ focusInvalid: false });
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
 			if (ready && currentUser && (!managedAuth || kitchenLoaded)) {
@@ -5111,7 +5207,8 @@
 	}
 
 	async function exportList() {
-		commitInlineEdits();
+		commitShoppingEdit();
+		commitInlineEdits({ focusInvalid: false });
 		if (!visibleShopping.length) return;
 		const text = formatShoppingExportText(visibleShopping);
 		const shareData = { title: 'Shopping list', text };
@@ -5699,8 +5796,13 @@
 						<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
 						<p>Track ingredients and quantities you have on hand.</p>
 					</div>
-					<button class="primary" data-pantry-add onclick={() => (modal = 'pantry')}
-						><Plus size={18} /> Add ingredients</button
+					<button
+						class="primary"
+						data-pantry-add
+						onclick={() => {
+							if (!commitInlineEdits()) return;
+							modal = 'pantry';
+						}}><Plus size={18} /> Add ingredients</button
 					>
 				</section>
 				<div class="pantry-summary">
@@ -5713,7 +5815,14 @@
 								><button
 									class="text-button"
 									onclick={() => {
-										commitInlineEdits();
+										if (
+											!commitInlineEdits({
+												message:
+													'Fix or cancel your unsaved pantry edit before clearing depleted items.'
+											})
+										) {
+											return;
+										}
 										kitchen.pantry = kitchen.pantry.filter(
 											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 										);

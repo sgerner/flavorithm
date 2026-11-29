@@ -662,6 +662,38 @@ test('runSampleCleanupWorkflow clears sample records in place, restores via Undo
 		'Your kitchen changed again. Review the current values before editing.'
 	);
 
+	// Returning false from commitInlineEdits aborts sample cleanup without mutating kitchen or starter state.
+	const sampleRestoredKitchen = createInitialState();
+	showStarter = true;
+	storage.removeItem('flavorithm-started');
+	let abortedCleanedCalls = 0;
+	const abortedResult = runSampleCleanupWorkflow({
+		commitInlineEdits: () => false,
+		getKitchen: () => sampleRestoredKitchen,
+		setKitchen: () => {
+			throw new Error('setKitchen must not run when commitInlineEdits returns false');
+		},
+		onCleaned: () => {
+			abortedCleanedCalls += 1;
+		},
+		onUndoRestore: () => {},
+		getShowStarter: () => showStarter,
+		setShowStarter: (show) => {
+			showStarter = show;
+		},
+		isGuest: () => guestMode,
+		storage,
+		closeSettingsIfOpen: () => {},
+		notify: (message, undo) => {
+			notifications.push({ message, undo });
+		}
+	});
+	assert.equal(abortedResult, false);
+	assert.equal(abortedCleanedCalls, 0);
+	assert.equal(hasSampleData(sampleRestoredKitchen), true);
+	assert.equal(showStarter, true);
+	assert.equal(storage.getItem('flavorithm-started'), null);
+
 	// Calling runSampleCleanupWorkflow when no sample data remains is a safe no-op that marks started.
 	const countBeforeNoop = notifications.length;
 	showStarter = true;

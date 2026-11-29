@@ -343,7 +343,7 @@ export async function runReconnectWorkflow<TState = { state?: AppState | null }>
  * callback that restores removed sample items and guest starter-banner state if unchanged.
  */
 export function runSampleCleanupWorkflow(options: {
-	commitInlineEdits: () => void;
+	commitInlineEdits: () => boolean | void;
 	getKitchen: () => AppState;
 	setKitchen: (next: AppState) => void;
 	onCleaned: () => void;
@@ -356,7 +356,7 @@ export function runSampleCleanupWorkflow(options: {
 	notify: (message: string, undo?: () => void) => void;
 	now?: Date;
 }): boolean {
-	options.commitInlineEdits();
+	if (options.commitInlineEdits() === false) return false;
 	const current = options.getKitchen();
 	if (!hasSampleData(current)) {
 		options.setShowStarter(false);
