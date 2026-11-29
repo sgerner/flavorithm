@@ -5,12 +5,15 @@ and `scripts/*.mjs`), unit tests, the production build, the container build, and
 both HTTP and SSO smoke tests against the hardened `flavorithm:ci` container on
 pushes and pull requests. Runs use Ubuntu 24.04 and Node 24, have a 20-minute
 timeout, and cancel superseded pull-request runs while letting `main`, manual,
-and scheduled runs finish.
+and scheduled runs finish. Workflows pin GitHub Actions to full 40-character
+commit SHAs with `# vX.Y.Z` version comments.
 
 Dependabot checks npm packages, GitHub Actions, the Dockerfile, and
 `deploy/skynet/compose.override.yml` weekly. Minor and patch npm updates are
 grouped; major npm updates remain separate for review. GitHub Actions updates
-are grouped. Dependency updates run the same CI as other pull requests.
+in `.github/dependabot.yml` open weekly grouped pull requests to update those
+pinned commit SHAs and version comments. Dependency updates run the same CI as
+other pull requests.
 GitHub's Dependabot alerts and automated security-fix pull requests should also
 be enabled in repository settings. GitGuardian already checks this repository
 for secrets.
