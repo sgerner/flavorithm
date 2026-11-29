@@ -363,6 +363,7 @@
 	let scanReadController: AbortController | undefined;
 	let scanGeneration = 0;
 	function clearStagedScan() {
+		scanGeneration++;
 		scanReadController?.abort();
 		scanReadController = undefined;
 		scanReading = false;
@@ -375,6 +376,7 @@
 	function cancelScan(silent = false) {
 		if (!scanBusy && !scanReading && (!silent || (!stagedScanFile && !stagedScanPreview))) {
 			if (silent) {
+				scanGeneration++;
 				scanError = '';
 				if (imageInput) imageInput.value = '';
 			}
@@ -3224,14 +3226,35 @@
 	}
 	async function openPhotoScan() {
 		if (scanBusy || scanReading || busy || voiceBusy) return;
+		const preflightGen = scanGeneration;
+		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		if (!(await needAI())) {
+			if (
+				preflightGen !== scanGeneration ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+			)
+				return;
 			pendingAIContinuation = null;
 			if (modal === 'auth' || modal === 'settings') resumeDialog = 'pantry';
 			return;
 		}
+		if (
+			preflightGen !== scanGeneration ||
+			owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+		)
+			return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (scanBusy || scanReading || busy || voiceBusy || !isAIReady()) return;
+			if (
+				preflightGen !== scanGeneration ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}` ||
+				scanBusy ||
+				scanReading ||
+				busy ||
+				voiceBusy ||
+				!isAIReady()
+			)
+				return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				pendingAIContinuation = null;
 				resumeDialog = 'pantry';
@@ -3242,7 +3265,16 @@
 				return;
 			}
 		}
-		if (scanBusy || scanReading || busy || voiceBusy || !isAIReady()) return;
+		if (
+			preflightGen !== scanGeneration ||
+			owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}` ||
+			scanBusy ||
+			scanReading ||
+			busy ||
+			voiceBusy ||
+			!isAIReady()
+		)
+			return;
 		pendingAIContinuation = null;
 		resumeDialog = '';
 		mobileNav = false;
@@ -3251,6 +3283,12 @@
 		modal = 'pantry';
 		if ((imageInput as HTMLInputElement | undefined)?.inert) {
 			await tick();
+			if (
+				preflightGen !== scanGeneration ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}` ||
+				modal !== 'pantry'
+			)
+				return;
 		}
 		imageInput?.click();
 	}
@@ -3309,10 +3347,18 @@
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || scanReading || busy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
+		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		scanError = '';
 		stagedScanFile = file;
 		if (!stagedScanName) stagedScanName = file.name || 'pantry-photo.jpg';
+		const preflightGen = scanGeneration;
 		if (!(await needAI())) {
+			if (
+				preflightGen !== scanGeneration ||
+				stagedScanFile !== file ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+			)
+				return;
 			if (
 				!recordAIContinuation({
 					kind: 'scan',
@@ -3323,11 +3369,33 @@
 			}
 			return;
 		}
+		if (
+			preflightGen !== scanGeneration ||
+			stagedScanFile !== file ||
+			owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+		)
+			return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (scanBusy || scanReading || busy || voiceBusy) return;
+			if (
+				preflightGen !== scanGeneration ||
+				stagedScanFile !== file ||
+				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}` ||
+				scanBusy ||
+				scanReading ||
+				busy ||
+				voiceBusy ||
+				!isAIReady()
+			)
+				return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				await openSettings(true);
+				if (
+					preflightGen !== scanGeneration ||
+					stagedScanFile !== file ||
+					owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+				)
+					return;
 				recordAIContinuation({
 					kind: 'scan',
 					returnToPantryModal: startedInPantryModal || fromContinuation
@@ -3338,10 +3406,20 @@
 				return;
 			}
 		}
+		if (
+			preflightGen !== scanGeneration ||
+			stagedScanFile !== file ||
+			owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}` ||
+			scanBusy ||
+			scanReading ||
+			busy ||
+			voiceBusy ||
+			!isAIReady()
+		)
+			return;
 		const generation = ++scanGeneration;
 		const currentController = new AbortController();
 		scanController = currentController;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		scanBusy = true;
 		try {
 			const image = await prepareAIPhoto(file, { signal: currentController.signal });
@@ -3379,7 +3457,10 @@
 			modal = 'pantry';
 			notify('Review what we spotted before adding it.');
 		} catch (e) {
-			if (generation === scanGeneration) {
+			if (
+				generation === scanGeneration &&
+				owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
+			) {
 				if (
 					shouldOpenPantryOnScanError({
 						aborted: currentController.signal.aborted,

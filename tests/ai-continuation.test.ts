@@ -1455,6 +1455,115 @@ test('openPhotoScan preflights needAI() before opening file picker across guest,
 	} finally {
 		visionGuardHarness.dispose();
 	}
+
+	// 6. Identity switch or clearStagedScan mid-preflight aborts openPhotoScan / scanPantryPhoto without uploading User A's photo under User B
+	let releaseCatalog!: () => void;
+	const catalogGate = new Promise<void>((resolve) => {
+		releaseCatalog = resolve;
+	});
+	let preflightUser: User | null = { ...userA };
+	let visionRequests = 0;
+	const preflightOwnershipHarness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: preflightUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: preflightUser?.id === 'user-b',
+						mode: preflightUser?.id === 'user-b' ? 'local' : 'unavailable',
+						host: preflightUser?.id === 'user-b' ? { model: 'gpt-5-codex' } : null,
+						accounts:
+							preflightUser?.id === 'user-b'
+								? [
+										{
+											id: 'host-chatgpt',
+											label: 'Host ChatGPT connection',
+											connected: true,
+											planEnabled: true
+										}
+									]
+								: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				await catalogGate;
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				visionRequests++;
+				return new Response(
+					JSON.stringify({
+						ingredients: [{ name: 'leaked garlic', quantity: 2, unit: 'cloves' }]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	try {
+		const { api, imageInputStub } = preflightOwnershipHarness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-user-a';
+		const privatePhoto = new File([new Uint8Array([9, 8, 7])], 'user-a-pantry.jpg', {
+			type: 'image/jpeg'
+		});
+		api.stagedScanFile = privatePhoto;
+		api.stagedScanName = 'user-a-pantry.jpg';
+
+		const pendingScan = api.scanPantryPhoto(privatePhoto);
+		// Switch identity from User A -> User B (who has Host AI) while ensureModelCatalog is still awaiting
+		preflightUser = { ...userB };
+		await api.refreshAuth();
+		assert.equal(api.user?.id, 'user-b');
+		assert.equal(api.stagedScanFile, null);
+
+		releaseCatalog();
+		await pendingScan;
+		assert.equal(visionRequests, 0);
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(imageInputStub.clickCalls, 0);
+	} finally {
+		preflightOwnershipHarness.dispose();
+	}
 });
 
 test('readScanPhotoDataUrl uses FileReader when available and supports AbortSignal cancellation', async () => {
