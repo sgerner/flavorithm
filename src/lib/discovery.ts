@@ -1,4 +1,4 @@
-import type { AppState, Ingredient, Preferences, Recipe } from './types';
+import type { Ingredient, Preferences, Recipe } from './types';
 import { seedRecipes } from './data.ts';
 import { normalizeName } from './domain.ts';
 import {
@@ -3074,74 +3074,6 @@ export function evaluateRecipeConflicts(
 		ingredientReasons,
 		badge,
 		summary: summaryParts.join(' · ')
-	};
-}
-
-/** Sanitize preferences for `/api/ai` requests without truncating stored `allergies`. */
-export function sanitizePreferencesForAI(preferences: Preferences): Preferences {
-	return {
-		diet: normalizeDiet(preferences.diet).slice(0, 200),
-		allergies: preferences.allergies ?? '',
-		maxTime:
-			Number.isFinite(preferences.maxTime) && preferences.maxTime >= 0
-				? Math.min(100_000, preferences.maxTime)
-				: 45,
-		complexity: (preferences.complexity ?? '').slice(0, 100),
-		...(preferences.cuisines?.length
-			? {
-					cuisines: preferences.cuisines
-						.map((cuisine) => cuisine.trim().slice(0, 80))
-						.filter(Boolean)
-						.slice(0, 8)
-				}
-			: {}),
-		theme: (preferences.theme ?? 'nosh').slice(0, 100),
-		dark: Boolean(preferences.dark),
-		provider: (preferences.provider || '').slice(0, 100),
-		model: (preferences.model || '').slice(0, 200)
-	};
-}
-
-/** Build a validated client `/api/ai` payload matching the server boundary contract. */
-export function buildAIRequestPayload(
-	kitchen: AppState,
-	action: string,
-	options: {
-		apiKey?: string;
-		prompt?: string;
-		extra?: Record<string, unknown>;
-		now?: Date;
-	} = {}
-): Record<string, unknown> {
-	const { apiKey = '', prompt = '', extra = {}, now = new Date() } = options;
-	const provider = kitchen.preferences.provider?.trim();
-	const sanitizedExtra = { ...extra };
-	if ('preferences' in sanitizedExtra && sanitizedExtra.preferences) {
-		sanitizedExtra.preferences = sanitizePreferencesForAI(
-			sanitizedExtra.preferences as Preferences
-		);
-	}
-	return {
-		action,
-		...(provider === 'chatgpt'
-			? kitchen.preferences.chatgptAccountId
-				? { connectionId: kitchen.preferences.chatgptAccountId }
-				: {}
-			: { apiKey }),
-		...(provider && /^[a-z0-9-]{1,100}$/.test(provider) ? { provider } : {}),
-		model: kitchen.preferences.model ?? '',
-		...(kitchen.preferences.reasoning ? { reasoning: kitchen.preferences.reasoning } : {}),
-		...(action === 'capture' || action === 'chat'
-			? {}
-			: {
-					pantry: kitchen.pantry
-						.filter((item) => item.quantity > 0 && expiryStatus(item.expires, now) !== 'expired')
-						.slice(0, 300),
-					preferences: sanitizePreferencesForAI(kitchen.preferences),
-					recipes: kitchen.recipes.filter((r) => r.rating).slice(0, 30),
-					prompt: prompt.slice(0, 2_000)
-				}),
-		...sanitizedExtra
 	};
 }
 

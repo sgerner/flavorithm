@@ -8,7 +8,11 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
+const ciWorkflowPath = resolve('.github/workflows/ci.yml');
+const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
+const dockerfilePath = resolve('Dockerfile');
+const agentsDocPath = resolve('AGENTS.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -539,5 +543,61 @@ test('container workflow triggers on CI and Security with non-cancelling per-SHA
 	assert.match(
 		workflow,
 		/publish:\s[\s\S]*?needs:\s*gate[\s\S]*?needs\.gate\.outputs\.ready == 'true'/
+	);
+});
+
+function extractNpmCiCommands(source: string): string[] {
+	const withoutComments = source
+		.split(/\r?\n/)
+		.filter((line) => !/^\s*#/.test(line))
+		.join('\n')
+		.replace(/\\\n\s*/g, ' ');
+	return withoutComments
+		.split(/\n|&&|\|\||;|\|/)
+		.map((segment) => segment.trim())
+		.filter((segment) => /\bnpm\s+ci\b/.test(segment));
+}
+
+test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
+	const targets = [
+		{ label: '.github/workflows/ci.yml', path: ciWorkflowPath, minCommands: 1 },
+		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 1 },
+		{ label: 'Dockerfile', path: dockerfilePath, minCommands: 2 }
+	];
+
+	for (const target of targets) {
+		const content = readFileSync(target.path, 'utf8');
+		const commands = extractNpmCiCommands(content);
+		assert.ok(
+			commands.length >= target.minCommands,
+			`Expected at least ${target.minCommands} npm ci command(s) in ${target.label}, found ${commands.length}`
+		);
+		for (const command of commands) {
+			assert.match(
+				command,
+				/(?:^|\s)--ignore-scripts(?:\s|$)/,
+				`Expected --ignore-scripts in ${target.label}: ${command}`
+			);
+		}
+	}
+});
+
+test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+
+	assert.match(
+		securityWorkflow,
+		/audit:\s[\s\S]*?run:\s*npm ci --ignore-scripts[\s\S]*?run:\s*npm audit --audit-level=high(?:\s|$)/
+	);
+	assert.doesNotMatch(
+		securityWorkflow,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+
+	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
+	assert.doesNotMatch(
+		agentsDoc,
+		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
 	);
 });
