@@ -108,7 +108,15 @@ function injectPlannerHook(svelteSource: string): string {
 		openDuplicateRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
+		refreshNutrition,
 		applyButler,
+		get busy() { return busy; },
+		set hostAIModel(model: string | null) {
+			chatGPT = {
+				...chatGPT,
+				host: model ? { model } : null
+			};
+		},
 		get selected() { return selected; },
 		set selected(value: Recipe | null) { selected = value; },
 		get editingRecipe() { return editingRecipe; },
@@ -228,7 +236,10 @@ type PlannerHarnessApi = {
 	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (updated: Recipe) => void;
+	refreshNutrition: () => Promise<void>;
 	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	readonly busy: boolean;
+	hostAIModel: string | null;
 	selected: Recipe | null;
 	editingRecipe: Recipe | null;
 	readonly editingRecipeMode: 'create' | 'edit';
@@ -1454,6 +1465,69 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		assert.equal(downloads.length, 2);
 		assert.equal(downloads[1].filename, 'flavorithm-sesame-bowls.txt');
 		assert.match(downloads[1].content, /- 20 oz Salmon/);
+
+		// 6. Duplicating while an in-flight Host AI nutrition refresh is active cancels the request and protects the duplicate
+		const chefUser: User = {
+			id: 'user-1',
+			name: 'Chef',
+			email: 'chef@example.com',
+			householdId: 'household-1'
+		};
+		api.user = chefUser;
+		api.initKitchenSyncForTest(chefUser, api.kitchen, '"etag-dup"');
+		api.hostAIModel = 'gpt-5.4';
+		let abortedSignal = false;
+		let resolveNutritionFetch!: (response: Response) => void;
+		harness.setFetch((async (url, init) => {
+			if (String(url) === '/api/ai') {
+				init?.signal?.addEventListener('abort', () => {
+					abortedSignal = true;
+				});
+				return await new Promise<Response>((resolve) => {
+					resolveNutritionFetch = resolve;
+				});
+			}
+			return new Response(JSON.stringify({ etag: '"etag-dup-2"' }), {
+				status: 200,
+				headers: { 'content-type': 'application/json', etag: '"etag-dup-2"' }
+			});
+		}) as typeof fetch);
+
+		api.selected = originalSaved;
+		const pendingNutrition = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.busy, true);
+
+		api.openDuplicateRecipe(originalSaved, 4);
+		assert.equal(abortedSignal, true);
+		assert.equal(api.busy, false);
+		const guardedDraft = cloneRecipe(api.editingRecipe!);
+		guardedDraft.ingredients.push({ name: 'Lemon zest', quantity: 1, unit: 'tsp' });
+		api.saveEditedRecipe(guardedDraft);
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+
+		resolveNutritionFetch(
+			new Response(
+				JSON.stringify({
+					nutrition: {
+						calories: 999,
+						fat: 40,
+						saturatedFat: 10,
+						sodium: 800,
+						carbs: 20,
+						fiber: 2,
+						sugar: 3,
+						protein: 88
+					}
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await pendingNutrition;
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+		assert.notEqual(api.selected?.nutrition.calories, 999);
 	} finally {
 		harness.dispose();
 	}

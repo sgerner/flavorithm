@@ -317,18 +317,27 @@ test('formatRecipeShareText and sharePlainText format scaled plain text, omit pr
 	assert.match(text, /Source: https:\/\/example\.com\/sesame-noodles$/);
 	assert.doesNotMatch(text, /private-recipe-id-99|recipe-covers|rating|Hidden|5 stars/i);
 
-	// Credentialed URLs are stripped from shared text
+	// Credentialed and non-HTTPS URLs are stripped from shared text
 	const credentialedText = formatRecipeShareText({
 		...dish,
 		source: 'https://chef:token123@example.com/secret'
 	});
 	assert.doesNotMatch(credentialedText, /token123|Source:/);
+	const httpText = formatRecipeShareText({
+		...dish,
+		source: 'http://example.com/unencrypted'
+	});
+	assert.doesNotMatch(httpText, /unencrypted|Source:/);
 
 	assert.equal(
 		recipeShareFilename('Sesame Ginger Noodles!'),
 		'flavorithm-sesame-ginger-noodles.txt'
 	);
 	assert.equal(recipeShareFilename('   ***   '), 'flavorithm-recipe.txt');
+	assert.equal(recipeShareFilename(`${'-'.repeat(100)}soup`), 'flavorithm-soup.txt');
+	const longSlugFilename = recipeShareFilename('Crispy Garlic Herb '.repeat(10));
+	assert.equal(longSlugFilename.endsWith('-.txt'), false);
+	assert.equal(longSlugFilename.length <= 'flavorithm-'.length + 80 + '.txt'.length, true);
 
 	const payload = {
 		title: dish.title,

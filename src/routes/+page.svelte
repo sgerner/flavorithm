@@ -3630,6 +3630,7 @@
 		);
 	}
 	function openNewRecipe() {
+		if (aiController) cancelAIRequest();
 		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
@@ -3644,6 +3645,7 @@
 		editingRecipe = blank;
 	}
 	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
+		if (aiController) cancelAIRequest();
 		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
 		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
 		let nextId = crypto.randomUUID();
@@ -3664,6 +3666,7 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		if (aiController) cancelAIRequest();
 		selected = null;
 		selectedMealServings = undefined;
 		editingRecipeMode = 'edit';
@@ -4391,7 +4394,7 @@
 		busy = true;
 		try {
 			const result = await ai('nutrition', { recipe: selected }, current.signal);
-			if (current.signal.aborted || !selected) return;
+			if (current.signal.aborted || !selected || selected.id !== targetId) return;
 			selected.nutrition = result.nutrition;
 			selected.nutritionStale = false;
 			kitchen.recipes = [...kitchen.recipes];

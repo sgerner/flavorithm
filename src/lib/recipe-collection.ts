@@ -114,20 +114,6 @@ function isPublicHttpsLink(value: string | undefined): value is string {
 	}
 }
 
-function isPublicShareLink(value: string | undefined): value is string {
-	if (!value || value.length > 4_000) return false;
-	try {
-		const parsed = new URL(value);
-		return (
-			(parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-			!parsed.username &&
-			!parsed.password
-		);
-	} catch {
-		return false;
-	}
-}
-
 export function formatDuplicateRecipeTitle(title: string): string {
 	const base = title.trim() || 'Recipe';
 	const maxBaseLength = MAX_RECIPE_TITLE_LENGTH - COPY_RECIPE_SUFFIX.length;
@@ -261,7 +247,7 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	}
 
 	const trimmedSource = recipe.source?.trim();
-	if (isPublicShareLink(trimmedSource)) {
+	if (isPublicHttpsLink(trimmedSource)) {
 		sections.push(`Source: ${trimmedSource}`);
 	}
 
@@ -269,15 +255,20 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 }
 
 export function recipeShareFilename(title: string): string {
-	const slug = title
+	const words = title
 		.trim()
 		.slice(0, 120)
 		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, '-')
-		.replace(/^-+/, '')
-		.replace(/-+$/, '')
-		.slice(0, 80)
-		.replace(/-+$/, '');
+		.match(/[a-z0-9]+/g);
+	let slug = '';
+	for (const word of words ?? []) {
+		const next = slug ? `${slug}-${word}` : word;
+		if (next.length > 80) {
+			if (!slug) slug = word.slice(0, 80);
+			break;
+		}
+		slug = next;
+	}
 	return `flavorithm-${slug || 'recipe'}.txt`;
 }
 
