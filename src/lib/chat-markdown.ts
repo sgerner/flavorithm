@@ -8,12 +8,17 @@ export type InlineNode =
 	| { type: 'link'; href: string; children: InlineNode[]; stacked?: true }
 	| { type: 'image'; alt: string; href?: string; stacked?: true };
 
+export type ListItemNode = {
+	checked?: boolean;
+	children: BlockNode[];
+};
+
 export type BlockNode =
 	| { type: 'paragraph'; children: InlineNode[] }
 	| { type: 'heading'; depth: number; children: InlineNode[] }
-	| { type: 'code'; text: string }
+	| { type: 'code'; label: string; text: string }
 	| { type: 'quote'; children: BlockNode[] }
-	| { type: 'list'; ordered: boolean; start: number | ''; items: BlockNode[][] }
+	| { type: 'list'; ordered: boolean; start: number | ''; items: ListItemNode[] }
 	| { type: 'rule' }
 	| {
 			type: 'table';
@@ -29,6 +34,7 @@ type ParseState = {
 	headingOffset: number;
 	lastHeading: string;
 	tableLabels: Map<string, number>;
+	codeLabels: Map<string, number>;
 };
 
 /** Only destinations that stay within the current site or use ordinary web/mail links are clickable. */
@@ -63,7 +69,7 @@ export function imageLinkLabel(href: string): string {
 	return 'Open external link';
 }
 
-function inlineText(nodes: InlineNode[]): string {
+export function inlineText(nodes: InlineNode[]): string {
 	let text = '';
 	for (const node of nodes) {
 		if (node.type === 'text' || node.type === 'code') text += node.text;
@@ -142,6 +148,8 @@ function inline(tokens: Token[] | undefined, fallback = '', insideLink = false):
 	const result: InlineNode[] = [];
 	for (const token of tokens) {
 		switch (token.type) {
+			case 'checkbox':
+				break;
 			case 'text':
 				if (token.tokens) result.push(...inline(token.tokens, token.text, insideLink));
 				else result.push({ type: 'text', text: token.text });
@@ -240,6 +248,28 @@ function uniqueTableLabel(header: InlineNode[][], state: ParseState): string {
 	return count === 1 ? base : `${base} (${count})`;
 }
 
+function uniqueCodeLabel(rawLang: string | undefined, state: ParseState): string {
+	const lang = (rawLang ?? '').trim().split(/\s+/)[0] ?? '';
+	const heading = state.lastHeading;
+	let base = '';
+	if (heading && lang) {
+		base =
+			heading.toLowerCase() === lang.toLowerCase()
+				? `${heading} code block`
+				: `${heading}: ${lang} code block`;
+	} else if (heading) {
+		base = /\bcode(?:\s+block)?$/i.test(heading) ? heading : `${heading} code block`;
+	} else if (lang) {
+		base = `${lang} code block`;
+	} else {
+		base = 'Code block';
+	}
+	const count = (state.codeLabels.get(base) ?? 0) + 1;
+	state.codeLabels.set(base, count);
+	if (base === 'Code block') return `Code block ${count}`;
+	return count === 1 ? base : `${base} (${count})`;
+}
+
 function blocks(tokens: Token[], state: ParseState): BlockNode[] {
 	const result: BlockNode[] = [];
 	for (const token of tokens) {
@@ -266,7 +296,11 @@ function blocks(tokens: Token[], state: ParseState): BlockNode[] {
 				break;
 			}
 			case 'code':
-				result.push({ type: 'code', text: token.text });
+				result.push({
+					type: 'code',
+					label: uniqueCodeLabel(token.lang, state),
+					text: token.text
+				});
 				break;
 			case 'blockquote':
 				result.push({ type: 'quote', children: blocks(token.tokens ?? [], state) });
@@ -276,7 +310,12 @@ function blocks(tokens: Token[], state: ParseState): BlockNode[] {
 					type: 'list',
 					ordered: token.ordered,
 					start: token.start,
-					items: token.items.map((item: { tokens?: Token[] }) => blocks(item.tokens ?? [], state))
+					items: token.items.map(
+						(item: { task?: boolean; checked?: boolean; tokens?: Token[] }): ListItemNode => {
+							const children = blocks(item.tokens ?? [], state);
+							return item.task ? { checked: Boolean(item.checked), children } : { children };
+						}
+					)
 				});
 				break;
 			case 'hr':
@@ -321,7 +360,8 @@ export function parseChatMarkdown(
 			minHeadingDepth: clampedMin,
 			headingOffset,
 			lastHeading: '',
-			tableLabels: new Map()
+			tableLabels: new Map(),
+			codeLabels: new Map()
 		});
 	} catch {
 		return [{ type: 'text-block', text: content }];
