@@ -7,14 +7,12 @@ import { validateRecipeDraft } from '../src/lib/recipe-draft.ts';
 import {
 	AIRequestError,
 	fetchCaptureRecipePage,
-	fetchRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
-	validateCaptureRecipeUrl,
-	validateRecipeUrl
+	validateCaptureRecipeUrl
 } from '../src/lib/server/ai.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
@@ -594,7 +592,7 @@ test('capture abort signal cancels an in-progress recipe page fetch before provi
 			providerCalls += 1;
 			throw new Error('provider should not be called');
 		},
-		async (_url, _policy, signal) =>
+		async (_url, signal) =>
 			new Promise((_resolve, reject) => {
 				markStarted();
 				signal?.addEventListener(
@@ -619,7 +617,6 @@ test('capture abort signal cancels an in-progress recipe page fetch before provi
 
 test('capture autodetects a standalone recipe URL and falls back to bounded readable page text', async () => {
 	let observedUrl = '';
-	let observedPolicy = '';
 	let observedPrompt = '';
 	const pageHtml = `
 		<html><head><title>Page title</title><script>private script text</script></head>
@@ -640,15 +637,13 @@ test('capture autodetects a standalone recipe URL and falls back to bounded read
 			prompt: '  https://recipes.example.test/no-structured-data/#ingredients  '
 		},
 		fetcher,
-		async (url, policy) => {
+		async (url) => {
 			observedUrl = url;
-			observedPolicy = policy ?? '';
 			return new Response(pageHtml, { headers: { 'content-type': 'text/html' } });
 		}
 	)) as any;
 
 	assert.equal(observedUrl, 'https://recipes.example.test/no-structured-data/');
-	assert.equal(observedPolicy, 'capture');
 	assert.match(observedPrompt, /Grandma's Noodles/);
 	assert.match(observedPrompt, /2 cups flour, 1 egg/);
 	assert.doesNotMatch(observedPrompt, /private script text|Page title/);
@@ -889,45 +884,34 @@ test('capture only returns HTTPS source images from fetched recipe metadata', as
 	}
 });
 
-test('capture canonicals stay on the fetched origin while import keeps its site allowlist', async () => {
+test('capture canonicals stay on the fetched origin', async () => {
 	const cases = [
 		{
-			action: 'capture' as const,
 			url: 'https://recipes.example.test/selected',
 			canonical: 'https://recipes.example.test/normalized',
 			expected: 'https://recipes.example.test/normalized'
 		},
 		{
-			action: 'capture' as const,
 			url: 'https://recipes.example.test/selected',
 			canonical: 'https://publisher.example/normalized',
 			expected: 'https://recipes.example.test/selected'
 		},
 		{
-			action: 'capture' as const,
 			url: 'https://recipes.example.test/selected',
 			canonical: 'https://127.0.0.1/private',
 			expected: 'https://recipes.example.test/selected'
-		},
-		{
-			action: 'import' as const,
-			url: 'https://www.allrecipes.com/recipe/selected',
-			canonical: 'https://publisher.example/normalized',
-			expected: 'https://www.allrecipes.com/recipe/selected'
 		}
 	];
 
-	for (const { action, url, canonical, expected } of cases) {
+	for (const { url, canonical, expected } of cases) {
 		const html = `<link rel="canonical" href="${canonical}">${structuredRecipeHtml(undefined)}`;
-		const modelRecipe = action === 'capture' ? capturedRecipe : generatedRecipe;
 		const result = (await runAIRequest(
-			{ action, provider: 'openai', model: 'gpt-4.1-mini', apiKey: 'capture-key', url },
+			{ action: 'capture', provider: 'openai', model: 'gpt-4.1-mini', apiKey: 'capture-key', url },
 			async () =>
-				jsonResponse({ choices: [{ message: { content: JSON.stringify(modelRecipe) } }] }),
+				jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] }),
 			async () => new Response(html, { headers: { 'content-type': 'text/html' } })
 		)) as any;
-		const recipe = action === 'capture' ? result.recipe : result.recipes[0];
-		assert.equal(recipe.source, expected, `${action}: ${canonical}`);
+		assert.equal(result.recipe.source, expected, canonical);
 	}
 });
 
@@ -1076,7 +1060,7 @@ test('capture keeps model nutrition when source values use per-volume or recipe-
 	}
 });
 
-test('capture and import skip multi-serving, weight, volume, and container servingSize bases while merging single servings', async () => {
+test('capture skips multi-serving, weight, volume, and container servingSize bases while merging single servings', async () => {
 	const unsupportedCases = [
 		{ recipeYield: '4 servings', nutrition: { servingSize: '2 servings', calories: '900 kcal' } },
 		{ recipeYield: '4 servings', nutrition: { servingSize: '1/2 serving', calories: '210 kcal' } },
@@ -1134,21 +1118,6 @@ test('capture and import skip multi-serving, weight, volume, and container servi
 			captureResult.assumptions.some((note: string) => /Skipped page nutrition/i.test(note)),
 			`expected skipped nutrition assumption for ${JSON.stringify(entry)}`
 		);
-
-		const importResult = (await runAIRequest(
-			{
-				action: 'import',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'capture-key',
-				url: 'https://www.allrecipes.com/recipe/stew'
-			},
-			async () =>
-				jsonResponse({ choices: [{ message: { content: JSON.stringify(generatedRecipe) } }] }),
-			async () => new Response(html, { headers: { 'content-type': 'text/html' } })
-		)) as any;
-
-		assert.deepEqual(importResult.recipes[0].nutrition, nutrition, JSON.stringify(entry));
 	}
 
 	const singleServingCases = [
@@ -1219,6 +1188,7 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 	assert.ok(detailedStep.length >= 1_100);
 
 	let observedSchema: any;
+	let observedCapturePrompt = '';
 	const anthropicResult = (await runAIRequest(
 		{
 			action: 'capture',
@@ -1228,7 +1198,9 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 			prompt: 'Slow cooker pork shoulder with salt to taste'
 		},
 		async (_input, init) => {
-			observedSchema = JSON.parse(String(init?.body)).output_config.format.schema;
+			const parsedBody = JSON.parse(String(init?.body));
+			observedSchema = parsedBody.output_config.format.schema;
+			observedCapturePrompt = String(parsedBody.messages[0].content);
 			return jsonResponse({
 				content: [
 					{
@@ -1295,6 +1267,27 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 	assert.ok(anthropicResult.assumptions.some((note: string) => /kosher salt/i.test(note)));
 	assert.ok(anthropicResult.assumptions.some((note: string) => /black pepper/i.test(note)));
 	assert.ok(anthropicResult.assumptions.some((note: string) => /olive oil/i.test(note)));
+	assert.match(observedCapturePrompt, /never use qualifier phrases as the unit/i);
+
+	const draftSaved = validateRecipeDraft(anthropicResult.recipe);
+	assert.equal(draftSaved.ok, true);
+	if (draftSaved.ok) {
+		const remainingToBuy = buildShoppingList(
+			[draftSaved.recipe],
+			[
+				{ id: 'p-pork', name: 'pork shoulder', quantity: 3, unit: 'lb', category: 'Meat' },
+				{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' },
+				{ id: 'p-pepper', name: 'black pepper', quantity: 1, unit: 'tsp', category: 'Spices' },
+				{ id: 'p-oil', name: 'olive oil', quantity: 2, unit: 'tbsp', category: 'Pantry' },
+				{ id: 'p-butter', name: 'butter', quantity: 50, unit: 'g', category: 'Dairy' },
+				{ id: 'p-flour', name: 'flour', quantity: 100, unit: 'g', category: 'Pantry' }
+			]
+		);
+		assert.deepEqual(
+			remainingToBuy.map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit })),
+			[{ name: 'lemon wedges', quantity: 1, unit: 'each' }]
+		);
+	}
 
 	const longDescResult = (await runAIRequest(
 		{
@@ -1412,32 +1405,24 @@ test('JSON-LD normalization parses ISO-8601 day and sub-minute durations, sums p
 	}
 });
 
-test('capture and import ignore source nutrition outside finite persistence bounds', async () => {
+test('capture ignores source nutrition outside finite persistence bounds', async () => {
 	const html = structuredRecipeHtml({
 		calories: `${'9'.repeat(400)} kcal`,
 		sodiumContent: '1,000,001 mg'
 	});
-	for (const action of ['capture', 'import'] as const) {
-		const modelRecipe = action === 'capture' ? capturedRecipe : generatedRecipe;
-		const input = {
-			action,
+	const result = (await runAIRequest(
+		{
+			action: 'capture',
 			provider: 'openai',
 			model: 'gpt-4.1-mini',
 			apiKey: 'capture-key',
-			url:
-				action === 'capture'
-					? 'https://recipes.example.test/rice'
-					: 'https://www.allrecipes.com/recipe/rice'
-		};
-		const result = (await runAIRequest(
-			input,
-			async () =>
-				jsonResponse({ choices: [{ message: { content: JSON.stringify(modelRecipe) } }] }),
-			async () => new Response(html, { headers: { 'content-type': 'text/html' } })
-		)) as any;
-		const recipe = action === 'capture' ? result.recipe : result.recipes[0];
-		assert.deepEqual(recipe.nutrition, nutrition, `${action} should retain the model estimate`);
-	}
+			url: 'https://recipes.example.test/rice'
+		},
+		async () =>
+			jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] }),
+		async () => new Response(html, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+	assert.deepEqual(result.recipe.nutrition, nutrition, 'capture should retain the model estimate');
 });
 
 test('capture rejects model nutrition and ingredient values above persistence bounds', async () => {
@@ -1509,6 +1494,22 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 	};
 	await assert.rejects(
 		runAIRequest({ action: 'capture' }, noFetch),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'import',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://www.allrecipes.com/recipe/example'
+			},
+			noFetch,
+			async () => {
+				throw new Error('page should not be fetched');
+			}
+		),
 		(error: unknown) => error instanceof AIRequestError && error.status === 400
 	);
 	await assert.rejects(
@@ -1692,216 +1693,6 @@ test('search returns only real Brave results with HTTPS URLs', async () => {
 	}
 });
 
-test('import normalizes a real allowlisted JSON-LD recipe and preserves server-verified attribution', async () => {
-	const sourceImage = 'https://images.allrecipes.com/original-recipe.jpg';
-	const html = `
-		<link rel="canonical" href="https://www.allrecipes.com/recipe/original/">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': 'Recipe',
-			name: 'Source Chickpea Stew',
-			description: 'A source recipe.',
-			image: sourceImage,
-			recipeYield: '4 servings',
-			totalTime: 'PT45M',
-			recipeIngredient: ['1 can chickpeas', '2 cups tomatoes'],
-			recipeInstructions: [
-				{ '@type': 'HowToStep', text: 'Warm the oil.' },
-				{ '@type': 'HowToStep', text: 'Simmer the chickpeas and tomatoes.' }
-			],
-			nutrition: {
-				'@type': 'NutritionInformation',
-				calories: '390 kcal',
-				proteinContent: '18 g',
-				sodiumContent: '0.6 g'
-			}
-		})}</script>
-	`;
-	let observedPrompt = '';
-	let observedPageUrl = '';
-	const fetcher: typeof fetch = async (_input, init) => {
-		const request = JSON.parse(String(init?.body));
-		observedPrompt = request.messages[1].content;
-		return jsonResponse({
-			choices: [
-				{
-					message: {
-						content: JSON.stringify({
-							...generatedRecipe,
-							image: 'https://model-invented.example/image.jpg'
-						})
-					}
-				}
-			]
-		});
-	};
-	const pageFetcher = async (url: string) => {
-		observedPageUrl = url;
-		return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-	};
-
-	const result = (await runAIRequest(
-		{
-			action: 'import',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'temporary-import-key',
-			url: 'https://www.allrecipes.com/recipe/selected/'
-		},
-		fetcher,
-		pageFetcher
-	)) as any;
-
-	assert.equal(observedPageUrl, 'https://www.allrecipes.com/recipe/selected/');
-	assert.match(
-		observedPrompt,
-		/Canonical source URL for attribution: "https:\/\/www\.allrecipes\.com\/recipe\/original\/"/
-	);
-	assert.match(observedPrompt, /1 can chickpeas/);
-	assert.match(observedPrompt, /Simmer the chickpeas and tomatoes/);
-	assert.equal(result.recipes.length, 1);
-	assert.equal(result.recipes[0].source, 'https://www.allrecipes.com/recipe/original/');
-	assert.equal(result.recipes[0].image, sourceImage);
-	assert.equal(result.recipes[0].provenance, 'web-import');
-	assert.equal(result.recipes[0].nutrition.calories, 390);
-	assert.equal(result.recipes[0].nutrition.protein, 18);
-	assert.equal(result.recipes[0].nutrition.sodium, 600);
-	assert.match(result.recipes[0].id, /^[0-9a-f-]{36}$/i);
-	assert.equal(JSON.stringify(result).includes('temporary-import-key'), false);
-	assert.match(observedPrompt, /never use qualifier phrases as units/i);
-
-	const qualifiedImport = (await runAIRequest(
-		{
-			action: 'import',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'temporary-import-key',
-			url: 'https://www.allrecipes.com/recipe/selected/'
-		},
-		async () =>
-			jsonResponse({
-				choices: [
-					{
-						message: {
-							content: JSON.stringify({
-								...generatedRecipe,
-								ingredients: [
-									{ name: 'chickpeas', quantity: 1, unit: 'can' },
-									{ name: 'kosher salt, to taste', quantity: 0, unit: 'to taste' },
-									{ name: 'melted butter', quantity: 1, unit: 'for brushing' },
-									{ name: 'all-purpose flour', quantity: 0, unit: 'g' },
-									{ name: 'lime wedges to serve', quantity: 1, unit: 'to serve' }
-								]
-							})
-						}
-					}
-				]
-			}),
-		pageFetcher
-	)) as any;
-
-	assert.deepEqual(qualifiedImport.recipes[0].ingredients, [
-		{ name: 'chickpeas', quantity: 1, unit: 'can' },
-		{ name: 'kosher salt', quantity: 0.25, unit: 'tsp' },
-		{ name: 'melted butter', quantity: 10, unit: 'g' },
-		{ name: 'all-purpose flour', quantity: 10, unit: 'g' },
-		{ name: 'lime wedges', quantity: 1, unit: 'each' }
-	]);
-	const draftSaved = validateRecipeDraft(qualifiedImport.recipes[0]);
-	assert.equal(draftSaved.ok, true);
-	if (draftSaved.ok) {
-		const remainingToBuy = buildShoppingList(
-			[draftSaved.recipe],
-			[
-				{ id: 'p-chickpeas', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Canned' },
-				{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' },
-				{ id: 'p-butter', name: 'butter', quantity: 50, unit: 'g', category: 'Dairy' },
-				{ id: 'p-flour', name: 'flour', quantity: 100, unit: 'g', category: 'Pantry' }
-			]
-		);
-		assert.deepEqual(
-			remainingToBuy.map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit })),
-			[{ name: 'lime wedges', quantity: 1, unit: 'each' }]
-		);
-	}
-});
-
-test('import routes Anthropic requests with text-only content, import schema, and reasoning budget', async () => {
-	const sourceImage = 'https://images.allrecipes.com/anthropic-recipe.jpg';
-	const html = `
-		<link rel="canonical" href="https://www.allrecipes.com/recipe/anthropic-original/">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': 'Recipe',
-			name: 'Source Lentil Stew',
-			description: 'A hearty lentil stew.',
-			image: sourceImage,
-			recipeYield: '4 servings',
-			totalTime: 'PT35M',
-			recipeIngredient: ['1 cup lentils'],
-			recipeInstructions: ['Simmer the lentils.']
-		})}</script>
-	`;
-	const catalog = {
-		anthropic: {
-			name: 'Anthropic',
-			models: {
-				'claude-sonnet-4-6': {
-					reasoning: true,
-					reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
-					modalities: { input: ['text', 'image'], output: ['text'] }
-				}
-			}
-		}
-	};
-	let observedUrl = '';
-	let observedHeaders: Headers | undefined;
-	let observedBody: any;
-	const fetcher: typeof fetch = async (input, init) => {
-		if (String(input) === 'https://models.dev/api.json') return jsonResponse(catalog);
-		observedUrl = String(input);
-		observedHeaders = new Headers(init?.headers);
-		observedBody = JSON.parse(String(init?.body));
-		return jsonResponse({
-			content: [
-				{
-					type: 'text',
-					text: JSON.stringify({
-						...generatedRecipe,
-						image: 'https://model-invented.example/ignored.jpg'
-					})
-				}
-			]
-		});
-	};
-
-	const result = (await runAIRequest(
-		{
-			action: 'import',
-			provider: 'anthropic',
-			model: 'claude-sonnet-4-6',
-			apiKey: 'anthropic-import-key',
-			url: 'https://www.allrecipes.com/recipe/selected/',
-			reasoning: { effort: 'high' }
-		},
-		fetcher,
-		async () => new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
-	)) as any;
-
-	assert.equal(observedUrl, 'https://api.anthropic.com/v1/messages');
-	assert.equal(observedHeaders?.get('x-api-key'), 'anthropic-import-key');
-	assert.equal(typeof observedBody.messages[0].content, 'string');
-	assert.match(observedBody.messages[0].content, /1 cup lentils/);
-	assert.equal(observedBody.max_tokens, 4096 + 4096);
-	assert.deepEqual(observedBody.thinking, { type: 'adaptive' });
-	assert.equal(observedBody.output_config.effort, 'high');
-	assert.equal(observedBody.output_config.format.type, 'json_schema');
-	assert.equal(observedBody.output_config.format.schema.properties.assumptions, undefined);
-	assert.equal(result.recipes[0].source, 'https://www.allrecipes.com/recipe/anthropic-original/');
-	assert.equal(result.recipes[0].image, sourceImage);
-	assert.equal(result.recipes[0].provenance, 'web-import');
-});
-
 test('token budgets apply action tiers, reasoning reserves, provider keys, and keep Google distinct', async () => {
 	const catalog = {
 		openai: {
@@ -1968,11 +1759,8 @@ test('token budgets apply action tiers, reasoning reserves, provider keys, and k
 		shopping: [],
 		today: '2026-11-21'
 	});
-	const pageFetcher = async () =>
-		new Response(structuredRecipeHtml(undefined), { headers: { 'content-type': 'text/html' } });
-
 	const actionInputs: Array<{
-		action: 'chat' | 'generate' | 'import' | 'capture' | 'vision' | 'nutrition';
+		action: 'chat' | 'generate' | 'capture' | 'vision' | 'nutrition';
 		expectedBase: number;
 		extra: Record<string, unknown>;
 		responsePayload: unknown;
@@ -1988,12 +1776,6 @@ test('token budgets apply action tiers, reasoning reserves, provider keys, and k
 			expectedBase: 4096,
 			extra: { preferences },
 			responsePayload: { recipes: [generatedRecipe] }
-		},
-		{
-			action: 'import',
-			expectedBase: 4096,
-			extra: { url: 'https://www.allrecipes.com/recipe/rice' },
-			responsePayload: generatedRecipe
 		},
 		{
 			action: 'capture',
@@ -2033,8 +1815,7 @@ test('token budgets apply action tiers, reasoning reserves, provider keys, and k
 					return provider === 'anthropic'
 						? jsonResponse({ content: [{ type: 'text', text: serialized }] })
 						: jsonResponse({ choices: [{ message: { content: serialized } }] });
-				},
-				pageFetcher
+				}
 			);
 
 			if (provider === 'openai') {
@@ -2146,97 +1927,6 @@ test('token budgets apply action tiers, reasoning reserves, provider keys, and k
 			}
 		);
 		assert.equal(observedBody.generationConfig.maxOutputTokens, expectedMaxOutputTokens);
-	}
-});
-
-test('import rejects unapproved URLs before fetching a page or calling an AI provider', async () => {
-	let pageFetches = 0;
-	let providerCalls = 0;
-	await assert.rejects(
-		runAIRequest(
-			{
-				action: 'import',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'temporary-import-key',
-				url: 'https://allrecipes.com.example.invalid/recipe'
-			},
-			async () => {
-				providerCalls += 1;
-				throw new Error('provider should not be called');
-			},
-			async () => {
-				pageFetches += 1;
-				throw new Error('page should not be fetched');
-			}
-		),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
-	);
-	assert.equal(pageFetches, 0);
-	assert.equal(providerCalls, 0);
-});
-
-test('recipe page fetching blocks private DNS answers before opening a connection', async () => {
-	let requests = 0;
-	await assert.rejects(
-		fetchRecipePage('https://www.allrecipes.com/recipe/test', {
-			resolveAddresses: async () => ['127.0.0.1'],
-			requestPinned: async () => {
-				requests += 1;
-				return new Response('<html></html>', { headers: { 'content-type': 'text/html' } });
-			}
-		}),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
-	);
-	assert.equal(requests, 0);
-});
-
-test('recipe page redirects are manual and are rechecked against the allowlist', async () => {
-	let requests = 0;
-	await assert.rejects(
-		fetchRecipePage('https://www.allrecipes.com/recipe/test', {
-			resolveAddresses: async () => ['93.184.216.34'],
-			requestPinned: async () => {
-				requests += 1;
-				return new Response(null, {
-					status: 302,
-					headers: { location: 'https://127.0.0.1/private' }
-				});
-			}
-		}),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
-	);
-	assert.equal(requests, 1);
-});
-
-test('recipe page response body is capped at one megabyte', async () => {
-	await assert.rejects(
-		fetchRecipePage('https://www.allrecipes.com/recipe/test', {
-			resolveAddresses: async () => ['93.184.216.34'],
-			requestPinned: async () =>
-				new Response(new Uint8Array(1_000_001), {
-					headers: { 'content-type': 'text/html' }
-				})
-		}),
-		(error: unknown) => error instanceof AIRequestError && error.status === 413
-	);
-});
-
-test('recipe import URL validation allows HTTPS pages on approved domains only', () => {
-	assert.equal(
-		validateRecipeUrl('https://www.bbcgoodfood.com/recipes/example').hostname,
-		'www.bbcgoodfood.com'
-	);
-	for (const url of [
-		'http://www.bbcgoodfood.com/recipes/example',
-		'https://bbcgoodfood.com.evil.example/recipes/example',
-		'https://user:pass@allrecipes.com/recipe/example',
-		'https://allrecipes.com:8443/recipe/example'
-	]) {
-		assert.throws(
-			() => validateRecipeUrl(url),
-			(error: unknown) => error instanceof AIRequestError && error.status === 400
-		);
 	}
 });
 
