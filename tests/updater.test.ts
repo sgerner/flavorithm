@@ -22,18 +22,52 @@ const updaterScriptPath = resolve('deploy/skynet/update.sh');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
 
-interface CheckRunFixture {
-	name: string;
-	status: string;
-	conclusion: string | null;
-	app?: { slug?: string } | null;
+interface WorkflowRunFixture {
+	id?: number;
+	name?: string;
+	path?: string;
 	head_sha?: string;
-	details_url?: string | null;
-	html_url?: string | null;
-	workflow_path?: string;
-	workflow_status?: string;
-	workflow_conclusion?: string | null;
-	workflow_status_code?: number;
+	head_branch?: string | null;
+	event?: string;
+	status?: string;
+	conclusion?: string | null;
+	run_number?: unknown;
+	run_attempt?: unknown;
+	head_repository?: {
+		full_name?: string | null;
+		fork?: boolean;
+	} | null;
+}
+
+interface WorkflowRunsMockConfig {
+	pages?: WorkflowRunFixture[][];
+	statusCode?: number;
+	rawBody?: unknown;
+	totalCount?: number;
+}
+
+function makeWorkflowRun(
+	sha: string,
+	workflow: 'CI' | 'Security',
+	overrides: Partial<WorkflowRunFixture> = {}
+): WorkflowRunFixture {
+	return {
+		id: workflow === 'CI' ? 1001 : 2001,
+		name: workflow,
+		path: workflow === 'CI' ? '.github/workflows/ci.yml' : '.github/workflows/security.yml',
+		head_sha: sha.toLowerCase(),
+		head_branch: 'main',
+		event: 'push',
+		status: 'completed',
+		conclusion: 'success',
+		run_number: 1,
+		run_attempt: 1,
+		head_repository: {
+			full_name: 'sgerner/flavorithm',
+			fork: false
+		},
+		...overrides
+	};
 }
 
 interface RecordedRequest {
@@ -59,7 +93,8 @@ interface Harness {
 	dockerStateFile: string;
 	dockerLogFile: string;
 	requests: RecordedRequest[];
-	setCheckRuns: (sha: string, runs: CheckRunFixture[], statusCode?: number) => void;
+	setWorkflowRuns: (sha: string, config: WorkflowRunFixture[] | WorkflowRunsMockConfig) => void;
+	passWorkflowGates: (sha: string, branch?: string) => void;
 	commitAndPush: (files: Record<string, string>, message: string) => string;
 	readDeployedState: () => DeployedState;
 	writeDeployedState: (sha: string, image: string) => void;
@@ -303,12 +338,7 @@ process.exit(1);
 	chmodSync(mockDockerSh, 0o755);
 
 	const requests: RecordedRequest[] = [];
-	let nextWorkflowRunId = 10000;
-	const checkResponses = new Map<string, { statusCode: number; runs: Record<string, unknown>[] }>();
-	const workflowRunResponses = new Map<
-		string,
-		{ statusCode: number; payload: Record<string, unknown> }
-	>();
+	const workflowRunsBySha = new Map<string, WorkflowRunsMockConfig>();
 
 	const server = createServer((req: IncomingMessage, res: ServerResponse) => {
 		const url = req.url ?? '';
@@ -319,38 +349,42 @@ process.exit(1);
 				typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
 		});
 
-		const checkMatch = url.match(
-			/^\/repos\/([^/]+)\/([^/]+)\/commits\/([0-9a-fA-F]{40})\/check-runs\?check_name=verify&filter=latest$/
-		);
-		if (checkMatch) {
-			const sha = checkMatch[3].toLowerCase();
-			const configured = checkResponses.get(sha);
+		const parsedUrl = new URL(url, 'http://127.0.0.1');
+		const runsMatch = parsedUrl.pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/actions\/runs$/);
+		if (runsMatch) {
+			const sha = (parsedUrl.searchParams.get('head_sha') ?? '').toLowerCase();
+			const configured = workflowRunsBySha.get(sha);
 			if (!configured) {
 				res.writeHead(200, { 'content-type': 'application/json' });
-				res.end(JSON.stringify({ total_count: 0, check_runs: [] }));
+				res.end(JSON.stringify({ total_count: 0, workflow_runs: [] }));
 				return;
 			}
-			res.writeHead(configured.statusCode, { 'content-type': 'application/json' });
+			const statusCode = configured.statusCode ?? 200;
+			if (statusCode !== 200) {
+				res.writeHead(statusCode, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ message: 'GitHub API error' }));
+				return;
+			}
+			if (configured.rawBody !== undefined) {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					typeof configured.rawBody === 'string'
+						? configured.rawBody
+						: JSON.stringify(configured.rawBody)
+				);
+				return;
+			}
+			const pages = configured.pages ?? [[]];
+			const pageNumber = Number(parsedUrl.searchParams.get('page') ?? '1');
+			const pageRuns = pageNumber >= 1 ? (pages[pageNumber - 1] ?? []) : [];
+			const totalCount = configured.totalCount ?? pages.reduce((sum, page) => sum + page.length, 0);
+			res.writeHead(200, { 'content-type': 'application/json' });
 			res.end(
 				JSON.stringify({
-					total_count: configured.runs.length,
-					check_runs: configured.runs
+					total_count: totalCount,
+					workflow_runs: pageRuns
 				})
 			);
-			return;
-		}
-
-		const runMatch = url.match(/^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/([0-9]+)$/);
-		if (runMatch) {
-			const runId = runMatch[3];
-			const configuredRun = workflowRunResponses.get(runId);
-			if (!configuredRun) {
-				res.writeHead(404, { 'content-type': 'application/json' });
-				res.end(JSON.stringify({ message: 'Not Found' }));
-				return;
-			}
-			res.writeHead(configuredRun.statusCode, { 'content-type': 'application/json' });
-			res.end(JSON.stringify(configuredRun.payload));
 			return;
 		}
 
@@ -366,41 +400,20 @@ process.exit(1);
 	assert.ok(address && typeof address === 'object');
 	const apiBaseUrl = `http://127.0.0.1:${address.port}`;
 
-	function setCheckRuns(sha: string, runs: CheckRunFixture[], statusCode = 200) {
+	function setWorkflowRuns(sha: string, config: WorkflowRunFixture[] | WorkflowRunsMockConfig) {
 		const normalizedSha = sha.toLowerCase();
-		const serializedRuns = runs.map((run, index) => {
-			nextWorkflowRunId += 1;
-			const runId = String(nextWorkflowRunId);
-			const defaultUrl =
-				run.app?.slug === 'github-actions'
-					? `https://github.com/sgerner/flavorithm/actions/runs/${runId}/job/${index + 1}`
-					: undefined;
-			const detailsUrl = run.details_url === undefined ? defaultUrl : run.details_url;
-			const htmlUrl = run.html_url === undefined ? detailsUrl : run.html_url;
+		if (Array.isArray(config)) {
+			workflowRunsBySha.set(normalizedSha, { pages: [config], statusCode: 200 });
+		} else {
+			workflowRunsBySha.set(normalizedSha, config);
+		}
+	}
 
-			workflowRunResponses.set(runId, {
-				statusCode: run.workflow_status_code ?? 200,
-				payload: {
-					id: Number(runId),
-					path: run.workflow_path ?? '.github/workflows/ci.yml',
-					head_sha: run.head_sha ?? normalizedSha,
-					status: run.workflow_status ?? run.status,
-					conclusion:
-						run.workflow_conclusion === undefined ? run.conclusion : run.workflow_conclusion
-				}
-			});
-
-			return {
-				name: run.name,
-				status: run.status,
-				conclusion: run.conclusion,
-				app: run.app,
-				head_sha: run.head_sha ?? normalizedSha,
-				details_url: detailsUrl,
-				html_url: htmlUrl
-			};
-		});
-		checkResponses.set(normalizedSha, { statusCode, runs: serializedRuns });
+	function passWorkflowGates(sha: string, branch = 'main') {
+		setWorkflowRuns(sha, [
+			makeWorkflowRun(sha, 'CI', { head_branch: branch }),
+			makeWorkflowRun(sha, 'Security', { head_branch: branch })
+		]);
 	}
 
 	function commitAndPush(files: Record<string, string>, message: string): string {
@@ -564,7 +577,8 @@ ln -sf "${realJq}" "${join(isolatedDir, 'jq')}"
 		dockerStateFile,
 		dockerLogFile,
 		requests,
-		setCheckRuns,
+		setWorkflowRuns,
+		passWorkflowGates,
 		commitAndPush,
 		readDeployedState,
 		writeDeployedState,
@@ -677,15 +691,7 @@ test('validates GitHub repo URLs and 40-char SHAs and supports optional FLAVORIT
 		assert.equal(h.requests.length, 0);
 
 		// Verify SSH repo URL parsing + optional FLAVORITHM_GITHUB_TOKEN header forwarding
-		h.setCheckRuns(nextSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' },
-				head_sha: nextSha
-			}
-		]);
+		h.passWorkflowGates(nextSha);
 		const sshDeploy = await h.runUpdater({
 			env: {
 				FLAVORITHM_UPDATE_REPO_URL: 'git@github.com:sgerner/flavorithm.git',
@@ -695,20 +701,53 @@ test('validates GitHub repo URLs and 40-char SHAs and supports optional FLAVORIT
 		assert.equal(sshDeploy.code, 0, sshDeploy.stderr);
 		assert.match(sshDeploy.stdout, /Flavorithm updated successfully/);
 		assert.doesNotMatch(sshDeploy.stdout + sshDeploy.stderr, /ghp_secretTestToken123/);
-		assert.equal(h.requests.length, 2);
+		assert.equal(h.requests.length, 1);
 		assert.equal(
 			h.requests[0].url,
-			`/repos/sgerner/flavorithm/commits/${nextSha}/check-runs?check_name=verify&filter=latest`
+			`/repos/sgerner/flavorithm/actions/runs?head_sha=${nextSha}&event=push&branch=main&per_page=100&page=1`
 		);
-		assert.match(h.requests[1].url, /^\/repos\/sgerner\/flavorithm\/actions\/runs\/[0-9]+$/);
 		assert.equal(h.requests[0].authorization, 'Bearer ghp_secretTestToken123');
-		assert.equal(h.requests[1].authorization, 'Bearer ghp_secretTestToken123');
+
+		// Verify URI encoding of FLAVORITHM_UPDATE_BRANCH and custom workflow paths under isolated POSIX + curl + jq tools
+		const customBranch = 'release/2026+hotfix';
+		writeFileSync(join(h.workRepoDir, 'version.txt'), 'v3-branch\n');
+		git(h.workRepoDir, ['add', 'version.txt']);
+		git(h.workRepoDir, ['commit', '-m', 'Custom branch release']);
+		const branchSha = git(h.workRepoDir, ['rev-parse', 'HEAD']);
+		git(h.workRepoDir, ['push', h.bareRepoDir, `HEAD:refs/heads/${customBranch}`]);
+		h.setWorkflowRuns(branchSha, [
+			makeWorkflowRun(branchSha, 'CI', {
+				head_branch: customBranch,
+				path: '.github/workflows/custom-ci.yml'
+			}),
+			makeWorkflowRun(branchSha, 'Security', {
+				head_branch: customBranch,
+				path: '.github/workflows/custom-security.yml'
+			})
+		]);
+		h.requests.length = 0;
+
+		const branchDeploy = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BRANCH: customBranch,
+				FLAVORITHM_CI_WORKFLOW_PATH: '.github/workflows/custom-ci.yml',
+				FLAVORITHM_SECURITY_WORKFLOW_PATH: '.github/workflows/custom-security.yml'
+			}
+		});
+		assert.equal(branchDeploy.code, 0, branchDeploy.stderr);
+		assert.match(branchDeploy.stdout, /Flavorithm updated successfully/);
+		assert.equal(h.requests.length, 1);
+		assert.equal(
+			h.requests[0].url,
+			`/repos/sgerner/flavorithm/actions/runs?head_sha=${branchSha}&event=push&branch=release%2F2026%2Bhotfix&per_page=100&page=1`
+		);
 	} finally {
 		await h.cleanup();
 	}
 });
 
-test('gates deployment on .github/workflows/ci.yml verify check-run success and deploys once verified', async () => {
+test('enforces CI and Security push workflow gates, provenance, reruns, @ref paths, and pagination', async () => {
 	const h = await createHarness();
 	try {
 		const initialState = h.readDeployedState();
@@ -723,103 +762,313 @@ test('gates deployment on .github/workflows/ci.yml verify check-run success and 
 
 		const candidateSha = h.commitAndPush({ 'version.txt': 'v2-gated\n' }, 'Gated release');
 
-		const blockedFixtures: CheckRunFixture[][] = [
-			[], // Not queued yet
-			[
-				{
-					name: 'verify',
-					status: 'in_progress',
-					conclusion: null,
-					app: { slug: 'github-actions' }
-				}
-			],
-			[
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'failure',
-					app: { slug: 'github-actions' }
-				}
-			],
-			[
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'success',
-					app: { slug: 'third-party-check' }
-				}
-			],
-			[
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'success',
-					app: { slug: 'github-actions' }
-				},
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'cancelled',
-					app: { slug: 'github-actions' }
-				}
-			],
-			[
-				// Passing github-actions verify job from a different workflow file
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'success',
-					app: { slug: 'github-actions' },
-					workflow_path: '.github/workflows/other.yml'
-				}
-			],
-			[
-				// Missing workflow run link on check-run (fail-closed)
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'success',
-					app: { slug: 'github-actions' },
-					details_url: null,
-					html_url: null
-				}
-			],
-			[
-				// Workflow run endpoint fails (fail-closed)
-				{
-					name: 'verify',
-					status: 'completed',
-					conclusion: 'success',
-					app: { slug: 'github-actions' },
-					workflow_status_code: 500
-				}
-			]
+		const blockedConfigs: WorkflowRunsMockConfig[] = [
+			// Neither workflow queued yet
+			{ pages: [[]] },
+			// CI passed, Security missing
+			{ pages: [[makeWorkflowRun(candidateSha, 'CI')]] },
+			// Security passed, CI missing
+			{ pages: [[makeWorkflowRun(candidateSha, 'Security')]] },
+			// CI passed, Security still in_progress or queued
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', { status: 'in_progress', conclusion: null })
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', { status: 'queued', conclusion: null })
+					]
+				]
+			},
+			// CI passed, Security failed or cancelled
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', { conclusion: 'failure' })
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', { conclusion: 'cancelled' })
+					]
+				]
+			},
+			// CI failed while Security passed
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { conclusion: 'failure' }),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			// Passing run from an unrelated workflow file
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { path: '.github/workflows/other.yml' }),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			// Non-push events must never satisfy push gates
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { event: 'pull_request' }),
+						makeWorkflowRun(candidateSha, 'Security', { event: 'pull_request' })
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { event: 'schedule' }),
+						makeWorkflowRun(candidateSha, 'Security', { event: 'workflow_dispatch' })
+					]
+				]
+			},
+			// Fork, external repository, or missing head_repository must be rejected
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', {
+							head_repository: { full_name: 'sgerner/flavorithm', fork: true }
+						}),
+						makeWorkflowRun(candidateSha, 'Security', {
+							head_repository: { full_name: 'sgerner/flavorithm', fork: false }
+						})
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', {
+							head_repository: { full_name: 'attacker/flavorithm', fork: false }
+						}),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { head_repository: null }),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			// Mismatched head_branch or head_sha
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { head_branch: 'feature/other' }),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', {
+							head_sha: 'ffffffffffffffffffffffffffffffffffffffff'
+						}),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			// Newer failed rerun (by run_number, run_attempt, or id) supersedes earlier passing run
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { run_number: 10, conclusion: 'success' }),
+						makeWorkflowRun(candidateSha, 'Security', { run_number: 7, conclusion: 'success' })
+					],
+					[makeWorkflowRun(candidateSha, 'Security', { run_number: 8, conclusion: 'failure' })]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', {
+							run_number: 7,
+							run_attempt: 1,
+							conclusion: 'success'
+						}),
+						makeWorkflowRun(candidateSha, 'Security', {
+							run_number: 7,
+							run_attempt: 2,
+							conclusion: 'failure'
+						})
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', {
+							run_number: 7,
+							run_attempt: 2,
+							id: 200,
+							conclusion: 'success'
+						}),
+						makeWorkflowRun(candidateSha, 'Security', {
+							run_number: 7,
+							run_attempt: 2,
+							id: 201,
+							conclusion: 'failure'
+						})
+					]
+				]
+			},
+			// Fail-closed on HTTP errors, missing workflow_runs, or non-numeric run_number
+			{ statusCode: 502 },
+			{ rawBody: { total_count: 2 } },
+			{ rawBody: 'not-valid-json' },
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI', { run_number: '12' }),
+						makeWorkflowRun(candidateSha, 'Security')
+					]
+				]
+			},
+			{
+				pages: [
+					[
+						makeWorkflowRun(candidateSha, 'CI'),
+						makeWorkflowRun(candidateSha, 'Security', { run_number: null })
+					]
+				]
+			}
 		];
 
-		for (const runs of blockedFixtures) {
-			h.setCheckRuns(candidateSha, runs);
+		for (const config of blockedConfigs) {
+			h.setWorkflowRuns(candidateSha, config);
 			const skipped = await h.runUpdater();
 			assert.equal(skipped.code, 0, skipped.stderr);
-			assert.match(skipped.stdout, /verify check-run has not completed with success/);
+			assert.match(skipped.stdout, /CI and Security push gates have not completed with success/);
 			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialState.sha);
 			assert.deepEqual(h.readDeployedState(), initialState);
 			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
 		}
 
-		// Once GitHub Actions .github/workflows/ci.yml verify finishes with success, the next poll deploys it
-		h.setCheckRuns(candidateSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' },
-				head_sha: candidateSha,
-				workflow_path: '.github/workflows/ci.yml'
-			}
+		// Fail-closed when pagination exceeds 50 pages without writing failed-sha
+		const fiftyOnePages: WorkflowRunFixture[][] = Array.from({ length: 51 }, (_, idx) => [
+			idx === 0
+				? makeWorkflowRun(candidateSha, 'CI', { run_number: 1 })
+				: makeWorkflowRun(candidateSha, 'Security', { run_number: idx + 1 })
 		]);
-		const deployed = await h.runUpdater();
+		h.setWorkflowRuns(candidateSha, { pages: fiftyOnePages });
+		h.requests.length = 0;
+		const overPaginated = await h.runUpdater();
+		assert.equal(overPaginated.code, 0, overPaginated.stderr);
+		assert.match(
+			overPaginated.stdout,
+			/CI and Security push gates have not completed with success/
+		);
+		assert.equal(h.requests.length, 50, 'Must stop and fail closed after 50 pages');
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialState.sha);
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+
+		// Once paginated latest CI and Security push runs succeed (ignoring cancelled PR/fork runs, normalizing @ref and leading slashes, and matching case-insensitively), deploy succeeds
+		h.setWorkflowRuns(candidateSha, {
+			pages: [
+				[
+					// Cancelled PR runs with higher run_number must be ignored
+					makeWorkflowRun(candidateSha, 'CI', {
+						event: 'pull_request',
+						run_number: 99,
+						conclusion: 'cancelled'
+					}),
+					makeWorkflowRun(candidateSha, 'Security', {
+						event: 'pull_request',
+						run_number: 99,
+						conclusion: 'cancelled'
+					}),
+					// Fork run with higher run_number must be ignored
+					makeWorkflowRun(candidateSha, 'Security', {
+						run_number: 98,
+						conclusion: 'failure',
+						head_repository: { full_name: 'sgerner/flavorithm', fork: true }
+					}),
+					// Earlier failed push runs on page 1
+					makeWorkflowRun(candidateSha, 'CI', {
+						path: '/.github/workflows/ci.yml@refs/heads/main',
+						head_sha: candidateSha.toUpperCase(),
+						head_repository: { full_name: 'Sgerner/Flavorithm', fork: false },
+						run_number: 10,
+						run_attempt: 1,
+						conclusion: 'failure'
+					}),
+					makeWorkflowRun(candidateSha, 'Security', {
+						path: '///.github/workflows/security.yml@main',
+						head_sha: candidateSha.toUpperCase(),
+						head_repository: { full_name: 'Sgerner/Flavorithm', fork: false },
+						run_number: 7,
+						run_attempt: 1,
+						id: 300,
+						conclusion: 'failure'
+					})
+				],
+				[
+					// Newer passing reruns on page 2 (higher run_number for CI; higher run_attempt/id for Security)
+					makeWorkflowRun(candidateSha, 'CI', {
+						path: `/.github/workflows/ci.yml@${candidateSha.toUpperCase()}`,
+						head_sha: candidateSha.toUpperCase(),
+						head_repository: { full_name: 'Sgerner/Flavorithm', fork: false },
+						run_number: 11,
+						run_attempt: 1,
+						conclusion: 'success'
+					}),
+					makeWorkflowRun(candidateSha, 'Security', {
+						path: '.github/workflows/security.yml@refs/heads/main',
+						head_sha: candidateSha.toUpperCase(),
+						head_repository: { full_name: 'Sgerner/Flavorithm', fork: false },
+						run_number: 7,
+						run_attempt: 2,
+						id: 301,
+						conclusion: 'failure'
+					}),
+					makeWorkflowRun(candidateSha, 'Security', {
+						path: '.github/workflows/security.yml@refs/heads/main',
+						head_sha: candidateSha.toUpperCase(),
+						head_repository: { full_name: 'Sgerner/Flavorithm', fork: false },
+						run_number: 7,
+						run_attempt: 2,
+						id: 302,
+						conclusion: 'success'
+					})
+				]
+			]
+		});
+		h.requests.length = 0;
+
+		const deployed = await h.runUpdater({ useIsolatedTools: true });
 		assert.equal(deployed.code, 0, deployed.stderr);
 		assert.match(deployed.stdout, /Flavorithm updated successfully/);
+		assert.equal(h.requests.length, 2, 'Expected two paginated /actions/runs requests');
+		assert.equal(
+			h.requests[0].url,
+			`/repos/sgerner/flavorithm/actions/runs?head_sha=${candidateSha}&event=push&branch=main&per_page=100&page=1`
+		);
+		assert.equal(
+			h.requests[1].url,
+			`/repos/sgerner/flavorithm/actions/runs?head_sha=${candidateSha}&event=push&branch=main&per_page=100&page=2`
+		);
 		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
 		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
 		assert.equal(h.readDockerState().tags['flavorithm:rollback'], nextImage);
@@ -840,14 +1089,7 @@ test('resets /app to deployed_sha before rollback when compose.override.yml is i
 			},
 			'Break compose override'
 		);
-		h.setCheckRuns(brokenComposeSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(brokenComposeSha);
 		h.clearDockerLog();
 
 		const res = await h.runUpdater();
@@ -901,14 +1143,7 @@ test('rolls back container image and checkout when new container fails health ch
 		});
 
 		const brokenAppSha = h.commitAndPush({ 'version.txt': 'unhealthy-build\n' }, 'Unhealthy app');
-		h.setCheckRuns(brokenAppSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(brokenAppSha);
 
 		const res = await h.runUpdater();
 		assert.equal(res.code, 0, res.stderr);
@@ -946,14 +1181,7 @@ test('preserves deployed-state image when Poll 1 rollback fails and retries reco
 		});
 
 		const brokenSha = h.commitAndPush({ 'version.txt': 'rollback-retry\n' }, 'Broken release');
-		h.setCheckRuns(brokenSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(brokenSha);
 
 		// Poll 1: deployment fails AND rollback health check fails
 		const poll1 = await h.runUpdater();
@@ -1016,14 +1244,7 @@ test('writes deployed SHA and image atomically, treats rollback docker tag as no
 			},
 			failRollbackTag: true
 		});
-		h.setCheckRuns(sha2, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(sha2);
 
 		const deployNonFatalTag = await h.runUpdater();
 		assert.equal(deployNonFatalTag.code, 0, deployNonFatalTag.stderr);
@@ -1055,14 +1276,7 @@ test('writes deployed SHA and image atomically, treats rollback docker tag as no
 			}
 		});
 		writeFileSync(join(h.stateDir, 'rollback-pending'), 'recover\n');
-		h.setCheckRuns(sha3, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(sha3);
 
 		const recoverBeforeWrite = await h.runUpdater();
 		assert.equal(recoverBeforeWrite.code, 0, recoverBeforeWrite.stderr);
@@ -1149,14 +1363,7 @@ test('treats missing or invalid deployed SHA as no rollback target, clears pendi
 				[image2]: 'healthy'
 			}
 		});
-		h.setCheckRuns(sha2, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(sha2);
 
 		const emptyStateDeploy = await h.runUpdater();
 		assert.equal(emptyStateDeploy.code, 0, emptyStateDeploy.stderr);
@@ -1181,14 +1388,7 @@ test('treats missing or invalid deployed SHA as no rollback target, clears pendi
 				[image3]: 'healthy'
 			}
 		});
-		h.setCheckRuns(sha3, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(sha3);
 
 		const invalidStateDeploy = await h.runUpdater();
 		assert.equal(invalidStateDeploy.code, 0, invalidStateDeploy.stderr);
@@ -1211,14 +1411,7 @@ test('treats missing or invalid deployed SHA as no rollback target, clears pendi
 				[brokenImage]: 'unhealthy'
 			}
 		});
-		h.setCheckRuns(brokenSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(brokenSha);
 
 		const failedInitialPoll = await h.runUpdater();
 		assert.equal(failedInitialPoll.code, 0, failedInitialPoll.stderr);
@@ -1242,14 +1435,7 @@ test('treats missing or invalid deployed SHA as no rollback target, clears pendi
 				[fixedImage]: 'healthy'
 			}
 		});
-		h.setCheckRuns(fixedSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(fixedSha);
 
 		const recoveredPoll = await h.runUpdater();
 		assert.equal(recoveredPoll.code, 0, recoveredPoll.stderr);
@@ -1273,14 +1459,7 @@ test('isolates active mktemp -d runtime script from corrupted update.sh during r
 			},
 			'Corrupt update.sh with broken compose'
 		);
-		h.setCheckRuns(corruptUpdaterSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(corruptUpdaterSha);
 
 		const rollbackRes = await h.runUpdater({ omitRuntimeScriptEnv: true });
 		assert.equal(rollbackRes.code, 0, rollbackRes.stderr);
@@ -1313,14 +1492,7 @@ test('isolates active mktemp -d runtime script from corrupted update.sh during r
 				[nextImage]: 'healthy'
 			}
 		});
-		h.setCheckRuns(selfUpdateSha, [
-			{
-				name: 'verify',
-				status: 'completed',
-				conclusion: 'success',
-				app: { slug: 'github-actions' }
-			}
-		]);
+		h.passWorkflowGates(selfUpdateSha);
 
 		const selfUpdateRes = await h.runUpdater({ omitRuntimeScriptEnv: true });
 		assert.equal(selfUpdateRes.code, 0, selfUpdateRes.stderr);
