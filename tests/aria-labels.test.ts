@@ -387,47 +387,13 @@ function loadServerComponent(
 	return exports.default;
 }
 
-const ToggleButtonServer = loadServerComponent(
-	compileServerComponent(
-		readRepoFile('src/lib/components/ToggleButton.svelte'),
-		'src/lib/components/ToggleButton.svelte'
-	),
-	{
-		svelte,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/server': svelteServer
-	}
-);
-
-const FormFieldServer = loadServerComponent(
-	compileServerComponent(
-		readRepoFile('src/lib/components/FormField.svelte'),
-		'src/lib/components/FormField.svelte'
-	),
-	{
-		svelte,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/server': svelteServer
-	}
-);
-
-const baseModMap: Record<string, unknown> = {
+const primitiveModMap: Record<string, unknown> = {
 	svelte,
 	'svelte/animate': svelteAnimate,
 	'svelte/internal/client': svelteClient,
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
-	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
-	'#lib/components/RecipeImport.svelte': {
-		__esModule: true,
-		default: noopComponent,
-		emptyImportSession
-	},
 	'#lib/focus.ts': { focusTrap: () => ({}) },
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
@@ -436,6 +402,54 @@ const baseModMap: Record<string, unknown> = {
 		fadeMotion: () => ({}),
 		motionDuration: () => 0,
 		prefersReducedMotion: () => true
+	}
+};
+
+const ToggleButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/ToggleButton.svelte'),
+		'src/lib/components/ToggleButton.svelte'
+	),
+	primitiveModMap
+);
+
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/FormField.svelte'),
+		'src/lib/components/FormField.svelte'
+	),
+	primitiveModMap
+);
+
+const ModalDialogServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/ModalDialog.svelte'),
+		'src/lib/components/ModalDialog.svelte'
+	),
+	primitiveModMap
+);
+
+const MobileDrawerServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/MobileDrawer.svelte'),
+		'src/lib/components/MobileDrawer.svelte'
+	),
+	primitiveModMap
+);
+
+const baseModMap: Record<string, unknown> = {
+	...primitiveModMap,
+	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'./ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+	'./MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+	'#lib/components/RecipeImport.svelte': {
+		__esModule: true,
+		default: noopComponent,
+		emptyImportSession
 	}
 };
 
