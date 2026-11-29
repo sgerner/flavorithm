@@ -850,12 +850,12 @@ test('exportKitchenArchive attaches identity headers, does not retry 409 mismatc
 	const accountA = await backend.registerUser(
 		'Export Tab A',
 		'export-tab-a@example.test',
-		'export-tab-a-password'
+		'very secure export tab a'
 	);
 	const accountB = await backend.registerUser(
 		'Export Tab B',
 		'export-tab-b@example.test',
-		'export-tab-b-password'
+		'very secure export tab b'
 	);
 
 	const stateB = backend.getState(accountB.user)!;

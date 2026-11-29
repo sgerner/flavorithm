@@ -117,17 +117,17 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 	const ownerReg = await backend.registerUser(
 		'Shared Owner',
 		'shared-owner@example.test',
-		'owner-password-long'
+		'shared owner passphrase long'
 	);
 	const memberReg = await backend.registerUser(
 		'Shared Member',
 		'shared-member@example.test',
-		'member-password-long'
+		'shared member passphrase long'
 	);
 	const otherReg = await backend.registerUser(
 		'Second Account',
 		'second-account@example.test',
-		'second-password-long'
+		'second account passphrase long'
 	);
 
 	// Set sensitive allergies on Second Account to verify zero wire leakage on stale export.
@@ -239,10 +239,10 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 	// requestEmailVerification) reject stale tabs without revoking the active session or consuming rate-limit buckets.
 	for (const body of [
 		{ action: 'logout' },
-		{ action: 'deleteAccount', password: 'second-password-long' },
+		{ action: 'deleteAccount', password: 'second account passphrase long' },
 		{
 			action: 'changePassword',
-			currentPassword: 'second-password-long',
+			currentPassword: 'second account passphrase long',
 			newPassword: 'replacement passphrase long'
 		},
 		{ action: 'updateAccountProfile', name: 'Renamed By Stale Tab' },
@@ -304,7 +304,7 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 		body: JSON.stringify({
 			action: 'login',
 			email: 'second-account@example.test',
-			password: 'second-password-long'
+			password: 'second account passphrase long'
 		}),
 		handler: (event) => authRoute.POST(event as never)
 	});
@@ -316,12 +316,12 @@ test('AI, models, recipe-import, connections, voice, state, and cover endpoints 
 	const userAReg = await backend.registerUser(
 		'Catalog Cook A',
 		'catalog-a@example.test',
-		'catalog-password-a'
+		'catalog cook alpha passphrase'
 	);
 	const userBReg = await backend.registerUser(
 		'Catalog Cook B',
 		'catalog-b@example.test',
-		'catalog-password-b'
+		'catalog cook bravo passphrase'
 	);
 
 	// GET /api/models: 409 no-store on mismatch vs 200 private, max-age=3600 when matched or omitted.
