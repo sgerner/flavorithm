@@ -204,7 +204,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	assert.deepEqual(
 		shopping.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
 		[
-			{ name: 'canned tomatoes', quantity: 0.25, unit: 'kg' },
+			{ name: 'canned tomatoes', quantity: 250, unit: 'g' },
 			{ name: 'chickpeas', quantity: 1, unit: 'can' },
 			{ name: 'garlic', quantity: 3, unit: 'clove' },
 			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
@@ -562,9 +562,9 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 			event: guestEvent as never,
 			resolve: async (ev) =>
 				recipeImportRoute.POST(ev as never, {
-					pageFetcher: async (url, policy, signal) => {
+					pageFetcher: async (url, signal) => {
 						unauthFetches += 1;
-						return mockPageFetcher(url, policy, signal);
+						return mockPageFetcher(url, signal);
 					}
 				})
 		});
@@ -803,7 +803,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 		};
 
 		let literalPinnedCalls = 0;
-		const literalFetcher: SecureRecipePageFetcher = (url, _policy, signal) =>
+		const literalFetcher: SecureRecipePageFetcher = (url, signal) =>
 			fetchCaptureRecipePage(url, {
 				signal,
 				resolveAddresses: async () => ['93.184.216.34'],
@@ -865,7 +865,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 					}
 				}) as never,
 				{
-					pageFetcher: (url, _policy, signal) =>
+					pageFetcher: (url, signal) =>
 						fetchCaptureRecipePage(url, {
 							signal,
 							resolveAddresses: async () => [privateDnsAnswer],
@@ -895,7 +895,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async () => {
@@ -924,7 +924,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async (hostname) =>
@@ -957,7 +957,7 @@ test('hooks.server and POST /api/recipe-import require sessions across all auth 
 				}
 			}) as never,
 			{
-				pageFetcher: (url, _policy, signal) =>
+				pageFetcher: (url, signal) =>
 					fetchCaptureRecipePage(url, {
 						signal,
 						resolveAddresses: async () => ['93.184.216.34'],
