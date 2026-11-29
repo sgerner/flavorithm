@@ -306,6 +306,44 @@ export function revertShoppingItem(
 	return normalizeShoppingItem(item);
 }
 
+export type ShoppingFilter = 'all' | 'unpurchased';
+
+/** Count remaining unpurchased rows in a shopping list. */
+export function countRemainingShoppingItems(
+	shopping: readonly Pick<ShoppingItem, 'checked'>[]
+): number {
+	let remaining = 0;
+	for (const item of shopping) {
+		if (!item.checked) remaining += 1;
+	}
+	return remaining;
+}
+
+/** Filter shopping rows according to the active shopping filter. */
+export function filterShoppingItems(
+	shopping: ShoppingItem[],
+	filter: ShoppingFilter
+): ShoppingItem[] {
+	return filter === 'unpurchased' ? shopping.filter((item) => !item.checked) : shopping;
+}
+
+/** Reset the shopping filter to 'all' whenever the shopping list is empty. */
+export function resolveShoppingFilter(
+	shopping: readonly Pick<ShoppingItem, 'checked'>[],
+	filter: ShoppingFilter
+): ShoppingFilter {
+	return shopping.length === 0 ? 'all' : filter;
+}
+
+/** Format visible shopping rows for plain-text sharing, clipboard copy, or file download. */
+export function formatShoppingExportText(
+	items: readonly Pick<ShoppingItem, 'checked' | 'quantity' | 'unit' | 'name'>[]
+): string {
+	return items
+		.map((item) => `${item.checked ? '✓' : '☐'} ${item.quantity} ${item.unit} ${item.name}`)
+		.join('\n');
+}
+
 const MAX_SHOPPING_ITEMS = 1_000;
 
 function parseCalendarKey(value: string): { year: number; month: number; day: number } | undefined {
