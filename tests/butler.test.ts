@@ -1352,8 +1352,14 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 	const recipe = structuredClone(kitchen.recipes[0]);
 	recipe.title = 'Lemony chickpea orzo with spinach';
 
+	const { Component: ModalDialogServer } = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte'
+	);
 	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
-		'src/lib/components/RecipeDetail.svelte'
+		'src/lib/components/RecipeDetail.svelte',
+		{
+			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer }
+		}
 	);
 	const detailHtml = render(RecipeDetailServer, {
 		props: {
