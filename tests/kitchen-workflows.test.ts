@@ -2319,13 +2319,6 @@ function createShoppingPageHarness() {
 		compile(hookedSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
 		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 	).outputText;
-	const mobileDrawerServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8'), {
-			filename: 'src/lib/components/MobileDrawer.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
 	const scriptEnd =
 		hookedSource.indexOf('</script>', hookedSource.indexOf('<script lang="ts">')) +
 		'</script>'.length;
@@ -2392,6 +2385,29 @@ function createShoppingPageHarness() {
 		}
 	};
 
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
+			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const childExports: Record<string, unknown> = {};
+		runInNewContext(childJs, {
+			exports: childExports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
+		});
+		return childExports;
+	};
+	const ssrModMap: Record<string, unknown> = {
+		...modMap,
+		'#lib/components/MobileDrawer.svelte': compileSsrChild(
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte')
+	};
+
 	const makeStorage = () => {
 		const store = new Map<string, string>();
 		return {
@@ -2403,30 +2419,12 @@ function createShoppingPageHarness() {
 	};
 
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
-		const mobileDrawerExports: { default?: any } = {};
-		const mobileDrawerSandbox: Record<string, unknown> = {
-			exports: mobileDrawerExports,
-			module: { exports: mobileDrawerExports },
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected MobileDrawer SSR dependency ${id}`);
-			}
-		};
-		mobileDrawerSandbox.globalThis = mobileDrawerSandbox;
-		runInNewContext(mobileDrawerServerJs, mobileDrawerSandbox);
-		const mobileDrawerMod = {
-			__esModule: true,
-			default:
-				(mobileDrawerSandbox.module as { exports: { default?: any } }).exports.default ??
-				mobileDrawerExports.default
-		};
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
 		const sandbox: Record<string, unknown> = {
 			exports,
 			require: (id: string) => {
-				if (id === '#lib/components/MobileDrawer.svelte') return mobileDrawerMod;
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
 					return { __esModule: true, default: noopComponent };
 				}
