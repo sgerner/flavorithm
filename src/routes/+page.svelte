@@ -546,6 +546,12 @@
 	let voiceCapture: VoiceCapture | undefined;
 	let activeVoiceImportSession: ImportSession | undefined;
 	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeLocalVoice = $derived(
+		Boolean(voiceOwner) &&
+			probedVoiceOwner !== voiceOwner &&
+			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
+	);
 	$effect(() => {
 		const owner = voiceOwner;
 		if (typeof window === 'undefined') return;
@@ -556,6 +562,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			probedVoiceOwner = '';
 		});
 		if (owner) {
 			try {
@@ -571,14 +578,31 @@
 							: '';
 				}
 			} catch {}
-			fetch('/api/voice')
-				.then((r) => (r.ok ? r.json() : null))
-				.then((data) => {
-					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
-				})
-				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
+	});
+	$effect(() => {
+		const owner = voiceOwner;
+		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
+		let aborted = false;
+		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
+			.then((r) => (r.ok ? r.json() : null))
+			.then((data) => {
+				if (!aborted && user?.id === owner) {
+					localVoiceAvailable = Boolean(data?.localAvailable);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (!aborted && user?.id === owner) {
+					probedVoiceOwner = owner;
+				}
+			});
+		return () => {
+			aborted = true;
+			controller?.abort();
+		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
