@@ -30,7 +30,17 @@ import {
 import { dateKey, isMealSlot, weekOffsetFromStarts } from '#lib/planner.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Preferences, Recipe, ShoppingItem, User } from '#lib/types.ts';
-import type { ResumeDialog, VoiceState, VoiceTarget } from '#lib/voice-capture.ts';
+import {
+	isVoiceDialog,
+	planVoiceRetry,
+	planVoiceStart,
+	type ResumeDialog,
+	type VoiceRetryPlan,
+	type VoiceStartPlan,
+	type VoiceState,
+	type VoiceTarget
+} from '#lib/voice-capture.ts';
+import type { VoiceOptions, VoiceProvider } from '#lib/voice-config.ts';
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -712,6 +722,166 @@ export function runDiscardVoiceRecordingWorkflow(options: {
 }): void {
 	options.getVoiceCapture()?.discard?.();
 	options.clearVoiceSession();
+}
+
+export function shouldClearContextWhenOpeningSettings(
+	focusTarget: boolean | 'ai' | 'voice',
+	modal: string
+): boolean {
+	return !focusTarget && !isVoiceDialog(modal) && modal !== 'settings';
+}
+
+export function resolveVoiceSettingsResumeDialog(
+	modal: string,
+	voiceTarget: VoiceTarget | ''
+): ResumeDialog {
+	if (isVoiceDialog(modal)) return modal;
+	if (isVoiceDialog(voiceTarget)) return voiceTarget;
+	return '';
+}
+
+export function redirectVoicePlanWorkflow(
+	plan: VoiceStartPlan | VoiceRetryPlan,
+	options: {
+		clearPendingContinuation: () => void;
+		setResumeDialog: (dialog: ResumeDialog) => void;
+		openAuth: () => void;
+		openVoiceSettings: () => void;
+		notify: (message: string) => void;
+	}
+): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
+	if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+	options.clearPendingContinuation();
+	options.setResumeDialog(plan.resumeDialog);
+	if (plan.action === 'auth') options.openAuth();
+	else options.openVoiceSettings();
+	options.notify(plan.message);
+	return true;
+}
+
+export function runOpenVoiceSettingsWorkflow(options: {
+	modal: string;
+	voiceTarget: VoiceTarget | '';
+	clearPendingContinuation: () => void;
+	setResumeDialog: (dialog: ResumeDialog) => void;
+	openSettings: (focusTarget: 'voice') => void;
+}): void {
+	options.clearPendingContinuation();
+	options.setResumeDialog(resolveVoiceSettingsResumeDialog(options.modal, options.voiceTarget));
+	options.openSettings('voice');
+}
+
+export async function runRetryVoiceTranscriptionWorkflow(options: {
+	voiceBusy: boolean;
+	voiceCapture:
+		| {
+				hasRetainedAudio: boolean;
+				retry: (opts: VoiceOptions) => Promise<void>;
+		  }
+		| undefined;
+	voiceTarget: VoiceTarget | '';
+	modal: string;
+	provider: VoiceProvider;
+	localAvailable: boolean;
+	signedIn: boolean;
+	voiceModel: string;
+	voiceApiKey: string;
+	clearPendingContinuation: () => void;
+	setResumeDialog: (dialog: ResumeDialog) => void;
+	openAuth: () => void;
+	openVoiceSettings: () => void;
+	setVoiceError: (message: string) => void;
+	notify: (message: string) => void;
+	prepareImportSessionForRetry: () => void;
+}): Promise<void> {
+	if (options.voiceBusy || !options.voiceCapture?.hasRetainedAudio || !options.voiceTarget) return;
+	const plan = planVoiceRetry({
+		modal: options.modal,
+		voiceTarget: options.voiceTarget,
+		provider: options.provider,
+		localAvailable: options.localAvailable,
+		signedIn: options.signedIn,
+		apiKey: options.voiceApiKey
+	});
+	if (
+		redirectVoicePlanWorkflow(plan, {
+			clearPendingContinuation: options.clearPendingContinuation,
+			setResumeDialog: options.setResumeDialog,
+			openAuth: options.openAuth,
+			openVoiceSettings: options.openVoiceSettings,
+			notify: options.notify
+		})
+	) {
+		return;
+	}
+	if (plan.action === 'error') {
+		options.setVoiceError(plan.message);
+		options.notify(plan.message);
+		return;
+	}
+	options.setVoiceError('');
+	if (options.voiceTarget === 'import') {
+		options.prepareImportSessionForRetry();
+	}
+	await options.voiceCapture.retry({
+		provider: plan.provider,
+		model: options.voiceModel,
+		apiKey: options.voiceApiKey
+	});
+}
+
+export function prepareVoiceDictationStart<TElement = HTMLElement | null>(options: {
+	target: VoiceTarget;
+	voiceBusy: boolean;
+	modal: string;
+	provider: VoiceProvider;
+	localAvailable: boolean;
+	signedIn: boolean;
+	apiKey: string;
+	clearPendingContinuation: () => void;
+	setResumeDialog: (dialog: ResumeDialog) => void;
+	openAuth: () => void;
+	openVoiceSettings: () => void;
+	notify: (message: string) => void;
+	getActiveElement: () => TElement;
+	clearVoiceSession: (restoreFocus: false) => void;
+	setVoiceReturnFocus: (activeEl: TElement) => void;
+	openImportTarget: () => void;
+	openPantryTarget: () => void;
+	openShoppingTarget: () => void;
+}): Exclude<VoiceProvider, 'auto'> | null {
+	if (options.voiceBusy) return null;
+	const plan = planVoiceStart({
+		target: options.target,
+		modal: options.modal,
+		provider: options.provider,
+		localAvailable: options.localAvailable,
+		signedIn: options.signedIn,
+		apiKey: options.apiKey
+	});
+	if (
+		redirectVoicePlanWorkflow(plan, {
+			clearPendingContinuation: options.clearPendingContinuation,
+			setResumeDialog: options.setResumeDialog,
+			openAuth: options.openAuth,
+			openVoiceSettings: options.openVoiceSettings,
+			notify: options.notify
+		})
+	) {
+		return null;
+	}
+	const activeEl = options.getActiveElement();
+	options.clearVoiceSession(false);
+	options.setResumeDialog('');
+	options.setVoiceReturnFocus(activeEl);
+	if (options.target === 'import') {
+		options.openImportTarget();
+	} else if (options.target === 'pantry') {
+		options.openPantryTarget();
+	} else {
+		options.openShoppingTarget();
+	}
+	return plan.provider;
 }
 
 export function weekOffsetForTargetDate(

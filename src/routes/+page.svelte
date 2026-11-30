@@ -123,10 +123,9 @@
 	} from '#lib/butler-chat.ts';
 	import {
 		appendDictatedText,
+		isVoiceDialog,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
-		planVoiceRetry,
-		planVoiceStart,
 		resolveClosedDialog,
 		VoiceCapture,
 		type ResumeDialog,
@@ -159,6 +158,7 @@
 		createToastController,
 		entitledChatGPTAccountId,
 		isFocusManagedByVoiceUi,
+		prepareVoiceDictationStart,
 		reconcileChatGPTPreferences,
 		resolveVoiceIdleFocusElement,
 		runAddIngredientsWorkflow,
@@ -176,12 +176,15 @@
 		runMarkMealCookedWorkflow,
 		runMovePurchasedToPantryWorkflow,
 		runOpenSettingsWorkflow,
+		runOpenVoiceSettingsWorkflow,
 		runReconnectWorkflow,
 		runRemovePlannedMealWorkflow,
 		runRemoveShoppingItemWorkflow,
+		runRetryVoiceTranscriptionWorkflow,
 		runSampleCleanupWorkflow,
 		runSaveMealChangesWorkflow,
-		runSignedInHydration
+		runSignedInHydration,
+		shouldClearContextWhenOpeningSettings
 	} from '#lib/client-workflows.ts';
 	import {
 		clearGuestData,
@@ -1800,7 +1803,7 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
-		if (!focusTarget && modal !== 'pantry' && modal !== 'import' && modal !== 'settings') {
+		if (shouldClearContextWhenOpeningSettings(focusTarget, modal)) {
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
@@ -2456,11 +2459,11 @@
 	function openButlerControl(target: string) {
 		switch (target) {
 			case 'settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
 				break;
 			case 'voice-settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings('voice');
 				break;
 			case 'ai-settings':
@@ -2699,11 +2702,19 @@
 		});
 	}
 	function openVoiceSettings() {
-		pendingAIContinuation = null;
-		if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
-		else if (voiceTarget === 'pantry' || voiceTarget === 'import') resumeDialog = voiceTarget;
-		else resumeDialog = '';
-		void openSettings('voice');
+		runOpenVoiceSettingsWorkflow({
+			modal,
+			voiceTarget,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openSettings: (focusTarget) => {
+				void openSettings(focusTarget);
+			}
+		});
 	}
 	function discardVoiceRecording() {
 		runDiscardVoiceRecordingWorkflow({
@@ -2714,43 +2725,34 @@
 		});
 	}
 	async function retryVoiceTranscription() {
-		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
-		const plan = planVoiceRetry({
-			modal,
+		await runRetryVoiceTranscriptionWorkflow({
+			voiceBusy,
+			voiceCapture,
 			voiceTarget,
+			modal,
 			provider: voiceProvider,
 			localAvailable: localVoiceAvailable,
 			signedIn: Boolean(user),
-			apiKey: voiceApiKey
-		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'error') {
-			voiceError = plan.message;
-			notify(plan.message);
-			return;
-		}
-		voiceError = '';
-		if (voiceTarget === 'import') {
-			importSession.reviewingDraft = false;
-			activeVoiceImportSession = importSession;
-		}
-		await voiceCapture.retry({
-			provider: plan.provider,
-			model: voiceModel,
-			apiKey: voiceApiKey
+			voiceModel,
+			voiceApiKey,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openAuth: openAuthentication,
+			openVoiceSettings: () => {
+				void openSettings('voice');
+			},
+			setVoiceError: (message) => {
+				voiceError = message;
+			},
+			notify,
+			prepareImportSessionForRetry: () => {
+				importSession.reviewingDraft = false;
+				activeVoiceImportSession = importSession;
+			}
 		});
 	}
 	function dictate() {
@@ -2766,49 +2768,52 @@
 		void startDictation('shopping');
 	}
 	async function startDictation(target: VoiceTarget) {
-		if (voiceBusy) return;
-		const plan = planVoiceStart({
+		const resolvedProvider = prepareVoiceDictationStart({
 			target,
+			voiceBusy,
 			modal,
 			provider: voiceProvider,
 			localAvailable: localVoiceAvailable,
 			signedIn: Boolean(user),
-			apiKey: voiceApiKey
+			apiKey: voiceApiKey,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openAuth: openAuthentication,
+			openVoiceSettings: () => {
+				void openSettings('voice');
+			},
+			notify,
+			getActiveElement: () =>
+				typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+					? document.activeElement
+					: null,
+			clearVoiceSession: (restoreFocus) => {
+				clearVoiceSession(restoreFocus);
+			},
+			setVoiceReturnFocus: (activeEl) => {
+				voiceReturnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
+			},
+			openImportTarget: () => {
+				importSession.reviewingDraft = false;
+				if (modal !== 'import') openImport();
+			},
+			openPantryTarget: () => {
+				mobileNav = false;
+				error = '';
+				modal = 'pantry';
+			},
+			openShoppingTarget: () => {
+				mobileNav = false;
+				error = '';
+				modal = '';
+				if (page !== 'shopping') navigate('shopping');
+			}
 		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
-		const activeEl =
-			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-				? document.activeElement
-				: null;
-		clearVoiceSession(false);
-		resumeDialog = '';
-		voiceReturnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
-		if (target === 'import') {
-			importSession.reviewingDraft = false;
-			if (modal !== 'import') openImport();
-		} else if (target === 'pantry') {
-			mobileNav = false;
-			error = '';
-			modal = 'pantry';
-		} else {
-			mobileNav = false;
-			error = '';
-			modal = '';
-			if (page !== 'shopping') navigate('shopping');
-		}
+		if (!resolvedProvider) return;
 		voiceStarting = true;
 		voiceTarget = target;
 		activeVoiceImportSession = importSession;
@@ -2915,7 +2920,7 @@
 			}
 		});
 		try {
-			await capture.start({ provider: plan.provider, model: voiceModel, apiKey: voiceApiKey });
+			await capture.start({ provider: resolvedProvider, model: voiceModel, apiKey: voiceApiKey });
 		} finally {
 			if (voiceCapture === capture) {
 				const focusInVoiceUi = isFocusManagedByVoice();
@@ -3665,7 +3670,7 @@
 			currentInviteId = '';
 		}
 		if (modal === 'settings') resetAccountForms(user);
-		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
+		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();

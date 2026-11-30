@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
 import type { User } from '../src/lib/types.ts';
@@ -17,6 +18,7 @@ beforeEach(() => resetLocalWhisperProbeCache());
 const {
 	appendDictatedText,
 	appendVoiceTranscript,
+	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
@@ -25,7 +27,7 @@ const {
 	resolveClosedDialog,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
-const { MAX_WAV_BYTES } = await import('../src/lib/voice-config.ts');
+const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
 const route = await import('../src/routes/api/voice/+server.ts');
 function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	const value = new FormData();
@@ -953,6 +955,262 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 	});
 });
 
+test('isVoiceDialog and resolveClosedDialog classify pantry and import dialogs consistently', () => {
+	assert.equal(isVoiceDialog('pantry'), true);
+	assert.equal(isVoiceDialog('import'), true);
+	for (const nonVoice of ['', 'shopping', 'settings', 'auth', 'recover', 'plan']) {
+		assert.equal(isVoiceDialog(nonVoice), false, `expected ${nonVoice} not to be a voice dialog`);
+	}
+	assert.deepEqual(resolveClosedDialog('pantry', 'pantry'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('import', 'import'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('recover', 'import'), { modal: 'import', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('plan', 'pantry'), { modal: '', resumeDialog: 'pantry' });
+});
+
+test('planVoiceStart and planVoiceRetry preserve exact readiness, auth, and browser retry behavior across all 720 VoiceTarget combinations', async (t) => {
+	const browserRetryError =
+		'Browser dictation cannot transcribe a saved recording. Choose Local Whisper, Groq, or Deepgram in Settings to retry, or discard the recording.';
+	assert.equal(browserRetryError.length, 142);
+
+	const targets = ['pantry', 'import', 'shopping'] as const;
+	const modals = ['', 'pantry', 'import', 'settings'] as const;
+	const providers = voiceProviders.map((item) => item.id);
+	const booleans = [false, true] as const;
+	const apiKeys = ['', '   ', 'gsk_valid'] as const;
+
+	let combinations = 0;
+	let sharedMatches = 0;
+	let browserCases = 0;
+
+	for (const target of targets) {
+		for (const modal of modals) {
+			const expectedResume =
+				modal === 'pantry' || modal === 'import' ? modal : target === 'shopping' ? '' : target;
+			for (const provider of providers) {
+				for (const localAvailable of booleans) {
+					for (const signedIn of booleans) {
+						const resolved =
+							provider === 'auto' ? (localAvailable && signedIn ? 'local' : 'browser') : provider;
+						for (const apiKey of apiKeys) {
+							combinations++;
+							const hasKey = Boolean(apiKey.trim());
+							const startPlan = planVoiceStart({
+								target,
+								modal,
+								provider,
+								localAvailable,
+								signedIn,
+								apiKey
+							});
+							const retryPlan = planVoiceRetry({
+								modal,
+								voiceTarget: target,
+								provider,
+								localAvailable,
+								signedIn,
+								apiKey
+							});
+
+							if (resolved === 'browser') {
+								browserCases++;
+								assert.deepEqual(startPlan, {
+									action: 'start',
+									targetDialog: target,
+									provider: 'browser'
+								});
+								if (!signedIn) {
+									assert.deepEqual(retryPlan, {
+										action: 'auth',
+										resumeDialog: expectedResume,
+										message: 'Sign in to retry voice transcription.'
+									});
+								} else {
+									assert.deepEqual(retryPlan, {
+										action: 'error',
+										message: browserRetryError
+									});
+								}
+							} else {
+								sharedMatches++;
+								if (!signedIn) {
+									assert.deepEqual(startPlan, {
+										action: 'auth',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message: 'Sign in to use voice transcription.'
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'auth',
+										resumeDialog: expectedResume,
+										message: 'Sign in to retry voice transcription.'
+									});
+								} else if ((resolved === 'groq' || resolved === 'deepgram') && !hasKey) {
+									const message = 'Add a voice API key in Voice input settings.';
+									assert.deepEqual(startPlan, {
+										action: 'settings',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'settings',
+										resumeDialog: expectedResume,
+										message
+									});
+								} else if (resolved === 'local' && !localAvailable) {
+									const message =
+										'Local Whisper needs an endpoint configured by the server operator.';
+									assert.deepEqual(startPlan, {
+										action: 'settings',
+										targetDialog: target,
+										resumeDialog: expectedResume,
+										message
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'settings',
+										resumeDialog: expectedResume,
+										message
+									});
+								} else {
+									assert.deepEqual(startPlan, {
+										action: 'start',
+										targetDialog: target,
+										provider: resolved
+									});
+									assert.deepEqual(retryPlan, {
+										action: 'retry',
+										provider: resolved
+									});
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	assert.equal(combinations, 720);
+	assert.equal(sharedMatches, 468);
+	assert.equal(browserCases, 252);
+
+	// Legacy forRecipe fallback remains intact when target is omitted, while explicit target wins
+	assert.equal(
+		planVoiceStart({
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'pantry'
+	);
+	assert.equal(
+		planVoiceStart({
+			forRecipe: true,
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'import'
+	);
+	assert.equal(
+		planVoiceStart({
+			forRecipe: true,
+			target: 'shopping',
+			modal: '',
+			provider: 'browser',
+			localAvailable: false,
+			signedIn: false,
+			apiKey: ''
+		}).targetDialog,
+		'shopping'
+	);
+
+	// VoiceCapture.retry shares the exact 142-char browser retry error and keeps retained audio
+	const overrides = {
+		navigator: {
+			language: 'en-US',
+			mediaDevices: {
+				getUserMedia: async () => ({
+					getTracks: () => [{ stop() {} }]
+				})
+			}
+		},
+		MediaRecorder: class {
+			state = 'inactive';
+			mimeType = 'audio/webm';
+			ondataavailable?: (event: any) => void;
+			onstop?: () => void;
+			static isTypeSupported() {
+				return true;
+			}
+			start() {
+				this.state = 'recording';
+			}
+			stop() {
+				this.state = 'inactive';
+				queueMicrotask(() => {
+					this.ondataavailable?.({ data: new Blob(['recorded-audio']) });
+					this.onstop?.();
+				});
+			}
+		},
+		OfflineAudioContext: class {
+			destination = {};
+			async decodeAudioData() {
+				return { duration: 0.1 };
+			}
+			createBufferSource() {
+				return { buffer: null, connect() {}, start() {} };
+			}
+			async startRendering() {
+				return { getChannelData: () => new Float32Array(1600).fill(0.25) };
+			}
+		},
+		fetch: async () => new Response('', { status: 503 })
+	};
+	for (const [name, value] of Object.entries(overrides)) {
+		const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+		Object.defineProperty(globalThis, name, { configurable: true, value });
+		t.after(() => {
+			if (previous) Object.defineProperty(globalThis, name, previous);
+			else Reflect.deleteProperty(globalThis, name);
+		});
+	}
+
+	const errors: string[] = [];
+	const retainedNotifications: boolean[] = [];
+	let idleResolve: (() => void) | undefined;
+	const capture = new VoiceCapture({
+		state: (value) => {
+			if (value === 'idle') {
+				idleResolve?.();
+				idleResolve = undefined;
+			}
+		},
+		text: () => assert.fail('unexpected transcript'),
+		error: (value) => errors.push(value),
+		retained: (value) => retainedNotifications.push(value)
+	});
+
+	await capture.start({ provider: 'local', model: '', apiKey: '' });
+	const idle = new Promise<void>((resolve) => {
+		idleResolve = resolve;
+	});
+	capture.stop();
+	await idle;
+	assert.equal(capture.hasRetainedAudio, true);
+	assert.deepEqual(retainedNotifications, [true]);
+
+	await capture.retry({ provider: 'browser', model: '', apiKey: '' });
+	assert.equal(capture.hasRetainedAudio, true);
+	assert.equal(errors.at(-1), browserRetryError);
+	assert.deepEqual(retainedNotifications, [true]);
+});
+
 test('probeLocalWhisper coalesces SvelteKit server_fetch wrappers, enforces 30s/5s TTLs, bounds 16 keys, and honors resetLocalWhisperProbeCache', async (t) => {
 	const oldUrl = process.env.WHISPER_TRANSCRIPTION_URL;
 	const oldKey = process.env.WHISPER_API_KEY;
@@ -1232,7 +1490,7 @@ const svelteClient = nodeRequire('svelte/internal/client') as {
 	flush: (fn?: () => void) => void;
 };
 
-type VoicePageHarnessApi = {
+type VoiceProbeHarnessApi = {
 	user: User | null;
 	modal: string;
 	voiceProvider: VoiceProvider;
@@ -1311,7 +1569,7 @@ const VOICE_PROBE_REACTIVE_SCRIPT = `
 	});
 `;
 
-function createVoicePageHarness(options: {
+function createVoiceProbeHarness(options: {
 	fetchImpl: typeof fetch;
 	includeAbortController?: boolean;
 	initialStorage?: Record<string, string>;
@@ -1320,7 +1578,7 @@ function createVoicePageHarness(options: {
 	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
 		storage.setItem(key, value);
 	}
-	const mounted = mountReactiveScript<VoicePageHarnessApi>(VOICE_PROBE_REACTIVE_SCRIPT, {
+	const mounted = mountReactiveScript<VoiceProbeHarnessApi>(VOICE_PROBE_REACTIVE_SCRIPT, {
 		filename: 'voice-probe-harness.svelte',
 		storage,
 		fetch: options.fetchImpl,
@@ -1332,9 +1590,425 @@ function createVoicePageHarness(options: {
 	return { api: mounted.api, storage, dispose: mounted.dispose };
 }
 
+type VoiceWorkflowHarnessApi = {
+	user: User | null;
+	modal: string;
+	page: string;
+	resumeDialog: string;
+	pendingAIContinuation: unknown;
+	voiceProvider: VoiceProvider;
+	voiceModel: string;
+	voiceApiKey: string;
+	voiceTarget: string;
+	voiceError: string;
+	voiceRetained: boolean;
+	importReviewingDraft: boolean;
+	readonly localVoiceAvailable: boolean;
+	readonly toastText: string;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	retryVoiceTranscription: () => Promise<void>;
+	openVoiceSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openButlerControl: (target: string) => void;
+	closeDialog: () => void;
+	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
+};
+
+const VOICE_WORKFLOW_REACTIVE_SCRIPT = `
+	import { untrack } from 'svelte';
+	import { emptyImportSession, type ImportSession } from '#lib/import-session.ts';
+	import type { User } from '#lib/types.ts';
+	import {
+		isVoiceDialog,
+		resolveClosedDialog,
+		VoiceCapture,
+		type ResumeDialog,
+		type VoiceState,
+		type VoiceTarget
+	} from '#lib/voice-capture.ts';
+	import {
+		readStoredVoicePreferences,
+		shouldProbeLocalVoice,
+		startLocalVoiceProbe,
+		type VoiceProvider
+	} from '#lib/voice-config.ts';
+	import {
+		prepareVoiceDictationStart,
+		runClearVoiceSessionWorkflow,
+		runOpenSettingsWorkflow,
+		runOpenVoiceSettingsWorkflow,
+		runRetryVoiceTranscriptionWorkflow,
+		shouldClearContextWhenOpeningSettings
+	} from '#lib/client-workflows.ts';
+
+	let user = $state<User | null>(null);
+	let modal = $state('');
+	let page = $state('discover');
+	let mobileNav = $state(false);
+	let error = $state('');
+	let toast = $state('');
+	let resumeDialog = $state<ResumeDialog>('');
+	let pendingAIContinuation = $state<{ kind: string } | null>(null);
+	let importSession = $state<ImportSession>(emptyImportSession());
+
+	let voiceProvider = $state<VoiceProvider>('auto');
+	let voiceModel = $state('');
+	let voiceApiKey = $state('');
+	let localVoiceAvailable = $state(false);
+	let voiceOwner = $derived(user?.id ?? '');
+	let probedVoiceOwner = $state('');
+	let shouldProbeVoice = $derived(
+		shouldProbeLocalVoice({
+			voiceOwner,
+			probedVoiceOwner,
+			voiceProvider,
+			modal
+		})
+	);
+
+	let voiceState = $state<VoiceState>('idle');
+	let voiceStarting = $state(false);
+	let voiceBusy = $derived(voiceStarting || voiceState !== 'idle');
+	let voiceRetained = $state(false);
+	let voiceError = $state('');
+	let voiceTarget = $state<VoiceTarget | ''>('');
+	let voiceCapture: VoiceCapture | undefined;
+	let voiceReturnFocus = $state<HTMLElement | null>(null);
+	let activeVoiceImportSession: ImportSession | undefined;
+
+	$effect(() => {
+		const owner = voiceOwner;
+		if (typeof window === 'undefined') return;
+		untrack(() => {
+			voiceApiKey = '';
+			const stored = readStoredVoicePreferences(localStorage, owner);
+			voiceProvider = stored.provider;
+			voiceModel = stored.model;
+			localVoiceAvailable = false;
+			probedVoiceOwner = '';
+		});
+	});
+
+	$effect(() => {
+		if (typeof window === 'undefined' || !shouldProbeVoice) return;
+		const owner = voiceOwner;
+		return startLocalVoiceProbe({
+			owner,
+			getCurrentUserId: () => user?.id,
+			setLocalVoiceAvailable: (available) => {
+				localVoiceAvailable = available;
+			},
+			setProbedVoiceOwner: (probedOwner) => {
+				probedVoiceOwner = probedOwner;
+			}
+		});
+	});
+
+	function notify(message: string) {
+		toast = message;
+	}
+
+	function openAuthentication() {
+		mobileNav = false;
+		error = '';
+		modal = 'auth';
+	}
+
+	function openImport() {
+		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		resumeDialog = '';
+		error = '';
+		mobileNav = false;
+		modal = 'import';
+	}
+
+	function clearVoiceSession(restoreFocus = true) {
+		runClearVoiceSessionWorkflow({
+			restoreFocus,
+			readUntracked: untrack,
+			getVoiceTarget: () => voiceTarget,
+			getShoppingMicButton: () => undefined,
+			getVoiceReturnFocus: () => voiceReturnFocus,
+			isFocusManagedByVoice: () => false,
+			getVoiceCapture: () => voiceCapture,
+			clearVoiceCapture: () => {
+				voiceCapture = undefined;
+			},
+			resetVoiceState: (idle) => {
+				voiceStarting = idle.voiceStarting;
+				voiceState = idle.voiceState;
+				voiceRetained = idle.voiceRetained;
+				voiceError = idle.voiceError;
+				voiceTarget = idle.voiceTarget;
+				voiceReturnFocus = idle.voiceReturnFocus;
+				activeVoiceImportSession = idle.activeVoiceImportSession;
+			}
+		});
+	}
+
+	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
+		mobileNav = false;
+		if (shouldClearContextWhenOpeningSettings(focusTarget, modal)) {
+			resumeDialog = '';
+			pendingAIContinuation = null;
+		}
+		modal = 'settings';
+		error = '';
+		await runOpenSettingsWorkflow({
+			initialUserId: user?.id ?? null,
+			getCurrentUserId: () => user?.id ?? null,
+			refreshAuth: async () => {
+				const res = await fetch('/api/auth');
+				const payload = res.ok ? await res.json() : null;
+				if (payload && 'user' in payload) user = payload.user;
+				return {};
+			},
+			loadConnectionsAndCatalog: async () => {},
+			onError: (e) => {
+				error ||= (e as Error).message;
+			}
+		});
+	}
+
+	function openButlerControl(target: string) {
+		switch (target) {
+			case 'settings':
+				if (isVoiceDialog(modal)) resumeDialog = modal;
+				void openSettings();
+				break;
+			case 'voice-settings':
+				if (isVoiceDialog(modal)) resumeDialog = modal;
+				void openSettings('voice');
+				break;
+			case 'ai-settings':
+				void openSettings(true);
+				break;
+		}
+	}
+
+	function openVoiceSettings() {
+		runOpenVoiceSettingsWorkflow({
+			modal,
+			voiceTarget,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openSettings: (focusTarget) => {
+				void openSettings(focusTarget);
+			}
+		});
+	}
+
+	async function retryVoiceTranscription() {
+		await runRetryVoiceTranscriptionWorkflow({
+			voiceBusy,
+			voiceCapture,
+			voiceTarget,
+			modal,
+			provider: voiceProvider,
+			localAvailable: localVoiceAvailable,
+			signedIn: Boolean(user),
+			voiceModel,
+			voiceApiKey,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openAuth: openAuthentication,
+			openVoiceSettings: () => {
+				void openSettings('voice');
+			},
+			setVoiceError: (message) => {
+				voiceError = message;
+			},
+			notify,
+			prepareImportSessionForRetry: () => {
+				importSession.reviewingDraft = false;
+				activeVoiceImportSession = importSession;
+			}
+		});
+	}
+
+	async function startDictation(target: VoiceTarget) {
+		const resolvedProvider = prepareVoiceDictationStart({
+			target,
+			voiceBusy,
+			modal,
+			provider: voiceProvider,
+			localAvailable: localVoiceAvailable,
+			signedIn: Boolean(user),
+			apiKey: voiceApiKey,
+			clearPendingContinuation: () => {
+				pendingAIContinuation = null;
+			},
+			setResumeDialog: (next) => {
+				resumeDialog = next;
+			},
+			openAuth: openAuthentication,
+			openVoiceSettings: () => {
+				void openSettings('voice');
+			},
+			notify,
+			getActiveElement: () => null,
+			clearVoiceSession: (restoreFocus) => {
+				clearVoiceSession(restoreFocus);
+			},
+			setVoiceReturnFocus: (activeEl) => {
+				voiceReturnFocus = activeEl;
+			},
+			openImportTarget: () => {
+				importSession.reviewingDraft = false;
+				if (modal !== 'import') openImport();
+			},
+			openPantryTarget: () => {
+				mobileNav = false;
+				error = '';
+				modal = 'pantry';
+			},
+			openShoppingTarget: () => {
+				mobileNav = false;
+				error = '';
+				modal = '';
+				if (page !== 'shopping') page = 'shopping';
+			}
+		});
+		if (!resolvedProvider) return;
+		voiceStarting = true;
+		voiceTarget = target;
+		activeVoiceImportSession = importSession;
+		const capture = new VoiceCapture({
+			state: (value) => {
+				if (voiceCapture === capture) voiceState = value;
+			},
+			retained: (value) => {
+				if (voiceCapture === capture) voiceRetained = value;
+			},
+			text: () => {},
+			error: (message) => {
+				if (voiceCapture === capture) {
+					voiceError = message;
+					notify(message);
+				}
+			}
+		});
+		voiceCapture = capture;
+		try {
+			await capture.start({ provider: resolvedProvider, model: voiceModel, apiKey: voiceApiKey });
+		} finally {
+			if (voiceCapture === capture) {
+				voiceStarting = false;
+				if (voiceState === 'idle' && !capture.hasRetainedAudio) {
+					voiceTarget = '';
+					voiceReturnFocus = null;
+				}
+			}
+		}
+	}
+
+	function dictate() {
+		if (voiceBusy) return;
+		void startDictation('pantry');
+	}
+	function dictateRecipe() {
+		if (voiceBusy) return;
+		void startDictation('import');
+	}
+	function dictateShopping() {
+		if (voiceBusy) return;
+		void startDictation('shopping');
+	}
+
+	function closeDialog() {
+		if (isVoiceDialog(modal) && voiceTarget === modal) {
+			clearVoiceSession(false);
+		}
+		if (modal) {
+			const next = resolveClosedDialog(modal, resumeDialog);
+			resumeDialog = next.resumeDialog;
+			modal = next.modal;
+		}
+		error = '';
+	}
+
+	(globalThis as any).__exposeHarness({
+		get user() { return user; },
+		set user(value: User | null) { user = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get voiceTarget() { return voiceTarget; },
+		set voiceTarget(value: string) { voiceTarget = value as VoiceTarget | ''; },
+		get voiceError() { return voiceError; },
+		set voiceError(value: string) { voiceError = value; },
+		get voiceRetained() { return voiceRetained; },
+		set voiceRetained(value: boolean) { voiceRetained = value; },
+		get importReviewingDraft() { return importSession.reviewingDraft; },
+		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; },
+		get toastText() { return toast; },
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		retryVoiceTranscription,
+		openVoiceSettings,
+		openSettings,
+		openButlerControl,
+		closeDialog,
+		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
+			voiceCapture = capture as VoiceCapture;
+			voiceTarget = target;
+			voiceRetained = true;
+		}
+	});
+`;
+
+function createVoiceWorkflowHarness(options: {
+	fetchImpl: typeof fetch;
+	initialStorage?: Record<string, string>;
+	VoiceCaptureImpl?: unknown;
+}) {
+	const storage = makeMemoryStorage();
+	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
+		storage.setItem(key, value);
+	}
+	const mounted = mountReactiveScript<VoiceWorkflowHarnessApi>(VOICE_WORKFLOW_REACTIVE_SCRIPT, {
+		filename: 'voice-workflow-harness.svelte',
+		storage,
+		fetch: options.fetchImpl,
+		extraGlobals: { HTMLElement: class {} },
+		moduleOverrides: options.VoiceCaptureImpl
+			? {
+					'#lib/voice-capture.ts': {
+						VoiceCapture: options.VoiceCaptureImpl
+					}
+				}
+			: undefined
+	});
+	svelteClient.flush();
+	return { api: mounted.api, storage, dispose: mounted.dispose };
+}
+
 test('voice-config reactive probe flow gates /api/voice probes on auto/local/settings, preserves voiceApiKey, aborts in-flight probes on cleanup, and tolerates missing AbortController', async () => {
 	const voiceRequests: Array<{ signal?: AbortSignal; resolve: (response: Response) => void }> = [];
-	const harness = createVoicePageHarness({
+	const harness = createVoiceProbeHarness({
 		initialStorage: {
 			'flavorithm-voice:user-cloud': JSON.stringify({
 				provider: 'groq',
@@ -1453,7 +2127,7 @@ test('voice-config reactive probe flow gates /api/voice probes on auto/local/set
 
 	// VM sandbox without AbortController (matching planner.test.ts) still probes cleanly on auto.
 	let noAbortCalls = 0;
-	const noAbortHarness = createVoicePageHarness({
+	const noAbortHarness = createVoiceProbeHarness({
 		includeAbortController: false,
 		fetchImpl: async (input, init) => {
 			if (String(input) === '/api/voice') {
@@ -1480,5 +2154,207 @@ test('voice-config reactive probe flow gates /api/voice probes on auto/local/set
 		assert.equal(noAbortHarness.api.localVoiceAvailable, true);
 	} finally {
 		noAbortHarness.dispose();
+	}
+});
+
+test('voice workflow coordinators and +page.svelte preserve #117 voice targets, import reviewingDraft handoff, and dialog/auth/AI guards', async () => {
+	const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	assert.match(pageSource, /\bshouldClearContextWhenOpeningSettings\(focusTarget,\s*modal\)/);
+	assert.match(pageSource, /\brunOpenVoiceSettingsWorkflow\(/);
+	assert.match(pageSource, /\brunRetryVoiceTranscriptionWorkflow\(/);
+	assert.match(pageSource, /\bprepareVoiceDictationStart\(/);
+	assert.match(pageSource, /\bisVoiceDialog\(modal\)/);
+
+	const startedProviders: string[] = [];
+	const retriedProviders: string[] = [];
+	let cancelledCount = 0;
+
+	class StubVoiceCapture {
+		hasRetainedAudio = false;
+		async start(opts: { provider: string }) {
+			startedProviders.push(opts.provider);
+		}
+		async retry(opts: { provider: string }) {
+			retriedProviders.push(opts.provider);
+		}
+		cancel() {
+			cancelledCount++;
+		}
+		discard() {}
+	}
+
+	let authUser: User | null = null;
+	const harness = createVoiceWorkflowHarness({
+		VoiceCaptureImpl: StubVoiceCapture,
+		fetchImpl: async (input) => {
+			if (String(input) === '/api/auth') {
+				return Response.json({
+					user: authUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+
+		// 1. Signed-out recipe dictation redirects to auth with resumeDialog='import', clears
+		// pendingAIContinuation, and leaves #117's reviewed recipe draft untouched.
+		svelteClient.flush(() => {
+			authUser = null;
+			api.user = null;
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.importReviewingDraft = true;
+			api.pendingAIContinuation = { kind: 'butler' };
+			api.dictateRecipe();
+		});
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importReviewingDraft, true);
+		assert.equal(api.toastText, 'Sign in to use voice transcription.');
+
+		// Closing auth restores 'import', and closing 'import' clears resumeDialog.
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, 'import');
+		assert.equal(api.resumeDialog, '');
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, '');
+
+		// 2. Signed-in shopping dictation without API key redirects to voice settings with
+		// resumeDialog='' so closing Settings returns directly to the Shopping page (#117).
+		authUser = {
+			id: 'user-guards',
+			householdId: 'hh-guards',
+			name: 'Chef',
+			email: 'chef@example.com',
+			emailVerified: true
+		};
+		svelteClient.flush(() => {
+			api.user = authUser;
+		});
+		svelteClient.flush(() => {
+			api.page = 'shopping';
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = '';
+			api.pendingAIContinuation = { kind: 'butler' };
+			api.dictateShopping();
+		});
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.toastText, 'Add a voice API key in Voice input settings.');
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'shopping');
+
+		// 3. Ready recipe dictation opens 'import' and flips reviewingDraft=false so recording starts
+		// on the source form (#117), and closing 'import' cancels the active voice session.
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = 'gsk_ready';
+			api.importReviewingDraft = true;
+			api.dictateRecipe();
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importReviewingDraft, false);
+		assert.deepEqual(startedProviders, ['groq']);
+
+		const settleAsync = async () => {
+			for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
+			svelteClient.flush();
+		};
+
+		// 4. openButlerControl('settings' / 'voice-settings') preserves voice dialogs in resumeDialog,
+		// while plain openSettings() from non-voice modals clears resumeDialog & pendingAIContinuation.
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.openButlerControl('voice-settings');
+		});
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		await settleAsync();
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(api.modal, 'pantry');
+
+		svelteClient.flush(() => {
+			api.modal = 'plan';
+			api.resumeDialog = 'pantry';
+			api.pendingAIContinuation = { kind: 'butler' };
+		});
+		await api.openSettings();
+		svelteClient.flush();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// 5. openVoiceSettings falls back to voiceTarget for 'pantry'/'import' and '' for 'shopping'.
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceTarget = 'import';
+			api.openVoiceSettings();
+		});
+		assert.equal(api.resumeDialog, 'import');
+		await settleAsync();
+		svelteClient.flush(() => {
+			api.modal = '';
+			api.voiceTarget = 'shopping';
+			api.openVoiceSettings();
+		});
+		assert.equal(api.resumeDialog, '');
+		await settleAsync();
+
+		// 6. retryVoiceTranscription routes auth/settings redirects through redirectVoicePlan, surfaces
+		// the 142-char browser retry error, and retries cloud transcription when ready.
+		const retained = new StubVoiceCapture();
+		retained.hasRetainedAudio = true;
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.voiceProvider = 'browser';
+			api.seedRetainedVoiceCapture(retained, 'pantry');
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.equal(api.voiceError.length, 142);
+		assert.equal(api.voiceRetained, true);
+
+		svelteClient.flush(() => {
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = '';
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+
+		svelteClient.flush(() => {
+			api.closeDialog();
+			api.voiceApiKey = 'gsk_ready';
+		});
+		await api.retryVoiceTranscription();
+		svelteClient.flush();
+		assert.deepEqual(retriedProviders, ['groq']);
+
+		const beforeCancel = cancelledCount;
+		svelteClient.flush(() => {
+			api.modal = 'pantry';
+			api.seedRetainedVoiceCapture(retained, 'pantry');
+			api.closeDialog();
+		});
+		assert.equal(cancelledCount, beforeCancel + 1);
+		assert.equal(api.voiceTarget, '');
+		await settleAsync();
+	} finally {
+		harness.dispose();
 	}
 });
