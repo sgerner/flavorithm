@@ -8,6 +8,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import {
 	createLabelDisambiguator,
 	disambiguateLabels,
@@ -394,6 +395,7 @@ const primitiveModMap: Record<string, unknown> = {
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
+	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': { focusTrap: () => ({}) },
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
@@ -403,6 +405,18 @@ const primitiveModMap: Record<string, unknown> = {
 		motionDuration: () => 0,
 		prefersReducedMotion: () => true
 	}
+};
+
+const DialogCloseButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/DialogCloseButton.svelte'),
+		'src/lib/components/DialogCloseButton.svelte'
+	),
+	primitiveModMap
+);
+primitiveModMap['#lib/components/DialogCloseButton.svelte'] = {
+	__esModule: true,
+	default: DialogCloseButtonServer
 };
 
 const ToggleButtonServer = loadServerComponent(
@@ -605,8 +619,16 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		pantryDraft: PantryDraft | null;
 	};
 
+	const baseModMapWithClose: Record<string, unknown> = {
+		...baseModMap,
+		'#lib/components/DialogCloseButton.svelte': {
+			__esModule: true,
+			default: DialogCloseButtonServer
+		}
+	};
+
 	const renderPage = (setup: (api: PageHarness) => void) => {
-		const PageServer = loadServerComponent(pageServerJs, baseModMap, {
+		const PageServer = loadServerComponent(pageServerJs, baseModMapWithClose, {
 			__onAriaLabelsPageInit: (api: PageHarness) => setup(api)
 		});
 		return parseHtml(
@@ -614,6 +636,26 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 			}).body
 		);
+	};
+
+	const assertPageLandmarksUniqueAndPrefixSafe = (
+		doc: HtmlElement,
+		idMap: Map<string, HtmlElement>,
+		context: string
+	): string[] => {
+		const sidebar = idMap.get('kitchen-sidebar');
+		assert.ok(sidebar, `expected #kitchen-sidebar in ${context}`);
+		assertButtonsUniqueAndPrefixSafe(sidebar, idMap, `${context} (#kitchen-sidebar)`);
+
+		const topbar = queryAll(doc, (el) => hasClass(el, 'topbar'))[0];
+		assert.ok(topbar, `expected .topbar in ${context}`);
+		assertButtonsUniqueAndPrefixSafe(topbar, idMap, `${context} (.topbar)`);
+
+		const mainContent = queryAll(doc, (el) => hasClass(el, 'main-content'))[0];
+		assert.ok(mainContent, `expected .main-content in ${context}`);
+		return assertButtonsUniqueAndPrefixSafe(mainContent, idMap, `${context} (.main-content)`, {
+			excludeAncestorClasses: ['mobile-pantry-actions']
+		});
 	};
 
 	// 1. Recipe cards (saved + unsaved + colliding recipe title) & .save-recipe guardrail
@@ -637,14 +679,10 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		api.kitchen = state;
 	});
 	const discoverIds = buildIdMap(discoverDoc);
-	// .mobile-pantry-actions is display:none on desktop while .inspiration-banner is display:none on mobile
-	const discoverNames = assertButtonsUniqueAndPrefixSafe(
+	const discoverNames = assertPageLandmarksUniqueAndPrefixSafe(
 		discoverDoc,
 		discoverIds,
-		'Discover cards',
-		{
-			excludeAncestorClasses: ['mobile-pantry-actions']
-		}
+		'Discover cards'
 	);
 	assert.equal(discoverNames.includes('Save recipe Lemon Pasta'), true);
 	assert.equal(discoverNames.includes('Save recipe Lemon Pasta (2)'), true);
@@ -692,7 +730,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		api.kitchen = state;
 	});
 	const pantryIds = buildIdMap(pantryDoc);
-	const pantryNames = assertButtonsUniqueAndPrefixSafe(pantryDoc, pantryIds, 'Pantry lots');
+	const pantryNames = assertPageLandmarksUniqueAndPrefixSafe(pantryDoc, pantryIds, 'Pantry lots');
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate}`), true);
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate} (2)`), true);
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDateAlt}`), true);
@@ -736,7 +774,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		};
 	});
 	const editingPantryIds = buildIdMap(editingPantryDoc);
-	const editingPantryNames = assertButtonsUniqueAndPrefixSafe(
+	const editingPantryNames = assertPageLandmarksUniqueAndPrefixSafe(
 		editingPantryDoc,
 		editingPantryIds,
 		'Pantry inline editing'
