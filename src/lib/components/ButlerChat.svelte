@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import {
-		X,
 		Send,
 		Check,
 		RotateCcw,
@@ -15,6 +14,9 @@
 		Download,
 		Pause
 	} from '@lucide/svelte';
+	import { BASIL_CHAT_LABEL } from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
+	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
@@ -283,18 +285,23 @@
 </script>
 
 <button
+	type="button"
 	class="butler-launcher"
 	class:waiting={busy || syncing}
 	class:motion-paused={paused}
 	bind:this={launcher}
 	onclick={toggle}
 	aria-expanded={open}
-	aria-controls="butler-panel"
-	aria-label={open ? 'Close Basil chat' : 'Chat with Basil, your kitchen butler'}
-	title="Chat with Basil"
+	aria-controls={open ? 'butler-panel' : undefined}
+	aria-label={BASIL_CHAT_LABEL}
+	title={BASIL_CHAT_LABEL}
 >
 	<BasilAvatar {mood} size={32} active={false} /><span>Basil</span>
-	{#if busy || syncing}<LoaderCircle size={13} class="spin launcher-spinner" />{/if}
+	{#if busy || syncing}<LoaderCircle
+			size={13}
+			class="spin launcher-spinner"
+			aria-hidden="true"
+		/>{/if}
 </button>
 
 {#if open}
@@ -322,22 +329,22 @@
 				<h2>Basil</h2>
 				<p>{status}</p>
 			</div>
-			<button
-				type="button"
+			<ToggleButton
 				class="icon-button"
-				aria-pressed={paused}
-				aria-label="Pause animations"
+				pressed={paused}
+				label="Pause animations"
 				title="Pause animations"
-				onclick={togglePause}><Pause size={17} /></button
+				onclick={togglePause}><Pause size={17} aria-hidden="true" /></ToggleButton
 			>
 			<button
+				type="button"
 				class="icon-button"
 				onclick={clear}
 				disabled={working || messages.length === 0}
 				aria-label="Clear conversation"
-				title="Clear conversation"><RotateCcw size={17} /></button
+				title="Clear conversation"><RotateCcw size={17} aria-hidden="true" /></button
 			>
-			<button class="icon-button" onclick={close} aria-label="Close chat"><X size={20} /></button>
+			<DialogCloseButton size={20} onclick={close} />
 		</header>
 		{#if busy || syncing}<div class="request-progress" aria-hidden="true"></div>{/if}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable transcript needs keyboard focus.) -->
@@ -572,14 +579,17 @@
 		color: var(--muted);
 		font-size: 11px;
 	}
-	.icon-button {
+	header :global(.icon-button) {
 		padding: 10px;
 		border-radius: 8px;
 	}
-	.icon-button:hover {
+	header
+		:global(
+			.icon-button:hover:not(:disabled):not([aria-disabled='true']):not([aria-pressed='true'])
+		) {
 		background: var(--wash);
 	}
-	.icon-button[aria-pressed='true'] {
+	header :global(.icon-button[aria-pressed='true']) {
 		background: var(--ink);
 		color: var(--surface);
 	}
@@ -846,6 +856,12 @@
 			outline-offset: 2px;
 			box-shadow: none;
 		}
+		header :global(.icon-button[aria-pressed='true']) {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
+		}
 		.butler-transcript:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
@@ -940,6 +956,10 @@
 		}
 	}
 	@media (pointer: coarse) {
+		.butler-launcher {
+			min-width: 44px;
+			min-height: 44px;
+		}
 		textarea {
 			font-size: 16px;
 		}
@@ -973,7 +993,7 @@
 			font-size: 10px;
 			line-height: 1.2;
 		}
-		header .icon-button {
+		header :global(.icon-button) {
 			min-width: 32px;
 			min-height: 32px;
 			padding: 6px;

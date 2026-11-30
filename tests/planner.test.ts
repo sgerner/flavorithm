@@ -8,6 +8,7 @@ import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -401,6 +402,34 @@ const noopComponentModule = Object.assign(noopComponent, {
 });
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
+const dialogCloseButtonServerJs = ts.transpileModule(
+	compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
+		filename: 'src/lib/components/DialogCloseButton.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+const dialogCloseButtonExports: { default?: any } = {};
+runInNewContext(dialogCloseButtonServerJs, {
+	exports: dialogCloseButtonExports,
+	Boolean,
+	require: (id: string) => {
+		const coreMap: Record<string, unknown> = {
+			svelte,
+			'svelte/internal/disclose-version': {},
+			'svelte/internal/server': svelteServer,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod
+		};
+		if (id in coreMap) return coreMap[id];
+		throw new Error(`Unexpected DialogCloseButton dependency ${id}`);
+	}
+});
+const dialogCloseButtonModule = Object.assign(dialogCloseButtonExports.default, {
+	__esModule: true,
+	default: dialogCloseButtonExports.default
+});
+
 const modalDialogServerJs = ts.transpileModule(
 	compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
 		filename: 'src/lib/components/ModalDialog.svelte',
@@ -417,6 +446,8 @@ runInNewContext(modalDialogServerJs, {
 			'svelte/internal/disclose-version': {},
 			'svelte/internal/server': svelteServer,
 			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
 			'#lib/focus.ts': { focusTrap: () => ({}) },
 			'#lib/motion.ts': { backdropMotion: () => ({}), dialogMotion: () => ({}) }
 		};
@@ -437,12 +468,14 @@ function createModuleMap() {
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
