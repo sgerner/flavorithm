@@ -746,10 +746,10 @@ export function getCodexDeviceAttemptMeta(id: string) {
 		exchanging: Boolean(row.exchanging)
 	};
 }
-export function deleteCodexDeviceAttempt(id: string, leaseToken?: string, maxLeaseUntil?: number) {
+export function deleteCodexDeviceAttempt(id: string, leaseToken?: string) {
 	db.prepare(
-		'DELETE FROM codex_device_attempts WHERE id = ? AND (? IS NULL OR lease_token = ?) AND (? IS NULL OR lease_until <= ?)'
-	).run(id, leaseToken ?? null, leaseToken ?? null, maxLeaseUntil ?? null, maxLeaseUntil ?? null);
+		'DELETE FROM codex_device_attempts WHERE id = ? AND (? IS NULL OR lease_token = ?)'
+	).run(id, leaseToken ?? null, leaseToken ?? null);
 }
 export function claimCodexDeviceAttempt(id: string, leaseToken: string, nextPoll: number) {
 	const now = Date.now();
@@ -800,4 +800,15 @@ export function completeCodexDeviceAttempt(id: string, leaseToken: string, commi
 		db.exec('ROLLBACK');
 		throw error;
 	}
+}
+export function deleteUnleasedCodexDeviceAttempt(id: string, userId: string, now = Date.now()) {
+	return (
+		Number(
+			db
+				.prepare(
+					'DELETE FROM codex_device_attempts WHERE id = ? AND user_id = ? AND lease_until <= ?'
+				)
+				.run(id, userId, now).changes
+		) === 1
+	);
 }

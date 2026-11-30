@@ -245,6 +245,39 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
 		);
 		assert.equal(completedOverStaleFileKey.connected, true);
 
+		// Fallback-decrypted expired attempts check session and origin binding before returning 410 or deleting.
+		rmSync(join(dir, 'oauth.key'), { force: true });
+		const expiringFallback = runStep(
+			dir,
+			now,
+			`
+ const login = await device.startCodexDevice(input,fetcher);
+ console.log(JSON.stringify({...input,loginId:login.loginId,expiresAt:login.expiresAt}));`,
+			started,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		writeFileSync(join(dir, 'oauth.key'), staleFileKey, { mode: 0o600 });
+		now = expiringFallback.expiresAt + 1;
+		runStep(
+			dir,
+			now,
+			`
+ const secondLogin = await db.loginUser('hosted-codex@example.com','correct horse battery');
+ const wrongSession = {...input,sessionBinding:db.getSessionBinding(secondLogin.token)};
+ await assert.rejects(device.pollCodexDevice(wrongSession,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(wrongSession),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ const wrongOrigin = {...input,appUrl:new URL('https://other.flavorithm.example')};
+ await assert.rejects(device.pollCodexDevice(wrongOrigin,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(wrongOrigin),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ await assert.rejects(device.pollCodexDevice(input,fetcher),{status:410});
+ assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId),null);
+ console.log('{}');`,
+			expiringFallback,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+
 		// Start an attempt under staleFileKey, then remove oauth.key so neither oauth.key nor configuredKey can decrypt it.
 		const unreadableAttempt = runStep(
 			dir,
@@ -257,23 +290,20 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
 		);
 		rmSync(join(dir, 'oauth.key'), { force: true });
 		now += 6000;
-		// Another user or an active worker lease cannot delete the unreadable attempt; once unleased, the owner's poll cleans it up with 404.
+		// Another user or an active worker lease cannot delete the unreadable attempt across poll or cancel; once unleased/expired, the owner's poll cleans it up with 404.
 		runStep(
 			dir,
 			now,
 			`
  const stranger = await db.registerUser('Stranger','stranger@example.com','correct horse battery');
- await assert.rejects(
-  device.pollCodexDevice(
-   {userId:stranger.user.id,sessionBinding:db.getSessionBinding(stranger.token),appUrl:new URL('https://flavorithm.example'),loginId:input.loginId},
-   fetcher
-  ),
-  {status:404}
- );
+ const strangerInput = {userId:stranger.user.id,sessionBinding:db.getSessionBinding(stranger.token),appUrl:new URL('https://flavorithm.example'),loginId:input.loginId};
+ await assert.rejects(device.pollCodexDevice(strangerInput,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(strangerInput),{status:404});
  assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
  assert.equal(storage.claimCodexDeviceAttempt(input.loginId,'active-worker',Date.now()+5000),true);
  await assert.rejects(device.pollCodexDevice(input,fetcher),{status:404});
- assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ assert.throws(() => device.cancelCodexDevice(input),{status:404});
+ assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId)?.leaseToken,'active-worker');
  console.log('{}');`,
 			unreadableAttempt,
 			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
