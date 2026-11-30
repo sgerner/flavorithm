@@ -1870,14 +1870,17 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 			...dataMod.createNewUserState(),
 			pantry: [
 				{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', category: 'Pantry' },
-				{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', category: 'Spices' }
+				{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', category: 'Spices' },
+				{ id: 'flour', name: 'Flour', quantity: 1.004, unit: 'cup', category: 'Baking' }
 			]
 		};
 	});
 	assert.match(pantryRender.html, /class="pantry-amount[^"]*">0\.33 cup<\/span>/);
 	assert.match(pantryRender.html, /class="pantry-amount[^"]*">0\.0025 tsp<\/span>/);
-	assert.doesNotMatch(pantryRender.html, /0\.333333/);
+	assert.match(pantryRender.html, /class="pantry-amount[^"]*">1 cup<\/span>/);
+	assert.doesNotMatch(pantryRender.html, /0\.333333|1\.004/);
 	assert.equal(pantryRender.api.kitchen.pantry[0]?.quantity, 0.333333);
+	assert.equal(pantryRender.api.kitchen.pantry[2]?.quantity, 1.004);
 
 	const shoppingReadRender = renderPlannerHtml((api) => {
 		api.ready = true;
@@ -1886,13 +1889,16 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 			...dataMod.createNewUserState(),
 			shopping: [
 				{ id: 's1', name: 'Milk', quantity: 1.666667, unit: 'L', checked: false },
-				{ id: 's2', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true }
+				{ id: 's2', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true },
+				{ id: 's3', name: 'Flour', quantity: 1.001, unit: 'cup', checked: false }
 			]
 		};
 	});
 	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">1\.67 L<button/);
 	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">0\.0025 tsp<button/);
-	assert.doesNotMatch(shoppingReadRender.html, /1\.666667/);
+	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">1 cup<button/);
+	assert.doesNotMatch(shoppingReadRender.html, /1\.666667|1\.001/);
+	assert.equal(shoppingReadRender.api.kitchen.shopping[2]?.quantity, 1.001);
 	const enabledShareIdx = shoppingReadRender.html.indexOf('Share list</button>');
 	assert.notEqual(enabledShareIdx, -1);
 	const enabledShareButton = shoppingReadRender.html.slice(

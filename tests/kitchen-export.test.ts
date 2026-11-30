@@ -11,7 +11,7 @@ import * as svelte from 'svelte';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
-const domainMod = await import('../src/lib/domain.ts');
+const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
@@ -68,7 +68,6 @@ function renderSyncStatusHtml(props: {
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
-		'#lib/domain.ts': domainMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
@@ -862,19 +861,32 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
 });
 
-test('SyncStatus formats scalar .quantity and object item.quantity conflicts without trailing spaces on empty units', () => {
+test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
+	assert.equal(formatRecipeQuantity(1.001), '1');
+	assert.equal(formatRecipeQuantity(1.004), '1');
+	assert.equal(formatRecipeQuantity(0.00251), '0.0025');
+	assert.equal(formatRecipeQuantity(0.00254), '0.0025');
+
 	const kitchen = createNewUserState();
 	kitchen.pantry = [
-		{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', category: 'Pantry' },
-		{ id: 'eggs', name: 'Eggs', quantity: 0.333333, unit: '', category: 'Dairy' }
+		{ id: 'oil', name: 'Olive oil', quantity: 1.001, unit: 'cup', category: 'Pantry' },
+		{ id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' }
 	];
 	kitchen.shopping = [
-		{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: false }
+		{ id: 'saffron', name: 'Saffron', quantity: 0.00251, unit: 'tsp', checked: false }
+	];
+	kitchen.recipes = [
+		{
+			...createInitialState().recipes[0],
+			id: 'r1',
+			title: 'Saffron Risotto'
+		}
 	];
 	kitchen.meals = [
 		{ id: 'dinner', date: '2026-11-28', slot: 'Dinner', recipeId: 'r1', servings: 4 }
 	];
 
+	const longPaddedName = `Artisanal Cold-Pressed Extra Virgin Olive Oil (${'A'.repeat(150)})`;
 	const reviewHtml = renderSyncStatusHtml({
 		kitchen,
 		online: true,
@@ -883,42 +895,72 @@ test('SyncStatus formats scalar .quantity and object item.quantity conflicts wit
 		syncing: false,
 		review: true,
 		conflicts: [
-			{ path: 'kitchen.pantry[oil].quantity', local: 0.333333, remote: 1.666667 },
-			{ path: 'kitchen.shopping[saffron].quantity', local: 0.0025, remote: 0.001667 },
+			{ path: 'kitchen.pantry[oil].quantity', local: 1.001, remote: 1.004 },
+			{ path: 'kitchen.shopping[saffron].quantity', local: 0.00251, remote: 0.00254 },
 			{
 				path: 'kitchen.pantry[eggs]',
-				local: { id: 'eggs', name: 'Eggs', quantity: 0.333333, unit: '', category: 'Dairy' },
-				remote: undefined
+				local: { id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' },
+				remote: { id: 'eggs', name: 'Eggs', quantity: 1.004, unit: '', category: 'Dairy' }
 			},
 			{
 				path: 'kitchen.pantry[oil]',
 				local: {
 					id: 'oil',
 					name: 'Olive oil',
-					quantity: 1.666667,
+					quantity: 1.001,
 					unit: 'cup',
 					category: 'Pantry'
 				},
 				remote: {
 					id: 'oil',
 					name: 'Olive oil',
-					quantity: 0.333333,
+					quantity: 1.004,
 					unit: 'cup',
 					category: 'Pantry'
+				}
+			},
+			{
+				path: 'kitchen.recipes[r1].ingredients',
+				local: [{ name: 'Saffron', quantity: 0.00251, unit: 'tsp' }],
+				remote: [{ name: 'Saffron', quantity: 0.00254, unit: 'tsp' }]
+			},
+			{
+				path: 'kitchen.shopping[saffron]',
+				local: {
+					id: 'saffron',
+					name: longPaddedName,
+					quantity: 1.001,
+					unit: 'tsp',
+					checked: false
+				},
+				remote: {
+					id: 'saffron',
+					name: longPaddedName,
+					quantity: 1.004,
+					unit: 'tsp',
+					checked: false
 				}
 			},
 			{ path: 'kitchen.meals[dinner].servings', local: 4, remote: 2 }
 		]
 	});
 
-	assert.match(reviewHtml, /Your value: 0\.33<\/div>/);
-	assert.match(reviewHtml, /Household value: 1\.67<\/div>/);
-	assert.match(reviewHtml, /Your value: 0\.0025<\/div>/);
-	assert.match(reviewHtml, /Household value: 0\.0017<\/div>/);
-	assert.match(reviewHtml, /Your value: Eggs · 0\.33<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Eggs · 0\.33 /);
-	assert.match(reviewHtml, /Your value: Olive oil · 1\.67 cup<\/div>/);
-	assert.match(reviewHtml, /Household value: Olive oil · 0\.33 cup<\/div>/);
+	assert.match(reviewHtml, /Your value: 1\.001<\/div>/);
+	assert.match(reviewHtml, /Household value: 1\.004<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Your value: 1<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Household value: 1<\/div>/);
+	assert.match(reviewHtml, /Your value: 0\.00251<\/div>/);
+	assert.match(reviewHtml, /Household value: 0\.00254<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Your value: 0\.0025<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Household value: 0\.0025<\/div>/);
+	assert.match(reviewHtml, /Your value: Eggs · 1\.001<\/div>/);
+	assert.match(reviewHtml, /Household value: Eggs · 1\.004<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Eggs · 1\.00[14] /);
+	assert.match(reviewHtml, /Your value: Olive oil · 1\.001 cup<\/div>/);
+	assert.match(reviewHtml, /Household value: Olive oil · 1\.004 cup<\/div>/);
+	assert.match(reviewHtml, /Your value: Saffron · 0\.00251 tsp<\/div>/);
+	assert.match(reviewHtml, /Household value: Saffron · 0\.00254 tsp<\/div>/);
+	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
+	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
 	assert.match(reviewHtml, /Your value: 4<\/div>/);
-	assert.doesNotMatch(reviewHtml, /0\.333333|1\.666667|0\.001667/);
 });
