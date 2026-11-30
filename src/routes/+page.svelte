@@ -749,7 +749,6 @@
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
-	let chatGPTLoaded = false;
 	let publicCatalogPromise: Promise<{ providers: CatalogProvider[] }> | null = null;
 	let catalogPromise: Promise<void> | null = null;
 	let connectionModel = $derived(
@@ -1801,7 +1800,6 @@
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
 								chatGPT = result;
-								chatGPTLoaded = true;
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
@@ -2305,7 +2303,6 @@
 		connectionBusy = false;
 		chatGPTAuthorizationUrl = '';
 		chatGPTDevice = null;
-		chatGPTLoaded = false;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
@@ -2319,7 +2316,10 @@
 		);
 		const version = ++catalogVersion;
 		const owner = user.id;
-		catalogLoading = !skipPublicCatalog || Boolean(connectionsTask) || Boolean(initialAccountId);
+		catalogLoading =
+			!skipPublicCatalog ||
+			Boolean(initialAccountId) ||
+			Boolean(connectionsTask && kitchen.preferences.provider === 'chatgpt');
 		catalogError = '';
 		const run = runConcurrentModelCatalog({
 			connectionsTask,
@@ -2432,7 +2432,6 @@
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
 		chatGPT = result;
-		chatGPTLoaded = true;
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
@@ -2467,12 +2466,7 @@
 				resetAccountForms(user);
 				return result;
 			},
-			loadConnectionsAndCatalog: () =>
-				loadModelCatalog(
-					!chatGPTLoaded || kitchen.preferences.provider === 'chatgpt'
-						? refreshConnections()
-						: undefined
-				),
+			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;

@@ -954,12 +954,12 @@ test('runConcurrentModelCatalog skips fetchPublicCatalog when skipPublicCatalog 
 	assert.deepEqual(observedAccountModels, ['acct-entitled-gpt']);
 });
 
-test('Settings sequence openSettings, changeConnection(openai), changeConnection(anthropic), openSettings parses /api/models once, builds options once, and calls /api/connections/chatgpt once', async () => {
+let cachedSettingsClientScriptJs: string | null = null;
+
+async function createSettingsWorkflowHarness() {
 	const { readFileSync } = await import('node:fs');
 	const { createRequire } = await import('node:module');
 	const { runInNewContext } = await import('node:vm');
-	const ts = (await import('typescript')).default;
-	const { compile } = await import('svelte/compiler');
 	const svelte = await import('svelte');
 	const svelteAnimate = await import('svelte/animate');
 	const actionLabelsMod = await import('../src/lib/action-labels.ts');
@@ -1002,12 +1002,15 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		return aiConnectionsMod.buildConnectionOptions(providers);
 	};
 
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
-		`
+	if (!cachedSettingsClientScriptJs) {
+		const ts = (await import('typescript')).default;
+		const { compile } = await import('svelte/compiler');
+		const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+		const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+		const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+		const hookedPageSource =
+			rawPageSource.slice(0, instanceEnd) +
+			`
 		(globalThis as any).__onSettingsWorkflowInit?.({
 			get user() { return user; },
 			set user(v: User | null) { user = v; },
@@ -1015,6 +1018,10 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 			set kitchen(v: AppState) { kitchen = v; },
 			get providers() { return providers; },
 			get accountModels() { return accountModels; },
+			get chatGPT() { return chatGPT; },
+			get activeChatGPTAccount() { return activeChatGPTAccount; },
+			get usingHostAI() { return usingHostAI; },
+			get catalogLoading() { return catalogLoading; },
 			get connectionModel() { return connectionModel; },
 			get modal() { return modal; },
 			set syncReady(v: boolean) { syncReady = v; },
@@ -1027,23 +1034,30 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 			closeDialog
 		});
 		` +
-		rawPageSource.slice(instanceEnd);
-	const scriptEnd =
-		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedPageSource.slice(0, scriptEnd), {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+			rawPageSource.slice(instanceEnd);
+		const scriptEnd =
+			hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+			'</script>'.length;
+		cachedSettingsClientScriptJs = ts.transpileModule(
+			compile(hookedPageSource.slice(0, scriptEnd), {
+				filename: 'src/routes/+page.svelte',
+				generate: 'client'
+			}).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+	}
+	const clientScriptJs = cachedSettingsClientScriptJs;
 
 	const noopComponent = () => {};
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	let publicCatalogRequests = 0;
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
 	let hostState: { model: string } | null = null;
+	let personalAccountsState = [
+		{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
+		{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
+	];
 	const accountCatalogRequests: string[] = [];
 	const observedCaches: Array<string | undefined> = [];
 
@@ -1073,11 +1087,29 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		]
 	});
 
+	type HarnessAccount = {
+		id: string;
+		label: string;
+		connected: boolean;
+		planEnabled: boolean;
+	};
+
 	type HarnessApi = {
 		user: User | null;
 		kitchen: AppState;
 		readonly providers: import('../src/lib/ai-connections.ts').CatalogProvider[];
 		readonly accountModels: import('../src/lib/ai-connections.ts').ConnectionModel[];
+		readonly chatGPT: {
+			hostAdmin?: boolean;
+			host?: { model: string } | null;
+			configured: boolean;
+			mode: string;
+			safeReason?: string;
+			accounts: HarnessAccount[];
+		};
+		readonly activeChatGPTAccount: HarnessAccount | undefined;
+		readonly usingHostAI: boolean;
+		readonly catalogLoading: boolean;
 		readonly connectionModel: import('../src/lib/ai-connections.ts').ResolvedConnectionModel;
 		readonly modal: string;
 		syncReady: boolean;
@@ -1181,12 +1213,12 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 								}
 							]
 						: []),
-					{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
-					{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
+					...personalAccountsState.map((account) => ({ ...account }))
 				]
 			});
 		}
 		if (url === '/api/models') {
+			publicCatalogRequests += 1;
 			observedCaches.push(init?.cache);
 			return {
 				ok: true,
@@ -1264,12 +1296,50 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 	};
 	runInNewContext(clientScriptJs, sandbox);
 
-	let renderedOptions = aiConnectionsMod.buildConnectionOptions([]);
 	const cleanup = svelteClient.effect_root(() => {
 		exportsObj.default?.(null, {
 			data: { authMode: 'local', loginUrl: null, logoutUrl: null }
 		});
 	});
+
+	return {
+		api,
+		aiConnectionsMod,
+		wrappedBuildConnectionOptions,
+		get publicCatalogRequests() {
+			return publicCatalogRequests;
+		},
+		get catalogParses() {
+			return catalogParses;
+		},
+		get optionBuilds() {
+			return optionBuilds;
+		},
+		get chatgptStatusRequests() {
+			return chatgptStatusRequests;
+		},
+		get hostState() {
+			return hostState;
+		},
+		set hostState(next: { model: string } | null) {
+			hostState = next;
+		},
+		get personalAccountsState() {
+			return personalAccountsState;
+		},
+		set personalAccountsState(next: HarnessAccount[]) {
+			personalAccountsState = next;
+		},
+		accountCatalogRequests,
+		observedCaches,
+		cleanup
+	};
+}
+
+test('Settings sequence openSettings, changeConnection(openai), changeConnection(anthropic), openSettings parses /api/models once, builds options once, skips /api/connections/chatgpt on API-key switches, and revalidates status on reopen', async () => {
+	const harness = await createSettingsWorkflowHarness();
+	const { api, aiConnectionsMod, wrappedBuildConnectionOptions } = harness;
+	let renderedOptions = aiConnectionsMod.buildConnectionOptions([]);
 
 	try {
 		api.user = {
@@ -1286,6 +1356,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		await api.openSettings();
 		renderedOptions = wrappedBuildConnectionOptions(api.providers);
 		assert.equal(renderedOptions.length, 4);
+		assert.equal(harness.chatgptStatusRequests, 1);
 
 		// Step 2: changeConnection('openai')
 		await api.changeConnection('openai');
@@ -1293,37 +1364,56 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 			// Simulate AIConnection reactive read with unchanged providers reference; WeakMap cache must hit.
 			assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
 		}
+		assert.equal(
+			harness.chatgptStatusRequests,
+			1,
+			'switching to openai must skip /api/connections/chatgpt'
+		);
 
 		// Step 3: changeConnection('anthropic')
 		await api.changeConnection('anthropic');
 		assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
+		assert.equal(
+			harness.chatgptStatusRequests,
+			1,
+			'switching to anthropic must skip /api/connections/chatgpt'
+		);
 
 		// Step 4: close and reopen openSettings() on an API-key provider
 		api.closeDialog();
 		await api.openSettings();
 		assert.equal(aiConnectionsMod.buildConnectionOptions(api.providers), renderedOptions);
 
-		assert.equal(catalogParses, 1, 'expected exactly 1 /api/models JSON parse across 4 steps');
-		assert.equal(optionBuilds, 1, 'expected options to be built once for the loaded catalog');
 		assert.equal(
-			chatgptStatusRequests,
+			harness.publicCatalogRequests,
 			1,
-			'expected exactly 1 /api/connections/chatgpt request across 4 steps'
+			'expected exactly 1 /api/models request across 4 steps'
 		);
-		assert.deepEqual(accountCatalogRequests, ['acct-1']);
+		assert.equal(
+			harness.catalogParses,
+			1,
+			'expected exactly 1 /api/models JSON parse across 4 steps'
+		);
+		assert.equal(harness.optionBuilds, 1, 'expected options to be built once for loaded catalog');
+		assert.equal(
+			harness.chatgptStatusRequests,
+			2,
+			'expected reopening Settings to revalidate /api/connections/chatgpt once'
+		);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
 
 		// Switching back to chatgpt refreshes connections once without re-parsing /api/models;
 		// then switching subscription accounts via onaccount (changeConnection()) fetches only that account's models.
 		await api.changeConnection('chatgpt');
-		assert.equal(catalogParses, 1);
-		assert.equal(chatgptStatusRequests, 2);
-		assert.deepEqual(accountCatalogRequests, ['acct-1', 'acct-1']);
+		assert.equal(harness.catalogParses, 1);
+		assert.equal(harness.chatgptStatusRequests, 3);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1']);
 
 		api.kitchen.preferences.chatgptAccountId = 'acct-2';
 		await api.changeConnection();
-		assert.equal(catalogParses, 1);
-		assert.equal(chatgptStatusRequests, 2, 'onaccount must skip /api/connections/chatgpt');
-		assert.deepEqual(accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
+		assert.equal(harness.catalogParses, 1);
+		assert.equal(harness.chatgptStatusRequests, 3, 'onaccount must skip /api/connections/chatgpt');
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
 		assert.deepEqual(
 			api.accountModels.map((m) => m.id),
 			['codex-acct-2']
@@ -1331,22 +1421,22 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 
 		// Manual refreshAISettings forces fresh /api/connections/chatgpt and /api/models reads.
 		await api.refreshAISettings();
-		assert.equal(catalogParses, 2);
-		assert.equal(chatgptStatusRequests, 3);
-		assert.equal(observedCaches.at(-1), 'no-cache');
+		assert.equal(harness.catalogParses, 2);
+		assert.equal(harness.chatgptStatusRequests, 4);
+		assert.equal(harness.observedCaches.at(-1), 'no-cache');
 
-		// clearAIConnectionState resets providers and cached connection flags so next openSettings reloads both.
+		// clearAIConnectionState resets providers so next openSettings reloads both.
 		api.kitchen.preferences.provider = 'openai';
 		api.clearAIConnectionState();
 		assert.equal(api.providers.length, 0);
 		await api.openSettings();
-		assert.equal(catalogParses, 3);
-		assert.equal(chatgptStatusRequests, 4);
+		assert.equal(harness.catalogParses, 3);
+		assert.equal(harness.chatgptStatusRequests, 5);
 
 		// #127 guards: ensureModelCatalog reuses loaded compact providers; connectionModel tracks omitted & text-only models.
 		api.kitchen.preferences.model = 'retired-gpt';
 		await api.ensureModelCatalog();
-		assert.equal(catalogParses, 3);
+		assert.equal(harness.catalogParses, 3);
 		assert.equal(api.connectionModel.catalogLoaded, true);
 		assert.equal(api.connectionModel.modelOmitted, true);
 		api.kitchen.preferences.model = 'o3-mini';
@@ -1355,20 +1445,20 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 
 		// #100/#134 Host AI vs personal override rules: Host AI preserves personal preferences and skips
 		// personal/host account catalog fetches until usePersonalAI is enabled, reusing cached compact providers.
-		hostState = { model: 'gpt-5-codex' };
+		harness.hostState = { model: 'gpt-5-codex' };
 		api.clearAIConnectionState();
 		api.kitchen.preferences.provider = 'chatgpt';
 		api.kitchen.preferences.chatgptAccountId = 'acct-1';
 		api.kitchen.preferences.model = 'codex-acct-1';
 		api.kitchen.preferences.reasoning = { effort: 'high' };
 		api.kitchen.preferences.usePersonalAI = undefined;
-		const priorAccountCalls = accountCatalogRequests.length;
+		const priorAccountCalls = harness.accountCatalogRequests.length;
 
 		await api.openSettings();
-		assert.equal(catalogParses, 4);
-		assert.equal(chatgptStatusRequests, 5);
+		assert.equal(harness.catalogParses, 4);
+		assert.equal(harness.chatgptStatusRequests, 6);
 		assert.equal(
-			accountCatalogRequests.length,
+			harness.accountCatalogRequests.length,
 			priorAccountCalls,
 			'Host AI default must not query personal or host ChatGPT account models'
 		);
@@ -1379,15 +1469,114 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		// Enabling personal AI override loads personal ChatGPT models while reusing cached /api/models and /api/connections/chatgpt.
 		api.kitchen.preferences.usePersonalAI = true;
 		await api.loadModelCatalog();
-		assert.equal(catalogParses, 4, 'personal override must reuse cached compact /api/models');
-		assert.equal(chatgptStatusRequests, 5, 'personal override must reuse loaded chatGPT status');
-		assert.equal(accountCatalogRequests.length, priorAccountCalls + 1);
-		assert.equal(accountCatalogRequests.at(-1), 'acct-1');
+		assert.equal(
+			harness.catalogParses,
+			4,
+			'personal override must reuse cached compact /api/models'
+		);
+		assert.equal(
+			harness.chatgptStatusRequests,
+			6,
+			'personal override must reuse loaded chatGPT status'
+		);
+		assert.equal(harness.accountCatalogRequests.length, priorAccountCalls + 1);
+		assert.equal(harness.accountCatalogRequests.at(-1), 'acct-1');
 		assert.deepEqual(
 			api.accountModels.map((m) => m.id),
 			['codex-acct-1']
 		);
 	} finally {
-		cleanup();
+		harness.cleanup();
+	}
+});
+
+test('same-user reopening Settings on a non-ChatGPT provider observes changed host model and personal connection status without refetching /api/models', async () => {
+	const harness = await createSettingsWorkflowHarness();
+	const { api } = harness;
+
+	try {
+		api.user = {
+			id: 'user-same-session',
+			householdId: 'home-same-session',
+			name: 'Grace Hopper',
+			email: 'grace@example.test'
+		};
+		api.kitchen = createNewUserState();
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4.1';
+		api.kitchen.preferences.chatgptAccountId = 'acct-1';
+		api.kitchen.preferences.usePersonalAI = true;
+		api.syncReady = true;
+
+		harness.hostState = { model: 'gpt-5-codex' };
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
+		];
+
+		// First open: loads compact /api/models once and reads initial host + personal connection status.
+		await api.openSettings();
+		const loadedProviders = api.providers;
+		assert.equal(harness.publicCatalogRequests, 1);
+		assert.equal(harness.catalogParses, 1);
+		assert.equal(harness.chatgptStatusRequests, 1);
+		assert.equal(api.chatGPT.host?.model, 'gpt-5-codex');
+		assert.equal(api.usingHostAI, false);
+		assert.equal(api.activeChatGPTAccount?.id, 'acct-1');
+		assert.equal(api.activeChatGPTAccount?.connected, true);
+
+		// Simulate another tab/admin updating the host model and disconnecting acct-1 while Settings is closed.
+		api.closeDialog();
+		harness.hostState = { model: 'gpt-5.2-codex' };
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: false, planEnabled: false },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
+		];
+
+		// Second open as the exact same user on saved provider 'openai' (no clearAIConnectionState):
+		// revalidates /api/connections/chatgpt and observes both mutations without refetching /api/models.
+		await api.openSettings();
+		assert.equal(
+			harness.publicCatalogRequests,
+			1,
+			'second open must not refetch the public /api/models catalog'
+		);
+		assert.equal(harness.catalogParses, 1, 'second open must not re-parse /api/models');
+		assert.equal(api.providers, loadedProviders, 'providers array identity must remain stable');
+		assert.equal(harness.chatgptStatusRequests, 2);
+		assert.equal(api.chatGPT.host?.model, 'gpt-5.2-codex');
+		assert.equal(api.activeChatGPTAccount?.id, 'acct-1');
+		assert.equal(api.activeChatGPTAccount?.connected, false);
+		assert.equal(api.activeChatGPTAccount?.planEnabled, false);
+		assert.equal(api.catalogLoading, false);
+
+		// Third open as the same user on saved provider 'anthropic' with usePersonalAI unset:
+		// observes Host AI activation and personal account removal without refetching /api/models.
+		api.closeDialog();
+		api.kitchen.preferences.provider = 'anthropic';
+		api.kitchen.preferences.model = 'claude-sonnet-4';
+		api.kitchen.preferences.usePersonalAI = undefined;
+		harness.hostState = { model: 'gpt-5.3-codex' };
+		harness.personalAccountsState = [];
+
+		await api.openSettings();
+		assert.equal(
+			harness.publicCatalogRequests,
+			1,
+			'reopening on anthropic must still reuse the cached public /api/models catalog'
+		);
+		assert.equal(harness.catalogParses, 1);
+		assert.equal(harness.chatgptStatusRequests, 3);
+		assert.equal(api.usingHostAI, true);
+		assert.equal(api.chatGPT.host?.model, 'gpt-5.3-codex');
+		assert.equal(api.kitchen.preferences.provider, 'anthropic');
+		assert.equal(api.kitchen.preferences.model, 'claude-sonnet-4');
+		assert.equal(
+			api.kitchen.preferences.chatgptAccountId,
+			undefined,
+			'reconcileChatGPTPreferences clears removed personal account ID on reopen'
+		);
+	} finally {
+		harness.cleanup();
 	}
 });
