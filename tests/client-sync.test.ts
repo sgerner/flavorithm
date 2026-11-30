@@ -816,6 +816,243 @@ test('in-flight reverts on compacted journals retire folded ancestors on GET fai
 	assert.equal(writerB.statuses.at(-1)?.pending, false);
 });
 
+test('multi-writer post-save cleanup still retires later acknowledged journals after an earlier writer error', async () => {
+	let clock = 1_000;
+	const user = makeUser('multi-retire-u', 'multi-retire-h');
+	const base = createNewUserState();
+	base.shopping.push({
+		id: 'milk',
+		name: 'whole milk',
+		quantity: 1,
+		unit: 'gallon',
+		checked: false
+	});
+	const editA = structuredClone(base);
+	editA.preferences.maxTime = 25;
+	const toggleA = structuredClone(base);
+	toggleA.preferences.maxTime = 30;
+	const editB = structuredClone(editA);
+	editB.shopping[0].checked = true;
+
+	// 1. Cleanup failure on writer-a does not skip retiring writer-b's acknowledged journal.
+	const cleanupStorage = memoryStorage();
+	const originalRemove = cleanupStorage.removeItem;
+	let blockWriterARemove = false;
+	const keyPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
+	const keyA = `${keyPrefix}writer-a`;
+	const keyB = `${keyPrefix}writer-b`;
+	cleanupStorage.removeItem = (key) => {
+		if (blockWriterARemove && key === keyA) {
+			throw new Error('Blocked removeItem for writer-a');
+		}
+		originalRemove(key);
+	};
+
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	let server = structuredClone(base);
+	let putCount = 0;
+
+	const writerA = harness({
+		user,
+		storage: cleanupStorage,
+		writerId: 'writer-a',
+		now: () => clock
+	});
+	writerA.controller.initialize(user, base, 'v1');
+	writerA.state = editA;
+	writerA.controller.stage(editA);
+
+	clock += 50;
+	const writerB = harness({
+		user,
+		storage: cleanupStorage,
+		writerId: 'writer-b',
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: putCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				putCount += 1;
+				server = requireValidState(state);
+				if (putCount === 1) return firstPut.promise;
+				return { state: structuredClone(server), etag: 'v3' };
+			}
+		})
+	});
+	assert.equal(writerB.controller.restore(user), true);
+	writerB.state = editB;
+	writerB.controller.stage(editB);
+	assert.ok(cleanupStorage.getItem(keyA));
+	assert.ok(cleanupStorage.getItem(keyB));
+
+	const inFlightPut = writerB.controller.sync();
+	for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCount, 1);
+
+	// Both writers stage newer writeIds while PUT is in flight whose deltas are already included in editB.
+	clock += 10;
+	writerA.state = toggleA;
+	writerA.controller.stage(toggleA);
+	clock += 10;
+	writerA.state = editA;
+	writerA.controller.stage(editA);
+
+	clock += 10;
+	writerB.state = editA;
+	writerB.controller.stage(editA);
+	clock += 10;
+	writerB.state = editB;
+	writerB.controller.stage(editB);
+
+	blockWriterARemove = true;
+	firstPut.resolve({ state: structuredClone(editB), etag: 'v2' });
+	await inFlightPut;
+	for (let tick = 0; tick < 10; tick += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	assert.equal(
+		putCount,
+		1,
+		'acknowledged later writer must not trigger a redundant continuation PUT'
+	);
+	assert.equal(cleanupStorage.getItem(keyB), null, 'writer-b journal must be retired from storage');
+	assert.ok(cleanupStorage.getItem(keyA), 'writer-a journal stayed unremovable while blocked');
+	assert.equal(writerB.controller.snapshot(), null);
+	assert.equal(writerB.statuses.at(-1)?.pending, false);
+	assert.equal(
+		writerB.statuses.at(-1)?.error,
+		'The server saved these changes, but acknowledged journal entries could not be retired.'
+	);
+
+	// Once writer-a's stuck slot clears and household state unchecks milk on v3, no stale writer-b baseline causes false conflicts.
+	blockWriterARemove = false;
+	cleanupStorage.removeItem(keyA);
+	const serverV3 = structuredClone(editB);
+	serverV3.shopping[0].checked = false;
+	const reloaded = harness({ user, storage: cleanupStorage, now: () => clock });
+	reloaded.controller.initialize(user, serverV3, 'v3');
+	assert.equal(reloaded.controller.snapshot(), null);
+	assert.deepEqual(reloaded.statuses.at(-1)?.conflicts, []);
+	assert.equal(reloaded.state.shopping[0]?.checked, false);
+
+	// 2. Rebase durability failure on writer-a keeps the first error while still retiring writer-b's acknowledged journal.
+	const rebaseStorage = memoryStorage();
+	const originalSet = rebaseStorage.setItem;
+	const originalRebaseRemove = rebaseStorage.removeItem;
+	let failWriterARebase = false;
+	let failWriterCRemove = false;
+	const keyC = `${keyPrefix}writer-c`;
+	rebaseStorage.setItem = (key, value) => {
+		if (failWriterARebase && key === keyA) {
+			throw new Error('QuotaExceededError');
+		}
+		originalSet(key, value);
+	};
+	rebaseStorage.removeItem = (key) => {
+		if (failWriterCRemove && key === keyC) {
+			throw new Error('Blocked removeItem for writer-c');
+		}
+		originalRebaseRemove(key);
+	};
+
+	const secondScenarioPut = deferred<{ state: AppState; etag: string }>();
+	let secondServer = structuredClone(base);
+	let secondPutCount = 0;
+
+	clock += 100;
+	const tabA = harness({ user, storage: rebaseStorage, writerId: 'writer-a', now: () => clock });
+	tabA.controller.initialize(user, base, 'v1');
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+
+	clock += 50;
+	const tabC = harness({ user, storage: rebaseStorage, writerId: 'writer-c', now: () => clock });
+	assert.equal(tabC.controller.restore(user), true);
+	const editC = structuredClone(editA);
+	editC.preferences.allergies = 'peanuts';
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	clock += 50;
+	const tabB = harness({
+		user,
+		storage: rebaseStorage,
+		writerId: 'writer-b',
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(secondServer),
+				etag: secondPutCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				secondPutCount += 1;
+				secondServer = requireValidState(state);
+				if (secondPutCount === 1) return secondScenarioPut.promise;
+				return { state: structuredClone(secondServer), etag: 'v3' };
+			}
+		})
+	});
+	assert.equal(tabB.controller.restore(user), true);
+	const editABC = structuredClone(editC);
+	editABC.shopping[0].checked = true;
+	tabB.state = editABC;
+	tabB.controller.stage(editABC);
+
+	const secondInFlight = tabB.controller.sync();
+	for (let tick = 0; tick < 10 && secondPutCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(secondPutCount, 1);
+
+	// writer-a stages a genuinely newer edit (needs rebase), while writer-b and writer-c double-toggle back to editABC.
+	clock += 10;
+	const newerA = structuredClone(editA);
+	newerA.preferences.maxTime = 15;
+	tabA.state = newerA;
+	tabA.controller.stage(newerA);
+
+	clock += 10;
+	tabB.state = editC;
+	tabB.controller.stage(editC);
+	clock += 10;
+	tabB.state = editABC;
+	tabB.controller.stage(editABC);
+
+	clock += 10;
+	tabC.state = editA;
+	tabC.controller.stage(editA);
+	clock += 10;
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	failWriterARebase = true;
+	failWriterCRemove = true;
+	secondScenarioPut.resolve({ state: structuredClone(editABC), etag: 'v2' });
+	await secondInFlight;
+
+	assert.equal(
+		rebaseStorage.getItem(keyB),
+		null,
+		'writer-b acknowledged journal must still be retired'
+	);
+	assert.equal(
+		tabB.statuses.find((status) => !status.syncing && status.error !== '')?.error,
+		'Earlier edits were saved, but newer edits could not be rebased durably.',
+		'first error from writer-a rebase must be kept separately even when later retirement fails'
+	);
+});
+
 test('unresolved conflicts retain the queue until an explicit resolution is chosen', async () => {
 	const user = makeUser();
 	const base = createNewUserState();

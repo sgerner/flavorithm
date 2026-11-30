@@ -735,8 +735,10 @@ export function createKitchenSync(options: {
 				? serverState
 				: sanitizeKitchenState(serverState);
 		const included = new Map(captured.map((record) => [record.writerId, record]));
+		let activeRemaining = [...remaining];
 		let error = '';
 		for (const record of remaining) {
+			if (!activeRemaining.includes(record)) continue;
 			const previous = included.get(record.writerId);
 			if (!previous || sameVersion(previous.pending, record.pending)) continue;
 			// This writer staged newer UI edits while its earlier snapshot was in flight. Rebase those
@@ -749,11 +751,15 @@ export function createKitchenSync(options: {
 				'local'
 			);
 			if (!merged.conflicts.length && equal(merged.state, normalizedServer)) {
-				error ||= retireJournalRecords(
+				const toRetire = recordsToRetireWith(activeRemaining, record);
+				const retireError = retireJournalRecords(
 					context,
-					recordsToRetireWith(remaining, record),
+					toRetire,
 					'The server saved these changes, but acknowledged journal entries could not be retired.'
 				);
+				if (retireError) error ||= retireError;
+				const retiredSet = new Set(toRetire);
+				activeRemaining = activeRemaining.filter((item) => !retiredSet.has(item));
 				continue;
 			}
 			const pending: PendingKitchen = {
@@ -778,6 +784,7 @@ export function createKitchenSync(options: {
 							: entry.pending
 				}))
 			};
+			activeRemaining = activeRemaining.map((item) => (item === record ? updated : item));
 			try {
 				if (enumerableStorage(options.storage)) writePendingJournal(options.storage, pending);
 				else writePending(options.storage, pending);
