@@ -962,6 +962,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 	const { compile } = await import('svelte/compiler');
 	const svelte = await import('svelte');
 	const svelteAnimate = await import('svelte/animate');
+	const actionLabelsMod = await import('../src/lib/action-labels.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
 	const butlerMod = await import('../src/lib/butler.ts');
@@ -1098,11 +1099,13 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
