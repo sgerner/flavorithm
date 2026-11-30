@@ -394,7 +394,11 @@ const coreModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/focus.ts': {
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
+	},
 	'#lib/identity-headers.ts': identityHeadersMod,
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
