@@ -2,7 +2,7 @@
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import { untrack } from 'svelte';
-	import type { FocusTrapOptions } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -386,9 +386,11 @@
 					<button
 						type="button"
 						class="text-button full nutrition-refresh-button"
-						onclick={nutrition}
-						disabled={busy}
 						aria-busy={busy}
+						use:busyAction={busy}
+						onclick={() => {
+							if (!busy) nutrition();
+						}}
 						>{busy
 							? 'Refreshing nutrition estimate…'
 							: 'Refresh nutrition estimate with AI'}</button
@@ -396,6 +398,10 @@
 					{#if busy && cancelHandler}<button
 							type="button"
 							class="secondary nutrition-cancel-button"
+							use:focusHandoff={{
+								within: '.nutrition-actions',
+								target: '.nutrition-refresh-button'
+							}}
 							onclick={cancelHandler}>Cancel</button
 						>{/if}
 				</div>

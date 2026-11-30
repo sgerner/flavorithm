@@ -500,7 +500,11 @@ function createModuleMap() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': noopComponentModule,
 		'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
