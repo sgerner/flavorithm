@@ -326,6 +326,10 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
+	kitchen.recipes.push(
+		{ ...structuredClone(kitchen.recipes[0]), id: 'risotto-1', title: 'Mushroom risotto' },
+		{ ...structuredClone(kitchen.recipes[1]), id: 'broth-2', title: 'Golden broth' }
+	);
 
 	let observedSchema: any;
 	const anthropicChat = (await runAIRequest(
@@ -398,6 +402,8 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const applied = applyButlerCommands(kitchen, anthropicChat.commands);
 	assert.equal(applied.state.preferences.diet, 'Mediterranean');
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'risotto-1')?.rating, 5);
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'broth-2')?.rating, 2);
 	assert.deepEqual(applied.state.preferences.ratings, {
 		...(kitchen.preferences.ratings ?? {}),
 		'risotto-1': 5,
