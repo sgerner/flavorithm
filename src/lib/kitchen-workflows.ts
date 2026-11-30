@@ -1115,29 +1115,6 @@ export function toggleRecipeBookmark(state: AppState, recipeId: string): AppStat
 	};
 }
 
-/**
- * Update a recipe's per-serving nutrition by ID and clear its stale flag when the recipe still
- * exists and its servings and ingredients match the snapshot used for estimation.
- */
-export function applyRefreshedNutrition(
-	state: AppState,
-	recipeId: string,
-	snapshot: Pick<Recipe, 'servings' | 'ingredients'>,
-	nutrition: Recipe['nutrition']
-): AppState {
-	const target = state.recipes.find((recipe) => recipe.id === recipeId);
-	if (!target || servingsOrIngredientsChanged(target, snapshot)) return state;
-	const updated: Recipe = {
-		...cloneRecipe(target),
-		nutrition: { ...nutrition },
-		nutritionStale: false
-	};
-	return {
-		...state,
-		recipes: state.recipes.map((recipe) => (recipe.id === recipeId ? updated : recipe))
-	};
-}
-
 const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 	'calories',
 	'fat',
@@ -1148,6 +1125,53 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 	'sugar',
 	'protein'
 ];
+
+function nutritionValuesChanged(
+	previous: Recipe['nutrition'],
+	updated: Recipe['nutrition']
+): boolean {
+	return NUTRITION_KEYS.some((key) => previous[key] !== updated[key]);
+}
+
+export type NutritionRefreshSnapshot = Pick<
+	Recipe,
+	'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'
+>;
+
+function nutritionRefreshSnapshotChanged(
+	current: NutritionRefreshSnapshot,
+	snapshot: NutritionRefreshSnapshot
+): boolean {
+	return (
+		servingsOrIngredientsChanged(current, snapshot) ||
+		nutritionValuesChanged(current.nutrition, snapshot.nutrition) ||
+		Boolean(current.nutritionStale) !== Boolean(snapshot.nutritionStale)
+	);
+}
+
+/**
+ * Update a recipe's per-serving nutrition by ID and clear its stale flag when the recipe still
+ * exists and its servings, ingredients, nutrition values, and stale status match the snapshot
+ * used for estimation.
+ */
+export function applyRefreshedNutrition(
+	state: AppState,
+	recipeId: string,
+	snapshot: NutritionRefreshSnapshot,
+	nutrition: Recipe['nutrition']
+): AppState {
+	const target = state.recipes.find((recipe) => recipe.id === recipeId);
+	if (!target || nutritionRefreshSnapshotChanged(target, snapshot)) return state;
+	const updated: Recipe = {
+		...cloneRecipe(target),
+		nutrition: { ...nutrition },
+		nutritionStale: false
+	};
+	return {
+		...state,
+		recipes: state.recipes.map((recipe) => (recipe.id === recipeId ? updated : recipe))
+	};
+}
 
 /**
  * Insert or update a recipe, track provenance, nutrition staleness, and ratings, and refresh
@@ -1163,7 +1187,7 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
-		previous && NUTRITION_KEYS.some((key) => previous.nutrition[key] !== updated.nutrition[key])
+		previous && nutritionValuesChanged(previous.nutrition, updated.nutrition)
 	);
 	const zeroNutrition = hasZeroNutrition(updated.nutrition);
 	if (nutritionChanged && !zeroNutrition) {

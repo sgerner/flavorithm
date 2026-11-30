@@ -1324,7 +1324,9 @@ test('applyRefreshedNutrition updates only matching target IDs including scraped
 	const initial = state({ recipes: [scrapedSaved, bystander] });
 	const snapshot = {
 		servings: scrapedSaved.servings,
-		ingredients: scrapedSaved.ingredients.map((item) => ({ ...item }))
+		ingredients: scrapedSaved.ingredients.map((item) => ({ ...item })),
+		nutrition: { ...scrapedSaved.nutrition },
+		nutritionStale: scrapedSaved.nutritionStale
 	};
 	const refreshedNutrition: Recipe['nutrition'] = {
 		calories: 420,
@@ -1347,6 +1349,36 @@ test('applyRefreshedNutrition updates only matching target IDs including scraped
 	assert.equal(refreshed.recipes[0].nutritionStale, false);
 	assert.equal(refreshed.recipes[1], bystander);
 
+	// Preserve unrelated recipe updates (title, tags, steps, rating, saved, hidden) made mid-flight.
+	const withUnrelatedUpdates = toggleRecipeBookmark(
+		saveEditedRecipe(initial, {
+			...scrapedSaved,
+			title: 'Smoky Chickpea Skillet',
+			tags: ['weeknight', 'skillet'],
+			steps: ['Warm olive oil, bloom spices, and crisp chickpeas.'],
+			rating: 5,
+			hidden: true
+		}),
+		'scraped-skillet'
+	);
+	const refreshedAfterUnrelated = applyRefreshedNutrition(
+		withUnrelatedUpdates,
+		'scraped-skillet',
+		snapshot,
+		refreshedNutrition
+	);
+	assert.deepEqual(refreshedAfterUnrelated.recipes[0].nutrition, refreshedNutrition);
+	assert.equal(refreshedAfterUnrelated.recipes[0].nutritionStale, false);
+	assert.equal(refreshedAfterUnrelated.recipes[0].title, 'Smoky Chickpea Skillet');
+	assert.deepEqual(refreshedAfterUnrelated.recipes[0].tags, ['weeknight', 'skillet']);
+	assert.deepEqual(refreshedAfterUnrelated.recipes[0].steps, [
+		'Warm olive oil, bloom spices, and crisp chickpeas.'
+	]);
+	assert.equal(refreshedAfterUnrelated.recipes[0].rating, 5);
+	assert.equal(refreshedAfterUnrelated.recipes[0].saved, false);
+	assert.equal(refreshedAfterUnrelated.recipes[0].hidden, true);
+	assert.equal(refreshedAfterUnrelated.recipes[1], bystander);
+
 	// Guard against ingredients or servings changing while inference is in flight.
 	const editedMidFlight = saveEditedRecipe(initial, {
 		...scrapedSaved,
@@ -1356,6 +1388,65 @@ test('applyRefreshedNutrition updates only matching target IDs including scraped
 		applyRefreshedNutrition(editedMidFlight, 'scraped-skillet', snapshot, refreshedNutrition),
 		editedMidFlight
 	);
+
+	// Guard against manual nutrition-only edits (both from stale and from fresh recipes) so the newer edit wins.
+	const manualNutritionFromStale = saveEditedRecipe(initial, {
+		...scrapedSaved,
+		nutrition: {
+			calories: 510,
+			fat: 19,
+			saturatedFat: 3,
+			sodium: 410,
+			carbs: 52,
+			fiber: 13,
+			sugar: 5,
+			protein: 33
+		}
+	});
+	assert.equal(manualNutritionFromStale.recipes[0].nutritionStale, false);
+	assert.equal(
+		applyRefreshedNutrition(
+			manualNutritionFromStale,
+			'scraped-skillet',
+			snapshot,
+			refreshedNutrition
+		),
+		manualNutritionFromStale
+	);
+
+	const bystanderSnapshot = {
+		servings: bystander.servings,
+		ingredients: bystander.ingredients.map((item) => ({ ...item })),
+		nutrition: { ...bystander.nutrition },
+		nutritionStale: bystander.nutritionStale
+	};
+	const manualNutritionFromFresh = saveEditedRecipe(initial, {
+		...bystander,
+		nutrition: {
+			...bystander.nutrition,
+			calories: 390,
+			protein: 26
+		}
+	});
+	assert.equal(
+		applyRefreshedNutrition(
+			manualNutritionFromFresh,
+			'bystander',
+			bystanderSnapshot,
+			refreshedNutrition
+		),
+		manualNutritionFromFresh
+	);
+
+	// Guard against stale-status changes even when servings, ingredients, and macro numbers still match.
+	const staleStatusChanged = state({
+		recipes: [{ ...bystander, nutritionStale: true }]
+	});
+	assert.equal(
+		applyRefreshedNutrition(staleStatusChanged, 'bystander', bystanderSnapshot, refreshedNutrition),
+		staleStatusChanged
+	);
+
 	assert.equal(
 		applyRefreshedNutrition(initial, 'deleted-recipe', snapshot, refreshedNutrition),
 		initial

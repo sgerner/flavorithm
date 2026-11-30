@@ -2018,7 +2018,112 @@ test('refreshNutrition safely handles closing or switching recipes, ingredient e
 		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.calories, 520);
 		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, true);
 
-		// 4. Household switch mid-flight discards stale household response cleanly.
+		// 4. Delayed response after editing nutrition ONLY before the estimate returns lets the newer manual edit win (both from stale and fresh baselines).
+		api.openRecipeDetail('recipe-a');
+		const nutritionOnlyFromStaleRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.openRecipeEditor((api.selected as Recipe | null)!);
+		api.saveEditedRecipe({
+			...api.editingRecipe!,
+			nutrition: {
+				...api.editingRecipe!.nutrition,
+				calories: 560,
+				protein: 36
+			}
+		});
+		assert.equal(api.toastMessage, 'Recipe updated.');
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.calories, 560);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.protein, 36);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, false);
+		pendingNutritionResolvers.shift()!({
+			calories: 410,
+			fat: 10,
+			saturatedFat: 2,
+			sodium: 310,
+			carbs: 55,
+			fiber: 11,
+			sugar: 6,
+			protein: 19
+		});
+		await nutritionOnlyFromStaleRefresh;
+		assert.equal(api.toastMessage, 'Recipe updated.');
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.calories, 560);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutrition.protein, 36);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-a')?.nutritionStale, false);
+		api.filter = 'High protein';
+		assert.deepEqual(
+			api.recipes.map((item) => item.id),
+			['recipe-a']
+		);
+		api.filter = 'For you';
+
+		// Also verify nutrition-only edits win when the recipe started fresh (nutritionStale: false).
+		api.openRecipeDetail('recipe-b');
+		const nutritionOnlyFromFreshRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.openRecipeEditor((api.selected as Recipe | null)!);
+		api.saveEditedRecipe({
+			...api.editingRecipe!,
+			nutrition: {
+				...api.editingRecipe!.nutrition,
+				calories: 445,
+				protein: 29
+			}
+		});
+		assert.equal(api.toastMessage, 'Recipe updated.');
+		pendingNutritionResolvers.shift()!({
+			calories: 310,
+			fat: 9,
+			saturatedFat: 1,
+			sodium: 200,
+			carbs: 42,
+			fiber: 7,
+			sugar: 11,
+			protein: 12
+		});
+		await nutritionOnlyFromFreshRefresh;
+		assert.equal(api.toastMessage, 'Recipe updated.');
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-b')?.nutrition.calories, 445);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-b')?.nutrition.protein, 29);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'recipe-b')?.nutritionStale, false);
+
+		// 5. Unrelated recipe updates (rating, bookmark, title/tags) while refreshNutrition is in flight are preserved when the estimate returns.
+		api.kitchen.recipes = api.kitchen.recipes.map((item) =>
+			item.id === 'recipe-a' ? { ...item, nutritionStale: true } : item
+		);
+		api.openRecipeDetail('recipe-a');
+		const unrelatedEditRefresh = api.refreshNutrition();
+		await Promise.resolve();
+		api.rateSelected(5);
+		api.openRecipeEditor((api.selected as Recipe | null)!);
+		api.saveEditedRecipe({
+			...api.editingRecipe!,
+			title: 'Smoky Lentil Stew',
+			tags: ['stew', 'meal-prep']
+		});
+		api.saveRecipe(api.kitchen.recipes.find((r) => r.id === 'recipe-a')!);
+		pendingNutritionResolvers.shift()!({
+			calories: 495,
+			fat: 14,
+			saturatedFat: 2,
+			sodium: 360,
+			carbs: 57,
+			fiber: 14,
+			sugar: 6,
+			protein: 33
+		});
+		await unrelatedEditRefresh;
+		const preservedRecipeA = api.kitchen.recipes.find((r) => r.id === 'recipe-a')!;
+		assert.equal(api.toastMessage, 'Nutrition estimate refreshed, per serving.');
+		assert.equal(preservedRecipeA.title, 'Smoky Lentil Stew');
+		assert.deepEqual(preservedRecipeA.tags, ['stew', 'meal-prep']);
+		assert.equal(preservedRecipeA.rating, 5);
+		assert.equal(preservedRecipeA.saved, false);
+		assert.equal(preservedRecipeA.nutrition.calories, 495);
+		assert.equal(preservedRecipeA.nutrition.protein, 33);
+		assert.equal(preservedRecipeA.nutritionStale, false);
+
+		// 6. Household switch mid-flight discards stale household response cleanly.
 		api.openRecipeDetail('recipe-b');
 		const fourthRefresh = api.refreshNutrition();
 		await Promise.resolve();
@@ -2037,7 +2142,7 @@ test('refreshNutrition safely handles closing or switching recipes, ingredient e
 		await fourthRefresh;
 		assert.equal(api.kitchen.recipes[0].nutrition.calories, 400);
 
-		// 5. Pressing Escape while RecipeDetail refreshNutrition is busy cancels the AI request and clears selection.
+		// 7. Pressing Escape while RecipeDetail refreshNutrition is busy cancels the AI request and clears selection.
 		api.openRecipeDetail('recipe-b');
 		const fifthRefresh = api.refreshNutrition();
 		await Promise.resolve();
