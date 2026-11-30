@@ -5,21 +5,36 @@ on:
     workflows: [CI, Security]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full 40-character commit SHA on main to publish
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-container-${{ github.event.workflow_run.head_sha }}
+  group: publish-container-${{ github.event.workflow_run.head_sha || github.event.inputs.commit_sha }}
   cancel-in-progress: false
 
 jobs:
   gate:
     if: >-
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.fork == false &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      ) || (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.event.inputs.commit_sha != null &&
+        github.event.inputs.commit_sha != ''
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -28,6 +43,7 @@ jobs:
       packages: read
     outputs:
       ready: ${{ steps.verify.outputs.ready }}
+      commit_sha: ${{ steps.verify.outputs.commit_sha }}
     steps:
       - name: Check out gate script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,9 +65,24 @@ jobs:
     needs: gate
     if: >-
       needs.gate.outputs.ready == 'true' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      needs.gate.outputs.commit_sha != '' &&
+      (
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.fork == false &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          needs.gate.outputs.commit_sha == github.event.workflow_run.head_sha
+        ) || (
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.event.inputs.commit_sha != null &&
+          github.event.inputs.commit_sha != '' &&
+          needs.gate.outputs.commit_sha == github.event.inputs.commit_sha
+        )
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -60,11 +91,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.gate.outputs.commit_sha }}
           persist-credentials: false
       - name: Build verified commit
         env:
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           image="ghcr.io/${REPOSITORY,,}"
@@ -73,7 +104,7 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           trap 'docker logout ghcr.io' EXIT
