@@ -3,8 +3,12 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import type { AppState, User } from '#lib/types.ts';
 import {
 	causallyIncludesDelta,
+	clearDetachedHouseholdRecovery,
 	clearPendingJournalRecords,
 	composePendingKitchenJournal,
+	detachHouseholdStorage,
+	detachOtherHouseholdsForUser,
+	type DetachedHouseholdRecovery,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
 	isKitchenState,
@@ -16,6 +20,7 @@ import {
 	mergePendingKitchenJournal,
 	orderPendingJournalRecords,
 	purgeHouseholdStorage,
+	readDetachedHouseholdRecovery,
 	readPendingJournal,
 	readQuarantinedJournal,
 	repairLegacyKitchenState,
@@ -31,7 +36,14 @@ import {
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
-export { purgeHouseholdStorage };
+export {
+	clearDetachedHouseholdRecovery,
+	detachHouseholdStorage,
+	detachOtherHouseholdsForUser,
+	purgeHouseholdStorage,
+	readDetachedHouseholdRecovery,
+	type DetachedHouseholdRecovery
+};
 type SessionStorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 export type StageOptions = {
 	/** True only when echoing a state just pushed by `setState` from a reactive UI effect. */
@@ -50,6 +62,7 @@ export type KitchenBackupPayload =
 	| {
 			pending?: AppState;
 			quarantined: QuarantinedJournalEntry[];
+			detachedHouseholds?: DetachedHouseholdRecovery[];
 	  };
 export const MAX_SYNC_CONTINUATIONS = 3;
 export const DEFAULT_WRITER_LEASE_TTL_MS = 120_000;
@@ -64,6 +77,7 @@ type ConfirmedKitchen = {
 };
 type Identity = { userId: string; householdId: string };
 type MemoryRecord = { record: PendingJournalRecord; durable: boolean };
+type MemoryDetachedRecord = { entry: DetachedHouseholdRecovery; durable: boolean };
 type LoadedJournal = {
 	records: PendingJournalRecord[];
 	durable: boolean;
@@ -321,8 +335,75 @@ export function createKitchenSync(options: {
 	const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_WRITER_LEASE_TTL_MS);
 	const ownerId = randomId();
 	const memoryRecords = new Map<string, Map<string, MemoryRecord>>();
+	const memoryDetachedRecoveries = new Map<string, Map<string, MemoryDetachedRecord>>();
 	const baselines = new Map<string, ConfirmedKitchen>();
 	const unpersistedBaselines = new Set<string>();
+
+	function detachedMemoryForUser(userId: string): Map<string, MemoryDetachedRecord> {
+		let bucket = memoryDetachedRecoveries.get(userId);
+		if (!bucket) {
+			bucket = new Map();
+			memoryDetachedRecoveries.set(userId, bucket);
+		}
+		return bucket;
+	}
+
+	function recordDetachedInMemory(entry: DetachedHouseholdRecovery): void {
+		const storedEntries = readDetachedHouseholdRecovery(options.storage, { id: entry.userId });
+		const durable = storedEntries.some(
+			(stored) => stored.householdId === entry.householdId && stored.detachedAt >= entry.detachedAt
+		);
+		detachedMemoryForUser(entry.userId).set(entry.householdId, {
+			entry: clone(entry),
+			durable
+		});
+	}
+
+	function detachHouseholdInternal(
+		target: Pick<User, 'id' | 'householdId'>
+	): DetachedHouseholdRecovery | null {
+		const targetIdentity: Identity = { userId: target.id, householdId: target.householdId };
+		const key = identityKey(targetIdentity);
+		const cachedBaseline = baselines.get(key) ?? null;
+		const cachedWriterRecords = [...(memoryRecords.get(key)?.values() ?? [])].map((item) =>
+			cloneJournalRecord(item.record)
+		);
+		baselines.delete(key);
+		confirmedParseCache.delete(key);
+		unpersistedBaselines.delete(key);
+		memoryRecords.delete(key);
+		const entry = detachHouseholdStorage(options.storage, target, {
+			now: nowOf(),
+			baseline: cachedBaseline
+				? { state: clone(cachedBaseline.state), etag: cachedBaseline.etag }
+				: null,
+			memoryRecords: cachedWriterRecords
+		});
+		if (entry) {
+			recordDetachedInMemory(entry);
+		}
+		return entry;
+	}
+
+	function sweepOtherHouseholdsForUser(currentUser: Pick<User, 'id' | 'householdId'>): void {
+		const prefix = `${currentUser.id}\u0000`;
+		const memoryHouseholds = new Set<string>();
+		for (const key of [...baselines.keys(), ...memoryRecords.keys()]) {
+			if (!key.startsWith(prefix)) continue;
+			const householdId = key.slice(prefix.length);
+			if (householdId && householdId !== currentUser.householdId) {
+				memoryHouseholds.add(householdId);
+			}
+		}
+		for (const householdId of memoryHouseholds) {
+			detachHouseholdInternal({ id: currentUser.id, householdId });
+		}
+		for (const entry of detachOtherHouseholdsForUser(options.storage, currentUser, {
+			now: nowOf()
+		})) {
+			recordDetachedInMemory(entry);
+		}
+	}
 
 	function readConfirmedCached(identity: Identity, _key?: string): ConfirmedKitchen | null {
 		return readConfirmed(options.storage, identity);
@@ -782,6 +863,7 @@ export function createKitchenSync(options: {
 		const identity = { userId: user.id, householdId: user.householdId };
 		if (!isSameIdentity(options.getUser(), identity)) return null;
 		acquireOrRefreshLease();
+		sweepOtherHouseholdsForUser(user);
 		generation += 1;
 		const key = identityKey(identity);
 		const baseline = resolveLatestBaseline(identity, key);
@@ -1583,7 +1665,16 @@ export function createKitchenSync(options: {
 			return;
 		}
 
-		const now = nowOf();
+		let now = nowOf();
+		if (!options.now) {
+			for (const record of loaded.records) {
+				const observed = Math.max(
+					record.pending.updatedAt,
+					record.pending.createdAt ?? record.pending.updatedAt
+				);
+				if (now <= observed) now = observed + 1;
+			}
+		}
 		const ancestorsToRetire = [...plan.foldableAncestors, ...plan.alreadyFoldedPeers];
 		const foldedFrom = buildFoldedRefs(own, ancestorsToRetire);
 		const pending: PendingKitchen = {
@@ -2027,6 +2118,105 @@ export function createKitchenSync(options: {
 		}
 	}
 
+	function detachHousehold(
+		target: Pick<User, 'id' | 'householdId'>
+	): DetachedHouseholdRecovery | null {
+		const entry = detachHouseholdInternal(target);
+		if (
+			active &&
+			active.identity.userId === target.id &&
+			active.identity.householdId === target.householdId
+		) {
+			clearContext();
+		} else if (active && isActive(active) && active.identity.userId === target.id) {
+			emitStatus(active);
+		}
+		return entry ? clone(entry) : null;
+	}
+
+	function detachedRecovery(targetUser?: Pick<User, 'id'> | null): DetachedHouseholdRecovery[] {
+		const owner =
+			targetUser !== undefined
+				? targetUser
+				: active && isActive(active)
+					? active.user
+					: options.getUser();
+		if (!owner?.id) return [];
+		const stored = readDetachedHouseholdRecovery(options.storage, owner);
+		const byHousehold = new Map<string, DetachedHouseholdRecovery>(
+			stored.map((entry) => [entry.householdId, entry])
+		);
+		const memBucket = memoryDetachedRecoveries.get(owner.id);
+		if (memBucket) {
+			for (const [householdId, cached] of [...memBucket.entries()]) {
+				const onDisk = byHousehold.get(householdId);
+				if (cached.durable) {
+					if (!onDisk) {
+						memBucket.delete(householdId);
+						continue;
+					}
+					if (onDisk.detachedAt >= cached.entry.detachedAt) {
+						memBucket.set(householdId, { entry: clone(onDisk), durable: true });
+						byHousehold.set(householdId, onDisk);
+					} else {
+						byHousehold.set(householdId, clone(cached.entry));
+					}
+				} else if (!onDisk || cached.entry.detachedAt >= onDisk.detachedAt) {
+					byHousehold.set(householdId, clone(cached.entry));
+				}
+			}
+			if (!memBucket.size) memoryDetachedRecoveries.delete(owner.id);
+		}
+		return [...byHousehold.values()].sort(
+			(a, b) => a.detachedAt - b.detachedAt || a.householdId.localeCompare(b.householdId)
+		);
+	}
+
+	function hasDetachedRecovery(targetUser?: Pick<User, 'id'> | null): boolean {
+		return detachedRecovery(targetUser).length > 0;
+	}
+
+	function clearDetachedRecovery(
+		householdIds?: readonly string[],
+		expectedEntries?: readonly Pick<DetachedHouseholdRecovery, 'householdId' | 'detachedAt'>[],
+		targetUser?: Pick<User, 'id'> | null
+	): void {
+		const owner =
+			targetUser !== undefined
+				? targetUser
+				: active && isActive(active)
+					? active.user
+					: options.getUser();
+		if (!owner?.id) return;
+		const targetSet = householdIds ? new Set(householdIds) : null;
+		const expectedByHousehold = expectedEntries
+			? new Map(expectedEntries.map((entry) => [entry.householdId, entry.detachedAt]))
+			: null;
+		clearDetachedHouseholdRecovery(options.storage, owner, householdIds, expectedEntries);
+		const memBucket = memoryDetachedRecoveries.get(owner.id);
+		if (memBucket) {
+			for (const [householdId, cached] of [...memBucket.entries()]) {
+				if (targetSet && !targetSet.has(householdId)) continue;
+				if (expectedByHousehold && expectedByHousehold.has(householdId)) {
+					const expectedAt = expectedByHousehold.get(householdId)!;
+					if (cached.entry.detachedAt > expectedAt) continue;
+				}
+				memBucket.delete(householdId);
+			}
+			if (!memBucket.size) memoryDetachedRecoveries.delete(owner.id);
+		}
+		if (active && isActive(active) && active.identity.userId === owner.id) {
+			emitStatus(active);
+		}
+	}
+
+	function discardDetachedRecovery(
+		householdIds?: readonly string[],
+		targetUser?: Pick<User, 'id'> | null
+	): void {
+		clearDetachedRecovery(householdIds, undefined, targetUser);
+	}
+
 	function quarantined(): QuarantinedJournalEntry[] {
 		if (!active || !isActive(active)) return [];
 		return readQuarantinedJournal(options.storage, active.user);
@@ -2036,6 +2226,14 @@ export function createKitchenSync(options: {
 		if (!active || !isActive(active)) return null;
 		const snap = snapshot();
 		const quarantinedEntries = readQuarantinedJournal(options.storage, active.user);
+		const detachedEntries = detachedRecovery(active.user);
+		if (detachedEntries.length) {
+			return {
+				...(snap ? { pending: snap.local } : {}),
+				quarantined: quarantinedEntries,
+				detachedHouseholds: detachedEntries
+			};
+		}
 		if (quarantinedEntries.length) {
 			return {
 				...(snap ? { pending: snap.local } : {}),
@@ -2054,9 +2252,14 @@ export function createKitchenSync(options: {
 		sync,
 		snapshot,
 		quarantined,
+		detachedRecovery,
+		hasDetachedRecovery,
+		clearDetachedRecovery,
+		discardDetachedRecovery,
 		exportBackup,
 		canEdit,
 		hasConfirmedBaseline,
+		detachHousehold,
 		purgeHousehold,
 		clearContext,
 		refreshLease,

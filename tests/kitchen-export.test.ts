@@ -13,7 +13,7 @@ process.env.FLAVORITHM_DB_PATH = ':memory:';
 const { createInitialState, createNewUserState, createUnhydratedState } =
 	await import('../src/lib/data.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
-const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
+const { detachHouseholdStorage, writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
 	ACCOUNT_EXPORT_MAX_ATTEMPTS,
 	ACCOUNT_EXPORT_TIMEOUT_MS,
@@ -51,6 +51,8 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
+	detachedRecovery?: boolean;
+	discardRecovery?: () => void;
 	error?: string;
 }): string {
 	const exports: { default?: any } = {};
@@ -59,6 +61,7 @@ function renderSyncStatusHtml(props: {
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}), focusTrap: () => ({}) },
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
@@ -1037,4 +1040,131 @@ test('exportKitchenArchive blocks unhydrated zero-pantry offline fallback downlo
 	assert.equal(mergedMemoryExport.envelope.hasPendingChanges, true);
 	assert.equal(mergedMemoryExport.envelope.state.pantry[0]?.id, 'server-tahini');
 	assert.equal(mergedMemoryExport.envelope.state.shopping[0]?.id, 'memory-lemons');
+});
+
+test('exportKitchenArchive and SyncStatus surface identity-scoped detached former-household recovery without merging into active kitchen state', async () => {
+	const oldUser: User = {
+		id: 'switch-export-cook',
+		name: 'Switch Export Cook',
+		email: 'switch-export@example.test',
+		householdId: 'home-export-old'
+	};
+	const newUser: User = {
+		...oldUser,
+		householdId: 'home-export-new'
+	};
+	const otherUser: User = {
+		id: 'other-export-cook',
+		name: 'Other Cook',
+		email: 'other-export@example.test',
+		householdId: 'home-other-old'
+	};
+	const storage = memoryStorage();
+
+	const oldBase = createNewUserState();
+	oldBase.preferences.provider = 'chatgpt';
+	oldBase.preferences.model = 'gpt-5';
+	oldBase.preferences.chatgptAccountId = 'host-chatgpt';
+	const oldLocal = structuredClone(oldBase);
+	oldLocal.pantry.push({
+		id: 'old-cardamom',
+		name: 'Green cardamom',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	writePendingJournal(storage, {
+		userId: oldUser.id,
+		householdId: oldUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'etag-old-export',
+		updatedAt: 500,
+		writerId: 'writer-old'
+	});
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(oldUser.id)}:${encodeURIComponent(oldUser.householdId)}:corrupt-old`,
+		'{"corruptOld":1'
+	);
+	detachHouseholdStorage(storage, oldUser, { now: 600 });
+
+	// Seed a foreign user's detached recovery in the same browser storage to verify userId isolation.
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:${encodeURIComponent(otherUser.householdId)}:corrupt-other`,
+		'{"corruptOther":1'
+	);
+	detachHouseholdStorage(storage, otherUser, { now: 650 });
+
+	const newServerState = createNewUserState();
+	newServerState.pantry.push({
+		id: 'new-basmati',
+		name: 'Basmati rice',
+		quantity: 2,
+		unit: 'bag',
+		category: 'Grains'
+	});
+
+	// Online export in the new household includes detachedHouseholds separately without polluting state.
+	const onlineArchive = await exportKitchenArchive({
+		user: newUser,
+		state: newServerState,
+		online: true,
+		confirmed: true,
+		hasPendingSync: false,
+		storage,
+		now: fixedNow,
+		fetchAccountExport: async () => ({ user: newUser, state: newServerState })
+	});
+	assert.equal(onlineArchive.envelope.source, 'account');
+	assert.equal(onlineArchive.envelope.hasPendingChanges, false);
+	assert.deepEqual(
+		onlineArchive.envelope.state.pantry.map((item) => item.id),
+		['new-basmati']
+	);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.length, 1);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.userId, newUser.id);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.householdId, 'home-export-old');
+	assert.deepEqual(
+		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
+		['old-cardamom']
+	);
+	assert.equal(
+		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.preferences.chatgptAccountId,
+		undefined
+	);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-old');
+
+	// Offline unhydrated new-household fallback still allows backing up detached former-household data.
+	const unhydratedOfflineArchive = await exportKitchenArchive({
+		user: newUser,
+		state: createUnhydratedState(),
+		online: false,
+		confirmed: false,
+		hasPendingSync: false,
+		storage,
+		now: fixedNow
+	});
+	assert.equal(unhydratedOfflineArchive.envelope.source, 'offline');
+	assert.deepEqual(unhydratedOfflineArchive.envelope.state.pantry, []);
+	assert.equal(unhydratedOfflineArchive.envelope.detachedHouseholds?.length, 1);
+	assert.equal(
+		unhydratedOfflineArchive.envelope.detachedHouseholds?.[0]?.householdId,
+		'home-export-old'
+	);
+
+	// SyncStatus surfaces Back up my changes + Discard recovery data without showing misleading Retry sync.
+	const recoveryBannerHtml = renderSyncStatusHtml({
+		kitchen: newServerState,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		discardRecovery: () => {}
+	});
+	assert.match(recoveryBannerHtml, /Back up my changes/);
+	assert.match(recoveryBannerHtml, /Discard recovery data/);
+	assert.doesNotMatch(recoveryBannerHtml, /Retry sync/);
+	assert.doesNotMatch(recoveryBannerHtml, /Kitchen saved/);
 });

@@ -3016,6 +3016,293 @@ test('returning offline device with cached confirmed baseline restores editable 
 	assert.equal(otherReload.controller.hasConfirmedBaseline(), true);
 });
 
+test('remote household switch detaches former household pending and quarantined records into identity-scoped recovery without leaking into or syncing to the new household', async () => {
+	const formerUser = makeUser('user-remote-switch', 'home-old');
+	const switchedUser = makeUser('user-remote-switch', 'home-new');
+	const otherUser = makeUser('user-bystander', 'home-bystander');
+	const storage = memoryStorage();
+	let now = 10_000;
+
+	const oldBase = createNewUserState();
+	oldBase.pantry.push({
+		id: 'old-cumin',
+		name: 'Cumin',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const tabOld = harness({ user: formerUser, storage, now: () => now });
+	tabOld.controller.initialize(formerUser, oldBase, 'etag-old-1');
+
+	const oldEdited = structuredClone(tabOld.state);
+	oldEdited.pantry.push({
+		id: 'old-saffron',
+		name: 'Saffron',
+		quantity: 2,
+		unit: 'gram',
+		category: 'Spices'
+	});
+	oldEdited.shopping.push({
+		id: 'old-garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'bulb',
+		checked: false
+	});
+	now += 50;
+	tabOld.state = oldEdited;
+	tabOld.controller.stage(oldEdited);
+	assert.ok(tabOld.controller.snapshot());
+
+	const corruptKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(formerUser.id)}:${encodeURIComponent(formerUser.householdId)}:corrupt-tab`;
+	storage.setItem(corruptKey, '{"corrupt":"old-household-edit"');
+
+	// Seed another user's confirmed + detached recovery data to verify strict userId isolation.
+	const otherTab = harness({ user: otherUser, storage, now: () => now });
+	otherTab.controller.initialize(otherUser, createNewUserState(), 'etag-bystander-1');
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:home-bystander-prev:slot-1`,
+		'{"bystander":true'
+	);
+	otherTab.controller.detachHousehold({ id: otherUser.id, householdId: 'home-bystander-prev' });
+
+	// Clone storage before explicit detach so we also test cold-boot automatic sweep on activate().
+	const coldBootStorage = memoryStorage();
+	for (const [k, v] of storage.values.entries()) {
+		coldBootStorage.setItem(k, v);
+	}
+
+	now += 100;
+	const detached = tabOld.controller.detachHousehold(formerUser);
+	assert.ok(detached);
+	assert.equal(detached.userId, formerUser.id);
+	assert.equal(detached.householdId, 'home-old');
+	assert.deepEqual(
+		detached.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.deepEqual(
+		detached.pending?.local.shopping.map((item) => item.id),
+		['old-garlic']
+	);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.slot, 'corrupt-tab');
+	assert.equal(detached.quarantined[0]?.raw, '{"corrupt":"old-household-edit"');
+
+	// Active confirmed, pending, and quarantine keys for home-old must be completely detached.
+	const activeOldKeys = [...storage.values.keys()].filter(
+		(k) => k.includes('home-old') && !k.startsWith('flavorithm-detached-recovery:')
+	);
+	assert.deepEqual(activeOldKeys, []);
+
+	// Activate new household and verify old records never appear in state or sync via PUT.
+	const newRemote = createNewUserState();
+	newRemote.pantry.push({
+		id: 'new-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	const putPayloads: Array<{ state: AppState; etag: string | null }> = [];
+	let serverNew = structuredClone(newRemote);
+	const tabNew = harness({
+		user: switchedUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverNew),
+				etag: 'etag-new-1',
+				userId: switchedUser.id,
+				householdId: switchedUser.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(owner.householdId, 'home-new');
+				putPayloads.push({ state: structuredClone(state), etag });
+				serverNew = structuredClone(state);
+				return { state: structuredClone(serverNew), etag: 'etag-new-2' };
+			}
+		})
+	});
+	tabNew.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+
+	assert.deepEqual(
+		tabNew.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(tabNew.state.shopping, []);
+	assert.equal(tabNew.controller.snapshot(), null);
+	assert.deepEqual(tabNew.controller.quarantined(), []);
+	assert.equal(tabNew.statuses.at(-1)?.ready, true);
+	assert.equal(tabNew.statuses.at(-1)?.pending, false);
+	assert.equal(tabNew.statuses.at(-1)?.error, '');
+	assert.equal(tabNew.controller.hasDetachedRecovery(), true);
+
+	// Stage and sync an edit in the new household: PUT must never include former-household records.
+	const newEdited = structuredClone(tabNew.state);
+	newEdited.shopping.push({
+		id: 'new-lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	now += 50;
+	tabNew.state = newEdited;
+	tabNew.controller.stage(newEdited);
+	await tabNew.controller.sync();
+
+	assert.equal(putPayloads.length, 1);
+	assert.deepEqual(
+		putPayloads[0].state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(
+		putPayloads[0].state.shopping.map((item) => item.id),
+		['new-lemons']
+	);
+
+	// Old household data remains recoverable across reloads and via exportBackup().
+	const backup = tabNew.controller.exportBackup();
+	assert.ok(backup && 'detachedHouseholds' in backup);
+	assert.equal(backup.detachedHouseholds?.length, 1);
+	assert.equal(backup.detachedHouseholds?.[0]?.householdId, 'home-old');
+	assert.deepEqual(
+		backup.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.equal(backup.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-tab');
+
+	// Bystander user never sees switchedUser's detached recovery, and vice versa.
+	assert.deepEqual(
+		otherTab.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-bystander-prev']
+	);
+	assert.deepEqual(
+		tabNew.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-old']
+	);
+
+	// Cold-boot activation on switchedUser without prior explicit detachHousehold also sweeps & retains recovery.
+	const coldTab = harness({ user: switchedUser, storage: coldBootStorage, now: () => now });
+	coldTab.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+	assert.equal(coldTab.controller.hasDetachedRecovery(), true);
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.householdId, 'home-old');
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+	assert.deepEqual(
+		coldTab.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+
+	// Retiring after backup clears switchedUser's recovery while preserving bystander's recovery.
+	tabNew.controller.clearDetachedRecovery(['home-old'], tabNew.controller.detachedRecovery());
+	assert.equal(tabNew.controller.hasDetachedRecovery(), false);
+	assert.equal(tabNew.controller.exportBackup(), null);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-old')),
+		false
+	);
+	assert.equal(otherTab.controller.hasDetachedRecovery(), true);
+});
+
+test('local household transition with quarantine only retains quarantined recovery until discarded and leaves clean transitions with zero keys', async () => {
+	const beforeUser = makeUser('user-local-transition', 'home-solo-before');
+	const joinedUser = makeUser('user-local-transition', 'home-shared-after');
+	const leftUser = makeUser('user-local-transition', 'home-solo-final');
+	const storage = memoryStorage();
+	let now = 20_000;
+
+	const soloBase = createNewUserState();
+	soloBase.pantry.push({
+		id: 'solo-rice',
+		name: 'Jasmine rice',
+		quantity: 2,
+		unit: 'bag',
+		category: 'Grains'
+	});
+	const tab = harness({
+		user: beforeUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: createNewUserState(),
+				etag: 'etag-1',
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async () => {
+				throw new Error('Quarantine-only transition must not PUT');
+			}
+		})
+	});
+	tab.controller.initialize(beforeUser, soloBase, 'etag-solo-1');
+
+	// Seed quarantine-only entry (no active pending journal records).
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(beforeUser.id)}:${encodeURIComponent(beforeUser.householdId)}:legacy-main`,
+		'{"corruptQuarantineOnly":true'
+	);
+	await tab.controller.sync();
+	assert.equal(tab.controller.snapshot(), null);
+	assert.equal(tab.controller.quarantined().length, 1);
+
+	// Local transition: detach former household and initialize joined household.
+	now += 100;
+	const detached = tab.controller.detachHousehold(beforeUser);
+	assert.ok(detached);
+	assert.equal(detached.pending, undefined);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.raw, '{"corruptQuarantineOnly":true');
+
+	let currentUser = joinedUser;
+	const sharedState = createNewUserState();
+	sharedState.pantry.push({
+		id: 'shared-beans',
+		name: 'Cannellini beans',
+		quantity: 3,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	const joinedTab = harness({
+		user: currentUser,
+		storage,
+		now: () => now
+	});
+	joinedTab.controller.initialize(joinedUser, sharedState, 'etag-shared-1');
+	assert.deepEqual(
+		joinedTab.state.pantry.map((item) => item.id),
+		['shared-beans']
+	);
+	assert.deepEqual(joinedTab.controller.quarantined(), []);
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), true);
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.householdId, 'home-solo-before');
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+
+	// Explicit discard removes the quarantine-only recovery entry.
+	joinedTab.controller.discardDetachedRecovery();
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-solo-before')),
+		false
+	);
+
+	// Subsequent clean transition (no pending, no quarantine) leaves zero keys for home-shared-after.
+	now += 100;
+	assert.equal(joinedTab.controller.detachHousehold(joinedUser), null);
+	currentUser = leftUser;
+	const leftTab = harness({ user: currentUser, storage, now: () => now });
+	leftTab.controller.initialize(leftUser, createNewUserState(), 'etag-left-1');
+	assert.equal(leftTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-shared-after')),
+		false
+	);
+});
+
 test('unhydrated sessions preserve #129 quarantined journal alerts across failLoad/sync and #121 offline base across reloads', async () => {
 	const user = makeUser('user-quarantine-unhydrated', 'home-quarantine-unhydrated');
 	const corruptStorage = memoryStorage();

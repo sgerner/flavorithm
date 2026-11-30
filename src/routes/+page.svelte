@@ -233,7 +233,11 @@
 		sanitizeKitchenState
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
-	import { createKitchenSync, purgeHouseholdStorage } from '#lib/client-sync.ts';
+	import {
+		clearDetachedHouseholdRecovery,
+		createKitchenSync,
+		detachHouseholdStorage
+	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import RecipeImport, {
 		emptyImportSession,
@@ -268,6 +272,7 @@
 	let syncReady = $state(false);
 	let syncEditable = $state(false);
 	let syncHasConfirmedBaseline = $state(false);
+	let hasDetachedRecovery = $state(false);
 	let pendingSync = $state(false);
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
@@ -280,11 +285,31 @@
 		notify('Your kitchen has not finished loading. Retry sync before making changes.');
 		return false;
 	}
-	function purgeFormerHousehold(previous: Pick<User, 'id' | 'householdId'> | null | undefined) {
+	function refreshDetachedRecoveryFlag(owner: Pick<User, 'id'> | null | undefined = user) {
+		if (!owner) {
+			hasDetachedRecovery = false;
+			return;
+		}
+		hasDetachedRecovery = Boolean(kitchenSync?.hasDetachedRecovery(owner));
+	}
+	function detachFormerHousehold(previous: Pick<User, 'id' | 'householdId'> | null | undefined) {
 		if (!previous) return;
-		kitchenSync?.purgeHousehold(previous);
+		if (kitchenSync) {
+			kitchenSync.detachHousehold(previous);
+		} else {
+			const store = safeBrowserStorage('localStorage');
+			if (store) detachHouseholdStorage(store, previous);
+		}
+		refreshDetachedRecoveryFlag(user ?? { id: previous.id });
+	}
+	function discardRecoveryData() {
+		const currentUser = user ? ($state.snapshot(user) as User) : null;
+		if (!currentUser) return;
+		kitchenSync?.discardDetachedRecovery(undefined, currentUser);
 		const store = safeBrowserStorage('localStorage');
-		if (store) purgeHouseholdStorage(store, previous);
+		if (store) clearDetachedHouseholdRecovery(store, currentUser);
+		refreshDetachedRecoveryFlag(currentUser);
+		notify('Previous household recovery data discarded.');
 	}
 	const PANTRY_FILTER = 'From my pantry';
 	let page = $state('discover');
@@ -512,6 +537,7 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
+		hasDetachedRecovery = false;
 		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -919,7 +945,7 @@
 				previousUser.id === nextUser.id &&
 				previousUser.householdId !== nextUser.householdId
 			) {
-				purgeFormerHousehold(previousUser);
+				detachFormerHousehold(previousUser);
 			} else {
 				kitchenSync?.clearContext();
 			}
@@ -935,6 +961,7 @@
 			if (nextUser) kitchen = createUnhydratedState();
 		}
 		user = nextUser;
+		refreshDetachedRecoveryFlag(nextUser);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
 			renewManagedSession({ status: 401 });
@@ -1732,6 +1759,7 @@
 				syncErrors = status.error;
 				syncEditable = status.ready || status.pending || Boolean(syncController.canEdit());
 				syncHasConfirmedBaseline = status.ready || Boolean(syncController.hasConfirmedBaseline());
+				hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -1831,6 +1859,7 @@
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
 					user = null;
+					hasDetachedRecovery = false;
 					kitchenSync?.clearContext();
 					localStorage.removeItem('flavorithm-last-account');
 					if (managedAuth) {
@@ -2348,6 +2377,7 @@
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			hasDetachedRecovery = false;
 			resetAccountForms(null);
 			inviteCode = '';
 			currentInviteId = '';
@@ -4433,7 +4463,7 @@
 					}),
 				onMutated: () => {
 					joinedHousehold = true;
-					purgeFormerHousehold(previousHousehold);
+					detachFormerHousehold(previousHousehold);
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -4795,6 +4825,7 @@
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
 				quarantined: currentUser ? kitchenSync?.quarantined() : undefined,
+				detachedHouseholds: currentUser ? kitchenSync?.detachedRecovery(currentUser) : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
 				confirmed: currentUser
 					? syncHasConfirmedBaseline || Boolean(kitchenSync?.hasConfirmedBaseline())
@@ -4803,6 +4834,24 @@
 				fetcher: currentUser ? fetch : undefined
 			});
 			download(result.json, result.filename, 'application/json');
+			if (currentUser && result.envelope.detachedHouseholds?.length) {
+				const exportedIds = result.envelope.detachedHouseholds.map((entry) => entry.householdId);
+				kitchenSync?.clearDetachedRecovery(
+					exportedIds,
+					result.envelope.detachedHouseholds,
+					currentUser
+				);
+				const store = safeBrowserStorage('localStorage');
+				if (store) {
+					clearDetachedHouseholdRecovery(
+						store,
+						currentUser,
+						exportedIds,
+						result.envelope.detachedHouseholds
+					);
+				}
+				refreshDetachedRecoveryFlag(currentUser);
+			}
 			notify(result.notice);
 		} catch (e) {
 			notify((e as Error).message || 'Could not export your kitchen.');
@@ -4861,6 +4910,7 @@
 				// Ignore blocked browser storage.
 			}
 			user = null;
+			hasDetachedRecovery = false;
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -5057,7 +5107,7 @@
 				mutateHousehold: () => request('/api/household', { action: 'leave' }),
 				onMutated: () => {
 					leftHousehold = true;
-					purgeFormerHousehold(previousHousehold);
+					detachFormerHousehold(previousHousehold);
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -5416,6 +5466,8 @@
 						void retrySync(choice, reviewedEtag);
 					}}
 					exportPending={exportPendingChanges}
+					detachedRecovery={hasDetachedRecovery}
+					discardRecovery={discardRecoveryData}
 				/>{/if}
 			{#if showStarter && hasSampleRecords}<div class="starter-note">
 					<span><Sparkles size={14} /> Sample kitchen</span><button
