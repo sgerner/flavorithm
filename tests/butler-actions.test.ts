@@ -15,6 +15,7 @@ import {
 	MAX_COMMAND_DETAIL_LENGTH,
 	buildButlerActions,
 	buildButlerHistory,
+	buildButlerUndoState,
 	formatButlerHistoryContent,
 	previewButlerCommand,
 	reconcileButlerUndoViews,
@@ -1128,4 +1129,56 @@ test('buildButlerHistory splits [User applied] mutations from [User opened] UI/n
 	assert.equal(retryHistory[0].content, 'Prompt 2');
 	assert.equal(retryHistory[17].content, 'Reply 19\n\n[User applied: Sea Salt]');
 	assert.equal(retryHistory[19].content, 'Reply 21\n\n[User opened: Meal planner]');
+});
+
+test('buildButlerUndoState reverts command mutations while preserving inline pantry and shopping commits', () => {
+	const previous = createInitialState();
+	previous.pantry = [
+		{ id: 'p-milk', name: 'Milk', quantity: 1, unit: 'L', category: 'Dairy', sample: true },
+		{ id: 'p-onion', name: 'Onion', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	previous.shopping = [
+		{ id: 's-eggs', name: 'Eggs', quantity: 6, unit: 'each', checked: false },
+		{ id: 's-bread', name: 'Bread', quantity: 1, unit: 'loaf', checked: false }
+	];
+
+	const commandApplied = applyButlerCommands(structuredClone(previous), [
+		{
+			type: 'pantry.upsert',
+			item: { id: 'p-garlic', name: 'Garlic', quantity: 4, unit: 'cloves', category: 'Produce' }
+		},
+		{ type: 'pantry.delete', id: 'p-onion' },
+		{
+			type: 'shopping.upsert',
+			item: { id: 's-lemons', name: 'Lemons', quantity: 3, unit: 'each', checked: false }
+		},
+		{ type: 'shopping.delete', id: 's-bread' }
+	]).state;
+
+	// When no post-effect inline commits occur, undo restores previous identically.
+	assert.deepEqual(
+		buildButlerUndoState(previous, commandApplied, structuredClone(commandApplied)),
+		previous
+	);
+
+	// Simulate navigate() committing active pantry (promoting sample) and shopping inline drafts.
+	const postEffects = structuredClone(commandApplied);
+	postEffects.pantry = postEffects.pantry.map((item) =>
+		item.id === 'p-milk'
+			? { id: 'p-milk', name: 'Whole milk', quantity: 4, unit: 'L', category: 'Dairy' }
+			: item
+	);
+	postEffects.shopping = postEffects.shopping.map((item) =>
+		item.id === 's-eggs' ? { ...item, name: 'Pasture eggs', quantity: 12, unit: 'count' } : item
+	);
+
+	const restored = buildButlerUndoState(previous, commandApplied, postEffects);
+	assert.deepEqual(restored.pantry, [
+		{ id: 'p-milk', name: 'Whole milk', quantity: 4, unit: 'L', category: 'Dairy' },
+		{ id: 'p-onion', name: 'Onion', quantity: 2, unit: 'each', category: 'Produce' }
+	]);
+	assert.deepEqual(restored.shopping, [
+		{ id: 's-eggs', name: 'Pasture eggs', quantity: 12, unit: 'count', checked: false },
+		{ id: 's-bread', name: 'Bread', quantity: 1, unit: 'loaf', checked: false }
+	]);
 });

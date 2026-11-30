@@ -169,6 +169,7 @@
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands, type ButlerCommand } from '#lib/butler.ts';
 	import {
+		buildButlerUndoState,
 		reconcileButlerUndoViews,
 		resolveButlerControlTarget,
 		type ButlerExportKind
@@ -3061,8 +3062,23 @@
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
 		kitchen = result.state;
+		if (pantryDraft) {
+			const prevItem = previousKitchen.pantry.find((item) => item.id === pantryDraft?.id);
+			const nextItem = kitchen.pantry.find((item) => item.id === pantryDraft?.id);
+			if (!nextItem || JSON.stringify(prevItem) !== JSON.stringify(nextItem)) {
+				pantryDraft = null;
+			}
+		}
+		if (editingShoppingId) {
+			const prevItem = previousKitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			const nextItem = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (!nextItem || JSON.stringify(prevItem) !== JSON.stringify(nextItem)) {
+				clearEditingShoppingState();
+			}
+		}
 		pruneEditingShoppingState();
-		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const commandKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const commandSnapshot = JSON.stringify(commandKitchen);
 		let requiresConfirmation = false;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
@@ -3090,8 +3106,10 @@
 				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
-		if (appliedSnapshot !== expectedSnapshot) {
+		const postEffectKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const appliedSnapshot = JSON.stringify(postEffectKitchen);
+		if (commandSnapshot !== expectedSnapshot) {
+			const undoKitchen = buildButlerUndoState(previousKitchen, commandKitchen, postEffectKitchen);
 			notify('Basil’s changes applied.', () => {
 				if (JSON.stringify(kitchen) !== appliedSnapshot) {
 					notify('Your kitchen changed again. Review the current values before editing.');
@@ -3099,7 +3117,7 @@
 				}
 				const cleanup = reconcileButlerUndoViews(
 					previousKitchen,
-					appliedKitchen,
+					commandKitchen,
 					{
 						selectedId: selected?.id,
 						editingRecipeId: editingRecipe?.id,
@@ -3113,7 +3131,7 @@
 					},
 					result.effects
 				);
-				kitchen = previousKitchen;
+				kitchen = JSON.parse(JSON.stringify(undoKitchen)) as AppState;
 				pruneEditingShoppingState();
 				if (cleanup.closeSelected) closeRecipeDetail();
 				if (cleanup.closeEditor) closeRecipeEditor();

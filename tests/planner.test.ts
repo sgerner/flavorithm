@@ -1946,6 +1946,179 @@ test('applyButler gates sign-out and confirmPendingExport downloads and preserve
 	}
 });
 
+test('applyButler scopes undo to command mutations across navigation-only and mutating+navigation actions with active inline drafts', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-soup', 'Tomato Soup')],
+			pantry: [{ id: 'p-milk', name: 'Milk', quantity: 1, unit: 'L', category: 'Dairy' }],
+			shopping: [{ id: 's-eggs', name: 'Eggs', quantity: 6, unit: 'each', checked: false }]
+		};
+
+		// 1. Navigation-only action with an active pantry draft commits the draft without offering Undo.
+		api.page = 'pantry';
+		const navPantrySnapshot = JSON.stringify(api.kitchen);
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('4');
+		assert.equal(api.kitchen.pantry[0].quantity, 1);
+
+		const afterPantryNavSnapshot = api.applyButler(
+			[{ type: 'navigate', page: 'planner' }],
+			navPantrySnapshot
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].quantity, 4);
+		assert.equal(api.toast, 'Opened in your kitchen.');
+		assert.equal(api.toastUndo, null);
+		assert.equal(afterPantryNavSnapshot, JSON.stringify(api.kitchen));
+
+		// 2. Navigation-only action with an active shopping draft commits the draft without offering Undo.
+		api.page = 'shopping';
+		const navShoppingSnapshot = JSON.stringify(api.kitchen);
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		api.setShoppingDraftQuantity(12);
+		assert.equal(api.kitchen.shopping[0].quantity, 6);
+
+		api.applyButler([{ type: 'navigate', page: 'pantry' }], navShoppingSnapshot);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.kitchen.shopping[0].quantity, 12);
+		assert.equal(api.toast, 'Opened in your kitchen.');
+		assert.equal(api.toastUndo, null);
+
+		// 3. Mutating action followed by navigation with an active pantry draft commits the draft,
+		// offers Undo for Basil's command mutation, and Undo preserves the user's inline pantry commit.
+		api.page = 'pantry';
+		const mutateWithPantryDraftSnapshot = JSON.stringify(api.kitchen);
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('6');
+		assert.equal(api.kitchen.pantry[0].quantity, 4);
+
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'p-garlic',
+						name: 'Garlic',
+						quantity: 5,
+						unit: 'cloves',
+						category: 'Produce'
+					}
+				},
+				{ type: 'navigate', page: 'planner' }
+			],
+			mutateWithPantryDraftSnapshot
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-milk')?.quantity, 6);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-garlic')?.quantity, 5);
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		api.toastUndo!();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'p-garlic'),
+			false
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-milk')?.quantity, 6);
+
+		// 4. Mutating action followed by navigation with an active shopping draft commits the draft,
+		// offers Undo for Basil's command mutation, and Undo preserves the user's inline shopping commit.
+		api.page = 'shopping';
+		const mutateWithShoppingDraftSnapshot = JSON.stringify(api.kitchen);
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		api.setShoppingDraftQuantity(18);
+		assert.equal(api.kitchen.shopping[0].quantity, 12);
+
+		api.applyButler(
+			[
+				{
+					type: 'shopping.upsert',
+					item: { id: 's-lemons', name: 'Lemons', quantity: 4, unit: 'each', checked: false }
+				},
+				{ type: 'navigate', page: 'discover' }
+			],
+			mutateWithShoppingDraftSnapshot
+		);
+		assert.equal(api.page, 'discover');
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 's-eggs')?.quantity, 18);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 's-lemons')?.quantity, 4);
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		api.toastUndo!();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 's-lemons'),
+			false
+		);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 's-eggs')?.quantity, 18);
+
+		// 5. Sequential mutating card followed by navigation card with an active pantry draft
+		// commits the draft on navigation without turning the navigation card into an Undo toast.
+		api.page = 'pantry';
+		const seqInitialSnapshot = JSON.stringify(api.kitchen);
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('9');
+		const afterMutateCardSnapshot = api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'p-thyme',
+						name: 'Thyme',
+						quantity: 2,
+						unit: 'sprigs',
+						category: 'Produce'
+					}
+				}
+			],
+			seqInitialSnapshot
+		);
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		assert.equal(typeof api.toastUndo, 'function');
+		assert.equal((api.pantryDraft as workflowsMod.PantryDraft | null)?.id, 'p-milk');
+
+		api.applyButler([{ type: 'navigate', page: 'planner' }], afterMutateCardSnapshot);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.toast, 'Opened in your kitchen.');
+		assert.equal(api.toastUndo, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-milk')?.quantity, 9);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-thyme')?.quantity, 2);
+
+		// 6. When Basil's command directly mutates the item open in pantryDraft followed by navigate,
+		// the stale draft does not clobber Basil's command and Undo restores the pre-command quantity.
+		api.page = 'pantry';
+		const sameRowSnapshot = JSON.stringify(api.kitchen);
+		await api.startPantryEdit(api.kitchen.pantry.find((item) => item.id === 'p-milk')!);
+		assert.equal((api.pantryDraft as workflowsMod.PantryDraft | null)?.quantity, 9);
+
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: { id: 'p-milk', name: 'Milk', quantity: 3, unit: 'L', category: 'Dairy' }
+				},
+				{ type: 'navigate', page: 'planner' }
+			],
+			sameRowSnapshot
+		);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-milk')?.quantity, 3);
+		assert.equal(typeof api.toastUndo, 'function');
+		api.toastUndo!();
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-milk')?.quantity, 9);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('closeRecipeDetail and closeRecipeEditor isolate state from modal closeDialog branches', () => {
 	assert.match(rawPageSource, /<RecipeDetail[\s\S]*?\bclose=\{closeRecipeDetail\}/);
 	assert.match(rawPageSource, /<RecipeEditor[\s\S]*?\bcancel=\{closeRecipeEditor\}/);

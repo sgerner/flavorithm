@@ -329,6 +329,45 @@ export function reconcileButlerUndoViews(
 	};
 }
 
+/**
+ * Build the kitchen state restored on Basil undo: reverts command mutations back to `previous`
+ * while preserving any inline pantry or shopping commits written during UI effects (such as `navigate`).
+ */
+export function buildButlerUndoState(
+	previous: AppState,
+	commandApplied: AppState,
+	postEffects: AppState
+): AppState {
+	const commandPantry = new Map(commandApplied.pantry.map((item) => [item.id, item]));
+	const postPantry = new Map(postEffects.pantry.map((item) => [item.id, item]));
+	const committedPantry = new Map<string, Ingredient>();
+	for (const [id, postItem] of postPantry) {
+		const cmdItem = commandPantry.get(id);
+		if (cmdItem && JSON.stringify(cmdItem) !== JSON.stringify(postItem)) {
+			committedPantry.set(id, JSON.parse(JSON.stringify(postItem)) as Ingredient);
+		}
+	}
+
+	const commandShopping = new Map(commandApplied.shopping.map((item) => [item.id, item]));
+	const postShopping = new Map(postEffects.shopping.map((item) => [item.id, item]));
+	const committedShopping = new Map<string, ShoppingItem>();
+	for (const [id, postItem] of postShopping) {
+		const cmdItem = commandShopping.get(id);
+		if (cmdItem && JSON.stringify(cmdItem) !== JSON.stringify(postItem)) {
+			committedShopping.set(id, JSON.parse(JSON.stringify(postItem)) as ShoppingItem);
+		}
+	}
+
+	const base = JSON.parse(JSON.stringify(previous)) as AppState;
+	if (committedPantry.size > 0) {
+		base.pantry = base.pantry.map((item) => committedPantry.get(item.id) ?? item);
+	}
+	if (committedShopping.size > 0) {
+		base.shopping = base.shopping.map((item) => committedShopping.get(item.id) ?? item);
+	}
+	return base;
+}
+
 /** Turn validated Butler commands into stable, readable action cards. */
 export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerAction[] {
 	const commands = z.array(ButlerCommandSchema).max(50).parse(input);
