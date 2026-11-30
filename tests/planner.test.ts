@@ -454,7 +454,11 @@ function createModuleMap() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
@@ -2566,7 +2570,7 @@ test('RecipeDetail and +page.svelte render active Cancel controls and keep dialo
 
 	assert.match(
 		renderedBusy.body,
-		/<div class="nutrition-actions[^"]*">[\s\S]*?<button type="button" class="secondary[^"]*">\s*Cancel\s*<\/button>[\s\S]*?aria-busy="true" disabled=""[\s\S]*?Refreshing nutrition estimate…/
+		/<div class="nutrition-actions[^"]*">[\s\S]*?<button type="button" class="secondary nutrition-cancel-button[^"]*">\s*Cancel\s*<\/button>[\s\S]*?class="text-button full nutrition-refresh-button[^"]*"[^>]*aria-busy="true"(?![^>]*\bdisabled\b)[\s\S]*?Refreshing nutrition estimate…/
 	);
 	for (const label of ['Plan a meal', 'Shopping list', 'Hide', 'Edit', 'Delete']) {
 		const btnMatch = renderedBusy.body.match(
@@ -2578,9 +2582,15 @@ test('RecipeDetail and +page.svelte render active Cancel controls and keep dialo
 	assert.match(renderedBusy.body, /aria-label="Unsave recipe"(?![^>]*\bdisabled\b)/);
 	assert.match(renderedBusy.body, /aria-label="Close dialog"(?![^>]*\bdisabled\b)/);
 
-	assert.match(rawPageSource, /class="text-button use-first"\s+disabled=\{generateBusy\}/);
-	assert.match(rawPageSource, /onclick=\{cancelGenerate\}\s*>\s*Cancel\s*<\/button\s*>/);
-	assert.match(rawPageSource, /onclick=\{cancelSearch\}\s*>\s*Cancel\s*<\/button\s*>/);
+	assert.match(rawPageSource, /class="text-button use-first"\s+use:busyAction=\{generateBusy\}/);
+	assert.match(
+		rawPageSource,
+		/class="secondary cancel-workflow-button"\s+use:focusHandoff=\{\{\s*within:\s*'\.ai-form-actions',\s*target:\s*'button\[type="submit"\]'\s*\}\}\s+onclick=\{cancelGenerate\}\s*>\s*Cancel\s*<\/button\s*>/
+	);
+	assert.match(
+		rawPageSource,
+		/class="secondary cancel-workflow-button"\s+use:focusHandoff=\{\{\s*within:\s*'\.ai-form-actions',\s*target:\s*'button\[type="submit"\]'\s*\}\}\s+onclick=\{cancelSearch\}\s*>\s*Cancel\s*<\/button\s*>/
+	);
 });
 
 test('+page.svelte preserves #100/#127 host-AI fallback while short-circuiting on abort, aborts silently on dialog dismiss, and coordinates #222 nutrition/delete guards', async () => {
