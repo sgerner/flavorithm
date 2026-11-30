@@ -8,6 +8,7 @@ import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -2462,6 +2463,7 @@ function createShoppingPageHarness() {
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': shoppingSvelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
@@ -2507,32 +2509,32 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
-	const compileSsrComponent = (filename: string) => {
-		const cjs = ts.transpileModule(
+	const ssrModMap: Record<string, unknown> = { ...modMap };
+	const compileSsrChild = (filename: string) => {
+		const childJs = ts.transpileModule(
 			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
 			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 		).outputText;
-		const componentExports: Record<string, unknown> = {};
-		const componentSandbox: Record<string, unknown> = {
-			exports: componentExports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected primitive SSR dependency ${id} in ${filename}`);
-			},
+		const childExports: Record<string, unknown> = {};
+		const childSandbox: Record<string, unknown> = {
+			exports: childExports,
 			Boolean,
-			Number,
-			String,
-			Array,
-			Object
+			require: (id: string) => {
+				if (id in ssrModMap) return ssrModMap[id];
+				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+			}
 		};
-		componentSandbox.globalThis = componentSandbox;
-		runInNewContext(cjs, componentSandbox);
-		return componentExports;
+		childSandbox.globalThis = childSandbox;
+		runInNewContext(childJs, childSandbox);
+		return childExports;
 	};
-	modMap['#lib/components/MobileDrawer.svelte'] = compileSsrComponent(
+	ssrModMap['#lib/components/DialogCloseButton.svelte'] = compileSsrChild(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	ssrModMap['#lib/components/MobileDrawer.svelte'] = compileSsrChild(
 		'src/lib/components/MobileDrawer.svelte'
 	);
-	modMap['#lib/components/ModalDialog.svelte'] = compileSsrComponent(
+	ssrModMap['#lib/components/ModalDialog.svelte'] = compileSsrChild(
 		'src/lib/components/ModalDialog.svelte'
 	);
 
@@ -2544,10 +2546,6 @@ function createShoppingPageHarness() {
 			removeItem: (key: string) => void store.delete(key),
 			clear: () => store.clear()
 		};
-	};
-
-	const ssrModMap: Record<string, unknown> = {
-		...modMap
 	};
 
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
