@@ -9,6 +9,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -537,6 +538,8 @@ function createPageInstance(
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -1196,12 +1199,14 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 			assert.match(html, /Household kitchen locked/);
 			assert.match(html, /Sign in to unlock/);
 			assert.match(html, /Sign out to guest kitchen/);
+			assert.match(html, /Session expired · Sign in/);
 			assert.doesNotMatch(html, /bread flour/i);
 			assert.doesNotMatch(html, /meyer lemons/i);
 			assert.doesNotMatch(html, /Secret cashew allergy/);
 			assert.doesNotMatch(html, /Back up my changes/);
 			assert.doesNotMatch(html, /Review conflict/);
 			assert.doesNotMatch(html, /aria-label="Cooking assistant"/);
+			assert.doesNotMatch(html, /Basil kitchen chat/);
 		}
 
 		// SyncStatus hides export backup and conflict review when sessionExpired is true.
