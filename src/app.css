@@ -2116,10 +2116,6 @@ textarea[aria-invalid='true'] {
 	.pantry-summary > div {
 		flex-direction: column;
 	}
-	.calendar-toolbar {
-		align-items: flex-start;
-		flex-direction: column;
-	}
 	.table-head,
 	.pantry-row {
 		grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.9fr) minmax(0, 1fr) 96px;
@@ -2143,8 +2139,6 @@ textarea[aria-invalid='true'] {
 }
 @media (max-width: 650px) {
 	.sidebar {
-		display: none;
-		width: 246px;
 		box-shadow: 15px 0 70px #0005;
 		padding: 30px 20px 20px;
 	}
@@ -2193,23 +2187,11 @@ textarea[aria-invalid='true'] {
 		flex-wrap: wrap;
 		justify-content: flex-end;
 	}
-	.main-content {
-		padding-top: 28px;
-		padding-right: 20px;
-		padding-bottom: max(calc(6.5rem + env(safe-area-inset-bottom)), var(--toast-clearance, 0px));
-		padding-left: 20px;
-	}
 	.page-heading {
-		margin-bottom: 25px;
 		align-items: flex-start;
 		flex-direction: column;
 	}
-	.page-heading h1 {
-		font-size: 37px;
-		letter-spacing: -1.9px;
-	}
 	.page-heading p {
-		font-size: 16px;
 		max-width: 65ch;
 	}
 	.eyebrow {
@@ -2220,25 +2202,11 @@ textarea[aria-invalid='true'] {
 		right: -48px;
 		font-size: 40px;
 	}
-	.recipe-section {
-		margin-top: 28px;
-	}
-	.section-heading {
-		align-items: flex-start;
-		gap: 10px;
-	}
 	.section-heading h2 {
-		font-size: 23px;
 		gap: 8px;
-		line-height: 1.4;
 	}
 	.section-heading > .primary {
-		font-size: 14px;
-		max-width: 127px;
-		line-height: 1.5;
 		gap: 5px;
-		min-height: 40px;
-		padding: 8px;
 	}
 	.section-heading .eyebrow {
 		font-size: 14px;
@@ -2247,61 +2215,15 @@ textarea[aria-invalid='true'] {
 	.small-spark {
 		font-size: 19px;
 	}
-	.recipe-toolbar {
-		gap: 13px;
-		margin-top: 16px;
-	}
-	.filter-tabs {
-		gap: 2px;
-	}
-	.filter-tabs button {
-		font-size: 14px;
-		padding: 7px 9px;
-	}
-	.recipe-grid {
-		grid-template-columns: minmax(0, 1fr);
-		gap: 27px 13px;
-	}
-	.recipe-image {
-		height: 160px;
-	}
-	.save-recipe {
-		top: 7px;
-		right: 7px;
-		padding: 5px;
-	}
 	.save-recipe svg {
 		height: 15px;
 		width: 15px;
 	}
 	.recipe-title {
-		font-size: 16px;
-		letter-spacing: -0.3px;
 		gap: 5px;
-	}
-	.recipe-title svg {
-		height: 14px;
-		width: 14px;
-	}
-	.recipe-kicker {
-		font-size: 14px;
 	}
 	.recipe-info > p {
 		font-size: 16px;
-	}
-	.recipe-meta {
-		font-size: 14px;
-		gap: 9px;
-		margin-top: 10px;
-		padding-top: 10px;
-	}
-	.recipe-meta svg {
-		height: 12px;
-		width: 12px;
-	}
-	.recipe-meta .pantry-match {
-		flex-basis: 100%;
-		font-size: 14px;
 	}
 	.search-box {
 		width: 100%;
@@ -2313,13 +2235,7 @@ textarea[aria-invalid='true'] {
 		flex: 1 1 auto;
 		width: 100%;
 		min-width: 0;
-		min-height: 44px;
-		font-size: 14px;
 		padding: 9px 10px;
-	}
-	.search-box input::-webkit-search-cancel-button {
-		-webkit-appearance: none;
-		display: none;
 	}
 	.browse-link {
 		font-size: 14px;
@@ -2335,37 +2251,17 @@ textarea[aria-invalid='true'] {
 		flex-direction: row;
 	}
 	.pantry-summary .secondary {
-		font-size: 14px;
-		flex: 1;
 		padding: 9px;
-	}
-	.table-head {
-		display: none;
-	}
-	.pantry-row {
-		font-size: 14px;
 	}
 	.pantry-footer {
 		align-items: flex-start;
-		gap: 20px;
 		flex-direction: column;
 	}
 	.pantry-footer p {
 		font-size: 17px;
 	}
-	.calendar-toolbar > div {
-		gap: 4px;
-		flex-wrap: wrap;
-	}
-	.calendar-toolbar h2 {
-		font-size: 16px;
-	}
 	.calendar-toolbar .text-button {
-		font-size: 14px;
 		padding-left: 5px;
-	}
-	.calendar-grid {
-		margin-right: -20px;
 	}
 	.shopping-layout {
 		margin-top: 15px;
@@ -2375,20 +2271,13 @@ textarea[aria-invalid='true'] {
 	}
 	.shopping-row {
 		font-size: 14px;
-		gap: 12px;
 	}
 	.shopping-layout .text-button {
 		font-size: 14px;
 	}
-	.modal-backdrop {
-		padding: 12px;
-	}
 	.flavor-dialog {
 		padding: 35px 23px 25px;
 		max-height: calc(100dvh - 24px);
-	}
-	.flavor-dialog h2 {
-		font-size: 29px;
 	}
 	.dialog-actions {
 		flex-wrap: wrap;
@@ -2396,38 +2285,21 @@ textarea[aria-invalid='true'] {
 	.dialog-actions .primary {
 		flex-grow: 1;
 	}
-	.theme-grid {
-		grid-template-columns: repeat(3, 1fr);
-	}
-	.two-fields {
-		gap: 10px;
-	}
 	.field input,
 	.field select {
 		padding: 11px 9px;
 		font-size: 14px;
 	}
 	.toast {
-		bottom: 16px;
 		padding: 12px 14px;
 		font-size: 14px;
 		gap: 9px;
 		line-height: 1.6;
 	}
-	.recipe-dialog {
-		max-height: calc(100dvh - 24px);
-	}
-	.detail-photo {
-		height: 210px;
-	}
-	.detail-body {
-		padding: 25px 22px;
-	}
 	.detail-body > h2 {
 		font-size: 29px;
 	}
 	.detail-meta {
-		gap: 15px;
 		font-size: 14px;
 	}
 	.detail-meta svg {
@@ -2867,15 +2739,12 @@ textarea[aria-invalid='true'] {
 	}
 
 	.main-content {
-		padding-top: 24px;
 		padding-right: max(16px, env(safe-area-inset-right));
 		padding-bottom: max(calc(6.5rem + env(safe-area-inset-bottom)), var(--toast-clearance, 0px));
 		padding-left: max(16px, env(safe-area-inset-left));
 	}
 
 	.page-heading h1 {
-		font-size: clamp(29px, 8vw, 36px);
-		letter-spacing: -1.4px;
 		max-width: 100%;
 	}
 
@@ -2920,12 +2789,7 @@ textarea[aria-invalid='true'] {
 		align-items: stretch;
 	}
 
-	.filter-tabs {
-		gap: 5px;
-	}
-
 	.filter-tabs button {
-		font-size: 14px;
 		padding: 8px 10px;
 	}
 
@@ -2940,11 +2804,6 @@ textarea[aria-invalid='true'] {
 	.search-box input::-webkit-search-cancel-button {
 		-webkit-appearance: none;
 		display: none;
-	}
-
-	.recipe-title {
-		min-height: 44px;
-		line-height: 1.4;
 	}
 
 	.recipe-card,
@@ -3066,23 +2925,15 @@ textarea[aria-invalid='true'] {
 	}
 
 	.calendar-grid {
-		display: grid;
 		grid-template-columns: minmax(0, 1fr);
-		gap: 12px;
-		margin: 0;
-		border: 0;
-		overflow: visible;
-		scroll-snap-type: none;
 	}
 
 	.calendar-day {
 		min-width: 0;
-		display: grid;
 		grid-row: auto;
 		grid-column: auto;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		grid-template-rows: auto minmax(0, 1fr);
-		border: 1px solid var(--line);
 	}
 
 	.day-heading {
@@ -3132,10 +2983,6 @@ textarea[aria-invalid='true'] {
 
 	.calendar-meal > button:first-child {
 		min-width: 0;
-	}
-
-	.calendar-meal img {
-		display: none;
 	}
 
 	.calendar-meal b {
@@ -3681,13 +3528,6 @@ textarea[aria-invalid='true'] {
 	}
 }
 
-@media (prefers-reduced-motion: reduce) {
-	.sidebar,
-	.sidebar.mobile-open {
-		transition: none;
-	}
-}
-
 @media (max-width: 650px) {
 	.page-heading .heading-spark {
 		position: static;
@@ -3789,7 +3629,6 @@ textarea[aria-invalid='true'] {
 
 	.mobile-pantry-actions {
 		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 8px;
 		margin: 0 0 16px;
 	}
@@ -5045,7 +4884,8 @@ textarea[aria-invalid='true'] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.sidebar {
+	.sidebar,
+	.sidebar.mobile-open {
 		transition: none;
 	}
 }
