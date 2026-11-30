@@ -422,7 +422,11 @@ function createModuleMap() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
@@ -699,7 +703,8 @@ function createReactivePlanner(options?: {
 			getElementById: () => null,
 			querySelector: (selector: string) => {
 				if (
-					selector.startsWith('[data-pantry-edit=') ||
+					selector.includes('[data-pantry-edit=') ||
+					selector === '.pantry-row.editing .pantry-name-input' ||
 					selector === '.pantry-row.editing input[type="number"]'
 				) {
 					return {
@@ -2036,7 +2041,9 @@ test('+page.svelte startPantryEdit and savePantryEdit commit valid row switches,
 		assert.equal(api.pantryDraftSubmitted, false);
 		assert.equal(api.pantryDraftErrors, null);
 		assert.equal(api.kitchen.pantry[1]?.quantity, 2);
-		assert.ok(focusedSelectors.includes('[data-pantry-edit="milk-dated"]'));
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-edit="milk-dated"]')
+		);
 
 		// 4. Explicit 0 saves cleanly as depleted without merging, and savePantryEdit restores focus to surviving row on merge.
 		await api.startPantryEdit(api.kitchen.pantry[1]);
@@ -2058,7 +2065,7 @@ test('+page.svelte startPantryEdit and savePantryEdit commit valid row switches,
 		assert.equal(savedMerge, true);
 		assert.equal(api.kitchen.pantry.length, 2);
 		assert.equal(api.kitchen.pantry[0]?.quantity, 28);
-		assert.ok(focusedSelectors.includes('[data-pantry-edit="oil-base"]'));
+		assert.ok(focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-edit="oil-base"]'));
 	} finally {
 		harness.dispose();
 	}
