@@ -7,6 +7,7 @@ import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import {
@@ -768,6 +769,8 @@ function createReactivePage(options?: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
