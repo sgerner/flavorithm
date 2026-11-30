@@ -1,7 +1,14 @@
-import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceState } from './voice-config.ts';
+import {
+	BROWSER_RETRY_ERROR,
+	isBrowserRetryProvider,
+	MAX_VOICE_SECONDS,
+	type VoiceOptions,
+	type VoiceState
+} from './voice-config.ts';
 export {
 	appendDictatedText,
 	appendVoiceTranscript,
+	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	planVoiceRetry,
@@ -273,11 +280,9 @@ export class VoiceCapture {
 
 	async retry(options: VoiceOptions) {
 		if (!this.retainedAudio || this.currentState !== 'idle') return;
-		if (options.provider === 'browser') {
+		if (isBrowserRetryProvider(options.provider)) {
 			this.setRetained(true);
-			this.callbacks.error(
-				'Browser dictation cannot transcribe a saved recording. Choose Local Whisper, Groq, or Deepgram in Settings to retry, or discard the recording.'
-			);
+			this.callbacks.error(BROWSER_RETRY_ERROR);
 			return;
 		}
 		this.cancelled = false;

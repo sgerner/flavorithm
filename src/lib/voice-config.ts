@@ -42,6 +42,10 @@ export type ResumeDialog = '' | VoiceDialog;
 export const MAX_VOICE_SECONDS = 120;
 export const MAX_WAV_BYTES = 44 + 16000 * 2 * MAX_VOICE_SECONDS;
 
+export function isVoiceDialog(value: string): value is VoiceDialog {
+	return value === 'pantry' || value === 'import';
+}
+
 export function resolveVoiceProvider(
 	provider: VoiceProvider,
 	localAvailable: boolean,
@@ -70,6 +74,32 @@ export type VoiceStartPlan =
 			provider: Exclude<VoiceProvider, 'auto'>;
 	  };
 
+export const BROWSER_RETRY_ERROR =
+	'Browser dictation cannot transcribe a saved recording. Choose Local Whisper, Groq, or Deepgram in Settings to retry, or discard the recording.';
+
+export function isBrowserRetryProvider(provider: VoiceProvider): provider is 'browser' {
+	return provider === 'browser';
+}
+
+function resolveResumeDialog(modal: string, target: VoiceTarget): ResumeDialog {
+	if (isVoiceDialog(modal)) return modal;
+	return isVoiceDialog(target) ? target : '';
+}
+
+function voiceSettingsMessage(
+	provider: Exclude<VoiceProvider, 'auto'>,
+	localAvailable: boolean,
+	apiKey: string
+): string | null {
+	if ((provider === 'groq' || provider === 'deepgram') && !apiKey.trim()) {
+		return 'Add a voice API key in Voice input settings.';
+	}
+	if (provider === 'local' && !localAvailable) {
+		return 'Local Whisper needs an endpoint configured by the server operator.';
+	}
+	return null;
+}
+
 export function planVoiceStart(input: {
 	target?: VoiceTarget;
 	forRecipe?: boolean;
@@ -80,12 +110,7 @@ export function planVoiceStart(input: {
 	apiKey: string;
 }): VoiceStartPlan {
 	const targetDialog: VoiceTarget = input.target ?? (input.forRecipe ? 'import' : 'pantry');
-	const resumeDialog: ResumeDialog =
-		input.modal === 'pantry' || input.modal === 'import'
-			? input.modal
-			: targetDialog === 'shopping'
-				? ''
-				: targetDialog;
+	const resumeDialog = resolveResumeDialog(input.modal, targetDialog);
 	const resolved = resolveVoiceProvider(input.provider, input.localAvailable, input.signedIn);
 	if (resolved !== 'browser' && !input.signedIn) {
 		return {
@@ -95,20 +120,13 @@ export function planVoiceStart(input: {
 			message: 'Sign in to use voice transcription.'
 		};
 	}
-	if ((resolved === 'groq' || resolved === 'deepgram') && !input.apiKey.trim()) {
+	const settingsMessage = voiceSettingsMessage(resolved, input.localAvailable, input.apiKey);
+	if (settingsMessage) {
 		return {
 			action: 'settings',
 			targetDialog,
 			resumeDialog,
-			message: 'Add a voice API key in Voice input settings.'
-		};
-	}
-	if (resolved === 'local' && !input.localAvailable) {
-		return {
-			action: 'settings',
-			targetDialog,
-			resumeDialog,
-			message: 'Local Whisper needs an endpoint configured by the server operator.'
+			message: settingsMessage
 		};
 	}
 	return {
@@ -146,12 +164,7 @@ export function planVoiceRetry(input: {
 	signedIn: boolean;
 	apiKey: string;
 }): VoiceRetryPlan {
-	const resumeDialog: ResumeDialog =
-		input.modal === 'pantry' || input.modal === 'import'
-			? input.modal
-			: input.voiceTarget === 'shopping'
-				? ''
-				: input.voiceTarget;
+	const resumeDialog = resolveResumeDialog(input.modal, input.voiceTarget);
 	if (!input.signedIn) {
 		return {
 			action: 'auth',
@@ -160,25 +173,18 @@ export function planVoiceRetry(input: {
 		};
 	}
 	const resolved = resolveVoiceProvider(input.provider, input.localAvailable, input.signedIn);
-	if ((resolved === 'groq' || resolved === 'deepgram') && !input.apiKey.trim()) {
+	const settingsMessage = voiceSettingsMessage(resolved, input.localAvailable, input.apiKey);
+	if (settingsMessage) {
 		return {
 			action: 'settings',
 			resumeDialog,
-			message: 'Add a voice API key in Voice input settings.'
+			message: settingsMessage
 		};
 	}
-	if (resolved === 'local' && !input.localAvailable) {
-		return {
-			action: 'settings',
-			resumeDialog,
-			message: 'Local Whisper needs an endpoint configured by the server operator.'
-		};
-	}
-	if (resolved === 'browser') {
+	if (isBrowserRetryProvider(resolved)) {
 		return {
 			action: 'error',
-			message:
-				'Browser dictation cannot transcribe a saved recording. Choose Local Whisper, Groq, or Deepgram in Settings to retry, or discard the recording.'
+			message: BROWSER_RETRY_ERROR
 		};
 	}
 	return {
@@ -199,7 +205,7 @@ export function resolveClosedDialog(
 	}
 	return {
 		modal: '',
-		resumeDialog: currentModal === 'pantry' || currentModal === 'import' ? '' : resumeDialog
+		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
 	};
 }
 
