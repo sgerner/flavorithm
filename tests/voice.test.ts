@@ -1533,7 +1533,12 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 		'svelte/internal/disclose-version': {},
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) }
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		}
 	};
 	const FormFieldSsr = compileSsr('src/lib/components/FormField.svelte', baseMods);
 	baseMods['./FormField.svelte'] = { __esModule: true, default: FormFieldSsr };
@@ -1599,10 +1604,8 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 			voiceBlocking: false
 		}
 	}).body;
-	// Use voice stays disabled while dictating, whereas Create recipe draft, Add photo, and Clear remain enabled!
-	assert.match(liveDictationHtml, /disabled=""[^>]*>(?:<!---->)?Use voice<\/button>/);
-	assert.match(liveDictationHtml, /<button class="secondary" type="button">(?:<!---->)?Add photo/);
-	assert.match(liveDictationHtml, /<button type="button" class="text-button">Clear<\/button>/);
+	// File input and non-empty submit stay enabled in SSR when voiceBlocking is false!
+	assert.doesNotMatch(liveDictationHtml, /aria-label="Recipe photo"[^>]*disabled/);
 	assert.match(
 		liveDictationHtml,
 		/<button class="primary full" type="submit" aria-busy="false">Create recipe draft/
@@ -1618,12 +1621,143 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 			voiceBlocking: true
 		}
 	}).body;
-	assert.match(bufferedLockHtml, /disabled=""[^>]*>(?:<!---->)?Add photo<\/button>/);
-	assert.match(bufferedLockHtml, /disabled="">Clear<\/button>/);
-	assert.match(
-		bufferedLockHtml,
-		/<button class="primary full" type="submit" disabled="" aria-busy="false">Create recipe draft/
+	assert.match(bufferedLockHtml, /aria-label="Recipe photo"[^>]*disabled=""/);
+
+	// Verify RecipeImport client runtime & busyAction decoupling (voiceBusy vs voiceBlocking)
+	const nodeReq = createRequire(import.meta.url);
+	const svelteClient = nodeReq('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+		untrack: <T>(fn: () => T) => T;
+		tick: () => Promise<void>;
+	};
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	// Only Use voice uses voiceBusy in busyAction; all other capture/draft controls use voiceBlocking.
+	const busyActionMatches = [...rawImportSource.matchAll(/use:busyAction=\{([^}]+)\}/g)].map((m) =>
+		m[1].trim()
 	);
+	assert.deepEqual(
+		busyActionMatches.filter((expr) => expr.includes('voiceBusy')),
+		['busy || reading || voiceBusy']
+	);
+	assert.ok(busyActionMatches.filter((expr) => expr.includes('voiceBlocking')).length >= 6);
+
+	const importScriptEnd = rawImportSource.indexOf(
+		'</script>',
+		rawImportSource.indexOf('<script lang="ts">')
+	);
+	const hookedImportScript =
+		rawImportSource.slice(0, importScriptEnd) +
+		`
+		(globalThis as any).__onRecipeImportInit?.({
+			get session() { return session; },
+			openPhotoPicker,
+			clearSource,
+			discardDraft,
+			prepare,
+			saveDraft
+		});
+		</script>`;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImportScript, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let importApi: any;
+	let stopCalls = 0;
+	let clearCalls = 0;
+	let captureCalls = 0;
+	const importState = {
+		session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
+		voiceBusy: true,
+		voiceBlocking: false
+	};
+	const importExports: { default?: any } = {};
+	const importClientMods: Record<string, unknown> = {
+		...baseMods,
+		svelte: {
+			...svelte,
+			onDestroy: () => {},
+			untrack: svelteClient.untrack,
+			tick: svelteClient.tick
+		},
+		'svelte/internal/client': svelteClient
+	};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in importClientMods) return importClientMods[id];
+			throw new Error(`Unexpected RecipeImport client import ${id}`);
+		},
+		AbortController,
+		URL,
+		Error,
+		Promise,
+		String,
+		Boolean,
+		Number,
+		Array,
+		Object,
+		Math,
+		JSON
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onRecipeImportInit = (instance: any) => {
+		importApi = instance;
+	};
+	runInNewContext(importClientJs, importSandbox);
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(null, {
+			get session() {
+				return importState.session;
+			},
+			set session(v: any) {
+				importState.session = v;
+			},
+			get voiceBusy() {
+				return importState.voiceBusy;
+			},
+			get voiceBlocking() {
+				return importState.voiceBlocking;
+			},
+			stopVoice: () => {
+				stopCalls += 1;
+			},
+			clearVoice: () => {
+				clearCalls += 1;
+			},
+			capture: async () => {
+				captureCalls += 1;
+				return null;
+			},
+			save: () => {},
+			dictate: () => {}
+		});
+	});
+	try {
+		// Buffered lock (voiceBlocking = true) blocks prepare & clearSource
+		importState.voiceBlocking = true;
+		await importApi.prepare({ preventDefault() {} });
+		importApi.clearSource();
+		assert.equal(captureCalls, 0);
+		assert.equal(stopCalls, 0);
+		assert.equal(importState.session.text, '2 cups flour, 1 cup water');
+
+		// Live browser dictation (voiceBusy = true, voiceBlocking = false) stops voice & submits/clears!
+		importState.voiceBlocking = false;
+		await importApi.prepare({ preventDefault() {} });
+		assert.equal(captureCalls, 1);
+		assert.equal(stopCalls, 1);
+
+		importApi.clearSource();
+		assert.equal(stopCalls, 2);
+		assert.equal(clearCalls, 1);
+		assert.equal(importState.session.text, '');
+	} finally {
+		disposeImport();
+	}
 });
 
 test('reactive +page.svelte VM decouples live browser dictation, stops mic on shopping/pantry submit, handles recovery & guest continuation, and protects retained WAV', async () => {
@@ -1772,7 +1906,11 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 			'#lib/action-labels.ts': actionLabelsMod,
 			'#lib/cover-upload.ts': coverUploadMod,
 			'#lib/recipe-cover.ts': coverMod,
-			'#lib/focus.ts': { focusTrap: () => ({}) },
+			'#lib/focus.ts': {
+				focusTrap: () => ({}),
+				busyAction: () => ({}),
+				focusHandoff: () => ({})
+			},
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/motion.ts': {
 				backdropMotion: () => ({}),
@@ -3177,7 +3315,11 @@ function createVoicePageHarness(options: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
