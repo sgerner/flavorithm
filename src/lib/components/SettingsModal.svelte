@@ -6,6 +6,7 @@
 	import FormField from '#lib/components/FormField.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		validateEmail,
 		validatePassword,
@@ -235,7 +236,9 @@
 					type="button"
 					class="secondary"
 					aria-describedby={!emailDelivery ? 'settings-email-delivery-help' : undefined}
-					disabled={!emailDelivery || verificationBusy}
+					disabled={!emailDelivery}
+					use:busyAction={verificationBusy}
+					use:focusHandoff={{ fallback: '.dialog-close' }}
 					onclick={onSendEmailVerification}
 					>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
 				>{#if !emailDelivery}<p class="field-help" id="settings-email-delivery-help">
@@ -301,8 +304,11 @@
 				{#if profileError}<p class="error" id="profile-form-error" role="alert">
 						{profileError}
 					</p>{/if}
-				<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
-					>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
+				<button
+					type="submit"
+					class="secondary"
+					disabled={!profileDirty}
+					use:busyAction={profileBusy}>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
 				>
 			</form>
 		</div>
@@ -373,7 +379,7 @@
 				{#if passwordError}<p class="error" id="password-form-error" role="alert">
 						{passwordError}
 					</p>{/if}
-				<button type="submit" class="secondary" disabled={passwordBusy}
+				<button type="submit" class="secondary" use:busyAction={passwordBusy}
 					>{passwordBusy ? 'Updating password…' : 'Update password'}</button
 				>
 			</form>
@@ -421,7 +427,11 @@
 			everything you added or edited.
 		</p>
 		<div class="dialog-actions">
-			<button class="secondary" onclick={onClearSample}>Clear sample data</button>
+			<button
+				class="secondary"
+				use:focusHandoff={{ fallback: '.dialog-close' }}
+				onclick={onClearSample}>Clear sample data</button
+			>
 		</div>
 	</div>{/if}
 <div class="settings-section">

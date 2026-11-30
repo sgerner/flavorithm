@@ -3,6 +3,7 @@
 	import { flip } from 'svelte/animate';
 	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
+	import { focusHandoff } from '#lib/focus.ts';
 	import {
 		countRemainingShoppingItems,
 		filterShoppingItems,
@@ -156,6 +157,11 @@
 					class="check-box"
 					class:checked={item.checked}
 					aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+					use:focusHandoff={{
+						row: '.shopping-row',
+						target: '.check-box',
+						fallback: '.shopping-complete button'
+					}}
 					onclick={() => {
 						item.checked = !item.checked;
 						if (shoppingFilter === 'unpurchased' && item.checked && editingShoppingId === item.id) {
@@ -205,7 +211,14 @@
 								}}
 							/></span
 						>
-						<button type="submit" class="text-button">Done</button>
+						<button
+							type="submit"
+							class="text-button"
+							use:focusHandoff={{
+								within: '.shopping-row',
+								target: '.shopping-quantity button'
+							}}>Done</button
+						>
 					</form>
 				{:else}
 					<div class="shopping-item-edit">
@@ -223,6 +236,10 @@
 							class="text-button"
 							data-shopping-edit={item.id}
 							aria-label={`Edit ${item.name}`}
+							use:focusHandoff={{
+								within: '.shopping-row',
+								target: 'input.shopping-name'
+							}}
 							onclick={() => onStartEditingShoppingItem(item)}>Edit</button
 						></span
 					>
@@ -231,6 +248,11 @@
 					type="button"
 					class="icon-button"
 					aria-label={`Remove ${item.name}`}
+					use:focusHandoff={{
+						row: '.shopping-row',
+						target: ':scope > .icon-button',
+						fallback: '.inline-add input'
+					}}
 					onclick={() => onRemoveShoppingItem(item)}><X size={15} /></button
 				>
 			</div>{/each}{#if !shopping.length}<div class="empty-state">
@@ -245,12 +267,22 @@
 					<Check size={16} />All {checkedCount}
 					{checkedCount === 1 ? 'item' : 'items'} purchased.
 				</p>
-				<button class="text-button" onclick={onMovePurchasedToPantry}
+				<button
+					class="text-button"
+					use:focusHandoff={{
+						target: '.empty-state button',
+						fallback: '.inline-add input'
+					}}
+					onclick={onMovePurchasedToPantry}
 					>Put purchased items in my pantry <ArrowRight size={16} /></button
 				>
 			</div>{/if}
 		{#if visibleShopping.length}<button
 				class="text-button shopping-transfer"
+				use:focusHandoff={{
+					target: '.empty-state button',
+					fallback: '.inline-add input'
+				}}
 				onclick={onMovePurchasedToPantry}
 				>Put purchased items in my pantry <ArrowRight size={16} /></button
 			>{/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Check, ChevronLeft, ChevronRight, Plus, ShoppingBasket, Star, X } from '@lucide/svelte';
+	import { focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import {
 		COOKED_HISTORY_PAGE_SIZE,
@@ -186,6 +187,12 @@
 										<button
 											class="remove-meal"
 											aria-label="Remove planned meal"
+											use:focusHandoff={{
+												row: '.calendar-meal',
+												target: '.remove-meal',
+												within: '.meal-slot',
+												fallback: '.add-meal'
+											}}
 											onclick={() => onRemoveMeal(meal)}><X size={13} /></button
 										>
 									</div>
@@ -224,10 +231,18 @@
 							{#if meal.leftoverServings}<button
 									class="text-button"
 									aria-label={`Use 1 leftover of ${recipe.title}`}
+									use:focusHandoff={{
+										within: '.cooked-history-actions',
+										target: 'button'
+									}}
 									onclick={() => onUseLeftover(meal)}>Use 1 leftover</button
 								><button
 									class="text-button"
 									aria-label={`Clear leftovers for ${recipe.title}`}
+									use:focusHandoff={{
+										within: '.cooked-history-actions',
+										target: 'button'
+									}}
 									onclick={() => onClearLeftovers(meal)}>Clear leftovers <Check size={15} /></button
 								>{/if}<button class="text-button" onclick={() => onOpenRecipe(recipe)}
 								>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
@@ -238,6 +253,7 @@
 		{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
 				type="button"
 				class="secondary history-more"
+				use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
 				onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
 			>{/if}{:else}<p class="muted history-empty">
 			Meals marked cooked will appear here. You can add leftovers and update pantry stock when you

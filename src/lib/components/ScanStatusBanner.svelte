@@ -1,17 +1,25 @@
 <script lang="ts">
 	import { RefreshCw } from '@lucide/svelte';
+	import { focusHandoff, type FocusTarget } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 
 	interface Props {
 		oncancel: () => void;
+		handoffTarget?: FocusTarget;
+		handoffFallback?: FocusTarget;
 	}
 
-	let { oncancel }: Props = $props();
+	let { oncancel, handoffTarget, handoffFallback = '#kitchen-content' }: Props = $props();
 </script>
 
 <div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 	<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-	<button class="secondary" type="button" onclick={oncancel}>Cancel</button>
+	<button
+		class="secondary"
+		type="button"
+		use:focusHandoff={{ target: handoffTarget, fallback: handoffFallback }}
+		onclick={oncancel}>Cancel</button
+	>
 </div>
 
 <style>

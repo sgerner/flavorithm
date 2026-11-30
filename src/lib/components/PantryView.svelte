@@ -6,6 +6,7 @@
 	import PantryExpiryToggles from '#lib/components/PantryExpiryToggles.svelte';
 	import ScanStatusBanner from '#lib/components/ScanStatusBanner.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		createPantryEditController,
 		expiryStatus,
@@ -228,12 +229,19 @@
 		><span><b>{pantry.length}</b> ingredients</span
 		>{#if pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
 				class="depleted-actions"
-				><button class="text-button restock-depleted" onclick={() => onRestock()}
-					><ShoppingBasket size={16} />Restock depleted items</button
-				><button class="text-button" onclick={clearDepletedItems}>Clear depleted items</button
+				><button
+					class="text-button restock-depleted"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={() => onRestock()}><ShoppingBasket size={16} />Restock depleted items</button
+				><button
+					class="text-button"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={clearDepletedItems}>Clear depleted items</button
 				></span
-			>{/if}{#if hasSampleRecords}<button class="text-button" onclick={onClearSample}
-				>Clear sample data</button
+			>{/if}{#if hasSampleRecords}<button
+				class="text-button"
+				use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+				onclick={onClearSample}>Clear sample data</button
 			>{/if}</span
 	>
 	<div>
@@ -241,15 +249,19 @@
 			class="secondary"
 			type="button"
 			aria-busy={scanBusy}
-			disabled={scanBusy || busy || voiceBusy}
+			use:busyAction={scanBusy || busy || voiceBusy}
 			onclick={onScanPhotoClick}
 			><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-		><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={onDictate}
+		><button class="secondary" type="button" use:busyAction={busy || voiceBusy} onclick={onDictate}
 			><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 		>
 	</div>
 </div>
-{#if scanBusy}<ScanStatusBanner oncancel={onCancelScan} />{/if}
+{#if scanBusy}<ScanStatusBanner
+		handoffTarget=".pantry-summary div button"
+		handoffFallback="#kitchen-content"
+		oncancel={onCancelScan}
+	/>{/if}
 <div class="pantry-controls">
 	<div class="pantry-filter-bar">
 		<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
@@ -262,6 +274,7 @@
 					type="button"
 					class="search-clear"
 					aria-label="Clear search"
+					use:focusHandoff={{ within: '.search-box', target: 'input' }}
 					onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
 				>{/if}
 		</div>
@@ -349,19 +362,46 @@
 											type="text"
 											maxlength="200"
 											bind:value={pantryDraft.name}
+											use:focusHandoff={{
+												row: '.pantry-row',
+												target: '.pantry-edit-button',
+												fallback:
+													'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+											}}
 											onkeydown={handlePantryInputKeydown}
 										/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 									>
 								</span>
 								<div class="pantry-edit-actions">
-									<button type="submit" class="primary pantry-done-button">Done</button><button
+									<button
+										type="submit"
+										class="primary pantry-done-button"
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}>Done</button
+									><button
 										type="button"
 										class="secondary pantry-cancel-button"
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}
 										onclick={() => cancelPantryEdit()}>Cancel</button
 									><button
 										type="button"
 										class="icon-button pantry-remove-button"
 										aria-label={`Remove ${item.name}`}
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-remove-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+										}}
 										onclick={() => removePantryItem(item)}
 										><X size={16} aria-hidden="true" /></button
 									>
@@ -383,6 +423,12 @@
 										max="1000000"
 										step="any"
 										bind:value={pantryDraft.quantity}
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -395,6 +441,12 @@
 										type="text"
 										maxlength="40"
 										bind:value={pantryDraft.unit}
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -408,6 +460,12 @@
 										maxlength="100"
 										list="pantry-category-suggestions"
 										bind:value={pantryDraft.category}
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -420,6 +478,12 @@
 										id={`pantry-expiry-${itemDomId}`}
 										type="date"
 										bind:value={pantryDraft.expires}
+										use:focusHandoff={{
+											row: '.pantry-row',
+											target: '.pantry-edit-button',
+											fallback:
+												'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+										}}
 										onkeydown={handlePantryInputKeydown}
 									/>
 								</div>
@@ -436,11 +500,21 @@
 											type="button"
 											class="text-button restock-item"
 											aria-label={`Restock ${item.name}`}
+											use:focusHandoff={{
+												row: '.pantry-row',
+												target: '.restock-item, .pantry-edit-button',
+												fallback:
+													'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+											}}
 											onclick={() => onRestock([item.id])}
 											><ShoppingBasket size={14} />Restock</button
 										>{:else if expiry === 'soon' && item.quantity > 0}<button
 											type="button"
 											class="text-button use-first"
+											use:focusHandoff={{
+												target: '.discover-pantry-bar button, .filter-tabs button.active',
+												fallback: '#kitchen-content'
+											}}
 											onclick={() => onUseFirst([item])}
 											><Sparkles size={14} aria-hidden="true" />Use first</button
 										>{/if}</span
@@ -467,11 +541,21 @@
 								class="text-button pantry-edit-button"
 								data-pantry-edit={item.id}
 								aria-label={`Edit ${item.name}`}
+								use:focusHandoff={{
+									within: '.pantry-row',
+									target: '.pantry-name-input, input[type="number"]'
+								}}
 								onclick={() => startPantryEdit(item)}>Edit</button
 							><button
 								type="button"
 								class="icon-button pantry-remove-button"
 								aria-label={`Remove ${item.name}`}
+								use:focusHandoff={{
+									row: '.pantry-row',
+									target: '.pantry-remove-button',
+									fallback:
+										'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+								}}
 								onclick={() => removePantryItem(item)}><X size={16} aria-hidden="true" /></button
 							>
 						</div>{/if}
@@ -486,11 +570,24 @@
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
 		<p>Try another search, category, or expiry filter.</p>
-		<button type="button" class="secondary" onclick={resetPantryFilters}>Reset filters</button>
+		<button
+			type="button"
+			class="secondary"
+			use:focusHandoff={{
+				target: '.pantry-search input, .expiry-filters button.active',
+				fallback: '#kitchen-content'
+			}}
+			onclick={resetPantryFilters}>Reset filters</button
+		>
 	</div>{/if}
 <div class="pantry-footer">
-	<button class="primary" onclick={onCookFromPantry}
-		><Sparkles size={17} /> Cook from my pantry</button
+	<button
+		class="primary"
+		use:focusHandoff={{
+			target: '.discover-pantry-bar button, .filter-tabs button.active',
+			fallback: '#kitchen-content'
+		}}
+		onclick={onCookFromPantry}><Sparkles size={17} /> Cook from my pantry</button
 	>
 </div>
 

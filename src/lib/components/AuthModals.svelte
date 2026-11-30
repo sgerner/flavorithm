@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { ArrowRight } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		validateEmail,
 		validatePassword,
@@ -155,6 +156,10 @@
 		{#if authMode === 'login'}<button
 				type="button"
 				class="text-button"
+				use:focusHandoff={{
+					target: '#recover-email, #cli-recover-email',
+					fallback: '.dialog-close'
+				}}
 				onclick={() => {
 					if (onOpenRecover) onOpenRecover();
 					else {
@@ -165,7 +170,7 @@
 				}}>{emailDelivery ? 'Forgot your password?' : 'Forgot your password? CLI recovery'}</button
 			>{/if}{#if error || authValidationSummary}<p class="error" id="auth-form-error" role="alert">
 				{error || authValidationSummary}
-			</p>{/if}<button type="submit" class="primary full" disabled={busy}
+			</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 			>{busy
 				? 'Opening your kitchen…'
 				: authMode === 'register'
@@ -214,7 +219,7 @@
 			{/snippet}
 		</FormField>{#if error}<p class="error" id="delete-form-error" role="alert">
 				{error}
-			</p>{/if}<button type="submit" class="primary danger-button full" disabled={busy}
+			</p>{/if}<button type="submit" class="primary danger-button full" use:busyAction={busy}
 			>Permanently delete my account</button
 		>
 	</form>
@@ -261,7 +266,7 @@
 					{/snippet}
 				</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
 					{error}
-				</p>{/if}<button type="submit" class="primary full" disabled={busy}
+				</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 				>{busy
 					? 'One moment…'
 					: modal === 'reset'
@@ -270,8 +275,11 @@
 			>
 		</form>
 		{#if modal === 'recover'}
-			<button type="button" class="text-button full" onclick={handleBackToSignIn}
-				>Back to sign in</button
+			<button
+				type="button"
+				class="text-button full"
+				use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+				onclick={handleBackToSignIn}>Back to sign in</button
 			>
 		{/if}
 	{:else}
@@ -306,8 +314,11 @@
 			</p>
 		</div>
 		{#if error}<p class="error" id="recover-form-error" role="alert">{error}</p>{/if}
-		<button type="button" class="secondary full" onclick={handleBackToSignIn}
-			>Back to sign in</button
+		<button
+			type="button"
+			class="secondary full"
+			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+			onclick={handleBackToSignIn}>Back to sign in</button
 		>
 	{/if}
 {/if}

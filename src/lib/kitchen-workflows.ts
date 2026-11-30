@@ -1486,7 +1486,9 @@ export function createPantryEditController(options: {
 		if (!restoreFocus) return;
 		await options.afterStateChange?.();
 		resolveDoc()
-			?.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+			?.querySelector<HTMLButtonElement>(
+				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+			)
 			?.focus();
 	}
 
@@ -1519,7 +1521,9 @@ export function createPantryEditController(options: {
 		if (editedId) {
 			await options.afterStateChange?.();
 			resolveDoc()
-				?.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+				?.querySelector<HTMLButtonElement>(
+					`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+				)
 				?.focus();
 		}
 	}

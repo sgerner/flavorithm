@@ -3,6 +3,7 @@
 	import { ACTION_LABELS, generateRecipesLabel } from '#lib/action-labels.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import { preferenceSummary } from '#lib/domain.ts';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import type { Preferences, Recipe } from '#lib/types.ts';
 
 	interface Props {
@@ -111,9 +112,10 @@
 			{#if busy}<button
 					class="secondary"
 					type="button"
+					use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 					onclick={() => onCancel('Request cancelled. Your prompt is still here.')}>Cancel</button
 				>{/if}
-			<button type="submit" class="primary full" disabled={busy}
+			<button type="submit" class="primary full" use:busyAction={busy}
 				><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(busy)}</button
 			>
 		</div>
@@ -157,9 +159,14 @@
 			{#if busy}<button
 					class="secondary"
 					type="button"
+					use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 					onclick={() => onCancel('Search cancelled. Your query is still here.')}>Cancel</button
 				>{/if}
-			<button type="submit" class="primary full" disabled={busy || !recipeSearchAvailable}
+			<button
+				type="submit"
+				class="primary full"
+				disabled={!recipeSearchAvailable}
+				use:busyAction={busy}
 				><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
 			>
 		</div>
@@ -173,8 +180,12 @@
 				<a href={result.url} target="_blank" rel="noreferrer"
 					><b>{result.title}<ArrowUpRight size={17} /></b>
 					<p>{result.description}</p></a
-				><button class="secondary" disabled={busy} onclick={() => onImportUrl(result.url)}
-					><Plus size={16} /> Import recipe</button
+				><button
+					class="secondary"
+					use:busyAction={busy}
+					onclick={() => {
+						if (!busy) onImportUrl(result.url);
+					}}><Plus size={16} /> Import recipe</button
 				>
 			</div>{/each}
 	</div>

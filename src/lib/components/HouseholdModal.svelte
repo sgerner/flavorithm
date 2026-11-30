@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { ArrowRight, Copy, Plus } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { validateInviteCode } from '#lib/form-validation.ts';
 	import type { User } from '#lib/types.ts';
 
@@ -75,8 +76,10 @@
 			>
 			{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 					class="text-button danger member-remove"
-					disabled={householdBusy}
-					onclick={() => onAskRemoveMember(member)}>Remove</button
+					use:busyAction={householdBusy}
+					onclick={() => {
+						if (!householdBusy) onAskRemoveMember(member);
+					}}>Remove</button
 				>{/if}
 		</div>{/each}
 </div>
@@ -91,13 +94,25 @@
 							})}</span
 						><button
 							class="text-button danger"
-							disabled={householdBusy}
-							onclick={() => onRevokeInvite(invite.inviteId)}>Revoke</button
+							use:busyAction={householdBusy}
+							use:focusHandoff={{
+								row: '.invite-row',
+								target: 'button',
+								within: '.household-invites',
+								fallback: 'button.primary'
+							}}
+							onclick={() => {
+								if (!householdBusy) onRevokeInvite(invite.inviteId);
+							}}>Revoke</button
 						>
 					</div>{/each}
 			</div>{:else}<p class="muted">No active invitations.</p>{/if}
-		<button class="primary full" disabled={householdBusy} onclick={onCreateInvite}
-			><Plus size={17} /> Create invitation</button
+		<button
+			class="primary full"
+			use:busyAction={householdBusy}
+			onclick={() => {
+				if (!householdBusy) onCreateInvite();
+			}}><Plus size={17} /> Create invitation</button
 		>
 		{#if inviteCode}<div class="invite-code">
 				<code>{inviteCode}</code><button
@@ -135,14 +150,18 @@
 			/>
 		{/snippet}
 	</FormField>
-	<button type="submit" class="secondary full" disabled={householdBusy}
+	<button type="submit" class="secondary full" use:busyAction={householdBusy}
 		>Join household <ArrowRight size={17} /></button
 	>
 </form>
 {#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
 {#if members.length > 1}
-	<button class="text-button danger full" disabled={householdBusy} onclick={onOpenLeave}
-		>Leave this household</button
+	<button
+		class="text-button danger full"
+		use:busyAction={householdBusy}
+		onclick={() => {
+			if (!householdBusy) onOpenLeave();
+		}}>Leave this household</button
 	>
 {:else if showSoloHouseholdHelp}
 	<p class="field-help" id="household-solo-help">

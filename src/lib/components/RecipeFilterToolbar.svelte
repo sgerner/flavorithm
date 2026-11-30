@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import { Carrot, Search, Sparkles, X } from '@lucide/svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { focusHandoff } from '#lib/focus.ts';
 	import { prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		DEFAULT_RECIPE_FILTER,
@@ -156,6 +157,7 @@
 			type="button"
 			class="search-clear"
 			aria-label="Clear search"
+			use:focusHandoff={{ within: '.search-box', target: 'input' }}
 			onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
 		>{/if}
 </div>
