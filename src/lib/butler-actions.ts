@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ButlerCommandSchema, type ButlerCommand } from './butler.ts';
+import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
 import type { AppState } from './types.ts';
 
 export type ButlerAction = {
@@ -298,10 +299,12 @@ export function previewButlerCommand(
 		const recipe = findRecipe(recipeId, kitchen, batch);
 		const title = recipe?.title ?? 'Recipe';
 		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		const scalingWarning = recipe ? validateDuplicateRecipeScaling(recipe, servings) : '';
 		return [
 			title,
 			'Action: Open a copy in the recipe editor',
-			servings !== undefined ? `Servings: ${servings}` : ''
+			servings !== undefined ? `Servings: ${servings}` : '',
+			scalingWarning ? `Note: ${scalingWarning}` : ''
 		]
 			.filter(Boolean)
 			.join('\n');

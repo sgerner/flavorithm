@@ -1975,6 +1975,44 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
 		api.editingRecipe = null;
 
+		// 3b. Valid 1-serving source (600,000 g) duplicated to 2 servings (1,200,000 g) does not clip silently,
+		// rejects saving until the overflowing ingredient is reviewed, and marks nutritionStale on save
+		const highMassSource: Recipe = {
+			...makeRecipe('high-mass-source', 'Bulk Dough'),
+			servings: 1,
+			ingredients: [{ name: 'Bread flour', quantity: 600_000, unit: 'g' }],
+			nutritionStale: false,
+			saved: true
+		};
+		api.kitchen = { ...api.kitchen, recipes: [highMassSource] };
+		api.openDuplicateRecipe(highMassSource, 2);
+		const openedOverflowDraft = api.editingRecipe as Recipe | null;
+		assert.ok(openedOverflowDraft);
+		assert.equal(openedOverflowDraft.servings, 2);
+		assert.equal(openedOverflowDraft.ingredients[0].quantity, 1_200_000);
+		assert.throws(
+			() => api.saveEditedRecipe(cloneRecipe(openedOverflowDraft)),
+			/1,200,000 g.*exceeds the 1,000,000 limit/
+		);
+		assert.ok(api.editingRecipe, 'editor remains open when scaled ingredient exceeds editor limit');
+		assert.equal(api.kitchen.recipes.length, 1);
+
+		const reviewedOverflowDraft = cloneRecipe(openedOverflowDraft);
+		reviewedOverflowDraft.ingredients[0].quantity = 1_000_000;
+		api.saveEditedRecipe(reviewedOverflowDraft);
+		assert.equal(api.editingRecipe, null);
+		const savedReviewedCopy = api.kitchen.recipes.find(
+			(item) => item.id === reviewedOverflowDraft.id
+		)!;
+		assert.ok(savedReviewedCopy);
+		assert.equal(savedReviewedCopy.ingredients[0].quantity, 1_000_000);
+		assert.equal(savedReviewedCopy.nutritionStale, true);
+		assert.match(api.toast, /refresh its nutrition estimate/i);
+		assert.equal(
+			api.kitchen.recipes.find((item) => item.id === highMassSource.id)?.ingredients[0].quantity,
+			600_000
+		);
+
 		// 4. Plain-text sharing: Web Share -> AbortError -> Clipboard toast -> .txt download
 		api.kitchen = { ...api.kitchen, recipes: [originalSaved, unsavedDiscovery] };
 		const webShared: Array<{ title?: string; text?: string }> = [];
@@ -2370,6 +2408,92 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 		assert.match(editorApi.uploadError, /250 recipes/);
 	} finally {
 		disposeEditor();
+	}
+
+	// 3. Real RecipeEditor SSR + client VM immediately surfaces actionable validation for scaled >1,000,000 quantities and blocks submit
+	const editorServerJs = ts.transpileModule(
+		compile(rawEditor, {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/FormField.svelte', 'utf8'), {
+			filename: 'src/lib/components/FormField.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(formFieldServerJs, {
+		exports: formFieldExports,
+		Boolean,
+		require: (id: string) => baseModMap[id]
+	});
+	const editorServerExports: { default?: any } = {};
+	runInNewContext(editorServerJs, {
+		exports: editorServerExports,
+		require: (id: string) => {
+			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
+			if (id === './FormField.svelte') return formFieldExports;
+			return baseModMap[id];
+		},
+		Error,
+		Set,
+		Array,
+		Object,
+		String,
+		Number,
+		Boolean,
+		URL
+	});
+
+	const overflowSource: Recipe = {
+		...makeRecipe('overflow-source', 'Poolish Starter'),
+		servings: 1,
+		ingredients: [{ name: 'Water', quantity: 600_000, unit: 'g' }]
+	};
+	const overflowDuplicateDraft = recipeCollectionMod.createDuplicateRecipeDraft(overflowSource, {
+		id: 'overflow-scaled-draft',
+		servings: 2
+	});
+	const overflowEditorHtml = render(editorServerExports.default, {
+		props: {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assert.match(overflowEditorHtml, /id="editor-ingredient-0-quantity"[^>]*aria-invalid="true"/);
+	assert.match(
+		overflowEditorHtml,
+		/Ingredient 1 \(1,200,000 g\) exceeds the 1,000,000 limit\. Enter a quantity from 0\.000001 to 1,000,000/
+	);
+	assert.match(
+		overflowEditorHtml,
+		/<p class="error" role="alert">\s*Fix Quantity for ingredient 1 before saving\.\s*<\/p>/
+	);
+
+	let savedFromOverflowEditor = false;
+	const disposeOverflowEditor = svelteClient.effect_root(() => {
+		editorExports.default(null, {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {
+				savedFromOverflowEditor = true;
+			}
+		});
+	});
+	try {
+		await editorApi.submit({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedFromOverflowEditor, false);
+	} finally {
+		disposeOverflowEditor();
 	}
 });
 

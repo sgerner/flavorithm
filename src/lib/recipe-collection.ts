@@ -1,4 +1,6 @@
 import { COVER_PATH } from '#lib/cover-upload.ts';
+import { formatRecipeQuantity } from '#lib/domain.ts';
+import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import {
 	formatScaledIngredientQuantity,
 	isValidServings,
@@ -11,6 +13,7 @@ import {
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
+	MIN_INGREDIENT_QUANTITY,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -122,6 +125,48 @@ export function formatDuplicateRecipeTitle(title: string): string {
 	return `${clampedBase}${COPY_RECIPE_SUFFIX}`;
 }
 
+export function isRepresentableIngredientQuantity(quantity: unknown): quantity is number {
+	return (
+		typeof quantity === 'number' &&
+		Number.isFinite(quantity) &&
+		quantity >= MIN_INGREDIENT_QUANTITY &&
+		quantity <= MAX_INGREDIENT_QUANTITY
+	);
+}
+
+export function validateDuplicateRecipeScaling(recipe: Recipe, servings?: number): string {
+	const targetServings = isValidServings(servings)
+		? servings
+		: resolveServingsFallback(servings, recipe.servings);
+	if (targetServings === recipe.servings) return '';
+	const servingsLabel = `${targetServings.toLocaleString('en-US')} ${targetServings === 1 ? 'serving' : 'servings'}`;
+	for (let index = 0; index < recipe.ingredients.length; index++) {
+		const item = recipe.ingredients[index];
+		if (
+			typeof item.quantity !== 'number' ||
+			!Number.isFinite(item.quantity) ||
+			item.quantity <= 0
+		) {
+			continue;
+		}
+		const scaled = scaleIngredientQuantity(item.quantity, recipe.servings, targetServings);
+		const label = item.name.trim() || `ingredient ${index + 1}`;
+		const unit = item.unit.trim();
+		const unitLabel = unit ? ` ${unit}` : '';
+		if (!Number.isFinite(scaled) || scaled > MAX_INGREDIENT_QUANTITY) {
+			const formattedQty = Number.isFinite(scaled)
+				? scaled.toLocaleString('en-US', { maximumFractionDigits: 2 })
+				: 'an out-of-range value';
+			return `Scaling "${label}" to ${servingsLabel} produces ${formattedQty}${unitLabel}, above the 1,000,000 editor limit. Convert to a larger unit in the editor or lower servings.`;
+		}
+		if (scaled < MIN_INGREDIENT_QUANTITY) {
+			const formattedQty = formatRecipeQuantity(scaled);
+			return `Scaling "${label}" to ${servingsLabel} produces ${formattedQty}${unitLabel}, below the 0.000001 editor minimum. Convert to a smaller unit in the editor or increase servings.`;
+		}
+	}
+	return '';
+}
+
 export function createDuplicateRecipeDraft(
 	recipe: Recipe,
 	options?: { id?: string; servings?: number }
@@ -131,23 +176,32 @@ export function createDuplicateRecipeDraft(
 		? options.servings
 		: resolveServingsFallback(options?.servings, recipe.servings);
 	const shouldScale = targetServings !== recipe.servings;
-	const clampedIngredients = recipe.ingredients.slice(0, MAX_DRAFT_INGREDIENTS).map((item) => {
+	const truncatedIngredients = recipe.ingredients.length > MAX_DRAFT_INGREDIENTS;
+	let hasUnrepresentableQuantity = false;
+	const mappedIngredients = recipe.ingredients.slice(0, MAX_DRAFT_INGREDIENTS).map((item) => {
 		const rawQuantity = shouldScale
 			? scaleIngredientQuantity(item.quantity, recipe.servings, targetServings)
 			: item.quantity;
-		const safeQuantity =
-			typeof rawQuantity === 'number' && Number.isFinite(rawQuantity) && rawQuantity > 0
-				? Math.min(MAX_INGREDIENT_QUANTITY, Math.max(0.000001, rawQuantity))
-				: 1;
+		const quantity =
+			typeof rawQuantity === 'number' && Number.isFinite(rawQuantity) && rawQuantity >= 0
+				? rawQuantity
+				: 0;
+		if (!isRepresentableIngredientQuantity(quantity)) {
+			hasUnrepresentableQuantity = true;
+		}
 		return {
 			name: item.name.trim().slice(0, 100),
-			quantity: safeQuantity,
+			quantity,
 			unit: item.unit.trim().slice(0, 40)
 		};
 	});
-	const ingredients = clampedIngredients.length
-		? clampedIngredients
+	const ingredients = mappedIngredients.length
+		? mappedIngredients
 		: [{ name: '', quantity: 1, unit: 'piece' }];
+	const nutritionStale =
+		truncatedIngredients || hasUnrepresentableQuantity || !mappedIngredients.length
+			? true
+			: recipe.nutritionStale;
 	const clampedSteps = recipe.steps
 		.map((step) => step.trim().slice(0, 10_000))
 		.filter(Boolean)
@@ -184,19 +238,44 @@ export function createDuplicateRecipeDraft(
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
 		...(importNotes?.length ? { importNotes } : {}),
-		...(recipe.nutritionStale !== undefined ? { nutritionStale: recipe.nutritionStale } : {}),
+		...(nutritionStale !== undefined ? { nutritionStale } : {}),
 		provenance: 'manual',
 		saved: false
 	};
 }
 
 export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseline | null): Recipe {
+	const check = validateRecipeDraftFields(draft, {
+		checkImage: true,
+		coverPathPattern: COVER_PATH
+	});
+	if (check.hasErrors) {
+		const ingredientError = check.ingredients
+			.map((row) => row.quantity || row.name || row.unit)
+			.find(Boolean);
+		throw new Error(ingredientError || check.summary);
+	}
 	const { rating: _rating, hidden: _hidden, sampleSaved: _sampleSaved, ...clean } = draft;
+	const ingredients = draft.ingredients.map((item) => ({
+		...item,
+		name: item.name.trim(),
+		unit: item.unit.trim()
+	}));
+	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 	return {
 		...clean,
+		title: draft.title.trim(),
+		description: draft.description.trim().slice(0, 10_000),
+		image: draft.image.trim(),
+		cuisine: draft.cuisine.trim().slice(0, 100),
+		difficulty: draft.difficulty.trim().slice(0, 80),
+		ingredients,
+		steps,
 		saved: true,
 		provenance: 'manual',
-		nutritionStale: hasZeroNutrition(draft.nutrition) || isDraftNutritionStale(draft, baseline)
+		nutritionStale:
+			hasZeroNutrition(draft.nutrition) ||
+			isDraftNutritionStale({ ...draft, ingredients }, baseline)
 	};
 }
 

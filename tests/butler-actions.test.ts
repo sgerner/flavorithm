@@ -735,6 +735,18 @@ test('recipe.duplicate and recipe.share build non-destructive action cards and p
 	assert.match(duplicatePreview, /Servings: 6/);
 	assert.doesNotMatch(duplicatePreview, /Kitchen update/);
 
+	const bulkKitchen = structuredClone(kitchen);
+	bulkKitchen.recipes[0].servings = 1;
+	bulkKitchen.recipes[0].ingredients = [{ name: 'Water', quantity: 600_000, unit: 'g' }];
+	const overflowDuplicatePreview = previewButlerCommand(
+		{ type: 'recipe.duplicate', id: bulkKitchen.recipes[0].id, servings: 2 },
+		bulkKitchen
+	);
+	assert.match(
+		overflowDuplicatePreview,
+		/Note: Scaling "Water" to 2 servings produces 1,200,000 g/
+	);
+
 	const shareDefaultPreview = previewButlerCommand(
 		{ type: 'recipe.share', id: second.id },
 		kitchen

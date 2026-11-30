@@ -17,9 +17,15 @@ import {
 	MAX_RECIPES,
 	recipeShareFilename,
 	resetRecipeFilterState,
-	sharePlainText
+	sharePlainText,
+	validateDuplicateRecipeScaling
 } from '#lib/recipe-collection.ts';
-import { createDraftBaseline, MAX_DRAFT_INGREDIENTS, MAX_DRAFT_STEPS } from '#lib/recipe-draft.ts';
+import {
+	createDraftBaseline,
+	MAX_DRAFT_INGREDIENTS,
+	MAX_DRAFT_STEPS,
+	validateRecipeDraft
+} from '#lib/recipe-draft.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const { validateAppState } = await import('#lib/server/db.ts');
@@ -246,12 +252,104 @@ test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingred
 	assert.equal(oversized.tags.length, 30);
 	assert.equal(oversized.image, '');
 	assert.equal(oversized.source, undefined);
+	assert.equal(oversized.nutritionStale, true);
 
 	const finalized = finalizeManualRecipe(scaled, createDraftBaseline(scaled));
 	assert.equal(finalized.saved, true);
 	assert.equal(finalized.provenance, 'manual');
 	assert.equal(finalized.nutritionStale, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: [source, finalized] }));
+});
+
+test('duplicating a valid source whose scaled quantity exceeds editor bounds does not silently clip, blocks unreviewed saves, and marks nutritionStale after review', () => {
+	// Valid 1-serving source recipe with 600,000 g (<= 1,000,000 schema & editor limit) and current nutrition
+	const bulkSource = {
+		...structuredClone(seedRecipes[0]),
+		id: 'bulk-brine',
+		title: 'Bakery Poolish',
+		servings: 1,
+		ingredients: [
+			{ name: 'Water', quantity: 600_000, unit: 'g' },
+			{ name: 'Instant yeast', quantity: 500, unit: 'g' }
+		],
+		nutrition: {
+			calories: 240,
+			fat: 1,
+			saturatedFat: 0,
+			sodium: 15,
+			carbs: 48,
+			fiber: 2,
+			sugar: 0,
+			protein: 8
+		},
+		nutritionStale: false,
+		saved: true
+	};
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [bulkSource] }));
+
+	// Unscaled duplicate (1 serving) stays within bounds and keeps nutrition current
+	assert.equal(validateDuplicateRecipeScaling(bulkSource, 1), '');
+	const unscaledCopy = createDuplicateRecipeDraft(bulkSource, { id: 'bulk-copy-1x', servings: 1 });
+	assert.equal(unscaledCopy.ingredients[0].quantity, 600_000);
+	assert.equal(unscaledCopy.nutritionStale, false);
+	const savedUnscaled = finalizeManualRecipe(unscaledCopy, createDraftBaseline(unscaledCopy));
+	assert.equal(savedUnscaled.nutritionStale, false);
+
+	// Scaling to 2 servings produces 1,200,000 g (> 1,000,000 editor limit): never silently clipped to 1,000,000
+	const scalingWarning = validateDuplicateRecipeScaling(bulkSource, 2);
+	assert.match(scalingWarning, /Water/);
+	assert.match(scalingWarning, /1,200,000 g/);
+	assert.match(scalingWarning, /1,000,000/);
+
+	const overflowDraft = createDuplicateRecipeDraft(bulkSource, { id: 'bulk-copy-2x', servings: 2 });
+	const overflowBaseline = createDraftBaseline(overflowDraft);
+	assert.equal(overflowDraft.servings, 2);
+	assert.equal(overflowDraft.ingredients[0].quantity, 1_200_000);
+	assert.equal(overflowDraft.ingredients[1].quantity, 1_000);
+	assert.equal(overflowDraft.nutritionStale, true);
+
+	// Both validateRecipeDraft and finalizeManualRecipe reject saving the unrepresentable 1,200,000 g draft
+	const draftCheck = validateRecipeDraft(overflowDraft, { baseline: overflowBaseline });
+	assert.equal(draftCheck.ok, false);
+	assert.throws(
+		() => finalizeManualRecipe(overflowDraft, overflowBaseline),
+		/Ingredient 1 \(1,200,000 g\) exceeds the 1,000,000 limit/
+	);
+
+	// Reviewing the ingredient to 1,000,000 g (or converting to 1,200 kg) allows saving and marks nutritionStale: true
+	const reviewedClipped = structuredClone(overflowDraft);
+	reviewedClipped.ingredients[0].quantity = 1_000_000;
+	const savedClipped = finalizeManualRecipe(reviewedClipped, overflowBaseline);
+	assert.equal(savedClipped.ingredients[0].quantity, 1_000_000);
+	assert.equal(savedClipped.nutritionStale, true);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [bulkSource, savedClipped] }));
+
+	const reviewedConverted = structuredClone(overflowDraft);
+	reviewedConverted.ingredients[0] = { name: 'Water', quantity: 1_200, unit: 'kg' };
+	const savedConverted = finalizeManualRecipe(reviewedConverted, overflowBaseline);
+	assert.equal(savedConverted.ingredients[0].quantity, 1_200);
+	assert.equal(savedConverted.ingredients[0].unit, 'kg');
+	assert.equal(savedConverted.nutritionStale, true);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [bulkSource, savedConverted] }));
+
+	// Also covers scaled underflow below 0.000001 editor minimum
+	const microSource = {
+		...bulkSource,
+		id: 'micro-batch',
+		servings: 100,
+		ingredients: [{ name: 'Saffron', quantity: 0.000001, unit: 'g' }]
+	};
+	assert.match(validateDuplicateRecipeScaling(microSource, 1), /0\.000001/);
+	const underflowDraft = createDuplicateRecipeDraft(microSource, {
+		id: 'micro-copy-1x',
+		servings: 1
+	});
+	assert.equal(underflowDraft.ingredients[0].quantity, 1e-8);
+	assert.equal(underflowDraft.nutritionStale, true);
+	assert.throws(
+		() => finalizeManualRecipe(underflowDraft, createDraftBaseline(underflowDraft)),
+		/below the 0\.000001 minimum/
+	);
 });
 
 test('finalizeManualRecipe uses draft baseline to mark nutritionStale when servings or ingredients change without nutrition edits', () => {
