@@ -1517,7 +1517,8 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 	];
 
 	// 1. Completed meal deducts 1.5 cups locally while household manually reduces flour to 1 cup:
-	//    1 - 1.5 = -0.5 clamps to 0, so merge surfaces a pantry quantity conflict.
+	//    1 - 1.5 = -0.5 clamps to 0, so merge surfaces a pantry quantity conflict and reconciles
+	//    the deduction record together with the chosen inventory.
 	const cookedLocal = completeMeal(
 		structuredClone(base),
 		'meal-one',
@@ -1531,18 +1532,30 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 	assert.deepEqual(manualDrift.conflicts, [
 		{
 			path: 'kitchen.pantry[flour].quantity',
-			local: 0.5,
-			remote: 1
+			local: `0.5 cup remaining; deduct 1.5 cup for 2026-10-22 Dinner (${recipe.title})`,
+			remote: `1 cup remaining; no deduction for 2026-10-22 Dinner (${recipe.title})`
 		}
 	]);
-	assert.equal(manualDrift.state.pantry[0].quantity, 0);
+	assert.equal(manualDrift.state.pantry[0].quantity, 1);
+	assert.ok(manualDrift.state.meals.find((meal) => meal.id === 'meal-one')?.completedAt);
 	assert.equal(
-		mergeKitchenStates(base, cookedLocal, reducedRemote, 'local').state.pantry[0].quantity,
-		0.5
+		manualDrift.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		undefined
 	);
+
+	const manualChooseLocal = mergeKitchenStates(base, cookedLocal, reducedRemote, 'local');
+	assert.equal(manualChooseLocal.state.pantry[0].quantity, 0.5);
+	assert.deepEqual(
+		manualChooseLocal.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
+	);
+
+	const manualChooseRemote = mergeKitchenStates(base, cookedLocal, reducedRemote, 'remote');
+	assert.equal(manualChooseRemote.state.pantry[0].quantity, 1);
+	assert.ok(manualChooseRemote.state.meals.find((meal) => meal.id === 'meal-one')?.completedAt);
 	assert.equal(
-		mergeKitchenStates(base, cookedLocal, reducedRemote, 'remote').state.pantry[0].quantity,
-		1
+		manualChooseRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		undefined
 	);
 
 	let writes = 0;
@@ -1579,8 +1592,8 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 	assert.deepEqual(halted.conflicts, [
 		{
 			path: 'kitchen.pantry[flour].quantity',
-			local: 0.5,
-			remote: 1
+			local: `0.5 cup remaining; deduct 1.5 cup for 2026-10-22 Dinner (${recipe.title})`,
+			remote: `1 cup remaining; no deduction for 2026-10-22 Dinner (${recipe.title})`
 		}
 	]);
 
@@ -1588,6 +1601,9 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 	assert.equal(resolvedLocal.saved, true);
 	assert.equal(writes, 1);
 	assert.equal(server.pantry[0].quantity, 0.5);
+	assert.deepEqual(server.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions, [
+		{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }
+	]);
 
 	// 2. Two concurrent completed meals whose combined deductions (1.5 + 1.5 = 3) exceed stock (2):
 	const cookedRemote = completeMeal(
@@ -1600,26 +1616,53 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 	assert.deepEqual(overConsumed.conflicts, [
 		{
 			path: 'kitchen.pantry[flour].quantity',
-			local: 0.5,
-			remote: 0.5
+			local: `0 cup remaining; deduct 1.5 cup for 2026-10-22 Dinner (${recipe.title}); deduct 0.5 of 1.5 cup for 2026-10-23 Dinner (${recipe.title})`,
+			remote: `0 cup remaining; deduct 1.5 cup for 2026-10-23 Dinner (${recipe.title}); deduct 0.5 of 1.5 cup for 2026-10-22 Dinner (${recipe.title})`
 		}
 	]);
 	assert.equal(overConsumed.state.pantry[0].quantity, 0);
 
+	const overConsumedLocal = mergeKitchenStates(base, cookedLocal, cookedRemote, 'local');
+	assert.equal(overConsumedLocal.state.pantry[0].quantity, 0);
+	assert.deepEqual(
+		overConsumedLocal.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
+	);
+	assert.deepEqual(
+		overConsumedLocal.state.meals.find((meal) => meal.id === 'meal-two')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 0.5, unit: 'cup' }]
+	);
+
+	const overConsumedRemote = mergeKitchenStates(base, cookedLocal, cookedRemote, 'remote');
+	assert.equal(overConsumedRemote.state.pantry[0].quantity, 0);
+	assert.deepEqual(
+		overConsumedRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 0.5, unit: 'cup' }]
+	);
+	assert.deepEqual(
+		overConsumedRemote.state.meals.find((meal) => meal.id === 'meal-two')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
+	);
+
 	// 3. Concurrent pantry deletion vs meal deduction raises an item conflict, whereas single-branch
-	//    completion + restock deletion merges cleanly with zero conflicts.
+	//    completion + restock deletion merges cleanly with zero conflicts (even with unrelated remote edits).
 	const deletedRemote = structuredClone(base);
 	deletedRemote.pantry = [];
 	const deletedConflict = mergeKitchenStates(base, cookedLocal, deletedRemote);
 	assert.equal(deletedConflict.conflicts.length, 1);
 	assert.equal(deletedConflict.conflicts[0].path, 'kitchen.pantry[flour]');
-	assert.equal(
-		mergeKitchenStates(base, cookedLocal, deletedRemote, 'local').state.pantry[0]?.quantity,
-		0.5
+	const deletedResolvedLocal = mergeKitchenStates(base, cookedLocal, deletedRemote, 'local');
+	assert.equal(deletedResolvedLocal.state.pantry[0]?.quantity, 0.5);
+	assert.deepEqual(
+		deletedResolvedLocal.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
 	);
+	const deletedResolvedRemote = mergeKitchenStates(base, cookedLocal, deletedRemote, 'remote');
+	assert.equal(deletedResolvedRemote.state.pantry.length, 0);
+	assert.ok(deletedResolvedRemote.state.meals.find((meal) => meal.id === 'meal-one')?.completedAt);
 	assert.equal(
-		mergeKitchenStates(base, cookedLocal, deletedRemote, 'remote').state.pantry.length,
-		0
+		deletedResolvedRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		undefined
 	);
 
 	const singleBranchDepleted = structuredClone(base);
@@ -1631,13 +1674,235 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 		new Date('2026-10-22T18:00:00.000Z')
 	);
 	cookedAndDepleted.pantry = [];
+	const unrelatedRemote = structuredClone(singleBranchDepleted);
+	unrelatedRemote.preferences.maxTime = 30;
 	const singleBranchMerged = mergeKitchenStates(
 		singleBranchDepleted,
 		cookedAndDepleted,
-		structuredClone(singleBranchDepleted)
+		unrelatedRemote
 	);
 	assert.equal(singleBranchMerged.conflicts.length, 0);
 	assert.equal(singleBranchMerged.state.pantry.length, 0);
+	assert.deepEqual(
+		singleBranchMerged.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
+	);
+});
+
+test('both branches consuming the last unit surface a meaningful conflict, keep both cook-history entries, and reconcile competing deductions through sync', async () => {
+	const base = createNewUserState();
+	const recipe = base.recipes[0];
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'flour', quantity: 1, unit: 'cup' }];
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 1, unit: 'cup', category: 'Pantry' }];
+	base.meals = [
+		{ id: 'meal-one', date: '2026-10-22', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'meal-two', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+
+	const local = completeMeal(
+		structuredClone(base),
+		'meal-one',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-22T18:00:00.000Z')
+	);
+	const remote = completeMeal(
+		structuredClone(base),
+		'meal-two',
+		{ deductPantry: true, leftoverServings: 1 },
+		new Date('2026-10-23T19:00:00.000Z')
+	);
+	assert.equal(local.pantry[0].quantity, 0);
+	assert.equal(remote.pantry[0].quantity, 0);
+
+	// Unresolved merge must require a meaningful choice (never 0 vs 0) and never record both 1-cup deductions.
+	const unresolved = mergeKitchenStates(base, local, remote);
+	assert.equal(unresolved.conflicts.length, 1);
+	assert.equal(unresolved.conflicts[0].path, 'kitchen.pantry[flour].quantity');
+	assert.notEqual(unresolved.conflicts[0].local, 0);
+	assert.notEqual(unresolved.conflicts[0].remote, 0);
+	assert.notEqual(unresolved.conflicts[0].local, unresolved.conflicts[0].remote);
+	assert.deepEqual(unresolved.conflicts[0], {
+		path: 'kitchen.pantry[flour].quantity',
+		local: `0 cup remaining; deduct 1 cup for 2026-10-22 Dinner (${recipe.title}); no deduction for 2026-10-23 Dinner (${recipe.title})`,
+		remote: `0 cup remaining; deduct 1 cup for 2026-10-23 Dinner (${recipe.title}); no deduction for 2026-10-22 Dinner (${recipe.title})`
+	});
+	assert.equal(unresolved.state.pantry[0].quantity, 0);
+	const unresolvedTotalDeducted = unresolved.state.meals.reduce(
+		(sum, meal) =>
+			sum +
+			(meal.pantryDeductions ?? [])
+				.filter((entry) => entry.pantryId === 'flour')
+				.reduce((acc, entry) => acc + entry.quantity, 0),
+		0
+	);
+	assert.equal(unresolvedTotalDeducted, 1);
+
+	// End-to-end resolution through createKitchenSync for both 'local' and 'remote' choices.
+	for (const choice of ['local', 'remote'] as const) {
+		const values = new Map<string, string>();
+		const storage = {
+			get length() {
+				return values.size;
+			},
+			key: (index: number) => [...values.keys()][index] ?? null,
+			getItem: (keyName: string) => values.get(keyName) ?? null,
+			setItem: (keyName: string, value: string) => {
+				values.set(keyName, value);
+			},
+			removeItem: (keyName: string) => {
+				values.delete(keyName);
+			}
+		};
+		const user = {
+			id: `user-${choice}`,
+			householdId: `home-${choice}`,
+			name: 'Cook',
+			email: 'cook@example.test'
+		};
+		let serverState = structuredClone(remote);
+		let serverEtag = 'etag-2';
+		let puts = 0;
+		let latestConflicts: typeof unresolved.conflicts = [];
+		let uiState = structuredClone(base);
+
+		const controller = createKitchenSync({
+			storage,
+			sessionStorage: null,
+			getUser: () => user,
+			getState: () => uiState,
+			setState: (next) => {
+				uiState = next;
+			},
+			onStatus: (status) => {
+				latestConflicts = status.conflicts;
+			},
+			transport: () => ({
+				identity: { userId: user.id, householdId: user.householdId },
+				get: async () => ({
+					state: structuredClone(serverState),
+					etag: serverEtag,
+					userId: user.id,
+					householdId: user.householdId
+				}),
+				put: async (state, etag) => {
+					assert.equal(etag, 'etag-2');
+					const validated = validateKitchenState(state);
+					assert.ok(validated);
+					puts += 1;
+					serverState = structuredClone(validated);
+					serverEtag = 'etag-3';
+					return { state: structuredClone(serverState), etag: serverEtag };
+				}
+			})
+		});
+
+		controller.initialize(user, structuredClone(base), 'etag-1');
+		uiState = structuredClone(local);
+		controller.stage(local);
+
+		// Initial sync must halt for review before writing whichever deduction could not be honored.
+		await controller.sync();
+		assert.equal(puts, 0);
+		assert.deepEqual(latestConflicts, unresolved.conflicts);
+
+		// Resolve with explicit choice ('local' or 'remote') and verify inventory + cook history + deductions.
+		await controller.sync(choice);
+		assert.equal(puts, 1);
+		assert.deepEqual(latestConflicts, []);
+		assert.equal(readPendingJournal(storage, user).records.length, 0);
+		assert.equal(isKitchenState(serverState), true);
+		assert.equal(serverState.pantry.find((item) => item.id === 'flour')?.quantity, 0);
+
+		const savedMealOne = serverState.meals.find((meal) => meal.id === 'meal-one');
+		const savedMealTwo = serverState.meals.find((meal) => meal.id === 'meal-two');
+		assert.equal(savedMealOne?.completedAt, '2026-10-22T18:00:00.000Z');
+		assert.equal(savedMealOne?.leftoverServings, 0);
+		assert.equal(savedMealTwo?.completedAt, '2026-10-23T19:00:00.000Z');
+		assert.equal(savedMealTwo?.leftoverServings, 1);
+
+		if (choice === 'local') {
+			assert.deepEqual(savedMealOne?.pantryDeductions, [
+				{ pantryId: 'flour', name: 'flour', quantity: 1, unit: 'cup' }
+			]);
+			assert.equal(savedMealTwo?.pantryDeductions, undefined);
+			assert.equal('pantryDeductions' in savedMealTwo!, false);
+		} else {
+			assert.equal(savedMealOne?.pantryDeductions, undefined);
+			assert.equal('pantryDeductions' in savedMealOne!, false);
+			assert.deepEqual(savedMealTwo?.pantryDeductions, [
+				{ pantryId: 'flour', name: 'flour', quantity: 1, unit: 'cup' }
+			]);
+		}
+		assert.deepEqual(uiState, serverState);
+	}
+
+	// Non-conflicting co-ingredients remain recorded on both completed meals while only the contested lot reconciles.
+	const multiBase = structuredClone(base);
+	multiBase.recipes[0].ingredients = [
+		{ name: 'flour', quantity: 1, unit: 'cup' },
+		{ name: 'eggs', quantity: 2, unit: 'piece' }
+	];
+	multiBase.pantry = [
+		{ id: 'flour', name: 'flour', quantity: 1, unit: 'cup', category: 'Pantry' },
+		{ id: 'eggs', name: 'eggs', quantity: 6, unit: 'piece', category: 'Dairy' }
+	];
+	const multiLocal = completeMeal(
+		structuredClone(multiBase),
+		'meal-one',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-22T18:00:00.000Z')
+	);
+	const multiRemote = completeMeal(
+		structuredClone(multiBase),
+		'meal-two',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-23T19:00:00.000Z')
+	);
+	const multiResolvedRemote = mergeKitchenStates(multiBase, multiLocal, multiRemote, 'remote');
+	assert.equal(multiResolvedRemote.state.pantry.find((item) => item.id === 'flour')?.quantity, 0);
+	assert.equal(multiResolvedRemote.state.pantry.find((item) => item.id === 'eggs')?.quantity, 2);
+	assert.deepEqual(
+		multiResolvedRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		[{ pantryId: 'eggs', name: 'eggs', quantity: 2, unit: 'piece' }]
+	);
+	assert.deepEqual(
+		multiResolvedRemote.state.meals.find((meal) => meal.id === 'meal-two')?.pantryDeductions,
+		[
+			{ pantryId: 'flour', name: 'flour', quantity: 1, unit: 'cup' },
+			{ pantryId: 'eggs', name: 'eggs', quantity: 2, unit: 'piece' }
+		]
+	);
+
+	// Concurrent offline tabs consuming the last unit also surface a meaningful conflict and reconcile cleanly.
+	const tabRecords = [
+		journalRecord('tab-a', base, local, 100),
+		journalRecord('tab-b', base, remote, 200)
+	];
+	const composedTabs = composePendingKitchenJournal(tabRecords);
+	assert.ok(composedTabs);
+	assert.equal(composedTabs.conflicts.length, 1);
+	assert.notEqual(composedTabs.conflicts[0].local, composedTabs.conflicts[0].remote);
+	const syncedTabsLocal = mergePendingKitchenJournal(tabRecords, base, 'local');
+	assert.equal(syncedTabsLocal.state.pantry[0].quantity, 0);
+	assert.equal(
+		syncedTabsLocal.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		undefined
+	);
+	assert.deepEqual(
+		syncedTabsLocal.state.meals.find((meal) => meal.id === 'meal-two')?.pantryDeductions,
+		[{ pantryId: 'flour', name: 'flour', quantity: 1, unit: 'cup' }]
+	);
+	const syncedTabsRemote = mergePendingKitchenJournal(tabRecords, base, 'remote');
+	assert.equal(syncedTabsRemote.state.pantry[0].quantity, 1);
+	assert.equal(
+		syncedTabsRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
+		undefined
+	);
+	assert.equal(
+		syncedTabsRemote.state.meals.find((meal) => meal.id === 'meal-two')?.pantryDeductions,
+		undefined
+	);
 });
 
 test('mergeKitchenStates preserves omitted leftoverServings on completed meals so initialize retires acknowledged journals without a PUT', async () => {

@@ -6,7 +6,14 @@ import {
 	reconcileShoppingList
 } from '#lib/kitchen-workflows.ts';
 import { isKitchenState, isKitchenStateShape } from '#lib/state-schema.ts';
-import type { AppState, Ingredient, Meal, ShoppingItem, User } from '#lib/types.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	PantryDeduction,
+	ShoppingItem,
+	User
+} from '#lib/types.ts';
 
 export { isKitchenState, isKitchenStateShape };
 
@@ -733,6 +740,7 @@ type PathSegment = { kind: 'prop'; key: string } | { kind: 'id'; id: string };
 type DetailedConflict = SyncConflict & {
 	segments: PathSegment[];
 	orphanedMeal?: { mealId: string; recipeId: string };
+	pantryDeduction?: { pantryId: string };
 };
 export type KitchenSyncResult = {
 	state: AppState;
@@ -878,145 +886,578 @@ function normalizeMergedMeals(meals: Meal[]): Meal[] {
 	});
 }
 
-function applyMealPantryDeductions(
+type MealDeductionOrigin = 'local' | 'remote' | 'shared';
+
+type PantryChoiceOutcome = {
+	item: Ingredient | undefined;
+	orderedMeals: Meal[];
+	deductionsByMealId: Map<string, PantryDeduction[]>;
+};
+
+function equalDeductionsMap(
+	left: Map<string, PantryDeduction[]>,
+	right: Map<string, PantryDeduction[]>
+): boolean {
+	if (left.size !== right.size) return false;
+	for (const [mealId, leftEntries] of left) {
+		const rightEntries = right.get(mealId);
+		if (!rightEntries || !equal(leftEntries, rightEntries)) return false;
+	}
+	return true;
+}
+
+function buildMealLabels(
+	meals: Meal[],
+	recipesById: Map<string, { title: string }>
+): Map<string, string> {
+	const baseLabels = new Map<string, string>();
+	const counts = new Map<string, number>();
+	for (const meal of meals) {
+		const title = recipesById.get(meal.recipeId)?.title?.trim();
+		const schedule = [meal.date, meal.slot].filter(Boolean).join(' ');
+		const base = `${schedule}${title ? `${schedule ? ' ' : ''}(${title})` : ''}`.trim() || meal.id;
+		baseLabels.set(meal.id, base);
+		counts.set(base, (counts.get(base) ?? 0) + 1);
+	}
+	const labels = new Map<string, string>();
+	for (const meal of meals) {
+		const base = baseLabels.get(meal.id)!;
+		labels.set(meal.id, (counts.get(base) ?? 0) > 1 ? `${base} [${meal.id}]` : base);
+	}
+	return labels;
+}
+
+function describePantryDeductionOutcome(
+	outcome: PantryChoiceOutcome,
+	originalMeals: Meal[],
+	pantryId: string,
+	mealLabels: Map<string, string>
+): string {
+	const stockText = outcome.item
+		? `${outcome.item.quantity}${outcome.item.unit ? ` ${outcome.item.unit}` : ''} remaining`
+		: 'Removed';
+	const originalById = new Map(originalMeals.map((meal) => [meal.id, meal]));
+	const clauses = outcome.orderedMeals.map((meal) => {
+		const original = originalById.get(meal.id) ?? meal;
+		const requestedEntries = (original.pantryDeductions ?? []).filter(
+			(entry) =>
+				entry.pantryId === pantryId && Number.isFinite(entry.quantity) && entry.quantity > 0
+		);
+		const unit = requestedEntries[0]?.unit ?? outcome.item?.unit ?? '';
+		let requestedQty = 0;
+		for (const entry of requestedEntries) {
+			const converted = unit
+				? convertCompatibleQuantity(entry.quantity, entry.unit, unit)
+				: entry.quantity;
+			requestedQty = roundPantryQuantity(requestedQty + (converted ?? entry.quantity));
+		}
+		const honoredEntries = outcome.deductionsByMealId.get(meal.id) ?? [];
+		let honoredQty = 0;
+		for (const entry of honoredEntries) {
+			const converted = unit
+				? convertCompatibleQuantity(entry.quantity, entry.unit, unit)
+				: entry.quantity;
+			honoredQty = roundPantryQuantity(honoredQty + (converted ?? entry.quantity));
+		}
+		const unitSuffix = unit ? ` ${unit}` : '';
+		const label = mealLabels.get(meal.id) ?? meal.id;
+		if (!(honoredQty > 0)) {
+			return `no deduction for ${label}`;
+		}
+		if (equal(honoredQty, requestedQty)) {
+			return `deduct ${honoredQty}${unitSuffix} for ${label}`;
+		}
+		return `deduct ${honoredQty} of ${requestedQty}${unitSuffix} for ${label}`;
+	});
+	return clauses.length ? `${stockText}; ${clauses.join('; ')}` : stockText;
+}
+
+function allocateDeductionsAgainstLot(
+	lot: Ingredient | undefined,
+	orderedMeals: Meal[],
+	pantryId: string,
+	options?: { deleteAfter?: boolean; allowedMealIds?: Set<string> }
+): PantryChoiceOutcome {
+	const deductionsByMealId = new Map<string, PantryDeduction[]>();
+	if (!lot) {
+		for (const meal of orderedMeals) deductionsByMealId.set(meal.id, []);
+		return { item: undefined, orderedMeals, deductionsByMealId };
+	}
+	let available = lot.quantity;
+	for (const meal of orderedMeals) {
+		if (options?.allowedMealIds && !options.allowedMealIds.has(meal.id)) {
+			deductionsByMealId.set(meal.id, []);
+			continue;
+		}
+		const honored: PantryDeduction[] = [];
+		for (const deduction of meal.pantryDeductions ?? []) {
+			if (
+				deduction.pantryId !== pantryId ||
+				!Number.isFinite(deduction.quantity) ||
+				!(deduction.quantity > 0)
+			) {
+				continue;
+			}
+			const deltaInLot = convertCompatibleQuantity(deduction.quantity, deduction.unit, lot.unit);
+			if (deltaInLot === undefined || !(available > 1e-9)) {
+				continue;
+			}
+			if (deltaInLot <= available + 1e-9) {
+				honored.push({ ...deduction });
+				const diff = available - deltaInLot;
+				available = Math.abs(diff) <= 1e-9 ? 0 : roundPantryQuantity(Math.max(0, diff));
+			} else {
+				const inDeductionUnit = convertCompatibleQuantity(available, lot.unit, deduction.unit);
+				available = 0;
+				const honoredQty =
+					inDeductionUnit !== undefined ? roundPantryQuantity(Math.max(0, inDeductionUnit)) : 0;
+				if (honoredQty > 0) {
+					honored.push({ ...deduction, quantity: honoredQty });
+				}
+			}
+		}
+		deductionsByMealId.set(meal.id, honored);
+	}
+	return {
+		item: options?.deleteAfter ? undefined : { ...lot, quantity: available },
+		orderedMeals,
+		deductionsByMealId
+	};
+}
+
+function allMealDeductionsHonoredInFull(
+	outcome: PantryChoiceOutcome,
+	meals: Meal[],
+	pantryId: string
+): boolean {
+	for (const meal of meals) {
+		const expected = (meal.pantryDeductions ?? []).filter(
+			(entry) =>
+				entry.pantryId === pantryId && Number.isFinite(entry.quantity) && entry.quantity > 0
+		);
+		const actual = outcome.deductionsByMealId.get(meal.id) ?? [];
+		if (!equal(actual, expected)) return false;
+	}
+	return true;
+}
+
+function applyDeductionReplacementsToMeals(
+	meals: Meal[],
+	replacementsByMealId: Map<string, Map<string, PantryDeduction[]>>
+): Meal[] {
+	if (!replacementsByMealId.size) return meals;
+	return meals.map((meal) => {
+		const replacements = replacementsByMealId.get(meal.id);
+		if (!replacements?.size || !meal.pantryDeductions?.length) return meal;
+		const emittedPantryIds = new Set<string>();
+		const nextDeductions: PantryDeduction[] = [];
+		for (const deduction of meal.pantryDeductions) {
+			if (!replacements.has(deduction.pantryId)) {
+				nextDeductions.push({ ...deduction });
+				continue;
+			}
+			if (emittedPantryIds.has(deduction.pantryId)) continue;
+			emittedPantryIds.add(deduction.pantryId);
+			for (const entry of replacements.get(deduction.pantryId)!) {
+				nextDeductions.push({ ...entry });
+			}
+		}
+		if (equal(nextDeductions, meal.pantryDeductions)) return meal;
+		const nextMeal: Meal = { ...meal };
+		if (nextDeductions.length) {
+			nextMeal.pantryDeductions = nextDeductions;
+		} else {
+			delete nextMeal.pantryDeductions;
+		}
+		return nextMeal;
+	});
+}
+
+function reconcileMealPantryDeductions(
 	pantry: Ingredient[],
 	meals: Meal[],
-	options?: {
+	acceptedNewCompletions: Meal[],
+	options: {
 		base: AppState;
 		local: AppState;
 		remote: AppState;
+		localNormalized: AppState;
+		remoteNormalized: AppState;
+		recipes: Array<{ id: string; title: string }>;
 		prefer?: 'local' | 'remote';
 		conflicts: DetailedConflict[];
 	}
-): Ingredient[] {
-	if (!meals.length) return pantry;
-	const result = pantry.map((item) => ({ ...item }));
-	const pantryById = new Map(result.map((item) => [item.id, item]));
-	const rawQuantityById = new Map(result.map((item) => [item.id, item.quantity]));
-	const clampedIds = new Set<string>();
-	const incompatibleIds = new Set<string>();
-	const missingIds = new Set<string>();
+): { pantry: Ingredient[]; meals: Meal[]; reconciledPantryIds: Set<string> } {
+	const reconciledPantryIds = new Set<string>();
+	if (!acceptedNewCompletions.length) {
+		return { pantry, meals, reconciledPantryIds };
+	}
 
-	for (const meal of meals) {
+	const resultPantry = pantry.map((item) => ({ ...item }));
+	const pantryById = new Map(resultPantry.map((item) => [item.id, item]));
+	const deductedPantryIds: string[] = [];
+	const seenPantryIds = new Set<string>();
+	for (const meal of acceptedNewCompletions) {
 		for (const deduction of meal.pantryDeductions ?? []) {
 			if (!Number.isFinite(deduction.quantity) || !(deduction.quantity > 0)) continue;
-			const target = pantryById.get(deduction.pantryId);
-			if (!target) {
-				missingIds.add(deduction.pantryId);
-				continue;
-			}
-			const delta = convertCompatibleQuantity(deduction.quantity, deduction.unit, target.unit);
-			if (delta === undefined) {
-				incompatibleIds.add(target.id);
-				continue;
-			}
-			const previousRaw = rawQuantityById.get(target.id) ?? target.quantity;
-			const rawDiff = previousRaw - delta;
-			const nextRaw = Math.abs(rawDiff) <= 1e-9 ? 0 : roundPantryQuantity(rawDiff);
-			rawQuantityById.set(target.id, nextRaw);
-			const nextClamped = roundPantryQuantity(Math.max(0, nextRaw));
-			target.quantity = nextClamped;
-			if (nextClamped !== nextRaw) {
-				clampedIds.add(target.id);
+			if (!seenPantryIds.has(deduction.pantryId)) {
+				seenPantryIds.add(deduction.pantryId);
+				deductedPantryIds.push(deduction.pantryId);
 			}
 		}
 	}
-
-	if (!options || equal(options.local, options.remote)) {
-		return result;
+	if (!deductedPantryIds.length) {
+		return { pantry: resultPantry, meals, reconciledPantryIds };
 	}
 
-	const { base, local, remote, prefer, conflicts } = options;
+	const { base, local, remote, localNormalized, remoteNormalized, recipes, prefer, conflicts } =
+		options;
+	const replacementsByMealId = new Map<string, Map<string, PantryDeduction[]>>();
+	const recordMealReplacement = (mealId: string, pantryId: string, entries: PantryDeduction[]) => {
+		let perMeal = replacementsByMealId.get(mealId);
+		if (!perMeal) {
+			perMeal = new Map();
+			replacementsByMealId.set(mealId, perMeal);
+		}
+		perMeal.set(pantryId, entries);
+	};
+
+	const bothBranchesDiverged = !equal(local, base) && !equal(remote, base);
+	if (equal(local, remote) || !bothBranchesDiverged) {
+		for (const pantryId of deductedPantryIds) {
+			const target = pantryById.get(pantryId);
+			if (!target) continue;
+			const mealsForId = acceptedNewCompletions.filter((meal) =>
+				(meal.pantryDeductions ?? []).some(
+					(entry) =>
+						entry.pantryId === pantryId && Number.isFinite(entry.quantity) && entry.quantity > 0
+				)
+			);
+			const allocated = allocateDeductionsAgainstLot(target, mealsForId, pantryId);
+			if (allocated.item) {
+				target.quantity = allocated.item.quantity;
+			}
+			for (const [mealId, entries] of allocated.deductionsByMealId) {
+				recordMealReplacement(mealId, pantryId, entries);
+			}
+		}
+		return {
+			pantry: resultPantry,
+			meals: applyDeductionReplacementsToMeals(meals, replacementsByMealId),
+			reconciledPantryIds
+		};
+	}
+
+	const baseById = new Map(base.pantry.map((item) => [item.id, item]));
 	const localById = new Map(local.pantry.map((item) => [item.id, item]));
 	const remoteById = new Map(remote.pantry.map((item) => [item.id, item]));
-	const bothBranchesDiverged = !equal(local, base) && !equal(remote, base);
-
-	for (const pantryId of missingIds) {
-		const localItem = localById.get(pantryId);
-		const remoteItem = remoteById.get(pantryId);
-		if (!bothBranchesDiverged || Boolean(localItem) === Boolean(remoteItem)) continue;
-		const itemSegments: PathSegment[] = [
-			{ kind: 'prop', key: 'pantry' },
-			{ kind: 'id', id: pantryId }
-		];
-		if (!conflicts.some((entry) => segmentsStartWith(entry.segments, itemSegments))) {
-			conflicts.push({
-				path: `kitchen.pantry[${pantryId}]`,
-				local: localItem ? structuredClone(localItem) : undefined,
-				remote: remoteItem ? structuredClone(remoteItem) : undefined,
-				segments: itemSegments
-			});
-		}
-		const chosen = prefer === 'local' ? localItem : remoteItem;
-		if (chosen && !pantryById.has(pantryId)) {
-			const cloned = structuredClone(chosen);
-			result.push(cloned);
-			pantryById.set(pantryId, cloned);
-		}
+	const localPreById = new Map(localNormalized.pantry.map((item) => [item.id, item]));
+	const remotePreById = new Map(remoteNormalized.pantry.map((item) => [item.id, item]));
+	const localMealsById = new Map(local.meals.map((meal) => [meal.id, meal]));
+	const remoteMealsById = new Map(remote.meals.map((meal) => [meal.id, meal]));
+	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
+	const mealOrigin = new Map<string, MealDeductionOrigin>();
+	for (const meal of acceptedNewCompletions) {
+		const localMeal = localMealsById.get(meal.id);
+		const remoteMeal = remoteMealsById.get(meal.id);
+		const inLocal = Boolean(localMeal?.completedAt);
+		const inRemote = Boolean(remoteMeal?.completedAt);
+		mealOrigin.set(
+			meal.id,
+			inLocal && inRemote
+				? equal(localMeal, remoteMeal)
+					? 'shared'
+					: prefer === 'local'
+						? 'local'
+						: 'remote'
+				: inLocal
+					? 'local'
+					: 'remote'
+		);
 	}
 
-	for (const pantryId of incompatibleIds) {
-		const localItem = localById.get(pantryId);
-		const remoteItem = remoteById.get(pantryId);
-		if (!bothBranchesDiverged) continue;
+	const pantryRootSegments: PathSegment[] = [{ kind: 'prop', key: 'pantry' }];
+
+	for (const pantryId of deductedPantryIds) {
+		const mealsForId = acceptedNewCompletions.filter((meal) =>
+			(meal.pantryDeductions ?? []).some(
+				(entry) =>
+					entry.pantryId === pantryId && Number.isFinite(entry.quantity) && entry.quantity > 0
+			)
+		);
+		if (!mealsForId.length) continue;
+
 		const itemSegments: PathSegment[] = [
 			{ kind: 'prop', key: 'pantry' },
 			{ kind: 'id', id: pantryId }
 		];
-		for (let index = conflicts.length - 1; index >= 0; index -= 1) {
+		const quantitySegments: PathSegment[] = [...itemSegments, { kind: 'prop', key: 'quantity' }];
+		const unitSegments: PathSegment[] = [...itemSegments, { kind: 'prop', key: 'unit' }];
+		const preMergeQuantityOrItemConflict = conflicts.some(
+			(entry) =>
+				equal(entry.segments, pantryRootSegments) ||
+				equal(entry.segments, itemSegments) ||
+				equal(entry.segments, quantitySegments) ||
+				equal(entry.segments, unitSegments)
+		);
+
+		const target = pantryById.get(pantryId);
+		if (target && !preMergeQuantityOrItemConflict) {
+			let rawQty = target.quantity;
+			let incompatible = false;
+			for (const meal of mealsForId) {
+				for (const deduction of meal.pantryDeductions ?? []) {
+					if (
+						deduction.pantryId !== pantryId ||
+						!Number.isFinite(deduction.quantity) ||
+						!(deduction.quantity > 0)
+					) {
+						continue;
+					}
+					const delta = convertCompatibleQuantity(deduction.quantity, deduction.unit, target.unit);
+					if (delta === undefined) {
+						incompatible = true;
+						break;
+					}
+					const diff = rawQty - delta;
+					rawQty = Math.abs(diff) <= 1e-9 ? 0 : roundPantryQuantity(diff);
+				}
+				if (incompatible) break;
+			}
+			const clampedQty = roundPantryQuantity(Math.max(0, rawQty));
+			if (!incompatible && clampedQty === rawQty) {
+				target.quantity = clampedQty;
+				continue;
+			}
+		}
+
+		const sharedMeals = mealsForId.filter((meal) => mealOrigin.get(meal.id) === 'shared');
+		const localMeals = mealsForId.filter((meal) => mealOrigin.get(meal.id) === 'local');
+		const remoteMeals = mealsForId.filter((meal) => mealOrigin.get(meal.id) === 'remote');
+		const baseItem = baseById.get(pantryId);
+		const localPostItem = localById.get(pantryId);
+		const remotePostItem = remoteById.get(pantryId);
+		const localPreItem = localPreById.get(pantryId);
+		const remotePreItem = remotePreById.get(pantryId);
+
+		if (!target && !preMergeQuantityOrItemConflict) {
+			const localDepletedAndRemoved =
+				remoteMeals.length === 0 && !localPostItem && equal(remotePreItem, baseItem);
+			const remoteDepletedAndRemoved =
+				localMeals.length === 0 && !remotePostItem && equal(localPreItem, baseItem);
+			if (localDepletedAndRemoved || remoteDepletedAndRemoved) {
+				continue;
+			}
 			if (
-				!equal(conflicts[index].segments, itemSegments) &&
-				segmentsStartWith(itemSegments, conflicts[index].segments)
+				!baseItem &&
+				!localPostItem &&
+				!remotePostItem &&
+				(!localMeals.length || !remoteMeals.length)
 			) {
+				continue;
+			}
+		}
+
+		const computeOutcome = (choice: 'local' | 'remote'): PantryChoiceOutcome => {
+			if (localMeals.length > 0 && remoteMeals.length > 0) {
+				const orderedMeals =
+					choice === 'local'
+						? [...sharedMeals, ...localMeals, ...remoteMeals]
+						: [...sharedMeals, ...remoteMeals, ...localMeals];
+				const chosenPostItem = choice === 'local' ? localPostItem : remotePostItem;
+				const chosenPreItem = choice === 'local' ? localPreItem : remotePreItem;
+				if (!chosenPostItem) {
+					const allowedMealIds = new Set(
+						(choice === 'local'
+							? [...sharedMeals, ...localMeals]
+							: [...sharedMeals, ...remoteMeals]
+						).map((meal) => meal.id)
+					);
+					return allocateDeductionsAgainstLot(
+						baseItem ? { ...baseItem } : undefined,
+						orderedMeals,
+						pantryId,
+						{ deleteAfter: true, allowedMealIds }
+					);
+				}
+				const preLot = !preMergeQuantityOrItemConflict
+					? target
+						? { ...target }
+						: chosenPreItem
+							? { ...chosenPreItem }
+							: undefined
+					: chosenPreItem
+						? { ...chosenPreItem }
+						: undefined;
+				return allocateDeductionsAgainstLot(preLot, orderedMeals, pantryId);
+			}
+
+			const orderedMeals = [...sharedMeals, ...localMeals, ...remoteMeals];
+			if (localMeals.length === 0 && remoteMeals.length === 0) {
+				const chosenPre = choice === 'local' ? localPreItem : remotePreItem;
+				const chosenPost = choice === 'local' ? localPostItem : remotePostItem;
+				const candidate = allocateDeductionsAgainstLot(
+					chosenPre ? { ...chosenPre } : undefined,
+					orderedMeals,
+					pantryId
+				);
+				if (allMealDeductionsHonoredInFull(candidate, orderedMeals, pantryId)) {
+					return candidate;
+				}
+				const emptyMap = new Map<string, PantryDeduction[]>();
+				for (const meal of orderedMeals) emptyMap.set(meal.id, []);
+				return {
+					item: chosenPost ? { ...chosenPost } : undefined,
+					orderedMeals,
+					deductionsByMealId: emptyMap
+				};
+			}
+
+			const mealBranch: 'local' | 'remote' = localMeals.length > 0 ? 'local' : 'remote';
+			const mealPreItem = mealBranch === 'local' ? localPreItem : remotePreItem;
+			const mealPostItem = mealBranch === 'local' ? localPostItem : remotePostItem;
+			const otherPreItem = mealBranch === 'local' ? remotePreItem : localPreItem;
+			const otherPostItem = mealBranch === 'local' ? remotePostItem : localPostItem;
+
+			if (preMergeQuantityOrItemConflict && otherPreItem) {
+				const onOtherPre = allocateDeductionsAgainstLot(
+					{ ...otherPreItem },
+					orderedMeals,
+					pantryId
+				);
+				if (allMealDeductionsHonoredInFull(onOtherPre, orderedMeals, pantryId)) {
+					if (choice === mealBranch) {
+						return !mealPostItem
+							? allocateDeductionsAgainstLot(
+									baseItem ? { ...baseItem } : undefined,
+									orderedMeals,
+									pantryId,
+									{ deleteAfter: true }
+								)
+							: allocateDeductionsAgainstLot(
+									mealPreItem ? { ...mealPreItem } : undefined,
+									orderedMeals,
+									pantryId
+								);
+					}
+					return onOtherPre;
+				}
+			}
+
+			if (choice === mealBranch) {
+				return !mealPostItem
+					? allocateDeductionsAgainstLot(
+							baseItem ? { ...baseItem } : undefined,
+							orderedMeals,
+							pantryId,
+							{ deleteAfter: true }
+						)
+					: allocateDeductionsAgainstLot(
+							mealPreItem ? { ...mealPreItem } : undefined,
+							orderedMeals,
+							pantryId
+						);
+			}
+			const unhonored = new Map<string, PantryDeduction[]>();
+			for (const meal of orderedMeals) unhonored.set(meal.id, []);
+			return {
+				item: otherPostItem ? { ...otherPostItem } : undefined,
+				orderedMeals,
+				deductionsByMealId: unhonored
+			};
+		};
+
+		const outcomeLocal = computeOutcome('local');
+		const outcomeRemote = computeOutcome('remote');
+		const chosenOutcome = prefer === 'local' ? outcomeLocal : outcomeRemote;
+
+		const existingIndex = resultPantry.findIndex((item) => item.id === pantryId);
+		if (chosenOutcome.item) {
+			const cloned = { ...chosenOutcome.item };
+			if (existingIndex !== -1) {
+				resultPantry[existingIndex] = cloned;
+			} else {
+				resultPantry.push(cloned);
+			}
+			pantryById.set(pantryId, cloned);
+		} else if (existingIndex !== -1) {
+			resultPantry.splice(existingIndex, 1);
+			pantryById.delete(pantryId);
+		}
+
+		for (const [mealId, entries] of chosenOutcome.deductionsByMealId) {
+			recordMealReplacement(mealId, pantryId, entries);
+		}
+
+		const deductionsDiffer = !equalDeductionsMap(
+			outcomeLocal.deductionsByMealId,
+			outcomeRemote.deductionsByMealId
+		);
+		const itemsDiffer = !equal(outcomeLocal.item, outcomeRemote.item);
+		if (!deductionsDiffer && !itemsDiffer && !preMergeQuantityOrItemConflict) {
+			continue;
+		}
+
+		reconciledPantryIds.add(pantryId);
+		if (conflicts.some((entry) => equal(entry.segments, pantryRootSegments))) {
+			continue;
+		}
+
+		const hasPreMergeItemOrUnitConflict = conflicts.some(
+			(entry) => equal(entry.segments, itemSegments) || equal(entry.segments, unitSegments)
+		);
+		const canUseQuantityPath =
+			!hasPreMergeItemOrUnitConflict &&
+			Boolean(outcomeLocal.item) &&
+			Boolean(outcomeRemote.item) &&
+			equal({ ...outcomeLocal.item!, quantity: 0 }, { ...outcomeRemote.item!, quantity: 0 });
+		const targetSegments = canUseQuantityPath ? quantitySegments : itemSegments;
+		const targetPath = canUseQuantityPath
+			? `kitchen.pantry[${pantryId}].quantity`
+			: `kitchen.pantry[${pantryId}]`;
+
+		for (let index = conflicts.length - 1; index >= 0; index -= 1) {
+			const existing = conflicts[index].segments;
+			if (!canUseQuantityPath && segmentsStartWith(itemSegments, existing)) {
+				conflicts.splice(index, 1);
+			} else if (canUseQuantityPath && equal(existing, quantitySegments)) {
 				conflicts.splice(index, 1);
 			}
 		}
-		if (!conflicts.some((entry) => segmentsStartWith(entry.segments, itemSegments))) {
-			conflicts.push({
-				path: `kitchen.pantry[${pantryId}]`,
-				local: localItem ? structuredClone(localItem) : undefined,
-				remote: remoteItem ? structuredClone(remoteItem) : undefined,
-				segments: itemSegments
-			});
-		}
-		const chosen = prefer === 'local' ? localItem : remoteItem;
-		const index = result.findIndex((item) => item.id === pantryId);
-		if (chosen && index !== -1) {
-			const cloned = structuredClone(chosen);
-			result[index] = cloned;
-			pantryById.set(pantryId, cloned);
-		} else if (!chosen && index !== -1) {
-			result.splice(index, 1);
-			pantryById.delete(pantryId);
-		}
+
+		const mealLabels = buildMealLabels(mealsForId, recipesById);
+		const useDescriptiveValues =
+			deductionsDiffer ||
+			(!preMergeQuantityOrItemConflict && equal(outcomeLocal.item, outcomeRemote.item));
+		const localConflictValue = useDescriptiveValues
+			? describePantryDeductionOutcome(outcomeLocal, mealsForId, pantryId, mealLabels)
+			: canUseQuantityPath
+				? outcomeLocal.item?.quantity
+				: outcomeLocal.item
+					? structuredClone(outcomeLocal.item)
+					: undefined;
+		const remoteConflictValue = useDescriptiveValues
+			? describePantryDeductionOutcome(outcomeRemote, mealsForId, pantryId, mealLabels)
+			: canUseQuantityPath
+				? outcomeRemote.item?.quantity
+				: outcomeRemote.item
+					? structuredClone(outcomeRemote.item)
+					: undefined;
+
+		conflicts.push({
+			path: targetPath,
+			local: localConflictValue,
+			remote: remoteConflictValue,
+			segments: targetSegments,
+			pantryDeduction: { pantryId }
+		});
 	}
 
-	for (const pantryId of clampedIds) {
-		const target = pantryById.get(pantryId);
-		if (!target) continue;
-		const quantitySegments: PathSegment[] = [
-			{ kind: 'prop', key: 'pantry' },
-			{ kind: 'id', id: pantryId },
-			{ kind: 'prop', key: 'quantity' }
-		];
-		const localQuantity = localById.get(pantryId)?.quantity;
-		const remoteQuantity = remoteById.get(pantryId)?.quantity;
-		if (!conflicts.some((entry) => segmentsStartWith(entry.segments, quantitySegments))) {
-			conflicts.push({
-				path: `kitchen.pantry[${pantryId}].quantity`,
-				local: localQuantity,
-				remote: remoteQuantity,
-				segments: quantitySegments
-			});
-		}
-		if (prefer === 'local' && typeof localQuantity === 'number') {
-			target.quantity = localQuantity;
-		} else if (prefer === 'remote' && typeof remoteQuantity === 'number') {
-			target.quantity = remoteQuantity;
-		}
-	}
-
-	return result;
+	return {
+		pantry: resultPantry,
+		meals: applyDeductionReplacementsToMeals(meals, replacementsByMealId),
+		reconciledPantryIds
+	};
 }
 
 function mergeKitchenStatesDetailed(
@@ -1218,15 +1659,36 @@ function mergeKitchenStatesDetailed(
 			!baseMealsById.get(meal.id)?.completedAt &&
 			Boolean(meal.pantryDeductions?.length)
 	);
-	state.pantry = applyMealPantryDeductions(state.pantry, acceptedNewCompletions, {
-		base,
-		local,
-		remote,
-		prefer,
-		conflicts
-	});
+	const reconciledDeductions = reconcileMealPantryDeductions(
+		state.pantry,
+		state.meals,
+		acceptedNewCompletions,
+		{
+			base,
+			local,
+			remote,
+			localNormalized,
+			remoteNormalized,
+			recipes: [...state.recipes, ...local.recipes, ...remote.recipes],
+			prefer,
+			conflicts
+		}
+	);
+	state.pantry = reconciledDeductions.pantry;
+	state.meals = reconciledDeductions.meals;
 	for (const entry of conflicts) {
+		if (entry.pantryDeduction) continue;
 		if (entry.path === 'kitchen.pantry' || entry.path.startsWith('kitchen.pantry[')) {
+			const idSegment = entry.segments[1];
+			if (
+				idSegment?.kind === 'id' &&
+				reconciledDeductions.reconciledPantryIds.has(idSegment.id) &&
+				(entry.segments.length === 2 ||
+					(entry.segments[2]?.kind === 'prop' &&
+						(entry.segments[2].key === 'quantity' || entry.segments[2].key === 'unit')))
+			) {
+				continue;
+			}
 			entry.local = getAtSegments(local, entry.segments);
 			entry.remote = getAtSegments(remote, entry.segments);
 		}
@@ -1745,10 +2207,84 @@ function composeDeltaPair(
 		return chooseConflict(path, segments, b1, l1, b2, l2);
 	};
 
-	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
+	if (equal(secondLocal, secondBase)) {
+		return {
+			base: cloneKitchenValue(firstBase),
+			local: cloneKitchenValue(firstLocal),
+			conflicts: []
+		};
+	}
+	if (equal(firstLocal, firstBase)) {
+		return {
+			base: cloneKitchenValue(secondBase),
+			local: cloneKitchenValue(secondLocal),
+			conflicts: []
+		};
+	}
+	if (equal(secondBase, firstLocal)) {
+		return {
+			base: cloneKitchenValue(firstBase),
+			local: cloneKitchenValue(secondLocal),
+			conflicts: []
+		};
+	}
+
+	const firstBaseMealsById = new Map(firstBase.meals.map((meal) => [meal.id, meal]));
+	const secondBaseMealsById = new Map(secondBase.meals.map((meal) => [meal.id, meal]));
+	const sharedMealBase: AppState = {
+		...firstBase,
+		meals: [
+			...firstBase.meals,
+			...secondBase.meals.filter((meal) => !firstBaseMealsById.has(meal.id))
+		].map((meal) => {
+			const other = secondBaseMealsById.get(meal.id);
+			return !meal.completedAt && other?.completedAt ? other : meal;
+		})
+	};
+	const canDecomposeConcurrentMealDeductions =
+		equal(firstBase.pantry, secondBase.pantry) &&
+		(newlyCompletedMeals(sharedMealBase, firstLocal).length > 0 ||
+			newlyCompletedMeals(sharedMealBase, secondLocal).length > 0);
+	const firstEffectiveLocal = canDecomposeConcurrentMealDeductions
+		? restoreMealPantryDeductions(sharedMealBase, firstLocal)
+		: firstLocal;
+	const secondEffectiveLocal = canDecomposeConcurrentMealDeductions
+		? restoreMealPantryDeductions(sharedMealBase, secondLocal)
+		: secondLocal;
+
+	const composed = compose(
+		firstBase,
+		firstEffectiveLocal,
+		secondBase,
+		secondEffectiveLocal,
+		'kitchen',
+		[]
+	);
 	const base = cloneKitchenValue(composed.base) as AppState;
 	const local = cloneKitchenValue(composed.local) as AppState;
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
+	if (canDecomposeConcurrentMealDeductions) {
+		local.meals = normalizeMergedMeals(local.meals);
+		const sharedBaseMealsById = new Map(sharedMealBase.meals.map((meal) => [meal.id, meal]));
+		const accepted = local.meals.filter(
+			(meal) =>
+				Boolean(meal.completedAt) &&
+				!sharedBaseMealsById.get(meal.id)?.completedAt &&
+				Boolean(meal.pantryDeductions?.length)
+		);
+		const reconciled = reconcileMealPantryDeductions(local.pantry, local.meals, accepted, {
+			base: sharedMealBase,
+			local: secondLocal,
+			remote: firstLocal,
+			localNormalized: secondEffectiveLocal,
+			remoteNormalized: firstEffectiveLocal,
+			recipes: [...local.recipes, ...secondLocal.recipes, ...firstLocal.recipes],
+			prefer,
+			conflicts
+		});
+		local.pantry = reconciled.pantry;
+		local.meals = reconciled.meals;
+	}
 	return { base, local, conflicts };
 }
 
@@ -1906,6 +2442,66 @@ export function mergePendingKitchenJournal(
 				if (recipe && !state.recipes.some((item) => item.id === recipeId)) {
 					state.recipes.push(structuredClone(recipe));
 				}
+			}
+		} else if (localConflict.pantryDeduction) {
+			const { pantryId } = localConflict.pantryDeduction;
+			const remoteMealsById = new Map(remote.meals.map((meal) => [meal.id, meal]));
+			const candidateMeals = state.meals.filter(
+				(meal) =>
+					Boolean(meal.completedAt) &&
+					!remoteMealsById.get(meal.id)?.completedAt &&
+					ordered.some((record) =>
+						(
+							record.pending.local.meals.find((entry) => entry.id === meal.id)?.pantryDeductions ??
+							[]
+						).some(
+							(entry) =>
+								entry.pantryId === pantryId && Number.isFinite(entry.quantity) && entry.quantity > 0
+						)
+					)
+			);
+			const originalMeals = candidateMeals.map((meal) => {
+				const source = ordered
+					.slice()
+					.reverse()
+					.map((record) => record.pending.local.meals.find((entry) => entry.id === meal.id))
+					.find((entry) => entry?.pantryDeductions?.length);
+				return source ? structuredClone(source) : meal;
+			});
+			const recipesById = new Map(
+				[...state.recipes, ...remote.recipes].map((recipe) => [recipe.id, recipe])
+			);
+			const mealLabels = buildMealLabels(originalMeals, recipesById);
+			const localOutcome: PantryChoiceOutcome = {
+				item: remoteMerged.state.pantry.find((item) => item.id === pantryId),
+				orderedMeals: candidateMeals,
+				deductionsByMealId: new Map(
+					candidateMeals.map((meal) => [
+						meal.id,
+						(meal.pantryDeductions ?? []).filter((entry) => entry.pantryId === pantryId)
+					])
+				)
+			};
+			const remoteOutcome: PantryChoiceOutcome = {
+				item: remote.pantry.find((item) => item.id === pantryId),
+				orderedMeals: candidateMeals,
+				deductionsByMealId: new Map(candidateMeals.map((meal) => [meal.id, []]))
+			};
+			combined.push({
+				...localConflict,
+				local: describePantryDeductionOutcome(localOutcome, originalMeals, pantryId, mealLabels),
+				remote: describePantryDeductionOutcome(remoteOutcome, originalMeals, pantryId, mealLabels)
+			});
+			if (prefer !== 'local') {
+				restoreFromRemote(state, remote, [
+					{ kind: 'prop', key: 'pantry' },
+					{ kind: 'id', id: pantryId }
+				]);
+				const stripMap = new Map<string, Map<string, PantryDeduction[]>>();
+				for (const meal of candidateMeals) {
+					stripMap.set(meal.id, new Map([[pantryId, []]]));
+				}
+				state.meals = applyDeductionReplacementsToMeals(state.meals, stripMap);
 			}
 		} else {
 			combined.push({
