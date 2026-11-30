@@ -11,6 +11,7 @@ import * as svelteAnimate from 'svelte/animate';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -493,6 +494,8 @@ async function mountManagedHarness(options: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
