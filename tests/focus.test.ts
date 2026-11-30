@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
@@ -908,6 +909,7 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({ duration: 0 }),
@@ -947,7 +949,10 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 	return exports.default;
 }
 
-const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte');
+const DialogCloseButton = compileClientComponent('src/lib/components/DialogCloseButton.svelte');
+const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte', {
+	'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: DialogCloseButton }
+});
 const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.svelte');
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
