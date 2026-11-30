@@ -618,7 +618,11 @@ function createReactivePage(options?: {
 			prepareAIPhoto: preparePhoto
 		},
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -1576,6 +1580,11 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
