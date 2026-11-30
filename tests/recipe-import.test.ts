@@ -1259,6 +1259,11 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 			'svelte/internal/disclose-version': {},
 			'@lucide/svelte': iconProxy,
 			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/focus.ts': {
+				focusTrap: () => ({}),
+				busyAction: () => ({}),
+				focusHandoff: () => ({})
+			},
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/import-session.ts': importSessionMod,
 			'#lib/motion.ts': { revealMotion: () => ({}) },
@@ -1379,6 +1384,11 @@ test('POST /api/recipe-import and RecipeImport.svelte distinguish ai_connection_
 				'svelte/internal/disclose-version': {},
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/focus.ts': {
+					focusTrap: () => ({}),
+					busyAction: () => ({}),
+					focusHandoff: () => ({})
+				},
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/motion.ts': { revealMotion: () => ({}) },
