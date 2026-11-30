@@ -128,6 +128,29 @@ function randomId(): string {
 	);
 }
 
+let lastWallClockMs = 0;
+function monotonicWallClock(): number {
+	const current = Date.now();
+	if (current < lastWallClockMs - 60_000) {
+		lastWallClockMs = current;
+		return current;
+	}
+	lastWallClockMs = current > lastWallClockMs ? current : lastWallClockMs + 1;
+	return lastWallClockMs;
+}
+
+function cloneRecord(record: PendingJournalRecord): PendingJournalRecord {
+	const clonedPending = clone(record.pending);
+	return {
+		writerId: record.writerId,
+		pending: clonedPending,
+		keys: record.keys.map((entry) => ({
+			key: entry.key,
+			pending: entry.pending === record.pending ? clonedPending : clone(entry.pending)
+		}))
+	};
+}
+
 function isSameIdentity(user: User | null | undefined, identity: Identity): user is User {
 	return !!user && user.id === identity.userId && user.householdId === identity.householdId;
 }
@@ -167,7 +190,7 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 		const cacheKey = identityKey(identity);
 		const hit = confirmedParseCache.get(cacheKey);
 		if (hit && hit.raw === raw) {
-			return clone(hit.parsed);
+			return hit.parsed;
 		}
 		const value = JSON.parse(raw);
 		if (
@@ -254,11 +277,11 @@ export function createKitchenSync(options: {
 }) {
 	let active: ActiveContext | null = null;
 	let generation = 0;
-	const nowOf = () => options.now?.() ?? Date.now();
+	const nowOf = () => options.now?.() ?? monotonicWallClock();
 	const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_WRITER_LEASE_TTL_MS);
 	const ownerId = randomId();
 	const memoryRecords = new Map<string, Map<string, MemoryRecord>>();
-	const baselines = new Map<string, ConfirmedKitchen>();
+	const baselines = new Map<string, { raw: string | null; confirmed: ConfirmedKitchen }>();
 	const unpersistedBaselines = new Set<string>();
 
 	function readLease(id: string, now = nowOf()): WriterLease | null {
@@ -407,7 +430,7 @@ export function createKitchenSync(options: {
 
 	function trackOwnDurable(context: ActiveContext, record: PendingJournalRecord): void {
 		context.ownDurable = {
-			record: clone(record),
+			record: cloneRecord(record),
 			baselineEtag: context.baseline?.etag ?? null,
 			baselineUpdatedAt: context.baseline?.updatedAt ?? 0,
 			getStateAtStage: safeReadGetState()
@@ -447,7 +470,7 @@ export function createKitchenSync(options: {
 		record: PendingJournalRecord,
 		durable: boolean
 	): void {
-		writerMemory(context).set(record.writerId, { record: clone(record), durable });
+		writerMemory(context).set(record.writerId, { record: cloneRecord(record), durable });
 		if (durable && record.writerId === writerId) {
 			trackOwnDurable(context, record);
 		}
@@ -475,7 +498,7 @@ export function createKitchenSync(options: {
 			const exists = context.retiredRecords.some(
 				(item) => item.writerId === record.writerId && sameVersion(item.pending, record.pending)
 			);
-			if (!exists) context.retiredRecords.push(clone(record));
+			if (!exists) context.retiredRecords.push(cloneRecord(record));
 		}
 	}
 
@@ -535,10 +558,15 @@ export function createKitchenSync(options: {
 					const chosen =
 						stored.pending.updatedAt >= cached.record.pending.updatedAt ? stored : cached.record;
 					byWriter.set(id, chosen);
-					memory.set(id, { record: clone(chosen), durable: true });
+					memory.set(id, { record: cloneRecord(chosen), durable: true });
 				} else {
 					byWriter.set(id, stored);
-					memory.set(id, { record: clone(stored), durable: true });
+					const keysMatch =
+						cached.record.keys.length === stored.keys.length &&
+						cached.record.keys.every((entry, idx) => entry.key === stored.keys[idx]?.key);
+					if (!keysMatch) {
+						memory.set(id, { record: cloneRecord(stored), durable: true });
+					}
 				}
 			} else {
 				blocked = true;
@@ -560,7 +588,7 @@ export function createKitchenSync(options: {
 		}
 		for (const record of byWriter.values()) {
 			if (!memory.get(record.writerId))
-				memory.set(record.writerId, { record: clone(record), durable: true });
+				memory.set(record.writerId, { record: cloneRecord(record), durable: true });
 		}
 		const records = sortRecords([...byWriter.values()]);
 		const allDurable =
@@ -573,11 +601,21 @@ export function createKitchenSync(options: {
 		key: string,
 		current?: ConfirmedKitchen | null
 	): ConfirmedKitchen | null {
-		const stored = readConfirmed(options.storage, identity);
-		const cached = current ?? baselines.get(key) ?? null;
+		let raw: string | null = null;
+		try {
+			raw = options.storage.getItem(confirmedKey(identity));
+		} catch {
+			raw = null;
+		}
+		const memEntry = baselines.get(key) ?? null;
+		const cached = current ?? memEntry?.confirmed ?? null;
+		if (raw !== null && memEntry && memEntry.raw === raw && !unpersistedBaselines.has(key)) {
+			return memEntry.confirmed;
+		}
+		const stored = raw !== null ? readConfirmed(options.storage, identity) : null;
 		if (stored) {
 			if (!cached || !unpersistedBaselines.has(key) || stored.updatedAt > cached.updatedAt) {
-				baselines.set(key, stored);
+				baselines.set(key, { raw, confirmed: stored });
 				unpersistedBaselines.delete(key);
 				return stored;
 			}
@@ -640,7 +678,6 @@ export function createKitchenSync(options: {
 		context.blockedByStorage = loaded.blocked;
 		context.conflicts = clone(merged.conflicts);
 		if (loaded.error) context.storageAlert ||= loaded.error;
-		if (setUI) context.viewState = clone(localState);
 		if (loaded.error || context.storageAlert) {
 			context.error = loaded.error || context.storageAlert;
 		} else if (context.confirmed || loaded.records.length) {
@@ -669,7 +706,7 @@ export function createKitchenSync(options: {
 		context.baseline = baseline;
 		if (rawState !== normalizedState) context.legacyReference = rawState;
 		else context.legacyReference = null;
-		baselines.set(context.key, baseline);
+		baselines.set(context.key, { raw: null, confirmed: baseline });
 		try {
 			const serialized = JSON.stringify({
 				userId: baseline.userId,
@@ -679,6 +716,7 @@ export function createKitchenSync(options: {
 				updatedAt: baseline.updatedAt
 			});
 			options.storage.setItem(confirmedKey(context.identity), serialized);
+			baselines.set(context.key, { raw: serialized, confirmed: baseline });
 			if (
 				!confirmedParseCache.has(context.key) &&
 				confirmedParseCache.size >= MAX_CONFIRMED_PARSE_CACHE
@@ -1140,13 +1178,16 @@ export function createKitchenSync(options: {
 			const candidateIds = new Set(candidates.map((record) => record.writerId));
 			const remainingPeers = peers.filter((record) => !candidateIds.has(record.writerId));
 			const composed = composePendingKitchenJournal([...candidates, syntheticStep]);
-			const uncompactedAll = composePendingKitchenJournal([
-				...peers,
-				{
-					...syntheticStep,
-					pending: { ...syntheticStep.pending, base: defaultBaseSource, local: next }
-				}
-			]);
+			const uncompactedAll =
+				remainingPeers.length === 0 && defaultBaseSource === viewBase
+					? composed
+					: composePendingKitchenJournal([
+							...peers,
+							{
+								...syntheticStep,
+								pending: { ...syntheticStep.pending, base: defaultBaseSource, local: next }
+							}
+						]);
 			if (!composed || composed.conflicts.length > 0 || !uncompactedAll) {
 				return {
 					foldableAncestors: [],
@@ -1162,24 +1203,26 @@ export function createKitchenSync(options: {
 					? alignRevertedBaselinePantryQuantities(composed.base, priorLocal, next, baseline.state)
 					: composed.base;
 				const onBaseline = mergeKitchenStates(alignedComposedBase, composed.local, baseline.state);
-				const compactedAnchored = composePendingKitchenJournal([
-					...remainingPeers,
-					{
-						...syntheticStep,
-						pending: {
-							...syntheticStep.pending,
-							base: baseline.state,
-							local: next,
-							etag: baseline.etag,
-							...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
-						}
-					}
-				]);
-				const expectedOnBaseline = mergeKitchenStates(
-					uncompactedAll.base,
-					uncompactedAll.local,
-					baseline.state
-				);
+				const compactedAnchored =
+					remainingPeers.length === 0
+						? { base: baseline.state, local: next, conflicts: [] as SyncConflict[] }
+						: composePendingKitchenJournal([
+								...remainingPeers,
+								{
+									...syntheticStep,
+									pending: {
+										...syntheticStep.pending,
+										base: baseline.state,
+										local: next,
+										etag: baseline.etag,
+										...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
+									}
+								}
+							]);
+				const expectedOnBaseline =
+					uncompactedAll === composed && alignedComposedBase === composed.base
+						? onBaseline
+						: mergeKitchenStates(uncompactedAll.base, uncompactedAll.local, baseline.state);
 				if (
 					!onBaseline.conflicts.length &&
 					equal(onBaseline.state, next) &&
@@ -1199,19 +1242,22 @@ export function createKitchenSync(options: {
 				}
 			}
 			const firstOrdered = composed.ordered[0]?.pending;
-			const compactedDirect = composePendingKitchenJournal([
-				...remainingPeers,
-				{
-					...syntheticStep,
-					pending: {
-						...syntheticStep.pending,
-						base: composed.base,
-						local: next,
-						etag: firstOrdered?.etag ?? defaultEtag,
-						...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
-					}
-				}
-			]);
+			const compactedDirect =
+				remainingPeers.length === 0
+					? { base: composed.base, local: next, conflicts: [] as SyncConflict[] }
+					: composePendingKitchenJournal([
+							...remainingPeers,
+							{
+								...syntheticStep,
+								pending: {
+									...syntheticStep.pending,
+									base: composed.base,
+									local: next,
+									etag: firstOrdered?.etag ?? defaultEtag,
+									...(previewFoldedFrom ? { foldedFrom: previewFoldedFrom } : {})
+								}
+							}
+						]);
 			if (
 				equal(composed.local, next) &&
 				compactedDirect &&
@@ -1309,7 +1355,9 @@ export function createKitchenSync(options: {
 			baseline?.state ||
 			createNewUserState();
 		const baseAlreadyValidated =
-			rawBaseSource === effectiveOwn?.pending.base || rawBaseSource === baseline?.state;
+			rawBaseSource === effectiveOwn?.pending.base ||
+			rawBaseSource === baseline?.state ||
+			(!context.legacyReference && rawBaseSource === context.viewState);
 		const rawBase = clone(rawBaseSource);
 		const base =
 			baseAlreadyValidated || isKitchenState(rawBase) ? rawBase : sanitizeKitchenState(rawBase);

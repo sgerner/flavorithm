@@ -16,7 +16,9 @@ export function cloneKitchenValue<T>(value: T, depth = 0): T {
 	if (Array.isArray(value)) {
 		const out = new Array(value.length);
 		for (let i = 0; i < value.length; i += 1) {
-			out[i] = cloneKitchenValue(value[i], depth + 1);
+			const item = value[i];
+			out[i] =
+				item !== null && typeof item === 'object' ? cloneKitchenValue(item, depth + 1) : item;
 		}
 		return out as T;
 	}
@@ -34,7 +36,8 @@ export function cloneKitchenValue<T>(value: T, depth = 0): T {
 	const keys = Object.keys(value);
 	for (let i = 0; i < keys.length; i += 1) {
 		const k = keys[i];
-		out[k] = cloneKitchenValue((value as Record<string, unknown>)[k], depth + 1);
+		const prop = (value as Record<string, unknown>)[k];
+		out[k] = prop !== null && typeof prop === 'object' ? cloneKitchenValue(prop, depth + 1) : prop;
 	}
 	return out as T;
 }
@@ -477,6 +480,7 @@ export function clearPendingJournalRecords(
 }
 
 export function jsonEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
 	if (a && typeof a === 'object' && typeof (a as { toJSON?: unknown }).toJSON === 'function') {
 		a = (a as { toJSON: () => unknown }).toJSON();
 	}
@@ -493,6 +497,7 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 		for (let i = 0; i < a.length; i += 1) {
 			const av = a[i] === undefined ? null : a[i];
 			const bv = b[i] === undefined ? null : b[i];
+			if (av === bv) continue;
 			if (!jsonEqual(av, bv)) return false;
 		}
 		return true;
@@ -509,7 +514,9 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 		aDefined += 1;
 		if (!Object.hasOwn(bObj, k)) return false;
 		const bv = bObj[k];
-		if (bv === undefined || !jsonEqual(av, bv)) return false;
+		if (bv === undefined) return false;
+		if (av === bv) continue;
+		if (!jsonEqual(av, bv)) return false;
 	}
 	let bDefined = 0;
 	for (let i = 0; i < bKeys.length; i += 1) {
