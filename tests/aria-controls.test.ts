@@ -8,6 +8,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile, parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -380,6 +381,7 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const dialogCloseSource = readRepoFile('src/lib/components/DialogCloseButton.svelte');
 const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
 const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
 const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
@@ -391,6 +393,7 @@ const coreModMap: Record<string, unknown> = {
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
+	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': { focusTrap: () => ({}) },
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/motion.ts': {
@@ -401,6 +404,15 @@ const coreModMap: Record<string, unknown> = {
 		motionDuration: () => 0,
 		prefersReducedMotion: () => true
 	}
+};
+
+const DialogCloseButtonServer = loadServerComponent(
+	compileServerComponent(dialogCloseSource, 'DialogCloseButton.svelte'),
+	coreModMap
+);
+coreModMap['#lib/components/DialogCloseButton.svelte'] = {
+	__esModule: true,
+	default: DialogCloseButtonServer
 };
 
 const ToggleButtonServer = loadServerComponent(
