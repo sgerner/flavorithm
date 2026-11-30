@@ -5688,9 +5688,7 @@
 								></span
 							>{/if}{#if hasSampleRecords}<button
 								class="text-button"
-								aria-label={showStarter
-									? prefixSafeLabel('Clear sample data', 'from pantry')
-									: undefined}
+								aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
 					>

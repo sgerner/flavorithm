@@ -482,6 +482,14 @@ test('prefixSafeLabel, startsWithVisibleLabel, and createLabelDisambiguator enfo
 		prefixSafeLabel('Rate recipe', 'Weeknight Chili', 'Sat, Nov 28', ''),
 		'Rate recipe Weeknight Chili, Sat, Nov 28'
 	);
+	assert.equal(
+		prefixSafeLabel('Clear sample data', 'across the kitchen'),
+		'Clear sample data across the kitchen'
+	);
+	assert.equal(
+		startsWithVisibleLabel('Clear sample data across the kitchen', 'Clear sample data'),
+		true
+	);
 	assert.equal(prefixSafeLabel('Import recipe', ''), 'Import recipe');
 	assert.throws(() => prefixSafeLabel('   ', 'Target'), /non-empty visiblePrefix/);
 
@@ -590,15 +598,21 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		get kitchen() { return kitchen; },
 		set kitchen(v: AppState) { kitchen = v; },
 		set user(v: User | null) { user = v; },
+		get page() { return page; },
 		set page(v: string) { page = v; },
 		set modal(v: string) { modal = v; },
+		get showStarter() { return showStarter; },
 		set showStarter(v: boolean) { showStarter = v; },
+		get hasSampleRecords() { return hasSampleRecords; },
+		get toast() { return toast; },
+		get toastUndo() { return toastUndo; },
 		set capabilities(v: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = v; },
 		set searchResults(v: Array<{ title: string; url: string; description: string }>) { searchResults = v; },
 		set members(v: Array<{ id: string; name: string; email: string; role: string }>) { members = v; },
 		set householdInvites(v: Array<{ inviteId: string; expiresAt: number }>) { householdInvites = v; },
 		set canManageHousehold(v: boolean) { canManageHousehold = v; },
-		set pantryDraft(v: PantryDraft | null) { pantryDraft = v; }
+		set pantryDraft(v: PantryDraft | null) { pantryDraft = v; },
+		freshKitchen
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -611,12 +625,16 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		page: string;
 		modal: string;
 		showStarter: boolean;
+		readonly hasSampleRecords: boolean;
+		readonly toast: string;
+		readonly toastUndo: (() => void) | null;
 		capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 		searchResults: Array<{ title: string; url: string; description: string }>;
 		members: Array<{ id: string; name: string; email: string; role: string }>;
 		householdInvites: Array<{ inviteId: string; expiresAt: number }>;
 		canManageHousehold: boolean;
 		pantryDraft: PantryDraft | null;
+		freshKitchen: () => void;
 	};
 
 	const baseModMapWithClose: Record<string, unknown> = {
@@ -696,9 +714,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	// 2. Pantry rows with colliding expiring-soon lots + starter sample banner active
 	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
 	const soonDateAlt = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
-	const pantryDoc = renderPage((api) => {
-		api.page = 'pantry';
-		api.showStarter = true;
+	const buildSampleAndUserPantryState = () => {
 		const state = createInitialState();
 		state.pantry = [
 			{
@@ -727,10 +743,61 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 				expires: soonDateAlt
 			}
 		];
-		api.kitchen = state;
+		const sampleSavedRecipe = {
+			...structuredClone(state.recipes[0]!),
+			id: 'sample-bookmarked',
+			saved: true,
+			sampleSaved: true
+		};
+		const userSavedRecipe = {
+			...structuredClone(state.recipes[1]!),
+			id: 'user-bookmarked',
+			saved: true,
+			sampleSaved: undefined
+		};
+		state.recipes = [sampleSavedRecipe, userSavedRecipe];
+		state.meals = [
+			{
+				id: 'sample-plan-1',
+				date: soonDate,
+				slot: 'Dinner',
+				recipeId: sampleSavedRecipe.id,
+				servings: 2,
+				sample: true
+			},
+			{
+				id: 'user-plan-1',
+				date: soonDateAlt,
+				slot: 'Lunch',
+				recipeId: userSavedRecipe.id,
+				servings: 2
+			}
+		];
+		return state;
+	};
+
+	const pantryDoc = renderPage((api) => {
+		api.page = 'pantry';
+		api.showStarter = true;
+		api.kitchen = buildSampleAndUserPantryState();
 	});
 	const pantryIds = buildIdMap(pantryDoc);
 	const pantryNames = assertPageLandmarksUniqueAndPrefixSafe(pantryDoc, pantryIds, 'Pantry lots');
+	const starterNotes = queryAll(pantryDoc, (el) => hasClass(el, 'starter-note'));
+	assert.equal(starterNotes.length, 1, 'expected visible .starter-note sample banner on Pantry');
+	const starterButtons = queryAll(starterNotes[0]!, (el) => el.tag === 'button');
+	assert.equal(accessibleName(starterButtons[0]!, pantryIds), 'Clear sample data');
+	const pantrySummaryMeta = queryAll(pantryDoc, (el) => hasClass(el, 'pantry-summary-meta'))[0]!;
+	assert.ok(pantrySummaryMeta, 'expected .pantry-summary-meta on Pantry');
+	const pantrySummaryButtons = queryAll(pantrySummaryMeta, (el) => el.tag === 'button');
+	assert.equal(
+		pantrySummaryButtons.some(
+			(btn) =>
+				visibleText(btn) === 'Clear sample data' &&
+				accessibleName(btn, pantryIds) === 'Clear sample data across the kitchen'
+		),
+		true
+	);
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate}`), true);
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDate} (2)`), true);
 	assert.equal(pantryNames.includes(`Use first Baby spinach, expires ${soonDateAlt}`), true);
@@ -738,7 +805,208 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(pantryNames.includes('Edit Baby spinach (2)'), true);
 	assert.equal(pantryNames.includes('Edit Baby spinach (3)'), true);
 	assert.equal(pantryNames.includes('Clear sample data'), true);
-	assert.equal(pantryNames.includes('Clear sample data from pantry'), true);
+	assert.equal(pantryNames.includes('Clear sample data across the kitchen'), true);
+	assert.equal(pantryNames.includes('Clear sample data from pantry'), false);
+
+	// Dismissed sample banner still keeps the kitchen-wide qualifier on the pantry cleanup button
+	const dismissedBannerPantryDoc = renderPage((api) => {
+		api.page = 'pantry';
+		api.showStarter = false;
+		api.kitchen = buildSampleAndUserPantryState();
+	});
+	const dismissedBannerIds = buildIdMap(dismissedBannerPantryDoc);
+	const dismissedBannerNames = assertPageLandmarksUniqueAndPrefixSafe(
+		dismissedBannerPantryDoc,
+		dismissedBannerIds,
+		'Pantry lots (banner dismissed)'
+	);
+	assert.equal(queryAll(dismissedBannerPantryDoc, (el) => hasClass(el, 'starter-note')).length, 0);
+	assert.equal(dismissedBannerNames.includes('Clear sample data'), false);
+	assert.equal(dismissedBannerNames.includes('Clear sample data across the kitchen'), true);
+
+	// 2a. Pantry Clear sample data action (freshKitchen) clears sample pantry, planner, and saved-recipe data across the kitchen
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const compiledClientScript = compile(hookedPageSource.slice(0, scriptEnd), {
+		filename: 'src/routes/+page.svelte',
+		generate: 'client'
+	});
+	assert.equal(compiledClientScript.warnings.length, 0);
+	const pageClientScriptJs = ts.transpileModule(compiledClientScript.js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+
+	const storageData = new Map<string, string>();
+	const memoryStorage = {
+		getItem: (key: string) => storageData.get(key) ?? null,
+		setItem: (key: string, value: string) => void storageData.set(key, value),
+		removeItem: (key: string) => void storageData.delete(key),
+		clear: () => storageData.clear()
+	};
+	const clientExports: { default?: any } = {};
+	let reactiveApi!: PageHarness;
+	const voiceCaptureMod = nodeRequire(
+		new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
+	) as Record<string, unknown>;
+	const clientModMap: Record<string, unknown> = {
+		...baseModMapWithClose,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} }
+	};
+	const clientSandbox: Record<string, unknown> = {
+		exports: clientExports,
+		require: (id: string) => {
+			if (id in clientModMap) return clientModMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/')) {
+				return nodeRequire(
+					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+				);
+			}
+			throw new Error(`Unexpected client dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		TypeError,
+		RangeError,
+		DOMException,
+		AbortSignal,
+		CSS: { escape: (value: string) => value },
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		encodeURIComponent,
+		decodeURIComponent,
+		structuredClone,
+		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: memoryStorage,
+		navigator: { onLine: true },
+		document: {
+			documentElement: {
+				dataset: {},
+				classList: { toggle: () => {} }
+			},
+			fonts: { ready: Promise.resolve() },
+			querySelector: () => null,
+			createElement: () => ({ click: () => {} })
+		},
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			addEventListener: () => {},
+			removeEventListener: () => {},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			})
+		},
+		fetch: async () =>
+			new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			}),
+		__onAriaLabelsPageInit: (instance: PageHarness) => {
+			reactiveApi = instance;
+		}
+	};
+	clientSandbox.globalThis = clientSandbox;
+	runInNewContext(pageClientScriptJs, clientSandbox);
+	const disposeReactivePage = (
+		svelteClient as { effect_root: (fn: () => void) => () => void }
+	).effect_root(() => {
+		clientExports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+	try {
+		reactiveApi.page = 'pantry';
+		reactiveApi.showStarter = true;
+		reactiveApi.kitchen = buildSampleAndUserPantryState();
+		assert.equal(reactiveApi.hasSampleRecords, true);
+		assert.equal(reactiveApi.showStarter, true);
+
+		reactiveApi.freshKitchen();
+
+		assert.equal(reactiveApi.hasSampleRecords, false);
+		assert.equal(reactiveApi.showStarter, false);
+		assert.equal(memoryStorage.getItem('flavorithm-started'), 'yes');
+		assert.deepEqual(
+			reactiveApi.kitchen.pantry.map((item) => item.id),
+			['spinach-2', 'spinach-3']
+		);
+		assert.deepEqual(
+			reactiveApi.kitchen.meals.map((meal) => meal.id),
+			['user-plan-1']
+		);
+		const clearedSampleBookmark = reactiveApi.kitchen.recipes.find(
+			(recipe) => recipe.id === 'sample-bookmarked'
+		);
+		const preservedUserBookmark = reactiveApi.kitchen.recipes.find(
+			(recipe) => recipe.id === 'user-bookmarked'
+		);
+		assert.equal(clearedSampleBookmark?.saved, false);
+		assert.equal(clearedSampleBookmark?.sampleSaved, undefined);
+		assert.equal(preservedUserBookmark?.saved, true);
+		assert.equal(reactiveApi.toast, 'Sample data cleared.');
+
+		// Post-cleanup Pantry render hides both the sample banner and the pantry cleanup button
+		const cleanedPantryDoc = renderPage((api) => {
+			api.page = 'pantry';
+			api.showStarter = reactiveApi.showStarter;
+			api.kitchen = reactiveApi.kitchen;
+		});
+		const cleanedPantryIds = buildIdMap(cleanedPantryDoc);
+		const cleanedPantryNames = assertPageLandmarksUniqueAndPrefixSafe(
+			cleanedPantryDoc,
+			cleanedPantryIds,
+			'Pantry lots after sample cleanup'
+		);
+		assert.equal(queryAll(cleanedPantryDoc, (el) => hasClass(el, 'starter-note')).length, 0);
+		assert.equal(cleanedPantryNames.includes('Clear sample data'), false);
+		assert.equal(cleanedPantryNames.includes('Clear sample data across the kitchen'), false);
+
+		// Undo restores sample pantry, planner, and saved-recipe data plus the starter banner
+		assert.ok(reactiveApi.toastUndo, 'expected undo handler after sample data cleanup');
+		reactiveApi.toastUndo();
+		assert.equal(reactiveApi.hasSampleRecords, true);
+		assert.equal(reactiveApi.showStarter, true);
+		assert.deepEqual(
+			reactiveApi.kitchen.pantry.map((item) => item.id),
+			['spinach-1', 'spinach-2', 'spinach-3']
+		);
+		assert.deepEqual(
+			reactiveApi.kitchen.meals.map((meal) => meal.id),
+			['sample-plan-1', 'user-plan-1']
+		);
+		assert.equal(
+			reactiveApi.kitchen.recipes.find((recipe) => recipe.id === 'sample-bookmarked')?.saved,
+			true
+		);
+		assert.equal(
+			reactiveApi.kitchen.recipes.find((recipe) => recipe.id === 'sample-bookmarked')?.sampleSaved,
+			true
+		);
+	} finally {
+		disposeReactivePage();
+	}
 
 	// 2b. Pantry inline-editing row (#173 + #110) preserves unique button ordinals without counting hidden read-only buttons
 	const editingPantryDoc = renderPage((api) => {
