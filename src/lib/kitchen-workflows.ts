@@ -101,41 +101,98 @@ function shoppingTombstoneKey(
 		: bucketKey(item.name, item.unit);
 }
 
+export const MAX_DISMISSED_SHOPPING_SCOPES = 200;
+export const MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE = 1_000;
+
+export type ShoppingDismissalLimit = 'scopes' | 'entries';
+
+export type ShoppingDismissalResult =
+	| {
+			ok: true;
+			recorded: boolean;
+			dismissedShopping: AppState['dismissedShopping'];
+	  }
+	| {
+			ok: false;
+			limit: ShoppingDismissalLimit;
+			dismissedShopping: AppState['dismissedShopping'];
+	  };
+
+export type DeleteShoppingRowResult = {
+	shopping: ShoppingItem[];
+	dismissedShopping: AppState['dismissedShopping'];
+	removed: boolean;
+	dismissalLimit?: ShoppingDismissalLimit;
+};
+
+export function shoppingDismissalLimitMessage(limit: ShoppingDismissalLimit): string {
+	return limit === 'scopes'
+		? `Your kitchen can remember dismissed items across up to ${MAX_DISMISSED_SHOPPING_SCOPES} lists. Rebuild an older list to make room.`
+		: `This list can remember up to ${MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE.toLocaleString('en-US')} dismissed items. Rebuild this list to make room.`;
+}
+
 /** Return normalized requirement keys tombstoned in a shopping scope. */
 export function dismissedKeysForScope(
 	dismissedShopping: AppState['dismissedShopping'],
 	sourceKey: string
 ): string[] {
-	const scopeEntries = dismissedShopping?.[sourceKey];
+	const scope = sourceKey.trim();
+	const scopeEntries = scope ? dismissedShopping?.[scope] : undefined;
 	if (!scopeEntries) return [];
 	return Object.entries(scopeEntries)
 		.filter(([, dismissed]) => dismissed === true)
 		.map(([key]) => normalizeLegacyBucketKey(key));
 }
 
-/** Record a per-scope tombstone for an unchecked generated shopping row so refreshes do not regenerate it. */
+/**
+ * Record a per-scope tombstone for an unchecked generated shopping row so refreshes do not
+ * regenerate it, returning an explicit capacity failure when 200 scopes or 1,000 entries in a
+ * scope would be exceeded.
+ */
 export function recordShoppingDismissal(
 	dismissedShopping: AppState['dismissedShopping'],
 	item: Pick<ShoppingItem, 'checked' | 'sourceKey' | 'name' | 'unit' | 'requirementKey'>
-): AppState['dismissedShopping'] {
-	if (item.checked || !item.sourceKey) return dismissedShopping;
-	const scope = item.sourceKey.trim().slice(0, 200);
-	const key = shoppingTombstoneKey(item).slice(0, 260);
-	if (!scope || !key) return dismissedShopping;
+): ShoppingDismissalResult {
+	if (item.checked || !item.sourceKey) {
+		return { ok: true, recorded: false, dismissedShopping };
+	}
+	const scope = item.sourceKey.trim();
+	const key = shoppingTombstoneKey(item);
+	if (!scope || !key) {
+		return { ok: true, recorded: false, dismissedShopping };
+	}
+	if (scope.length > 200) {
+		return { ok: false, limit: 'scopes', dismissedShopping };
+	}
+	if (key.length > 260) {
+		return { ok: false, limit: 'entries', dismissedShopping };
+	}
 	const nextScopes: Record<string, Record<string, boolean>> = {};
 	for (const [existingScope, entries] of Object.entries(dismissedShopping ?? {})) {
 		const active = Object.fromEntries(Object.entries(entries).filter(([, v]) => v === true));
 		if (Object.keys(active).length > 0) nextScopes[existingScope] = active;
 	}
 	const existingEntries = nextScopes[scope] ?? {};
-	if (!existingEntries[key] && Object.keys(existingEntries).length >= 1_000) {
-		return dismissedShopping;
+	const matchingLegacyKey = Object.keys(existingEntries).find(
+		(existingKey) => normalizeLegacyBucketKey(existingKey) === key
+	);
+	if (!nextScopes[scope] && Object.keys(nextScopes).length >= MAX_DISMISSED_SHOPPING_SCOPES) {
+		return { ok: false, limit: 'scopes', dismissedShopping };
 	}
-	if (!nextScopes[scope] && Object.keys(nextScopes).length >= 200) {
-		return dismissedShopping;
+	if (
+		!existingEntries[key] &&
+		!matchingLegacyKey &&
+		Object.keys(existingEntries).length >= MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE
+	) {
+		return { ok: false, limit: 'entries', dismissedShopping };
 	}
-	nextScopes[scope] = { ...existingEntries, [key]: true };
-	return nextScopes;
+	if (matchingLegacyKey && matchingLegacyKey !== key) {
+		const { [matchingLegacyKey]: _legacy, ...restEntries } = existingEntries;
+		nextScopes[scope] = { ...restEntries, [key]: true };
+	} else {
+		nextScopes[scope] = { ...existingEntries, [key]: true };
+	}
+	return { ok: true, recorded: true, dismissedShopping: nextScopes };
 }
 
 /** Clear a per-scope tombstone when a dismissed shopping row is undone or explicitly upserted. */
@@ -166,10 +223,11 @@ export function clearScopeDismissals(
 	dismissedShopping: AppState['dismissedShopping'],
 	sourceKey: string
 ): AppState['dismissedShopping'] {
-	if (!dismissedShopping || !dismissedShopping[sourceKey]) return dismissedShopping;
+	const scope = sourceKey.trim();
+	if (!scope || !dismissedShopping || !dismissedShopping[scope]) return dismissedShopping;
 	const nextScopes: Record<string, Record<string, boolean>> = {};
 	for (const [existingScope, entries] of Object.entries(dismissedShopping)) {
-		if (existingScope === sourceKey) continue;
+		if (existingScope === scope) continue;
 		const filtered = Object.fromEntries(
 			Object.entries(entries).filter(([, dismissed]) => dismissed === true)
 		);
@@ -816,24 +874,39 @@ export function deleteShoppingItem(
 
 /**
  * Remove one shopping row by ID and record a per-scope tombstone when an unchecked
- * generated row is dismissed so future weekly refreshes do not regenerate it.
+ * generated row is dismissed so future weekly or recipe refreshes do not regenerate it.
+ * When tombstone capacity is reached, leaves the row in place and reports `dismissalLimit`
+ * explicitly instead of promising a persistent removal that was never recorded.
  */
 export function deleteShoppingRow(
 	state: Pick<AppState, 'shopping' | 'recipes' | 'pantry' | 'meals'> &
 		Partial<Pick<AppState, 'dismissedShopping'>>,
 	itemId: string,
 	now: Date = new Date()
-): { shopping: ShoppingItem[]; dismissedShopping: AppState['dismissedShopping'] } {
+): DeleteShoppingRowResult {
 	const removed = state.shopping.find((item) => item.id === itemId);
 	if (!removed) {
-		return { shopping: state.shopping, dismissedShopping: state.dismissedShopping };
+		return { shopping: state.shopping, dismissedShopping: state.dismissedShopping, removed: false };
 	}
-	const dismissedShopping =
-		!removed.checked && removed.sourceKey
-			? recordShoppingDismissal(state.dismissedShopping, removed)
-			: state.dismissedShopping;
-	const shopping = deleteShoppingItem({ ...state, dismissedShopping }, itemId, now);
-	return { shopping, dismissedShopping };
+	if (!removed.checked && removed.sourceKey) {
+		const dismissal = recordShoppingDismissal(state.dismissedShopping, removed);
+		if (!dismissal.ok) {
+			return {
+				shopping: state.shopping,
+				dismissedShopping: state.dismissedShopping,
+				removed: false,
+				dismissalLimit: dismissal.limit
+			};
+		}
+		const shopping = deleteShoppingItem(
+			{ ...state, dismissedShopping: dismissal.dismissedShopping },
+			itemId,
+			now
+		);
+		return { shopping, dismissedShopping: dismissal.dismissedShopping, removed: true };
+	}
+	const shopping = deleteShoppingItem(state, itemId, now);
+	return { shopping, dismissedShopping: state.dismissedShopping, removed: true };
 }
 
 /**

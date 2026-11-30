@@ -143,6 +143,7 @@
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
 		shopForScope,
+		shoppingDismissalLimitMessage,
 		snapshotShoppingItem,
 		unitInfo,
 		upsertMeal,
@@ -1462,9 +1463,13 @@
 		else delete kitchen.dismissedShopping;
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
-		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		const next = deleteShoppingRow(kitchen, removed.id);
+		if (!next.removed) {
+			if (next.dismissalLimit) notify(shoppingDismissalLimitMessage(next.dismissalLimit));
+			return;
+		}
+		if (editingShoppingId === item.id) clearEditingShoppingState();
 		setDismissedShopping(next.dismissedShopping);
 		kitchen.shopping = next.shopping;
 		pruneEditingShoppingState();

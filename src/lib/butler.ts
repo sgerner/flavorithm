@@ -16,6 +16,7 @@ import {
 	refreshRecipeShopping,
 	refreshWeekShopping,
 	retireCheckedShoppingItems,
+	shoppingDismissalLimitMessage,
 	unitInfo,
 	upsertMeal,
 	upsertRecipe,
@@ -499,22 +500,28 @@ export function applyButlerCommands(
 				flushPendingShoppingRefreshes();
 				requireId(state.shopping, command.id);
 				const removed = state.shopping.find((item) => item.id === command.id);
-				const week = removed?.checked
-					? removed.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1]
-					: undefined;
-				state = { ...state, shopping: state.shopping.filter((item) => item.id !== command.id) };
-				if (week) {
-					explicitDeletedShoppingIds.delete(command.id);
-					touchedWeeks.add(week);
-					state = refreshWeekShopping(state, week, safeNow);
-					pruneExplicitDeletedShopping();
-					recordShoppingScopes(state);
-				} else if (removed && !removed.checked) {
+				if (removed && !removed.checked) {
+					const dismissal = recordShoppingDismissal(state.dismissedShopping, removed);
+					if (!dismissal.ok) {
+						throw new Error(shoppingDismissalLimitMessage(dismissal.limit));
+					}
 					explicitDeletedShoppingIds.add(command.id);
 					state = withDismissedShopping(
-						state,
-						recordShoppingDismissal(state.dismissedShopping, removed)
+						{ ...state, shopping: state.shopping.filter((item) => item.id !== command.id) },
+						dismissal.dismissedShopping
 					);
+				} else {
+					const week = removed?.checked
+						? removed.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1]
+						: undefined;
+					state = { ...state, shopping: state.shopping.filter((item) => item.id !== command.id) };
+					if (week) {
+						explicitDeletedShoppingIds.delete(command.id);
+						touchedWeeks.add(week);
+						state = refreshWeekShopping(state, week, safeNow);
+						pruneExplicitDeletedShopping();
+						recordShoppingScopes(state);
+					}
 				}
 				break;
 			}

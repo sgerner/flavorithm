@@ -1567,3 +1567,126 @@ test('pantry commands flush before shopping commands and recipe-scope dismissals
 	).state;
 	assert.equal('dismissedShopping' in afterDeleteRecipe, false);
 });
+
+test('butler shopping.delete fails atomically at 200-scope and 1,000-entry dismissal limits and keeps the list consistent on refresh', async () => {
+	const {
+		MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE,
+		MAX_DISMISSED_SHOPPING_SCOPES,
+		shoppingDismissalLimitMessage
+	} = await import('../src/lib/kitchen-workflows.ts');
+	const now = new Date('2026-10-21T12:00:00Z');
+	const base = createInitialState();
+	const soup = {
+		...base.recipes[0],
+		id: 'soup',
+		title: 'Soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'carrot', quantity: 4, unit: 'each' },
+			{ name: 'celery', quantity: 2, unit: 'each' },
+			{ name: 'garlic', quantity: 3, unit: 'cloves' }
+		]
+	};
+	const meals = [{ id: 'wed', date: '2026-10-21', slot: 'Dinner', recipeId: 'soup', servings: 2 }];
+	const populated = applyButlerCommands(
+		{
+			...base,
+			recipes: [soup],
+			pantry: [
+				{ id: 'pantry-carrot', name: 'carrot', quantity: 4, unit: 'each', category: 'Produce' }
+			],
+			meals,
+			shopping: []
+		},
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const celeryRow = populated.shopping.find((item) => item.name === 'celery')!;
+	assert.ok(celeryRow);
+
+	// 1. 200-scope limit rejects shopping.delete on a 201st scope without mutating caller state
+	const fullScopes: NonNullable<typeof populated.dismissedShopping> = {};
+	for (let i = 0; i < MAX_DISMISSED_SHOPPING_SCOPES; i++) {
+		fullScopes[`recipe:other-${i}`] = { 'salt::mass': true };
+	}
+	const atScopeLimit = { ...populated, dismissedShopping: fullScopes };
+	const snapshotBeforeScopeLimit = structuredClone(atScopeLimit);
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				atScopeLimit,
+				[
+					{ type: 'pantry.delete', id: 'pantry-carrot' },
+					{ type: 'shopping.delete', id: celeryRow.id }
+				],
+				now
+			),
+		new RegExp(shoppingDismissalLimitMessage('scopes').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
+	assert.deepEqual(atScopeLimit, snapshotBeforeScopeLimit);
+
+	// Refreshing the affected weekly list via a pantry mutation keeps celery once and adds carrot
+	const refreshedAtScopeLimit = applyButlerCommands(
+		atScopeLimit,
+		[{ type: 'pantry.delete', id: 'pantry-carrot' }],
+		now
+	).state;
+	assert.deepEqual(refreshedAtScopeLimit.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'celery',
+		'garlic'
+	]);
+
+	// 2. 1,000-entry limit in week:2026-10-19 rejects shopping.delete on a 1,001st key
+	const fullEntries: Record<string, boolean> = { 'garlic::count:clove': true };
+	for (let i = 1; i < MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE; i++) {
+		fullEntries[`extra-${i}::count`] = true;
+	}
+	const atEntryLimit = {
+		...populated,
+		shopping: populated.shopping.filter((item) => item.name !== 'garlic'),
+		dismissedShopping: { 'week:2026-10-19': fullEntries }
+	};
+	assert.throws(
+		() => applyButlerCommands(atEntryLimit, [{ type: 'shopping.delete', id: celeryRow.id }], now),
+		new RegExp(shoppingDismissalLimitMessage('entries').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
+
+	// Refreshing week:2026-10-19 keeps celery once, adds carrot, and keeps tombstoned garlic suppressed
+	const refreshedAtEntryLimit = applyButlerCommands(
+		atEntryLimit,
+		[{ type: 'pantry.delete', id: 'pantry-carrot' }],
+		now
+	).state;
+	assert.deepEqual(refreshedAtEntryLimit.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'celery'
+	]);
+
+	// Rebuilding week:2026-10-19 via shopping.generate clears the 1,000 tombstones so celery can be persistently deleted
+	const afterRebuildAndDelete = applyButlerCommands(
+		refreshedAtEntryLimit,
+		[
+			{ type: 'shopping.generate', weekStart: '2026-10-19' },
+			{ type: 'shopping.delete', id: celeryRow.id }
+		],
+		now
+	).state;
+	assert.deepEqual(afterRebuildAndDelete.dismissedShopping, {
+		'week:2026-10-19': { 'celery::count': true }
+	});
+	const refreshedAfterRebuildDelete = applyButlerCommands(
+		afterRebuildAndDelete,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'pantry-salt', name: 'salt', quantity: 1, unit: 'box', category: 'Spices' }
+			}
+		],
+		now
+	).state;
+	assert.deepEqual(refreshedAfterRebuildDelete.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'garlic'
+	]);
+});
