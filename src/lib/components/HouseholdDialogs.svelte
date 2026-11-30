@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { ArrowRight, Copy, Download, Plus } from '@lucide/svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import FormField from './FormField.svelte';
 	import type { User } from '#lib/types.ts';
 
@@ -89,8 +90,10 @@
 				{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}
 					<button
 						class="text-button danger member-remove"
-						disabled={householdBusy}
-						onclick={() => onAskRemoveMember(member)}>Remove</button
+						use:busyAction={householdBusy}
+						onclick={() => {
+							if (!householdBusy) onAskRemoveMember(member);
+						}}>Remove</button
 					>
 				{/if}
 			</div>
@@ -110,7 +113,13 @@
 								})}</span
 							><button
 								class="text-button danger"
-								disabled={householdBusy}
+								use:busyAction={householdBusy}
+								use:focusHandoff={{
+									row: '.invite-row',
+									target: 'button',
+									within: '.household-invites',
+									fallback: 'button.primary'
+								}}
 								onclick={() => onRevokeInvite(invite.inviteId)}>Revoke</button
 							>
 						</div>
@@ -119,7 +128,7 @@
 			{:else}
 				<p class="muted">No active invitations.</p>
 			{/if}
-			<button class="primary full" disabled={householdBusy} onclick={onCreateInvite}
+			<button class="primary full" use:busyAction={householdBusy} onclick={onCreateInvite}
 				><Plus size={17} /> Create invitation</button
 			>
 			{#if inviteCode}
@@ -159,14 +168,18 @@
 				/>
 			{/snippet}
 		</FormField>
-		<button type="submit" class="secondary full" disabled={householdBusy}
+		<button type="submit" class="secondary full" use:busyAction={householdBusy}
 			>Join household <ArrowRight size={17} /></button
 		>
 	</form>
 	{#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
 	{#if members.length > 1}
-		<button class="text-button danger full" disabled={householdBusy} onclick={onOpenLeave}
-			>Leave this household</button
+		<button
+			class="text-button danger full"
+			use:busyAction={householdBusy}
+			onclick={() => {
+				if (!householdBusy) onOpenLeave();
+			}}>Leave this household</button
 		>
 	{:else if showSoloHouseholdHelp}
 		<p class="field-help" id="household-solo-help">
@@ -181,13 +194,22 @@
 		cover photos, pantry items, planned meals, and shopping list. Download a backup first if you
 		want to keep a copy.
 	</p>
-	<button class="secondary full" disabled={householdBusy} onclick={onExportKitchen}
-		><Download size={17} /> Export backup</button
+	<button
+		class="secondary full"
+		use:busyAction={householdBusy}
+		onclick={() => {
+			if (!householdBusy) onExportKitchen();
+		}}><Download size={17} /> Export backup</button
 	>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	<div class="dialog-actions">
-		<button class="secondary" disabled={householdBusy} onclick={onCancelSubdialog}>Cancel</button
-		><button class="primary danger-action" disabled={householdBusy} onclick={onConfirmJoin}
+		<button
+			class="secondary"
+			use:busyAction={householdBusy}
+			onclick={() => {
+				if (!householdBusy) onCancelSubdialog();
+			}}>Cancel</button
+		><button class="primary danger-action" use:busyAction={householdBusy} onclick={onConfirmJoin}
 			>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
 		>
 	</div>
@@ -198,10 +220,16 @@
 	</p>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	<div class="dialog-actions">
-		<button class="secondary" disabled={householdBusy} onclick={onCancelRemoveMember}
-			>Keep member</button
-		><button class="primary danger-action" disabled={householdBusy} onclick={onConfirmRemoveMember}
-			>{householdBusy ? 'Removing…' : 'Remove member'}</button
+		<button
+			class="secondary"
+			use:busyAction={householdBusy}
+			onclick={() => {
+				if (!householdBusy) onCancelRemoveMember();
+			}}>Keep member</button
+		><button
+			class="primary danger-action"
+			use:busyAction={householdBusy}
+			onclick={onConfirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
 		>
 	</div>
 {:else if modal === 'leave'}
@@ -220,12 +248,16 @@
 	{/if}
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	<div class="dialog-actions">
-		<button class="secondary" disabled={busy || householdBusy} onclick={onCancelSubdialog}
-			>Stay in household</button
+		<button
+			class="secondary"
+			use:busyAction={busy || householdBusy}
+			onclick={() => {
+				if (!busy && !householdBusy) onCancelSubdialog();
+			}}>Stay in household</button
 		><button
 			class="primary danger-action"
 			aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-			disabled={busy || householdBusy}
+			use:busyAction={busy || householdBusy}
 			onclick={onLeaveHousehold}>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
 		>
 	</div>

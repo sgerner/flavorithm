@@ -624,7 +624,7 @@ try {
 			() =>
 				callInPage((sel) => {
 					const el = /** @type {HTMLButtonElement | null} */ (document.querySelector(sel));
-					return Boolean(el && !el.disabled);
+					return Boolean(el && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
 				}, selector),
 			`clickable ${selector}`
 		);
@@ -647,7 +647,10 @@ try {
 						const root = rootSel === 'document' ? document : document.querySelector(rootSel);
 						if (!root) return false;
 						const btn = [...root.querySelectorAll('button')].find(
-							(b) => !b.disabled && b.textContent?.replace(/\s+/g, ' ').trim().includes(buttonText)
+							(b) =>
+								!b.disabled &&
+								b.getAttribute('aria-disabled') !== 'true' &&
+								b.textContent?.replace(/\s+/g, ' ').trim().includes(buttonText)
 						);
 						if (!btn) return false;
 						btn.click();
