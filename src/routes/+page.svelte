@@ -4112,26 +4112,31 @@
 		modal = 'plan';
 	}
 	function editPlannedMeal(meal: Meal) {
-		if (meal.completedAt) return;
+		const current = kitchen.meals.find((item) => item.id === meal.id) ?? meal;
+		if (meal.completedAt || current.completedAt) return;
 		resetMealDialogState();
-		editingMealId = meal.id;
-		editingMealRecipeId = meal.recipeId;
-		editingMealOriginalDate = meal.date;
-		mealDate = meal.date;
-		mealSlot = meal.slot;
-		plannedServings = meal.servings;
+		editingMealId = current.id;
+		editingMealRecipeId = current.recipeId;
+		editingMealOriginalDate = current.date;
+		mealDate = current.date;
+		mealSlot = current.slot;
+		plannedServings = current.servings;
 		formSubmitted = false;
 		modal = 'editMeal';
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
-		const nextRecipeId = editingMealRecipeId || meal?.recipeId || '';
-		if (
-			!meal ||
-			!isMealSlot(mealSlot) ||
-			!kitchen.recipes.some((recipe) => recipe.id === nextRecipeId)
-		) {
+		if (!meal) return;
+		if (meal.completedAt) {
+			formSubmitted = false;
+			resetMealDialogState();
+			if (modal === 'editMeal') modal = '';
+			notify('This meal was already marked cooked.');
+			return;
+		}
+		const nextRecipeId = editingMealRecipeId || meal.recipeId;
+		if (!isMealSlot(mealSlot) || !kitchen.recipes.some((recipe) => recipe.id === nextRecipeId)) {
 			return;
 		}
 		const minDate = minPlannerMealDate(dateKey(new Date()), meal.date);

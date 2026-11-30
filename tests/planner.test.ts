@@ -223,6 +223,7 @@ function injectPlannerHook(svelteSource: string): string {
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		adoptKitchen,
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
@@ -374,6 +375,7 @@ type PlannerHarnessApi = {
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
+	adoptKitchen: (state: AppState) => void;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
 
@@ -2522,6 +2524,124 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 			api.kitchen.shopping.map((item) => item.id),
 			['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('saveMealChanges rejects recipe and servings edits after a remote completion while editMeal stays open', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const pasta = makeRecipe('r-pasta-cooked', 'Garlic Spaghetti');
+		pasta.servings = 2;
+		pasta.ingredients = [{ name: 'spaghetti', quantity: 200, unit: 'g' }];
+		const tacos = makeRecipe('r-tacos-swap', 'Crispy Fish Tacos');
+		tacos.servings = 4;
+		tacos.ingredients = [{ name: 'corn tortillas', quantity: 8, unit: 'item' }];
+
+		api.stepWeek(1);
+		const futureMonday = api.dateKey(api.week[0]);
+		const futureWednesday = api.dateKey(api.week[2]);
+		api.showCurrentWeek();
+
+		const plannedMeal: Meal = {
+			id: 'meal-remote-cook',
+			date: futureMonday,
+			slot: 'Dinner',
+			recipeId: pasta.id,
+			servings: 4
+		};
+		const baseline: AppState = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'pantry-spaghetti',
+					name: 'spaghetti',
+					quantity: 500,
+					unit: 'g',
+					category: 'Grains & pasta'
+				}
+			],
+			recipes: [pasta, tacos],
+			meals: [plannedMeal],
+			shopping: [
+				{
+					id: 'week-seed',
+					name: 'olive oil',
+					quantity: 1,
+					unit: 'bottle',
+					checked: true,
+					sourceKey: `week:${futureMonday}`
+				}
+			]
+		};
+		const testUser: User = {
+			id: 'user-1',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'house-1'
+		};
+		api.user = testUser;
+		api.kitchen = structuredClone(baseline);
+		api.ready = true;
+		api.kitchenLoaded = true;
+
+		const completedTimestamp = new Date('2026-11-30T02:20:00.000Z');
+		const remoteCompletedState = workflowsMod.completeMeal(
+			structuredClone(baseline),
+			plannedMeal.id,
+			{ deductPantry: true, leftoverServings: 1 },
+			completedTimestamp
+		);
+		api.initKitchenSyncForTest(testUser, structuredClone(baseline), 'etag-v1');
+
+		// 1. Open Edit planned meal before remote completion arrives.
+		const staleUncompletedCopy: Meal = { ...api.kitchen.meals[0] };
+		api.editPlannedMeal(api.kitchen.meals[0]);
+		await flushEffects();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.editingMealId, plannedMeal.id);
+		assert.equal(api.editingMealRecipeId, pasta.id);
+
+		// 2. Apply remote completion while the edit dialog stays open (4 servings consume 400g spaghetti -> 100g left).
+		api.adoptKitchen(remoteCompletedState);
+		await flushEffects();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.kitchen.meals[0]?.completedAt, completedTimestamp.toISOString());
+		assert.equal(api.kitchen.meals[0]?.leftoverServings, 1);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 100);
+
+		// 3. Select a different recipe, date, slot, and servings in the still-open dialog and submit.
+		api.setPlannedDraft(futureWednesday, 'Lunch', 6, tacos.id);
+		await api.saveMealChanges();
+		await flushEffects();
+
+		// 4. Save is rejected: recorded cook recipe, servings, completion metadata, pantry deductions, and shopping stay intact.
+		const afterSubmit = api.kitchen.meals[0];
+		assert.equal(afterSubmit?.recipeId, pasta.id);
+		assert.equal(afterSubmit?.servings, 4);
+		assert.equal(afterSubmit?.date, futureMonday);
+		assert.equal(afterSubmit?.slot, 'Dinner');
+		assert.equal(afterSubmit?.completedAt, completedTimestamp.toISOString());
+		assert.equal(afterSubmit?.leftoverServings, 1);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 100);
+		assert.equal(
+			api.kitchen.shopping.some((item) => /tortillas/i.test(item.name)),
+			false
+		);
+		assert.equal(api.modal, '');
+		assert.equal(api.editingMealId, '');
+		assert.equal(api.editingMealRecipeId, '');
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.toast, 'This meal was already marked cooked.');
+		assert.equal(api.toastUndo, null);
+
+		// 5. Even a stale uncompleted meal object reference cannot reopen the editor once kitchen.meals marks it cooked.
+		api.editPlannedMeal(staleUncompletedCopy);
+		assert.equal(api.modal, '');
+		assert.equal(api.editingMealId, '');
 	} finally {
 		harness.dispose();
 	}
