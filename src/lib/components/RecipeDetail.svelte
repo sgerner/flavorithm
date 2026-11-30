@@ -2,7 +2,7 @@
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import { untrack } from 'svelte';
-	import type { FocusTrapOptions } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -364,8 +364,23 @@
 								</li>{/each}
 						</ul>
 						<div class="nutrition-diff-actions">
-							<button type="button" class="primary" onclick={applyNutrition}>Apply estimate</button
-							><button type="button" class="secondary" onclick={discardNutrition}>Discard</button>
+							<button
+								type="button"
+								class="primary"
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-actions button.full'
+								}}
+								onclick={applyNutrition}>Apply estimate</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-actions button.full'
+								}}
+								onclick={discardNutrition}>Discard</button
+							>
 						</div>
 					</section>{/if}
 				<div class="nutrition-label">
@@ -424,13 +439,15 @@
 					<button
 						type="button"
 						class="text-button full"
-						onclick={nutrition}
-						disabled={busy}
+						use:busyAction={busy}
 						aria-busy={busy}
-						>{busy ? 'Estimating nutrition…' : 'Refresh nutrition estimate with AI'}</button
+						onclick={() => {
+							if (!busy) nutrition();
+						}}>{busy ? 'Estimating nutrition…' : 'Refresh nutrition estimate with AI'}</button
 					>{#if busy && cancelNutrition}<button
 							type="button"
 							class="secondary"
+							use:focusHandoff={{ within: '.nutrition-actions', target: 'button.full' }}
 							onclick={cancelNutrition}>Cancel</button
 						>{/if}
 				</div>
