@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { RefreshCw, Settings } from '@lucide/svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import type { VoiceState } from '#lib/voice-capture.ts';
 	import type { VoiceBannerElements } from '#lib/voice-controller.ts';
@@ -64,12 +65,24 @@
 		</p>
 		<div class="dialog-actions">
 			{#if voiceState === 'recording'}
-				<button bind:this={stopButton} type="button" class="primary" onclick={onstop}
-					>Stop recording</button
+				<button
+					bind:this={stopButton}
+					type="button"
+					class="primary"
+					use:focusHandoff={{
+						within: '.voice-session',
+						target: 'button',
+						fallback: '.dialog-close, #kitchen-content'
+					}}
+					onclick={onstop}>Stop recording</button
 				>
 			{/if}
-			<button bind:this={cancelButton} type="button" class="secondary" onclick={oncancel}
-				>Cancel voice</button
+			<button
+				bind:this={cancelButton}
+				type="button"
+				class="secondary"
+				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+				onclick={oncancel}>Cancel voice</button
 			>
 		</div>
 	</div>
@@ -82,13 +95,26 @@
 			Your recording is kept in this tab so you can retry without speaking again.
 		</p>
 		<div class="dialog-actions voice-recovery-actions">
-			<button bind:this={retryButton} class="primary" type="button" onclick={onretry}
-				><RefreshCw size={16} /> Retry transcription</button
+			<button
+				bind:this={retryButton}
+				class="primary"
+				type="button"
+				use:busyAction={busy}
+				use:focusHandoff={{
+					target: '.voice-session button',
+					fallback: '.dialog-close, #kitchen-content'
+				}}
+				onclick={onretry}><RefreshCw size={16} /> Retry transcription</button
 			>
 			<button class="secondary" type="button" onclick={onsettings}
 				><Settings size={16} /> Open Settings</button
 			>
-			<button class="text-button" type="button" onclick={ondiscard}>Discard recording</button>
+			<button
+				class="text-button"
+				type="button"
+				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+				onclick={ondiscard}>Discard recording</button
+			>
 		</div>
 	</div>
 {/if}

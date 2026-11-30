@@ -1614,6 +1614,7 @@ test('VoiceSessionBanner renders accessible live status and recovery controls vi
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
 		'#lib/motion.ts': { revealMotion: () => ({}) }
 	};
 	const sandbox: Record<string, unknown> = {
@@ -1951,7 +1952,11 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
