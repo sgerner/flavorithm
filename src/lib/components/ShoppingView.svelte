@@ -2,7 +2,12 @@
 	import { tick, type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
-	import { escapeSelectorValue, focusFirstMatching, hasLostFocus } from '#lib/focus.ts';
+	import {
+		escapeSelectorValue,
+		focusFirstMatching,
+		focusHandoff,
+		hasLostFocus
+	} from '#lib/focus.ts';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import {
 		countRemainingShoppingItems,
@@ -286,6 +291,12 @@
 					class:checked={item.checked}
 					data-shopping-check={item.id}
 					aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+					use:focusHandoff={{
+						row: '.shopping-row',
+						target: '.check-box',
+						fallback:
+							'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
+					}}
 					onclick={() => void toggleShoppingItemChecked(item)}
 					>{#if item.checked}<Check size={16} />{/if}</button
 				>
@@ -344,7 +355,14 @@
 								}}
 							/></span
 						>
-						<button type="submit" class="text-button">Done</button>
+						<button
+							type="submit"
+							class="text-button"
+							use:focusHandoff={{
+								within: '.shopping-row',
+								target: '.shopping-quantity button'
+							}}>Done</button
+						>
 					</form>
 				{:else}
 					<div class="shopping-item-edit">
@@ -362,6 +380,10 @@
 							class="text-button"
 							data-shopping-edit={item.id}
 							aria-label={`Edit ${item.name}`}
+							use:focusHandoff={{
+								within: '.shopping-row',
+								target: 'input.shopping-name'
+							}}
 							onclick={() => void startEditingShoppingItem(item)}>Edit</button
 						></span
 					>
@@ -371,6 +393,12 @@
 					class="icon-button"
 					data-shopping-remove={item.id}
 					aria-label={`Remove ${item.name}`}
+					use:focusHandoff={{
+						row: '.shopping-row',
+						target: '[data-shopping-edit], :scope > .icon-button',
+						fallback:
+							'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
+					}}
 					onclick={() => void removeShoppingItem(item)}><X size={15} /></button
 				>
 			</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
@@ -388,12 +416,20 @@
 				<button
 					class="text-button"
 					data-shopping-complete-transfer
+					use:focusHandoff={{
+						target: '.empty-state button',
+						fallback: '.inline-add input'
+					}}
 					onclick={() => void handleMovePurchased()}
 					>Put purchased items in my pantry <ArrowRight size={16} /></button
 				>
 			</div>{/if}
 		{#if visibleShopping.length}<button
 				class="text-button shopping-transfer"
+				use:focusHandoff={{
+					target: '.empty-state button',
+					fallback: '.inline-add input'
+				}}
 				onclick={() => void handleMovePurchased()}
 				>Put purchased items in my pantry <ArrowRight size={16} /></button
 			>{/if}

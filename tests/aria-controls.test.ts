@@ -398,7 +398,12 @@ const coreModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/domain.ts': domainMod,
-	'#lib/focus.ts': { ...focusMod, focusTrap: () => ({}) },
+	'#lib/focus.ts': {
+		...focusMod,
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
+	},
 	'#lib/kitchen-workflows.ts': workflowsMod,
 	'#lib/list-editors.ts': listEditorsMod,
 	'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
