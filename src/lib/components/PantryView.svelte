@@ -12,6 +12,7 @@
 		Sparkles,
 		X
 	} from '@lucide/svelte';
+	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { focusFirstMatching, hasLostFocus } from '#lib/focus.ts';
 	import {
@@ -229,7 +230,7 @@
 		<p>Track ingredients and quantities you have on hand.</p>
 	</div>
 	<button class="primary" data-pantry-add onclick={onAddIngredients}
-		><Plus size={18} /> Add ingredients</button
+		><Plus size={18} aria-hidden="true" /> {ACTION_LABELS.addIngredients}</button
 	>
 </section>
 <div class="pantry-summary">
@@ -253,9 +254,9 @@
 			aria-busy={scanBusy}
 			disabled={scanBusy || busy || voiceBusy}
 			onclick={onScanClick}
-			><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
+			><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 		><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={onDictate}
-			><Mic size={17} /> Tell us what you have</button
+			><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 		>
 	</div>
 </div>

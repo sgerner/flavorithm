@@ -240,7 +240,7 @@ class CdpSession {
 		try {
 			detail = JSON.stringify(
 				await this.eval(
-					`({ path: window.location.pathname, hydrated: window.__stateHydratedCount, avatar: Boolean(document.querySelector('.top-avatar[aria-label="Open household and account"]')), butler: Boolean(document.querySelector('.butler-launcher')) })`,
+					`({ path: window.location.pathname, hydrated: window.__stateHydratedCount, avatar: Boolean(document.querySelector('.top-avatar')?.textContent?.includes('Account settings')), butler: Boolean(document.querySelector('.butler-launcher')) })`,
 					1000
 				)
 			);
@@ -571,7 +571,7 @@ try {
 
 		await cdp.eval(`(() => {
 			window.__suppressStateWrites = true;
-			document.querySelector('.butler-launcher[aria-label="Close Basil chat"]')?.click();
+			document.querySelector('#butler-panel button[aria-label="Close dialog"]')?.click();
 			Array.from(document.querySelectorAll('.shopping-filters button'))
 				.find((b) => b.textContent?.includes('Show all'))
 				?.click();
@@ -621,7 +621,7 @@ try {
 		})()`);
 
 		await cdp.waitFor(
-			`Number(window.__stateHydratedCount) > ${prevHydrated} && Boolean(document.querySelector('.top-avatar[aria-label="Open household and account"]') && document.querySelector('.butler-launcher'))`,
+			`Number(window.__stateHydratedCount) > ${prevHydrated} && Boolean(document.querySelector('.top-avatar')?.textContent?.includes('Account settings') && document.querySelector('.butler-launcher'))`,
 			'hydrated signed-in app shell'
 		);
 		await pause(60);
@@ -786,7 +786,9 @@ try {
 	);
 
 	// Close Basil, start editing Baby spinach to quantity 14 WITHOUT clicking Done, then Generate recipes
-	await cdp.eval(`document.querySelector('button[aria-label="Close chat"]')?.click()`);
+	await cdp.eval(
+		`document.querySelector('#butler-panel button[aria-label="Close dialog"]')?.click()`
+	);
 	await pause(120);
 	await cdp.eval(`(() => {
 		document.querySelector('[data-pantry-edit="p-ai-1"]').click();
