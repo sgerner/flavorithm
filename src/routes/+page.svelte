@@ -38,6 +38,7 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		focusFirstInvalid,
 		validateEmail,
@@ -1316,7 +1317,9 @@
 		if (!restoreFocus) return;
 		await tick();
 		document
-			.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+			.querySelector<HTMLButtonElement>(
+				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+			)
 			?.focus();
 	}
 	async function cancelPantryEdit() {
@@ -1325,7 +1328,9 @@
 		if (editedId) {
 			await tick();
 			document
-				.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+				.querySelector<HTMLButtonElement>(
+					`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+				)
 				?.focus();
 		}
 	}
@@ -2342,6 +2347,7 @@
 
 	async function authenticate(event: SubmitEvent) {
 		event.preventDefault();
+		if (busy) return;
 		if (managedAuth) {
 			openAuthentication();
 			return;
@@ -3436,6 +3442,7 @@
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (!requireActiveHouseholdSession()) return;
+		if (busy) return;
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -4480,6 +4487,7 @@
 		}
 	}
 	async function invite() {
+		if (householdBusy) return;
 		if (!user || sessionExpired) {
 			openAuthentication();
 			if (sessionExpired) notify('Sign in again to manage your household.');
@@ -4501,6 +4509,7 @@
 		}
 	}
 	async function revokeInvite(inviteId: string) {
+		if (householdBusy) return;
 		if (!user || sessionExpired) {
 			openAuthentication();
 			if (sessionExpired) notify('Sign in again to manage your household.');
@@ -4524,12 +4533,14 @@
 		}
 	}
 	function askRemoveMember(member: HouseholdMember) {
-		if (!canManageHousehold || member.role === 'owner' || member.id === user?.id) return;
+		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
+			return;
 		memberToRemove = member;
 		modal = 'removeMember';
 		error = '';
 	}
 	async function confirmRemoveMember() {
+		if (householdBusy) return;
 		if (!user || sessionExpired) {
 			openAuthentication();
 			if (sessionExpired) notify('Sign in again to manage your household.');
@@ -4554,6 +4565,7 @@
 		}
 	}
 	async function openLeaveHousehold() {
+		if (householdBusy) return;
 		mobileNav = false;
 		if (!user || sessionExpired) {
 			openAuthentication();
@@ -4585,6 +4597,7 @@
 		) {
 			eventOrConfirm.preventDefault();
 		}
+		if (householdBusy) return;
 		if (!user || sessionExpired) {
 			openAuthentication();
 			if (sessionExpired) notify('Sign in again to manage your household.');
@@ -4654,7 +4667,7 @@
 	}
 	async function refreshNutrition() {
 		if (!requireActiveHouseholdSession()) return;
-		if (!selected) return;
+		if (busy || !selected) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		selectedDetailTab = 'nutrition';
@@ -5022,7 +5035,7 @@
 	}
 	async function deleteAccount(event: SubmitEvent) {
 		event.preventDefault();
-		if (managedAuth) return;
+		if (managedAuth || busy) return;
 		if (!user || sessionExpired) {
 			deletePassword = '';
 			openAuthentication();
@@ -5062,7 +5075,7 @@
 		}
 	}
 	async function sendEmailVerification() {
-		if (!user || user.emailVerified || !capabilities.emailDelivery) return;
+		if (verificationBusy || !user || user.emailVerified || !capabilities.emailDelivery) return;
 		if (sessionExpired) {
 			openAuthentication();
 			notify('Sign in again to verify your email.');
@@ -5178,6 +5191,7 @@
 	}
 	async function recover(event: SubmitEvent) {
 		event.preventDefault();
+		if (busy) return;
 		if (managedAuth) {
 			openAuthentication();
 			return;
@@ -5221,6 +5235,7 @@
 		}
 	}
 	async function leaveHousehold() {
+		if (busy || householdBusy) return;
 		if (!user || sessionExpired) {
 			openAuthentication();
 			if (sessionExpired) notify('Sign in again to manage your household.');
@@ -5298,6 +5313,7 @@
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (busy) return;
 		if (!capabilities.recipeSearch) {
 			error = 'Web recipe search is not configured for this kitchen.';
 			await tick();
@@ -5351,11 +5367,17 @@
 						bind:this={voiceStopButton}
 						type="button"
 						class="primary"
+						use:focusHandoff={{
+							within: '.voice-session',
+							target: 'button',
+							fallback: '.dialog-close, #kitchen-content'
+						}}
 						onclick={() => voiceCapture?.stop()}>Stop recording</button
 					>{/if}<button
 					bind:this={voiceCancelButton}
 					type="button"
 					class="secondary"
+					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
 					onclick={() => clearVoiceSession()}>Cancel voice</button
 				>
 			</div>
@@ -5375,13 +5397,21 @@
 					bind:this={voiceRetryButton}
 					class="primary"
 					type="button"
+					use:busyAction={voiceBusy}
+					use:focusHandoff={{
+						target: '.voice-session button',
+						fallback: '.dialog-close, #kitchen-content'
+					}}
 					onclick={() => {
 						void retryVoiceTranscription();
 					}}><RefreshCw size={16} /> Retry transcription</button
 				><button class="secondary" type="button" onclick={openVoiceSettings}
 					><Settings size={16} /> Open Settings</button
-				><button class="text-button" type="button" onclick={discardVoiceRecording}
-					>Discard recording</button
+				><button
+					class="text-button"
+					type="button"
+					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+					onclick={discardVoiceRecording}>Discard recording</button
 				>
 			</div>
 		</div>{/if}
@@ -5602,10 +5632,12 @@
 					</div>
 				</section>
 			{:else}{#if showStarter && hasSampleRecords}<div class="starter-note">
-						<span><Sparkles size={14} /> Sample kitchen</span><button onclick={freshKitchen}
-							>Clear sample data</button
+						<span><Sparkles size={14} /> Sample kitchen</span><button
+							use:focusHandoff={{ fallback: '#kitchen-content' }}
+							onclick={freshKitchen}>Clear sample data</button
 						><button
 							aria-label="Dismiss sample kitchen notice"
+							use:focusHandoff={{ fallback: '#kitchen-content' }}
 							onclick={() => {
 								showStarter = false;
 								localStorage.setItem('flavorithm-started', 'yes');
@@ -5636,14 +5668,14 @@
 								type="button"
 								aria-label={scanIngredientsLabel(scanBusy)}
 								aria-busy={scanBusy}
-								disabled={scanBusy || busy || voiceBusy}
+								use:busyAction={scanBusy || busy || voiceBusy}
 								onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 							>
 							<button
 								class="secondary"
 								type="button"
 								aria-label={ACTION_LABELS.dictateIngredients}
-								disabled={busy || voiceBusy}
+								use:busyAction={busy || voiceBusy}
 								onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 							>
 						</div>{/if}
@@ -5664,13 +5696,13 @@
 										type="button"
 										aria-label={scanIngredientsLabel(scanBusy)}
 										aria-busy={scanBusy}
-										disabled={scanBusy || busy || voiceBusy}
+										use:busyAction={scanBusy || busy || voiceBusy}
 										onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 									><button
 										class="banner-icon"
 										type="button"
 										aria-label={ACTION_LABELS.dictateIngredients}
-										disabled={busy || voiceBusy}
+										use:busyAction={busy || voiceBusy}
 										onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 									>
 								</div>
@@ -5685,7 +5717,15 @@
 						{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 								<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span
 								>
-								<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+								<button
+									class="secondary"
+									type="button"
+									use:focusHandoff={{
+										target: `button[aria-label="${ACTION_LABELS.scanIngredients}"]`,
+										fallback: '#kitchen-content'
+									}}
+									onclick={() => cancelScan()}>Cancel</button
+								>
 							</div>{/if}{/if}
 					<section class="recipe-section">
 						<div class="section-heading">
@@ -5765,6 +5805,7 @@
 										type="button"
 										class="search-clear"
 										aria-label="Clear search"
+										use:focusHandoff={{ within: '.search-box', target: 'input' }}
 										onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
 									>{/if}
 							</div>
@@ -5783,6 +5824,7 @@
 								<div class="discover-pantry-actions">
 									{#if activePriorityPantry.length}<button
 											class="text-button"
+											use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
 											onclick={() => (priorityPantryIds = [])}>All pantry matches</button
 										>{/if}
 									<button
@@ -5878,8 +5920,14 @@
 												? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 												: 'No recipes match your current search or filters.'}
 									</p>
-									<button type="button" class="secondary" onclick={resetRecipeFilters}
-										>Reset filters</button
+									<button
+										type="button"
+										class="secondary"
+										use:focusHandoff={{
+											within: '.recipe-section',
+											target: '.filter-tabs button.active, .search-box input'
+										}}
+										onclick={resetRecipeFilters}>Reset filters</button
 									>
 								</div>{:else}<div class="empty-state">
 									<Heart size={36} />
@@ -5911,10 +5959,14 @@
 							><span><b>{kitchen.pantry.length}</b> ingredients</span
 							>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
 									class="depleted-actions"
-									><button class="text-button restock-depleted" onclick={() => restockPantryItems()}
+									><button
+										class="text-button restock-depleted"
+										use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+										onclick={() => restockPantryItems()}
 										><ShoppingBasket size={16} />Restock depleted items</button
 									><button
 										class="text-button"
+										use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 										onclick={() => {
 											commitInlineEdits();
 											kitchen.pantry = kitchen.pantry.filter(
@@ -5922,8 +5974,10 @@
 											);
 										}}>Clear depleted items</button
 									></span
-								>{/if}{#if hasSampleRecords}<button class="text-button" onclick={freshKitchen}
-									>Clear sample data</button
+								>{/if}{#if hasSampleRecords}<button
+									class="text-button"
+									use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+									onclick={freshKitchen}>Clear sample data</button
 								>{/if}</span
 						>
 						<div>
@@ -5931,13 +5985,13 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								disabled={scanBusy || busy || voiceBusy}
+								use:busyAction={scanBusy || busy || voiceBusy}
 								onclick={openPantryPhotoScan}
 								><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="secondary"
 								type="button"
-								disabled={busy || voiceBusy}
+								use:busyAction={busy || voiceBusy}
 								onclick={dictate}
 								><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 							>
@@ -5945,7 +5999,15 @@
 					</div>
 					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+							<button
+								class="secondary"
+								type="button"
+								use:focusHandoff={{
+									target: '.pantry-summary div button',
+									fallback: '#kitchen-content'
+								}}
+								onclick={() => cancelScan()}>Cancel</button
+							>
 						</div>{/if}
 					<div class="pantry-controls">
 						<div class="pantry-filter-bar">
@@ -5959,6 +6021,7 @@
 										type="button"
 										class="search-clear"
 										aria-label="Clear search"
+										use:focusHandoff={{ within: '.search-box', target: 'input' }}
 										onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
 									>{/if}
 							</div>
@@ -6060,15 +6123,35 @@
 														>
 													</span>
 													<div class="pantry-edit-actions">
-														<button type="submit" class="primary pantry-done-button">Done</button
+														<button
+															type="submit"
+															class="primary pantry-done-button"
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}>Done</button
 														><button
 															type="button"
 															class="secondary pantry-cancel-button"
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}
 															onclick={() => cancelPantryEdit()}>Cancel</button
 														><button
 															type="button"
 															class="icon-button pantry-remove-button"
 															aria-label={`Remove ${item.name}`}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-remove-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+															}}
 															onclick={() => removePantryItem(item)}
 															><X size={16} aria-hidden="true" /></button
 														>
@@ -6091,6 +6174,12 @@
 															max="1000000"
 															step="any"
 															bind:value={pantryDraft.quantity}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}
 															onkeydown={handlePantryInputKeydown}
 														/>
 													</div>
@@ -6104,6 +6193,12 @@
 															type="text"
 															maxlength="40"
 															bind:value={pantryDraft.unit}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}
 															onkeydown={handlePantryInputKeydown}
 														/>
 													</div>
@@ -6118,6 +6213,12 @@
 															maxlength="100"
 															list="pantry-category-suggestions"
 															bind:value={pantryDraft.category}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}
 															onkeydown={handlePantryInputKeydown}
 														/>
 													</div>
@@ -6130,6 +6231,12 @@
 															id={`pantry-expiry-${itemDomId}`}
 															type="date"
 															bind:value={pantryDraft.expires}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+															}}
 															onkeydown={handlePantryInputKeydown}
 														/>
 													</div>
@@ -6147,11 +6254,21 @@
 																type="button"
 																class="text-button restock-item"
 																aria-label={`Restock ${item.name}`}
+																use:focusHandoff={{
+																	row: '.pantry-row',
+																	target: '.restock-item, .pantry-edit-button',
+																	fallback:
+																		'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+																}}
 																onclick={() => restockPantryItems([item.id])}
 																><ShoppingBasket size={14} />Restock</button
 															>{:else if expiry === 'soon' && item.quantity > 0}<button
 																type="button"
 																class="text-button use-first"
+																use:focusHandoff={{
+																	target: '.discover-pantry-bar button, .filter-tabs button.active',
+																	fallback: '#kitchen-content'
+																}}
 																onclick={() => useFirstIngredients([item])}
 																><Sparkles size={14} aria-hidden="true" />Use first</button
 															>{/if}</span
@@ -6179,11 +6296,21 @@
 													class="text-button pantry-edit-button"
 													data-pantry-edit={item.id}
 													aria-label={`Edit ${item.name}`}
+													use:focusHandoff={{
+														within: '.pantry-row',
+														target: 'input[type="number"]'
+													}}
 													onclick={() => startPantryEdit(item)}>Edit</button
 												><button
 													type="button"
 													class="icon-button pantry-remove-button"
 													aria-label={`Remove ${item.name}`}
+													use:focusHandoff={{
+														row: '.pantry-row',
+														target: '.pantry-remove-button',
+														fallback:
+															'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+													}}
 													onclick={() => removePantryItem(item)}
 													><X size={16} aria-hidden="true" /></button
 												>
@@ -6199,13 +6326,24 @@
 							<Carrot size={34} />
 							<h2>No matching ingredients</h2>
 							<p>Try another search, category, or expiry filter.</p>
-							<button type="button" class="secondary" onclick={resetPantryFilters}
-								>Reset filters</button
+							<button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									target: '.pantry-search input, .expiry-filters button.active',
+									fallback: '#kitchen-content'
+								}}
+								onclick={resetPantryFilters}>Reset filters</button
 							>
 						</div>{/if}
 					<div class="pantry-footer">
-						<button class="primary" onclick={cookFromPantry}
-							><Sparkles size={17} /> Cook from my pantry</button
+						<button
+							class="primary"
+							use:focusHandoff={{
+								target: '.discover-pantry-bar button, .filter-tabs button.active',
+								fallback: '#kitchen-content'
+							}}
+							onclick={cookFromPantry}><Sparkles size={17} /> Cook from my pantry</button
 						>
 					</div>
 				{:else if page === 'planner'}
@@ -6304,6 +6442,12 @@
 															<button
 																class="remove-meal"
 																aria-label="Remove planned meal"
+																use:focusHandoff={{
+																	row: '.calendar-meal',
+																	target: '.remove-meal',
+																	within: '.meal-slot',
+																	fallback: '.add-meal'
+																}}
 																onclick={() => removePlannedMeal(meal)}><X size={13} /></button
 															>
 														</div>
@@ -6345,10 +6489,18 @@
 												{#if meal.leftoverServings}<button
 														class="text-button"
 														aria-label={`Use 1 leftover of ${recipe.title}`}
+														use:focusHandoff={{
+															within: '.cooked-history-actions',
+															target: 'button'
+														}}
 														onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 													><button
 														class="text-button"
 														aria-label={`Clear leftovers for ${recipe.title}`}
+														use:focusHandoff={{
+															within: '.cooked-history-actions',
+															target: 'button'
+														}}
 														onclick={() => clearMealLeftovers(meal)}
 														>Clear leftovers <Check size={15} /></button
 													>{/if}<button
@@ -6367,6 +6519,7 @@
 							{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
 									type="button"
 									class="secondary history-more"
+									use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
 									onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
 								>{/if}{:else}<p class="muted history-empty">
 								Meals marked cooked will appear here. You can add leftovers and update pantry stock
@@ -6464,6 +6617,11 @@
 										class="check-box"
 										class:checked={item.checked}
 										aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+										use:focusHandoff={{
+											row: '.shopping-row',
+											target: '.check-box',
+											fallback: '.shopping-complete button'
+										}}
 										onclick={() => {
 											item.checked = !item.checked;
 											if (
@@ -6519,7 +6677,14 @@
 													}}
 												/></span
 											>
-											<button type="submit" class="text-button">Done</button>
+											<button
+												type="submit"
+												class="text-button"
+												use:focusHandoff={{
+													within: '.shopping-row',
+													target: '.shopping-quantity button'
+												}}>Done</button
+											>
 										</form>
 									{:else}
 										<div class="shopping-item-edit">
@@ -6537,6 +6702,10 @@
 												class="text-button"
 												data-shopping-edit={item.id}
 												aria-label={`Edit ${item.name}`}
+												use:focusHandoff={{
+													within: '.shopping-row',
+													target: 'input.shopping-name'
+												}}
 												onclick={() => void startEditingShoppingItem(item)}>Edit</button
 											></span
 										>
@@ -6545,6 +6714,11 @@
 										type="button"
 										class="icon-button"
 										aria-label={`Remove ${item.name}`}
+										use:focusHandoff={{
+											row: '.shopping-row',
+											target: ':scope > .icon-button',
+											fallback: '.inline-add input'
+										}}
 										onclick={() => removeShoppingItem(item)}><X size={15} /></button
 									>
 								</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
@@ -6559,12 +6733,22 @@
 										<Check size={16} />All {checkedCount}
 										{checkedCount === 1 ? 'item' : 'items'} purchased.
 									</p>
-									<button class="text-button" onclick={movePurchasedToPantry}
+									<button
+										class="text-button"
+										use:focusHandoff={{
+											target: '.empty-state button',
+											fallback: '.inline-add input'
+										}}
+										onclick={movePurchasedToPantry}
 										>Put purchased items in my pantry <ArrowRight size={16} /></button
 									>
 								</div>{/if}
 							{#if visibleShopping.length}<button
 									class="text-button shopping-transfer"
+									use:focusHandoff={{
+										target: '.empty-state button',
+										fallback: '.inline-add input'
+									}}
 									onclick={movePurchasedToPantry}
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
 								>{/if}
@@ -6582,10 +6766,14 @@
 		use:trackToastClearance={toast}
 		transition:revealMotion|global={{ y: 25, duration: 250 }}
 	>
-		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
-				>{toastActionLabel}</button
-			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
-			><X size={16} /></button
+		<span>✳</span>{toast}{#if toastUndo}<button
+				class="toast-undo"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={toastUndo}>{toastActionLabel}</button
+			>{/if}<button
+			use:focusHandoff={{ fallback: '#kitchen-content' }}
+			onclick={() => dismissToast()}
+			aria-label="Dismiss notification"><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal && !householdLocked}<RecipeDetail
@@ -6754,7 +6942,15 @@
 			<h2>Add ingredients</h2>
 			{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-					<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{
+							target: '.dialog-actions button:nth-child(2)',
+							fallback: 'textarea'
+						}}
+						onclick={() => cancelScan()}>Cancel</button
+					>
 				</div>{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={addIngredients}>
 				<FormField
@@ -6780,14 +6976,27 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								disabled={scanBusy || busy || voiceBusy}
-								onclick={() => stagedScanFile && scanPantryPhoto(stagedScanFile)}
-								>{scanIngredientsLabel(scanBusy)}</button
+								use:busyAction={scanBusy || busy || voiceBusy}
+								use:focusHandoff={{
+									target: '#pantry-ingredients',
+									fallback: '.dialog-actions button'
+								}}
+								onclick={() => {
+									if (!scanBusy && !busy && !voiceBusy && stagedScanFile) {
+										void scanPantryPhoto(stagedScanFile);
+									}
+								}}>{scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="text-button"
 								type="button"
-								disabled={scanBusy || busy || voiceBusy}
-								onclick={() => (stagedScanFile = null)}>Remove</button
+								use:busyAction={scanBusy || busy || voiceBusy}
+								use:focusHandoff={{
+									target: '#pantry-ingredients',
+									fallback: '.dialog-actions button'
+								}}
+								onclick={() => {
+									if (!scanBusy && !busy && !voiceBusy) stagedScanFile = null;
+								}}>Remove</button
 							>
 						</div>
 					</div>{/if}
@@ -6796,17 +7005,17 @@
 						bind:this={pantryVoiceButton}
 						type="button"
 						class="secondary"
-						disabled={voiceBusy || busy}
+						use:busyAction={voiceBusy || busy}
 						onclick={dictate}
 						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
 						type="button"
 						class="secondary"
 						aria-busy={scanBusy}
+						use:busyAction={scanBusy || busy || voiceBusy}
 						onclick={openPantryPhotoScan}
-						disabled={scanBusy || busy || voiceBusy}
 						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-					><button type="submit" class="primary" disabled={voiceBusy || busy}
+					><button type="submit" class="primary" use:busyAction={voiceBusy || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
@@ -6869,6 +7078,10 @@
 				{#if authMode === 'login'}<button
 						type="button"
 						class="text-button"
+						use:focusHandoff={{
+							target: '#recover-email, #cli-recover-email',
+							fallback: '.dialog-close'
+						}}
 						onclick={() => {
 							modal = 'recover';
 							formSubmitted = false;
@@ -6883,7 +7096,7 @@
 						role="alert"
 					>
 						{error || authValidationSummary}
-					</p>{/if}<button type="submit" class="primary full" disabled={busy}
+					</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 					>{busy
 						? 'Opening your kitchen…'
 						: authMode === 'register'
@@ -6977,10 +7190,11 @@
 					{#if busy}<button
 							class="secondary"
 							type="button"
+							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Request cancelled. Your prompt is still here.')}
 							>Cancel</button
 						>{/if}
-					<button type="submit" class="primary full" disabled={busy}
+					<button type="submit" class="primary full" use:busyAction={busy}
 						><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(busy)}</button
 					>
 				</div>
@@ -7051,7 +7265,9 @@
 									aria-describedby={!capabilities.emailDelivery
 										? 'settings-email-delivery-help'
 										: undefined}
-									disabled={!capabilities.emailDelivery || verificationBusy}
+									disabled={!capabilities.emailDelivery}
+									use:busyAction={verificationBusy}
+									use:focusHandoff={{ fallback: '.dialog-close' }}
 									onclick={sendEmailVerification}
 									>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
 								>{#if !capabilities.emailDelivery}<p
@@ -7121,7 +7337,11 @@
 								{#if profileError}<p class="error" id="profile-form-error" role="alert">
 										{profileError}
 									</p>{/if}
-								<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+								<button
+									type="submit"
+									class="secondary"
+									disabled={!profileDirty}
+									use:busyAction={profileBusy}
 									>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
 								>
 							</form>
@@ -7195,7 +7415,7 @@
 								{#if passwordError}<p class="error" id="password-form-error" role="alert">
 										{passwordError}
 									</p>{/if}
-								<button type="submit" class="secondary" disabled={passwordBusy}
+								<button type="submit" class="secondary" use:busyAction={passwordBusy}
 									>{passwordBusy ? 'Updating password…' : 'Update password'}</button
 								>
 							</form>
@@ -7245,7 +7465,11 @@
 							keeping everything you added or edited.
 						</p>
 						<div class="dialog-actions">
-							<button class="secondary" onclick={freshKitchen}>Clear sample data</button>
+							<button
+								class="secondary"
+								use:focusHandoff={{ fallback: '.dialog-close' }}
+								onclick={freshKitchen}>Clear sample data</button
+							>
 						</div>
 					</div>{/if}
 			{/if}
@@ -7333,7 +7557,7 @@
 						>
 						{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 								class="text-button danger member-remove"
-								disabled={householdBusy}
+								use:busyAction={householdBusy}
 								onclick={() => askRemoveMember(member)}>Remove</button
 							>{/if}
 					</div>{/each}
@@ -7349,12 +7573,18 @@
 										})}</span
 									><button
 										class="text-button danger"
-										disabled={householdBusy}
+										use:busyAction={householdBusy}
+										use:focusHandoff={{
+											row: '.invite-row',
+											target: 'button',
+											within: '.household-invites',
+											fallback: 'button.primary'
+										}}
 										onclick={() => revokeInvite(invite.inviteId)}>Revoke</button
 									>
 								</div>{/each}
 						</div>{:else}<p class="muted">No active invitations.</p>{/if}
-					<button class="primary full" disabled={householdBusy} onclick={invite}
+					<button class="primary full" use:busyAction={householdBusy} onclick={invite}
 						><Plus size={17} /> Create invitation</button
 					>
 					{#if inviteCode}<div class="invite-code">
@@ -7398,7 +7628,7 @@
 						/>
 					{/snippet}
 				</FormField>
-				<button type="submit" class="secondary full" disabled={householdBusy}
+				<button type="submit" class="secondary full" use:busyAction={householdBusy}
 					>Join household <ArrowRight size={17} /></button
 				>
 			</form>
@@ -7406,8 +7636,9 @@
 			{#if members.length > 1}
 				<button
 					class="text-button danger full"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						modal = 'leave';
 						error = '';
 					}}>Leave this household</button
@@ -7425,20 +7656,28 @@
 				recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup
 				first if you want to keep a copy.
 			</p>
-			<button class="secondary full" disabled={householdBusy} onclick={exportKitchen}
-				><Download size={17} /> Export backup</button
+			<button
+				class="secondary full"
+				use:busyAction={householdBusy}
+				onclick={() => {
+					if (householdBusy) return;
+					void exportKitchen();
+				}}><Download size={17} /> Export backup</button
 			>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						error = '';
 						modal = 'household';
 					}}>Cancel</button
-				><button class="primary danger-action" disabled={householdBusy} onclick={() => join(true)}
-					>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
+				><button
+					class="primary danger-action"
+					use:busyAction={householdBusy}
+					onclick={() => join(true)}>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
 				>
 			</div>
 		{:else if modal === 'removeMember'}
@@ -7450,15 +7689,16 @@
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						memberToRemove = null;
 						error = '';
 						modal = 'household';
 					}}>Keep member</button
 				><button
 					class="primary danger-action"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={confirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
 				>
 			</div>
@@ -7480,15 +7720,16 @@
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={busy || householdBusy}
+					use:busyAction={busy || householdBusy}
 					onclick={() => {
+						if (busy || householdBusy) return;
 						error = '';
 						modal = 'household';
 					}}>Stay in household</button
 				><button
 					class="primary danger-action"
 					aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-					disabled={busy || householdBusy}
+					use:busyAction={busy || householdBusy}
 					onclick={leaveHousehold}>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
 				>
 			</div>
@@ -7519,7 +7760,7 @@
 					{/snippet}
 				</FormField>{#if error}<p class="error" id="delete-form-error" role="alert">
 						{error}
-					</p>{/if}<button type="submit" class="primary danger-button full" disabled={busy}
+					</p>{/if}<button type="submit" class="primary danger-button full" use:busyAction={busy}
 					>Permanently delete my account</button
 				>
 			</form>
@@ -7566,7 +7807,7 @@
 							{/snippet}
 						</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
 							{error}
-						</p>{/if}<button type="submit" class="primary full" disabled={busy}
+						</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 						>{busy
 							? 'One moment…'
 							: modal === 'reset'
@@ -7578,6 +7819,7 @@
 					<button
 						type="button"
 						class="text-button full"
+						use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
 						onclick={() => {
 							modal = 'auth';
 							authMode = 'login';
@@ -7628,6 +7870,7 @@
 				<button
 					type="button"
 					class="secondary full"
+					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
 					onclick={() => {
 						modal = 'auth';
 						authMode = 'login';
@@ -7773,10 +8016,15 @@
 					{#if busy}<button
 							class="secondary"
 							type="button"
+							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Search cancelled. Your query is still here.')}
 							>Cancel</button
 						>{/if}
-					<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}
+					<button
+						type="submit"
+						class="primary full"
+						disabled={!capabilities.recipeSearch}
+						use:busyAction={busy}
 						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
 					>
 				</div>
@@ -7790,8 +8038,12 @@
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} /></b>
 							<p>{result.description}</p></a
-						><button class="secondary" disabled={busy} onclick={() => importRecipe(result.url)}
-							><Plus size={16} /> Import recipe</button
+						><button
+							class="secondary"
+							use:busyAction={busy}
+							onclick={() => {
+								if (!busy) importRecipe(result.url);
+							}}><Plus size={16} /> Import recipe</button
 						>
 					</div>{/each}
 			</div>
