@@ -1466,15 +1466,6 @@ textarea[aria-invalid='true'] {
 	margin: 15px 0;
 	border-left: 2px solid var(--danger-ink);
 }
-.warning-note {
-	padding: 12px 14px;
-	background: var(--warning-surface);
-	color: var(--warning-ink);
-	font-size: 14px;
-	line-height: 1.7;
-	margin: 10px 0 15px;
-	border-left: 2px solid var(--warning-ink);
-}
 .settings-section {
 	padding: 22px 0;
 	border-bottom: 1px solid var(--line);

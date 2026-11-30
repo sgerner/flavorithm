@@ -385,6 +385,19 @@ function injectContinuationHook(svelteSource: string): string {
 		set generationPrompt(value: string) { generationPrompt = value; },
 		get searchQuery() { return searchQuery; },
 		set searchQuery(value: string) { searchQuery = value; },
+		get generateAllergiesError() { return generateAllergiesError; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
+		get dialogFormEl() { return dialogFormEl; },
+		set dialogFormEl(value: any) { dialogFormEl = value; },
+		get authMode() { return authMode; },
+		set authMode(value: string) { authMode = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get quizAllergies() { return quizAllergies; },
+		set quizAllergies(value: string) { quizAllergies = value; },
 		get capabilities() { return capabilities; },
 		set capabilities(value: { recipeSearch: boolean }) { capabilities = value; },
 		get apiKey() { return apiKey; },
@@ -434,6 +447,9 @@ function injectContinuationHook(svelteSource: string): string {
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
+		openOnboarding,
+		finishOnboarding,
+		authenticate,
 		generate,
 		useFirstIngredients,
 		cookFromPantry,
@@ -477,6 +493,13 @@ type PageContinuationApi = {
 	prompt: string;
 	generationPrompt: string;
 	searchQuery: string;
+	readonly generateAllergiesError: string;
+	error: string;
+	dialogFormEl: unknown;
+	authMode: string;
+	email: string;
+	password: string;
+	quizAllergies: string;
 	capabilities: { recipeSearch: boolean };
 	apiKey: string;
 	pendingAIContinuation: PendingAIContinuation | null;
@@ -523,7 +546,10 @@ type PageContinuationApi = {
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
-	generate: () => Promise<void>;
+	openOnboarding: () => void;
+	finishOnboarding: (event: SubmitEvent) => void;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	generate: (event?: SubmitEvent) => Promise<void>;
 	useFirstIngredients: (items: AppState['pantry']) => void;
 	cookFromPantry: () => void;
 	internetSearch: () => Promise<void>;
@@ -1789,8 +1815,36 @@ test('+page.svelte scopes vision, nutrition, search, and generate payloads and k
 		assert.equal('recipes' in nutritionPayload, false);
 		assert.equal('prompt' in nutritionPayload, false);
 
-		// 6. Generate sends bounded pantry (<=300, category <=60, name <=100) and clamped allergies (<=500)
-		//    while keeping full 1,500-char allergies in kitchen.preferences
+		// 6. Generate blocks when stored allergy notes exceed 500 chars instead of slicing them,
+		//    prompts the user to edit #generate-allergies, and sends the full notes once <= 500 chars
+		let focusedControlId = '';
+		const mockAllergiesInput = {
+			id: 'generate-allergies',
+			closest: () => null,
+			scrollIntoView: () => {},
+			focus: () => {
+				focusedControlId = 'generate-allergies';
+			}
+		};
+		api.dialogFormEl = {
+			querySelector: () => mockAllergiesInput
+		};
+
+		const aiCallsBeforeBlockedGenerate = aiPayloads.length;
+		await api.generate();
+		assert.equal(aiPayloads.length, aiCallsBeforeBlockedGenerate);
+		assert.equal(api.modal, 'generate');
+		assert.match(api.generateAllergiesError, /1,500 characters.*Edit them to 500 characters/);
+		assert.equal(api.toastMessage, api.generateAllergiesError);
+		assert.equal(focusedControlId, 'generate-allergies');
+		assert.equal(api.kitchen.preferences.allergies.length, 1_500);
+
+		const fullEditedAllergies =
+			`${'peanuts, shellfish, sesame, mustard, '.repeat(14)}lupin, celery`.slice(0, 500);
+		assert.equal(fullEditedAllergies.length, 500);
+		api.kitchen.preferences.allergies = fullEditedAllergies;
+		assert.equal(api.generateAllergiesError, '');
+
 		await api.generate();
 		const generatePayload = aiPayloads.at(-1)!;
 		assert.equal(generatePayload.action, 'generate');
@@ -1798,8 +1852,232 @@ test('+page.svelte scopes vision, nutrition, search, and generate payloads and k
 		const sentPrefs = generatePayload.preferences as { allergies: string };
 		assert.equal(sentPantry.length, 300);
 		assert.ok(sentPantry.every((item) => item.category.length <= 60 && item.name.length <= 100));
-		assert.equal(sentPrefs.allergies.length, 500);
-		assert.equal(api.kitchen.preferences.allergies.length, 1_500);
+		assert.equal(sentPrefs.allergies, fullEditedAllergies);
+		assert.equal(api.kitchen.preferences.allergies, fullEditedAllergies);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('oversized allergy notes block direct guest/unconfigured generate and resumed generation after sign-in, Onboarding, or Settings until edited', async () => {
+	const aiPayloads: Array<Record<string, unknown>> = [];
+	let remoteState: AppState = dataMod.createInitialState();
+	let hostAvailable = true;
+	let currentUser: User | null = null;
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				aiPayloads.push(body);
+				return Response.json({ recipes: [makeRecipe('gen-resumed', 'Tofu Skillet')] });
+			}
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { action?: string };
+				if (body.action === 'logout') {
+					currentUser = null;
+					return Response.json({ ok: true });
+				}
+				currentUser = { ...userA };
+				return Response.json({ user: currentUser });
+			}
+			if (url.endsWith('/api/auth')) {
+				return Response.json({
+					user: currentUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+				return Response.json({
+					state: structuredClone(remoteState),
+					etag: 'etag-1',
+					userId: userA.id,
+					householdId: userA.householdId
+				});
+			}
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				return Response.json({ state: remoteState, etag: 'etag-2' });
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json(
+					hostAvailable
+						? {
+								ok: true,
+								configured: true,
+								mode: 'host',
+								providers: [],
+								accounts: [],
+								host: {
+									id: '__host__',
+									label: 'Shared host AI',
+									provider: 'openai',
+									model: 'gpt-4.1-mini'
+								}
+							}
+						: {
+								ok: true,
+								configured: false,
+								mode: 'unavailable',
+								providers: [],
+								accounts: []
+							}
+				);
+			}
+			return Response.json({ ok: true, providers: [], accounts: [] });
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusCount = 0;
+		const mockAllergiesInput = {
+			id: 'generate-allergies',
+			closest: () => null,
+			scrollIntoView: () => {},
+			focus: () => {
+				focusCount += 1;
+			}
+		};
+		api.dialogFormEl = {
+			querySelector: () => mockAllergiesInput
+		};
+		const submitEvent = { preventDefault: () => {} } as unknown as SubmitEvent;
+		const storedOversizedAllergies = 'peanuts, tree nuts, sesame, shellfish, '.repeat(32).trim();
+		assert.ok(storedOversizedAllergies.length > 500);
+
+		// 1. Direct guest submission with >500-char allergy notes blocks immediately in Generate recipes
+		//    without opening Sign-in or recording a continuation
+		api.user = null;
+		api.modal = 'generate';
+		api.generationPrompt = 'Spicy sesame noodles';
+		api.kitchen.preferences.allergies = storedOversizedAllergies;
+		await api.generate(submitEvent);
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(aiPayloads.length, 0);
+		assert.equal(focusCount, 1);
+		assert.match(api.generateAllergiesError, /Edit them to 500 characters or fewer/);
+		assert.equal(api.toastMessage, api.generateAllergiesError);
+
+		// 2. Resumed generation after sign-in (with AI ready via host AI) when the signed-in account's
+		//    stored allergy notes exceed 500 chars reopens Generate recipes, prompts edit, focuses input, and blocks submit
+		api.kitchen.preferences.allergies = '';
+		api.generationPrompt = 'Quick herb tofu bowl';
+		await api.generate(submitEvent);
+		assert.equal(api.modal, 'auth');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: 'Quick herb tofu bowl'
+		});
+
+		remoteState = {
+			...dataMod.createInitialState(),
+			preferences: {
+				...dataMod.createInitialState().preferences,
+				allergies: storedOversizedAllergies,
+				usePersonalAI: false
+			}
+		};
+		hostAvailable = true;
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPass123!';
+		await api.authenticate(submitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generationPrompt, 'Quick herb tofu bowl');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(aiPayloads.length, 0);
+		assert.match(api.generateAllergiesError, /Edit them to 500 characters or fewer/);
+		assert.equal(api.toastMessage, api.generateAllergiesError);
+		assert.equal(focusCount, 2);
+
+		// Submitting while still >500 chars remains blocked
+		await api.generate(submitEvent);
+		assert.equal(aiPayloads.length, 0);
+		assert.equal(api.modal, 'generate');
+		assert.equal(focusCount, 3);
+
+		// Editing notes to <=500 chars unblocks generation and sends the entire value
+		api.kitchen.preferences.allergies = 'peanuts, tree nuts, sesame, shellfish, lupin';
+		assert.equal(api.generateAllergiesError, '');
+		await api.generate(submitEvent);
+		assert.equal(aiPayloads.length, 1);
+		assert.equal(
+			(aiPayloads[0].preferences as { allergies: string }).allergies,
+			'peanuts, tree nuts, sesame, shellfish, lupin'
+		);
+
+		// 3. Resumed generation after Settings (Sign-in -> Settings -> connect API key -> closeDialog)
+		//    when stored allergy notes exceed 500 chars prompts edit, focuses input, and blocks submit
+		await api.logout();
+		hostAvailable = false;
+		remoteState = {
+			...dataMod.createInitialState(),
+			preferences: {
+				...dataMod.createInitialState().preferences,
+				allergies: storedOversizedAllergies,
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				usePersonalAI: true
+			}
+		};
+		api.modal = 'generate';
+		api.generationPrompt = 'Crisp lentil tacos';
+		api.kitchen.preferences.allergies = '';
+		await api.generate(submitEvent);
+		assert.equal(api.modal, 'auth');
+
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPass123!';
+		await api.authenticate(submitEvent);
+		assert.equal(api.modal, 'settings');
+		assert.ok(api.pendingAIContinuation);
+
+		// User connects personal API key in Settings and closes Settings
+		api.apiKey = 'sk-personal-ready';
+		assert.equal(api.isAIReady(), true);
+		api.closeDialog();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generationPrompt, 'Crisp lentil tacos');
+		assert.equal(aiPayloads.length, 1);
+		assert.match(api.generateAllergiesError, /Edit them to 500 characters or fewer/);
+		assert.equal(api.toastMessage, api.generateAllergiesError);
+		assert.equal(focusCount, 4);
+
+		// Attempting submit before shortening is still blocked
+		await api.generate(submitEvent);
+		assert.equal(aiPayloads.length, 1);
+		assert.equal(focusCount, 5);
+
+		// Shortening notes sends the entire edited value
+		const shortenedNotes = 'shellfish, sesame, mustard seed';
+		api.kitchen.preferences.allergies = shortenedNotes;
+		await api.generate(submitEvent);
+		assert.equal(aiPayloads.length, 2);
+		assert.equal((aiPayloads[1].preferences as { allergies: string }).allergies, shortenedNotes);
+
+		// 4. Resumed generation after Onboarding saves >500-char notes also prompts edit and blocks submit
+		api.openOnboarding();
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Warm mushroom soup' };
+		api.quizAllergies = storedOversizedAllergies;
+		api.finishOnboarding(submitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generationPrompt, 'Warm mushroom soup');
+		assert.equal(aiPayloads.length, 2);
+		assert.match(api.generateAllergiesError, /Edit them to 500 characters or fewer/);
+		assert.equal(api.toastMessage, api.generateAllergiesError);
+		assert.equal(focusCount, 6);
 	} finally {
 		harness.dispose();
 	}

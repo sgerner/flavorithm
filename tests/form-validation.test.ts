@@ -1925,8 +1925,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	}
 });
 
-test('Generate recipes and Find recipes online modals enforce maxlength="2000", bind separate prompts, and render an accessible inline allergy truncation warning above 500 chars', () => {
-	// 1. Generate recipes with <=500-char allergies has maxlength="2000" and no truncation warning
+test('Generate recipes and Find recipes online modals enforce maxlength="2000", bind separate prompts, and mark #generate-allergies invalid with an edit prompt above 500 chars', () => {
+	// 1. Generate recipes with <=500-char allergies has maxlength="2000", aria-invalid="false", and no field error
 	const generateNormalHtml = renderPageModal((api) => {
 		api.modal = 'generate';
 		api.generationPrompt = 'Use expiring spinach first';
@@ -1942,13 +1942,17 @@ test('Generate recipes and Find recipes online modals enforce maxlength="2000", 
 		findElementTextById(generateNormalHtml, 'generate-prompt') ?? '',
 		/Use expiring spinach first/
 	);
-	assert.equal(getTagById(generateNormalTags, 'generate-allergies-warning'), undefined);
+	assert.equal(getTagById(generateNormalTags, 'generate-allergies-error'), undefined);
+	assert.equal(
+		getTagById(generateNormalTags, 'generate-allergies')?.attrs['aria-invalid'],
+		'false'
+	);
 	assert.equal(
 		getTagById(generateNormalTags, 'generate-allergies')?.attrs['aria-describedby'],
 		'generate-allergies-help'
 	);
 
-	// 2. Generate recipes with 1,500-char allergies renders accessible #generate-allergies-warning
+	// 2. Generate recipes with 1,500-char allergies marks #generate-allergies invalid and renders #generate-allergies-error
 	const generateOversizedHtml = renderPageModal((api) => {
 		api.modal = 'generate';
 		api.generationPrompt = 'Use expiring spinach first';
@@ -1959,16 +1963,17 @@ test('Generate recipes and Find recipes online modals enforce maxlength="2000", 
 		'+page generate oversized allergies'
 	);
 	assert.equal(
-		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-describedby'],
-		'generate-allergies-help generate-allergies-warning'
+		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-invalid'],
+		'true'
 	);
 	assert.equal(
-		getTagById(generateOversizedTags, 'generate-allergies-warning')?.attrs.role,
-		'status'
+		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-describedby'],
+		'generate-allergies-help generate-allergies-error'
 	);
+	assert.equal(getTagById(generateOversizedTags, 'generate-allergies-error')?.attrs.role, 'alert');
 	assert.match(
-		findElementTextById(generateOversizedHtml, 'generate-allergies-warning') ?? '',
-		/1,500 characters.*Only the first 500 characters/
+		findElementTextById(generateOversizedHtml, 'generate-allergies-error') ?? '',
+		/1,500 characters.*Edit them to 500 characters or fewer/
 	);
 
 	// 3. Find recipes online binds #search-query (maxlength="2000") independently from generationPrompt

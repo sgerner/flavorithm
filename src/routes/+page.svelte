@@ -39,9 +39,9 @@
 		AI_PROMPT_MAX_LENGTH,
 		buildCookFromPantryPrompt,
 		buildUseFirstPrompt,
-		hasOversizedGenerateAllergies,
 		normalizeGenerateContext,
-		normalizeSearchPrompt
+		normalizeSearchPrompt,
+		validateGenerateAllergies
 	} from '#lib/ai-requests.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
@@ -549,8 +549,8 @@
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
-		completePostSetupSurface();
 		notify('Preferences saved.');
+		completePostSetupSurface();
 	}
 
 	let selected = $state<Recipe | null>(null);
@@ -768,9 +768,7 @@
 	let aiController: AbortController | undefined;
 	let generationPrompt = $state('');
 	let searchQuery = $state('');
-	let generateAllergiesTruncated = $derived(
-		hasOversizedGenerateAllergies(kitchen.preferences.allergies)
-	);
+	let generateAllergiesError = $derived(validateGenerateAllergies(kitchen.preferences.allergies));
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
@@ -2228,10 +2226,14 @@
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
 			const firstName = authenticatedUser.name.split(' ')[0] || 'chef';
+			const resumedGenerateAllergiesError =
+				nextStep === 'resume' && modal === 'generate'
+					? validateGenerateAllergies(kitchen.preferences.allergies)
+					: '';
 			notify(
-				syncedCleanly
-					? `Welcome to your kitchen, ${firstName}.`
-					: 'Account ready. Kitchen sync failed—your items are saved on this device.'
+				!syncedCleanly
+					? 'Account ready. Kitchen sync failed—your items are saved on this device.'
+					: resumedGenerateAllergiesError || `Welcome to your kitchen, ${firstName}.`
 			);
 		} catch (e) {
 			error = (e as Error).message;
@@ -2821,6 +2823,22 @@
 		}
 		return false;
 	}
+	async function focusInvalidGenerateField() {
+		await tick();
+		await Promise.resolve();
+		if (modal === 'generate' && validateGenerateAllergies(kitchen.preferences.allergies)) {
+			focusFirstInvalid(dialogFormEl);
+		}
+	}
+	function openGenerateModal(options?: { notifyOversizedAllergies?: boolean }) {
+		modal = 'generate';
+		error = '';
+		const allergiesError = validateGenerateAllergies(kitchen.preferences.allergies);
+		if (allergiesError) {
+			if (options?.notifyOversizedAllergies) notify(allergiesError);
+			void focusInvalidGenerateField();
+		}
+	}
 	function restoreAIContinuation() {
 		const continuation = pendingAIContinuation;
 		pendingAIContinuation = null;
@@ -2834,7 +2852,7 @@
 				break;
 			case 'generate':
 				generationPrompt = continuation.prompt.slice(0, AI_PROMPT_MAX_LENGTH);
-				modal = 'generate';
+				openGenerateModal({ notifyOversizedAllergies: true });
 				break;
 			case 'butler':
 				modal = '';
@@ -3177,7 +3195,7 @@
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				openGenerateModal();
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
@@ -3196,6 +3214,14 @@
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (busy) return;
+		const allergiesError = validateGenerateAllergies(kitchen.preferences.allergies);
+		if (allergiesError) {
+			error = '';
+			if (modal !== 'generate') modal = 'generate';
+			notify(allergiesError);
+			await focusInvalidGenerateField();
+			return;
+		}
 		const currentPrompt = generationPrompt.slice(0, AI_PROMPT_MAX_LENGTH);
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -5384,8 +5410,7 @@
 							<button
 								class="primary"
 								onclick={() => {
-									modal = 'generate';
-									error = '';
+									openGenerateModal();
 								}}><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
@@ -5466,8 +5491,7 @@
 								<button
 									class="secondary"
 									onclick={() => {
-										modal = 'generate';
-										error = '';
+										openGenerateModal();
 									}}
 									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 								>
@@ -6796,7 +6820,8 @@
 					id="generate-allergies"
 					label="Allergies & ingredients to avoid"
 					help="Check all ingredients and substitutions against your allergies before cooking."
-					helpIds={[generateAllergiesTruncated ? 'generate-allergies-warning' : undefined]}
+					error={generateAllergiesError}
+					alert
 				>
 					{#snippet children(field)}
 						<input
@@ -6807,16 +6832,6 @@
 						/>
 					{/snippet}
 				</FormField>
-				{#if generateAllergiesTruncated}<p
-						class="warning-note"
-						id="generate-allergies-warning"
-						role="status"
-					>
-						Your saved allergy notes are {kitchen.preferences.allergies.length.toLocaleString(
-							'en-US'
-						)} characters. Only the first 500 characters are sent when generating recipes—keep critical
-						allergies near the start or shorten this list.
-					</p>{/if}
 				{#if !usingHostAI && connectionModel.modelOmitted}<p
 						class="field-help"
 						id="generate-omitted-model-help"

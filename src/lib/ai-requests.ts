@@ -47,6 +47,11 @@ export function hasOversizedGenerateAllergies(allergies: string): boolean {
 	return allergies.length > AI_ALLERGIES_MAX_LENGTH;
 }
 
+export function validateGenerateAllergies(allergies: string): string {
+	if (!hasOversizedGenerateAllergies(allergies)) return '';
+	return `Your saved allergy notes are ${allergies.length.toLocaleString('en-US')} characters. Edit them to ${AI_ALLERGIES_MAX_LENGTH.toLocaleString('en-US')} characters or fewer so every avoidance requirement is sent when generating recipes.`;
+}
+
 export function normalizeSearchPrompt(searchQuery: string): string {
 	const trimmed = clampText(searchQuery.trim(), AI_PROMPT_MAX_LENGTH).trim();
 	return trimmed || DEFAULT_SEARCH_QUERY;
@@ -168,13 +173,18 @@ export function normalizeGeneratePantry(
 export function normalizeGeneratePreferences(
 	preferences: Preferences
 ): NormalizedGeneratePreferences {
+	const rawAllergies = preferences.allergies ?? '';
+	const allergiesError = validateGenerateAllergies(rawAllergies);
+	if (allergiesError) {
+		throw new Error(allergiesError);
+	}
 	const cuisines = preferences.cuisines
 		?.map((cuisine) => clampText(cuisine.trim(), 80).trim())
 		.filter(Boolean)
 		.slice(0, 8);
 	return {
 		diet: clampText(preferences.diet ?? 'none', 200),
-		allergies: clampText(preferences.allergies ?? '', AI_ALLERGIES_MAX_LENGTH),
+		allergies: rawAllergies,
 		maxTime:
 			Number.isFinite(preferences.maxTime) && preferences.maxTime >= 0 ? preferences.maxTime : 45,
 		complexity: clampText(preferences.complexity ?? 'Simple', 80),

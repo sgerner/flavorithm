@@ -13,7 +13,8 @@ import {
 	clampText,
 	hasOversizedGenerateAllergies,
 	normalizeGenerateContext,
-	normalizeSearchPrompt
+	normalizeSearchPrompt,
+	validateGenerateAllergies
 } from '../src/lib/ai-requests.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import { AIRequestError, runAIRequest } from '../src/lib/server/ai.ts';
@@ -143,7 +144,7 @@ function makeFullBoundsKitchen(now = new Date('2026-05-10T12:00:00.000Z')): AppS
 	};
 }
 
-test('normalizeGenerateContext prioritizes urgent non-expired pantry items and clamps full /api/state bounds to AI limits', () => {
+test('normalizeGenerateContext prioritizes urgent non-expired pantry items, blocks oversized allergy notes, and sends full <=500-char allergy notes untouched', () => {
 	const now = new Date('2026-05-10T12:00:00.000Z');
 	const kitchen = makeFullBoundsKitchen(now);
 	assert.ok(validateKitchenState(kitchen), 'expected 500-item kitchen to pass /api/state schema');
@@ -151,10 +152,36 @@ test('normalizeGenerateContext prioritizes urgent non-expired pantry items and c
 	assert.equal(kitchen.pantry[0].category.length, 90);
 	assert.equal(kitchen.preferences.allergies.length, 1_500);
 	assert.equal(hasOversizedGenerateAllergies(kitchen.preferences.allergies), true);
+	assert.equal(hasOversizedGenerateAllergies('a'.repeat(AI_ALLERGIES_MAX_LENGTH)), false);
 	assert.equal(hasOversizedGenerateAllergies('peanuts, shellfish'), false);
+	assert.match(
+		validateGenerateAllergies(kitchen.preferences.allergies),
+		/1,500 characters.*Edit them to 500 characters or fewer/
+	);
+	assert.equal(validateGenerateAllergies('a'.repeat(AI_ALLERGIES_MAX_LENGTH)), '');
+
+	assert.throws(
+		() => normalizeGenerateContext(kitchen, 'quick dinner', ['priority-tofu'], now),
+		/1,500 characters.*Edit them to 500 characters or fewer/
+	);
+	// Caller state is never mutated when blocked
+	assert.equal(kitchen.preferences.allergies.length, 1_500);
+
+	const exactMaxAllergies = `${'peanuts, tree nuts, shellfish, sesame, '.repeat(13)}lupin`.slice(
+		0,
+		AI_ALLERGIES_MAX_LENGTH
+	);
+	assert.equal(exactMaxAllergies.length, AI_ALLERGIES_MAX_LENGTH);
+	const editedKitchen: AppState = {
+		...kitchen,
+		preferences: {
+			...kitchen.preferences,
+			allergies: exactMaxAllergies
+		}
+	};
 
 	const normalized = normalizeGenerateContext(
-		kitchen,
+		editedKitchen,
 		`  ${'quick dinner '.repeat(200)}  `,
 		['priority-tofu'],
 		now
@@ -176,10 +203,8 @@ test('normalizeGenerateContext prioritizes urgent non-expired pantry items and c
 		}
 	}
 
-	assert.equal(normalized.preferences.allergies.length, AI_ALLERGIES_MAX_LENGTH);
+	assert.equal(normalized.preferences.allergies, exactMaxAllergies);
 	assert.equal(normalized.preferences.complexity.length, 80);
-	// Caller state is never mutated
-	assert.equal(kitchen.preferences.allergies.length, 1_500);
 	assert.ok(normalized.prompt.length <= AI_PROMPT_MAX_LENGTH);
 });
 
@@ -353,10 +378,24 @@ test('discriminated-union AIRequestSchema and POST /api/ai succeed with HTTP 200
 			(err: unknown) => err instanceof AIRequestError && err.status === 400
 		);
 
-		// 4. Normalized generate request succeeds with HTTP 200, while raw oversized generate still enforces boundary
-		const normalizedGenerate = normalizeGenerateContext(oversizedKitchen, 'fast tofu stir-fry', [
-			'priority-tofu'
-		]);
+		// 4. Generate blocks while allergies exceed 500 chars, then succeeds with full edited notes once <= 500 chars
+		assert.throws(
+			() => normalizeGenerateContext(oversizedKitchen, 'fast tofu stir-fry', ['priority-tofu']),
+			/Edit them to 500 characters or fewer/
+		);
+		const editedAllergies = `${'peanuts, tree nuts, shellfish, sesame, '.repeat(12)}mustard`.slice(
+			0,
+			AI_ALLERGIES_MAX_LENGTH
+		);
+		const normalizedGenerate = normalizeGenerateContext(
+			{
+				...oversizedKitchen,
+				preferences: { ...oversizedKitchen.preferences, allergies: editedAllergies }
+			},
+			'fast tofu stir-fry',
+			['priority-tofu']
+		);
+		assert.equal(normalizedGenerate.preferences.allergies, editedAllergies);
 		const generateRes = await postAI({
 			action: 'generate',
 			usePersonalAI: true,
