@@ -8,6 +8,7 @@ import ts from 'typescript';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -1148,6 +1149,7 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({ duration: 0 }),
@@ -1187,7 +1189,10 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 	return exports.default;
 }
 
-const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte');
+const DialogCloseButton = compileClientComponent('src/lib/components/DialogCloseButton.svelte');
+const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte', {
+	'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: DialogCloseButton }
+});
 const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.svelte');
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
@@ -2338,6 +2343,9 @@ test(
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/components/DialogCloseButton.svelte': { default: noop },
+			'#lib/components/ToggleButton.svelte': { default: noop },
 			'#lib/ai-continuation.ts': aiContinuationMod,
 			'#lib/butler-actions.ts': butlerActionsMod,
 			'#lib/butler-chat.ts': butlerChatMod,
@@ -2506,6 +2514,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': focusMod,
@@ -2539,6 +2548,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
+		'#lib/components/DialogCloseButton.svelte': { default: noop },
 		'#lib/components/MobileDrawer.svelte': { default: noop },
 		'#lib/components/FormField.svelte': { default: noop },
 		'#lib/components/RecipeDetail.svelte': { default: noop },
