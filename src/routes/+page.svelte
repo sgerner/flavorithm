@@ -181,6 +181,7 @@
 	import {
 		appendDictatedText,
 		captureVoiceContinuation,
+		isVoiceDialog,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
 		planRetainedVoiceTrigger,
@@ -192,6 +193,8 @@
 		VoiceCapture,
 		type ResumeDialog,
 		type VoiceContinuation,
+		type VoiceRetryPlan,
+		type VoiceStartPlan,
 		type VoiceState,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
@@ -2533,10 +2536,10 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
-		if (!focusTarget && modal !== 'pantry' && modal !== 'import' && modal !== 'settings') {
+		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
-			if (page !== 'shopping') pendingVoiceContinuation = null;
+			pendingVoiceContinuation = null;
 		}
 		modal = 'settings';
 		error = '';
@@ -3222,11 +3225,11 @@
 	function openButlerControl(target: string) {
 		switch (target) {
 			case 'settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
 				break;
 			case 'voice-settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings('voice');
 				break;
 			case 'ai-settings':
@@ -3587,9 +3590,7 @@
 	}
 	function recordVoiceContinuation(reopenSettings: boolean, fallbackTarget: VoiceTarget | '' = '') {
 		pendingAIContinuation = null;
-		const fallbackSurface =
-			fallbackTarget ||
-			(resumeDialog === 'pantry' || resumeDialog === 'import' ? resumeDialog : '');
+		const fallbackSurface = fallbackTarget || (isVoiceDialog(resumeDialog) ? resumeDialog : '');
 		pendingVoiceContinuation = captureVoiceContinuation({
 			modal,
 			page,
@@ -3597,10 +3598,9 @@
 			existing: pendingVoiceContinuation,
 			reopenSettings
 		});
-		resumeDialog =
-			pendingVoiceContinuation.surface === 'pantry' || pendingVoiceContinuation.surface === 'import'
-				? pendingVoiceContinuation.surface
-				: '';
+		resumeDialog = isVoiceDialog(pendingVoiceContinuation.surface)
+			? pendingVoiceContinuation.surface
+			: '';
 	}
 	function needsVoiceSettingsAfterAuth(): boolean {
 		return (voiceProvider === 'groq' || voiceProvider === 'deepgram') && !voiceApiKey.trim();
@@ -3659,6 +3659,30 @@
 			voiceRetryButton?.focus({ preventScroll: true });
 		});
 	}
+	function voicePlanInput() {
+		return {
+			modal,
+			provider: voiceProvider,
+			localAvailable: localVoiceAvailable,
+			signedIn: Boolean(user),
+			apiKey: voiceApiKey
+		};
+	}
+	function redirectVoicePlan(
+		plan: VoiceStartPlan | VoiceRetryPlan,
+		fallbackTarget: VoiceTarget
+	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
+		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+		recordVoiceContinuation(
+			plan.action === 'auth' ? needsVoiceSettingsAfterAuth() : false,
+			fallbackTarget
+		);
+		resumeDialog = plan.resumeDialog;
+		if (plan.action === 'auth') openAuthentication();
+		else void openSettings('voice');
+		notify(plan.message);
+		return true;
+	}
 	async function retryVoiceTranscription() {
 		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
 		if (
@@ -3670,25 +3694,10 @@
 		}
 		confirmingVoiceReplaceTarget = '';
 		const plan = planVoiceRetry({
-			modal,
-			voiceTarget,
-			provider: voiceProvider,
-			localAvailable: localVoiceAvailable,
-			signedIn: Boolean(user),
-			apiKey: voiceApiKey
+			...voicePlanInput(),
+			voiceTarget
 		});
-		if (plan.action === 'auth') {
-			recordVoiceContinuation(needsVoiceSettingsAfterAuth(), voiceTarget);
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			recordVoiceContinuation(false, voiceTarget);
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan, voiceTarget)) return;
 		if (plan.action === 'error') {
 			voiceError = plan.message;
 			notify(plan.message);
@@ -3741,25 +3750,10 @@
 			return;
 		}
 		const plan = planVoiceStart({
-			target,
-			modal,
-			provider: voiceProvider,
-			localAvailable: localVoiceAvailable,
-			signedIn: Boolean(user),
-			apiKey: voiceApiKey
+			...voicePlanInput(),
+			target
 		});
-		if (plan.action === 'auth') {
-			recordVoiceContinuation(needsVoiceSettingsAfterAuth(), target);
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			recordVoiceContinuation(false, target);
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan, target)) return;
 		const activeEl =
 			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
 				? document.activeElement
@@ -4700,7 +4694,7 @@
 			currentInviteId = '';
 		}
 		if (modal === 'settings') resetAccountForms(user);
-		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
+		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			confirmingVoiceReplaceTarget = '';
 			if (voiceRetained) {
 				if (voiceBusy) {
