@@ -8,6 +8,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -171,6 +172,7 @@ test('DietaryStyleSelect renders native <select>/<option> markup across onboardi
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/dietary.ts': dietaryMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
@@ -221,6 +223,15 @@ test('DietaryStyleSelect renders native <select>/<option> markup across onboardi
 		readFileSync('src/lib/components/FormField.svelte', 'utf8'),
 		baseModMap
 	);
+	const { Component: DialogCloseButtonServer } = compileSsrComponent(
+		'src/lib/components/DialogCloseButton.svelte',
+		readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'),
+		baseModMap
+	);
+	baseModMap['#lib/components/DialogCloseButton.svelte'] = {
+		__esModule: true,
+		default: DialogCloseButtonServer
+	};
 	const { Component: ModalDialogServer } = compileSsrComponent(
 		'src/lib/components/ModalDialog.svelte',
 		readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
