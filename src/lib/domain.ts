@@ -322,19 +322,132 @@ export function normalizeName(name: string): string {
 	return ingredientAliases[singular] ?? singular;
 }
 
+const sizeAdjectiveUnits = new Set(['small', 'medium', 'large']);
+
+const nonQuantityUnitModifiers = new Set([
+	...nonIdentityModifiers,
+	'and',
+	'or',
+	'&',
+	'packed',
+	'lightly',
+	'firmly',
+	'loosely',
+	'heaping',
+	'heaped',
+	'level',
+	'scant',
+	'rounded',
+	'melted',
+	'softened',
+	'sifted',
+	'crushed',
+	'mashed',
+	'unopened',
+	'opened',
+	'chilled',
+	'warmed'
+]);
+nonQuantityUnitModifiers.delete('baby');
+
+function splitUnitParentheticals(cleaned: string): { base: string; parens: string[] } | undefined {
+	if (!cleaned.includes('(') && !cleaned.includes(')')) return undefined;
+	const baseParts: string[] = [];
+	const parens: string[] = [];
+	let cursor = 0;
+	while (cursor < cleaned.length) {
+		const open = cleaned.indexOf('(', cursor);
+		if (open === -1) {
+			const tail = cleaned.slice(cursor);
+			if (tail.includes(')')) return undefined;
+			baseParts.push(tail);
+			break;
+		}
+		const prefix = cleaned.slice(cursor, open);
+		if (prefix.includes(')')) return undefined;
+		const close = cleaned.indexOf(')', open + 1);
+		if (close === -1) return undefined;
+		const rawInner = cleaned.slice(open + 1, close);
+		if (rawInner.includes('(')) return undefined;
+		baseParts.push(prefix);
+		const inner = cleanText(rawInner);
+		if (inner) parens.push(inner);
+		cursor = close + 1;
+	}
+	return {
+		base: cleanText(baseParts.join(' ')),
+		parens
+	};
+}
+
+function normalizeUnitAnnotation(inner: string): string | undefined {
+	const keptClauses: string[] = [];
+	for (const rawClause of inner.split(',')) {
+		const clause = cleanText(rawClause);
+		if (!clause) continue;
+		const tokens = clause.split(' ').filter(Boolean);
+		if (tokens.length > 0 && tokens.every((token) => nonQuantityUnitModifiers.has(token))) {
+			continue;
+		}
+		keptClauses.push(clause);
+	}
+	if (keptClauses.length === 0) return undefined;
+	if (keptClauses.length === 1) {
+		const single = keptClauses[0].replace(/([\d¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])-(?=[a-z])/g, '$1 ');
+		const parsed = parseLeadingQuantity(single);
+		if (parsed && parsed.quantity > 0) {
+			const restUnit = cleanText(parsed.rest);
+			if (restUnit && /^[a-z][a-z.\s]*$/.test(restUnit)) {
+				const aliasInfo = unitAliases[restUnit];
+				const canonicalInnerUnit =
+					aliasInfo && !sizeAdjectiveUnits.has(restUnit) ? aliasInfo.display : restUnit;
+				return `${parsed.quantity} ${canonicalInnerUnit}`;
+			}
+		}
+	}
+	return keptClauses.join(', ');
+}
+
 export function unitInfo(unit: string): UnitInfo {
 	const cleaned = cleanText(unit);
 	if (unitAliases[cleaned]) return unitAliases[cleaned];
-	const withoutParens = cleanText(cleaned.replace(/\s*\([^)]*\)/g, ' '));
-	if (withoutParens && /^[a-z][a-z.\s-]*$/.test(withoutParens)) {
-		return (
-			unitAliases[withoutParens] ?? {
-				dimension: `unit:${withoutParens}`,
-				factor: 1,
-				display: withoutParens,
-				system: 'custom'
+	const segmented = splitUnitParentheticals(cleaned);
+	if (segmented) {
+		const keptAnnotations = segmented.parens
+			.map((inner) => normalizeUnitAnnotation(inner))
+			.filter((item): item is string => item !== undefined);
+		if (keptAnnotations.length === 0) {
+			if (segmented.base && /^[a-z][a-z.\s-]*$/.test(segmented.base)) {
+				return (
+					unitAliases[segmented.base] ?? {
+						dimension: `unit:${segmented.base}`,
+						factor: 1,
+						display: segmented.base,
+						system: 'custom'
+					}
+				);
 			}
-		);
+		} else {
+			let canonicalBase = segmented.base;
+			if (canonicalBase) {
+				const baseAlias = unitAliases[canonicalBase];
+				if (baseAlias && !sizeAdjectiveUnits.has(canonicalBase)) {
+					canonicalBase = baseAlias.display;
+				} else if (/^[a-z][a-z.\s-]*$/.test(canonicalBase)) {
+					canonicalBase = singularizePhrase(canonicalBase);
+				}
+			}
+			const annotationSuffix = keptAnnotations.map((item) => `(${item})`).join(' ');
+			const canonicalDisplay = canonicalBase
+				? `${canonicalBase} ${annotationSuffix}`
+				: annotationSuffix;
+			return {
+				dimension: `unit:${canonicalDisplay}`,
+				factor: 1,
+				display: canonicalDisplay,
+				system: 'custom'
+			};
+		}
 	}
 	return {
 		dimension: `unit:${cleaned}`,
@@ -449,11 +562,18 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 		const afterAlias = rest.slice(alias.length);
 		if (!/^\.?\s+/.test(afterAlias)) continue;
 		let candidateName = afterAlias.replace(/^\.?\s+/, '').trim();
+		let unit = unitAliases[alias].display;
 		if (candidateName.startsWith('(')) {
 			const closeIndex = candidateName.indexOf(')');
-			if (closeIndex !== -1) {
+			if (closeIndex !== -1 && !candidateName.slice(1, closeIndex).includes('(')) {
+				const parenGroup = candidateName.slice(0, closeIndex + 1);
 				const afterParen = candidateName.slice(closeIndex + 1).trim();
-				if (afterParen) candidateName = afterParen;
+				if (afterParen) {
+					candidateName = afterParen;
+					if (unitAliases[alias].system === 'count') {
+						unit = unitInfo(`${unit} ${parenGroup}`).display.slice(0, 40) || unit;
+					}
+				}
 			}
 		}
 		if (/^of$/i.test(candidateName)) candidateName = '';
@@ -467,7 +587,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 			return {
 				name: candidateName,
 				quantity,
-				unit: unitAliases[alias].display,
+				unit,
 				category
 			};
 		}

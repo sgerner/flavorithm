@@ -1251,7 +1251,7 @@ test('meal completion deducts normalized plurals, modifiers, items, and canned s
 			pantry('garlic', 1, 'head'),
 			pantry('garlic', 5, 'cloves'),
 			pantry('ginger', 3, 'tsp'),
-			pantry('garbanzo beans', 2, 'cans'),
+			pantry('garbanzo beans', 2, 'cans (15 ounces)'),
 			pantry('flatbreads', 3, 'items')
 		],
 		recipes: [plannedRecipe],
@@ -1280,7 +1280,7 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 		[],
 		[
 			{ name: 'avocado', quantity: 2, unit: 'item', category: 'Produce' },
-			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', category: 'Canned goods' },
+			{ name: 'chickpeas', quantity: 1, unit: 'cans (15 ounces)', category: 'Canned goods' },
 			{ name: 'fresh cilantro', quantity: 1, unit: 'bunch', category: 'Produce' }
 		],
 		nextId
@@ -1303,7 +1303,7 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 		id: 'scan-2',
 		name: 'chickpeas',
 		quantity: 1,
-		unit: 'can',
+		unit: 'can (15 oz)',
 		category: 'Canned goods'
 	});
 	assert.deepEqual(secondBatch[2], {
@@ -1320,7 +1320,7 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 			id: 'existing-chickpeas',
 			name: 'garbanzo beans',
 			quantity: 1,
-			unit: 'can',
+			unit: 'can (15 oz)',
 			category: 'Pantry'
 		}
 	];
@@ -1335,7 +1335,7 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 	const chickpeas = merged.find((item) => item.id === 'existing-chickpeas');
 	assert.ok(chickpeas);
 	assert.equal(chickpeas.quantity, 2);
-	assert.equal(chickpeas.unit, 'can');
+	assert.equal(chickpeas.unit, 'can (15 oz)');
 	assert.equal(chickpeas.category, 'Pantry');
 
 	const yogurt = merged.find((item) => item.name === 'Greek yogurt');
@@ -2515,7 +2515,7 @@ test('reconcileShoppingList replaces legacy pre-normalization generated rows wit
 		),
 		shopping('generated-legacy-cilantro', 'fresh cilantro, for garnish', 2, 'tbsp', false, scope),
 		shopping('generated-legacy-stale', 'old removed ingredient', 1, 'cup', false, scope),
-		shopping('generated-legacy-checked', 'chickpeas (15 oz)', 1, 'can (15 oz)', true, scope),
+		shopping('generated-legacy-checked', 'chickpeas (15 oz)', 1, 'cans (15 ounces)', true, scope),
 		shopping('manual-milk', 'oat milk', 1, 'qt', false)
 	];
 
@@ -2526,7 +2526,7 @@ test('reconcileShoppingList replaces legacy pre-normalization generated rows wit
 			ingredients: [
 				{ name: 'cannellini beans', quantity: 2, unit: 'can' },
 				{ name: 'cilantro', quantity: 2, unit: 'tbsp' },
-				{ name: 'chickpeas', quantity: 2, unit: 'can' },
+				{ name: 'chickpeas', quantity: 2, unit: 'can (15 oz)' },
 				{ name: 'carrots, peeled and diced', quantity: 3, unit: 'whole' }
 			]
 		})
@@ -2539,20 +2539,24 @@ test('reconcileShoppingList replaces legacy pre-normalization generated rows wit
 	);
 	const reconciled = reconcileShoppingList(legacyShopping, freshAdditions, scope);
 
-	// Stale generated row is dropped; manual row and checked row are preserved; zero duplicates exist.
+	// Stale generated rows (including incompatible legacy size units) are replaced cleanly; manual and checked rows are preserved; zero duplicates exist.
 	assert.equal(new Set(reconciled.map((item) => item.id)).size, reconciled.length);
 	assert.equal(
 		reconciled.find((item) => item.name === 'old removed ingredient'),
 		undefined
 	);
+	assert.equal(
+		reconciled.find((item) => item.id === 'shopping-cannellini-beans-can-15-oz-'),
+		undefined
+	);
 	assert.ok(reconciled.some((item) => item.id === 'manual-milk' && !item.checked));
 
-	// Legacy unchecked cannellini beans & cilantro IDs are reused in place rather than duplicated.
+	// Legacy unchecked cannellini beans is replaced with a single canonical generated row while compatible cilantro reuses its ID in place.
 	const uncheckedBeans = reconciled.filter(
 		(item) => !item.checked && normalizeIngredientName(item.name) === 'cannellini bean'
 	);
 	assert.equal(uncheckedBeans.length, 1);
-	assert.equal(uncheckedBeans[0].id, 'shopping-cannellini-beans-can-15-oz-');
+	assert.match(uncheckedBeans[0].id, /^generated-/);
 	assert.equal(uncheckedBeans[0].quantity, 2);
 	assert.equal(uncheckedBeans[0].unit, 'can');
 
@@ -2610,7 +2614,13 @@ test('shared lot allocator keeps matchRecipePantry, rankPantryRecipes, and opt-i
 		},
 		{ id: 'oil-unitless', name: 'olive oil', quantity: 4, unit: '   ', category: 'Oils' },
 		{ id: 'oil-grams', name: 'olive oil', quantity: 100, unit: 'g', category: 'Oils' },
-		{ id: 'beans-ok', name: 'garbanzo beans', quantity: 2, unit: 'can', category: 'Canned goods' }
+		{
+			id: 'beans-ok',
+			name: 'garbanzo beans',
+			quantity: 2,
+			unit: 'cans (15 oz)',
+			category: 'Canned goods'
+		}
 	];
 
 	const match = matchRecipePantry(splitRecipe, stock, now);
@@ -2694,7 +2704,7 @@ test('legacy aliases coalesce into stored pantry lots while preserving #81 scope
 		id: 'chickpea-stew',
 		servings: 2,
 		ingredients: [
-			{ name: 'chickpeas (15 oz)', quantity: 2, unit: 'can' },
+			{ name: 'chickpeas (15 oz)', quantity: 2, unit: 'can (15 oz)' },
 			{ name: 'carrots, peeled and diced', quantity: 4, unit: 'whole' },
 			{ name: 'fresh cilantro, for garnish', quantity: 1, unit: 'bunch' }
 		]
@@ -2722,14 +2732,21 @@ test('legacy aliases coalesce into stored pantry lots while preserving #81 scope
 			meals,
 			shopping: [
 				shopping('week-beans-checked', 'garbanzo beans', 2, 'can (15 oz)', true, weekKey),
-				shopping('week-beans-unchecked', 'chickpeas', 1, 'can', false, weekKey),
+				shopping('week-beans-unchecked', 'chickpeas', 1, 'can (15 oz)', false, weekKey),
 				shopping('week-carrot-checked', 'carrots', 3, 'large', true, weekKey),
-				shopping('recipe-beans-checked', 'chickpeas (15 oz)', 2, 'cans', true, recipeKey),
+				shopping(
+					'recipe-beans-checked',
+					'chickpeas (15 oz)',
+					2,
+					'cans (15 ounces)',
+					true,
+					recipeKey
+				),
 				shopping('recipe-cilantro-unchecked', 'cilantro', 1, 'bunch', false, recipeKey)
 			]
 		}),
 		[
-			{ name: 'garbanzo beans', quantity: 1, unit: 'can', category: 'Canned goods' },
+			{ name: 'garbanzo beans', quantity: 1, unit: 'cans (15 oz)', category: 'Canned goods' },
 			{ name: 'carrots, peeled and diced', quantity: 2, unit: 'items', category: 'Root veg' },
 			{ name: 'cilantro', quantity: 1, unit: 'bunches', expires: '2026-10-10' }
 		],
@@ -2809,6 +2826,110 @@ test('legacy aliases coalesce into stored pantry lots while preserving #81 scope
 		moved.shopping.some(
 			(i) => i.sourceKey === weekKey && normalizeIngredientName(i.name) === 'chickpea'
 		),
+		false
+	);
+});
+
+test('can (14 oz) and can (28 oz) remain distinct across rankPantryRecipes, pantry intake, meal completion, and weekly shopping', () => {
+	const now = new Date('2026-10-20T12:00:00.000Z');
+	const weekStart = '2026-10-19';
+	const weekKey = `week:${weekStart}`;
+	const sauce28 = recipe({
+		id: 'sauce-28',
+		title: 'Sunday 28 oz Sauce',
+		servings: 4,
+		ingredients: [{ name: 'san marzano tomatoes', quantity: 1, unit: 'can (28 oz)' }]
+	});
+	const soup14 = recipe({
+		id: 'soup-14',
+		title: 'Weeknight 14 oz Tomato Soup',
+		servings: 2,
+		ingredients: [{ name: 'san marzano tomatoes', quantity: 1, unit: 'can (14 oz)' }]
+	});
+	const lone14Oz = [
+		{
+			id: 'lot-14',
+			name: 'san marzano tomatoes',
+			quantity: 1,
+			unit: 'can (14 oz)',
+			category: 'Canned goods'
+		}
+	];
+
+	// Shared matcher & discovery filter: lone 14 oz can matches soup-14, never sauce-28
+	assert.equal(matchRecipePantry(sauce28, lone14Oz, now).matchedCount, 0);
+	assert.deepEqual(
+		rankPantryRecipes([sauce28, soup14], lone14Oz, preferences(), undefined, now).map(
+			(item) => item.id
+		),
+		['soup-14']
+	);
+
+	// Weekly shopping demand: planning sauce-28 with only 14 oz stock demands 1 × can (28 oz)
+	const plannedState = refreshWeekShopping(
+		state({
+			pantry: lone14Oz,
+			recipes: [sauce28, soup14],
+			meals: [
+				{ id: 'wed-sauce', date: '2026-10-21', slot: 'Dinner', recipeId: 'sauce-28', servings: 4 }
+			]
+		}),
+		weekStart,
+		now
+	);
+	assert.equal(plannedState.shopping.length, 1);
+	assert.equal(plannedState.shopping[0].quantity, 1);
+	assert.equal(plannedState.shopping[0].unit, 'can (28 oz)');
+	assert.equal(plannedState.shopping[0].sourceKey, weekKey);
+
+	// Meal completion deduction: cooking sauce-28 leaves the 14 oz pantry lot untouched and retires only 28 oz checked rows
+	const withChecked14And28 = {
+		...plannedState,
+		meals: [
+			...plannedState.meals,
+			{ id: 'sat-sauce', date: '2026-10-24', slot: 'Dinner', recipeId: 'sauce-28', servings: 4 }
+		],
+		shopping: [
+			shopping('checked-14', 'san marzano tomatoes', 1, 'can (14 oz)', true, weekKey),
+			shopping('checked-28', 'san marzano tomatoes', 1, 'can (28 oz)', true, weekKey)
+		]
+	};
+	const afterCookingWed = completeMeal(
+		withChecked14And28,
+		'wed-sauce',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(afterCookingWed.pantry.find((item) => item.id === 'lot-14')?.quantity, 1);
+	assert.equal(afterCookingWed.shopping.find((item) => item.id === 'checked-14')?.quantity, 1);
+	assert.equal(
+		afterCookingWed.shopping.find((item) => item.id === 'checked-28'),
+		undefined
+	);
+	const remainingUnchecked28 = afterCookingWed.shopping.find((item) => !item.checked);
+	assert.ok(remainingUnchecked28);
+	assert.equal(remainingUnchecked28.quantity, 1);
+	assert.equal(remainingUnchecked28.unit, 'can (28 oz)');
+
+	// Adding a 28 oz can keeps separate 14 oz and 28 oz pantry lots instead of coalescing across sizes
+	const afterAdding28 = addPantryItems(
+		afterCookingWed,
+		[
+			{
+				name: 'san marzano tomatoes',
+				quantity: 1,
+				unit: 'cans (28 ounces)',
+				category: 'Canned goods'
+			}
+		],
+		now,
+		() => 'lot-28'
+	);
+	assert.equal(afterAdding28.pantry.length, 2);
+	assert.equal(afterAdding28.pantry.find((item) => item.id === 'lot-14')?.unit, 'can (14 oz)');
+	assert.equal(afterAdding28.pantry.find((item) => item.id === 'lot-28')?.unit, 'can (28 oz)');
+	assert.equal(
+		afterAdding28.shopping.some((item) => !item.checked),
 		false
 	);
 });

@@ -9,6 +9,8 @@ import {
 import { rankRecipes } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	consumeRecipeFromPantry,
+	deductRecipeFromPantry,
 	formatRecipeQuantity,
 	matchRecipePantry,
 	msUntilNextLocalMidnight,
@@ -509,7 +511,7 @@ test('normalizes regular plurals, parentheticals, clauses, and prep modifiers wh
 	assert.equal(normalizeName('rolled oats'), 'rolled oats');
 });
 
-test('maps item and legacy size units to count while separating bunch, head, clove, and can dimensions', () => {
+test('maps item and legacy size units to count while separating bunch, head, clove, and sized package dimensions', () => {
 	for (const alias of ['item', 'items', 'small', 'medium', 'large']) {
 		assert.deepEqual(unitInfo(alias), {
 			dimension: 'count',
@@ -518,35 +520,171 @@ test('maps item and legacy size units to count while separating bunch, head, clo
 			system: 'count'
 		});
 	}
-	assert.deepEqual(unitInfo('can (15 oz)'), {
+	assert.deepEqual(unitInfo('can (drained)'), {
 		dimension: 'count:can',
 		factor: 1,
 		display: 'can',
 		system: 'count'
 	});
-	assert.deepEqual(unitInfo('cans (14.5 oz)'), {
-		dimension: 'count:can',
+	assert.deepEqual(unitInfo('can (14 oz)'), {
+		dimension: 'unit:can (14 oz)',
 		factor: 1,
-		display: 'can',
-		system: 'count'
+		display: 'can (14 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('cans (14 ounces)'), {
+		dimension: 'unit:can (14 oz)',
+		factor: 1,
+		display: 'can (14 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('can (28 oz)'), {
+		dimension: 'unit:can (28 oz)',
+		factor: 1,
+		display: 'can (28 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('cans (14.5-oz)'), {
+		dimension: 'unit:can (14.5 oz)',
+		factor: 1,
+		display: 'can (14.5 oz)',
+		system: 'custom'
 	});
 
-	const distinctUnits = ['each', 'bunch', 'head', 'clove', 'can', 'slice', 'pinch', 'dash', 'oz'];
+	const distinctUnits = [
+		'each',
+		'bunch',
+		'head',
+		'clove',
+		'can',
+		'can (14 oz)',
+		'can (14.5 oz)',
+		'can (15 oz)',
+		'can (28 oz)',
+		'slice',
+		'pinch',
+		'dash',
+		'oz'
+	];
 	const dimensions = distinctUnits.map((unit) => unitInfo(unit).dimension);
 	assert.equal(new Set(dimensions).size, distinctUnits.length);
 });
 
-test('legacy stored small/medium/large pantry rows and parenthetical canned lines match whole/each and pantry chickpeas', () => {
+test('preserves can (14 oz) and can (28 oz) as distinct units across shared matcher, pantry deduction, and shopping demand', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const lone14OzCan: Ingredient[] = [pantry('crushed tomatoes', 1, 'can (14 oz)')];
+	const recipeNeeding28Oz = recipe({
+		id: 'marinara-28',
+		servings: 4,
+		ingredients: [{ name: 'crushed tomatoes', quantity: 1, unit: 'can (28 oz)' }]
+	});
+	const recipeNeeding14Oz = recipe({
+		id: 'marinara-14',
+		servings: 2,
+		ingredients: [{ name: 'crushed tomatoes', quantity: 1, unit: 'cans (14 ounces)' }]
+	});
+
+	// 1. Shared matcher: 14 oz stock does not match a 28 oz requirement, while matching a 14 oz requirement.
+	assert.deepEqual(matchRecipePantry(recipeNeeding28Oz, lone14OzCan, now), {
+		matchedCount: 0,
+		available: 0,
+		expiring: 0
+	});
+	assert.deepEqual(matchRecipePantry(recipeNeeding14Oz, lone14OzCan, now), {
+		matchedCount: 1,
+		available: 1,
+		expiring: 0
+	});
+
+	// 2. Pantry deduction: cooking the 28 oz recipe leaves the lone 14 oz can untouched and reports full uncovered demand.
+	const consumed28 = consumeRecipeFromPantry(lone14OzCan, recipeNeeding28Oz, 4, now);
+	assert.equal(consumed28.pantry[0].quantity, 1);
+	assert.equal(
+		consumed28.uncoveredByBucket.get(`crushed tomato\u0000${unitInfo('can (28 oz)').dimension}`),
+		1
+	);
+	assert.equal(deductRecipeFromPantry(lone14OzCan, recipeNeeding28Oz, 4, now)[0].quantity, 1);
+
+	const completed28 = completeMeal(
+		{
+			...createInitialState(),
+			pantry: lone14OzCan,
+			recipes: [recipeNeeding28Oz],
+			meals: [
+				{
+					id: 'cook-28',
+					date: '2026-10-22',
+					slot: 'Dinner',
+					recipeId: 'marinara-28',
+					servings: 4
+				}
+			],
+			shopping: [
+				{
+					id: 'checked-14',
+					name: 'crushed tomatoes',
+					quantity: 1,
+					unit: 'can (14 oz)',
+					checked: true,
+					sourceKey: 'week:2026-10-19'
+				},
+				{
+					id: 'checked-28',
+					name: 'crushed tomatoes',
+					quantity: 1,
+					unit: 'can (28 oz)',
+					checked: true,
+					sourceKey: 'week:2026-10-19'
+				}
+			]
+		},
+		'cook-28',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(completed28.pantry[0].quantity, 1);
+	assert.equal(completed28.shopping.find((item) => item.id === 'checked-14')?.quantity, 1);
+	assert.equal(
+		completed28.shopping.find((item) => item.id === 'checked-28'),
+		undefined
+	);
+
+	// 3. Shopping demand: 28 oz requirement against lone 14 oz stock demands 1 × can (28 oz), and vice versa.
+	const shoppingFor28 = buildShoppingList([recipeNeeding28Oz], lone14OzCan, undefined, now);
+	assert.equal(shoppingFor28.length, 1);
+	assert.equal(shoppingFor28[0].quantity, 1);
+	assert.equal(shoppingFor28[0].unit, 'can (28 oz)');
+
+	const shoppingFor14Against28 = buildShoppingList(
+		[recipeNeeding14Oz],
+		[pantry('crushed tomatoes', 1, 'can (28 oz)')],
+		undefined,
+		now
+	);
+	assert.equal(shoppingFor14Against28.length, 1);
+	assert.equal(shoppingFor14Against28[0].quantity, 1);
+	assert.equal(shoppingFor14Against28[0].unit, 'can (14 oz)');
+
+	assert.deepEqual(buildShoppingList([recipeNeeding14Oz], lone14OzCan, undefined, now), []);
+});
+
+test('legacy stored small/medium/large pantry rows and parenthetical canned lines match whole/each and same-size pantry stock', () => {
 	const parsedCan = parseIngredientLine('1 can (15 oz) chickpeas');
 	assert.deepEqual(parsedCan, {
 		name: 'chickpeas',
 		quantity: 1,
-		unit: 'can',
+		unit: 'can (15 oz)',
 		category: 'Pantry'
 	});
 	assert.deepEqual(parseIngredientLine('2 cans (14.5 oz) of diced tomatoes'), {
 		name: 'diced tomatoes',
 		quantity: 2,
+		unit: 'can (14.5 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 can (drained) chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
 		unit: 'can',
 		category: 'Pantry'
 	});
@@ -556,7 +694,7 @@ test('legacy stored small/medium/large pantry rows and parenthetical canned line
 		pantry('red onion', 2, 'small'),
 		pantry('tomatoes', 3, 'medium'),
 		pantry('eggs', 4, 'large'),
-		pantry('chickpeas', 2, 'can')
+		pantry('chickpeas', 2, 'can (15 oz)')
 	];
 	const targetRecipe = recipe({
 		id: 'legacy-match',
@@ -565,7 +703,7 @@ test('legacy stored small/medium/large pantry rows and parenthetical canned line
 			{ name: 'red onion', quantity: 1, unit: 'whole' },
 			{ name: 'tomato', quantity: 2, unit: 'each' },
 			{ name: 'egg', quantity: 2, unit: 'whole' },
-			{ name: 'chickpeas (15 oz)', quantity: 1, unit: 'can (15 oz)' }
+			{ name: 'chickpeas (15 oz)', quantity: 1, unit: 'cans (15 ounces)' }
 		]
 	});
 
@@ -662,7 +800,7 @@ test('shopping generation deducts normalized plurals, modifiers, item units, and
 		['tomato-butter-beans', 'roasted-veg-farro', 'coconut-red-lentil-dal'].includes(item.id)
 	);
 	const result = buildShoppingList(targetRecipes, [
-		pantry('cannellini bean', 1, 'can (15 oz)'),
+		pantry('cannellini bean', 1, 'can (drained)'),
 		pantry('cherry tomato', 10, 'oz'),
 		pantry('shallots', 1, 'item'),
 		pantry('red onions', 1, 'item'),
