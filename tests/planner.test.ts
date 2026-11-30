@@ -8,6 +8,7 @@ import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -449,12 +450,14 @@ function createModuleMap() {
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -2486,14 +2489,41 @@ test('RecipeDetail and +page.svelte render active Cancel controls and keep dialo
 			}
 		}
 	).outputText;
-	const modalExports: { default?: any } = {};
+	const rawCloseSource = readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8');
+	const cjsClose = ts.transpileModule(
+		compile(rawCloseSource, {
+			filename: 'src/lib/components/DialogCloseButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{
+			compilerOptions: {
+				target: ts.ScriptTarget.ES2022,
+				module: ts.ModuleKind.CommonJS
+			}
+		}
+	).outputText;
 	const baseModuleMap = createModuleMap();
+	const closeExports: { default?: any } = {};
+	const closeSandbox: Record<string, unknown> = {
+		exports: closeExports,
+		module: { exports: closeExports },
+		Boolean,
+		require: (id: string) => (id in baseModuleMap ? baseModuleMap[id] : nodeRequire(id)),
+		URL
+	};
+	closeSandbox.globalThis = closeSandbox;
+	runInNewContext(cjsClose, closeSandbox, { filename: 'DialogCloseButton.ssr.cjs' });
+	const modalModuleMap: Record<string, unknown> = {
+		...baseModuleMap,
+		'#lib/components/DialogCloseButton.svelte': closeExports
+	};
+	const modalExports: { default?: any } = {};
 	runInNewContext(
 		cjsModal,
 		{
 			exports: modalExports,
 			module: { exports: modalExports },
-			require: (id: string) => (id in baseModuleMap ? baseModuleMap[id] : nodeRequire(id)),
+			require: (id: string) => (id in modalModuleMap ? modalModuleMap[id] : nodeRequire(id)),
 			URL
 		},
 		{ filename: 'ModalDialog.ssr.cjs' }
@@ -2546,7 +2576,7 @@ test('RecipeDetail and +page.svelte render active Cancel controls and keep dialo
 		assert.doesNotMatch(btnMatch[0], /\bdisabled\b/, `expected "${label}" to stay enabled`);
 	}
 	assert.match(renderedBusy.body, /aria-label="Unsave recipe"(?![^>]*\bdisabled\b)/);
-	assert.match(renderedBusy.body, /aria-label="Close recipe"(?![^>]*\bdisabled\b)/);
+	assert.match(renderedBusy.body, /aria-label="Close dialog"(?![^>]*\bdisabled\b)/);
 
 	assert.match(rawPageSource, /class="text-button use-first"\s+disabled=\{generateBusy\}/);
 	assert.match(rawPageSource, /onclick=\{cancelGenerate\}\s*>\s*Cancel\s*<\/button\s*>/);

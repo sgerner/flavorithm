@@ -50,6 +50,12 @@
 		validateRegistrationName
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
+	import {
+		ACTION_LABELS,
+		accountControlCopy,
+		generateRecipesLabel,
+		scanIngredientsLabel
+	} from '#lib/action-labels.ts';
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import { calendarDayScrollLeft, weekOffsetFromStarts } from '#lib/planner.ts';
 	import { flip } from 'svelte/animate';
@@ -246,6 +252,7 @@
 	let runtimeAuthMode = $state<AuthMode | null>(null);
 	let installationAuthMode = $derived(runtimeAuthMode ?? data.authMode);
 	let managedAuth = $derived(installationAuthMode !== 'local');
+	let accountCopy = $derived(accountControlCopy(user, managedAuth));
 	let authMetadataLoaded = $state(false);
 	let guestPersistenceReady = $state(false);
 	let runtimeLoginUrl = $state<string | null>(null);
@@ -5210,7 +5217,7 @@
 		mobileDrawerOpen}
 	type="file"
 	accept={SCAN_PHOTO_ACCEPT}
-	aria-label="Scan pantry ingredients from a photo"
+	aria-label={scanIngredientsLabel(scanBusy)}
 	bind:this={imageInput}
 	onchange={scan}
 	disabled={scanBusy || voiceBusy}
@@ -5243,8 +5250,12 @@
 				>{/each}
 		</nav>
 		<div class="bottom-nav">
-			<button onclick={household}><Users size={18} /> My household <Plus size={15} /></button
-			><button onclick={() => openSettings()}><Settings size={18} /> Settings & themes</button
+			<button type="button" onclick={household}
+				><Users size={18} aria-hidden="true" />
+				{ACTION_LABELS.myHousehold}
+				<Plus size={15} aria-hidden="true" /></button
+			><button type="button" onclick={() => openSettings()}
+				><Settings size={18} aria-hidden="true" /> Settings & themes</button
 			><ToggleButton
 				pressed={kitchen.preferences.dark}
 				onclick={() => {
@@ -5260,16 +5271,17 @@
 				></span></ToggleButton
 			>
 		</div>
-		<button class="profile-button" onclick={() => (user ? openSettings() : openAuthentication())}
-			><span class="profile-avatar">{user ? user.name.slice(0, 1).toUpperCase() : 'Y'}</span><span
-				><b>{user?.name || (managedAuth ? 'Managed by provider' : 'Sign in')}</b><small
-					>{user
-						? 'Account settings'
-						: managedAuth
-							? 'Organization access'
-							: 'Save your pantry and recipes'}</small
+		<button
+			type="button"
+			class="profile-button"
+			onclick={() => (user ? openSettings() : openAuthentication())}
+			><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
+				>{' '}</span
+			><span
+				><b>{accountCopy.title}</b><span class="visually-hidden">{' '}</span><small
+					>{accountCopy.subtitle}</small
 				></span
-			><ArrowUpRight size={16} /></button
+			><ArrowUpRight size={16} aria-hidden="true" /></button
 		>
 	</MobileDrawer>
 	<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
@@ -5296,10 +5308,17 @@
 							aria-hidden="true"
 						/>{/if}</ToggleButton
 				><button
+					type="button"
+					class="icon-button"
+					aria-label={ACTION_LABELS.myHousehold}
+					onclick={household}><Users size={18} aria-hidden="true" /></button
+				><button
+					type="button"
 					class="top-avatar"
-					aria-label={user ? 'Open household and account' : 'Sign in or create an account'}
-					onclick={() => (user ? household() : openAuthentication())}
-					><span aria-hidden="true">{user?.name.slice(0, 1) || 'Y'}</span></button
+					onclick={() => (user ? openSettings() : openAuthentication())}
+					><span>{accountCopy.initial}</span><span class="visually-hidden"
+						>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
+					></button
 				>
 			</div>
 		</header>
@@ -5341,33 +5360,29 @@
 							><span class="heading-spark" aria-hidden="true">✴</span>
 						</h1>
 					</div>
-					<button
-						class="text-button taste-note"
-						aria-label="Recipe preferences"
-						onclick={openOnboarding}
-						><span class="preference-label">Preferences</span><SlidersHorizontal
-							size={18}
-						/></button
+					<button class="text-button taste-note" type="button" onclick={openOnboarding}
+						><span class="preference-label">{ACTION_LABELS.editRecipePreferences}</span
+						><SlidersHorizontal size={18} aria-hidden="true" /></button
 					>
 				</section>
 				{#if page === 'discover'}<div class="mobile-pantry-actions">
 						<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
-							><Plus size={18} />Ingredients</button
+							><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
 						>
 						<button
 							class="secondary"
 							type="button"
-							aria-label="Scan ingredients from a photo"
+							aria-label={scanIngredientsLabel(scanBusy)}
 							aria-busy={scanBusy}
 							disabled={scanBusy || voiceBusy}
-							onclick={openPantryPhotoScan}><Camera size={19} /></button
+							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 						>
 						<button
 							class="secondary"
 							type="button"
-							aria-label="Dictate ingredients"
+							aria-label={ACTION_LABELS.dictateIngredients}
 							disabled={voiceBusy}
-							onclick={dictate}><Mic size={19} /></button
+							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
 				{#if page === 'discover'}<section
@@ -5379,20 +5394,22 @@
 							<p>Add ingredients to inspire your recipes.</p>
 							<div class="banner-actions">
 								<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
-									><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
+									><Plus size={17} aria-hidden="true" />
+									{ACTION_LABELS.addIngredients}
+									<ArrowRight size={17} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
 									type="button"
-									aria-label="Scan ingredients from a photo"
+									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
 									disabled={scanBusy || voiceBusy}
-									onclick={openPantryPhotoScan}><Camera size={20} /></button
+									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
 									type="button"
-									aria-label="Dictate ingredients"
+									aria-label={ACTION_LABELS.dictateIngredients}
 									disabled={voiceBusy}
-									onclick={dictate}><Mic size={20} /></button
+									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
 						</div>
@@ -5429,7 +5446,7 @@
 									pantryGenerationMode = false;
 									modal = 'generate';
 									error = '';
-								}}><Sparkles size={17} /> Generate</button
+								}}><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
 					</div>
@@ -5519,7 +5536,8 @@
 										pantryGenerationMode = Boolean(pantryPrompt);
 										modal = 'generate';
 										error = '';
-									}}><Sparkles size={16} /> Generate with AI</button
+									}}
+									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 								>
 							</div>
 						</div>
@@ -5630,7 +5648,7 @@
 						<p>Track ingredients and quantities you have on hand.</p>
 					</div>
 					<button class="primary" onclick={() => (modal = 'pantry')}
-						><Plus size={18} /> Add ingredients</button
+						><Plus size={18} aria-hidden="true" /> {ACTION_LABELS.addIngredients}</button
 					>
 				</section>
 				<div class="pantry-summary">
@@ -5660,9 +5678,9 @@
 							aria-busy={scanBusy}
 							disabled={scanBusy || voiceBusy}
 							onclick={openPantryPhotoScan}
-							><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
+							><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 						><button class="secondary" type="button" disabled={voiceBusy} onclick={dictate}
-							><Mic size={17} /> Tell us what you have</button
+							><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 						>
 					</div>
 				</div>
@@ -6499,9 +6517,10 @@
 							<button
 								class="secondary"
 								type="button"
+								aria-busy={scanBusy}
 								disabled={scanBusy || voiceBusy}
 								onclick={() => stagedScanFile && scanPantryPhoto(stagedScanFile)}
-								>{scanBusy ? 'Scanning…' : 'Scan photo'}</button
+								>{scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="text-button"
 								type="button"
@@ -6516,16 +6535,17 @@
 						type="button"
 						class="secondary"
 						disabled={voiceBusy}
-						onclick={dictate}><Mic size={17} /> Use voice</button
+						onclick={dictate}
+						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
 						type="button"
 						class="secondary"
 						aria-busy={scanBusy}
 						onclick={openPantryPhotoScan}
 						disabled={scanBusy || voiceBusy}
-						><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
+						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 					><button type="submit" class="primary" disabled={voiceBusy}
-						>Add ingredients <ArrowRight size={17} /></button
+						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
 			</form>
@@ -6704,9 +6724,7 @@
 						class="primary full"
 						aria-busy={generateBusy}
 						disabled={generateBusy}
-						><Sparkles size={18} />{generateBusy
-							? 'Generating recipes…'
-							: 'Generate recipes'}</button
+						><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}</button
 					>
 				</div>
 			</form>
@@ -6743,8 +6761,9 @@
 						', '
 					) || 'Open to every cuisine'}
 				</p>
-				<button class="secondary" onclick={openOnboarding}
-					>Edit my taste preferences <SlidersHorizontal size={16} /></button
+				<button class="secondary" type="button" onclick={openOnboarding}
+					>{ACTION_LABELS.editRecipePreferences}
+					<SlidersHorizontal size={16} aria-hidden="true" /></button
 				>
 			</div>
 			{#if user}{#if managedAuth}<div class="settings-section">
@@ -7433,8 +7452,9 @@
 				included in the prompt for your next AI recipe.
 			</p>
 			<div class="taste-summary">{String(preferenceSummary(kitchen.recipes))}</div>
-			<button class="primary full" onclick={openOnboarding}
-				>Edit preferences <ArrowRight size={17} /></button
+			<button class="primary full" type="button" onclick={openOnboarding}
+				>{ACTION_LABELS.editRecipePreferences}
+				<ArrowRight size={17} aria-hidden="true" /></button
 			>
 		{:else if modal === 'search'}<span class="dialog-spark">✳</span>
 			<h2>Find recipes online</h2>
