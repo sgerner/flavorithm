@@ -4512,11 +4512,15 @@
 				return;
 			const updated = applyNutritionRefresh(kitchen.recipes, recipeId, requested, result.nutrition);
 			if (!updated) return;
-			kitchen.recipes = updated.recipes;
+			if (updated.recipes !== kitchen.recipes) {
+				kitchen.recipes = updated.recipes;
+			}
 			notify(
-				updated.nutritionStale
-					? 'Ingredients or servings changed while refreshing. Refresh nutrition again.'
-					: 'Nutrition estimate refreshed, per serving.'
+				updated.reason === 'nutrition-changed'
+					? 'Nutrition changed while refreshing. Kept newer nutrition values.'
+					: updated.nutritionStale
+						? 'Ingredients or servings changed while refreshing. Refresh nutrition again.'
+						: 'Nutrition estimate refreshed, per serving.'
 			);
 		} catch (e) {
 			if (current.signal.aborted) return;

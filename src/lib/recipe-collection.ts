@@ -501,34 +501,77 @@ export function rateRecipeById(
 	};
 }
 
+export type AppliedNutritionRefresh = {
+	recipes: Recipe[];
+	applied: boolean;
+	nutritionStale: boolean;
+	reason?: 'quantities-changed' | 'nutrition-changed';
+};
+
 /**
  * Apply a completed per-serving nutrition refresh by recipe ID.
  *
- * Intentionally discards the newly returned `nutrition` and sets `nutritionStale: true` if
- * `servings` or `ingredients` changed on the live recipe while the AI request was in flight,
- * because the response was estimated for the stale `requested` snapshot rather than the
- * current recipe quantities.
+ * Compares `servings`, `ingredients`, `nutrition`, and `nutritionStale` on the live recipe
+ * against the `requested` snapshot captured when the AI request started:
+ * - If `nutrition` values changed (or only the `nutritionStale` flag changed), keeps the
+ *   household's newer `nutrition` and `nutritionStale` untouched (`applied: false`,
+ *   `reason: 'nutrition-changed'`).
+ * - Otherwise, if `servings` or `ingredients` changed while the request was in flight, discards
+ *   the stale AI estimate, keeps `latest.nutrition` untouched, and sets `nutritionStale: true`
+ *   (`applied: false`, `reason: 'quantities-changed'`).
+ * - Otherwise, writes the refreshed `nutrition` and sets `nutritionStale: false` (`applied: true`).
  */
 export function applyNutritionRefresh(
 	recipes: Recipe[],
 	recipeId: string,
-	requested: Pick<Recipe, 'servings' | 'ingredients'>,
+	requested: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'>,
 	nutrition: Recipe['nutrition']
-): { recipes: Recipe[]; nutritionStale: boolean } | null {
+): AppliedNutritionRefresh | null {
 	const latest = recipes.find((item) => item.id === recipeId);
 	if (!latest) return null;
-	const nutritionStale =
+	const quantitiesChanged =
 		latest.servings !== requested.servings || !equal(latest.ingredients, requested.ingredients);
+	const nutritionValuesChanged = !equal(latest.nutrition, requested.nutrition);
+	const staleFlagChanged = Boolean(latest.nutritionStale) !== Boolean(requested.nutritionStale);
+	if (nutritionValuesChanged || (!quantitiesChanged && staleFlagChanged)) {
+		return {
+			recipes,
+			applied: false,
+			nutritionStale: Boolean(latest.nutritionStale),
+			reason: 'nutrition-changed'
+		};
+	}
+	if (quantitiesChanged) {
+		const nextRecipes =
+			latest.nutritionStale === true
+				? recipes
+				: recipes.map((item) =>
+						item.id === recipeId
+							? {
+									...item,
+									nutrition: { ...item.nutrition },
+									nutritionStale: true
+								}
+							: item
+					);
+		return {
+			recipes: nextRecipes,
+			applied: false,
+			nutritionStale: true,
+			reason: 'quantities-changed'
+		};
+	}
 	return {
 		recipes: recipes.map((item) =>
 			item.id === recipeId
 				? {
 						...item,
-						nutrition: nutritionStale ? { ...item.nutrition } : { ...nutrition },
-						nutritionStale
+						nutrition: { ...nutrition },
+						nutritionStale: false
 					}
 				: item
 		),
-		nutritionStale
+		applied: true,
+		nutritionStale: false
 	};
 }

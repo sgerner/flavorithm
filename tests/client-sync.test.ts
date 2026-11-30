@@ -2336,10 +2336,7 @@ test('ID-keyed recipe actions and three-way editor merge persist cleanly after s
 	const refreshed = applyNutritionRefresh(
 		sync.state.recipes,
 		'risotto',
-		{
-			servings: sync.state.recipes[0].servings,
-			ingredients: sync.state.recipes[0].ingredients
-		},
+		cloneRecipe(sync.state.recipes[0]),
 		{ ...sync.state.recipes[0].nutrition, calories: 640 }
 	);
 	assert.ok(refreshed);

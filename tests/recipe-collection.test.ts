@@ -318,13 +318,15 @@ test('ID-keyed recipe helpers update cloned arrays, skip missing recipes, and de
 		sugar: 5,
 		protein: 14
 	};
+	const requestedSnapshot = cloneRecipe(clonedAfterSync[0]);
 	const refreshedClean = applyNutritionRefresh(
 		clonedAfterSync,
 		'soup',
-		{ servings: clonedAfterSync[0].servings, ingredients: clonedAfterSync[0].ingredients },
+		requestedSnapshot,
 		freshNutrition
 	);
 	assert.ok(refreshedClean);
+	assert.equal(refreshedClean.applied, true);
 	assert.equal(refreshedClean.nutritionStale, false);
 	assert.deepEqual(refreshedClean.recipes[0].nutrition, freshNutrition);
 	assert.equal(refreshedClean.recipes[0].nutritionStale, false);
@@ -340,10 +342,12 @@ test('ID-keyed recipe helpers update cloned arrays, skip missing recipes, and de
 	const refreshedServingsStale = applyNutritionRefresh(
 		servingsChangedInFlight,
 		'soup',
-		{ servings: clonedAfterSync[0].servings, ingredients: clonedAfterSync[0].ingredients },
+		requestedSnapshot,
 		freshNutrition
 	);
 	assert.ok(refreshedServingsStale);
+	assert.equal(refreshedServingsStale.applied, false);
+	assert.equal(refreshedServingsStale.reason, 'quantities-changed');
 	assert.equal(refreshedServingsStale.nutritionStale, true);
 	assert.equal(refreshedServingsStale.recipes[0].nutritionStale, true);
 	assert.deepEqual(refreshedServingsStale.recipes[0].nutrition, clonedAfterSync[0].nutrition);
@@ -362,20 +366,103 @@ test('ID-keyed recipe helpers update cloned arrays, skip missing recipes, and de
 	const refreshedIngredientsStale = applyNutritionRefresh(
 		ingredientsChangedInFlight,
 		'soup',
-		{ servings: clonedAfterSync[0].servings, ingredients: clonedAfterSync[0].ingredients },
+		requestedSnapshot,
 		freshNutrition
 	);
 	assert.ok(refreshedIngredientsStale);
+	assert.equal(refreshedIngredientsStale.applied, false);
+	assert.equal(refreshedIngredientsStale.reason, 'quantities-changed');
 	assert.equal(refreshedIngredientsStale.nutritionStale, true);
 	assert.equal(refreshedIngredientsStale.recipes[0].nutritionStale, true);
 	assert.deepEqual(refreshedIngredientsStale.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+
+	// Mid-flight manual nutrition edit keeps newer household nutrition and non-stale flag untouched:
+	const manualNutrition = {
+		calories: 510,
+		fat: 20,
+		saturatedFat: 6,
+		sodium: 620,
+		carbs: 44,
+		fiber: 7,
+		sugar: 8,
+		protein: 29
+	};
+	const manualNutritionEditedInFlight = [
+		{
+			...clonedAfterSync[0],
+			nutrition: manualNutrition,
+			nutritionStale: false
+		}
+	];
+	const refreshedAfterManualNutrition = applyNutritionRefresh(
+		manualNutritionEditedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: true },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterManualNutrition);
+	assert.equal(refreshedAfterManualNutrition.applied, false);
+	assert.equal(refreshedAfterManualNutrition.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterManualNutrition.nutritionStale, false);
+	assert.equal(refreshedAfterManualNutrition.recipes, manualNutritionEditedInFlight);
+	assert.deepEqual(refreshedAfterManualNutrition.recipes[0].nutrition, manualNutrition);
+	assert.equal(refreshedAfterManualNutrition.recipes[0].nutritionStale, false);
+
+	// Mid-flight cleared manual nutrition keeps zeroed values and preserves nutritionStale: true:
+	const zeroedNutrition = createBlankRecipe('zero').nutrition;
+	const zeroedInFlight = [
+		{
+			...clonedAfterSync[0],
+			provenance: 'manual' as const,
+			nutrition: zeroedNutrition,
+			nutritionStale: true
+		}
+	];
+	const refreshedAfterZeroedNutrition = applyNutritionRefresh(
+		zeroedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: false },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterZeroedNutrition);
+	assert.equal(refreshedAfterZeroedNutrition.applied, false);
+	assert.equal(refreshedAfterZeroedNutrition.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterZeroedNutrition.nutritionStale, true);
+	assert.equal(refreshedAfterZeroedNutrition.recipes, zeroedInFlight);
+	assert.deepEqual(refreshedAfterZeroedNutrition.recipes[0].nutrition, zeroedNutrition);
+	assert.equal(refreshedAfterZeroedNutrition.recipes[0].nutritionStale, true);
+
+	// Mid-flight nutritionStale flag change alone keeps household state untouched:
+	const staleFlagConfirmedInFlight = [{ ...clonedAfterSync[0], nutritionStale: false }];
+	const refreshedAfterStaleCleared = applyNutritionRefresh(
+		staleFlagConfirmedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: true },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterStaleCleared);
+	assert.equal(refreshedAfterStaleCleared.applied, false);
+	assert.equal(refreshedAfterStaleCleared.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterStaleCleared.nutritionStale, false);
+	assert.deepEqual(refreshedAfterStaleCleared.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+	assert.equal(refreshedAfterStaleCleared.recipes[0].nutritionStale, false);
+
+	const staleFlagMarkedInFlight = [{ ...clonedAfterSync[0], nutritionStale: true }];
+	const refreshedAfterStaleMarked = applyNutritionRefresh(
+		staleFlagMarkedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: false },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterStaleMarked);
+	assert.equal(refreshedAfterStaleMarked.applied, false);
+	assert.equal(refreshedAfterStaleMarked.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterStaleMarked.nutritionStale, true);
+	assert.deepEqual(refreshedAfterStaleMarked.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+	assert.equal(refreshedAfterStaleMarked.recipes[0].nutritionStale, true);
+
 	assert.equal(
-		applyNutritionRefresh(
-			clonedAfterSync,
-			'missing',
-			{ servings: clonedAfterSync[0].servings, ingredients: clonedAfterSync[0].ingredients },
-			freshNutrition
-		),
+		applyNutritionRefresh(clonedAfterSync, 'missing', requestedSnapshot, freshNutrition),
 		null
 	);
 });
