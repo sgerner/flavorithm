@@ -509,7 +509,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		for (let i = 0; i < 80; i += 1) {
 			try {
 				const ready = await evaluate(
-					`Boolean(document.querySelector('[aria-label="Open household and account"]') && document.documentElement.dataset.theme)`
+					`Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme)`
 				);
 				if (ready) break;
 			} catch (err) {
@@ -646,7 +646,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		await pause(150);
 		await evaluate(`(() => {
 			const genBtn = Array.from(document.querySelectorAll('button'))
-				.find((b) => b.textContent?.trim() === 'Generate');
+				.find((b) => b.textContent?.trim() === 'Generate recipes');
 			genBtn.click();
 		})()`);
 		await pause(200);
@@ -703,7 +703,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		for (let i = 0; i < 80; i += 1) {
 			try {
 				const ready = await evaluate(
-					`!window.__beforeReload && Boolean(document.querySelector('[aria-label="Open household and account"]') && document.documentElement.dataset.theme)`
+					`!window.__beforeReload && Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme)`
 				);
 				if (ready) break;
 			} catch {}
@@ -714,7 +714,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		await pause(300);
 		await evaluate(`(() => {
 			const genBtn = Array.from(document.querySelectorAll('button'))
-				.find((b) => b.textContent?.trim() === 'Generate');
+				.find((b) => b.textContent?.trim() === 'Generate recipes');
 			genBtn.click();
 		})()`);
 		await pause(200);
