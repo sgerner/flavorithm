@@ -154,7 +154,6 @@
 	dialogClass="recipe-dialog"
 	closeClass="icon-button close-detail"
 	closeIconSize={22}
-	closeLabel="Close recipe"
 	label={recipe.title}
 	{returnFocus}
 	{fallbackFocus}
