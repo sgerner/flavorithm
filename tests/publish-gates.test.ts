@@ -231,6 +231,7 @@ async function withMockApis<T>(
 	});
 
 	await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+	server.unref();
 	const { port } = server.address() as AddressInfo;
 	const baseUrl = `http://127.0.0.1:${port}`;
 	try {
