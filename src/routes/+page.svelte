@@ -180,6 +180,7 @@
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import {
 		appendDictatedText,
+		isVoiceDialog,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
 		planVoiceRetry,
@@ -187,6 +188,8 @@
 		resolveClosedDialog,
 		VoiceCapture,
 		type ResumeDialog,
+		type VoiceRetryPlan,
+		type VoiceStartPlan,
 		type VoiceState,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
@@ -2619,7 +2622,7 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
-		if (!focusTarget && modal !== 'pantry' && modal !== 'import' && modal !== 'settings') {
+		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
@@ -3293,11 +3296,11 @@
 	function openButlerControl(target: string) {
 		switch (target) {
 			case 'settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
 				break;
 			case 'voice-settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings('voice');
 				break;
 			case 'ai-settings':
@@ -3616,8 +3619,8 @@
 	}
 	function openVoiceSettings() {
 		pendingAIContinuation = null;
-		if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
-		else if (voiceTarget === 'pantry' || voiceTarget === 'import') resumeDialog = voiceTarget;
+		if (isVoiceDialog(modal)) resumeDialog = modal;
+		else if (isVoiceDialog(voiceTarget)) resumeDialog = voiceTarget;
 		else resumeDialog = '';
 		void openSettings('voice');
 	}
@@ -3625,30 +3628,33 @@
 		voiceCapture?.discard();
 		clearVoiceSession();
 	}
-	async function retryVoiceTranscription() {
-		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
-		const plan = planVoiceRetry({
+	function voicePlanInput() {
+		return {
 			modal,
-			voiceTarget,
 			provider: voiceProvider,
 			localAvailable: localVoiceAvailable,
 			signedIn: Boolean(user),
 			apiKey: voiceApiKey
+		};
+	}
+	function redirectVoicePlan(
+		plan: VoiceStartPlan | VoiceRetryPlan
+	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
+		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+		pendingAIContinuation = null;
+		resumeDialog = plan.resumeDialog;
+		if (plan.action === 'auth') openAuthentication();
+		else void openSettings('voice');
+		notify(plan.message);
+		return true;
+	}
+	async function retryVoiceTranscription() {
+		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		const plan = planVoiceRetry({
+			...voicePlanInput(),
+			voiceTarget
 		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan)) return;
 		if (plan.action === 'error') {
 			voiceError = plan.message;
 			notify(plan.message);
@@ -3680,27 +3686,10 @@
 	async function startDictation(target: VoiceTarget) {
 		if (voiceBusy) return;
 		const plan = planVoiceStart({
-			target,
-			modal,
-			provider: voiceProvider,
-			localAvailable: localVoiceAvailable,
-			signedIn: Boolean(user),
-			apiKey: voiceApiKey
+			...voicePlanInput(),
+			target
 		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan)) return;
 		const activeEl =
 			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
 				? document.activeElement
@@ -4623,7 +4612,7 @@
 			currentInviteId = '';
 		}
 		if (modal === 'settings') resetAccountForms(user);
-		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
+		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();
