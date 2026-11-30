@@ -259,8 +259,8 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 	assert.ok(tabletMainContent, 'Expected @media (max-width: 1200px) .main-content rule');
 	assert.equal(
 		mobileMainContentRules.length,
-		2,
-		'Expected both @media (max-width: 650px) .main-content spacing rules to preserve padding-bottom'
+		1,
+		'Expected @media (max-width: 650px) .main-content spacing rule to preserve padding-bottom'
 	);
 
 	assert.equal(baseMainContent.declarations.get('padding-bottom'), expectedToastClearance);
