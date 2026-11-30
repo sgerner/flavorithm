@@ -24,6 +24,7 @@ import { pathToFileURL } from 'node:url';
 /**
  * @typedef {{
  *   repository?: { full_name?: string | null } | null;
+ *   inputs?: { commit_sha?: unknown } | null;
  *   workflow_run?: (Record<string, unknown> & {
  *     event?: unknown;
  *     head_branch?: unknown;
@@ -36,6 +37,16 @@ import { pathToFileURL } from 'node:url';
  *     } | null;
  *   }) | null;
  * }} WorkflowRunEventPayload
+ */
+
+/**
+ * @typedef {{
+ *   maxRetries: number;
+ *   baseDelayMs: number;
+ *   maxRetryDelayMs: number;
+ *   requestTimeoutMs: number;
+ *   remainingSleepMs: number;
+ * }} RetryBudget
  */
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
@@ -55,6 +66,153 @@ const REPOSITORY_PATTERN = /^(?!\.{1,2}\/)(?!.*\/\.{1,2}$)[A-Za-z0-9_.-]+\/[A-Za
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const MAX_PAGES = 50;
 const PER_PAGE = 100;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+const DEFAULT_MAX_TOTAL_RETRY_DELAY_MS = 180_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+/**
+ * @param {string | undefined} rawValue
+ * @param {number} fallback
+ * @param {{ min?: number; max?: number }} [bounds]
+ * @returns {number}
+ */
+function parseEnvInt(rawValue, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+	if (typeof rawValue !== 'string' || !rawValue.trim()) return fallback;
+	const parsed = Number.parseInt(rawValue.trim(), 10);
+	if (!Number.isFinite(parsed) || parsed < min || parsed > max) return fallback;
+	return parsed;
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {RetryBudget}
+ */
+function createRetryBudget(env) {
+	return {
+		maxRetries: parseEnvInt(env.PUBLISH_GATE_MAX_RETRIES, DEFAULT_MAX_RETRIES, {
+			min: 0,
+			max: 10
+		}),
+		baseDelayMs: parseEnvInt(env.PUBLISH_GATE_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_BASE_DELAY_MS, {
+			min: 0,
+			max: 60_000
+		}),
+		maxRetryDelayMs: parseEnvInt(env.PUBLISH_GATE_MAX_RETRY_DELAY_MS, DEFAULT_MAX_RETRY_DELAY_MS, {
+			min: 0,
+			max: 120_000
+		}),
+		requestTimeoutMs: parseEnvInt(env.PUBLISH_GATE_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, {
+			min: 20,
+			max: 60_000
+		}),
+		remainingSleepMs: parseEnvInt(
+			env.PUBLISH_GATE_MAX_TOTAL_RETRY_DELAY_MS,
+			DEFAULT_MAX_TOTAL_RETRY_DELAY_MS,
+			{
+				min: 0,
+				max: 240_000
+			}
+		)
+	};
+}
+
+/**
+ * @param {string | null | undefined} headerValue
+ * @param {number} [now]
+ * @returns {number | null}
+ */
+export function parseRetryAfterMs(headerValue, now = Date.now()) {
+	if (typeof headerValue !== 'string') return null;
+	const trimmed = headerValue.trim();
+	if (!trimmed) return null;
+	if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+		const seconds = Number(trimmed);
+		if (Number.isFinite(seconds) && seconds >= 0) {
+			return Math.ceil(seconds * 1000);
+		}
+		return null;
+	}
+	const parsedDate = Date.parse(trimmed);
+	if (!Number.isNaN(parsedDate)) {
+		return Math.max(0, parsedDate - now);
+	}
+	return null;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isRedirectError(error) {
+	if (!(error instanceof Error)) return false;
+	const cause = /** @type {{ message?: unknown } | undefined} */ (error.cause);
+	const combined = `${error.message} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+	return /redirect/i.test(combined);
+}
+
+/**
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function sleep(ms) {
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+/**
+ * @param {URL | string} url
+ * @param {RequestInit} init
+ * @param {{
+ *   fetchImpl: typeof fetch;
+ *   retryBudget: RetryBudget;
+ * }} context
+ * @returns {Promise<Response>}
+ */
+async function fetchWithRetry(url, init, { fetchImpl, retryBudget }) {
+	for (let attempt = 0; attempt <= retryBudget.maxRetries; attempt += 1) {
+		try {
+			const response = await fetchImpl(url, {
+				...init,
+				signal: AbortSignal.timeout(retryBudget.requestTimeoutMs)
+			});
+			const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+			const isRetryableStatus =
+				response.status === 429 ||
+				(response.status >= 500 && response.status < 600) ||
+				(response.status === 403 && retryAfterMs !== null);
+			if (!isRetryableStatus || attempt === retryBudget.maxRetries) {
+				return response;
+			}
+			const rawDelayMs =
+				retryAfterMs !== null ? retryAfterMs : retryBudget.baseDelayMs * 2 ** attempt;
+			const cappedDelayMs = Math.min(rawDelayMs, retryBudget.maxRetryDelayMs);
+			if (cappedDelayMs > 0 && retryBudget.remainingSleepMs <= 0) {
+				return response;
+			}
+			const delayMs = Math.min(cappedDelayMs, retryBudget.remainingSleepMs);
+			retryBudget.remainingSleepMs -= delayMs;
+			await response.body?.cancel().catch(() => {});
+			await sleep(delayMs);
+		} catch (error) {
+			if (isRedirectError(error) || attempt === retryBudget.maxRetries) {
+				throw error;
+			}
+			const cappedDelayMs = Math.min(
+				retryBudget.baseDelayMs * 2 ** attempt,
+				retryBudget.maxRetryDelayMs
+			);
+			if (cappedDelayMs > 0 && retryBudget.remainingSleepMs <= 0) {
+				throw error;
+			}
+			const delayMs = Math.min(cappedDelayMs, retryBudget.remainingSleepMs);
+			retryBudget.remainingSleepMs -= delayMs;
+			await sleep(delayMs);
+		}
+	}
+	throw new Error('Exhausted publish gate HTTP retry loop unexpectedly.');
+}
 
 /**
  * @param {unknown} rawPath
@@ -113,10 +271,74 @@ function isNewerRun(candidate, current) {
  *   headSha: string;
  *   token: string;
  *   fetchImpl: typeof fetch;
+ *   retryBudget: RetryBudget;
+ * }} options
+ * @returns {Promise<{ onMain: boolean; reason?: string }>}
+ */
+async function checkMainAncestry({
+	githubApiBase,
+	repository,
+	headSha,
+	token,
+	fetchImpl,
+	retryBudget
+}) {
+	const baseHref = githubApiBase.href.replace(/\/+$/, '');
+	const [owner, repo] = repository.split('/');
+	const compareUrl = new URL(`${baseHref}/repos/${owner}/${repo}/compare/main...${headSha}`);
+	const response = await fetchWithRetry(
+		compareUrl,
+		{
+			headers: {
+				Accept: 'application/vnd.github+json',
+				Authorization: `Bearer ${token}`,
+				'X-GitHub-Api-Version': '2022-11-28',
+				'User-Agent': 'flavorithm-publish-gate'
+			},
+			redirect: 'error'
+		},
+		{ fetchImpl, retryBudget }
+	);
+	if (response.status === 404) {
+		await response.body?.cancel().catch(() => {});
+		return {
+			onMain: false,
+			reason: `commit ${headSha} was not found when comparing against main`
+		};
+	}
+	if (!response.ok) {
+		throw new Error(`GitHub commit comparison failed (${response.status}).`);
+	}
+	const data = /** @type {{ status?: unknown } | null} */ (await response.json());
+	if (data?.status !== 'identical' && data?.status !== 'behind') {
+		const statusLabel = typeof data?.status === 'string' ? data.status : 'unknown';
+		return {
+			onMain: false,
+			reason: `commit ${headSha} is not on main (compare status: ${statusLabel})`
+		};
+	}
+	return { onMain: true };
+}
+
+/**
+ * @param {{
+ *   githubApiBase: URL;
+ *   repository: string;
+ *   headSha: string;
+ *   token: string;
+ *   fetchImpl: typeof fetch;
+ *   retryBudget: RetryBudget;
  * }} options
  * @returns {Promise<unknown[]>}
  */
-async function fetchWorkflowRuns({ githubApiBase, repository, headSha, token, fetchImpl }) {
+async function fetchWorkflowRuns({
+	githubApiBase,
+	repository,
+	headSha,
+	token,
+	fetchImpl,
+	retryBudget
+}) {
 	const baseHref = githubApiBase.href.replace(/\/+$/, '');
 	const [owner, repo] = repository.split('/');
 	const makePageUrl = (/** @type {number} */ page) => {
@@ -139,16 +361,19 @@ async function fetchWorkflowRuns({ githubApiBase, repository, headSha, token, fe
 		if (page > MAX_PAGES) {
 			throw new Error('Exceeded pagination limit while listing GitHub workflow runs.');
 		}
-		const response = await fetchImpl(nextUrl, {
-			headers: {
-				Accept: 'application/vnd.github+json',
-				Authorization: `Bearer ${token}`,
-				'X-GitHub-Api-Version': '2022-11-28',
-				'User-Agent': 'flavorithm-publish-gate'
+		const response = await fetchWithRetry(
+			nextUrl,
+			{
+				headers: {
+					Accept: 'application/vnd.github+json',
+					Authorization: `Bearer ${token}`,
+					'X-GitHub-Api-Version': '2022-11-28',
+					'User-Agent': 'flavorithm-publish-gate'
+				},
+				redirect: 'error'
 			},
-			redirect: 'error',
-			signal: AbortSignal.timeout(15_000)
-		});
+			{ fetchImpl, retryBudget }
+		);
 		if (!response.ok) {
 			throw new Error(`GitHub workflow runs request failed (${response.status}).`);
 		}
@@ -187,10 +412,19 @@ async function fetchWorkflowRuns({ githubApiBase, repository, headSha, token, fe
  *   token: string;
  *   tag: string;
  *   fetchImpl: typeof fetch;
+ *   retryBudget: RetryBudget;
  * }} options
  * @returns {Promise<boolean>}
  */
-async function checkGhcrTagExists({ ghcrBase, repository, actor, token, tag, fetchImpl }) {
+async function checkGhcrTagExists({
+	ghcrBase,
+	repository,
+	actor,
+	token,
+	tag,
+	fetchImpl,
+	retryBudget
+}) {
 	const baseHref = ghcrBase.href.replace(/\/+$/, '');
 	const imageRepository = repository.toLowerCase();
 	const tokenUrl = new URL(`${baseHref}/token`);
@@ -198,15 +432,25 @@ async function checkGhcrTagExists({ ghcrBase, repository, actor, token, tag, fet
 	tokenUrl.searchParams.set('scope', `repository:${imageRepository}:pull`);
 
 	const basicCredentials = Buffer.from(`${actor}:${token}`, 'utf8').toString('base64');
-	const tokenResponse = await fetchImpl(tokenUrl, {
-		headers: {
-			Accept: 'application/json',
-			Authorization: `Basic ${basicCredentials}`,
-			'User-Agent': 'flavorithm-publish-gate'
-		},
-		redirect: 'error',
-		signal: AbortSignal.timeout(15_000)
-	});
+	/** @type {Response} */
+	let tokenResponse;
+	try {
+		tokenResponse = await fetchWithRetry(
+			tokenUrl,
+			{
+				headers: {
+					Accept: 'application/json',
+					Authorization: `Basic ${basicCredentials}`,
+					'User-Agent': 'flavorithm-publish-gate'
+				},
+				redirect: 'error'
+			},
+			{ fetchImpl, retryBudget }
+		);
+	} catch (error) {
+		const rawMessage = error instanceof Error ? error.message : String(error);
+		throw new Error(redactSecret(rawMessage, basicCredentials), { cause: undefined });
+	}
 	if (!tokenResponse.ok) {
 		throw new Error(`GHCR token login failed (${tokenResponse.status}).`);
 	}
@@ -219,17 +463,33 @@ async function checkGhcrTagExists({ ghcrBase, repository, actor, token, tag, fet
 	}
 
 	const manifestUrl = new URL(`${baseHref}/v2/${imageRepository}/manifests/${tag}`);
-	const manifestResponse = await fetchImpl(manifestUrl, {
-		headers: {
-			Accept: MANIFEST_ACCEPT_HEADER,
-			Authorization: `Bearer ${registryToken}`,
-			'User-Agent': 'flavorithm-publish-gate'
-		},
-		redirect: 'error',
-		signal: AbortSignal.timeout(15_000)
-	});
-	if (manifestResponse.status === 200) return true;
-	if (manifestResponse.status === 404) return false;
+	/** @type {Response} */
+	let manifestResponse;
+	try {
+		manifestResponse = await fetchWithRetry(
+			manifestUrl,
+			{
+				headers: {
+					Accept: MANIFEST_ACCEPT_HEADER,
+					Authorization: `Bearer ${registryToken}`,
+					'User-Agent': 'flavorithm-publish-gate'
+				},
+				redirect: 'error'
+			},
+			{ fetchImpl, retryBudget }
+		);
+	} catch (error) {
+		const rawMessage = error instanceof Error ? error.message : String(error);
+		throw new Error(redactSecret(rawMessage, registryToken), { cause: undefined });
+	}
+	if (manifestResponse.status === 200) {
+		await manifestResponse.body?.cancel().catch(() => {});
+		return true;
+	}
+	if (manifestResponse.status === 404) {
+		await manifestResponse.body?.cancel().catch(() => {});
+		return false;
+	}
 	throw new Error(`GHCR manifest inspection failed (${manifestResponse.status}).`);
 }
 
@@ -239,7 +499,7 @@ async function checkGhcrTagExists({ ghcrBase, repository, actor, token, tag, fet
  *   event?: WorkflowRunEventPayload;
  *   fetchImpl?: typeof fetch;
  * }} [options]
- * @returns {Promise<{ ready: boolean; reason: string }>}
+ * @returns {Promise<{ ready: boolean; reason: string; commitSha?: string }>}
  */
 export async function verifyPublishGates({ env = process.env, event, fetchImpl = fetch } = {}) {
 	const token = env.GITHUB_TOKEN?.trim() ?? '';
@@ -259,8 +519,9 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 		);
 	}
 
-	if (env.GITHUB_EVENT_NAME && env.GITHUB_EVENT_NAME !== 'workflow_run') {
-		return { ready: false, reason: `ignoring ${env.GITHUB_EVENT_NAME} trigger` };
+	const eventName = env.GITHUB_EVENT_NAME?.trim() || 'workflow_run';
+	if (eventName !== 'workflow_run' && eventName !== 'workflow_dispatch') {
+		return { ready: false, reason: `ignoring ${eventName} trigger` };
 	}
 
 	const repository =
@@ -269,45 +530,82 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 		throw new Error('GITHUB_REPOSITORY must be set in owner/repo format.');
 	}
 
-	const workflowRun = parsedEvent?.workflow_run;
-	if (!workflowRun || typeof workflowRun !== 'object') {
-		throw new Error('Event payload does not contain a workflow_run object.');
-	}
-
-	if (workflowRun.event !== 'push') {
-		return { ready: false, reason: `ignoring ${workflowRun.event || 'non-push'} workflow_run` };
-	}
-	if (workflowRun.head_branch !== 'main') {
-		return { ready: false, reason: `ignoring branch ${workflowRun.head_branch || 'unknown'}` };
-	}
-	if (
-		workflowRun.head_repository?.fork === true ||
-		typeof workflowRun.head_repository?.full_name !== 'string' ||
-		workflowRun.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
-	) {
-		return { ready: false, reason: 'ignoring fork or external repository workflow_run' };
-	}
-
-	if (typeof workflowRun.head_sha !== 'string' || !COMMIT_SHA_PATTERN.test(workflowRun.head_sha)) {
-		throw new Error('workflow_run.head_sha must be a 40-character hexadecimal commit SHA.');
-	}
-	const headSha = workflowRun.head_sha.toLowerCase();
-
-	if (workflowRun.status !== 'completed' || workflowRun.conclusion !== 'success') {
-		return {
-			ready: false,
-			reason: `triggering workflow run did not succeed (${workflowRun.status ?? 'unknown'}/${workflowRun.conclusion ?? 'none'})`
-		};
-	}
-
 	const githubApiBase = new URL(env.GITHUB_API_URL?.trim() || 'https://api.github.com');
 	const ghcrBase = new URL(env.GHCR_URL?.trim() || 'https://ghcr.io');
+	const retryBudget = createRetryBudget(env);
+
+	/** @type {string} */
+	let headSha;
+	if (eventName === 'workflow_dispatch') {
+		const githubRef = env.GITHUB_REF?.trim() ?? '';
+		if (githubRef !== 'refs/heads/main') {
+			return {
+				ready: false,
+				reason: `ignoring workflow_dispatch on ${githubRef || 'unknown ref'}`
+			};
+		}
+		const rawCommitSha = parsedEvent?.inputs?.commit_sha;
+		if (typeof rawCommitSha !== 'string' || !COMMIT_SHA_PATTERN.test(rawCommitSha)) {
+			throw new Error(
+				'workflow_dispatch inputs.commit_sha must be a 40-character hexadecimal commit SHA.'
+			);
+		}
+		headSha = rawCommitSha.toLowerCase();
+
+		const ancestry = await checkMainAncestry({
+			githubApiBase,
+			repository,
+			headSha,
+			token,
+			fetchImpl,
+			retryBudget
+		});
+		if (!ancestry.onMain) {
+			return { ready: false, reason: ancestry.reason ?? `commit ${headSha} is not on main` };
+		}
+	} else {
+		const workflowRun = parsedEvent?.workflow_run;
+		if (!workflowRun || typeof workflowRun !== 'object') {
+			throw new Error('Event payload does not contain a workflow_run object.');
+		}
+
+		if (workflowRun.event !== 'push') {
+			return { ready: false, reason: `ignoring ${workflowRun.event || 'non-push'} workflow_run` };
+		}
+		if (workflowRun.head_branch !== 'main') {
+			return { ready: false, reason: `ignoring branch ${workflowRun.head_branch || 'unknown'}` };
+		}
+		if (
+			workflowRun.head_repository?.fork === true ||
+			typeof workflowRun.head_repository?.full_name !== 'string' ||
+			workflowRun.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
+		) {
+			return { ready: false, reason: 'ignoring fork or external repository workflow_run' };
+		}
+
+		if (
+			typeof workflowRun.head_sha !== 'string' ||
+			!COMMIT_SHA_PATTERN.test(workflowRun.head_sha)
+		) {
+			throw new Error('workflow_run.head_sha must be a 40-character hexadecimal commit SHA.');
+		}
+		headSha = workflowRun.head_sha.toLowerCase();
+
+		if (workflowRun.status !== 'completed' || workflowRun.conclusion !== 'success') {
+			return {
+				ready: false,
+				reason: `triggering workflow run did not succeed (${workflowRun.status ?? 'unknown'}/${workflowRun.conclusion ?? 'none'})`
+			};
+		}
+	}
+
 	const runs = await fetchWorkflowRuns({
 		githubApiBase,
 		repository,
 		headSha,
 		token,
-		fetchImpl
+		fetchImpl,
+		retryBudget
 	});
 
 	/** @type {Map<string, WorkflowRunRecord>} */
@@ -320,12 +618,14 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 			/** @type {Record<string, unknown> & { head_repository?: { fork?: unknown; full_name?: unknown } | null }} */ (
 				rawRun
 			);
-		if (typeof run.head_sha === 'string' && run.head_sha.toLowerCase() !== headSha) continue;
-		if (typeof run.event === 'string' && run.event !== 'push') continue;
-		if (typeof run.head_branch === 'string' && run.head_branch !== 'main') continue;
-		if (run.head_repository?.fork === true) continue;
+		if (typeof run.head_sha !== 'string' || run.head_sha.toLowerCase() !== headSha) continue;
+		if (run.event !== 'push') continue;
+		if (run.head_branch !== 'main') continue;
 		if (
-			typeof run.head_repository?.full_name === 'string' &&
+			!run.head_repository ||
+			typeof run.head_repository !== 'object' ||
+			run.head_repository.fork === true ||
+			typeof run.head_repository.full_name !== 'string' ||
 			run.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
 		) {
 			continue;
@@ -368,7 +668,8 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 		actor,
 		token,
 		tag,
-		fetchImpl
+		fetchImpl,
+		retryBudget
 	});
 	if (alreadyPublished) {
 		return { ready: false, reason: `tag ${tag} already exists in ghcr.io` };
@@ -376,6 +677,7 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 
 	return {
 		ready: true,
+		commitSha: headSha,
 		reason: `CI and Security push runs succeeded and ${tag} is not in ghcr.io`
 	};
 }
@@ -394,7 +696,11 @@ async function main() {
 	const result = await verifyPublishGates();
 	const outputPath = process.env.GITHUB_OUTPUT?.trim();
 	if (outputPath) {
-		appendFileSync(outputPath, `ready=${result.ready}\n`, 'utf8');
+		const lines = [`ready=${result.ready}`];
+		if (result.commitSha) {
+			lines.push(`commit_sha=${result.commitSha}`);
+		}
+		appendFileSync(outputPath, `${lines.join('\n')}\n`, 'utf8');
 	}
 	console.log(`ready=${result.ready} (${result.reason})`);
 }
