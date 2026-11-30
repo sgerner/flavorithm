@@ -8,6 +8,7 @@ import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -297,6 +298,8 @@ function compileServerModule(
 		'./ToggleButton.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
@@ -622,9 +625,15 @@ const formFieldMod = compileServerModule(
 	readFileSync('src/lib/components/FormField.svelte', 'utf8')
 ).exports;
 
+const dialogCloseButtonSsrMod = compileServerModule(
+	'src/lib/components/DialogCloseButton.svelte',
+	readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8')
+).exports;
+
 const modalDialogSsrMod = compileServerModule(
 	'src/lib/components/ModalDialog.svelte',
-	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8')
+	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+	{ '#lib/components/DialogCloseButton.svelte': dialogCloseButtonSsrMod }
 ).exports;
 
 const mobileDrawerSsrMod = compileServerModule(
@@ -1822,6 +1831,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -2076,6 +2087,8 @@ function compileClientScriptModule(
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
