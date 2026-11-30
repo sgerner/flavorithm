@@ -18,6 +18,7 @@ import {
 	MAX_AI_ALLERGIES_LENGTH,
 	MAX_AI_PANTRY_ITEMS,
 	MAX_AI_PROMPT_LENGTH,
+	MAX_PERSISTED_ALLERGIES_LENGTH,
 	MAX_TIME_OPTIONS,
 	buildAIRequestPayload,
 	buildSearchQuery,
@@ -28,6 +29,7 @@ import {
 	normalizeMaxTime,
 	projectGeneratePantry,
 	projectGeneratePreferences,
+	validateGenerateAllergies,
 	type CanonicalDiet,
 	type CanonicalMaxTime,
 	type PreferenceDraft
@@ -180,6 +182,29 @@ test('createPreferenceDraft and commitPreferenceDraft buffer edits without mutat
 	assert.equal(saved.maxTime, 120);
 	assert.equal(saved.diet, 'pescatarian');
 	assert.equal(saved.allergies, 'shellfish, tree nuts');
+
+	// Preserves >500-char allergy notes up to 2,000 chars without truncation
+	const longAvoidance = `${'peanuts, tree nuts, sesame, '.repeat(30)}anaphylactic to lupin`;
+	assert.ok(longAvoidance.length > 500 && longAvoidance.length <= MAX_PERSISTED_ALLERGIES_LENGTH);
+	commitPreferenceDraft(saved, { maxTime: 30, diet: 'vegan', allergies: `  ${longAvoidance}  ` });
+	assert.equal(saved.allergies, longAvoidance);
+
+	// Rejects >2,000-char avoidance notes instead of silently slicing, leaving saved target intact
+	const oversizedAvoidance = `${'shellfish, peanuts, '.repeat(110)}mustard`;
+	assert.ok(oversizedAvoidance.length > MAX_PERSISTED_ALLERGIES_LENGTH);
+	assert.match(validateGenerateAllergies(oversizedAvoidance), /2,000 characters or fewer/);
+	assert.throws(
+		() =>
+			commitPreferenceDraft(saved, {
+				maxTime: 15,
+				diet: 'none',
+				allergies: oversizedAvoidance
+			}),
+		/2,000 characters or fewer/
+	);
+	assert.equal(saved.maxTime, 30);
+	assert.equal(saved.diet, 'vegan');
+	assert.equal(saved.allergies, longAvoidance);
 });
 
 test('projectGeneratePantry filters expired and non-positive lots, sorts soonest-expiring first, caps at 300, and bounds strings', () => {
@@ -291,6 +316,14 @@ test('projectGeneratePantry filters expired and non-positive lots, sorts soonest
 
 test('action-scoped AI payloads omit credentials from preferences and pass runAIRequest for max-bound db states', async () => {
 	const now = new Date(2026, 10, 28, 12, 0, 0);
+	const allergySuffix = ', anaphylactic to lupin and brazil nuts';
+	const maxAllergies =
+		'peanuts, shellfish, sesame, '.repeat(75).slice(0, 2_000 - allergySuffix.length) +
+		allergySuffix;
+	assert.equal(maxAllergies.length, 2_000);
+	assert.equal(MAX_AI_ALLERGIES_LENGTH, 2_000);
+	assert.equal(MAX_AI_ALLERGIES_LENGTH, MAX_PERSISTED_ALLERGIES_LENGTH);
+
 	const maxState: AppState = {
 		...createNewUserState(),
 		pantry: Array.from({ length: 301 }, (_, i) => ({
@@ -303,7 +336,7 @@ test('action-scoped AI payloads omit credentials from preferences and pass runAI
 		})),
 		preferences: {
 			diet: 'vegetarian',
-			allergies: `  ${'peanuts, shellfish, sesame, '.repeat(25)}  `.slice(0, 600),
+			allergies: maxAllergies,
 			maxTime: 45,
 			complexity: 'Easy-' + 'x'.repeat(90),
 			cuisines: Array.from({ length: 8 }, (_, i) => `Cuisine-${i}-${'y'.repeat(65)}`.slice(0, 80)),
@@ -325,9 +358,9 @@ test('action-scoped AI payloads omit credentials from preferences and pass runAI
 	assert.ok(validatedPersisted, 'expected max-bound state to pass validateAppState in db.ts');
 
 	const projectedPrefs = projectGeneratePreferences(maxState.preferences);
-	assert.ok(projectedPrefs.allergies.length <= MAX_AI_ALLERGIES_LENGTH);
-	assert.ok(projectedPrefs.complexity.length <= 80);
-	assert.ok(projectedPrefs.theme.length <= 80);
+	assert.equal(projectedPrefs.allergies, maxAllergies);
+	assert.ok(projectedPrefs.complexity.length <= 100);
+	assert.ok(projectedPrefs.theme.length <= 100);
 	assert.equal('chatgptAccountId' in projectedPrefs, false);
 	assert.equal('apiKey' in projectedPrefs, false);
 	assert.equal('ratings' in projectedPrefs, false);
@@ -347,7 +380,7 @@ test('action-scoped AI payloads omit credentials from preferences and pass runAI
 	const oversizedPrompt = `  ${'spicy weeknight noodles '.repeat(120)}  `;
 	assert.ok(oversizedPrompt.length > MAX_AI_PROMPT_LENGTH);
 
-	// 1. generate payload passes runAIRequest with 600-char allergies, 301 pantry items, and >2000-char prompt
+	// 1. generate payload passes runAIRequest with full 2,000-char allergies (unsliced), 301 pantry items, and >2000-char prompt
 	const generatePayload = buildAIRequestPayload({
 		action: 'generate',
 		connection,
@@ -360,13 +393,34 @@ test('action-scoped AI payloads omit credentials from preferences and pass runAI
 	});
 	assert.equal((generatePayload.pantry as unknown[]).length, MAX_AI_PANTRY_ITEMS);
 	assert.equal((generatePayload.prompt as string).length, MAX_AI_PROMPT_LENGTH);
+	assert.equal((generatePayload.preferences as Preferences).allergies, maxAllergies);
 
-	const genResult = await runAIRequest(generatePayload, async () =>
-		jsonResponse({
+	let upstreamBodyText = '';
+	const genResult = await runAIRequest(generatePayload, async (_url, init) => {
+		upstreamBodyText = String(init?.body ?? '');
+		return jsonResponse({
 			choices: [{ message: { content: JSON.stringify({ recipes: [generatedProviderRecipe] }) } }]
-		})
-	);
+		});
+	});
 	assert.equal((genResult as { recipes: Recipe[] }).recipes.length, 1);
+	assert.ok(
+		upstreamBodyText.includes(allergySuffix),
+		'expected full 2,000-char allergy suffix to reach upstream AI prompt without truncation'
+	);
+
+	// Oversized (>2,000-char) allergy strings throw instead of emitting partial avoidance text
+	assert.throws(
+		() =>
+			buildAIRequestPayload({
+				action: 'generate',
+				connection,
+				preferences: {
+					...maxState.preferences,
+					allergies: `${maxAllergies}, extra-allergen`
+				}
+			}),
+		/2,000 characters or fewer/
+	);
 
 	// 2. vision payload sends only connection + image and passes runAIRequest despite huge kitchen/prompts
 	const tinyPng =
@@ -576,10 +630,21 @@ function injectPageWorkflowHook(svelteSource: string): string {
 		set chatGPT(value: typeof chatGPT) { chatGPT = value; },
 		get providers() { return providers; },
 		set providers(value: typeof providers) { providers = value; },
+		get authMode() { return authMode; },
+		set authMode(value: 'login' | 'register') { authMode = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get formSubmitted() { return formSubmitted; },
+		set formSubmitted(value: boolean) { formSubmitted = value; },
+		get onboardingAllergiesError() { return onboardingAllergiesError; },
+		get generateAllergiesError() { return generateAllergiesError; },
 		get error() { return error; },
 		get toast() { return toast; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: typeof pendingAIContinuation) { pendingAIContinuation = value; },
+		authenticate,
 		openOnboarding,
 		finishOnboarding,
 		dismissOnboarding,
@@ -790,9 +855,16 @@ type PageWorkflowApi = {
 		}>;
 	};
 	providers: aiConnectionsMod.ConnectionProvider[];
+	authMode: 'login' | 'register';
+	email: string;
+	password: string;
+	formSubmitted: boolean;
+	readonly onboardingAllergiesError: string;
+	readonly generateAllergiesError: string;
 	readonly error: string;
 	readonly toast: string;
 	pendingAIContinuation: aiContinuationMod.PendingAIContinuation | null;
+	authenticate: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: (fromRegistration?: boolean | Event) => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 	dismissOnboarding: () => void;
@@ -1018,7 +1090,7 @@ test('+page.svelte onboarding, generate, and search modals share canonical choic
 	assert.match(onboardingHtml, /<option[^>]*value="low-carb"[^>]*selected/);
 	assert.match(
 		onboardingHtml,
-		/id="onboarding-allergies"[^>]*maxlength="500"|maxlength="500"[^>]*id="onboarding-allergies"/
+		/id="onboarding-allergies"[^>]*maxlength="2000"|maxlength="2000"[^>]*id="onboarding-allergies"/
 	);
 
 	const generateHtml = renderPage((api) => {
@@ -1036,7 +1108,7 @@ test('+page.svelte onboarding, generate, and search modals share canonical choic
 	assert.match(generateHtml, /<option[^>]*value="dairy-free"[^>]*selected/);
 	assert.match(
 		generateHtml,
-		/id="generate-allergies"[^>]*maxlength="500"|maxlength="500"[^>]*id="generate-allergies"/
+		/id="generate-allergies"[^>]*maxlength="2000"|maxlength="2000"[^>]*id="generate-allergies"/
 	);
 	assert.match(
 		generateHtml,
@@ -1321,9 +1393,9 @@ test('+page.svelte isolates useFirstIngredients one-shot prompt from generatePro
 		assert.match(String(observedPayloads[0].prompt), /Use these ingredients first.*baby spinach/);
 		assert.equal((observedPayloads[0].pantry as Ingredient[])[0].name, 'baby spinach');
 		assert.equal((observedPayloads[0].pantry as Ingredient[]).length, MAX_AI_PANTRY_ITEMS);
-		assert.ok(
-			((observedPayloads[0].preferences as Preferences).allergies ?? '').length <=
-				MAX_AI_ALLERGIES_LENGTH
+		assert.equal(
+			(observedPayloads[0].preferences as Preferences).allergies,
+			api.kitchen.preferences.allergies.trim()
 		);
 
 		// 2. cookFromPantry also leaves generatePrompt and searchQuery untouched
@@ -1382,7 +1454,7 @@ test('+page.svelte preserves host-AI opt-in (#100), error/quota guards (#127), e
 
 	const harness = createReactiveWorkflowPage(async (input, init) => {
 		const url = String(input);
-		if (url.endsWith('/api/connections')) {
+		if (url.endsWith('/api/connections/chatgpt') || url.endsWith('/api/connections')) {
 			return jsonResponse({
 				configured: true,
 				mode: 'oauth',
@@ -1581,6 +1653,255 @@ test('+page.svelte preserves host-AI opt-in (#100), error/quota guards (#127), e
 		api.closeDialog();
 		assert.equal(api.modal, '');
 		assert.equal(api.generatePrompt, '');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte preserves saved allergy notes above 500 characters in full across direct and resumed generation, and stops oversized notes without partial sends', async () => {
+	const trailingAllergen = ', severe lupin and brazil nut allergy';
+	const savedLongAllergies = `${'peanuts, tree nuts, shellfish, sesame, soy, '.repeat(19).trim()}${trailingAllergen}`;
+	assert.ok(
+		savedLongAllergies.length > 500 && savedLongAllergies.length <= MAX_PERSISTED_ALLERGIES_LENGTH,
+		`expected savedLongAllergies (${savedLongAllergies.length}) to be between 501 and 2,000 chars`
+	);
+
+	const persistedAccountState: AppState = {
+		...createNewUserState(),
+		preferences: {
+			...structuredClone(defaultPreferences),
+			diet: 'vegetarian',
+			maxTime: 45,
+			allergies: savedLongAllergies,
+			onboardingStatus: 'completed',
+			provider: 'openai',
+			model: 'gpt-4.1-mini'
+		}
+	};
+	assert.ok(
+		validateAppState(persistedAccountState),
+		'expected saved >500-char allergy state to pass server validateAppState'
+	);
+
+	const signedInUser: User = {
+		id: 'chef-allergy',
+		householdId: 'house-allergy',
+		name: 'Chef Safe',
+		email: 'safe@example.test'
+	};
+
+	let serverStateForLogin: AppState = structuredClone(persistedAccountState);
+	let hostShared = true;
+	const aiRequests: Record<string, unknown>[] = [];
+	const upstreamPromptBodies: string[] = [];
+
+	const harness = createReactiveWorkflowPage(async (input, init) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth')) {
+			return jsonResponse({ user: signedInUser });
+		}
+		if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+			return new Response(JSON.stringify({ state: serverStateForLogin }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json', ETag: '"etag-saved-allergies"' }
+			});
+		}
+		if (url.endsWith('/api/state') && init?.method === 'PUT') {
+			const parsed = JSON.parse(String(init.body ?? '{}')) as { state: AppState };
+			serverStateForLogin = parsed.state;
+			return new Response(JSON.stringify({ state: parsed.state }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json', ETag: '"etag-saved-allergies-2"' }
+			});
+		}
+		if (url.endsWith('/api/connections/chatgpt') || url.endsWith('/api/connections')) {
+			return jsonResponse({
+				configured: true,
+				mode: 'oauth',
+				host: hostShared ? { model: 'gpt-5-codex' } : null,
+				accounts: []
+			});
+		}
+		if (url.includes('/api/models')) {
+			return jsonResponse({ providers: [] });
+		}
+		if (url.endsWith('/api/ai')) {
+			const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+			aiRequests.push(body);
+			// Verify personal-AI requests directly through server runAIRequest to confirm full prompt delivery
+			if (body.provider !== 'chatgpt') {
+				const result = await runAIRequest(body, async (_upstreamUrl, upstreamInit) => {
+					upstreamPromptBodies.push(String(upstreamInit?.body ?? ''));
+					return jsonResponse({
+						choices: [
+							{ message: { content: JSON.stringify({ recipes: [generatedProviderRecipe] }) } }
+						]
+					});
+				});
+				return jsonResponse(result, 200);
+			}
+			return jsonResponse({
+				recipes: [{ ...generatedProviderRecipe, id: `host-gen-${aiRequests.length}` }]
+			});
+		}
+		return jsonResponse({ ok: true });
+	});
+
+	try {
+		const { api } = harness;
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		const tomorrow = new Date();
+		tomorrow.setDate(tomorrow.getDate() + 1);
+		const tomorrowIso = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(tomorrow.getDate()).padStart(2, '0')}`;
+		const expiringKale: Ingredient = {
+			id: 'exp-kale',
+			name: 'lacinato kale',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce',
+			expires: tomorrowIso
+		};
+
+		// 1. Direct generation (modal + one-shot useFirstIngredients) with saved >500-char allergies sends full text intact
+		hostShared = false;
+		api.user = signedInUser;
+		api.apiKey = 'sk-allergy-direct';
+		api.kitchen = structuredClone(persistedAccountState);
+		api.kitchen.pantry = [expiringKale];
+
+		api.openGenerate();
+		assert.equal(api.generateDraft.allergies, savedLongAllergies);
+		api.generatePrompt = 'cozy lentil dinner';
+		await api.generate(submitEvent);
+
+		assert.equal(api.kitchen.preferences.allergies, savedLongAllergies);
+		assert.equal(aiRequests.length, 1);
+		assert.equal((aiRequests[0].preferences as Preferences).allergies, savedLongAllergies);
+		assert.ok(upstreamPromptBodies[0]?.includes(trailingAllergen));
+
+		await api.useFirstIngredients([expiringKale]);
+		assert.equal(api.kitchen.preferences.allergies, savedLongAllergies);
+		assert.equal(aiRequests.length, 2);
+		assert.equal((aiRequests[1].preferences as Preferences).allergies, savedLongAllergies);
+		assert.ok(upstreamPromptBodies[1]?.includes(trailingAllergen));
+
+		// 2. Resumed generation after guest login loads >500-char saved allergies from /api/state (one-shot auto-resume)
+		hostShared = true;
+		serverStateForLogin = {
+			...structuredClone(persistedAccountState),
+			pantry: [expiringKale]
+		};
+		api.user = null;
+		api.apiKey = '';
+		api.kitchen = {
+			...createInitialState(),
+			pantry: [expiringKale]
+		};
+		await api.useFirstIngredients([expiringKale]);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.pendingAIContinuation?.kind, 'generate');
+		assert.equal(aiRequests.length, 2);
+
+		api.authMode = 'login';
+		api.email = signedInUser.email;
+		api.password = 'correct-horse-battery';
+		await api.authenticate(submitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		assert.equal(api.kitchen.preferences.allergies, savedLongAllergies);
+		assert.equal(aiRequests.length, 3);
+		assert.equal((aiRequests[2].preferences as Preferences).allergies, savedLongAllergies);
+
+		// 3. Resumed modal generation after guest login (with guest maxTime filter) keeps saved >500-char allergies intact
+		api.user = null;
+		api.apiKey = '';
+		api.chatGPT = { configured: true, mode: 'oauth', host: null, accounts: [] };
+		api.kitchen = createInitialState();
+		api.openGenerate();
+		api.generateDraft.maxTime = 30;
+		api.generatePrompt = 'crispy chickpea bowl';
+		await api.generate(submitEvent);
+		assert.equal(api.modal, 'auth');
+
+		api.authMode = 'login';
+		api.email = signedInUser.email;
+		api.password = 'correct-horse-battery';
+		await api.authenticate(submitEvent);
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generateDraft.maxTime, 30);
+		assert.equal(api.generateDraft.allergies, savedLongAllergies);
+		assert.equal(api.kitchen.preferences.allergies, savedLongAllergies);
+
+		await api.generate(submitEvent);
+		assert.equal(aiRequests.length, 4);
+		assert.equal((aiRequests[3].preferences as Preferences).allergies, savedLongAllergies);
+		assert.equal(api.kitchen.preferences.allergies, savedLongAllergies);
+
+		// 4. Resumed generation after signed-in Settings AI setup sends full >500-char saved allergies
+		hostShared = false;
+		api.chatGPT = { configured: true, mode: 'oauth', host: null, accounts: [] };
+		api.apiKey = '';
+		api.openGenerate();
+		api.generatePrompt = 'weeknight roasted vegetables';
+		await api.generate(submitEvent);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.pendingAIContinuation?.kind, 'generate');
+		assert.equal(aiRequests.length, 4);
+
+		api.apiKey = 'sk-resumed-key';
+		api.restoreAIContinuation();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generateDraft.allergies, savedLongAllergies);
+		await api.generate(submitEvent);
+		assert.equal(aiRequests.length, 5);
+		assert.equal((aiRequests[4].preferences as Preferences).allergies, savedLongAllergies);
+		assert.ok(upstreamPromptBodies[2]?.includes(trailingAllergen));
+
+		// 5. Fail-closed guard above request contract (>2,000 chars): keeps saved text intact and sends zero partial allergy requests across direct and resumed generation
+		const oversizedAllergies = `${'peanuts, tree nuts, shellfish, sesame, '.repeat(55)}anaphylactic to mustard seed`;
+		assert.ok(oversizedAllergies.length > MAX_AI_ALLERGIES_LENGTH);
+		const countBeforeOversized = aiRequests.length;
+
+		api.kitchen.preferences.allergies = oversizedAllergies;
+		api.openGenerate();
+		assert.equal(api.generateDraft.allergies, oversizedAllergies);
+		await api.generate(submitEvent);
+		assert.equal(aiRequests.length, countBeforeOversized);
+		assert.equal(api.kitchen.preferences.allergies, oversizedAllergies);
+		assert.equal(api.modal, 'generate');
+		assert.match(api.generateAllergiesError, /2,000 characters or fewer/);
+		assert.match(api.toast, /2,000 characters or fewer/);
+
+		const oversizedErrorHtml = renderPage((ssrApi) => {
+			ssrApi.kitchen.preferences.allergies = oversizedAllergies;
+			ssrApi.openGenerate();
+			ssrApi.formSubmitted = true;
+		});
+		assert.match(oversizedErrorHtml, /id="generate-allergies"[^>]*aria-invalid="true"/);
+		assert.match(oversizedErrorHtml, /id="generate-allergies-error"[^>]*role="alert"/);
+
+		// Direct one-shot useFirstIngredients also stops without sending partial allergy text
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		await api.useFirstIngredients([expiringKale]);
+		assert.equal(aiRequests.length, countBeforeOversized);
+		assert.equal(api.kitchen.preferences.allergies, oversizedAllergies);
+		assert.equal(api.modal, 'generate');
+		assert.match(api.generateAllergiesError, /2,000 characters or fewer/);
+
+		// Resumed one-shot continuation also stops without sending partial allergy text
+		api.closeDialog();
+		api.pendingAIContinuation = {
+			kind: 'generate',
+			prompt: 'Use expiring kale tonight',
+			oneShot: true
+		};
+		api.restoreAIContinuation();
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		assert.equal(aiRequests.length, countBeforeOversized);
+		assert.equal(api.kitchen.preferences.allergies, oversizedAllergies);
+		assert.equal(api.modal, 'generate');
+		assert.match(api.generateAllergiesError, /2,000 characters or fewer/);
 	} finally {
 		harness.dispose();
 	}

@@ -21,7 +21,7 @@ export type CanonicalMaxTime = (typeof MAX_TIME_OPTIONS)[number];
 
 export const DEFAULT_MAX_TIME: CanonicalMaxTime = 45;
 export const MAX_PERSISTED_ALLERGIES_LENGTH = 2_000;
-export const MAX_AI_ALLERGIES_LENGTH = 500;
+export const MAX_AI_ALLERGIES_LENGTH = MAX_PERSISTED_ALLERGIES_LENGTH;
 export const MAX_AI_PROMPT_LENGTH = 2_000;
 export const MAX_AI_PANTRY_ITEMS = 300;
 export const MAX_AI_RATED_RECIPES = 30;
@@ -78,6 +78,14 @@ export function normalizeMaxTime(value: unknown): CanonicalMaxTime {
 	return best;
 }
 
+export function validateGenerateAllergies(allergies: unknown): string {
+	const trimmed = typeof allergies === 'string' ? allergies.trim() : '';
+	if (trimmed.length > MAX_AI_ALLERGIES_LENGTH) {
+		return 'Allergies and ingredients to avoid must be 2,000 characters or fewer so none of your restrictions are cut off. Shorten your notes before generating recipes.';
+	}
+	return '';
+}
+
 export function createPreferenceDraft(
 	preferences: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
 ): PreferenceDraft {
@@ -91,11 +99,13 @@ export function createPreferenceDraft(
 export function commitPreferenceDraft<
 	T extends Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
 >(target: T, draft: PreferenceDraft): T {
+	const allergiesError = validateGenerateAllergies(draft.allergies);
+	if (allergiesError) {
+		throw new Error(allergiesError);
+	}
 	target.maxTime = normalizeMaxTime(draft.maxTime);
 	target.diet = normalizeDiet(draft.diet);
-	target.allergies = (typeof draft.allergies === 'string' ? draft.allergies : '')
-		.trim()
-		.slice(0, MAX_PERSISTED_ALLERGIES_LENGTH);
+	target.allergies = typeof draft.allergies === 'string' ? draft.allergies.trim() : '';
 	return target;
 }
 
@@ -219,6 +229,10 @@ export function projectGeneratePantry(
 }
 
 export function projectGeneratePreferences(preferences: Preferences): ProjectedPreferences {
+	const allergiesError = validateGenerateAllergies(preferences.allergies);
+	if (allergiesError) {
+		throw new Error(allergiesError);
+	}
 	const cuisines = Array.isArray(preferences.cuisines)
 		? preferences.cuisines
 				.filter((item): item is string => typeof item === 'string')
@@ -230,21 +244,19 @@ export function projectGeneratePreferences(preferences: Preferences): ProjectedP
 		typeof preferences.maxTime === 'number' &&
 		Number.isFinite(preferences.maxTime) &&
 		preferences.maxTime >= 0
-			? preferences.maxTime
+			? Math.min(100_000, preferences.maxTime)
 			: DEFAULT_MAX_TIME;
 
 	return {
 		diet: (typeof preferences.diet === 'string' ? preferences.diet : 'none').slice(0, 200),
-		allergies: (typeof preferences.allergies === 'string' ? preferences.allergies : '')
-			.trim()
-			.slice(0, MAX_AI_ALLERGIES_LENGTH),
+		allergies: typeof preferences.allergies === 'string' ? preferences.allergies.trim() : '',
 		maxTime,
 		complexity: (typeof preferences.complexity === 'string' ? preferences.complexity : '').slice(
 			0,
-			80
+			100
 		),
 		...(cuisines !== undefined ? { cuisines } : {}),
-		theme: (typeof preferences.theme === 'string' ? preferences.theme : '').slice(0, 80),
+		theme: (typeof preferences.theme === 'string' ? preferences.theme : '').slice(0, 100),
 		dark: Boolean(preferences.dark),
 		provider: (typeof preferences.provider === 'string' ? preferences.provider : '').slice(0, 100),
 		model: (typeof preferences.model === 'string' ? preferences.model : '').slice(0, 200)

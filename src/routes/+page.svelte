@@ -114,6 +114,7 @@
 		buildUseFirstPrompt,
 		commitPreferenceDraft,
 		createPreferenceDraft,
+		validateGenerateAllergies,
 		type CanonicalDiet,
 		type CanonicalMaxTime,
 		type PreferenceDraft
@@ -429,6 +430,12 @@
 	let generateDraft = $state<PreferenceDraft>(createPreferenceDraft(defaultPreferences));
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
+	let onboardingAllergiesError = $derived(
+		formSubmitted && modal === 'onboarding' ? validateGenerateAllergies(quizAllergies) : ''
+	);
+	let generateAllergiesError = $derived(
+		formSubmitted && modal === 'generate' ? validateGenerateAllergies(generateDraft.allergies) : ''
+	);
 	let lastModal = '';
 	$effect(() => {
 		if (modal !== lastModal) {
@@ -564,6 +571,14 @@
 	}
 	function finishOnboarding(event: SubmitEvent) {
 		event.preventDefault();
+		const allergiesErr = validateGenerateAllergies(quizAllergies);
+		if (allergiesErr) {
+			formSubmitted = true;
+			notify(allergiesErr);
+			void tick().then(() => focusFirstInvalid(dialogFormEl));
+			return;
+		}
+		formSubmitted = false;
 		onboardingFromRegistration = false;
 		commitPreferenceDraft(kitchen.preferences, {
 			maxTime: quizTime,
@@ -2235,6 +2250,15 @@
 				);
 				void loadModelCatalog();
 			}
+			const syncedCleanly =
+				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
+			const firstName = authenticatedUser.name.split(' ')[0] || 'chef';
+			notify(
+				syncedCleanly
+					? `Welcome to your kitchen, ${firstName}.`
+					: 'Account ready. Kitchen sync failed—your items are saved on this device.'
+			);
+			busy = false;
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			if (nextStep === 'settings') {
 				await openSettings(true);
@@ -2250,20 +2274,12 @@
 					openOnboarding(true);
 				}
 			}
-			const syncedCleanly =
-				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
-			const firstName = authenticatedUser.name.split(' ')[0] || 'chef';
-			notify(
-				syncedCleanly
-					? `Welcome to your kitchen, ${firstName}.`
-					: 'Account ready. Kitchen sync failed—your items are saved on this device.'
-			);
 		} catch (e) {
 			error = (e as Error).message;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
-			busy = false;
+			if (!aiController) busy = false;
 			syncing = false;
 		}
 	}
@@ -3221,6 +3237,21 @@
 		const isOverride = typeof eventOrOverridePrompt === 'string';
 		if (!isOverride) eventOrOverridePrompt?.preventDefault();
 		if (busy) return;
+		const candidateAllergies =
+			!isOverride && modal === 'generate' ? generateDraft.allergies : kitchen.preferences.allergies;
+		const allergiesErr = validateGenerateAllergies(candidateAllergies);
+		if (allergiesErr) {
+			error = '';
+			if (modal !== 'generate') {
+				openGenerate();
+			}
+			formSubmitted = true;
+			notify(allergiesErr);
+			await tick();
+			focusFirstInvalid(dialogFormEl);
+			return;
+		}
+		formSubmitted = false;
 		if (!isOverride && modal === 'generate') {
 			commitPreferenceDraft(kitchen.preferences, generateDraft);
 		}
@@ -4449,6 +4480,8 @@
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
 		}
+		formSubmitted = false;
+		error = '';
 		if (modal === 'onboarding') {
 			onboardingFromRegistration = false;
 			completePostSetupSurface();
@@ -4465,8 +4498,6 @@
 			resumeDialog = next.resumeDialog;
 			modal = next.modal;
 		}
-		formSubmitted = false;
-		error = '';
 	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		if (toast) rememberToastReturnFocus(e.target);
@@ -6549,11 +6580,13 @@
 						id="onboarding-allergies"
 						label="Allergies or ingredients to avoid"
 						help="These guide generation. Check ingredients and labels before cooking."
+						error={onboardingAllergiesError}
+						alert
 					>
 						{#snippet children(field)}
 							<input
 								bind:value={quizAllergies}
-								maxlength="500"
+								maxlength="2000"
 								placeholder="e.g. peanuts, shellfish"
 								{...field}
 							/>
@@ -6792,11 +6825,13 @@
 					id="generate-allergies"
 					label="Allergies & ingredients to avoid"
 					help="Check all ingredients and substitutions against your allergies before cooking."
+					error={generateAllergiesError}
+					alert
 				>
 					{#snippet children(field)}
 						<input
 							bind:value={generateDraft.allergies}
-							maxlength="500"
+							maxlength="2000"
 							placeholder="e.g. peanuts, shellfish"
 							{...field}
 						/>

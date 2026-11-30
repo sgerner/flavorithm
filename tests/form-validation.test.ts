@@ -1596,7 +1596,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	});
 	const onboardingTags = assertValidRenderedAccessibility(onboardingHtml, '+page onboarding');
 	const onboardingAllergies = getTagById(onboardingTags, 'onboarding-allergies');
-	assert.equal(onboardingAllergies?.attrs.maxlength, '500');
+	assert.equal(onboardingAllergies?.attrs.maxlength, '2000');
 	assert.equal(onboardingAllergies?.attrs['aria-invalid'], 'false');
 
 	const searchHtml = renderPageModal((api) => {
