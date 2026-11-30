@@ -10,6 +10,7 @@
 		validatePassword,
 		validateRegistrationName
 	} from '#lib/form-validation.ts';
+	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
 	import { motionDuration, prefersReducedMotion, revealMotion } from '#lib/motion.ts';
 	import {
 		COOKED_HISTORY_PAGE_SIZE,
@@ -4275,6 +4276,7 @@
 <svelte:window onkeydown={handleWindowKeydown} onfocusin={handleWindowFocusIn} />
 <ScanPhotoInput
 	bind:inputEl={imageInput}
+	{scanBusy}
 	inert={(!!modal && modal !== 'pantry') ||
 		!!selected ||
 		!!editingRecipe ||
@@ -4312,7 +4314,9 @@
 			bind:menuButton={mobileMenuButton}
 			bind:dark={kitchen.preferences.dark}
 			{user}
+			{managedAuth}
 			onOpenHousehold={household}
+			onOpenSettings={() => openSettings()}
 			onOpenAuth={openAuthentication}
 		/>
 		<div class="main-content">
@@ -4353,33 +4357,29 @@
 							><span class="heading-spark" aria-hidden="true">✴</span>
 						</h1>
 					</div>
-					<button
-						class="text-button taste-note"
-						aria-label="Recipe preferences"
-						onclick={openOnboarding}
-						><span class="preference-label">Preferences</span><SlidersHorizontal
-							size={18}
-						/></button
+					<button class="text-button taste-note" type="button" onclick={openOnboarding}
+						><span class="preference-label">{ACTION_LABELS.editRecipePreferences}</span
+						><SlidersHorizontal size={18} aria-hidden="true" /></button
 					>
 				</section>
 				{#if page === 'discover'}<div class="mobile-pantry-actions">
 						<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
-							><Plus size={18} />Ingredients</button
+							><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
 						>
 						<button
 							class="secondary"
 							type="button"
-							aria-label="Scan ingredients from a photo"
+							aria-label={scanIngredientsLabel(scanBusy)}
 							aria-busy={scanBusy}
 							disabled={scanBusy || busy || voiceBusy}
-							onclick={openPantryPhotoScan}><Camera size={19} /></button
+							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 						>
 						<button
 							class="secondary"
 							type="button"
-							aria-label="Dictate ingredients"
+							aria-label={ACTION_LABELS.dictateIngredients}
 							disabled={busy || voiceBusy}
-							onclick={dictate}><Mic size={19} /></button
+							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
 				{#if page === 'discover'}<section
@@ -4391,20 +4391,22 @@
 							<p>Add ingredients to inspire your recipes.</p>
 							<div class="banner-actions">
 								<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
-									><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
+									><Plus size={17} aria-hidden="true" />
+									{ACTION_LABELS.addIngredients}
+									<ArrowRight size={17} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
 									type="button"
-									aria-label="Scan ingredients from a photo"
+									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
 									disabled={scanBusy || busy || voiceBusy}
-									onclick={openPantryPhotoScan}><Camera size={20} /></button
+									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
 									type="button"
-									aria-label="Dictate ingredients"
+									aria-label={ACTION_LABELS.dictateIngredients}
 									disabled={busy || voiceBusy}
-									onclick={dictate}><Mic size={20} /></button
+									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
 						</div>
@@ -4437,7 +4439,7 @@
 								onclick={() => {
 									modal = 'generate';
 									error = '';
-								}}><Sparkles size={17} /> Generate</button
+								}}><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
 					</div>
@@ -4474,7 +4476,8 @@
 									onclick={() => {
 										modal = 'generate';
 										error = '';
-									}}><Sparkles size={16} /> Generate with AI</button
+									}}
+									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 								>
 							</div>
 						</div>

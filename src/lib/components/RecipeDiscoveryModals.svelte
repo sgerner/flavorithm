@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { ArrowRight, ArrowUpRight, Plus, Search, Sparkles } from '@lucide/svelte';
+	import { ACTION_LABELS, generateRecipesLabel } from '#lib/action-labels.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import { preferenceSummary } from '#lib/domain.ts';
 	import type { Preferences, Recipe } from '#lib/types.ts';
@@ -113,7 +114,7 @@
 					onclick={() => onCancel('Request cancelled. Your prompt is still here.')}>Cancel</button
 				>{/if}
 			<button type="submit" class="primary full" disabled={busy}
-				><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
+				><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(busy)}</button
 			>
 		</div>
 	</form>
@@ -124,8 +125,9 @@
 		in the prompt for your next AI recipe.
 	</p>
 	<div class="taste-summary">{String(preferenceSummary([...recipes]))}</div>
-	<button class="primary full" onclick={onOpenOnboarding}
-		>Edit preferences <ArrowRight size={17} /></button
+	<button class="primary full" type="button" onclick={onOpenOnboarding}
+		>{ACTION_LABELS.editRecipePreferences}
+		<ArrowRight size={17} aria-hidden="true" /></button
 	>
 {:else if modal === 'search'}<span class="dialog-spark">✳</span>
 	<h2>Find recipes online</h2>

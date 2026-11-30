@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Component } from 'svelte';
 	import { ArrowUpRight, Moon, Plus, Settings, Sun, Users } from '@lucide/svelte';
+	import { ACTION_LABELS, accountControlCopy } from '#lib/action-labels.ts';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { countRemainingShoppingItems } from '#lib/kitchen-workflows.ts';
@@ -47,6 +48,7 @@
 	}: Props = $props();
 
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(shopping));
+	let accountCopy = $derived(accountControlCopy(user, managedAuth));
 </script>
 
 <MobileDrawer
@@ -71,8 +73,13 @@
 			>{/each}
 	</nav>
 	<div class="bottom-nav">
-		<button onclick={onOpenHousehold}><Users size={18} /> My household <Plus size={15} /></button
-		><button onclick={onOpenSettings}><Settings size={18} /> Settings & themes</button><ToggleButton
+		<button type="button" onclick={onOpenHousehold}
+			><Users size={18} aria-hidden="true" />
+			{ACTION_LABELS.myHousehold}
+			<Plus size={15} aria-hidden="true" /></button
+		><button type="button" onclick={onOpenSettings}
+			><Settings size={18} aria-hidden="true" /> Settings & themes</button
+		><ToggleButton
 			pressed={dark}
 			onclick={() => {
 				dark = !dark;
@@ -84,15 +91,16 @@
 			></span></ToggleButton
 		>
 	</div>
-	<button class="profile-button" onclick={() => (user ? onOpenSettings() : onOpenAuth())}
-		><span class="profile-avatar">{user ? user.name.slice(0, 1).toUpperCase() : 'Y'}</span><span
-			><b>{user?.name || (managedAuth ? 'Managed by provider' : 'Sign in')}</b><small
-				>{user
-					? 'Account settings'
-					: managedAuth
-						? 'Organization access'
-						: 'Save your pantry and recipes'}</small
+	<button
+		type="button"
+		class="profile-button"
+		onclick={() => (user ? onOpenSettings() : onOpenAuth())}
+		><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
+			>{' '}</span
+		><span
+			><b>{accountCopy.title}</b><span class="visually-hidden">{' '}</span><small
+				>{accountCopy.subtitle}</small
 			></span
-		><ArrowUpRight size={16} /></button
+		><ArrowUpRight size={16} aria-hidden="true" /></button
 	>
 </MobileDrawer>

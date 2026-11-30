@@ -1062,8 +1062,9 @@ function collectText(
 	node: HtmlElement,
 	options: { skipAriaHidden: boolean; skipVisuallyHidden: boolean }
 ): string {
+	if (node.tag === 'svg') return '';
 	if (options.skipAriaHidden && node.attrs.get('aria-hidden') === 'true') return '';
-	if (options.skipVisuallyHidden && hasClass(node, 'visually-hidden')) return '';
+	if (options.skipVisuallyHidden && hasClass(node, 'visually-hidden')) return ' ';
 	let out = '';
 	for (const child of node.children) {
 		out += typeof child === 'string' ? child : collectText(child, options);

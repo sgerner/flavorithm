@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Menu, Moon, Sun } from '@lucide/svelte';
+	import { Menu, Moon, Sun, Users } from '@lucide/svelte';
+	import { ACTION_LABELS, accountControlCopy } from '#lib/action-labels.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import type { User } from '#lib/types.ts';
 
@@ -9,7 +10,9 @@
 		menuButton?: HTMLButtonElement | null;
 		dark?: boolean;
 		user?: User | null;
+		managedAuth?: boolean;
 		onOpenHousehold?: () => void;
+		onOpenSettings?: () => void;
 		onOpenAuth?: () => void;
 	}
 
@@ -19,9 +22,13 @@
 		menuButton = $bindable<HTMLButtonElement | null>(null),
 		dark = $bindable(false),
 		user = null,
+		managedAuth = false,
 		onOpenHousehold = () => {},
+		onOpenSettings = () => {},
 		onOpenAuth = () => {}
 	}: Props = $props();
+
+	let accountCopy = $derived(accountControlCopy(user, managedAuth));
 </script>
 
 <header class="topbar">
@@ -32,7 +39,7 @@
 		aria-expanded={mobileNav}
 		aria-controls="kitchen-sidebar"
 		onclick={() => (mobileNav = !mobileNav)}
-		aria-label="Toggle navigation"><Menu size={22} /></button
+		aria-label="Toggle navigation"><Menu size={22} aria-hidden="true" /></button
 	>
 	<div class="breadcrumb">
 		<b>{pageName}</b>
@@ -49,10 +56,16 @@
 				/>{/if}</ToggleButton
 		><button
 			type="button"
+			class="icon-button"
+			aria-label={ACTION_LABELS.myHousehold}
+			onclick={onOpenHousehold}><Users size={18} aria-hidden="true" /></button
+		><button
+			type="button"
 			class="top-avatar"
-			aria-label={user ? 'Open household and account' : 'Sign in or create an account'}
-			onclick={() => (user ? onOpenHousehold() : onOpenAuth())}
-			><span aria-hidden="true">{user?.name.slice(0, 1) || 'Y'}</span></button
+			onclick={() => (user ? onOpenSettings() : onOpenAuth())}
+			><span>{accountCopy.initial}</span><span class="visually-hidden"
+				>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
+			></button
 		>
 	</div>
 </header>

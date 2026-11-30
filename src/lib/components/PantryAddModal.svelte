@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { ArrowRight, Camera, Mic } from '@lucide/svelte';
+	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import ScanStatusBanner from '#lib/components/ScanStatusBanner.svelte';
 	import { validatePantryInput } from '#lib/form-validation.ts';
@@ -65,9 +66,10 @@
 				<button
 					class="secondary"
 					type="button"
+					aria-busy={scanBusy}
 					disabled={scanBusy || busy || voiceBusy}
 					onclick={() => stagedScanFile && onscanstaged(stagedScanFile)}
-					>{scanBusy ? 'Scanning…' : 'Scan photo'}</button
+					>{scanIngredientsLabel(scanBusy)}</button
 				><button
 					class="text-button"
 					type="button"
@@ -82,16 +84,17 @@
 			type="button"
 			class="secondary"
 			disabled={voiceBusy || busy}
-			onclick={ondictate}><Mic size={17} /> Use voice</button
+			onclick={ondictate}
+			><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 		><button
 			type="button"
 			class="secondary"
 			aria-busy={scanBusy}
 			onclick={onchoosephoto}
 			disabled={scanBusy || busy || voiceBusy}
-			><Camera size={17} /> {scanBusy ? 'Scanning…' : 'Use photo'}</button
+			><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 		><button type="submit" class="primary" disabled={voiceBusy || busy}
-			>Add ingredients <ArrowRight size={17} /></button
+			>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 		>
 	</div>
 </form>

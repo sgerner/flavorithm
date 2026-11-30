@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Check, Download, LogOut, Moon, SlidersHorizontal, Sun } from '@lucide/svelte';
+	import { ACTION_LABELS } from '#lib/action-labels.ts';
 	import type { ConnectionModel, ConnectionProvider } from '#lib/ai-connections.ts';
 	import AIConnection from '#lib/components/AIConnection.svelte';
 	import FormField from '#lib/components/FormField.svelte';
@@ -215,8 +216,9 @@
 		{preferences.maxTime} minutes · {preferences.complexity} · {preferences.cuisines?.join(', ') ||
 			'Open to every cuisine'}
 	</p>
-	<button class="secondary" onclick={onOpenOnboarding}
-		>Edit my taste preferences <SlidersHorizontal size={16} /></button
+	<button class="secondary" type="button" onclick={onOpenOnboarding}
+		>{ACTION_LABELS.editRecipePreferences}
+		<SlidersHorizontal size={16} aria-hidden="true" /></button
 	>
 </div>
 {#if user}{#if managedAuth}<div class="settings-section">
