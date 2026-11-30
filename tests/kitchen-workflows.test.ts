@@ -8,6 +8,7 @@ import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
@@ -2516,6 +2517,7 @@ function createShoppingPageHarness() {
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': shoppingSvelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
@@ -2561,6 +2563,7 @@ function createShoppingPageHarness() {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
+	const ssrModMap: Record<string, unknown> = { ...modMap };
 	const compileSsrChild = (filename: string) => {
 		const childJs = ts.transpileModule(
 			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
@@ -2569,8 +2572,9 @@ function createShoppingPageHarness() {
 		const childExports: Record<string, unknown> = {};
 		const childSandbox: Record<string, unknown> = {
 			exports: childExports,
+			Boolean,
 			require: (id: string) => {
-				if (id in modMap) return modMap[id];
+				if (id in ssrModMap) return ssrModMap[id];
 				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
 			}
 		};
@@ -2578,14 +2582,18 @@ function createShoppingPageHarness() {
 		runInNewContext(childJs, childSandbox);
 		return childExports;
 	};
-	const ssrModMap: Record<string, unknown> = {
-		...modMap,
-		'#lib/components/MobileDrawer.svelte': compileSsrChild(
-			'src/lib/components/MobileDrawer.svelte'
-		),
-		'#lib/components/ModalDialog.svelte': compileSsrChild('src/lib/components/ModalDialog.svelte'),
-		'#lib/components/ToggleButton.svelte': compileSsrChild('src/lib/components/ToggleButton.svelte')
-	};
+	ssrModMap['#lib/components/DialogCloseButton.svelte'] = compileSsrChild(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	ssrModMap['#lib/components/MobileDrawer.svelte'] = compileSsrChild(
+		'src/lib/components/MobileDrawer.svelte'
+	);
+	ssrModMap['#lib/components/ModalDialog.svelte'] = compileSsrChild(
+		'src/lib/components/ModalDialog.svelte'
+	);
+	ssrModMap['#lib/components/ToggleButton.svelte'] = compileSsrChild(
+		'src/lib/components/ToggleButton.svelte'
+	);
 
 	const makeStorage = () => {
 		const store = new Map<string, string>();

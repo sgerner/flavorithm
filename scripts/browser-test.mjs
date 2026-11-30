@@ -72,6 +72,18 @@ class CdpSession {
 				}
 			}
 		});
+		ws.addEventListener('close', () => {
+			for (const entry of this.pending.values()) {
+				entry.reject(new Error('CDP WebSocket closed'));
+			}
+			this.pending.clear();
+		});
+		ws.addEventListener('error', () => {
+			for (const entry of this.pending.values()) {
+				entry.reject(new Error('CDP WebSocket error'));
+			}
+			this.pending.clear();
+		});
 	}
 
 	/**
@@ -95,7 +107,22 @@ class CdpSession {
 	send(method, params = {}) {
 		const id = this.nextId++;
 		return new Promise((resolveSend, rejectSend) => {
-			this.pending.set(id, { resolve: resolveSend, reject: rejectSend });
+			const timer = setTimeout(() => {
+				if (this.pending.delete(id)) {
+					rejectSend(new Error(`CDP timeout waiting for ${method}`));
+				}
+			}, 20_000);
+			timer.unref();
+			this.pending.set(id, {
+				resolve: (value) => {
+					clearTimeout(timer);
+					resolveSend(value);
+				},
+				reject: (reason) => {
+					clearTimeout(timer);
+					rejectSend(reason);
+				}
+			});
 			this.ws.send(JSON.stringify({ id, method, params }));
 		});
 	}
@@ -383,6 +410,7 @@ try {
 		await pause(100);
 	}
 
+	const debugPort = await pickFreePort();
 	chrome = spawn(
 		chromeBin,
 		[
@@ -394,43 +422,33 @@ try {
 			'--no-first-run',
 			'--no-default-browser-check',
 			'--window-size=1280,900',
-			'--remote-debugging-port=0',
+			`--remote-debugging-port=${debugPort}`,
 			`--user-data-dir=${profileDir}`,
-			'about:blank'
+			`${baseUrl}/`
 		],
-		{ stdio: ['ignore', 'pipe', 'pipe'] }
+		{ stdio: 'ignore', detached: true }
 	);
 
-	let chromeStderr = '';
-	/** @type {string} */
-	const browserWsUrl = await new Promise((resolveWs, rejectWs) => {
-		const timeout = setTimeout(
-			() => rejectWs(new Error(`Timed out waiting for Chrome DevTools:\n${chromeStderr}`)),
-			15_000
-		);
-		chrome?.stderr?.on('data', (chunk) => {
-			chromeStderr += String(chunk);
-			const match = chromeStderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-			if (match) {
-				clearTimeout(timeout);
-				resolveWs(match[1]);
-			}
-		});
-		chrome?.once('exit', (code) => {
-			clearTimeout(timeout);
-			rejectWs(new Error(`Chrome exited early (${code}):\n${chromeStderr}`));
-		});
-	});
-
-	const devToolsOrigin = new URL(browserWsUrl).origin.replace(/^ws:/, 'http:');
+	const devToolsOrigin = `http://127.0.0.1:${debugPort}`;
 	/** @type {{ webSocketDebuggerUrl?: string } | undefined} */
 	let pageTarget;
-	for (let i = 0; i < 50; i++) {
-		const listRes = await fetch(`${devToolsOrigin}/json/list`);
-		/** @type {Array<{ type?: string, webSocketDebuggerUrl?: string }>} */
-		const targets = await listRes.json();
-		pageTarget = targets.find((target) => target.type === 'page' && target.webSocketDebuggerUrl);
-		if (pageTarget) break;
+	for (let i = 0; i < 150; i++) {
+		if (chrome.exitCode !== null) {
+			throw new Error(`Chrome exited early (${chrome.exitCode}).`);
+		}
+		try {
+			const listRes = await fetch(`${devToolsOrigin}/json/list`);
+			if (listRes.ok) {
+				/** @type {Array<{ type?: string, webSocketDebuggerUrl?: string }>} */
+				const targets = await listRes.json();
+				pageTarget = targets.find(
+					(target) => target.type === 'page' && target.webSocketDebuggerUrl
+				);
+				if (pageTarget) break;
+			}
+		} catch {
+			// Wait for Chrome DevTools endpoint.
+		}
 		await pause(100);
 	}
 	if (!pageTarget?.webSocketDebuggerUrl) {
@@ -443,6 +461,10 @@ try {
 	await session.send('Runtime.enable');
 	await session.send('DOM.enable');
 	await session.send('Network.enable');
+	await session.send('Network.setBypassServiceWorker', { bypass: true });
+	await session.send('Page.addScriptToEvaluateOnNewDocument', {
+		source: `try { delete Object.getPrototypeOf(navigator).serviceWorker; } catch {}`
+	});
 
 	/** @type {Array<{ url: string, status: number, method: string }>} */
 	const apiResponses = [];
@@ -548,8 +570,14 @@ try {
 	 */
 	async function navigateTo(url) {
 		const authCountBefore = apiResponses.filter((r) => r.url === '/api/auth').length;
-		const loaded = new Promise((resolveLoad) => {
+		const loaded = new Promise((resolveLoad, rejectLoad) => {
+			const timer = setTimeout(() => {
+				off();
+				rejectLoad(new Error(`Timed out waiting for Page.loadEventFired on ${url}`));
+			}, 15_000);
+			timer.unref();
 			const off = session.on('Page.loadEventFired', () => {
+				clearTimeout(timer);
 				off();
 				resolveLoad(undefined);
 			});
@@ -566,8 +594,14 @@ try {
 
 	async function reloadPage() {
 		const authCountBefore = apiResponses.filter((r) => r.url === '/api/auth').length;
-		const loaded = new Promise((resolveLoad) => {
+		const loaded = new Promise((resolveLoad, rejectLoad) => {
+			const timer = setTimeout(() => {
+				off();
+				rejectLoad(new Error('Timed out waiting for Page.loadEventFired on reload'));
+			}, 15_000);
+			timer.unref();
 			const off = session.on('Page.loadEventFired', () => {
+				clearTimeout(timer);
 				off();
 				resolveLoad(undefined);
 			});
@@ -802,7 +836,7 @@ try {
 		`Boolean(document.querySelector('.butler-panel button.action-button'))`,
 		'Basil sign-in action card'
 	);
-	await clickSelector('.butler-panel button[aria-label="Close chat"]');
+	await clickSelector('.butler-panel button[aria-label="Close dialog"]');
 	await waitFor(`!document.querySelector('.butler-panel')`, 'Basil closed');
 
 	// Navigate to Discover and start a photo scan (mock holds OpenAI vision open for 2.5s).
@@ -810,7 +844,7 @@ try {
 	const docRoot = await session.send('DOM.getDocument', { depth: 1 });
 	const fileInputNode = await session.send('DOM.querySelector', {
 		nodeId: docRoot.root.nodeId,
-		selector: 'input[type="file"][aria-label="Scan pantry ingredients from a photo"]'
+		selector: 'input[type="file"][aria-label="Scan ingredients"]'
 	});
 	assert.ok(fileInputNode.nodeId, 'Expected hidden scan file input node');
 	await session.send('DOM.setFileInputFiles', {
@@ -1132,19 +1166,26 @@ try {
 } finally {
 	cdp?.close();
 	if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
-		chrome.kill('SIGTERM');
-		const forceKill = setTimeout(() => {
-			if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
-				chrome.kill('SIGKILL');
-			}
-		}, 2_000);
-		forceKill.unref();
-		await new Promise((resolveExit) => chrome?.once('exit', resolveExit));
-		clearTimeout(forceKill);
+		try {
+			if (chrome.pid) process.kill(-chrome.pid, 'SIGKILL');
+		} catch {
+			chrome.kill('SIGKILL');
+		}
+		await Promise.race([
+			new Promise((resolveExit) => chrome?.once('exit', resolveExit)),
+			pause(2_000)
+		]);
 	}
 	if (server.exitCode === null && server.signalCode === null) {
 		server.kill('SIGTERM');
+		const forceServerKill = setTimeout(() => {
+			if (server.exitCode === null && server.signalCode === null) {
+				server.kill('SIGKILL');
+			}
+		}, 2_000);
+		forceServerKill.unref();
 		await new Promise((resolveExit) => server.once('exit', resolveExit));
+		clearTimeout(forceServerKill);
 	}
 	rmSync(workDir, { recursive: true, force: true });
 }
