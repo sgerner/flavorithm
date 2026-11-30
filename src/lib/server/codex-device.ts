@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRemoteJWKSet, customFetch, decodeJwt, jwtVerify } from 'jose';
 import { ApiError } from '#lib/server/db.ts';
+import { registerWrappedCatalogFetcher, unwrapCatalogFetcher } from './chatgpt-inference.ts';
 import {
 	getChatGPTAccount,
 	isSessionBindingActive,
@@ -347,13 +348,17 @@ export async function pollCodexDevice(
 	}
 }
 
+export function unwrapCodexSubscriptionFetch(fetcher: typeof fetch): typeof fetch | undefined {
+	return unwrapCatalogFetcher(fetcher);
+}
+
 /** Fixed Codex transport; only the two subscription API paths are remapped. */
 export function codexSubscriptionFetch(
 	accessToken: string,
 	accountId: string,
 	fetcher: typeof fetch
 ): typeof fetch {
-	return (async (input, init) => {
+	const wrapped = (async (input, init) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 		let target: string;
 		if (url === 'https://api.openai.com/v1/models')
@@ -368,4 +373,5 @@ export function codexSubscriptionFetch(
 		headers.set('originator', 'flavorithm');
 		return fetcher(target, { ...init, headers, redirect: 'error' });
 	}) as typeof fetch;
+	return registerWrappedCatalogFetcher(wrapped, fetcher);
 }
