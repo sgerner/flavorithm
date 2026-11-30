@@ -613,7 +613,12 @@ function createReactivePage(options?: {
 			prepareAIPhoto: preparePhoto
 		},
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}), activeFocusedElement: () => null },
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),

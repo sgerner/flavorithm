@@ -286,7 +286,12 @@ function compileServerModule(
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { activeFocusedElement: () => null, focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -1699,7 +1704,12 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { activeFocusedElement: () => null, focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {

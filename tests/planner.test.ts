@@ -406,7 +406,9 @@ function createModuleMap() {
 				if (!active || active === doc?.body || active === doc?.documentElement) return null;
 				return active;
 			},
-			focusTrap: () => ({})
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
@@ -615,7 +617,9 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 			}
 			return active;
 		},
-		focusTrap: () => ({})
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
 	};
 	const navigatorState = { onLine: options?.onLine ?? true };
 	let mobileViewport = false;

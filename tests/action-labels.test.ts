@@ -442,7 +442,12 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/focus.ts': { focusTrap: () => ({}), activeFocusedElement: () => null },
+	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
+	},
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
