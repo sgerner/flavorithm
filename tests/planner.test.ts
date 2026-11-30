@@ -171,15 +171,22 @@ function injectPlannerHook(svelteSource: string): string {
 		exportList,
 		exportPendingChanges,
 		startPantryEdit,
+		setPantryDraftName: (value: string) => {
+			if (pantryDraft) pantryDraft.name = value;
+		},
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
 		startEditingShoppingItem,
 		finishEditingShoppingItem,
 		cancelEditingShoppingItem,
+		setShoppingDraftName: (value: string) => {
+			if (editingShoppingDraft) editingShoppingDraft.name = value;
+		},
 		setShoppingDraftQuantity: (value: number | null) => {
 			if (editingShoppingDraft) editingShoppingDraft.quantity = value;
 		},
+		applyButler,
 		setShoppingEditingForSsr: (item: AppState['shopping'][number]) => {
 			editingShoppingId = item.id;
 			editingShoppingDraft = {
@@ -329,11 +336,14 @@ type PlannerHarnessApi = {
 	exportList: () => Promise<void>;
 	exportPendingChanges: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	setPantryDraftName: (value: string) => void;
 	setPantryDraftQuantity: (value: string) => void;
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	cancelEditingShoppingItem: () => Promise<void>;
+	setShoppingDraftName: (value: string) => void;
 	setShoppingDraftQuantity: (value: number | null) => void;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	pantryInput: string;
 	stagedScanFile: File | null;
@@ -2067,6 +2077,187 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 			api.kitchen.shopping.map((item) => item.id),
 			['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('applyButler keeps inline pantry and shopping draft saves outside Undo for navigation alone and combined mutation/navigation actions', async () => {
+	const harness = createReactivePlanner();
+	const { api } = harness;
+	const readToastUndo = () => api.toastUndo;
+	try {
+		// 1. Navigation alone with an open pantry draft commits the user's edit without offering Basil Undo.
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{ id: 'lot-olive-oil', name: 'olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
+			],
+			shopping: [{ id: 'shop-milk', name: 'milk', quantity: 1, unit: 'gallon', checked: false }]
+		};
+		api.page = 'pantry';
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftName('extra virgin olive oil');
+		api.setPantryDraftQuantity('3');
+		const preNavPantrySnapshot = JSON.stringify(api.kitchen);
+
+		const postNavPantrySnapshot = api.applyButler(
+			[{ type: 'navigate', page: 'planner' }],
+			preNavPantrySnapshot
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0]?.name, 'extra virgin olive oil');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 3);
+		assert.equal(postNavPantrySnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, '');
+		assert.equal(readToastUndo(), null);
+
+		// 2. Navigation alone with an open shopping draft commits the user's edit without offering Basil Undo.
+		api.page = 'shopping';
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setShoppingDraftName('oat milk');
+		api.setShoppingDraftQuantity(2);
+		const preNavShoppingSnapshot = JSON.stringify(api.kitchen);
+
+		const postNavShoppingSnapshot = api.applyButler(
+			[{ type: 'navigate', page: 'pantry' }],
+			preNavShoppingSnapshot
+		);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(api.kitchen.shopping[0]?.name, 'oat milk');
+		assert.equal(api.kitchen.shopping[0]?.quantity, 2);
+		assert.equal(postNavShoppingSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, '');
+		assert.equal(readToastUndo(), null);
+
+		// 3. Combined mutation + navigation with an open pantry draft commits the draft and Undo reverses only Basil's mutations.
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('5');
+		const preCombinedPantrySnapshot = JSON.stringify(api.kitchen);
+
+		const postCombinedPantrySnapshot = api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'basil-tahini',
+						name: 'tahini',
+						quantity: 2,
+						unit: 'jar',
+						category: 'Pantry'
+					}
+				},
+				{ type: 'preferences.update', preferences: { diet: 'Mediterranean' } },
+				{ type: 'navigate', page: 'planner' }
+			],
+			preCombinedPantrySnapshot
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 5);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'basil-tahini')?.quantity, 2);
+		assert.equal(api.kitchen.preferences.diet, 'Mediterranean');
+		assert.equal(postCombinedPantrySnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		const undoCombinedPantry = readToastUndo();
+		assert.equal(typeof undoCombinedPantry, 'function');
+
+		undoCombinedPantry!();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'basil-tahini'),
+			false
+		);
+		assert.equal(api.kitchen.preferences.diet, dataMod.defaultPreferences.diet);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity,
+			5,
+			'Expected inline pantry draft save to remain intact after Basil Undo'
+		);
+
+		// 4. Combined mutation + navigation with an open shopping draft commits the draft and Undo reverses only Basil's mutations.
+		api.page = 'shopping';
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setShoppingDraftName('barista oat milk');
+		api.setShoppingDraftQuantity(4);
+		const preCombinedShoppingSnapshot = JSON.stringify(api.kitchen);
+
+		const postCombinedShoppingSnapshot = api.applyButler(
+			[
+				{
+					type: 'shopping.upsert',
+					item: {
+						id: 'basil-lemons',
+						name: 'meyer lemons',
+						quantity: 6,
+						unit: 'each',
+						checked: false
+					}
+				},
+				{ type: 'navigate', page: 'pantry' }
+			],
+			preCombinedShoppingSnapshot
+		);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.name,
+			'barista oat milk'
+		);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.quantity, 4);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'basil-lemons')?.quantity, 6);
+		assert.equal(postCombinedShoppingSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		const undoCombinedShopping = readToastUndo();
+		assert.equal(typeof undoCombinedShopping, 'function');
+
+		undoCombinedShopping!();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'basil-lemons'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.name,
+			'barista oat milk'
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.quantity,
+			4,
+			'Expected inline shopping draft save to remain intact after Basil Undo'
+		);
+
+		// 5. Two-card sequence: mutation card followed by a separate navigation-only card with an open draft keeps Card 1's Undo scoped to Card 1.
+		api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'basil-capers',
+						name: 'capers',
+						quantity: 1,
+						unit: 'jar',
+						category: 'Pantry'
+					}
+				}
+			],
+			JSON.stringify(api.kitchen)
+		);
+		const undoFirstCard = readToastUndo();
+		assert.equal(typeof undoFirstCard, 'function');
+
+		await api.startPantryEdit(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')!);
+		api.setPantryDraftQuantity('8');
+		api.applyButler([{ type: 'navigate', page: 'planner' }], JSON.stringify(api.kitchen));
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 8);
+		assert.equal(readToastUndo(), undoFirstCard);
+
+		undoFirstCard!();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'basil-capers'),
+			false
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 8);
 	} finally {
 		harness.dispose();
 	}

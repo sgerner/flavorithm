@@ -6,6 +6,7 @@ import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
 	entitledChatGPTAccountId,
+	hasKitchenUndoDelta,
 	hasUnalteredTouchedEntities,
 	mergeKitchenUndo,
 	prepareGuestKitchenForAuth,
@@ -1157,5 +1158,120 @@ test('disjoint partner shopping or pantry edits during sync preserve post-apply 
 	assert.equal(
 		mergeKitchenUndo(appliedButlerKitchen, previousButlerKitchen, mealReferencingBasilRecipe),
 		null
+	);
+});
+
+test('inline draft saves committed by navigation stay outside the Basil Undo delta across navigation-only and combined mutation/navigation actions', async () => {
+	const user: User = {
+		id: 'user-inline-undo',
+		householdId: 'home-inline-undo',
+		name: 'Chef Inline',
+		email: 'inline@example.test'
+	};
+	let kitchen = sanitizeKitchenState(createNewUserState());
+	kitchen.pantry = [
+		{ id: 'lot-oil', name: 'olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
+	];
+	kitchen.shopping = [
+		{ id: 'shop-milk', name: 'milk', quantity: 1, unit: 'gallon', checked: false }
+	];
+
+	// 1. Navigation alone with an inline pantry or shopping draft save has zero command Undo delta.
+	const navPrevious = structuredClone(kitchen);
+	const navResult = applyButlerCommands(structuredClone(navPrevious), [
+		{ type: 'navigate', page: 'planner' }
+	]);
+	const navCommandApplied = structuredClone(navResult.state);
+	assert.equal(hasKitchenUndoDelta(navPrevious, navCommandApplied), false);
+
+	// 2. Combined mutation + navigation with an inline draft save + 500ms sync preserves inline draft on Undo.
+	let serverState = structuredClone(kitchen);
+	let serverEtag = 'v1';
+	const syncController = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(kitchen),
+		setState: (next) => {
+			kitchen = sanitizeKitchenState(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				serverState = validateKitchenState(state)!;
+				serverEtag = `v${Number(serverEtag.slice(1)) + 1}`;
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+	syncController.initialize(user, serverState, serverEtag);
+
+	const previousKitchen = structuredClone(kitchen);
+	const result = applyButlerCommands(structuredClone(previousKitchen), [
+		{
+			type: 'pantry.upsert',
+			item: { id: 'basil-tahini', name: 'tahini', quantity: 2, unit: 'jar', category: 'Pantry' }
+		},
+		{
+			type: 'shopping.upsert',
+			item: { id: 'basil-lemons', name: 'lemons', quantity: 4, unit: 'each', checked: false }
+		},
+		{ type: 'navigate', page: 'planner' }
+	]);
+	const commandAppliedState = structuredClone(result.state);
+	assert.equal(hasKitchenUndoDelta(previousKitchen, commandAppliedState), true);
+
+	// Simulate navigate() committing active pantry + shopping drafts after command application.
+	kitchen = structuredClone(result.state);
+	kitchen.pantry = kitchen.pantry.map((item) =>
+		item.id === 'lot-oil' ? { ...item, name: 'extra virgin olive oil', quantity: 3 } : item
+	);
+	kitchen.shopping = kitchen.shopping.map((item) =>
+		item.id === 'shop-milk' ? { ...item, name: 'oat milk', quantity: 2, unit: 'carton' } : item
+	);
+
+	// Sync the combined state (Basil mutations + committed inline drafts) to the server.
+	syncController.stage(sanitizeKitchenState(kitchen));
+	await syncController.sync();
+	assert.equal(serverState.pantry.find((item) => item.id === 'lot-oil')?.quantity, 3);
+	assert.equal(serverState.pantry.find((item) => item.id === 'basil-tahini')?.quantity, 2);
+
+	// Trigger post-sync Undo: Basil's additions revert while both inline draft saves remain intact.
+	const reverted = mergeKitchenUndo(commandAppliedState, previousKitchen, kitchen);
+	assert.ok(reverted, 'Expected Undo to succeed without reversing inline draft commits');
+	assert.equal(
+		reverted.pantry.some((item) => item.id === 'basil-tahini'),
+		false
+	);
+	assert.equal(
+		reverted.shopping.some((item) => item.id === 'basil-lemons'),
+		false
+	);
+	assert.deepEqual(
+		reverted.pantry.find((item) => item.id === 'lot-oil'),
+		{
+			id: 'lot-oil',
+			name: 'extra virgin olive oil',
+			quantity: 3,
+			unit: 'bottle',
+			category: 'Pantry'
+		}
+	);
+	assert.deepEqual(
+		reverted.shopping.find((item) => item.id === 'shop-milk'),
+		{
+			id: 'shop-milk',
+			name: 'oat milk',
+			quantity: 2,
+			unit: 'carton',
+			checked: false
+		}
 	);
 });

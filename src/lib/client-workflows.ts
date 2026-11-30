@@ -467,6 +467,13 @@ export async function runLocalAuthenticateWorkflow(options: {
 }
 
 /**
+ * Return true when command execution changed any kitchen collection or preference relative to previousState.
+ */
+export function hasKitchenUndoDelta(previousState: AppState, appliedState: AppState): boolean {
+	return !canonicalEqual(previousState, appliedState);
+}
+
+/**
  * Verify every lot, item, recipe, meal, and preference modified between previousState and
  * appliedState still matches appliedState in currentState before applying a three-way undo.
  */
