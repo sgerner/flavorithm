@@ -8,6 +8,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '#lib/action-labels.ts';
 import * as aiConnectionsMod from '#lib/ai-connections.ts';
 import * as aiContinuationMod from '#lib/ai-continuation.ts';
 import * as aiWorkflowsMod from '#lib/ai-workflows.ts';
@@ -525,6 +526,10 @@ const svelteClient = nodeRequire('svelte/internal/client') as {
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
+const rawDialogCloseButtonSource = readFileSync(
+	'src/lib/components/DialogCloseButton.svelte',
+	'utf8'
+);
 const rawFormFieldSource = readFileSync('src/lib/components/FormField.svelte', 'utf8');
 const rawModalDialogSource = readFileSync('src/lib/components/ModalDialog.svelte', 'utf8');
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
@@ -639,6 +644,7 @@ function compileSsrModule(
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': { focusTrap: () => ({}) },
@@ -673,6 +679,7 @@ function compileSsrModule(
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -731,12 +738,18 @@ function compileSsrModule(
 	return { exports, sandbox };
 }
 
+const dialogCloseButtonSsr = compileSsrModule(
+	'src/lib/components/DialogCloseButton.svelte',
+	rawDialogCloseButtonSource
+);
 const formFieldSsr = compileSsrModule('src/lib/components/FormField.svelte', rawFormFieldSource);
 const modalDialogSsr = compileSsrModule(
 	'src/lib/components/ModalDialog.svelte',
-	rawModalDialogSource
+	rawModalDialogSource,
+	{ '#lib/components/DialogCloseButton.svelte': dialogCloseButtonSsr.exports }
 );
 const pageSsr = compileSsrModule('src/routes/+page.svelte', hookedPageSource, {
+	'#lib/components/DialogCloseButton.svelte': dialogCloseButtonSsr.exports,
 	'#lib/components/FormField.svelte': formFieldSsr.exports,
 	'#lib/components/ModalDialog.svelte': modalDialogSsr.exports
 });
@@ -856,6 +869,7 @@ function createReactiveWorkflowPage(
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': {
 			...coverUploadMod,
 			prepareAIPhoto: async () => tinyPng
@@ -864,6 +878,7 @@ function createReactiveWorkflowPage(
 		'#lib/focus.ts': { focusTrap: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
