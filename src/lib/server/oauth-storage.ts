@@ -485,18 +485,16 @@ export function persistRefreshedChatGPTCredentials(input: {
 	accountId: string;
 	leaseToken: string;
 	credentials: ChatGPTCredentials;
+	credentialEnvelope?: string;
 	expiresAt: number;
 	earliestRefreshAt: number;
 	scopes: string[];
 }): boolean {
 	const account = getChatGPTAccount(input.userId, input.accountId);
 	if (!account) return false;
-	const envelope = encryptChatGPTCredentials(
-		input.userId,
-		input.accountId,
-		account.mode,
-		input.credentials
-	);
+	const envelope =
+		input.credentialEnvelope ??
+		encryptChatGPTCredentials(input.userId, input.accountId, account.mode, input.credentials);
 	const result = db
 		.prepare(
 			`

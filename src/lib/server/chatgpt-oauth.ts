@@ -21,6 +21,7 @@ import {
 	decodeHostedEncryptionKey,
 	decryptChatGPTCredentials,
 	deferChatGPTRefresh,
+	encryptChatGPTCredentials,
 	ensureChatGPTHostId,
 	getChatGPTAccount,
 	isSessionBindingActive,
@@ -126,6 +127,7 @@ type ResolvedChatGPTAccess = {
 	accessToken: string;
 	clientId: string;
 	codexAccountId?: string;
+	credentialEnvelope: string;
 };
 
 type InFlightRefresh = {
@@ -1423,7 +1425,8 @@ function inspectAccountForRefresh(input: {
 	const resolved: ResolvedChatGPTAccess = {
 		accessToken: credentials.accessToken,
 		clientId: connected.clientId,
-		codexAccountId: credentials.codexAccountId
+		codexAccountId: credentials.codexAccountId,
+		credentialEnvelope: connected.credentialEnvelope
 	};
 	if (input.force) {
 		if (
@@ -1587,14 +1590,17 @@ async function refreshAccountAccessToken(
 						if (
 							latest?.credentialEnvelope &&
 							latest.credentialEnvelope !== failedEnvelope &&
-							latest.expiresAt > Date.now()
+							latest.expiresAt > Date.now() &&
+							(latest.scopes.includes('chatgpt.tokens.use.direct') ||
+								latest.clientId === CODEX_CLIENT_ID)
 						) {
 							try {
 								const rotated = decryptAccountCredentials(userId, latest);
 								return {
 									accessToken: rotated.accessToken,
 									clientId: latest.clientId,
-									codexAccountId: rotated.codexAccountId
+									codexAccountId: rotated.codexAccountId,
+									credentialEnvelope: latest.credentialEnvelope
 								};
 							} catch {
 								// Fall through if the replacement envelope cannot be decrypted.
@@ -1646,11 +1652,18 @@ async function refreshAccountAccessToken(
 					: typeof refreshResult.scope === 'string'
 						? scopesFrom(refreshResult.scope)
 						: account.scopes;
+			const credentialEnvelope = encryptChatGPTCredentials(
+				userId,
+				account.id,
+				account.mode,
+				nextCredentials
+			);
 			const saved = persistRefreshedChatGPTCredentials({
 				userId,
 				accountId: account.id,
 				leaseToken,
 				credentials: nextCredentials,
+				credentialEnvelope,
 				expiresAt: Date.now() + expiresIn * 1000,
 				earliestRefreshAt: parseEarliestRefreshAt(refreshResult.earliest_refresh_at),
 				scopes
@@ -1674,7 +1687,8 @@ async function refreshAccountAccessToken(
 			return {
 				accessToken: nextCredentials.accessToken,
 				clientId: account.clientId,
-				codexAccountId: nextCredentials.codexAccountId
+				codexAccountId: nextCredentials.codexAccountId,
+				credentialEnvelope
 			};
 		} finally {
 			releaseChatGPTRefreshLease(userId, preLease.account.id, leaseToken);
@@ -1689,11 +1703,21 @@ async function refreshAccountAccessToken(
 
 async function resolveChatGPTAccess(
 	userId: string,
-	accountId: string
+	accountId: string,
+	staleCredentialEnvelope?: string
 ): Promise<ResolvedChatGPTAccess> {
 	const key = `${userId}:${accountId}`;
 	const existing = refreshPromises.get(key);
-	if (existing) return existing.promise;
+	if (existing) {
+		if (!staleCredentialEnvelope) return existing.promise;
+		const candidate = await existing.promise;
+		if (candidate.credentialEnvelope !== staleCredentialEnvelope) return candidate;
+		const afterWait = refreshPromises.get(key);
+		if (afterWait && afterWait !== existing) {
+			const nextCandidate = await afterWait.promise;
+			if (nextCandidate.credentialEnvelope !== staleCredentialEnvelope) return nextCandidate;
+		}
+	}
 	const entry: InFlightRefresh = {
 		promise: refreshAccountAccessToken(userId, accountId),
 		forced: false
@@ -1713,9 +1737,13 @@ export async function getChatGPTAccessToken(userId: string, accountId: string): 
 async function forceRefreshChatGPTAccess(
 	userId: string,
 	accountId: string,
-	rejectedAccessToken?: string
+	rejectedAccessToken?: string,
+	staleCredentialEnvelope?: string
 ): Promise<ResolvedChatGPTAccess> {
 	const key = `${userId}:${accountId}`;
+	const isUsableCandidate = (candidate: ResolvedChatGPTAccess) =>
+		(!rejectedAccessToken || candidate.accessToken !== rejectedAccessToken) &&
+		(!staleCredentialEnvelope || candidate.credentialEnvelope !== staleCredentialEnvelope);
 	const matchesForcedTarget = (entry: InFlightRefresh) =>
 		entry.forced &&
 		(!rejectedAccessToken ||
@@ -1724,16 +1752,19 @@ async function forceRefreshChatGPTAccess(
 
 	const existing = refreshPromises.get(key);
 	if (existing) {
-		if (matchesForcedTarget(existing)) {
+		if (matchesForcedTarget(existing) && !staleCredentialEnvelope) {
 			return existing.promise;
 		}
 		const candidate = await existing.promise;
-		if (!rejectedAccessToken || candidate.accessToken !== rejectedAccessToken) {
+		if (isUsableCandidate(candidate)) {
 			return candidate;
 		}
 		const afterWait = refreshPromises.get(key);
 		if (afterWait && afterWait !== existing && matchesForcedTarget(afterWait)) {
-			return afterWait.promise;
+			const nextCandidate = await afterWait.promise;
+			if (isUsableCandidate(nextCandidate)) {
+				return nextCandidate;
+			}
 		}
 	}
 
@@ -1803,12 +1834,18 @@ function clearCredentialsUnderLease(input: {
 	}
 }
 
-function clearMissingCodexAccountCredentials(userId: string, accountId: string): void {
+function clearMissingCodexAccountCredentials(
+	userId: string,
+	accountId: string,
+	expectedCredentialEnvelope?: string
+): void {
 	clearCredentialsUnderLease({
 		userId,
 		accountId,
 		skipPreLeaseRead: true,
 		shouldClear: (latest) =>
+			(expectedCredentialEnvelope === undefined ||
+				latest.credentialEnvelope === expectedCredentialEnvelope) &&
 			latest.clientId === CODEX_CLIENT_ID &&
 			!decryptChatGPTCredentials(userId, latest.id, latest.mode, latest.credentialEnvelope)
 				.codexAccountId
@@ -1859,11 +1896,29 @@ function buildChatGPTConnection(
 	fetcher: typeof fetch,
 	resolved: ResolvedChatGPTAccess
 ) {
-	if (resolved.clientId !== CODEX_CLIENT_ID) {
+	const account = requireConnectedAccount(getChatGPTAccount(userId, accountId));
+	if (
+		account.credentialEnvelope !== resolved.credentialEnvelope ||
+		account.clientId !== resolved.clientId ||
+		account.expiresAt <= Date.now()
+	) {
+		return null;
+	}
+	if (
+		!account.scopes.includes('chatgpt.tokens.use.direct') &&
+		account.clientId !== CODEX_CLIENT_ID
+	) {
+		throw new ChatGPTOAuthError(
+			403,
+			'ChatGPT plan access was not approved for this account.',
+			'chatgpt_plan_scope_missing'
+		);
+	}
+	if (account.clientId !== CODEX_CLIENT_ID) {
 		return { accessToken: resolved.accessToken, fetcher, codex: false };
 	}
 	if (!resolved.codexAccountId) {
-		clearMissingCodexAccountCredentials(userId, accountId);
+		clearMissingCodexAccountCredentials(userId, account.id, account.credentialEnvelope);
 		throw new ChatGPTOAuthError(
 			401,
 			'Reconnect your Codex subscription.',
@@ -1877,13 +1932,39 @@ function buildChatGPTConnection(
 	};
 }
 
+async function resolveVerifiedChatGPTConnection(
+	userId: string,
+	accountId: string,
+	fetcher: typeof fetch,
+	options?: { force?: boolean; rejectedAccessToken?: string }
+) {
+	let staleCredentialEnvelope: string | undefined;
+	for (let attempt = 0; attempt < 3; attempt += 1) {
+		const resolved = options?.force
+			? await forceRefreshChatGPTAccess(
+					userId,
+					accountId,
+					options.rejectedAccessToken,
+					staleCredentialEnvelope
+				)
+			: await resolveChatGPTAccess(userId, accountId, staleCredentialEnvelope);
+		const connection = buildChatGPTConnection(userId, accountId, fetcher, resolved);
+		if (connection) return connection;
+		staleCredentialEnvelope = resolved.credentialEnvelope;
+	}
+	throw new ChatGPTOAuthError(
+		503,
+		'ChatGPT access is being refreshed. Please retry shortly.',
+		'chatgpt_refresh_in_progress'
+	);
+}
+
 export async function getChatGPTConnection(
 	userId: string,
 	accountId: string,
 	fetcher: typeof fetch
 ) {
-	const resolved = await resolveChatGPTAccess(userId, accountId);
-	return buildChatGPTConnection(userId, accountId, fetcher, resolved);
+	return resolveVerifiedChatGPTConnection(userId, accountId, fetcher);
 }
 
 export async function withChatGPTConnection<T>(
@@ -1906,17 +1987,18 @@ export async function withChatGPTConnection<T>(
 			}
 			throw error;
 		}
-		const refreshed = await forceRefreshChatGPTAccess(userId, accountId, connection.accessToken);
-		const refreshedToken = refreshed.accessToken;
-		connection = buildChatGPTConnection(userId, accountId, fetcher, refreshed);
+		connection = await resolveVerifiedChatGPTConnection(userId, accountId, fetcher, {
+			force: true,
+			rejectedAccessToken: connection.accessToken
+		});
 		try {
 			return await operation(connection);
 		} catch (retryError) {
 			if (retryError instanceof ChatGPTInferenceError) {
 				if (retryError.status === 401 && !options?.sharedHost) {
-					clearUnusableChatGPTCredentials(userId, accountId, refreshedToken);
+					clearUnusableChatGPTCredentials(userId, accountId, connection.accessToken);
 				} else if (retryError.code === 'subscription_sharing_invalid_user') {
-					Object.assign(retryError, { rejectedAccessToken: refreshedToken });
+					Object.assign(retryError, { rejectedAccessToken: connection.accessToken });
 				}
 			}
 			throw retryError;
