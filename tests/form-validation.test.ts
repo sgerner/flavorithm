@@ -179,6 +179,64 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 	assert.equal(clean.hasErrors, false);
 	assert.equal(clean.summary, '');
 
+	const uploadedCoverPath = `/api/recipe-covers/${'a'.repeat(64)}`;
+	for (const validImage of [
+		'',
+		'   ',
+		uploadedCoverPath,
+		`  ${uploadedCoverPath}  `,
+		'https://cdn.example.com/photos/herb-soup.jpg',
+		'https://93.184.216.34/photos/herb-soup.jpg',
+		'https://[2606:4700:4700::1111]/photos/herb-soup.jpg'
+	]) {
+		const validCheck = validateRecipeDraftFields(
+			{ ...base, image: validImage },
+			{
+				tagsText: base.tags.join(', '),
+				checkImage: true,
+				coverPathPattern: COVER_PATH
+			}
+		);
+		assert.equal(validCheck.hasErrors, false, `expected valid image: ${validImage}`);
+		assert.equal(validCheck.image, '');
+	}
+
+	const withoutCoverPattern = validateRecipeDraftFields(
+		{ ...base, image: uploadedCoverPath },
+		{ checkImage: true }
+	);
+	assert.equal(withoutCoverPattern.hasErrors, true);
+	assert.match(withoutCoverPattern.image, /public HTTPS image URL/i);
+
+	for (const nonPublicImage of [
+		'https://localhost/photo.jpg',
+		'https://sub.localhost/photo.jpg',
+		'https://kitchen.local/photo.jpg',
+		'https://cdn.example.com./photo.jpg',
+		'https://cdn.example.com:8443/photo.jpg',
+		'https://127.0.0.1/photo.jpg',
+		'https://10.0.0.8/photo.jpg',
+		'https://172.16.0.4/photo.jpg',
+		'https://192.168.1.20/photo.jpg',
+		'https://169.254.169.254/latest/meta-data',
+		'https://[::1]/photo.jpg',
+		'https://[fc00::1]/photo.jpg',
+		'https://[::ffff:127.0.0.1]/photo.jpg'
+	]) {
+		const privateCheck = validateRecipeDraftFields(
+			{ ...base, image: nonPublicImage },
+			{
+				tagsText: base.tags.join(', '),
+				checkImage: true,
+				coverPathPattern: COVER_PATH
+			}
+		);
+		assert.equal(privateCheck.hasErrors, true, `expected invalid image: ${nonPublicImage}`);
+		assert.equal(privateCheck.errorCount, 1);
+		assert.equal(privateCheck.image, 'Use a public HTTPS image URL, or leave it blank.');
+		assert.equal(privateCheck.summary, 'Fix Image URL before saving.');
+	}
+
 	const broken = structuredClone(base);
 	broken.title = '   ';
 	broken.time = 0;
@@ -742,22 +800,50 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		{ './FormField.svelte': formFieldMod, ...dialogPrimitivesMap }
 	);
 	editorCompiled.sandbox.__onEditorInit = undefined;
+	const editorPublicCoverRecipe = {
+		...structuredClone(sampleRecipe),
+		image: 'https://cdn.example.com/covers/public-pasta.jpg'
+	};
 	const editorCleanHtml = render(editorCompiled.exports.default, {
 		props: {
-			recipe: sampleRecipe,
+			recipe: editorPublicCoverRecipe,
 			mode: 'edit',
 			canUploadCover: true,
 			cancel: () => {},
 			save: () => {}
 		}
 	}).body;
-	assertValidRenderedAccessibility(editorCleanHtml, 'RecipeEditor clean');
+	const editorCleanTags = assertValidRenderedAccessibility(editorCleanHtml, 'RecipeEditor clean');
+	assert.equal(getTagById(editorCleanTags, 'editor-image')?.attrs['aria-invalid'], 'false');
+	assert.equal(
+		getTagById(editorCleanTags, 'editor-image')?.attrs['aria-describedby'],
+		'editor-image-help'
+	);
+
+	const editorUploadedCoverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
+	const editorUploadedHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: { ...structuredClone(sampleRecipe), image: editorUploadedCoverPath },
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorUploadedTags = assertValidRenderedAccessibility(
+		editorUploadedHtml,
+		'RecipeEditor uploaded cover'
+	);
+	assert.equal(getTagById(editorUploadedTags, 'editor-image'), undefined);
+	assert.ok(
+		editorUploadedTags.some((t) => t.tag === 'img' && t.attrs.src === editorUploadedCoverPath)
+	);
 
 	const brokenRecipe = structuredClone(sampleRecipe);
 	brokenRecipe.title = '   ';
 	brokenRecipe.time = 0;
 	brokenRecipe.servings = 0;
-	brokenRecipe.image = 'http://insecure.example/cover.jpg';
+	brokenRecipe.image = 'https://127.0.0.1/private-cover.jpg';
 	brokenRecipe.ingredients = [{ name: '', quantity: 0, unit: '' }];
 	brokenRecipe.steps = ['   '];
 	brokenRecipe.nutrition.calories = -5;
@@ -777,6 +863,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'RecipeEditor invalid'
 	);
 	assert.equal(getTagById(editorInvalidTags, 'editor-title')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(editorInvalidTags, 'editor-image')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-image')?.attrs['aria-describedby'],
+		'editor-image-help editor-image-error'
+	);
 	assert.equal(
 		getTagById(editorInvalidTags, 'editor-tags')?.attrs['aria-describedby'],
 		'editor-tags-help editor-tags-error'
@@ -2154,6 +2245,197 @@ test('RecipeImport draft review renders cover-picker and promotes attached sessi
 		assert.equal(uploadedBlobs.length, 1);
 		assert.equal(importApi.session.draft?.image, uploadedCoverPath);
 		assert.equal(fakeInput.value, '');
+
+		// Uploaded cover saves cleanly without re-uploading, local/private HTTPS URLs are blocked, and public HTTPS URLs save trimmed.
+		uploadedBlobs = [];
+		await importApi.saveDraft(submitEvent);
+		assert.equal(uploadedBlobs.length, 0);
+		assert.equal(savedRecipes.length, 3);
+		assert.equal(savedRecipes[2].image, uploadedCoverPath);
+
+		for (const disallowedUrl of [
+			'https://localhost/internal.jpg',
+			'https://127.0.0.1/private.jpg',
+			'https://192.168.1.20/router.jpg',
+			'https://[::1]/loopback.jpg'
+		]) {
+			importApi.session.draft!.image = disallowedUrl;
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedRecipes.length, 3, `expected ${disallowedUrl} to be blocked`);
+		}
+
+		importApi.session.draft!.image = '  https://cdn.example.com/imported-cover.jpg  ';
+		await importApi.saveDraft(submitEvent);
+		assert.equal(savedRecipes.length, 4);
+		assert.equal(savedRecipes[3].image, 'https://cdn.example.com/imported-cover.jpg');
+	} finally {
+		dispose();
+	}
+});
+
+test('RecipeEditor saveDraft enforces public HTTPS constraints on external cover URLs while allowing same-origin uploaded covers', async () => {
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onRecipeEditorTestInit?.({
+			get draft() { return draft; },
+			get submitted() { return submitted; },
+			get validation() { return validation; },
+			setFormEl(el: HTMLFormElement) { formEl = el; },
+			saveDraft,
+			uploadCover
+		});`
+	);
+	const scriptEnd =
+		hookedEditor.indexOf('</script>', hookedEditor.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedEditor.slice(0, scriptEnd), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const uploadedCoverPath = `/api/recipe-covers/${'e'.repeat(64)}`;
+	const savedRecipes: Recipe[] = [];
+	let focusedInvalidCount = 0;
+
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'./FormField.svelte': { default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/cover-upload.ts': {
+			...coverUploadMod,
+			prepareCover: async () => new Blob(['editor-jpeg'], { type: 'image/jpeg' })
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod
+	};
+
+	const exports: { default?: any } = {};
+	let editorApi!: {
+		readonly draft: Recipe;
+		readonly submitted: boolean;
+		readonly validation: formValidationMod.RecipeDraftValidation;
+		setFormEl: (el: HTMLFormElement) => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+		uploadCover: (event: Event) => Promise<void>;
+	};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Blob,
+		File,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		fetch: async (url: string, init?: RequestInit) => {
+			assert.equal(url, '/api/recipe-covers');
+			assert.equal(init?.method, 'POST');
+			return Response.json({ image: uploadedCoverPath });
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onRecipeEditorTestInit = (captured: typeof editorApi) => {
+		editorApi = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+
+	const initialRecipe = structuredClone(createInitialState().recipes[0]);
+	initialRecipe.image = '';
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(
+			{},
+			{
+				recipe: initialRecipe,
+				mode: 'edit',
+				canUploadCover: true,
+				cancel: () => {},
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				}
+			}
+		);
+	});
+
+	try {
+		editorApi.setFormEl({
+			querySelector: () => ({
+				closest: () => null,
+				scrollIntoView: () => {},
+				focus: () => {
+					focusedInvalidCount += 1;
+				}
+			})
+		} as unknown as HTMLFormElement);
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+		// 1. Local, private, loopback, metadata, non-standard port, and non-public IPv6 URLs are rejected.
+		for (const nonPublicUrl of [
+			'https://localhost/cover.jpg',
+			'https://kitchen.local/cover.jpg',
+			'https://127.0.0.1/cover.jpg',
+			'https://10.0.0.8/cover.jpg',
+			'https://192.168.1.20/cover.jpg',
+			'https://169.254.169.254/latest/meta-data',
+			'https://[::1]/cover.jpg',
+			'https://[fc00::1]/cover.jpg',
+			'https://cdn.example.com:8443/cover.jpg'
+		]) {
+			editorApi.draft.image = nonPublicUrl;
+			await editorApi.saveDraft(submitEvent);
+			assert.equal(savedRecipes.length, 0, `expected ${nonPublicUrl} not to save`);
+			assert.equal(editorApi.submitted, true);
+			assert.equal(editorApi.validation.image, 'Use a public HTTPS image URL, or leave it blank.');
+		}
+		assert.equal(focusedInvalidCount, 9);
+
+		// 2. Public HTTPS cover URLs pass validation and save trimmed.
+		editorApi.draft.image = '  https://cdn.example.com/covers/herb-pasta.jpg  ';
+		await editorApi.saveDraft(submitEvent);
+		assert.equal(editorApi.submitted, false);
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].image, 'https://cdn.example.com/covers/herb-pasta.jpg');
+
+		// 3. Same-origin uploaded cover paths (/api/recipe-covers/<sha256>) stay valid via uploadCover and direct draft state.
+		const fakeInput = {
+			files: [new File(['raw'], 'cover.jpg', { type: 'image/jpeg' })],
+			value: 'C:\\fakepath\\cover.jpg'
+		};
+		await editorApi.uploadCover({ currentTarget: fakeInput } as unknown as Event);
+		assert.equal(editorApi.draft.image, uploadedCoverPath);
+		await editorApi.saveDraft(submitEvent);
+		assert.equal(savedRecipes.length, 2);
+		assert.equal(savedRecipes[1].image, uploadedCoverPath);
 	} finally {
 		dispose();
 	}

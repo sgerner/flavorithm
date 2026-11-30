@@ -384,7 +384,7 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 	);
 });
 
-test('validateRecipeDraft trims and validates empty, cover-path, and credential-free HTTPS images while rejecting unsafe values', () => {
+test('validateRecipeDraft trims and validates empty, cover-path, and public HTTPS images while rejecting local, private, or unsafe values', () => {
 	const coverId = `/api/recipe-covers/${'a'.repeat(64)}`;
 	for (const [raw, expected] of [
 		['', ''],
@@ -393,6 +393,11 @@ test('validateRecipeDraft trims and validates empty, cover-path, and credential-
 		[
 			'  https://cdn.example.com/recipes/stew.jpg?w=1200  ',
 			'https://cdn.example.com/recipes/stew.jpg?w=1200'
+		],
+		['https://93.184.216.34/recipes/stew.jpg', 'https://93.184.216.34/recipes/stew.jpg'],
+		[
+			'https://[2606:4700:4700::1111]/recipes/stew.jpg',
+			'https://[2606:4700:4700::1111]/recipes/stew.jpg'
 		]
 	] as const) {
 		assert.equal(isValidRecipeImage(raw), true, `expected valid image: ${raw}`);
@@ -408,6 +413,22 @@ test('validateRecipeDraft trims and validates empty, cover-path, and credential-
 		'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
 		'http://cdn.example.com/stew.jpg',
 		'https://chef:secret@cdn.example.com/stew.jpg',
+		'https://cdn.example.com:8443/stew.jpg',
+		'https://cdn.example.com./stew.jpg',
+		'https://localhost/stew.jpg',
+		'https://sub.localhost/stew.jpg',
+		'https://kitchen.local/stew.jpg',
+		'https://127.0.0.1/stew.jpg',
+		'https://10.0.0.8/stew.jpg',
+		'https://172.16.4.2/stew.jpg',
+		'https://192.168.1.20/stew.jpg',
+		'https://100.64.0.10/stew.jpg',
+		'https://169.254.169.254/latest/meta-data',
+		'https://2130706433/stew.jpg',
+		'https://[::1]/stew.jpg',
+		'https://[fc00::1]/stew.jpg',
+		'https://[fe80::1]/stew.jpg',
+		'https://[::ffff:127.0.0.1]/stew.jpg',
 		'/images/local-cover.svg',
 		`/api/recipe-covers/${'A'.repeat(64)}`,
 		`https://cdn.example.com/${'x'.repeat(4_000)}`

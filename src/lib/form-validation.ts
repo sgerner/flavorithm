@@ -7,6 +7,7 @@ import {
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
+	isValidRecipeImage,
 	isValidServings
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
@@ -310,21 +311,9 @@ export function validateRecipeDraftFields(
 		record('Description');
 	}
 
-	if (options.checkImage) {
-		const image = draft.image.trim();
-		if (image && !(options.coverPathPattern && options.coverPathPattern.test(image))) {
-			let validUrl = false;
-			try {
-				const parsed = new URL(image);
-				validUrl = parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-			} catch {
-				validUrl = false;
-			}
-			if (!validUrl || image.length > 4_000) {
-				result.image = 'Use a public HTTPS image URL, or leave it blank.';
-				record('Image URL');
-			}
-		}
+	if (options.checkImage && !isValidRecipeImage(draft.image, options.coverPathPattern ?? null)) {
+		result.image = 'Use a public HTTPS image URL, or leave it blank.';
+		record('Image URL');
 	}
 
 	if (options.tagsText !== undefined) {
