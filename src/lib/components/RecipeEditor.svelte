@@ -348,7 +348,6 @@
 <ModalDialog
 	dialogClass="flavor-dialog wide capture-dialog recipe-editor-dialog"
 	labelledBy="recipe-editor-title"
-	closeLabel="Close recipe editor"
 	{returnFocus}
 	{fallbackFocus}
 	onclose={() => void requestCancel()}
@@ -810,12 +809,15 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
+	#recipe-editor-title {
+		margin-right: 44px;
+	}
 	.draft-summary :global(.full-field) {
 		grid-column: 1 / -1;
 	}
 	@media (max-width: 650px) {
 		:global(.flavor-dialog.wide.recipe-editor-dialog) {
-			padding: 28px 16px 20px;
+			padding: 48px 16px max(20px, env(safe-area-inset-bottom));
 		}
 		.editor-alert-actions button {
 			width: 100%;
