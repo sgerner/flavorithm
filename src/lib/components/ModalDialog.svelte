@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { X } from '@lucide/svelte';
+	import { CLOSE_DIALOG_LABEL } from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import { focusTrap, type FocusTrapOptions } from '#lib/focus.ts';
 	import { backdropMotion, dialogMotion } from '#lib/motion.ts';
 
@@ -8,7 +9,7 @@
 		onclose,
 		label,
 		labelledBy,
-		closeLabel = 'Close dialog',
+		closeLabel = CLOSE_DIALOG_LABEL,
 		dialogClass = 'flavor-dialog',
 		closeClass = 'icon-button dialog-close',
 		closeIconSize = 21,
@@ -54,9 +55,12 @@
 		onkeydown={handleKeydown}
 	>
 		{@render header?.()}
-		<button type="button" class={closeClass} onclick={onclose} aria-label={closeLabel}>
-			<X size={closeIconSize} />
-		</button>
+		<DialogCloseButton
+			class={closeClass}
+			size={closeIconSize}
+			label={closeLabel}
+			onclick={onclose}
+		/>
 		{#key viewKey}
 			{@render children()}
 		{/key}
