@@ -163,9 +163,35 @@ function firstActivePending(records: PendingJournalRecord[]): PendingKitchen | u
 	return unfolded.length ? orderPendingJournalRecords(unfolded)[0].pending : undefined;
 }
 
+let cachedConfirmedRaw = '';
+let cachedConfirmedUserId = '';
+let cachedConfirmedHouseholdId = '';
+let cachedConfirmedValue: ConfirmedKitchen | null = null;
+
+function cloneConfirmedKitchen(confirmed: ConfirmedKitchen): ConfirmedKitchen {
+	return {
+		userId: confirmed.userId,
+		householdId: confirmed.householdId,
+		state: clone(confirmed.state),
+		...(confirmed.rawState ? { rawState: clone(confirmed.rawState) } : {}),
+		etag: confirmed.etag,
+		updatedAt: confirmed.updatedAt
+	};
+}
+
 function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitchen | null {
 	try {
-		const value = JSON.parse(storage.getItem(confirmedKey(identity)) || 'null');
+		const raw = storage.getItem(confirmedKey(identity));
+		if (!raw) return null;
+		if (
+			cachedConfirmedValue &&
+			raw === cachedConfirmedRaw &&
+			identity.userId === cachedConfirmedUserId &&
+			identity.householdId === cachedConfirmedHouseholdId
+		) {
+			return cloneConfirmedKitchen(cachedConfirmedValue);
+		}
+		const value = JSON.parse(raw);
 		if (
 			value?.userId !== identity.userId ||
 			value?.householdId !== identity.householdId ||
@@ -174,9 +200,9 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 		) {
 			return null;
 		}
-		const rawState = clone(value.state);
+		const rawState = value.state as AppState;
 		const normalizedState = isKitchenState(rawState) ? rawState : sanitizeKitchenState(rawState);
-		return {
+		const confirmed: ConfirmedKitchen = {
 			userId: value.userId,
 			householdId: value.householdId,
 			state: normalizedState,
@@ -184,6 +210,11 @@ function readConfirmed(storage: StorageLike, identity: Identity): ConfirmedKitch
 			etag: value.etag,
 			updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0
 		};
+		cachedConfirmedRaw = raw;
+		cachedConfirmedUserId = identity.userId;
+		cachedConfirmedHouseholdId = identity.householdId;
+		cachedConfirmedValue = cloneConfirmedKitchen(confirmed);
+		return confirmed;
 	} catch {
 		return null;
 	}
@@ -198,6 +229,7 @@ function hasUnretiredJournalVersion(
 			try {
 				const raw = storage.getItem(entry.key);
 				if (!raw) continue;
+				if (entry.raw !== undefined && raw === entry.raw) return true;
 				const parsed = JSON.parse(raw) as PendingKitchen;
 				if (
 					parsed &&
