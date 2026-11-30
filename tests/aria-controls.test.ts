@@ -8,6 +8,7 @@ import * as svelteAnimate from 'svelte/animate';
 import { compile, parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -379,15 +380,24 @@ const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
+const dialogCloseSource = readRepoFile('src/lib/components/DialogCloseButton.svelte');
+const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
+const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
+const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
 
-const baseModMap: Record<string, unknown> = {
+const coreModMap: Record<string, unknown> = {
 	svelte,
 	'svelte/animate': svelteAnimate,
 	'svelte/internal/client': svelteClient,
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/focus.ts': {
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
+	},
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -398,14 +408,42 @@ const baseModMap: Record<string, unknown> = {
 	}
 };
 
+const DialogCloseButtonServer = loadServerComponent(
+	compileServerComponent(dialogCloseSource, 'DialogCloseButton.svelte'),
+	coreModMap
+);
+coreModMap['#lib/components/DialogCloseButton.svelte'] = {
+	__esModule: true,
+	default: DialogCloseButtonServer
+};
+
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(toggleSource, 'ToggleButton.svelte'),
-	baseModMap
+	coreModMap
 );
 const DisclosureButtonServer = loadServerComponent(
 	compileServerComponent(disclosureSource, 'DisclosureButton.svelte'),
-	baseModMap
+	coreModMap
 );
+const ModalDialogServer = loadServerComponent(
+	compileServerComponent(modalDialogSource, 'ModalDialog.svelte'),
+	coreModMap
+);
+const MobileDrawerServer = loadServerComponent(
+	compileServerComponent(mobileDrawerSource, 'MobileDrawer.svelte'),
+	coreModMap
+);
+const FormFieldServer = loadServerComponent(
+	compileServerComponent(formFieldSource, 'FormField.svelte'),
+	coreModMap
+);
+
+const baseModMap: Record<string, unknown> = {
+	...coreModMap,
+	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+};
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;

@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import {
-		X,
 		Send,
 		Check,
 		RotateCcw,
@@ -13,6 +12,9 @@
 		ArrowRight,
 		Pause
 	} from '@lucide/svelte';
+	import { BASIL_CHAT_LABEL } from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
+	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
@@ -24,7 +26,7 @@
 		type ButlerChatResult,
 		type ButlerTurn as Turn
 	} from '#lib/butler-chat.ts';
-	import { focusTrap } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, focusTrap } from '#lib/focus.ts';
 	import type { AppState, Recipe } from '#lib/types.ts';
 
 	let {
@@ -222,11 +224,16 @@
 					: 'smooth'
 		});
 	}
+	function focusLauncherIfInteractive() {
+		if (launcher?.isConnected && !launcher.closest?.('[inert], [hidden]')) {
+			launcher.focus({ preventScroll: true });
+		}
+	}
 	export async function close() {
 		resetReaction();
 		open = false;
 		await tick();
-		if (!launcher?.closest('[inert]')) launcher?.focus();
+		focusLauncherIfInteractive();
 	}
 	export async function reopen(fallbackPrompt = '') {
 		await tick();
@@ -236,16 +243,16 @@
 		input?.focus();
 	}
 	async function toggle() {
-		open = !open;
 		if (open) {
-			await tick();
-			input?.focus();
-		} else {
-			await tick();
-			launcher?.focus();
+			await close();
+			return;
 		}
+		open = true;
+		await tick();
+		input?.focus();
 	}
 	function clear() {
+		if (working || messages.length === 0) return;
 		expandedDetails = {};
 		chat.clear();
 		input?.focus();
@@ -292,18 +299,23 @@
 </script>
 
 <button
+	type="button"
 	class="butler-launcher"
 	class:waiting={busy || syncing}
 	class:motion-paused={paused}
 	bind:this={launcher}
 	onclick={toggle}
 	aria-expanded={open}
-	aria-controls="butler-panel"
-	aria-label={open ? 'Close Basil chat' : 'Chat with Basil, your kitchen butler'}
-	title="Chat with Basil"
+	aria-controls={open ? 'butler-panel' : undefined}
+	aria-label={BASIL_CHAT_LABEL}
+	title={BASIL_CHAT_LABEL}
 >
 	<BasilAvatar {mood} size={32} active={false} /><span>Basil</span>
-	{#if busy || syncing}<LoaderCircle size={13} class="spin launcher-spinner" />{/if}
+	{#if busy || syncing}<LoaderCircle
+			size={13}
+			class="spin launcher-spinner"
+			aria-hidden="true"
+		/>{/if}
 </button>
 
 {#if open}
@@ -312,16 +324,16 @@
 		class:motion-paused={paused}
 		style={viewportStyle}
 		id="butler-panel"
-		use:focusTrap
+		use:focusTrap={{ returnFocus: () => launcher }}
 		role="dialog"
 		aria-modal="true"
 		tabindex="-1"
 		aria-label="Chat with Basil"
 		onkeydown={(event) => {
-			if (event.key === 'Escape') {
+			if (event.key === 'Escape' && !event.defaultPrevented) {
 				event.stopPropagation();
 				event.preventDefault();
-				close();
+				void close();
 			}
 		}}
 	>
@@ -331,22 +343,23 @@
 				<h2>Basil</h2>
 				<p>{status}</p>
 			</div>
+			<ToggleButton
+				class="icon-button"
+				pressed={paused}
+				label="Pause animations"
+				title="Pause animations"
+				onclick={togglePause}><Pause size={17} aria-hidden="true" /></ToggleButton
+			>
 			<button
 				type="button"
 				class="icon-button"
-				aria-pressed={paused}
-				aria-label="Pause animations"
-				title="Pause animations"
-				onclick={togglePause}><Pause size={17} /></button
-			>
-			<button
-				class="icon-button"
 				onclick={clear}
-				disabled={working || messages.length === 0}
+				disabled={messages.length === 0}
+				use:busyAction={working}
 				aria-label="Clear conversation"
-				title="Clear conversation"><RotateCcw size={17} /></button
+				title="Clear conversation"><RotateCcw size={17} aria-hidden="true" /></button
 			>
-			<button class="icon-button" onclick={close} aria-label="Close chat"><X size={20} /></button>
+			<DialogCloseButton size={20} onclick={close} />
 		</header>
 		{#if busy || syncing}<div class="request-progress" aria-hidden="true"></div>{/if}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable transcript needs keyboard focus.) -->
@@ -367,7 +380,10 @@
 				<div class="butler-starters">
 					{#each starters as starter}<button
 							onclick={() => send(starter.prompt)}
-							disabled={working || !owner}>{starter.label}<ArrowRight size={14} /></button
+							disabled={!owner}
+							use:busyAction={working}
+							use:focusHandoff={{ target: '#butler-message' }}
+							>{starter.label}<ArrowRight size={14} /></button
 						>{/each}
 				</div>
 			{/if}
@@ -425,7 +441,9 @@
 												class="butler-primary action-button"
 												class:destructive={action.destructive}
 												onclick={() => applyAction(message, action)}
-												disabled={working || staleProposal}
+												disabled={staleProposal}
+												use:busyAction={working}
+												use:focusHandoff={{ target: '#butler-message' }}
 											>
 												{#if applying === actionKey}<LoaderCircle
 														size={15}
@@ -441,13 +459,15 @@
 											<button
 												class="dismiss-action"
 												onclick={() => {
+													if (working) return;
 													action.status = 'dismissed';
 													const ids = action.commands.flatMap((command) =>
 														command.type === 'recipe.upsert' ? [command.recipe.id] : []
 													);
 													recipeDrafts = recipeDrafts.filter((recipe) => !ids.includes(recipe.id));
 												}}
-												disabled={working}
+												use:busyAction={working}
+												use:focusHandoff={{ target: '#butler-message' }}
 												aria-label={`Dismiss ${action.title}`}>Dismiss</button
 											>
 										</div>
@@ -474,7 +494,10 @@
 			</div>{/if}
 		{#if error}<div class="butler-error" role="alert">
 				<p>{error}</p>
-				{#if failedPrompt}<button onclick={() => chat.retry()} disabled={working}>Try again</button
+				{#if failedPrompt}<button
+						onclick={() => chat.retry()}
+						use:busyAction={working}
+						use:focusHandoff={{ target: '#butler-message' }}>Try again</button
 					>{/if}
 			</div>{/if}
 		<form
@@ -502,13 +525,16 @@
 					class="butler-primary butler-send"
 					type="button"
 					onclick={stop}
+					use:focusHandoff={{ target: '#butler-message' }}
 					aria-label="Stop reply"
 					title="Stop reply"><Square size={16} /></button
 				>
 			{:else}<button
 					class="butler-primary butler-send"
 					type="submit"
-					disabled={working || !draft.trim() || !owner}
+					disabled={!draft.trim() || !owner}
+					use:busyAction={working}
+					use:focusHandoff={{ target: '#butler-message' }}
 					aria-label="Send message"><Send size={18} /></button
 				>{/if}
 		</form>
@@ -588,14 +614,17 @@
 		color: var(--muted);
 		font-size: 11px;
 	}
-	.icon-button {
+	header :global(.icon-button) {
 		padding: 10px;
 		border-radius: 8px;
 	}
-	.icon-button:hover {
+	header
+		:global(
+			.icon-button:hover:not(:disabled):not([aria-disabled='true']):not([aria-pressed='true'])
+		) {
 		background: var(--wash);
 	}
-	.icon-button[aria-pressed='true'] {
+	header :global(.icon-button[aria-pressed='true']) {
 		background: var(--ink);
 		color: var(--surface);
 	}
@@ -862,6 +891,12 @@
 			outline-offset: 2px;
 			box-shadow: none;
 		}
+		header :global(.icon-button[aria-pressed='true']) {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
+		}
 		.butler-transcript:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
@@ -956,6 +991,10 @@
 		}
 	}
 	@media (pointer: coarse) {
+		.butler-launcher {
+			min-width: 44px;
+			min-height: 44px;
+		}
 		textarea {
 			font-size: 16px;
 		}
@@ -989,7 +1028,7 @@
 			font-size: 10px;
 			line-height: 1.2;
 		}
-		header .icon-button {
+		header :global(.icon-button) {
 			min-width: 32px;
 			min-height: 32px;
 			padding: 6px;

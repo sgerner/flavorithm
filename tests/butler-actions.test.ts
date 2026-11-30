@@ -9,6 +9,7 @@ import * as svelte from 'svelte';
 import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import type { ButlerChatMessage } from '../src/lib/butler-chat.ts';
@@ -885,6 +886,9 @@ test('ButlerChat memoizes one open-gated snapshot per state change and defers de
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 			'./ChatMarkdown.svelte': { __esModule: true, default: noopComponent },
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 			'#lib/ai-continuation.ts': aiContinuationMod,
 			'#lib/butler-actions.ts': {
 				...butlerActionsMod,
@@ -894,7 +898,11 @@ test('ButlerChat memoizes one open-gated snapshot per state change and defers de
 				}
 			},
 			'#lib/butler-chat.ts': butlerChatMod,
-			'#lib/focus.ts': { focusTrap: () => ({}) }
+			'#lib/focus.ts': {
+				busyAction: () => ({}),
+				focusHandoff: () => ({}),
+				focusTrap: () => ({})
+			}
 		};
 		const sandbox: Record<string, unknown> = {
 			exports,
