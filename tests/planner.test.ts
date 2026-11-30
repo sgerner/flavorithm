@@ -418,7 +418,11 @@ function createModuleMap() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
@@ -2055,7 +2059,10 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 		assert.match(api.kitchen.pantry[0].name, /^Smoked paprika x+$/);
 		assert.equal(api.kitchen.pantry[0].category, 'Herbs');
 		assert.equal(Boolean(api.collapsedPantryCategories.herbs), false);
-		assert.equal(focusedSelectors.at(-1), '[data-pantry-edit="lot-paprika"]');
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
 
 		// 2. Blank name falls back to previous item name.
 		const previousName = api.kitchen.pantry[0].name;
@@ -2071,7 +2078,10 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 		await api.cancelPantryEdit();
 		assert.equal(api.pantryDraft, null);
 		assert.equal(api.kitchen.pantry[0].name, previousName);
-		assert.equal(focusedSelectors.at(-1), '[data-pantry-edit="lot-paprika"]');
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
 	} finally {
 		harness.dispose();
 	}
