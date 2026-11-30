@@ -5,12 +5,21 @@ import {
 	normalizeIngredientName
 } from './kitchen-workflows.ts';
 
+function foldAscii(value: string): string {
+	return value
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
+		.replace(/\b([a-z]+)'s\b/g, '$1');
+}
+
 function normalized(value: string): string {
 	return value.toLowerCase().trim().replace(/\s+/g, ' ');
 }
 
 function tokenizeWords(value: string): string[] {
-	return value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+	return foldAscii(value).match(/[a-z0-9]+/g) ?? [];
 }
 
 function stemToken(token: string): string {
@@ -80,6 +89,287 @@ function hasAnyPhrase(
 		if (hasPhrase(tokens, stemmed, phrase)) return true;
 	}
 	return false;
+}
+
+type TokenizedClause = { tokens: string[]; stemmed: string[] };
+
+function isPhraseNegatedAt(
+	stemmed: readonly string[],
+	startIndex: number,
+	phraseLength: number
+): boolean {
+	const after = stemmed[startIndex + phraseLength];
+	if (after === 'free') return true;
+	const before = startIndex > 0 ? stemmed[startIndex - 1] : '';
+	if (before === 'no' || before === 'without') return true;
+	if (
+		startIndex > 1 &&
+		stemmed[startIndex - 2] === 'free' &&
+		(before === 'of' || before === 'from')
+	) {
+		return true;
+	}
+	return false;
+}
+
+function hasUnnegatedPhrase(
+	tokens: readonly string[],
+	stemmed: readonly string[],
+	phrase: readonly string[]
+): boolean {
+	if (!phrase.length || phrase.length > tokens.length) return false;
+	const limit = tokens.length - phrase.length;
+	for (let i = 0; i <= limit; i += 1) {
+		let matched = true;
+		for (let j = 0; j < phrase.length; j += 1) {
+			if (stemmed[i + j] !== phrase[j] && tokens[i + j] !== phrase[j]) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched && !isPhraseNegatedAt(stemmed, i, phrase.length)) return true;
+	}
+	return false;
+}
+
+function hasAnyUnnegatedPhrase(
+	tokens: readonly string[],
+	stemmed: readonly string[],
+	phrases: readonly (readonly string[])[]
+): boolean {
+	for (const phrase of phrases) {
+		if (hasUnnegatedPhrase(tokens, stemmed, phrase)) return true;
+	}
+	return false;
+}
+
+function hasActiveQualifierPhrase(
+	tokens: readonly string[],
+	stemmed: readonly string[],
+	phrases: readonly (readonly string[])[]
+): boolean {
+	for (const phrase of phrases) {
+		if (!phrase.length || phrase.length > tokens.length) continue;
+		const limit = tokens.length - phrase.length;
+		for (let i = 0; i <= limit; i += 1) {
+			let matched = true;
+			for (let j = 0; j < phrase.length; j += 1) {
+				if (stemmed[i + j] !== phrase[j] && tokens[i + j] !== phrase[j]) {
+					matched = false;
+					break;
+				}
+			}
+			if (!matched) continue;
+			const before = i > 0 ? stemmed[i - 1] : '';
+			if (before === 'not' || before === 'non') continue;
+			return true;
+		}
+	}
+	return false;
+}
+
+const PURE_QUALIFIER_IGNORE = new Set([
+	'certified',
+	'100',
+	'percent',
+	'strictly',
+	'verified',
+	'pure',
+	'completely',
+	'fully',
+	'and'
+]);
+
+const SINGLE_TOKEN_QUALIFIERS = new Set([
+	'vegan',
+	'vegetarian',
+	'nondairy',
+	'meatless',
+	'gf',
+	'keto'
+]);
+
+const CLAUSE_CONNECTORS = new Set([
+	'and',
+	'or',
+	'with',
+	'plus',
+	'contains',
+	'containing',
+	'contain',
+	'includes',
+	'including',
+	'include'
+]);
+
+function isPureDietaryQualifier(segment: string): boolean {
+	const words = tokenizeWords(segment);
+	if (!words.length) return false;
+	let matched = false;
+	let i = 0;
+	while (i < words.length) {
+		const word = words[i];
+		if (PURE_QUALIFIER_IGNORE.has(word)) {
+			i += 1;
+			continue;
+		}
+		if (
+			(word === 'non' && words[i + 1] === 'dairy') ||
+			(word === 'plant' && words[i + 1] === 'based') ||
+			(word === 'low' && words[i + 1] === 'carb')
+		) {
+			matched = true;
+			i += 2;
+			continue;
+		}
+		if (SINGLE_TOKEN_QUALIFIERS.has(word)) {
+			matched = true;
+			i += 1;
+			continue;
+		}
+		if (
+			i + 2 < words.length &&
+			words[i + 2] === 'free' &&
+			word === 'tree' &&
+			(words[i + 1] === 'nut' || words[i + 1] === 'nuts')
+		) {
+			matched = true;
+			i += 3;
+			continue;
+		}
+		if (
+			i + 1 < words.length &&
+			words[i + 1] === 'free' &&
+			word !== 'not' &&
+			word !== 'non' &&
+			word !== 'optional' &&
+			word !== 'option'
+		) {
+			matched = true;
+			i += 2;
+			continue;
+		}
+		return false;
+	}
+	return matched;
+}
+
+function splitTopLevelCommas(block: string): string[] {
+	const parts: string[] = [];
+	let current = '';
+	let depth = 0;
+	for (let i = 0; i < block.length; i += 1) {
+		const ch = block[i];
+		if (ch === '(' || ch === '[') depth += 1;
+		else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
+		if (ch === ',' && depth === 0) {
+			const trimmed = current.trim();
+			if (trimmed) parts.push(trimmed);
+			current = '';
+		} else {
+			current += ch;
+		}
+	}
+	const tail = current.trim();
+	if (tail) parts.push(tail);
+	return parts;
+}
+
+function splitConnectorSegment(segment: string): string[] {
+	const rawTokens = segment.split(/\s+/).filter(Boolean);
+	if (!rawTokens.length) return [];
+	const clauses: string[] = [];
+	let current: string[] = [];
+	for (const rawToken of rawTokens) {
+		const cleaned = rawToken.replace(/[^a-z0-9-]/g, '');
+		if (!cleaned.includes('-') && CLAUSE_CONNECTORS.has(cleaned)) {
+			if (current.length) {
+				clauses.push(current.join(' '));
+				current = [];
+			}
+		} else {
+			current.push(rawToken);
+		}
+	}
+	if (current.length) clauses.push(current.join(' '));
+	return clauses.map((clause) => clause.replace(/\bhalfandhalf\b/g, 'half and half'));
+}
+
+function splitIngredientClauses(rawText: string): TokenizedClause[] {
+	const folded = foldAscii(rawText).replace(/\bhalf[\s-]+and[\s-]+half\b/g, 'halfandhalf');
+	if (!folded.trim()) return [];
+	const blocks = folded
+		.split(/[;\r\n/|•&+]+/)
+		.map((part) => part.trim())
+		.filter(Boolean);
+	const clauseTexts: string[] = [];
+
+	for (const block of blocks) {
+		const commaParts = splitTopLevelCommas(block);
+		const blockClauses: string[] = [];
+		let pendingQualifier = '';
+
+		for (const commaPart of commaParts) {
+			if (isPureDietaryQualifier(commaPart)) {
+				if (blockClauses.length > 0) {
+					blockClauses[blockClauses.length - 1] =
+						`${commaPart} ${blockClauses[blockClauses.length - 1]}`;
+				} else {
+					pendingQualifier = pendingQualifier ? `${pendingQualifier} ${commaPart}` : commaPart;
+				}
+				continue;
+			}
+
+			let mainText = '';
+			const pureQualifiers: string[] = [];
+			const extraSegments: string[] = [];
+			let idx = 0;
+			while (idx < commaPart.length) {
+				const ch = commaPart[idx];
+				if (ch === '(' || ch === '[') {
+					const closeCh = ch === '(' ? ')' : ']';
+					let end = idx + 1;
+					while (end < commaPart.length && commaPart[end] !== closeCh) end += 1;
+					const inner = commaPart.slice(idx + 1, end).trim();
+					if (inner) {
+						if (isPureDietaryQualifier(inner)) {
+							pureQualifiers.push(inner);
+						} else {
+							extraSegments.push(inner);
+						}
+					}
+					mainText += ' ';
+					idx = end < commaPart.length ? end + 1 : commaPart.length;
+				} else {
+					mainText += ch;
+					idx += 1;
+				}
+			}
+
+			const mainClauses = splitConnectorSegment(mainText.trim());
+			if (pendingQualifier && mainClauses.length > 0) {
+				mainClauses[0] = `${pendingQualifier} ${mainClauses[0]}`;
+				pendingQualifier = '';
+			}
+			if (pureQualifiers.length > 0 && mainClauses.length > 0) {
+				mainClauses[mainClauses.length - 1] =
+					`${pureQualifiers.join(' ')} ${mainClauses[mainClauses.length - 1]}`;
+			}
+			blockClauses.push(...mainClauses);
+			for (const extra of extraSegments) {
+				for (const sub of extra.split(',')) {
+					blockClauses.push(...splitConnectorSegment(sub.trim()));
+				}
+			}
+		}
+
+		if (pendingQualifier) blockClauses.push(pendingQualifier);
+		clauseTexts.push(...blockClauses);
+	}
+
+	return clauseTexts
+		.map((clause) => tokenizeAndStem(clause))
+		.filter((entry) => entry.tokens.length > 0);
 }
 
 function difficultyKey(value: string): string {
@@ -330,17 +620,41 @@ const NON_DAIRY_BUTTER_PREFIXES = new Set([
 
 const NON_DAIRY_BUTTER_SUFFIXES = new Set(['bean', 'lettuce', 'head', 'squash']);
 
+const MILK_DERIVATIVE_PHRASES: readonly (readonly string[])[] = [
+	['caseinate'],
+	['casein'],
+	['whey'],
+	['lactalbumin'],
+	['lactoglobulin'],
+	['lactoferrin'],
+	['lactose'],
+	['milkfat'],
+	['butterfat']
+];
+
 const EXPLICIT_DAIRY_FREE_PHRASES: readonly (readonly string[])[] = [
 	['vegan'],
 	['dairy', 'free'],
+	['milk', 'free'],
 	['non', 'dairy'],
 	['nondairy'],
 	['plant', 'based']
 ];
 
+const DAIRY_ADJECTIVE_BRIDGES = new Set([
+	'whipped',
+	'whipping',
+	'sour',
+	'heavy',
+	'condensed',
+	'evaporated',
+	'cream',
+	'creamed'
+]);
+
 const DIRECT_DAIRY_PHRASES: readonly (readonly string[])[] = [
+	['dairy'],
 	['ghee'],
-	['cheese'],
 	['feta'],
 	['parmesan'],
 	['parmigiano'],
@@ -348,35 +662,59 @@ const DIRECT_DAIRY_PHRASES: readonly (readonly string[])[] = [
 	['mozzarella'],
 	['cheddar'],
 	['ricotta'],
-	['yogurt'],
-	['yoghurt'],
-	['whey'],
-	['casein'],
 	['buttermilk'],
 	['mascarpone'],
 	['paneer'],
 	['halloumi'],
 	['brie'],
+	['camembert'],
 	['gouda'],
 	['gruyere'],
+	['emmental'],
 	['provolone'],
+	['asiago'],
+	['fontina'],
+	['havarti'],
+	['manchego'],
+	['gorgonzola'],
+	['roquefort'],
+	['stilton'],
 	['queso'],
 	['cotija'],
 	['burrata'],
 	['creme', 'fraiche'],
-	['sour', 'cream'],
-	['heavy', 'cream'],
-	['whipping', 'cream'],
 	['half', 'and', 'half'],
-	['condensed', 'milk'],
-	['evaporated', 'milk'],
-	['kefir']
+	['kefir'],
+	['skyr'],
+	['labneh'],
+	['quark'],
+	['custard'],
+	['bechamel'],
+	['alfredo'],
+	['gelato']
 ];
 
-function isDairyIngredient(tokens: readonly string[], stemmed: readonly string[]): boolean {
-	if (hasAnyPhrase(tokens, stemmed, EXPLICIT_DAIRY_FREE_PHRASES)) return false;
+function hasPlantDairyPrefix(stemmed: readonly string[], index: number): boolean {
+	const prev = index > 0 ? stemmed[index - 1] : '';
+	if (PLANT_DAIRY_PREFIXES.has(prev)) return true;
+	if (
+		index > 1 &&
+		DAIRY_ADJECTIVE_BRIDGES.has(prev) &&
+		PLANT_DAIRY_PREFIXES.has(stemmed[index - 2])
+	) {
+		return true;
+	}
+	return false;
+}
+
+function isDairyClause(tokens: readonly string[], stemmed: readonly string[]): boolean {
+	// Milk derivatives such as sodium caseinate remain milk allergens even when the product is
+	// labeled nondairy (21 CFR 101.4(d)), unless the derivative itself is explicitly negated.
+	if (hasAnyUnnegatedPhrase(tokens, stemmed, MILK_DERIVATIVE_PHRASES)) return true;
+	if (hasActiveQualifierPhrase(tokens, stemmed, EXPLICIT_DAIRY_FREE_PHRASES)) return false;
 
 	for (let i = 0; i < stemmed.length; i += 1) {
+		if (isPhraseNegatedAt(stemmed, i, 1)) continue;
 		const word = stemmed[i];
 		const prev = i > 0 ? stemmed[i - 1] : '';
 		const next = i + 1 < stemmed.length ? stemmed[i + 1] : '';
@@ -385,33 +723,24 @@ function isDairyIngredient(tokens: readonly string[], stemmed: readonly string[]
 				return true;
 			}
 		} else if (word === 'milk') {
-			if (!PLANT_DAIRY_PREFIXES.has(prev)) return true;
+			if (!hasPlantDairyPrefix(stemmed, i)) return true;
 		} else if (word === 'cream') {
-			const isTartar = next === 'of' && i + 2 < stemmed.length && stemmed[i + 2] === 'tartar';
+			const isNonDairyOf =
+				next === 'of' &&
+				i + 2 < stemmed.length &&
+				(stemmed[i + 2] === 'tartar' || stemmed[i + 2] === 'coconut');
 			const isSoda = next === 'soda';
-			if (!PLANT_DAIRY_PREFIXES.has(prev) && !isTartar && !isSoda) return true;
-		} else if (
-			(word === 'yogurt' || word === 'yoghurt' || word === 'cheese') &&
-			PLANT_DAIRY_PREFIXES.has(prev)
-		) {
-			continue;
+			if (!hasPlantDairyPrefix(stemmed, i) && !isNonDairyOf && !isSoda) return true;
+		} else if (word === 'yogurt' || word === 'yoghurt' || word === 'cheese') {
+			if (!hasPlantDairyPrefix(stemmed, i)) return true;
 		}
 	}
 
-	if (
-		hasAnyPhrase(tokens, stemmed, [
-			['coconut', 'yogurt'],
-			['coconut', 'yoghurt'],
-			['almond', 'yogurt'],
-			['soy', 'yogurt'],
-			['oat', 'yogurt'],
-			['cashew', 'cheese']
-		])
-	) {
-		return false;
-	}
+	return hasAnyUnnegatedPhrase(tokens, stemmed, DIRECT_DAIRY_PHRASES);
+}
 
-	return hasAnyPhrase(tokens, stemmed, DIRECT_DAIRY_PHRASES);
+function isDairyIngredient(clauses: readonly TokenizedClause[]): boolean {
+	return clauses.some(({ tokens, stemmed }) => isDairyClause(tokens, stemmed));
 }
 
 const GLUTEN_FREE_QUALIFIER_PHRASES: readonly (readonly string[])[] = [
@@ -523,7 +852,7 @@ function isGlutenIngredient(
 	stemmed: readonly string[],
 	wheatOnly = false
 ): boolean {
-	if (hasAnyPhrase(tokens, stemmed, GLUTEN_FREE_QUALIFIER_PHRASES)) return false;
+	if (hasActiveQualifierPhrase(tokens, stemmed, GLUTEN_FREE_QUALIFIER_PHRASES)) return false;
 
 	if (wheatOnly) {
 		const wheatGrains: readonly (readonly string[])[] = [
@@ -547,15 +876,18 @@ function isGlutenIngredient(
 			['soy', 'sauce'],
 			['shoyu']
 		];
-		if (hasAnyPhrase(tokens, stemmed, wheatGrains)) return true;
-	} else if (hasAnyPhrase(tokens, stemmed, STRICT_GLUTEN_GRAIN_PHRASES)) {
+		if (hasAnyUnnegatedPhrase(tokens, stemmed, wheatGrains)) return true;
+	} else if (hasAnyUnnegatedPhrase(tokens, stemmed, STRICT_GLUTEN_GRAIN_PHRASES)) {
 		return true;
 	}
 
 	const hasGlutenFreeBase = stemmed.some((word) => GLUTEN_FREE_BASE_TOKENS.has(word));
 	if (hasGlutenFreeBase) return false;
 
-	return stemmed.some((word) => CONDITIONAL_GLUTEN_PRODUCT_TOKENS.has(word));
+	return stemmed.some(
+		(word, index) =>
+			CONDITIONAL_GLUTEN_PRODUCT_TOKENS.has(word) && !isPhraseNegatedAt(stemmed, index, 1)
+	);
 }
 
 const PLANT_MEAT_SUBSTITUTE_PHRASES: readonly (readonly string[])[] = [
@@ -764,9 +1096,9 @@ const HIGH_CARB_PHRASES: readonly (readonly string[])[] = [
 ];
 
 function isTreeNutIngredient(tokens: readonly string[], stemmed: readonly string[]): boolean {
-	if (hasAnyPhrase(tokens, stemmed, TREE_NUT_PHRASES)) return true;
+	if (hasAnyUnnegatedPhrase(tokens, stemmed, TREE_NUT_PHRASES)) return true;
 	for (let i = 0; i < stemmed.length; i += 1) {
-		if (stemmed[i] === 'chestnut') {
+		if (stemmed[i] === 'chestnut' && !isPhraseNegatedAt(stemmed, i, 1)) {
 			const prev = i > 0 ? stemmed[i - 1] : '';
 			const next = i + 1 < stemmed.length ? stemmed[i + 1] : '';
 			if (prev !== 'water' && next !== 'mushroom') return true;
@@ -776,29 +1108,37 @@ function isTreeNutIngredient(tokens: readonly string[], stemmed: readonly string
 }
 
 function isMeatOrPoultryIngredient(tokens: readonly string[], stemmed: readonly string[]): boolean {
-	if (hasAnyPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES)) return false;
+	if (hasActiveQualifierPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES)) return false;
 	return (
-		hasAnyPhrase(tokens, stemmed, POULTRY_PHRASES) ||
-		hasAnyPhrase(tokens, stemmed, RED_MEAT_PHRASES)
+		hasAnyUnnegatedPhrase(tokens, stemmed, POULTRY_PHRASES) ||
+		hasAnyUnnegatedPhrase(tokens, stemmed, RED_MEAT_PHRASES)
 	);
 }
 
 function isSeafoodIngredient(tokens: readonly string[], stemmed: readonly string[]): boolean {
-	if (hasAnyPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES)) return false;
+	if (hasActiveQualifierPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES)) return false;
 	return (
-		hasAnyPhrase(tokens, stemmed, FISH_PHRASES) || hasAnyPhrase(tokens, stemmed, SHELLFISH_PHRASES)
+		hasAnyUnnegatedPhrase(tokens, stemmed, FISH_PHRASES) ||
+		hasAnyUnnegatedPhrase(tokens, stemmed, SHELLFISH_PHRASES)
 	);
 }
 
+const EXPLICIT_EGG_FREE_PHRASES: readonly (readonly string[])[] = [
+	['vegan'],
+	['egg', 'free'],
+	['plant', 'based']
+];
+
 function isEggIngredient(tokens: readonly string[], stemmed: readonly string[]): boolean {
-	if (hasAnyPhrase(tokens, stemmed, EXPLICIT_DAIRY_FREE_PHRASES)) return false;
-	return hasAnyPhrase(tokens, stemmed, EGG_PHRASES);
+	if (hasActiveQualifierPhrase(tokens, stemmed, EXPLICIT_EGG_FREE_PHRASES)) return false;
+	return hasAnyUnnegatedPhrase(tokens, stemmed, EGG_PHRASES);
 }
 
 function matchesAvoidedTerm(
 	term: string,
 	tokens: readonly string[],
-	stemmed: readonly string[]
+	stemmed: readonly string[],
+	clauses: readonly TokenizedClause[]
 ): boolean {
 	const parsedTerm = tokenizeAndStem(term);
 	if (!parsedTerm.stemmed.length) return false;
@@ -807,17 +1147,28 @@ function matchesAvoidedTerm(
 	switch (canonicalKey) {
 		case 'soy':
 		case 'soya':
-			return hasAnyPhrase(tokens, stemmed, SOY_PHRASES);
+			return hasAnyUnnegatedPhrase(tokens, stemmed, SOY_PHRASES);
 		case 'sesame':
-			return hasAnyPhrase(tokens, stemmed, SESAME_PHRASES);
+			return hasAnyUnnegatedPhrase(tokens, stemmed, SESAME_PHRASES);
 		case 'dairy':
 		case 'lactose':
-			return isDairyIngredient(tokens, stemmed);
 		case 'milk':
-			return isDairyIngredient(tokens, stemmed) && !hasPhrase(tokens, stemmed, ['coconut', 'milk']);
+		case 'cow milk':
+		case 'goat milk':
+		case 'sheep milk':
+		case 'milk derivative':
+		case 'milk protein':
+		case 'milk solid':
+			return isDairyIngredient(clauses);
+		case 'casein':
+			return hasAnyUnnegatedPhrase(tokens, stemmed, [['casein'], ['caseinate']]);
+		case 'caseinate':
+			return hasAnyUnnegatedPhrase(tokens, stemmed, [['caseinate']]);
+		case 'whey':
+			return hasAnyUnnegatedPhrase(tokens, stemmed, [['whey']]);
 		case 'butter': {
 			for (let i = 0; i < stemmed.length; i += 1) {
-				if (stemmed[i] !== 'butter') continue;
+				if (stemmed[i] !== 'butter' || isPhraseNegatedAt(stemmed, i, 1)) continue;
 				const prev = i > 0 ? stemmed[i - 1] : '';
 				const next = i + 1 < stemmed.length ? stemmed[i + 1] : '';
 				if (!NON_DAIRY_BUTTER_PREFIXES.has(prev) && !NON_DAIRY_BUTTER_SUFFIXES.has(next)) {
@@ -827,43 +1178,53 @@ function matchesAvoidedTerm(
 			return false;
 		}
 		case 'gluten':
-			return isGlutenIngredient(tokens, stemmed, false);
+			return clauses.some((clause) => isGlutenIngredient(clause.tokens, clause.stemmed, false));
 		case 'wheat':
-			return isGlutenIngredient(tokens, stemmed, true);
+			return clauses.some((clause) => isGlutenIngredient(clause.tokens, clause.stemmed, true));
 		case 'peanut':
-			return hasAnyPhrase(tokens, stemmed, PEANUT_PHRASES);
+			return hasAnyUnnegatedPhrase(tokens, stemmed, PEANUT_PHRASES);
 		case 'tree nut':
 			return isTreeNutIngredient(tokens, stemmed);
 		case 'nut':
-			return isTreeNutIngredient(tokens, stemmed) || hasAnyPhrase(tokens, stemmed, PEANUT_PHRASES);
+			return (
+				isTreeNutIngredient(tokens, stemmed) ||
+				hasAnyUnnegatedPhrase(tokens, stemmed, PEANUT_PHRASES)
+			);
 		case 'shellfish':
 		case 'crustacean':
-			return hasAnyPhrase(tokens, stemmed, SHELLFISH_PHRASES);
+			return clauses.some(
+				(clause) =>
+					!hasActiveQualifierPhrase(clause.tokens, clause.stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
+					hasAnyUnnegatedPhrase(clause.tokens, clause.stemmed, SHELLFISH_PHRASES)
+			);
 		case 'fish':
-			return (
-				!hasAnyPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
-				hasAnyPhrase(tokens, stemmed, FISH_PHRASES)
+			return clauses.some(
+				(clause) =>
+					!hasActiveQualifierPhrase(clause.tokens, clause.stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
+					hasAnyUnnegatedPhrase(clause.tokens, clause.stemmed, FISH_PHRASES)
 			);
 		case 'seafood':
-			return isSeafoodIngredient(tokens, stemmed);
+			return clauses.some((clause) => isSeafoodIngredient(clause.tokens, clause.stemmed));
 		case 'egg':
-			return isEggIngredient(tokens, stemmed);
+			return clauses.some((clause) => isEggIngredient(clause.tokens, clause.stemmed));
 		case 'poultry':
-			return (
-				!hasAnyPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
-				hasAnyPhrase(tokens, stemmed, POULTRY_PHRASES)
+			return clauses.some(
+				(clause) =>
+					!hasActiveQualifierPhrase(clause.tokens, clause.stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
+					hasAnyUnnegatedPhrase(clause.tokens, clause.stemmed, POULTRY_PHRASES)
 			);
 		case 'meat':
-			return isMeatOrPoultryIngredient(tokens, stemmed);
+			return clauses.some((clause) => isMeatOrPoultryIngredient(clause.tokens, clause.stemmed));
 		case 'red meat':
-			return (
-				!hasAnyPhrase(tokens, stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
-				hasAnyPhrase(tokens, stemmed, RED_MEAT_PHRASES)
+			return clauses.some(
+				(clause) =>
+					!hasActiveQualifierPhrase(clause.tokens, clause.stemmed, PLANT_MEAT_SUBSTITUTE_PHRASES) &&
+					hasAnyUnnegatedPhrase(clause.tokens, clause.stemmed, RED_MEAT_PHRASES)
 			);
 		case 'allium':
-			return hasAnyPhrase(tokens, stemmed, ALLIUM_PHRASES);
+			return hasAnyUnnegatedPhrase(tokens, stemmed, ALLIUM_PHRASES);
 		default:
-			return hasPhrase(tokens, stemmed, parsedTerm.stemmed);
+			return hasUnnegatedPhrase(tokens, stemmed, parsedTerm.stemmed);
 	}
 }
 
@@ -871,38 +1232,51 @@ function dietReasonForIngredient(
 	diet: string,
 	tokens: readonly string[],
 	stemmed: readonly string[],
+	clauses: readonly TokenizedClause[],
 	recipeIsTaggedLowCarb: boolean
 ): string | null {
 	if (diet === 'vegan') {
-		if (isMeatOrPoultryIngredient(tokens, stemmed)) return 'meat/poultry';
-		if (isSeafoodIngredient(tokens, stemmed)) return 'fish/seafood';
-		if (isDairyIngredient(tokens, stemmed)) return 'dairy';
-		if (isEggIngredient(tokens, stemmed)) return 'egg';
-		if (hasPhrase(tokens, stemmed, ['honey'])) return 'honey';
-		if (hasAnyPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
+		if (clauses.some((clause) => isMeatOrPoultryIngredient(clause.tokens, clause.stemmed))) {
+			return 'meat/poultry';
+		}
+		if (clauses.some((clause) => isSeafoodIngredient(clause.tokens, clause.stemmed))) {
+			return 'fish/seafood';
+		}
+		if (isDairyIngredient(clauses)) return 'dairy';
+		if (clauses.some((clause) => isEggIngredient(clause.tokens, clause.stemmed))) return 'egg';
+		if (hasUnnegatedPhrase(tokens, stemmed, ['honey'])) return 'honey';
+		if (hasAnyUnnegatedPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
 		return null;
 	}
 	if (diet === 'vegetarian') {
-		if (isMeatOrPoultryIngredient(tokens, stemmed)) return 'meat/poultry';
-		if (isSeafoodIngredient(tokens, stemmed)) return 'fish/seafood';
-		if (hasAnyPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
+		if (clauses.some((clause) => isMeatOrPoultryIngredient(clause.tokens, clause.stemmed))) {
+			return 'meat/poultry';
+		}
+		if (clauses.some((clause) => isSeafoodIngredient(clause.tokens, clause.stemmed))) {
+			return 'fish/seafood';
+		}
+		if (hasAnyUnnegatedPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
 		return null;
 	}
 	if (diet === 'pescatarian') {
-		if (isMeatOrPoultryIngredient(tokens, stemmed)) return 'meat/poultry';
-		if (hasAnyPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
+		if (clauses.some((clause) => isMeatOrPoultryIngredient(clause.tokens, clause.stemmed))) {
+			return 'meat/poultry';
+		}
+		if (hasAnyUnnegatedPhrase(tokens, stemmed, GELATIN_PHRASES)) return 'gelatin';
 		return null;
 	}
 	if (diet === 'gluten-free') {
-		if (isGlutenIngredient(tokens, stemmed, false)) return 'gluten';
+		if (clauses.some((clause) => isGlutenIngredient(clause.tokens, clause.stemmed, false))) {
+			return 'gluten';
+		}
 		return null;
 	}
 	if (diet === 'dairy-free') {
-		if (isDairyIngredient(tokens, stemmed)) return 'dairy';
+		if (isDairyIngredient(clauses)) return 'dairy';
 		return null;
 	}
 	if (diet === 'low-carb') {
-		if (!recipeIsTaggedLowCarb && hasAnyPhrase(tokens, stemmed, HIGH_CARB_PHRASES)) {
+		if (!recipeIsTaggedLowCarb && hasAnyUnnegatedPhrase(tokens, stemmed, HIGH_CARB_PHRASES)) {
 			return 'high-carb';
 		}
 		return null;
@@ -980,17 +1354,24 @@ export function evaluateRecipeConflicts(
 	recipe.ingredients.forEach((ingredient, index) => {
 		const { tokens, stemmed } = tokenizeAndStem(ingredient.name);
 		if (!tokens.length) return;
+		const clauses = splitIngredientClauses(ingredient.name);
 		const reasons: string[] = [];
 
 		for (const avoided of avoidedTerms) {
-			if (matchesAvoidedTerm(avoided, tokens, stemmed)) {
+			if (matchesAvoidedTerm(avoided, tokens, stemmed, clauses)) {
 				matchedAllergenSet.add(avoided);
 				reasons.push(avoided);
 			}
 		}
 
 		if (diet !== 'none') {
-			const dietReason = dietReasonForIngredient(diet, tokens, stemmed, recipeIsTaggedLowCarb);
+			const dietReason = dietReasonForIngredient(
+				diet,
+				tokens,
+				stemmed,
+				clauses,
+				recipeIsTaggedLowCarb
+			);
 			if (dietReason) {
 				hasDietIngredientConflict = true;
 				const dietDisplay = formatDietPreference(diet).toLowerCase();

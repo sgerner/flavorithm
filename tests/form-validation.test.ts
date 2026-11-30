@@ -1998,6 +1998,34 @@ test('RecipeDetail SSR renders advisory banner and highlights each matching avoi
 	}).body;
 	assert.doesNotMatch(compliantHtml, /recipe-advisory-banner/);
 	assert.doesNotMatch(compliantHtml, /ingredient-conflict/);
+
+	const caseinateRecipe = {
+		...dalRecipe,
+		id: 'caseinate-chai',
+		title: 'Cardamom creamer chai',
+		ingredients: [
+			{ name: 'black tea', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+		]
+	};
+	const caseinateDetailHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: caseinateRecipe,
+			preferences: { diet: 'none', allergies: 'milk' }
+		}
+	}).body;
+	assertValidRenderedAccessibility(
+		caseinateDetailHtml,
+		'RecipeDetail with caseinate milk advisory'
+	);
+	assert.match(caseinateDetailHtml, /class="recipe-advisory-banner"[^>]*role="note"/);
+	assert.match(caseinateDetailHtml, /Advisory: milk/);
+	assert.match(caseinateDetailHtml, /Matches: non-dairy creamer \(sodium caseinate\)/);
+	assert.match(
+		caseinateDetailHtml,
+		/non-dairy creamer \(sodium caseinate\)[\s\S]*?ingredient-advisory-tag[^>]*>milk<\/mark>/
+	);
 });
 
 test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onboarding dietary auto-expand, and cross-auth setup prompt stay consistent', async () => {
@@ -2307,7 +2335,96 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		assert.equal(api.quizDietaryOpen, true);
 		assert.equal(api.quizDiet, 'pescatarian');
 		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
+
+		// Milk allergy flags non-dairy creamer (sodium caseinate) across Discover cards, picker, and ranking.
+		const caseinateCardRecipe = {
+			...api.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!,
+			id: 'caseinate-creamer-bowl',
+			title: 'Velvet nondairy creamer oats',
+			time: 20,
+			tags: ['quick', 'dairy-free'],
+			rating: 5,
+			saved: false,
+			ingredients: [
+				{ name: 'rolled oats', quantity: 1, unit: 'cup' },
+				{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+			]
+		};
+		api.modal = '';
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.cuisines = [];
+		api.kitchen.preferences.allergies = 'milk';
+		api.kitchen.recipes = [caseinateCardRecipe, ...api.kitchen.recipes];
+
+		for (const tab of ['For you', 'Quick & easy'] as const) {
+			api.filter = tab;
+			const ids = api.recipes.map((r) => r.id);
+			const caseinateIdx = ids.indexOf('caseinate-creamer-bowl');
+			const compliantIdx = ids.indexOf('sesame-salmon-bowls');
+			assert.ok(
+				compliantIdx !== -1 && caseinateIdx > compliantIdx,
+				`Tab "${tab}" should rank compliant recipes ahead of non-dairy creamer (sodium caseinate)`
+			);
+		}
+
+		api.hideConflictingRecipes = true;
+		assert.equal(
+			api.recipes.some((r) => r.id === 'caseinate-creamer-bowl'),
+			false
+		);
+		api.hideConflictingRecipes = false;
 	} finally {
 		dispose();
 	}
+
+	// Verify Discover card and Choose-a-recipe picker SSR advisory rendering & ranking for milk + non-dairy creamer (sodium caseinate).
+	const renderCaseinateSurface = (configure: (ssr: PageFormApi) => void) => {
+		pageSsrCompiled.sandbox.__onPageFormInit = (ssr: PageFormApi) => {
+			const dalBase = ssr.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+			ssr.kitchen.recipes = [
+				{
+					...dalBase,
+					id: 'caseinate-creamer-bowl',
+					title: 'Velvet nondairy creamer oats',
+					tags: ['quick', 'dairy-free'],
+					rating: 5,
+					ingredients: [
+						{ name: 'rolled oats', quantity: 1, unit: 'cup' },
+						{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+					]
+				},
+				...ssr.kitchen.recipes
+			];
+			ssr.kitchen.preferences.diet = 'none';
+			ssr.kitchen.preferences.cuisines = [];
+			ssr.kitchen.preferences.allergies = 'milk';
+			ssr.kitchenLoaded = true;
+			ssr.syncing = false;
+			configure(ssr);
+		};
+		return render(pageSsrCompiled.exports.default, {
+			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		}).body;
+	};
+
+	const caseinateDiscoverHtml = renderCaseinateSurface((ssr) => {
+		ssr.page = 'discover';
+	});
+	const dalCardPos = caseinateDiscoverHtml.indexOf('Coconut red lentil dal');
+	const caseinateCardPos = caseinateDiscoverHtml.indexOf('Velvet nondairy creamer oats');
+	assert.ok(dalCardPos !== -1 && caseinateCardPos > dalCardPos);
+	assert.match(caseinateDiscoverHtml, /class="recipe-advisory"[\s\S]*?Advisory: milk/);
+	assert.match(caseinateDiscoverHtml, /Matches: non-dairy creamer \(sodium caseinate\)/);
+
+	const caseinatePickerHtml = renderCaseinateSurface((ssr) => {
+		ssr.openRecipePicker({ date: '2026-11-24', slot: 'Breakfast' });
+	});
+	const caseinatePickerSlice = caseinatePickerHtml.slice(
+		caseinatePickerHtml.indexOf('aria-label="Choose a recipe"')
+	);
+	const dalPickPos = caseinatePickerSlice.indexOf('Coconut red lentil dal');
+	const caseinatePickPos = caseinatePickerSlice.indexOf('Velvet nondairy creamer oats');
+	assert.ok(dalPickPos !== -1 && caseinatePickPos > dalPickPos);
+	assert.match(caseinatePickerSlice, /class="picker-advisory"[\s\S]*?Advisory: milk/);
+	assert.match(caseinatePickerSlice, /Matches: non-dairy creamer \(sodium caseinate\)/);
 });

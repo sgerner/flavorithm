@@ -1012,3 +1012,111 @@ test('ranking and conflict evaluation keep existing recipe records non-destructi
 	assert.equal(rankedGlutenFree[0].id, 'coconut-red-lentil-dal');
 	assert.deepEqual(legacyRecipes, snapshotBefore);
 });
+
+test('matches caseinate milk derivatives despite nondairy qualifiers and demotes them in ranking', () => {
+	const initial = createInitialState();
+
+	// 21 CFR 101.4(d) compound label fixture + standalone and nondairy-qualified caseinate variants.
+	for (const dairyItem of [
+		'non-dairy creamer (sodium caseinate)',
+		'nondairy creamer (sodium caseinate)',
+		'non-dairy sodium caseinate',
+		'sodium caseinate (non-dairy)',
+		'nondairy creamer - sodium caseinate',
+		'caseinate',
+		'sodium caseinate',
+		'calcium caseinate',
+		'crème fraîche'
+	]) {
+		const dish = recipe({
+			id: `caseinate-${dairyItem}`,
+			tags: ['dairy-free', 'quick'],
+			ingredients: [{ name: dairyItem, quantity: 2, unit: 'tbsp' }]
+		});
+
+		const milkAdvisory = evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'milk' });
+		assert.equal(milkAdvisory.hasConflict, true, `expected milk allergy to flag "${dairyItem}"`);
+		assert.deepEqual(milkAdvisory.matchedAllergens, ['milk']);
+		assert.deepEqual(milkAdvisory.matchedIngredients, [dairyItem]);
+		assert.deepEqual(milkAdvisory.badges, ['Advisory: milk']);
+		assert.equal(milkAdvisory.ingredientSummary, `Matches: ${dairyItem}`);
+		assert.deepEqual(milkAdvisory.ingredientConflicts, [
+			{ index: 0, name: dairyItem, reasons: ['milk'] }
+		]);
+
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'dairy' }).hasConflict,
+			true,
+			`expected dairy allergy to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'dairy-free', allergies: '' }).hasConflict,
+			true,
+			`expected dairy-free diet to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'vegan', allergies: '' }).hasConflict,
+			true,
+			`expected vegan diet to flag "${dairyItem}"`
+		);
+	}
+
+	// Plain non-dairy creamer and explicitly caseinate-free non-dairy creamer remain conflict-free.
+	for (const safeCreamer of ['non-dairy creamer', 'caseinate-free non-dairy creamer']) {
+		const safeDish = recipe({
+			id: `safe-${safeCreamer}`,
+			ingredients: [{ name: safeCreamer, quantity: 2, unit: 'tbsp' }]
+		});
+		const safeAdvisory = evaluateRecipeConflicts(safeDish, {
+			diet: 'dairy-free',
+			allergies: 'milk'
+		});
+		assert.equal(safeAdvisory.hasConflict, false, `expected "${safeCreamer}" to stay safe`);
+		assert.deepEqual(safeAdvisory.badges, []);
+	}
+
+	// Ranking demotes a 5-star stocked recipe containing non-dairy creamer (sodium caseinate)
+	// below compliant recipes in both rankRecipes and rankPantryRecipes.
+	const caseinateLatte = recipe({
+		id: 'caseinate-latte',
+		title: 'Spiced creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 5,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const safeOatLatte = recipe({
+		id: 'safe-oat-latte',
+		title: 'Oat creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 3,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const dal = initial.recipes.find((item) => item.id === 'coconut-red-lentil-dal')!;
+	const milkPrefs = {
+		...initial.preferences,
+		diet: 'none',
+		allergies: 'milk',
+		cuisines: []
+	};
+
+	const ranked = rankRecipes([caseinateLatte, safeOatLatte, dal], [], milkPrefs);
+	assert.equal(ranked[ranked.length - 1]?.id, 'caseinate-latte');
+	assert.ok(ranked.findIndex((item) => item.id === 'safe-oat-latte') < ranked.length - 1);
+	assert.ok(ranked.findIndex((item) => item.id === 'coconut-red-lentil-dal') < ranked.length - 1);
+
+	const pantryRanked = rankPantryRecipes(
+		[caseinateLatte, safeOatLatte],
+		[pantry('brewed coffee', 2, 'cups'), pantry('non-dairy creamer (sodium caseinate)', 8, 'tbsp')],
+		milkPrefs
+	);
+	assert.deepEqual(
+		pantryRanked.map((item) => item.id),
+		['safe-oat-latte', 'caseinate-latte']
+	);
+});
