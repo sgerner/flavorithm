@@ -655,6 +655,9 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'fromage',
 			'whey',
 			'casein',
+			'caseinate',
+			'lactalbumin',
+			'lactoglobulin',
 			'lactose',
 			'custard',
 			'pastry cream',
@@ -1365,7 +1368,10 @@ const ALLERGEN_SYNONYMS: Record<string, string> = {
 	lactose: 'dairy',
 	milk: 'dairy',
 	casein: 'dairy',
+	caseinate: 'dairy',
 	whey: 'dairy',
+	lactalbumin: 'dairy',
+	lactoglobulin: 'dairy',
 	crustacean: 'shellfish',
 	mollusc: 'shellfish',
 	mollusk: 'shellfish',
@@ -1400,6 +1406,14 @@ const PHRASE_SYNONYMS: Record<string, string> = {
 	'goat milk': 'dairy',
 	'sheep milk': 'dairy',
 	'buffalo milk': 'dairy',
+	'milk derivative': 'dairy',
+	'milk protein': 'dairy',
+	'milk solid': 'dairy',
+	'sodium caseinate': 'dairy',
+	'calcium caseinate': 'dairy',
+	'potassium caseinate': 'dairy',
+	'ammonium caseinate': 'dairy',
+	'magnesium caseinate': 'dairy',
 	'mustard seed': 'mustard',
 	'mustard oil': 'mustard',
 	'sesame seed': 'sesame',
@@ -2274,9 +2288,26 @@ const MEAT_AND_POULTRY_TERMS = [
 	'beef bacon'
 ];
 const MEAT_POULTRY_SEAFOOD_TERMS = [...MEAT_AND_POULTRY_TERMS, ...CATEGORY_RULES.seafood.terms];
+const UNNEGATABLE_MILK_DERIVATIVES = new Set<string>([
+	'whey',
+	'casein',
+	'caseinate',
+	'lactalbumin',
+	'lactoglobulin',
+	'lactose'
+]);
+const NEGATABLE_DAIRY_TERMS = CATEGORY_RULES.dairy.terms.filter(
+	(term) => !UNNEGATABLE_MILK_DERIVATIVES.has(term)
+);
 const ANIMAL_PRODUCT_TERMS = [
 	...MEAT_POULTRY_SEAFOOD_TERMS,
 	...CATEGORY_RULES.dairy.terms,
+	...CATEGORY_RULES.egg.terms,
+	...CATEGORY_RULES.honey.terms
+];
+const NEGATABLE_ANIMAL_PRODUCT_TERMS = [
+	...MEAT_POULTRY_SEAFOOD_TERMS,
+	...NEGATABLE_DAIRY_TERMS,
 	...CATEGORY_RULES.egg.terms,
 	...CATEGORY_RULES.honey.terms
 ];
@@ -2290,9 +2321,9 @@ const ANIMAL_TERM_LOOKUP = new Set<string>(
 
 const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => {
 	const rawDomains: Record<string, readonly string[]> = {
-		vegan: ANIMAL_PRODUCT_TERMS,
+		vegan: NEGATABLE_ANIMAL_PRODUCT_TERMS,
 		vegetarian: MEAT_POULTRY_SEAFOOD_TERMS,
-		'plant based': ANIMAL_PRODUCT_TERMS,
+		'plant based': NEGATABLE_ANIMAL_PRODUCT_TERMS,
 		meatless: MEAT_AND_POULTRY_TERMS,
 		'meat free': MEAT_AND_POULTRY_TERMS,
 		beyond: MEAT_AND_POULTRY_TERMS,
@@ -2302,10 +2333,10 @@ const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => 
 		'seafood free': CATEGORY_RULES.seafood.terms,
 		'fish free': FISH_TERMS,
 		'shellfish free': SHELLFISH_TERMS,
-		'dairy free': CATEGORY_RULES.dairy.terms,
-		'non dairy': CATEGORY_RULES.dairy.terms,
-		nondairy: CATEGORY_RULES.dairy.terms,
-		'milk free': CATEGORY_RULES.dairy.terms,
+		'dairy free': NEGATABLE_DAIRY_TERMS,
+		'non dairy': NEGATABLE_DAIRY_TERMS,
+		nondairy: NEGATABLE_DAIRY_TERMS,
+		'milk free': NEGATABLE_DAIRY_TERMS,
 		'egg free': CATEGORY_RULES.egg.terms,
 		'honey free': CATEGORY_RULES.honey.terms,
 		'gluten free': GLUTEN_ALL_TERMS,

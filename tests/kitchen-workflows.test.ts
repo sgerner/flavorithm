@@ -1436,8 +1436,20 @@ test('covers nut/peanut expansions, span-scoped exemptions, seafood/fish species
 		}
 	}
 
-	// Dairy & egg culinary gaps (including accented crème fraîche).
-	for (const dairyItem of ['crème fraîche', 'creme fraiche', 'brioche buns', 'vanilla custard']) {
+	// Dairy & egg culinary gaps (including accented crème fraîche, standalone caseinate, and 21 CFR 101.4(d) non-dairy creamer with sodium caseinate).
+	for (const dairyItem of [
+		'crème fraîche',
+		'creme fraiche',
+		'brioche buns',
+		'vanilla custard',
+		'caseinate',
+		'sodium caseinate',
+		'calcium caseinate',
+		'non-dairy creamer (sodium caseinate)',
+		'nondairy creamer (sodium caseinate)',
+		'non-dairy sodium caseinate',
+		'sodium caseinate (non-dairy)'
+	]) {
 		const dish = recipe({
 			id: `dairy-${dairyItem}`,
 			ingredients: [{ name: dairyItem, quantity: 2, unit: 'tbsp' }]
@@ -1452,7 +1464,28 @@ test('covers nut/peanut expansions, span-scoped exemptions, seafood/fish species
 			true,
 			`expected dairy allergy to flag "${dairyItem}"`
 		);
+		const milkAllergyReport = evaluateRecipeConflicts(dish, {
+			diet: 'none',
+			allergies: 'milk'
+		});
+		assert.equal(
+			milkAllergyReport.hasConflict,
+			true,
+			`expected milk allergy to flag "${dairyItem}"`
+		);
+		assert.deepEqual(milkAllergyReport.allergenMatches, ['dairy']);
+		assert.deepEqual(milkAllergyReport.matchingIngredientIndices, [0]);
+		assert.equal(milkAllergyReport.badge, 'Allergen alert');
 	}
+	const plainNonDairyCreamer = recipe({
+		id: 'plain-non-dairy-creamer',
+		ingredients: [{ name: 'non-dairy creamer', quantity: 2, unit: 'tbsp' }]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(plainNonDairyCreamer, { diet: 'dairy-free', allergies: 'milk' })
+			.hasConflict,
+		false
+	);
 	for (const eggItem of ['brioche', 'challah bread', 'pastry custard']) {
 		const dish = recipe({
 			id: `egg-${eggItem}`,
@@ -1808,7 +1841,10 @@ test('scopes negative labels to the exact product or tag phrase without hiding p
 		['peanut-free granola with roasted peanuts', { diet: 'none', allergies: 'peanuts' }, true],
 		['peanut-free almond granola', { diet: 'none', allergies: 'nuts' }, true],
 		['non-vegan cheddar cheese', { diet: 'vegan', allergies: 'dairy' }, true],
-		['not gluten-free bread', { diet: 'gluten-free', allergies: 'gluten' }, true]
+		['not gluten-free bread', { diet: 'gluten-free', allergies: 'gluten' }, true],
+		['non-dairy creamer (sodium caseinate)', { diet: 'none', allergies: 'milk' }, true],
+		['nondairy creamer - sodium caseinate', { diet: 'none', allergies: 'milk' }, true],
+		['caseinate-free non-dairy creamer', { diet: 'none', allergies: 'milk' }, false]
 	] as const) {
 		const dish = recipe({
 			id: `scoped-${ingredientName}`,
