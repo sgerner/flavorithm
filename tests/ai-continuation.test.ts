@@ -8,6 +8,7 @@ import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import {
@@ -692,6 +693,8 @@ function createReactivePage(options?: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -1525,6 +1528,7 @@ function compileSvelteServerComponent(
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/action-labels.ts': actionLabelsMod,
 		...extraMods
 	};
 	const exports: Record<string, any> = {};
@@ -1572,9 +1576,19 @@ function compileSvelteServerComponent(
 	return { exports, sandbox };
 }
 
+const dialogCloseButtonServer = compileSvelteServerComponent(
+	'src/lib/components/DialogCloseButton.svelte',
+	readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8')
+).exports.default;
 const modalDialogServer = compileSvelteServerComponent(
 	'src/lib/components/ModalDialog.svelte',
-	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8')
+	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+	{
+		'#lib/components/DialogCloseButton.svelte': {
+			__esModule: true,
+			default: dialogCloseButtonServer
+		}
+	}
 ).exports.default;
 const mobileDrawerServer = compileSvelteServerComponent(
 	'src/lib/components/MobileDrawer.svelte',
@@ -1625,6 +1639,11 @@ function renderContinuationPage(setup: (api: PageContinuationApi) => void): stri
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': {
+			__esModule: true,
+			default: dialogCloseButtonServer
+		},
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: modalDialogServer },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: mobileDrawerServer },
 		'#lib/components/FormField.svelte': { __esModule: true, default: formFieldServer },
@@ -1750,10 +1769,7 @@ test('shared .scan-status banner renders across all five views while modal !== p
 			}
 		}
 		if (view === 'pantry') {
-			assert.match(
-				mainHtml,
-				/<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Tell us what you have<\/button>/
-			);
+			assert.match(mainHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Dictate ingredients<\/button>/);
 		}
 		if (view === 'shopping') {
 			const [shoppingMicTag] =
@@ -1764,7 +1780,7 @@ test('shared .scan-status banner renders across all five views while modal !== p
 		}
 	}
 
-	// When modal === 'pantry', .main-content omits .scan-status while the dialog renders one and disables Use voice + Add ingredients
+	// When modal === 'pantry', .main-content omits .scan-status while the dialog renders one and disables Dictate ingredients + Add ingredients
 	const pantryModalHtml = renderContinuationPage((api) => {
 		api.page = 'discover';
 		api.scanBusy = true;
@@ -1780,7 +1796,7 @@ test('shared .scan-status banner renders across all five views while modal !== p
 	);
 	const dialogHtml = pantryModalHtml.slice(mainEnd);
 	assert.equal((dialogHtml.match(/class="scan-status\b/g) ?? []).length, 1);
-	assert.match(dialogHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Use voice<\/button>/);
+	assert.match(dialogHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Dictate ingredients<\/button>/);
 	assert.match(
 		dialogHtml,
 		/<button[^>]*type="submit"[^>]*\bdisabled\b[^>]*>[\s\S]*?Add ingredients[\s\S]*?<\/button>/
@@ -2210,8 +2226,14 @@ test('editing pantryDraft commits before ButlerChat, askButler, applyButler, ope
 				if (id === 'svelte/internal/client') return svelteClient;
 				if (id === 'svelte/internal/disclose-version') return {};
 				if (id === '@lucide/svelte') return iconProxy;
-				if (id === './BasilAvatar.svelte' || id === './ChatMarkdown.svelte')
+				if (
+					id === './BasilAvatar.svelte' ||
+					id === './ChatMarkdown.svelte' ||
+					id === '#lib/components/DialogCloseButton.svelte' ||
+					id === '#lib/components/ToggleButton.svelte'
+				)
 					return { default: noopComponent };
+				if (id === '#lib/action-labels.ts') return actionLabelsMod;
 				if (id === '#lib/ai-continuation.ts') return aiContinuationMod;
 				if (id === '#lib/butler-actions.ts') return butlerActionsMod;
 				if (id === '#lib/butler-chat.ts') return butlerChatMod;
