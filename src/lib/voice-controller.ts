@@ -6,6 +6,7 @@ import {
 import type { User } from '#lib/types.ts';
 import {
 	appendDictatedText,
+	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	planVoiceRetry,
@@ -13,6 +14,8 @@ import {
 	VoiceCapture,
 	type QuickShoppingParseResult,
 	type ResumeDialog,
+	type VoiceRetryPlan,
+	type VoiceStartPlan,
 	type VoiceState,
 	type VoiceTarget
 } from '#lib/voice-capture.ts';
@@ -526,10 +529,39 @@ export function createVoiceController(host: VoiceControllerHost) {
 			if (session.reviewingDraft) session.reviewingDraft = false;
 		}
 		host.clearPendingAIContinuation();
-		if (modal === 'pantry' || modal === 'import') host.setResumeDialog(modal);
-		else if (target === 'pantry' || target === 'import') host.setResumeDialog(target);
+		if (isVoiceDialog(modal)) host.setResumeDialog(modal);
+		else if (isVoiceDialog(target)) host.setResumeDialog(target);
 		else host.setResumeDialog('');
 		void host.openVoiceSettingsModal();
+	}
+
+	function voicePlanInput(currentModal = host.getModal(), currentUser = host.getUser()) {
+		return {
+			modal: currentModal,
+			provider,
+			localAvailable,
+			signedIn: Boolean(currentUser),
+			apiKey
+		};
+	}
+
+	function redirectVoicePlan(
+		plan: VoiceStartPlan | VoiceRetryPlan,
+		options?: { exitCurrentImportReview?: boolean }
+	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
+		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+		if (options?.exitCurrentImportReview) {
+			const session = host.getImportSession();
+			if (session.reviewingDraft) {
+				session.reviewingDraft = false;
+			}
+		}
+		host.clearPendingAIContinuation();
+		host.setResumeDialog(plan.resumeDialog);
+		if (plan.action === 'auth') host.openAuthentication();
+		else void host.openVoiceSettingsModal();
+		host.notify(plan.message);
+		return true;
 	}
 
 	function discardRecording() {
@@ -565,27 +597,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 			}
 		}
 		const plan = planVoiceRetry({
-			modal: host.getModal(),
-			voiceTarget: target,
-			provider,
-			localAvailable,
-			signedIn: Boolean(currentUser),
-			apiKey
+			...voicePlanInput(host.getModal(), currentUser),
+			voiceTarget: target
 		});
-		if (plan.action === 'auth') {
-			host.clearPendingAIContinuation();
-			host.setResumeDialog(plan.resumeDialog);
-			host.openAuthentication();
-			host.notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			host.clearPendingAIContinuation();
-			host.setResumeDialog(plan.resumeDialog);
-			void host.openVoiceSettingsModal();
-			host.notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan)) return;
 		if (plan.action === 'error') {
 			error = plan.message;
 			emit();
@@ -646,37 +661,14 @@ export function createVoiceController(host: VoiceControllerHost) {
 		const currentModal = host.getModal();
 		const currentUser = host.getUser();
 		const plan = planVoiceStart({
-			target,
-			modal: currentModal,
-			provider,
-			localAvailable,
-			signedIn: Boolean(currentUser),
-			apiKey
+			...voicePlanInput(currentModal, currentUser),
+			target
 		});
-		if (plan.action === 'auth') {
-			if (target === 'import' && currentModal === 'import') {
-				const session = host.getImportSession();
-				if (session.reviewingDraft) {
-					session.reviewingDraft = false;
-				}
-			}
-			host.clearPendingAIContinuation();
-			host.setResumeDialog(plan.resumeDialog);
-			host.openAuthentication();
-			host.notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			if (target === 'import' && currentModal === 'import') {
-				const session = host.getImportSession();
-				if (session.reviewingDraft) {
-					session.reviewingDraft = false;
-				}
-			}
-			host.clearPendingAIContinuation();
-			host.setResumeDialog(plan.resumeDialog);
-			void host.openVoiceSettingsModal();
-			host.notify(plan.message);
+		if (
+			redirectVoicePlan(plan, {
+				exitCurrentImportReview: target === 'import' && currentModal === 'import'
+			})
+		) {
 			return;
 		}
 

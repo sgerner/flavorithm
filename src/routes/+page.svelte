@@ -179,7 +179,7 @@
 	import AIConnection from '#lib/components/AIConnection.svelte';
 	import VoiceSessionBanner from '#lib/components/VoiceSessionBanner.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
-	import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-capture.ts';
+	import { isVoiceDialog, resolveClosedDialog, type ResumeDialog } from '#lib/voice-capture.ts';
 	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
@@ -2432,7 +2432,7 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
-		if (!focusTarget && modal !== 'pantry' && modal !== 'import' && modal !== 'settings') {
+		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
@@ -3099,11 +3099,11 @@
 	function openButlerControl(target: string) {
 		switch (target) {
 			case 'settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
 				break;
 			case 'voice-settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings('voice');
 				break;
 			case 'ai-settings':
@@ -4134,7 +4134,7 @@
 			currentInviteId = '';
 		}
 		if (modal === 'settings') resetAccountForms(user);
-		if ((modal === 'pantry' || modal === 'import') && voice.target === modal) {
+		if (isVoiceDialog(modal) && voice.target === modal) {
 			voiceController.clearSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();
