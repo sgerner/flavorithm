@@ -168,7 +168,7 @@
 	import { applyRecipeRating } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands } from '#lib/butler.ts';
+	import { applyButlerCommands, type ButlerEffect } from '#lib/butler.ts';
 	import {
 		BUTLER_HISTORY_LIMIT,
 		pairButlerHistory,
@@ -1137,10 +1137,8 @@
 			document.querySelector<HTMLInputElement>('.pantry-row.editing input[type="number"]')
 		)?.focus();
 	}
-	async function savePantryEdit(restoreFocus = true) {
-		const draft = pantryDraft;
-		if (!draft) return;
-		kitchen.pantry = kitchen.pantry.map((item) => {
+	function commitPantryDraft(pantry: AppState['pantry'], draft: PantryDraft): AppState['pantry'] {
+		return pantry.map((item) => {
 			if (item.id !== draft.id) return item;
 			const normalized = normalizePantryDraft(draft, {
 				name: item.name,
@@ -1166,6 +1164,11 @@
 			else delete updated.expires;
 			return updated;
 		});
+	}
+	async function savePantryEdit(restoreFocus = true) {
+		const draft = pantryDraft;
+		if (!draft) return;
+		kitchen.pantry = commitPantryDraft(kitchen.pantry, draft);
 		const editedId = draft.id;
 		pantryDraft = null;
 		if (!restoreFocus) return;
@@ -3060,6 +3063,38 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
+	function effectCommitsInlineEdits(effect: ButlerEffect): boolean {
+		if (effect.type === 'navigate') return true;
+		if (effect.type !== 'ui') return false;
+		switch (effect.action) {
+			case 'export-kitchen':
+			case 'export-pending':
+				return !exporting;
+			case 'export-shopping':
+				return true;
+			case 'sign-out':
+				return !managedAuth || Boolean(providerLogoutUrl);
+			default:
+				return false;
+		}
+	}
+	function applyInlineEditsToState(state: AppState): AppState {
+		let pantry = state.pantry;
+		let shopping = state.shopping;
+		if (pantryDraft) {
+			pantry = commitPantryDraft(pantry, pantryDraft);
+		}
+		if (editingShoppingId) {
+			const activeDraft =
+				editingShoppingDraft?.id === editingShoppingId ? { ...editingShoppingDraft } : null;
+			shopping = shopping.map((entry) =>
+				entry.id === editingShoppingId ? normalizeShoppingItem({ ...entry }, activeDraft) : entry
+			);
+		}
+		return pantry === state.pantry && shopping === state.shopping
+			? state
+			: { ...state, pantry, shopping };
+	}
 	function applyButler(commands: unknown[], expectedSnapshot: string, currentSnapshot?: string) {
 		const snapshotNow = currentSnapshot || JSON.stringify(kitchen);
 		if (snapshotNow !== expectedSnapshot) {
@@ -3068,18 +3103,36 @@
 			);
 		}
 		const previousKitchen = JSON.parse(expectedSnapshot) as AppState;
-		const result = applyButlerCommands(previousKitchen, commands);
+		let undoKitchen = previousKitchen;
+		let undoSnapshot = expectedSnapshot;
+		let result = applyButlerCommands(previousKitchen, commands);
 		const commitsInlineEdits =
-			Boolean(pantryDraft || editingShoppingId) &&
-			result.effects.some(
-				(effect) =>
-					effect.type === 'navigate' ||
-					(effect.type === 'ui' &&
-						(effect.action === 'export-kitchen' || effect.action === 'export-pending'))
-			);
-		const preassignedSnapshot = commitsInlineEdits ? '' : JSON.stringify(result.state);
+			Boolean(pantryDraft || editingShoppingId) && result.effects.some(effectCommitsInlineEdits);
+		if (commitsInlineEdits) {
+			const draftKitchen = applyInlineEditsToState(previousKitchen);
+			const draftSnapshot = JSON.stringify(draftKitchen);
+			if (draftSnapshot !== expectedSnapshot) {
+				result = applyButlerCommands(draftKitchen, commands);
+				undoKitchen = draftKitchen;
+				undoSnapshot = draftSnapshot;
+			}
+			pantryDraft = null;
+			clearEditingShoppingState();
+		}
+		const appliedSnapshot =
+			result.effects.length === commands.length ? undoSnapshot : JSON.stringify(result.state);
+		const hasKitchenMutation = appliedSnapshot !== undoSnapshot;
+		const undoAppliedChanges = hasKitchenMutation
+			? () => {
+					if (JSON.stringify(kitchen) === appliedSnapshot) {
+						kitchen = undoKitchen;
+						pruneEditingShoppingState();
+					} else notify('Your kitchen changed again. Review the current values before editing.');
+				}
+			: undefined;
 		kitchen = result.state;
 		pruneEditingShoppingState();
+		const toastBeforeEffects = toastVersion;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -3103,19 +3156,17 @@
 				}
 			} else if (effect.type === 'ui') {
 				butlerChat?.close();
-				openButlerControl(effect.action);
+				openButlerControl(effect.action, undoAppliedChanges);
 			}
 		}
-		const appliedSnapshot = preassignedSnapshot || JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				kitchen = previousKitchen;
-				pruneEditingShoppingState();
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		if (undoAppliedChanges) {
+			notify('Basil’s changes applied.', undoAppliedChanges);
+		} else if (toastVersion === toastBeforeEffects) {
+			notify(result.effects.length ? 'Opened in your kitchen.' : 'Basil’s changes applied.');
+		}
 		return appliedSnapshot;
 	}
-	function openButlerControl(target: string) {
+	function openButlerControl(target: string, undo?: () => void) {
 		switch (target) {
 			case 'settings':
 				if (isVoiceDialog(modal)) resumeDialog = modal;
@@ -3146,13 +3197,13 @@
 				void household();
 				break;
 			case 'export-kitchen':
-				void exportKitchen();
+				void runExportKitchen(undo);
 				break;
 			case 'export-shopping':
-				void exportList();
+				void runExportList(undo);
 				break;
 			case 'export-pending':
-				exportPendingChanges();
+				void runExportKitchen(undo);
 				break;
 			case 'sign-in':
 				openAuthentication();
@@ -4650,6 +4701,9 @@
 		);
 	}
 	async function exportKitchen() {
+		await runExportKitchen();
+	}
+	async function runExportKitchen(undo?: () => void) {
 		if (exporting) return;
 		exporting = true;
 		try {
@@ -4679,9 +4733,9 @@
 				fetcher: currentUser ? fetch : undefined
 			});
 			download(result.json, result.filename, 'application/json');
-			notify(result.notice);
+			notify(result.notice, undo);
 		} catch (e) {
-			notify((e as Error).message || 'Could not export your kitchen.');
+			notify((e as Error).message || 'Could not export your kitchen.', undo);
 		} finally {
 			exporting = false;
 		}
@@ -4959,6 +5013,9 @@
 	}
 
 	async function exportList() {
+		await runExportList();
+	}
+	async function runExportList(undo?: () => void) {
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
 		const text = formatShoppingExportText(visibleShopping);
@@ -4977,7 +5034,7 @@
 		if (typeof navigator.clipboard?.writeText === 'function') {
 			try {
 				await navigator.clipboard.writeText(text);
-				notify('Shopping list copied.');
+				notify('Shopping list copied.', undo);
 				return;
 			} catch {
 				/* Fall back to file download when clipboard access is unavailable. */

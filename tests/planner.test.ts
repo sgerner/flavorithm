@@ -1928,7 +1928,7 @@ test('askButler and applyButler reuse verified snapshots, recompute on connectio
 	});
 
 	try {
-		const { api } = harness;
+		const { api, downloads, navigatorState } = harness;
 		await new Promise((resolve) => setImmediate(resolve));
 		svelteClient.flush();
 		api.user = {
@@ -2090,7 +2090,7 @@ test('askButler and applyButler reuse verified snapshots, recompute on connectio
 			true
 		);
 
-		// 5. Inline pantry edit committed by navigate effect recomputes appliedSnapshot from post-commit kitchen
+		// 5. Effect-only actions (navigate, export-shopping, export-kitchen) commit open pantry/shopping drafts without offering Undo
 		await api.startPantryEdit(api.kitchen.pantry[0]);
 		api.setPantryDraftQuantity('11');
 		svelteClient.flush();
@@ -2103,14 +2103,179 @@ test('askButler and applyButler reuse verified snapshots, recompute on connectio
 			beforeNavigateSnapshot
 		);
 		assert.equal(
-			stringifyTargets.filter((target) => target === api.kitchen).length,
-			1,
-			'applyButler must recompute JSON.stringify(kitchen) when navigate commits inline edits'
+			stringifyTargets.some((target) => target === api.kitchen),
+			false,
+			'applyButler should materialize inline edits on plain state without stringifying reactive kitchen'
 		);
 		svelteClient.flush();
 		assert.equal(api.page, 'pantry');
 		assert.equal(api.kitchen.pantry[0]?.quantity, 11);
 		assert.equal(navAppliedSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, 'Opened in your kitchen.');
+		assert.equal(api.toastUndo, null, 'effect-only navigate must not offer Undo for draft commit');
+		api.triggerToastUndo();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 11);
+
+		api.kitchen.shopping = [
+			{ id: 'milk-1', name: 'Milk', quantity: 1, unit: 'cup', checked: false }
+		];
+		svelteClient.flush();
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setShoppingDraftQuantity(4);
+		svelteClient.flush();
+		const beforeShoppingExportSnapshot = JSON.stringify(api.kitchen);
+		downloads.length = 0;
+
+		const shoppingExportSnapshot = api.applyButler(
+			[{ type: 'ui', action: 'export-shopping' }],
+			beforeShoppingExportSnapshot,
+			beforeShoppingExportSnapshot
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(api.kitchen.shopping[0]?.quantity, 4);
+		assert.equal(shoppingExportSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(downloads.at(-1)?.filename, 'flavorithm-shopping.txt');
+		assert.match(downloads.at(-1)?.content ?? '', /4\s+cup\s+Milk/);
+		assert.equal(
+			api.toastUndo,
+			null,
+			'effect-only export-shopping must not offer Undo for shopping draft commit'
+		);
+		api.triggerToastUndo();
+		assert.equal(api.kitchen.shopping[0]?.quantity, 4);
+
+		navigatorState.onLine = false;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('13');
+		svelteClient.flush();
+		const beforeKitchenExportSnapshot = JSON.stringify(api.kitchen);
+
+		const kitchenExportSnapshot = api.applyButler(
+			[{ type: 'ui', action: 'export-kitchen' }],
+			beforeKitchenExportSnapshot,
+			beforeKitchenExportSnapshot
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 13);
+		assert.equal(kitchenExportSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(
+			api.toastUndo,
+			null,
+			'effect-only export-kitchen must not offer Undo for pantry draft commit'
+		);
+		api.triggerToastUndo();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 13);
+
+		// 6. Mixed mutation/effect actions keep effect-committed pantry and shopping drafts outside Basil mutation undo
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftQuantity('15');
+		svelteClient.flush();
+		const beforeMixedNavigateSnapshot = JSON.stringify(api.kitchen);
+		stringifyTargets.length = 0;
+
+		const mixedNavigateSnapshot = api.applyButler(
+			[
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'rosemary-1',
+						name: 'Rosemary',
+						quantity: 2,
+						unit: 'sprig',
+						category: 'Produce'
+					}
+				},
+				{ type: 'navigate', page: 'planner' }
+			],
+			beforeMixedNavigateSnapshot,
+			beforeMixedNavigateSnapshot
+		);
+		assert.equal(
+			stringifyTargets.some((target) => target === api.kitchen),
+			false,
+			'mixed mutation + navigate should serialize plain state objects instead of reactive kitchen'
+		);
+		svelteClient.flush();
+		assert.equal(api.page, 'planner');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 15);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'rosemary-1'),
+			true
+		);
+		assert.equal(mixedNavigateSnapshot, JSON.stringify(api.kitchen));
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		api.triggerToastUndo();
+		svelteClient.flush();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'rosemary-1'),
+			false,
+			'Undo must revert Basil pantry mutation'
+		);
+		assert.equal(
+			api.kitchen.pantry[0]?.quantity,
+			15,
+			'Undo must preserve pantry draft committed by navigate effect'
+		);
+
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setShoppingDraftQuantity(6);
+		svelteClient.flush();
+		const beforeMixedExportSnapshot = JSON.stringify(api.kitchen);
+		downloads.length = 0;
+
+		const mixedExportSnapshot = api.applyButler(
+			[
+				{
+					type: 'shopping.upsert',
+					item: { id: 'bread-1', name: 'Bread', quantity: 2, unit: 'loaf', checked: false }
+				},
+				{ type: 'ui', action: 'export-kitchen' }
+			],
+			beforeMixedExportSnapshot,
+			beforeMixedExportSnapshot
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'milk-1')?.quantity, 6);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'bread-1'),
+			true
+		);
+		assert.equal(mixedExportSnapshot, JSON.stringify(api.kitchen));
+		const mixedExportEnvelope = JSON.parse(downloads.at(-1)?.content ?? '{}');
+		assert.equal(
+			mixedExportEnvelope.state.shopping.find((item: { id: string }) => item.id === 'milk-1')
+				?.quantity,
+			6
+		);
+		assert.equal(
+			mixedExportEnvelope.state.shopping.some((item: { id: string }) => item.id === 'bread-1'),
+			true
+		);
+		assert.equal(
+			typeof api.toastUndo,
+			'function',
+			'mixed mutation + export-kitchen must retain Basil mutation Undo after export toast'
+		);
+
+		api.triggerToastUndo();
+		svelteClient.flush();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'bread-1'),
+			false,
+			'Undo must revert Basil shopping mutation'
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'milk-1')?.quantity,
+			6,
+			'Undo must preserve shopping draft committed by export effect'
+		);
 	} finally {
 		harness.dispose();
 	}
