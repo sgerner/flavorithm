@@ -1352,8 +1352,20 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 	const recipe = structuredClone(kitchen.recipes[0]);
 	recipe.title = 'Lemony chickpea orzo with spinach';
 
+	const { Component: DialogCloseButtonServer } = compileSsrComponent(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	const { Component: ToggleButtonServer } = compileSsrComponent(
+		'src/lib/components/ToggleButton.svelte'
+	);
 	const { Component: ModalDialogServer } = compileSsrComponent(
-		'src/lib/components/ModalDialog.svelte'
+		'src/lib/components/ModalDialog.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			}
+		}
 	);
 	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
 		'src/lib/components/RecipeDetail.svelte',
@@ -1385,7 +1397,17 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 	assert.match(detailSource, /\.recipe-manage-button\s*\{[\s\S]*?min-height:\s*44px;/);
 
 	const { Component: ButlerChatServer, source: chatSource } = compileSsrComponent(
-		'src/lib/components/ButlerChat.svelte'
+		'src/lib/components/ButlerChat.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			},
+			'#lib/components/ToggleButton.svelte': {
+				__esModule: true,
+				default: ToggleButtonServer
+			}
+		}
 	);
 	const pinnedChatHtml = render(ButlerChatServer, {
 		props: {

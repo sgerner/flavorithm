@@ -149,7 +149,6 @@
 	dialogClass="recipe-dialog"
 	closeClass="icon-button close-detail"
 	closeIconSize={22}
-	closeLabel="Close recipe"
 	label={recipe.title}
 	{returnFocus}
 	{fallbackFocus}
@@ -202,7 +201,8 @@
 			><button
 				type="button"
 				class="secondary recipe-manage-button"
-				onclick={() => onaskbasil?.(activeServings)}><MessageSquare size={17} /> Ask Basil</button
+				onclick={() => onaskbasil?.(activeServings)}
+				><MessageSquare size={17} aria-hidden="true" /> Ask Basil</button
 			><button
 				class:active={recipe.saved}
 				class="icon-button"
