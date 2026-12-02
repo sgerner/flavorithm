@@ -13,7 +13,7 @@
 Run checks in this order so build artifacts exist and stay current before smoke tests execute:
 
 1. `npm run format:check` — check Prettier formatting without changing files.
-2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types.
+2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` under Node 24 types, and syntax-check `deploy/skynet/*.sh` with `sh -n`.
 3. `npm test` — run unit and integration tests recursively across `tests/**/*.test.ts` with a default 30-second timeout (`--test-timeout=30000`); pass `npm test -- tests/<file>.test.ts` or `npm test -- --test-name-pattern="<pattern>"` for fast targeted local checks.
 4. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`); fails on application Svelte warnings.
 5. `npm run test:smoke` — verify `./build/handler.js` exists and is fresh, bind `server.mjs` on ephemeral `127.0.0.1` loopback ports against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`, skipping local `build/` checks), and smoke-test production HTTP routes.
