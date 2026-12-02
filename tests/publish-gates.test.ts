@@ -1178,7 +1178,7 @@ function extractNpmCiCommands(source: string): string[] {
 test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
 	const targets = [
 		{ label: '.github/workflows/ci.yml', path: ciWorkflowPath, minCommands: 1 },
-		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 1 },
+		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 2 },
 		{ label: 'Dockerfile', path: dockerfilePath, minCommands: 2 }
 	];
 
@@ -1197,6 +1197,35 @@ test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci comm
 			);
 		}
 	}
+});
+
+test('security workflow projects Svelte components to TypeScript before CodeQL init and analyze', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const auditIdx = securityWorkflow.indexOf('\n  audit:');
+	const codeqlJob = auditIdx === -1 ? securityWorkflow : securityWorkflow.slice(0, auditIdx);
+
+	const setupNodeIdx = codeqlJob.indexOf('uses: actions/setup-node@');
+	const nodeVersionMatch = codeqlJob.match(/node-version:\s*24\b/);
+	const npmCiIdx = codeqlJob.indexOf('run: npm ci --ignore-scripts');
+	const projectIdx = codeqlJob.indexOf('run: node scripts/project-svelte-for-codeql.mjs');
+	const initIdx = codeqlJob.indexOf('uses: github/codeql-action/init@');
+	const analyzeIdx = codeqlJob.indexOf('uses: github/codeql-action/analyze@');
+
+	assert.notEqual(setupNodeIdx, -1, 'Expected codeql job to set up Node.js');
+	assert.ok(nodeVersionMatch, 'Expected codeql job to use node-version: 24');
+	assert.ok(npmCiIdx > setupNodeIdx, 'Expected npm ci --ignore-scripts after setup-node');
+	assert.ok(
+		projectIdx > npmCiIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run after npm ci --ignore-scripts'
+	);
+	assert.ok(
+		initIdx > projectIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run before github/codeql-action/init'
+	);
+	assert.ok(
+		analyzeIdx > initIdx,
+		'Expected github/codeql-action/analyze to run after github/codeql-action/init'
+	);
 });
 
 test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {

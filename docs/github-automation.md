@@ -20,9 +20,13 @@ settings. GitGuardian already checks this repository for secrets.
 
 The Security workflow runs CodeQL for JavaScript/TypeScript and Actions, plus
 a full lockfile dependency audit (including bundled dependencies), on pull
-requests, main pushes, and weekly. CodeQL results appear under GitHub's
-Security tab. The audit fails for high or critical vulnerabilities across the
-full lockfile.
+requests, main pushes, and weekly. Because CodeQL's `build-mode: none`
+extractor omits `.svelte` files, the `codeql` job sets up Node 24, runs
+`npm ci --ignore-scripts`, and executes `node scripts/project-svelte-for-codeql.mjs`
+before `github/codeql-action/init` to project every `src/**/*.svelte` component
+into disposable unminified TypeScript modules under `codeql-svelte/src/` for
+client-side taint analysis. CodeQL results appear under GitHub's Security tab.
+The audit fails for high or critical vulnerabilities across the full lockfile.
 
 After both the CI and Security push runs on main succeed for a commit, Publish
 container checks that the commit tag is not already in GitHub Container
