@@ -804,6 +804,20 @@ main {
 .search-clear:hover {
 	color: var(--ink);
 }
+.field-clearable-input {
+	position: relative;
+	display: flex;
+	align-items: center;
+}
+.field-clearable-input input.has-clear {
+	padding-right: 44px;
+}
+.field-clearable-input .field-input-clear {
+	position: absolute;
+	right: 1px;
+	top: 50%;
+	transform: translateY(-50%);
+}
 .recipe-grid {
 	display: grid;
 	grid-template-columns: repeat(3, minmax(0, 1fr));

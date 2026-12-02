@@ -5,13 +5,16 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	appendImportTranscript,
 	applyImportedRecipeSave,
+	buildImportCaptureRequest,
 	canAppendImportTranscript,
+	clearImportLinkInPlace,
 	clearImportSourceInPlace,
 	cloneImportSession,
 	emptyImportSession,
 	hasUnsavedImportContent,
 	isReviewingImportDraft,
 	MAX_IMPORT_TEXT_LENGTH,
+	recordImportUrlFailure,
 	replaceImportSessionWithUrl,
 	type ImportSession
 } from '#lib/import-session.ts';
@@ -323,4 +326,64 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 		recipes: Array.from({ length: MAX_RECIPES }, (_, i) => makeRecipe(`r-${i}`))
 	};
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
+});
+
+test('per-field link clear preserves text and photo, Clear returns an undoable snapshot, and retrying a failed URL sends sourceUrl attribution', () => {
+	assert.equal(clearImportSourceInPlace(emptyImportSession()), null);
+
+	const session: ImportSession = {
+		url: 'https://blocked.example.com/chili',
+		text: '',
+		photo: '',
+		photoName: '',
+		draft: null,
+		baseline: null,
+		assumptions: [],
+		reviewingDraft: false
+	};
+
+	// First attempt sends url and records the attempted standalone URL.
+	const firstAttempt = buildImportCaptureRequest(session);
+	assert.deepEqual(firstAttempt, {
+		input: { url: 'https://blocked.example.com/chili', prompt: '' },
+		attemptedUrl: 'https://blocked.example.com/chili'
+	});
+	recordImportUrlFailure(session, firstAttempt.attemptedUrl);
+	assert.equal(session.failedUrl, 'https://blocked.example.com/chili');
+
+	// Retrying the same failed URL with pasted text sends sourceUrl without url.
+	session.text = '1 lb beef, 2 cans beans, simmer 30 minutes.';
+	session.photo = 'data:image/png;base64,iVBORw0KGgo=';
+	session.photoName = 'chili-card.png';
+	const retryWithFallback = buildImportCaptureRequest(session);
+	assert.deepEqual(retryWithFallback, {
+		input: {
+			sourceUrl: 'https://blocked.example.com/chili',
+			prompt: '1 lb beef, 2 cans beans, simmer 30 minutes.',
+			image: 'data:image/png;base64,iVBORw0KGgo='
+		}
+	});
+	assert.equal('url' in retryWithFallback.input, false);
+
+	// Per-field link clear removes url and failedUrl while leaving text and photo intact.
+	clearImportLinkInPlace(session);
+	assert.equal(session.url, '');
+	assert.equal(session.failedUrl, undefined);
+	assert.equal(session.text, '1 lb beef, 2 cans beans, simmer 30 minutes.');
+	assert.equal(session.photo, 'data:image/png;base64,iVBORw0KGgo=');
+	assert.equal(session.photoName, 'chili-card.png');
+
+	// Full Clear returns a snapshot that restores all cleared inputs on Undo.
+	session.url = 'https://recipes.example.com/stew';
+	const snapshot = clearImportSourceInPlace(session);
+	assert.ok(snapshot);
+	assert.equal(session.url, '');
+	assert.equal(session.text, '');
+	assert.equal(session.photo, '');
+	assert.equal(session.photoName, '');
+	const restored = cloneImportSession(snapshot);
+	assert.equal(restored.url, 'https://recipes.example.com/stew');
+	assert.equal(restored.text, '1 lb beef, 2 cans beans, simmer 30 minutes.');
+	assert.equal(restored.photo, 'data:image/png;base64,iVBORw0KGgo=');
+	assert.equal(restored.photoName, 'chili-card.png');
 });

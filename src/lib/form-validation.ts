@@ -7,8 +7,10 @@ import {
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
 	NUTRITION_FIELDS,
+	isValidRecipeSourceUrl,
 	isValidServings
 } from './recipe-draft.ts';
+import { isPublicHttpsRecipeUrl } from './recipe-scraper.ts';
 import type { Recipe } from './types.ts';
 
 export { NUTRITION_FIELDS };
@@ -135,15 +137,10 @@ export function validateRecipeLink(value: string): string {
 	if (trimmed.length > 2_048) {
 		return 'Keep the recipe link under 2,048 characters.';
 	}
-	try {
-		const parsed = new URL(trimmed);
-		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-			return '';
-		}
-	} catch {
-		// Fall through to validation error.
+	if (isPublicHttpsRecipeUrl(trimmed, 2_048)) {
+		return '';
 	}
-	return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	return 'Enter a public https:// recipe link without credentials or a custom port, or leave it blank.';
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -216,6 +213,7 @@ export type RecipeDraftValidation = {
 	cuisine: string;
 	difficulty: string;
 	description: string;
+	source: string;
 	image: string;
 	tags: string;
 	ingredientsList: string;
@@ -238,6 +236,7 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		cuisine: '',
 		difficulty: '',
 		description: '',
+		source: '',
 		image: '',
 		tags: '',
 		ingredientsList: '',
@@ -308,6 +307,13 @@ export function validateRecipeDraftFields(
 		result.description = 'Keep description under 10,000 characters.';
 		result.hasDetailErrors = true;
 		record('Description');
+	}
+
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	if (source && !isValidRecipeSourceUrl(source)) {
+		result.source = 'Use a public HTTPS source URL under 4,000 characters, or leave it blank.';
+		result.hasDetailErrors = true;
+		record('Source URL');
 	}
 
 	if (options.checkImage) {

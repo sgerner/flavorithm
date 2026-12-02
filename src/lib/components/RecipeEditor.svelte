@@ -254,9 +254,12 @@
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
+		const source = draft.source?.trim() || undefined;
+		const { source: _rawSource, ...draftWithoutSource } = draft;
 		try {
 			save({
-				...draft,
+				...draftWithoutSource,
+				...(source ? { source } : {}),
 				title,
 				description: draft.description.trim().slice(0, 10000),
 				image,
@@ -402,6 +405,26 @@
 						/>
 					{/snippet}
 				</FormField>{/if}
+			<FormField
+				id="editor-source"
+				class="full-field"
+				label="Source URL"
+				help="Optional public HTTPS link to the original recipe."
+				error={validation.source}
+			>
+				{#snippet children(field)}
+					<input
+						value={draft.source ?? ''}
+						oninput={(e) => {
+							draft.source = e.currentTarget.value;
+						}}
+						maxlength="4000"
+						type="url"
+						placeholder="https://… (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 			<FormField
 				id="editor-tags"
 				class="full-field"

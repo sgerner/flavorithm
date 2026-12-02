@@ -1,5 +1,17 @@
 <script module lang="ts">
+	import { isPublicHttpsRecipeUrl } from '#lib/recipe-scraper.ts';
 	export { emptyImportSession, type ImportSession } from '#lib/import-session.ts';
+
+	export function firstDroppedUrl(uriList: string): string {
+		for (const rawLine of uriList.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (!line || line.startsWith('#')) continue;
+			if (isPublicHttpsRecipeUrl(line, 2_048)) {
+				return line;
+			}
+		}
+		return '';
+	}
 </script>
 
 <script lang="ts">
@@ -15,9 +27,12 @@
 		validateRecipeLink
 	} from '#lib/form-validation.ts';
 	import {
+		buildImportCaptureRequest,
+		clearImportLinkInPlace,
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
+		recordImportUrlFailure,
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
@@ -25,6 +40,7 @@
 		createDraftBaseline,
 		insertDraftItem,
 		isValidNutrition,
+		isValidRecipeSourceUrl,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
@@ -32,6 +48,7 @@
 		NUTRITION_FIELDS,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
+	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
@@ -41,17 +58,19 @@
 		capture,
 		save,
 		dictate,
+		onclear,
 		voiceBusy = false
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
 		opensettings?: () => void;
 		capture: (
-			input: { url?: string; prompt: string; image?: string },
+			input: { url?: string; sourceUrl?: string; prompt: string; image?: string },
 			signal: AbortSignal
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		onclear?: (previous: ImportSession) => void;
 		voiceBusy?: boolean;
 	} = $props();
 	let busy = $state(false);
@@ -89,7 +108,7 @@
 			error &&
 			visionSupported &&
 			!visionBlocked &&
-			(session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim()))
+			(session.url.trim() || isStandaloneRecipeUrl(session.text))
 		)
 	);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
@@ -285,18 +304,10 @@
 			void attachPhoto(photo);
 		}
 	}
-	function firstDroppedUrl(uriList: string): string {
+	function firstUriListCandidate(uriList: string): string {
 		for (const rawLine of uriList.split(/\r?\n/)) {
 			const line = rawLine.trim();
-			if (!line || line.startsWith('#')) continue;
-			try {
-				const parsed = new URL(line);
-				if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-					return line.slice(0, 2048);
-				}
-			} catch {
-				// Ignore invalid lines in text/uri-list payloads.
-			}
+			if (line && !line.startsWith('#')) return line;
 		}
 		return '';
 	}
@@ -309,9 +320,22 @@
 			void attachPhoto(file);
 			return;
 		}
-		const droppedUrl = firstDroppedUrl(event.dataTransfer?.getData('text/uri-list') ?? '');
+		const uriList = event.dataTransfer?.getData('text/uri-list') ?? '';
+		const droppedUrl = firstDroppedUrl(uriList);
 		if (droppedUrl) {
+			error = '';
+			captureSubmitted = false;
+			if (session.failedUrl && session.failedUrl !== droppedUrl) {
+				delete session.failedUrl;
+			}
 			session.url = droppedUrl;
+			return;
+		}
+		const invalidCandidate = firstUriListCandidate(uriList);
+		if (invalidCandidate) {
+			error =
+				validateRecipeLink(invalidCandidate) ||
+				'Enter a public https:// recipe link without credentials or a custom port, or leave it blank.';
 			return;
 		}
 		const text = event.dataTransfer?.getData('text/plain') || '';
@@ -341,16 +365,11 @@
 		const targetSession = session;
 		const currentController = new AbortController();
 		controller = currentController;
+		const { input: captureInput, attemptedUrl } = buildImportCaptureRequest(targetSession);
 		try {
-			const result = await capture(
-				{
-					...(url ? { url } : {}),
-					prompt: targetSession.text,
-					...(targetSession.photo ? { image: targetSession.photo } : {})
-				},
-				currentController.signal
-			);
+			const result = await capture(captureInput, currentController.signal);
 			if (alive && generation === captureGeneration && session === targetSession && result) {
+				delete targetSession.failedUrl;
 				targetSession.draft = result.recipe;
 				targetSession.baseline = createDraftBaseline(result.recipe);
 				targetSession.assumptions = result.assumptions;
@@ -364,6 +383,9 @@
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
+				if (!currentController.signal.aborted && attemptedUrl) {
+					recordImportUrlFailure(targetSession, attemptedUrl);
+				}
 				error = currentController.signal.aborted
 					? 'Request cancelled. Your input is still here; try again when you’re ready.'
 					: e instanceof Error
@@ -462,14 +484,37 @@
 				alert={!error}
 			>
 				{#snippet children(field)}
-					<input
-						type="url"
-						bind:value={session.url}
-						maxlength="2048"
-						placeholder="https://example.com/recipe"
-						readonly={busy}
-						{...field}
-					/>
+					<div class="field-clearable-input">
+						<input
+							type="url"
+							class:has-clear={Boolean(session.url)}
+							bind:value={session.url}
+							oninput={() => {
+								if (session.failedUrl && session.url.trim() !== session.failedUrl) {
+									delete session.failedUrl;
+								}
+							}}
+							maxlength="2048"
+							placeholder="https://example.com/recipe"
+							readonly={busy}
+							{...field}
+						/>{#if session.url}<button
+								type="button"
+								class="search-clear field-input-clear"
+								aria-label="Clear recipe link"
+								use:busyAction={busy || reading || voiceBusy}
+								use:focusHandoff={{ within: '.field-clearable-input', target: 'input' }}
+								onclick={() => {
+									if (busy || reading || voiceBusy) return;
+									clearImportLinkInPlace(session);
+									captureSubmitted = false;
+									if (!visionBlocked) {
+										error = '';
+										retryAvailable = false;
+									}
+								}}><X size={16} aria-hidden="true" /></button
+							>{/if}
+					</div>
 				{/snippet}
 			</FormField>
 			<FormField
@@ -523,7 +568,7 @@
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
 						onclick={() => {
 							if (busy || reading || voiceBusy) return;
-							clearImportSourceInPlace(session);
+							const previous = clearImportSourceInPlace(session);
 							error = '';
 							captureSubmitted = false;
 							draftSubmitted = false;
@@ -531,6 +576,7 @@
 							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
 							retryAvailable = false;
 							if (photoInput) photoInput.value = '';
+							if (previous) onclear?.(previous);
 						}}>Clear</button
 					>{/if}
 			</div>
@@ -821,6 +867,25 @@
 					<input bind:value={draft.difficulty} maxlength="80" {...field} />
 				{/snippet}
 			</FormField>
+			<FormField
+				id="import-source"
+				label="Source URL"
+				help="Optional public HTTPS link to the original recipe."
+				error={draftValidation.source}
+			>
+				{#snippet children(field)}
+					<input
+						type="url"
+						value={draft.source ?? ''}
+						oninput={(e) => {
+							draft.source = e.currentTarget.value;
+						}}
+						maxlength="4000"
+						placeholder="https://example.com/recipe"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 		</details>
 		<details class="import-notes" bind:open={nutritionOpen}>
 			<summary>Nutrition estimates</summary>
@@ -861,8 +926,8 @@
 				retryAvailable = false;
 			}}>Discard draft</button
 		>
-		{#if draft.source}<p class="field-help">
-				<a href={draft.source} target="_blank" rel="noreferrer">Original source</a>
+		{#if draft.source && isValidRecipeSourceUrl(draft.source)}<p class="field-help">
+				<a href={draft.source.trim()} target="_blank" rel="noreferrer">Original source</a>
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'

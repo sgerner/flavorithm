@@ -133,9 +133,23 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
-	assert.equal(validateRecipeLink('http://example.com/recipe'), '');
-	assert.match(validateRecipeLink('ftp://example.com/recipe'), /http:\/\/ or https:\/\//);
-	assert.match(validateRecipeLink('not-a-link'), /http:\/\/ or https:\/\//);
+	assert.equal(validateRecipeLink('https://[2606:4700:4700::1111]/recipe'), '');
+	assert.match(validateRecipeLink('http://example.com/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://chef:secret@example.com/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://example.com:8443/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://localhost/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://kitchen.local/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://example.com./recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://127.0.0.1/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://192.168.1.20/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://[::1]/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('https://[2001:db8::1]/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('ftp://example.com/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('not-a-link'), /public https:\/\//i);
+	assert.match(
+		validateRecipeLink(`https://example.com/${'a'.repeat(2_030)}`),
+		/under 2,048 characters/
+	);
 
 	assert.equal(validateRegistrationName('Ada Lovelace'), '');
 	assert.match(validateRegistrationName('A'), /2 to 80/);
@@ -182,6 +196,7 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 	broken.title = '   ';
 	broken.time = 0;
 	broken.servings = 0;
+	broken.source = 'http://insecure.example/original-recipe';
 	broken.image = 'http://insecure.example/photo.jpg';
 	broken.ingredients[0] = { name: '', quantity: -2, unit: '' };
 	broken.steps[0] = '   ';
@@ -194,10 +209,12 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 		coverPathPattern: COVER_PATH
 	});
 	assert.equal(result.hasErrors, true);
+	assert.equal(result.hasDetailErrors, true);
 	assert.equal(result.hasNutritionErrors, true);
 	assert.match(result.title, /recipe title/);
 	assert.match(result.time, /cooking time/);
 	assert.match(result.servings, /servings/);
+	assert.match(result.source, /HTTPS source URL/);
 	assert.match(result.image, /HTTPS image URL/);
 	assert.match(result.tags, /30 tags/);
 	assert.match(result.ingredients[0].name ?? '', /ingredient 1/i);
@@ -760,6 +777,7 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	brokenRecipe.title = '   ';
 	brokenRecipe.time = 0;
 	brokenRecipe.servings = 0;
+	brokenRecipe.source = 'https://user:pass@example.com/recipe';
 	brokenRecipe.image = 'http://insecure.example/cover.jpg';
 	brokenRecipe.ingredients = [{ name: '', quantity: 0, unit: '' }];
 	brokenRecipe.steps = ['   '];
@@ -780,6 +798,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'RecipeEditor invalid'
 	);
 	assert.equal(getTagById(editorInvalidTags, 'editor-title')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(editorInvalidTags, 'editor-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-source')?.attrs['aria-describedby'],
+		'editor-source-help editor-source-error'
+	);
 	assert.equal(
 		getTagById(editorInvalidTags, 'editor-tags')?.attrs['aria-describedby'],
 		'editor-tags-help editor-tags-error'
@@ -859,6 +882,29 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'expected exactly one #recipe-import-title in draft review view'
 	);
 	assert.equal(getTagById(importDraftTags, 'import-title')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importDraftTags, 'import-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(importDraftTags, 'import-source')?.attrs['aria-describedby'],
+		'import-source-help import-source-error'
+	);
+	assert.ok(
+		importCaptureTags.some(
+			(t) => t.tag === 'button' && t.attrs['aria-label'] === 'Clear recipe link'
+		),
+		'expected inline Clear recipe link button when session.url is populated'
+	);
+	assert.equal(
+		importCompiled.exports.firstDroppedUrl('# comment\nhttps://recipes.example.com/tart\n'),
+		'https://recipes.example.com/tart'
+	);
+	assert.equal(importCompiled.exports.firstDroppedUrl('http://recipes.example.com/tart'), '');
+	assert.equal(
+		importCompiled.exports.firstDroppedUrl('https://user:pass@recipes.example.com/tart'),
+		''
+	);
+	assert.equal(importCompiled.exports.firstDroppedUrl('https://recipes.example.com:8443/tart'), '');
+	assert.equal(importCompiled.exports.firstDroppedUrl('https://localhost/tart'), '');
+	assert.equal(importCompiled.exports.firstDroppedUrl('https://127.0.0.1/tart'), '');
 
 	// 4. VoiceSettings, HostAIDefault & AIConnection
 	assertValidRenderedAccessibility(

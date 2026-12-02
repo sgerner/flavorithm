@@ -151,6 +151,7 @@ const AIRequestSchema = z
 		image: z.string().max(MAX_IMAGE_DATA_LENGTH).optional(),
 		recipe: RecipeInputSchema.optional(),
 		url: z.string().trim().max(2_048).optional(),
+		sourceUrl: z.string().trim().max(2_048).optional(),
 		messages: z
 			.array(
 				z.object({
@@ -601,6 +602,7 @@ export function validateAIRequest(
 
 	if (request.action === 'capture') {
 		const explicitUrl = request.url?.trim() || undefined;
+		const attributedSourceUrl = request.sourceUrl?.trim() || undefined;
 		if (!request.prompt && !request.image && !explicitUrl) {
 			throw new AIRequestError('Add recipe text, a photo, or a recipe URL to create a draft.');
 		}
@@ -617,9 +619,13 @@ export function validateAIRequest(
 			}
 		}
 		const promptText = request.prompt ?? '';
-		const detectedUrl = !explicitUrl && isStandaloneRecipeUrl(promptText) ? promptText : undefined;
+		const detectedUrl =
+			!explicitUrl && !attributedSourceUrl && isStandaloneRecipeUrl(promptText)
+				? promptText
+				: undefined;
 		const inputUrl = explicitUrl ?? detectedUrl;
 		if (inputUrl) validateCaptureRecipeUrl(inputUrl);
+		if (attributedSourceUrl) validateCaptureRecipeUrl(attributedSourceUrl);
 	}
 
 	const { provider, model, apiKey } = request;
@@ -687,13 +693,18 @@ export type ChatGPTConnectionContext = {
 	catalogFetcher?: Fetcher;
 };
 
+export type ChatGPTConnectionRunner = <T>(
+	execute: (connection: ChatGPTConnectionContext, fetcher: Fetcher) => Promise<T>
+) => Promise<T>;
+
 export async function runAIRequest(
 	input: unknown,
 	fetcher: Fetcher = fetch,
 	pageFetcher: SecureRecipePageFetcher = secureRecipePageFetcher,
 	connection?: ChatGPTConnectionContext,
 	requestSignal?: AbortSignal,
-	onValidated?: () => void
+	onValidated?: () => void,
+	connectionRunner?: ChatGPTConnectionRunner
 ) {
 	const request = validateAIRequest(input, { signal: requestSignal });
 	const requestFetcher = withRequestSignal(fetcher, requestSignal);
@@ -710,6 +721,84 @@ export async function runAIRequest(
 		return searchRecipes(request.prompt, requestFetcher, requestSignal);
 	}
 
+	if (request.action === 'capture') {
+		validateProviderBasics(
+			{
+				provider: request.provider,
+				model: request.model,
+				apiKey: request.apiKey,
+				reasoning: request.reasoning
+			},
+			connection,
+			Boolean(connectionRunner && request.provider === 'chatgpt')
+		);
+		return captureRecipe(
+			request,
+			pageFetcher,
+			async (prompt, image) => {
+				if (connectionRunner && request.provider === 'chatgpt') {
+					notifyValidated();
+					return connectionRunner(async (resolvedConnection, resolvedFetcher) => {
+						const scopedFetcher = withRequestSignal(resolvedFetcher, requestSignal);
+						const validatedCapture = await validateProviderAndReasoning(
+							{
+								provider: request.provider,
+								model: request.model,
+								apiKey: request.apiKey,
+								reasoning: request.reasoning
+							},
+							resolvedConnection,
+							scopedFetcher,
+							requestSignal,
+							notifyValidated
+						);
+						assertRequestActive(requestSignal);
+						return callProvider(
+							validatedCapture.provider,
+							validatedCapture.selectedModel,
+							validatedCapture.selectedApiKey,
+							'capture',
+							prompt,
+							image,
+							scopedFetcher,
+							validatedCapture.reasoning,
+							validatedCapture.reasoningActive,
+							requestSignal
+						);
+					});
+				}
+				const validatedCapture = await validateProviderAndReasoning(
+					{
+						provider: request.provider,
+						model: request.model,
+						apiKey: request.apiKey,
+						reasoning: request.reasoning
+					},
+					connection,
+					requestFetcher,
+					requestSignal,
+					notifyValidated
+				);
+				request.reasoning = validatedCapture.reasoning;
+				notifyValidated();
+				assertRequestActive(requestSignal);
+				return callProvider(
+					validatedCapture.provider,
+					validatedCapture.selectedModel,
+					validatedCapture.selectedApiKey,
+					'capture',
+					prompt,
+					image,
+					requestFetcher,
+					validatedCapture.reasoning,
+					validatedCapture.reasoningActive,
+					requestSignal
+				);
+			},
+			requestSignal
+		);
+	}
+
 	const validated = await validateProviderAndReasoning(
 		{
 			provider: request.provider,
@@ -724,19 +813,6 @@ export async function runAIRequest(
 	);
 	request.reasoning = validated.reasoning;
 	const { provider, selectedModel, selectedApiKey, reasoningActive } = validated;
-	if (request.action === 'capture') {
-		notifyValidated();
-		return captureRecipe(
-			request,
-			provider,
-			selectedModel,
-			selectedApiKey,
-			requestFetcher,
-			pageFetcher,
-			requestSignal,
-			reasoningActive
-		);
-	}
 
 	const prompt = buildPrompt(request);
 	const image = request.action === 'vision' ? parseDataImage(request.image) : undefined;
@@ -803,6 +879,45 @@ export async function resolveChatGPTModelCatalog(
 	return enrichChatGPTModelCatalog(accountCatalog, publicCatalog);
 }
 
+function validateProviderBasics(
+	input: {
+		provider?: string;
+		model?: string;
+		apiKey?: string;
+		reasoning?: ReasoningSettings;
+	},
+	connection: ChatGPTConnectionContext | undefined,
+	hasDeferredChatGPTConnection = false
+): {
+	provider: AIProvider;
+	selectedModel: string;
+	selectedApiKey: string;
+	reasoning?: ReasoningSettings;
+} {
+	const { provider, model, apiKey } = input;
+	const selectedModel = model?.trim();
+	const selectedApiKey =
+		provider === 'chatgpt'
+			? (connection?.accessToken ?? (hasDeferredChatGPTConnection ? 'deferred-chatgpt' : undefined))
+			: apiKey?.trim();
+	if (provider === 'chatgpt' && !selectedApiKey)
+		throw new AIRequestError('Connect a ChatGPT account before using your plan.', 401, {
+			code: 'chatgpt_reauth_required'
+		});
+	if (!provider || !selectedModel || !selectedApiKey) {
+		throw new AIRequestError('A provider, model, and API key are required.');
+	}
+	if (provider !== 'chatgpt' && !Object.hasOwn(PROVIDER_ENDPOINTS, provider))
+		throw new AIRequestError(
+			'This provider needs an integration that Flavorithm does not support yet.'
+		);
+	const reasoning = input.reasoning ? { ...input.reasoning } : undefined;
+	if (reasoning?.enabled === false && (reasoning.effort || reasoning.budgetTokens !== undefined)) {
+		throw new AIRequestError('Turn thinking on before choosing a reasoning level or budget.');
+	}
+	return { provider, selectedModel, selectedApiKey, reasoning };
+}
+
 async function validateProviderAndReasoning(
 	input: {
 		provider?: string;
@@ -821,25 +936,11 @@ async function validateProviderAndReasoning(
 	reasoning?: ReasoningSettings;
 	reasoningActive: boolean;
 }> {
-	const { provider, model, apiKey } = input;
-	const selectedModel = model?.trim();
-	const selectedApiKey = provider === 'chatgpt' ? connection?.accessToken : apiKey?.trim();
-	if (provider === 'chatgpt' && !selectedApiKey)
-		throw new AIRequestError('Connect a ChatGPT account before using your plan.', 401, {
-			code: 'chatgpt_reauth_required'
-		});
-	if (!provider || !selectedModel || !selectedApiKey) {
-		throw new AIRequestError('A provider, model, and API key are required.');
-	}
-	if (provider !== 'chatgpt' && !Object.hasOwn(PROVIDER_ENDPOINTS, provider))
-		throw new AIRequestError(
-			'This provider needs an integration that Flavorithm does not support yet.'
-		);
+	const { provider, selectedModel, selectedApiKey, reasoning } = validateProviderBasics(
+		input,
+		connection
+	);
 	let catalogReasoning = false;
-	const reasoning = input.reasoning ? { ...input.reasoning } : undefined;
-	if (reasoning?.enabled === false && (reasoning.effort || reasoning.budgetTokens !== undefined)) {
-		throw new AIRequestError('Turn thinking on before choosing a reasoning level or budget.');
-	}
 	if (reasoning && Object.keys(reasoning).length) {
 		onBeforeCatalogFetch?.();
 		const baseCatalogFetcher = connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher);
@@ -2192,13 +2293,12 @@ const skippedStructuredNutrition = new WeakSet<ImportedRecipeData>();
 
 async function captureRecipe(
 	request: AIRequest,
-	provider: AIProvider,
-	model: string,
-	apiKey: string,
-	fetcher: Fetcher,
 	pageFetcher: SecureRecipePageFetcher,
-	requestSignal?: AbortSignal,
-	reasoningActive = Boolean(request.reasoning && request.reasoning.enabled !== false)
+	executeModelCall: (
+		prompt: string,
+		image: ReturnType<typeof parseDataImage> | undefined
+	) => Promise<unknown>,
+	requestSignal?: AbortSignal
 ) {
 	const image = request.image ? parseDataImage(request.image) : undefined;
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
@@ -2207,37 +2307,66 @@ async function captureRecipe(
 
 	const promptText = request.prompt ?? '';
 	const explicitUrl = request.url?.trim() || undefined;
-	const detectedUrl = !explicitUrl && isStandaloneRecipeUrl(promptText) ? promptText : undefined;
+	const attributedSourceUrl = request.sourceUrl?.trim() || undefined;
+	const detectedUrl =
+		!explicitUrl && !attributedSourceUrl && isStandaloneRecipeUrl(promptText)
+			? promptText
+			: undefined;
 	const inputUrl = explicitUrl ?? detectedUrl;
 	const userText = (detectedUrl ? '' : promptText).trim();
+	const canFallbackToModel = Boolean(userText || image);
 	let sourceUrl: string | undefined;
+	let fallbackSourceUrl: string | undefined;
+	let skippedUnreadWebpage = false;
 	let sourceRecipe: ImportedRecipeData | undefined;
+	let openGraphImage = '';
 	let pageText: string | undefined;
 
 	if (inputUrl) {
 		const selectedUrl = validateCaptureRecipeUrl(inputUrl);
 		assertRequestActive(requestSignal);
-		const response = await pageFetcher(selectedUrl.href, requestSignal);
-		assertRequestActive(requestSignal);
-		if (!response.ok) {
-			throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
-		}
-		const contentType = response.headers.get('content-type') ?? '';
-		if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
-			throw new AIRequestError('The selected page did not return HTML.', 415);
-		}
-		const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-		sourceRecipe = extractJsonLdRecipe(html);
-		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
-		if (!sourceRecipe) {
-			pageText = htmlToRecipeText(html);
-			if (!pageText) {
-				throw new AIRequestError(
-					'The selected page does not contain readable recipe content.',
-					422
-				);
+		try {
+			const response = await pageFetcher(selectedUrl.href, requestSignal);
+			assertRequestActive(requestSignal);
+			if (!response.ok) {
+				throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
 			}
+			const contentType = response.headers.get('content-type') ?? '';
+			if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
+				throw new AIRequestError('The selected page did not return HTML.', 415);
+			}
+			const html = await decodeRecipePageHtml(response, contentType, requestSignal);
+			sourceRecipe = extractJsonLdRecipe(html);
+			openGraphImage = extractOpenGraphImage(html, selectedUrl);
+			sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+			if (!sourceRecipe) {
+				pageText = htmlToRecipeText(html);
+				if (!pageText) {
+					throw new AIRequestError(
+						'The selected page does not contain readable recipe content.',
+						422
+					);
+				}
+			}
+		} catch (error) {
+			assertRequestActive(requestSignal);
+			if (
+				!canFallbackToModel ||
+				(error instanceof AIRequestError && (error.status === 400 || error.status === 499))
+			) {
+				throw error;
+			}
+			fallbackSourceUrl = selectedUrl.href;
+			skippedUnreadWebpage = true;
+			sourceUrl = undefined;
+			sourceRecipe = undefined;
+			openGraphImage = '';
+			pageText = undefined;
 		}
+	} else if (request.sourceUrl?.trim()) {
+		const attributedUrl = validateCaptureRecipeUrl(request.sourceUrl.trim());
+		fallbackSourceUrl = attributedUrl.href;
+		skippedUnreadWebpage = true;
 	}
 
 	const prompt = buildCapturePrompt({
@@ -2247,21 +2376,13 @@ async function captureRecipe(
 		sourceUrl
 	});
 	assertRequestActive(requestSignal);
-	const modelResult = await callProvider(
-		provider,
-		model,
-		apiKey,
-		'capture',
-		prompt,
-		image,
-		fetcher,
-		request.reasoning,
-		reasoningActive,
-		requestSignal
-	);
+	const modelResult = await executeModelCall(prompt, image);
 	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
 	if (!parsed.success) throw invalidProviderResult();
-	const { assumptions: modelAssumptions, ...draft } = parsed.data;
+	const { assumptions: rawModelAssumptions, ...draft } = parsed.data;
+	const modelAssumptions = skippedUnreadWebpage
+		? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
+		: rawModelAssumptions;
 	const serverAssumptions: string[] = [];
 	const ingredients = draft.ingredients.map((ingredient) => {
 		const coerced = coerceCaptureIngredient(ingredient);
@@ -2275,13 +2396,17 @@ async function captureRecipe(
 		mergeNutrition
 	);
 	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
-	const prefixAssumptions =
-		!sourceUrl && containsRecipeUrl(userText) ? [UNFETCHED_LINK_WARNING] : [];
+	const prefixAssumptions = skippedUnreadWebpage
+		? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION]
+		: !sourceUrl && containsRecipeUrl(userText)
+			? [UNFETCHED_LINK_WARNING]
+			: [];
 	const boundedAssumptions = mergeCaptureAssumptions(
 		modelAssumptions,
 		serverAssumptions,
 		prefixAssumptions
 	);
+	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
@@ -2290,8 +2415,8 @@ async function captureRecipe(
 			nutrition: mergeNutrition
 				? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
 				: draft.nutrition,
-			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? '',
-			...(sourceUrl ? { source: sourceUrl } : {}),
+			image: safeHttpsUrl(sourceRecipe?.image ?? '', 4_000) ?? openGraphImage,
+			...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
 			saved: false,
 			provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
 		},
@@ -2397,9 +2522,13 @@ export async function importRecipeFromUrl(
 	const html = await decodeRecipePageHtml(response, contentType, requestSignal);
 
 	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+	const openGraphImage = extractOpenGraphImage(html, selectedUrl);
 	const structured = extractScrapedRecipe(html);
 	if (structured) {
-		return buildStructuredRecipeDraft(structured, sourceUrl);
+		return buildStructuredRecipeDraft(
+			structured.image ? structured : { ...structured, image: openGraphImage },
+			sourceUrl
+		);
 	}
 
 	const pageText = htmlToRecipeText(html);
@@ -2464,7 +2593,7 @@ export async function importRecipeFromUrl(
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
-			image: '',
+			image: openGraphImage,
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'
@@ -2477,6 +2606,8 @@ const MAX_CAPTURE_ASSUMPTIONS = 30;
 const MAX_CAPTURE_ASSUMPTION_LENGTH = 300;
 const UNFETCHED_LINK_WARNING =
 	'Links in recipe text were not fetched; use Recipe link to import a webpage and verify these AI-estimated details.';
+const FALLBACK_UNREAD_WEBPAGE_ASSUMPTION =
+	'Could not read the linked webpage; created this AI-generated draft from your text or photo and kept the source link for attribution.';
 
 function coerceCaptureIngredient(ingredient: Recipe['ingredients'][number]): {
 	ingredient: Recipe['ingredients'][number];
@@ -3296,7 +3427,7 @@ function extractImageUrl(value: unknown): string {
 		const item = stack.shift();
 		visited += 1;
 		if (typeof item === 'string') {
-			const url = safeHttpsUrl(item);
+			const url = safeHttpsUrl(item, 4_000);
 			if (url) return url;
 		} else if (Array.isArray(item)) {
 			stack.push(...item.slice(0, 20));
@@ -3663,6 +3794,56 @@ function canonicalRecipeUrl(
 	return selectedUrl.href;
 }
 
+function extractOpenGraphImage(html: string, selectedUrl: URL): string {
+	const ignoredDepth = new Map<string, number>();
+	for (const token of scanHtmlTokens(html)) {
+		if (token.kind !== 'tag') continue;
+		if (token.name === 'template' || token.name === 'svg' || token.name === 'noscript') {
+			if (token.closing) {
+				const depth = ignoredDepth.get(token.name) ?? 0;
+				if (depth <= 1) ignoredDepth.delete(token.name);
+				else ignoredDepth.set(token.name, depth - 1);
+			} else if (!token.selfClosing) {
+				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
+			}
+			continue;
+		}
+		if (ignoredDepth.size || token.closing || token.name !== 'meta') continue;
+		const property = readHtmlAttribute(token.attributes, 'property')?.trim().toLowerCase();
+		if (
+			property !== 'og:image' &&
+			property !== 'og:image:url' &&
+			property !== 'og:image:secure_url'
+		) {
+			continue;
+		}
+		const rawContent = readHtmlAttribute(token.attributes, 'content');
+		if (!rawContent || rawContent.length > 8_000) continue;
+		const decoded = decodeHtmlEntities(rawContent).trim();
+		if (!decoded || decoded.length > 4_000) continue;
+		try {
+			const resolved = new URL(decoded, selectedUrl);
+			const hostname = unbracketHostname(resolved.hostname.toLowerCase());
+			const ipVersion = isIP(hostname);
+			if (
+				!hostname ||
+				hostname.endsWith('.') ||
+				hostname === 'localhost' ||
+				hostname.endsWith('.localhost') ||
+				hostname.endsWith('.local') ||
+				(ipVersion !== 0 && !isPublicAddress(hostname))
+			) {
+				continue;
+			}
+			const valid = safeHttpsUrl(resolved.href, 4_000);
+			if (valid) return valid;
+		} catch {
+			continue;
+		}
+	}
+	return '';
+}
+
 function readHtmlAttribute(attributes: string, name: string): string | undefined {
 	const expectedName = name.toLowerCase();
 	let cursor = 0;
@@ -3719,11 +3900,13 @@ function readHtmlAttribute(attributes: string, name: string): string | undefined
 	return undefined;
 }
 
-function safeHttpsUrl(value: string) {
-	if (value.length > 2_000) return undefined;
+function safeHttpsUrl(value: string, maxLength = 2_000) {
+	if (value.length > maxLength) return undefined;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : undefined;
+		if (url.protocol !== 'https:' || url.username || url.password) return undefined;
+		const normalized = url.toString();
+		return normalized.length <= maxLength ? normalized : undefined;
 	} catch {
 		return undefined;
 	}

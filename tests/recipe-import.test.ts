@@ -25,6 +25,7 @@ const storage = await import('../src/lib/server/oauth-storage.ts');
 const host = await import('../src/lib/server/host-ai.ts');
 const hooks = await import('../src/hooks.server.ts');
 const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
+const aiRoute = await import('../src/routes/api/ai/+server.ts');
 
 function structuredPageHtml(recipeNode: Record<string, unknown>, headExtra = '') {
 	return `<!doctype html>
@@ -1178,4 +1179,323 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('isStandaloneRecipeUrl enforces public HTTPS links without credentials, custom ports, or local/private hosts', () => {
+	assert.equal(isStandaloneRecipeUrl('https://recipes.example.com/pasta'), true);
+	assert.equal(isStandaloneRecipeUrl('  https://[2606:4700:4700::1111]/pasta  '), true);
+	assert.equal(isStandaloneRecipeUrl('http://recipes.example.com/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://user:pass@recipes.example.com/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://recipes.example.com:8443/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://localhost/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://sub.localhost/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://kitchen.local/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://recipes.example.com./pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://127.0.0.1/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://10.0.0.8/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://192.168.1.9/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://[::1]/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://[2001:db8::1]/pasta'), false);
+	assert.equal(isStandaloneRecipeUrl('https://recipes.example.com/pasta extra words'), false);
+	assert.equal(isStandaloneRecipeUrl(`https://recipes.example.com/${'a'.repeat(2_030)}`), false);
+});
+
+test('importRecipeFromUrl retains credential-free HTTPS og:image covers up to 4,000 chars when JSON-LD lacks an image', async () => {
+	const basePrefix = 'https://cdn.example.com/covers/';
+	const longCover = `${basePrefix}${'c'.repeat(4_000 - basePrefix.length)}`;
+	assert.equal(longCover.length, 4_000);
+
+	// 1. Structured JSON-LD without image falls back to <meta property="og:image"> (including 4,000-char URLs).
+	const structuredWithOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Herb Focaccia',
+			recipeYield: '6 servings',
+			totalTime: 'PT40M',
+			recipeIngredient: ['500 g bread flour', '2 tbsp olive oil'],
+			recipeInstructions: ['Dimple dough with olive oil.', 'Bake until golden.']
+		},
+		`<template><meta property="og:image" content="https://cdn.example.com/ignored-template.jpg"></template>
+		 <meta property="og:image" content="http://cdn.example.com/insecure.jpg">
+		 <meta property="og:image:secure_url" content="${longCover}">`
+	);
+	const structuredOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/focaccia' },
+		async () =>
+			new Response(structuredWithOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(structuredOg.recipe.image, longCover);
+
+	// 2. Unstructured AI fallback resolves relative og:image over HTTPS and rejects credentialed or oversized URLs.
+	const unstructuredRelativeOgHtml = `<!doctype html><html><head>
+		<meta property="og:image" content="https://user:pass@cdn.example.com/secret.jpg">
+		<meta property="og:image" content="${longCover}x">
+		<meta property="og:image" content="/media/pan-sauce.jpg?w=1200&amp;fit=crop">
+	</head><body><article><h1>Shallot Pan Sauce</h1><p>Simmer shallots with stock and butter.</p></article></body></html>`;
+
+	const mockModelDraft = () =>
+		Response.json({
+			choices: [
+				{
+					message: {
+						content: JSON.stringify({
+							title: 'Shallot Pan Sauce',
+							description: 'Quick savory pan sauce.',
+							image: '',
+							time: 10,
+							servings: 2,
+							difficulty: 'Easy',
+							cuisine: 'French',
+							tags: ['Sauce'],
+							ingredients: [{ name: 'shallot', quantity: 1, unit: 'piece' }],
+							steps: ['Simmer shallots and whisk in butter.'],
+							nutrition: {
+								calories: 120,
+								fat: 11,
+								saturatedFat: 7,
+								sodium: 180,
+								carbs: 4,
+								fiber: 0,
+								sugar: 1,
+								protein: 1
+							},
+							assumptions: []
+						})
+					}
+				}
+			]
+		});
+
+	const aiFallbackOg = await importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/pan-sauce',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-test',
+				fetcher: async () => mockModelDraft()
+			})
+		},
+		async () =>
+			new Response(unstructuredRelativeOgHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(
+		aiFallbackOg.recipe.image,
+		'https://recipes.example.com/media/pan-sauce.jpg?w=1200&fit=crop'
+	);
+
+	// 3. Pure http://, credentialed, or local/private og:image leaves recipe.image empty.
+	const badOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Plain Broth',
+			recipeYield: '2 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['4 cups water', '1 tsp salt'],
+			recipeInstructions: ['Simmer gently.']
+		},
+		`<meta property="og:image" content="http://cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://user:pass@cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://localhost/internal.jpg">
+		 <meta property="og:image" content="https://127.0.0.1/internal.jpg">`
+	);
+	const rejectedOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/plain-broth' },
+		async () => new Response(badOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(rejectedOg.recipe.image, '');
+});
+
+test('POST /api/ai standalone capture URL fetch failures consume zero ai-user rate-limit slots across personal and ChatGPT connections', async (t) => {
+	const quotaUser = await backend.registerUser(
+		'Quota Guard Cook',
+		'quota-guard@example.test',
+		'a strong quota guard password'
+	);
+	const grant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'quota-guard-subject',
+		email: 'quota-guard@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-chatgpt-access-token',
+			refreshToken: 'chatgpt-refresh-token',
+			idToken: 'chatgpt-id-token',
+			codexAccountId: 'acct-quota-guard'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		throw new Error('OAuth token refresh must not run on failed standalone URL fetch or 429');
+	});
+
+	// Pre-consume 29 of the 30 hourly ai-user slots so only 1 slot remains.
+	for (let i = 0; i < 29; i += 1) {
+		backend.consumeRateLimit(`ai-user:${quotaUser.user.id}`, 30, 60 * 60 * 1000);
+	}
+
+	let providerCalls = 0;
+	const failingStatuses = [502, 415, 422];
+	for (const failStatus of failingStatuses) {
+		const personalFailRes = await aiRoute.POST(
+			createRouteEvent({
+				url: 'https://kitchen.example.test/api/ai',
+				ip: '198.51.100.88',
+				user: quotaUser.user,
+				body: {
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-personal',
+					url: 'https://blocked.example.com/recipe',
+					reasoning: { effort: 'medium' }
+				},
+				fetcher: async () => {
+					providerCalls += 1;
+					throw new Error('provider should not be called when standalone URL fetch fails');
+				}
+			}) as never,
+			{
+				pageFetcher: async () => {
+					if (failStatus === 502) return new Response('Forbidden', { status: 403 });
+					if (failStatus === 415) {
+						return new Response('{}', {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					return new Response('<html><body></body></html>', {
+						status: 200,
+						headers: { 'content-type': 'text/html' }
+					});
+				}
+			}
+		);
+		assert.equal(personalFailRes.status, failStatus);
+	}
+
+	// ChatGPT connection standalone URL fetch failure also consumes zero ai-user slots.
+	const chatgptFailRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				url: 'https://blocked.example.com/chatgpt-recipe'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				throw new Error('ChatGPT should not be called when standalone URL fetch fails');
+			}
+		}) as never,
+		{
+			pageFetcher: async () => new Response('Blocked', { status: 403 })
+		}
+	);
+	assert.equal(chatgptFailRes.status, 502);
+	assert.equal(providerCalls, 0);
+
+	// The single remaining 30th slot is still available for a real model capture!
+	const successRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '2 eggs, 1 tbsp butter. Scramble gently.'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Soft Scrambled Eggs',
+									description: 'Creamy eggs.',
+									image: '',
+									time: 5,
+									servings: 1,
+									difficulty: 'Easy',
+									cuisine: 'French',
+									tags: ['Breakfast'],
+									ingredients: [
+										{ name: 'eggs', quantity: 2, unit: 'piece' },
+										{ name: 'butter', quantity: 1, unit: 'tbsp' }
+									],
+									steps: ['Whisk eggs and cook gently in butter.'],
+									nutrition: {
+										calories: 240,
+										fat: 19,
+										saturatedFat: 9,
+										sodium: 190,
+										carbs: 1,
+										fiber: 0,
+										sugar: 1,
+										protein: 13
+									},
+									assumptions: []
+								})
+							}
+						}
+					]
+				});
+			}
+		}) as never
+	);
+	assert.equal(successRes.status, 200);
+	assert.equal(providerCalls, 1);
+
+	// And now the 31st model call hits the 429 rate limit (including ChatGPT before OAuth refresh).
+	const exhaustedRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedRes.status, 429);
+
+	const exhaustedChatgptRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedChatgptRes.status, 429);
+	assert.equal(oauthRefreshCalls, 0);
 });

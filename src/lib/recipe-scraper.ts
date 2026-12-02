@@ -208,8 +208,110 @@ const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
 const TRAILING_PREP_PATTERN =
 	/,\s*(?:(?:finely|roughly|coarsely|thinly|thickly|freshly|lightly|well)\s+)?(?:chopped|diced|minced|sliced|grated|shredded|crushed|peeled|seeded|cored|halved|quartered|cubed|julienned|torn|trimmed|rinsed|drained|drained and rinsed|rinsed and drained|melted|softened|beaten|whisked|sifted|toasted|roasted|warmed|cooled|chilled|thawed|divided|optional|to taste|as needed|for serving|for garnish|for drizzling|for dusting|for greasing|room temperature|at room temperature|plus more\b[^,]*).*$/i;
 
+export function isPublicHttpsRecipeUrl(value: string, maxLength = 2_048): boolean {
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > maxLength || /\s/.test(trimmed)) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+		return false;
+	}
+	const rawHost = parsed.hostname.toLowerCase();
+	const hostname =
+		rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+	if (
+		!hostname ||
+		hostname.endsWith('.') ||
+		hostname === 'localhost' ||
+		hostname.endsWith('.localhost') ||
+		hostname.endsWith('.local')
+	) {
+		return false;
+	}
+	if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
+		return isPublicIpv6Literal(hostname);
+	}
+	if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) {
+		return isPublicIpv4Literal(hostname);
+	}
+	return true;
+}
+
+function isPublicIpv4Literal(hostname: string): boolean {
+	const parts = hostname.split('.').map(Number);
+	if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255))
+		return false;
+	const [a, b, c] = parts;
+	if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+	if (a === 100 && b >= 64 && b <= 127) return false;
+	if (a === 169 && b === 254) return false;
+	if (a === 172 && b >= 16 && b <= 31) return false;
+	if (a === 192 && (b === 0 || b === 168)) return false;
+	if (a === 192 && b === 88 && c === 99) return false;
+	if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
+	if (a === 203 && b === 0 && c === 113) return false;
+	return true;
+}
+
+function isPublicIpv6Literal(hostname: string): boolean {
+	if (hostname.includes('%')) return false;
+	let normalized = hostname.toLowerCase();
+	if (normalized.includes('.')) {
+		const lastColon = normalized.lastIndexOf(':');
+		if (lastColon < 0) return false;
+		const ipv4Tail = normalized.slice(lastColon + 1);
+		const parts = ipv4Tail.split('.').map(Number);
+		if (
+			parts.length !== 4 ||
+			parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
+		) {
+			return false;
+		}
+		const high = ((parts[0] << 8) | parts[1]).toString(16);
+		const low = ((parts[2] << 8) | parts[3]).toString(16);
+		normalized = `${normalized.slice(0, lastColon)}:${high}:${low}`;
+	}
+	const halves = normalized.split('::');
+	if (halves.length > 2) return false;
+	const left = halves[0] ? halves[0].split(':') : [];
+	const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+	const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
+	if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && fill < 1)) {
+		return false;
+	}
+	const groups = [...left, ...Array.from({ length: fill }, () => '0'), ...right];
+	if (groups.length !== 8 || groups.some((group) => !/^[a-f\d]{1,4}$/.test(group))) {
+		return false;
+	}
+	const parsed = groups.reduce((result, group) => (result << 16n) | BigInt(`0x${group}`), 0n);
+	const globalUnicastStart = 0x20000000000000000000000000000000n;
+	const globalUnicastEnd = 0x40000000000000000000000000000000n;
+	if (parsed < globalUnicastStart || parsed >= globalUnicastEnd) return false;
+	const protocolAssignmentsStart = 0x20010000000000000000000000000000n;
+	const protocolAssignmentsEnd = 0x20010200000000000000000000000000n;
+	const documentationStart = 0x20010db8000000000000000000000000n;
+	const documentationEnd = 0x20010dc0000000000000000000000000n;
+	const sixToFourStart = 0x20020000000000000000000000000000n;
+	const sixToFourEnd = 0x20030000000000000000000000000000n;
+	const documentationV6Start = 0x3fff0000000000000000000000000000n;
+	const documentationV6End = 0x3fff0010000000000000000000000000n;
+	if (
+		(parsed >= protocolAssignmentsStart && parsed < protocolAssignmentsEnd) ||
+		(parsed >= documentationStart && parsed < documentationEnd) ||
+		(parsed >= sixToFourStart && parsed < sixToFourEnd) ||
+		(parsed >= documentationV6Start && parsed < documentationV6End)
+	) {
+		return false;
+	}
+	return true;
+}
+
 export function isStandaloneRecipeUrl(value: string): boolean {
-	return /^https?:\/\/[^\s]+$/i.test(value.trim());
+	return isPublicHttpsRecipeUrl(value, 2_048);
 }
 
 export function decodeRecipeText(value: string): string {

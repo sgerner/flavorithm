@@ -382,3 +382,61 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 		})
 	);
 });
+
+test('recipe source URL validates credential-free HTTPS up to 4,000 chars, marks editor dirty, and normalizes blank strings to undefined', () => {
+	const initial = sampleDraft({ source: 'https://recipes.example.com/original' });
+	const tagsText = initial.tags.join(', ');
+	assert.equal(
+		hasRecipeEditorChanges(
+			{ draft: initial, tagsText },
+			{ draft: sampleDraft({ source: '  https://recipes.example.com/original  ' }), tagsText }
+		),
+		false
+	);
+	assert.equal(
+		hasRecipeEditorChanges(
+			{ draft: initial, tagsText },
+			{ draft: sampleDraft({ source: 'https://recipes.example.com/updated' }), tagsText }
+		),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(
+			{ draft: initial, tagsText },
+			{ draft: sampleDraft({ source: '' }), tagsText }
+		),
+		true
+	);
+
+	// Blank or whitespace source normalizes to undefined (omitted key) and passes state schema.
+	for (const blank of ['', '   ', undefined]) {
+		const validated = validateRecipeDraft(sampleDraft({ source: blank }));
+		assert.equal(validated.ok, true);
+		if (!validated.ok) continue;
+		assert.equal(validated.recipe.source, undefined);
+		assert.equal('source' in validated.recipe, false);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [validated.recipe] }));
+	}
+
+	// Valid credential-free HTTPS URL up to 4,000 characters persists cleanly.
+	const prefix = 'https://recipes.example.com/r/';
+	const maxSource = `${prefix}${'a'.repeat(4_000 - prefix.length)}`;
+	assert.equal(maxSource.length, 4_000);
+	const validMax = validateRecipeDraft(sampleDraft({ source: `  ${maxSource}  ` }));
+	assert.equal(validMax.ok, true);
+	if (validMax.ok) {
+		assert.equal(validMax.recipe.source, maxSource);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [validMax.recipe] }));
+	}
+
+	// Invalid protocols, embedded credentials, and >4,000-character URLs fail draft validation.
+	for (const badSource of [
+		'http://recipes.example.com/insecure',
+		'https://chef:secret@recipes.example.com/private',
+		'javascript:alert(1)',
+		`${maxSource}x`
+	]) {
+		const invalid = validateRecipeDraft(sampleDraft({ source: badSource }));
+		assert.equal(invalid.ok, false, `expected ${badSource.slice(0, 40)} to be rejected`);
+	}
+});

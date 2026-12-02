@@ -5,6 +5,7 @@ import {
 	isDraftNutritionStale,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
+import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
 import type { AppState, Recipe } from '#lib/types.ts';
 
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
@@ -14,6 +15,7 @@ export type ImportSession = {
 	text: string;
 	photo: string;
 	photoName: string;
+	failedUrl?: string;
 	draft: Recipe | null;
 	baseline: RecipeDraftBaseline | null;
 	assumptions: string[];
@@ -49,6 +51,7 @@ export function cloneImportSession(session: ImportSession): ImportSession {
 		text: session.text,
 		photo: session.photo,
 		photoName: session.photoName,
+		...(session.failedUrl ? { failedUrl: session.failedUrl } : {}),
 		draft,
 		baseline,
 		assumptions: [...session.assumptions],
@@ -84,12 +87,77 @@ export function replaceImportSessionWithUrl(
 	};
 }
 
-export function clearImportSourceInPlace(session: ImportSession): void {
+export function clearImportLinkInPlace(session: ImportSession): void {
+	session.url = '';
+	delete session.failedUrl;
+}
+
+export function recordImportUrlFailure(session: ImportSession, attemptedUrl?: string): void {
+	const normalized = attemptedUrl?.trim() || '';
+	if (normalized) {
+		session.failedUrl = normalized;
+	}
+}
+
+export function buildImportCaptureRequest(
+	session: Pick<ImportSession, 'url' | 'text' | 'photo' | 'failedUrl'>
+): {
+	input: { url?: string; sourceUrl?: string; prompt: string; image?: string };
+	attemptedUrl?: string;
+} {
+	const url = session.url.trim();
+	const trimmedText = session.text.trim();
+	const image = session.photo || undefined;
+	const hasFallbackText = Boolean(trimmedText && !isStandaloneRecipeUrl(trimmedText));
+	if (url && session.failedUrl === url && (hasFallbackText || image)) {
+		return {
+			input: {
+				sourceUrl: url,
+				prompt: session.text,
+				...(image ? { image } : {})
+			}
+		};
+	}
+	if (!url && isStandaloneRecipeUrl(trimmedText) && session.failedUrl === trimmedText && image) {
+		return {
+			input: {
+				sourceUrl: trimmedText,
+				prompt: '',
+				image
+			}
+		};
+	}
+	if (!url && session.failedUrl && hasFallbackText && session.text.includes(session.failedUrl)) {
+		return {
+			input: {
+				sourceUrl: session.failedUrl,
+				prompt: session.text,
+				...(image ? { image } : {})
+			}
+		};
+	}
+	const attemptedUrl =
+		url || (!image && isStandaloneRecipeUrl(trimmedText) ? trimmedText : undefined);
+	return {
+		input: {
+			...(url ? { url } : {}),
+			prompt: session.text,
+			...(image ? { image } : {})
+		},
+		...(attemptedUrl ? { attemptedUrl } : {})
+	};
+}
+
+export function clearImportSourceInPlace(session: ImportSession): ImportSession | null {
+	const hadSourceInput = Boolean(session.url.trim() || session.text.trim() || session.photo);
+	const previous = hadSourceInput ? cloneImportSession(session) : null;
 	session.url = '';
 	session.text = '';
 	session.photo = '';
 	session.photoName = '';
+	delete session.failedUrl;
 	session.reviewingDraft = false;
+	return previous;
 }
 
 export function canAppendImportTranscript(options: {

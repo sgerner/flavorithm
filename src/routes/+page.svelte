@@ -4510,21 +4510,31 @@
 			});
 		}
 	}
+	function undoClearedImport(previous: ImportSession) {
+		notify('Import input cleared. Undo to restore your previous input.', () => {
+			if (voiceTarget === 'import') clearVoiceSession();
+			importSession = cloneImportSession(previous);
+			resumeDialog = '';
+			error = '';
+			modal = 'import';
+		});
+	}
 	async function captureImport(
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; sourceUrl?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) {
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
-		const standaloneUrl = !input.image
-			? explicitUrl
-				? !trimmedPrompt
-					? explicitUrl
-					: undefined
-				: isStandaloneRecipeUrl(trimmedPrompt)
-					? trimmedPrompt
-					: undefined
-			: undefined;
+		const standaloneUrl =
+			!input.sourceUrl && !input.image
+				? explicitUrl
+					? !trimmedPrompt
+						? explicitUrl
+						: undefined
+					: isStandaloneRecipeUrl(trimmedPrompt)
+						? trimmedPrompt
+						: undefined
+				: undefined;
 		if (standaloneUrl) {
 			if (!user) {
 				openAuthentication();
@@ -6473,6 +6483,7 @@
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
+				onclear={undoClearedImport}
 				{voiceBusy}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>

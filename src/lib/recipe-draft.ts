@@ -64,6 +64,7 @@ export function hasRecipeEditorChanges(
 		a.cuisine !== b.cuisine ||
 		a.difficulty !== b.difficulty ||
 		a.description !== b.description ||
+		(a.source?.trim() || '') !== (b.source?.trim() || '') ||
 		a.image !== b.image ||
 		initial.tagsText !== current.tagsText ||
 		a.ingredients.length !== b.ingredients.length ||
@@ -193,6 +194,17 @@ export function isValidServings(value: unknown): value is number {
 	);
 }
 
+export function isValidRecipeSourceUrl(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 4_000) return false;
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+	} catch {
+		return false;
+	}
+}
+
 export function isValidNutrition(nutrition: Recipe['nutrition'] | null | undefined): boolean {
 	if (!nutrition || typeof nutrition !== 'object') return false;
 	return NUTRITION_FIELDS.every(([key]) => {
@@ -269,6 +281,10 @@ export function validateRecipeDraft(
 	const steps = Array.isArray(draft.steps)
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
 		: [];
+	const rawSource = typeof draft.source === 'string' ? draft.source.trim() : '';
+	const sourceValid =
+		draft.source === undefined ||
+		(typeof draft.source === 'string' && (rawSource === '' || isValidRecipeSourceUrl(rawSource)));
 	const nutritionValid = isValidNutrition(draft.nutrition);
 	const coreValid =
 		title.length >= 1 &&
@@ -279,6 +295,7 @@ export function validateRecipeDraft(
 		draft.cuisine.length <= 100 &&
 		typeof draft.difficulty === 'string' &&
 		draft.difficulty.length <= 80 &&
+		sourceValid &&
 		typeof draft.time === 'number' &&
 		Number.isInteger(draft.time) &&
 		draft.time >= 1 &&
@@ -316,10 +333,12 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const { source: _rawSource, ...draftWithoutSource } = draft;
 	return {
 		ok: true,
 		recipe: {
-			...draft,
+			...draftWithoutSource,
+			...(rawSource ? { source: rawSource } : {}),
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			cuisine: draft.cuisine.trim().slice(0, 100),
