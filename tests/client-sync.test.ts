@@ -3149,3 +3149,139 @@ test('property: offline reload compaction chains for meals and shopping match si
 		}
 	}
 });
+
+test('markBackedUp tracks current unsynced edits per household and invalidates after newer edits', () => {
+	const storage = memoryStorage();
+	const userHomeA = makeUser('chef-backup', 'home-a');
+	const userHomeB = makeUser('chef-backup', 'home-b');
+	const initial = createNewUserState();
+	const tab = harness({
+		user: userHomeA,
+		storage,
+		writerId: 'writer-backup',
+		transport: () => transportFor(userHomeA, initial, 'v1')
+	});
+
+	tab.controller.initialize(userHomeA, initial, 'v1');
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+	assert.equal(tab.controller.markBackedUp(), false);
+
+	const editedOnce = createNewUserState();
+	editedOnce.pantry.push({
+		id: 'p-lemons',
+		name: 'Lemons',
+		quantity: 3,
+		unit: 'each',
+		category: 'Produce'
+	});
+	tab.controller.stage(editedOnce);
+	assert.ok(tab.controller.snapshot());
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+
+	assert.equal(tab.controller.markBackedUp(), true);
+	assert.equal(tab.controller.hasMatchingBackup(), true);
+
+	// Newer edits after exporting a backup must invalidate the backup match.
+	const editedTwice = structuredClone(editedOnce);
+	editedTwice.pantry.push({
+		id: 'p-garlic',
+		name: 'Garlic',
+		quantity: 1,
+		unit: 'head',
+		category: 'Produce'
+	});
+	tab.controller.stage(editedTwice);
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+
+	// Re-exporting marks the updated snapshot, but another household for the same user does not inherit it.
+	assert.equal(tab.controller.markBackedUp(), true);
+	assert.equal(tab.controller.hasMatchingBackup(), true);
+	tab.user = userHomeB;
+	tab.controller.initialize(userHomeB, initial, 'v1');
+	tab.controller.stage(editedTwice);
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+});
+
+test('discardPending removes pending and quarantined entries only for the departing household while preserving other households and guest storage', () => {
+	const storage = memoryStorage();
+	const departing = makeUser('chef-1', 'home-departing');
+	const otherHousehold = makeUser('chef-1', 'home-staying');
+	const otherUser = makeUser('chef-2', 'home-departing');
+	const base = createNewUserState();
+
+	// Seed guest kitchen and other households' pending journals in shared storage.
+	storage.setItem('flavorithm-guest-kitchen', JSON.stringify(createInitialState()));
+	storage.setItem('flavorithm-started', 'yes');
+	storage.setItem('flavorithm-quarantined-legacy-kitchen', '{"pantry":[]}');
+
+	const otherHouseholdTab = harness({
+		user: otherHousehold,
+		storage,
+		writerId: 'writer-other-home',
+		transport: () => transportFor(otherHousehold, base, 'v1')
+	});
+	otherHouseholdTab.controller.initialize(otherHousehold, base, 'v1');
+	const otherHomeEdit = createNewUserState();
+	otherHomeEdit.pantry.push({
+		id: 'stay-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	otherHouseholdTab.controller.stage(otherHomeEdit);
+
+	const otherUserTab = harness({
+		user: otherUser,
+		storage,
+		writerId: 'writer-other-user',
+		transport: () => transportFor(otherUser, base, 'v1')
+	});
+	otherUserTab.controller.initialize(otherUser, base, 'v1');
+	const otherUserEdit = createNewUserState();
+	otherUserEdit.pantry.push({
+		id: 'user2-rice',
+		name: 'Rice',
+		quantity: 2,
+		unit: 'kg',
+		category: 'Grains'
+	});
+	otherUserTab.controller.stage(otherUserEdit);
+
+	const departingTab = harness({
+		user: departing,
+		storage,
+		writerId: 'writer-departing',
+		transport: () => transportFor(departing, base, 'v1')
+	});
+	departingTab.controller.initialize(departing, base, 'v1');
+	const departingEdit = createNewUserState();
+	departingEdit.pantry.push({
+		id: 'depart-milk',
+		name: 'Milk',
+		quantity: 1,
+		unit: 'L',
+		category: 'Dairy'
+	});
+	departingTab.controller.stage(departingEdit);
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(departing.id)}:${encodeURIComponent(departing.householdId)}:corrupt`,
+		'{"corrupt":true}'
+	);
+	assert.ok(departingTab.controller.snapshot());
+	assert.equal(departingTab.controller.quarantined().length, 1);
+
+	departingTab.controller.discardPending(departing);
+
+	assert.equal(departingTab.controller.snapshot(), null);
+	assert.equal(departingTab.controller.quarantined().length, 0);
+	assert.equal(departingTab.statuses.at(-1)?.pending, false);
+	assert.equal(departingTab.state.pantry.length, 0);
+
+	// Guest storage and other households/accounts remain completely intact.
+	assert.ok(storage.getItem('flavorithm-guest-kitchen'));
+	assert.equal(storage.getItem('flavorithm-started'), 'yes');
+	assert.equal(storage.getItem('flavorithm-quarantined-legacy-kitchen'), '{"pantry":[]}');
+	assert.equal(otherHouseholdTab.controller.snapshot()?.local.pantry[0]?.id, 'stay-olive-oil');
+	assert.equal(otherUserTab.controller.snapshot()?.local.pantry[0]?.id, 'user2-rice');
+});
