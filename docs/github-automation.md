@@ -8,8 +8,9 @@ timeout, and cancel superseded pull-request runs while letting `main`, manual,
 and scheduled runs finish. Workflows pin GitHub Actions to full 40-character
 commit SHAs with `# vX.Y.Z` version comments.
 
-Dependabot checks npm packages, GitHub Actions, the Dockerfile, and
-`deploy/skynet/compose.override.yml` weekly. Minor and patch `prettier*`
+Dependabot checks npm packages, GitHub Actions, `Dockerfile`,
+`deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml`
+weekly. Minor and patch `prettier*`
 updates are isolated in a `formatters` group, other minor and patch npm updates
 share `compatible-updates`, and major npm updates remain separate for review.
 GitHub Actions updates in `.github/dependabot.yml` open weekly grouped pull
@@ -50,8 +51,10 @@ Packages; publishing does not make a package public.
 The Skynet deployment continues to use its existing source updater and health
 check rollback described in [Docker deployment](docker-deployment.md).
 Publishing a registry image does not deploy it to Skynet. Sidecar image updates
-in `deploy/skynet/compose.override.yml` require manual pulls on Skynet because
-`deploy/skynet/update.sh` restarts only `flavorithm`.
+in `deploy/skynet/compose.override.yml` and `deploy/skynet/Dockerfile.updater`
+require manual pulls or `--build` recreates on Skynet (for example,
+`up -d --build flavorithm-updater`) because `deploy/skynet/update.sh` rebuilds
+and restarts only `flavorithm`.
 
 Workflow and Dependabot files take effect after they are reviewed and merged
 to the default branch. These workflows do not merge dependency PRs or perform
