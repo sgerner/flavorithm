@@ -487,6 +487,7 @@
 		pantryInput = '';
 		importSession = emptyImportSession();
 		resumeDialog = '';
+		clearOnlineSearchState();
 		clearPendingAIState();
 		clearAIConnectionState();
 		clearHouseholdViewState();
@@ -637,7 +638,12 @@
 		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
-	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
+	let capabilities = $state<AccountCapabilities>(
+		untrack(() => ({
+			emailDelivery: Boolean(data?.capabilities?.emailDelivery),
+			recipeSearch: Boolean(data?.capabilities?.recipeSearch)
+		}))
+	);
 	let verificationBusy = $state(false);
 	let profileName = $state('');
 	let profileEmail = $state('');
@@ -763,7 +769,18 @@
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
 	let resumeDialog = $state<ResumeDialog>('');
+	let searchQuery = $state('');
+	let searchedQuery = $state('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
+	let importFromSearch = $state(false);
+	let autoStartImport = $state(false);
+	function clearOnlineSearchState() {
+		searchQuery = '';
+		searchedQuery = '';
+		searchResults = [];
+		importFromSearch = false;
+		autoStartImport = false;
+	}
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
 	let members = $state<HouseholdMember[]>([]);
@@ -892,6 +909,7 @@
 			pantryInput = '';
 			importSession = emptyImportSession();
 			resumeDialog = '';
+			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
 			clearHouseholdViewState();
@@ -2263,6 +2281,7 @@
 			pantryInput = '';
 			importSession = emptyImportSession();
 			resumeDialog = '';
+			clearOnlineSearchState();
 			clearPendingAIState();
 			resetPantryFilters();
 			kitchen = createInitialState();
@@ -2842,6 +2861,14 @@
 				modal = '';
 				break;
 			}
+			case 'search':
+				searchQuery = continuation.query;
+				error = '';
+				modal = 'search';
+				void Promise.resolve().then(() => {
+					if (modal === 'search' && user) void internetSearch();
+				});
+				break;
 		}
 	}
 	function dismissAIContinuation() {
@@ -2878,6 +2905,11 @@
 				modal = '';
 				break;
 			}
+			case 'search':
+				searchQuery = continuation.query;
+				error = '';
+				modal = 'search';
+				break;
 		}
 	}
 	function completePostSetupSurface() {
@@ -3161,8 +3193,7 @@
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
-					modal = 'search';
-					error = '';
+					openOnlineSearch();
 				} else {
 					openImport();
 				}
@@ -4306,6 +4337,7 @@
 				onMutated: () => {
 					joinedHousehold = true;
 					kitchenSync?.clearContext();
+					clearOnlineSearchState();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -4387,9 +4419,17 @@
 		error = '';
 	}
 	function closeDialog() {
-		if (modal === 'generate' || modal === 'search') {
+		if (modal === 'generate') {
 			if (aiController) cancelAIRequest();
 			prompt = '';
+		} else if (modal === 'search') {
+			if (aiController) cancelAIRequest();
+			if (searchResults.length > 0) {
+				searchQuery = searchedQuery;
+			} else {
+				searchQuery = '';
+				searchedQuery = '';
+			}
 		}
 		if (
 			modal === 'settings' &&
@@ -4431,9 +4471,24 @@
 			pendingAIContinuation &&
 			(modal === 'settings' || modal === 'auth' || modal === 'recover')
 		) {
-			if (isAIReady()) restoreAIContinuation();
+			if (user && resolvePostSetupAction(pendingAIContinuation, isAIReady()) === 'resume')
+				restoreAIContinuation();
 			else dismissAIContinuation();
+		} else if (
+			modal === 'import' &&
+			importFromSearch &&
+			searchResults.length > 0 &&
+			!isReviewingImportDraft(importSession)
+		) {
+			importFromSearch = false;
+			autoStartImport = false;
+			resumeDialog = '';
+			modal = 'search';
 		} else if (modal) {
+			if (modal === 'import') {
+				importFromSearch = false;
+				autoStartImport = false;
+			}
 			const next = resolveClosedDialog(modal, resumeDialog);
 			resumeDialog = next.resumeDialog;
 			modal = next.modal;
@@ -4482,8 +4537,43 @@
 			dismissToast(false, true);
 		}
 	}
-	function openImport(text?: string) {
+	function openOnlineSearch(initialQuery?: string) {
+		if (pendingAIContinuation?.kind === 'search') pendingAIContinuation = null;
+		resumeDialog = '';
+		importFromSearch = false;
+		autoStartImport = false;
+		if (initialQuery !== undefined) {
+			const trimmed = initialQuery.trim();
+			searchQuery = initialQuery;
+			if (trimmed !== searchedQuery) {
+				searchResults = [];
+				searchedQuery = '';
+			}
+		}
+		error = '';
+		mobileNav = false;
+		modal = 'search';
+	}
+	function clearSearchDialog() {
+		if (busy) return;
+		searchQuery = '';
+		searchedQuery = '';
+		searchResults = [];
+		error = '';
+	}
+	function returnFromImportToSearch() {
+		if (voiceTarget === 'import') clearVoiceSession();
+		importFromSearch = false;
+		autoStartImport = false;
+		resumeDialog = '';
+		error = '';
+		modal = 'search';
+	}
+	function openImport(text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) {
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		const fromSearch = Boolean(options?.fromSearch && searchResults.length > 0);
+		importFromSearch = fromSearch;
+		autoStartImport = Boolean(options?.autoCapture);
 		resumeDialog = '';
 		if (text !== undefined) {
 			if (voiceTarget === 'import') clearVoiceSession();
@@ -4497,12 +4587,15 @@
 	}
 	function importRecipe(url: string) {
 		if (voiceTarget === 'import') clearVoiceSession();
+		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
 		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
 		importSession = session;
-		openImport();
+		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
 		if (previous) {
 			notify('Recipe link loaded. Undo to restore your previous import.', () => {
 				if (voiceTarget === 'import') clearVoiceSession();
+				importFromSearch = false;
+				autoStartImport = false;
 				importSession = cloneImportSession(previous);
 				resumeDialog = '';
 				error = '';
@@ -4595,6 +4688,8 @@
 		if (voiceTarget === 'import') clearVoiceSession();
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		importFromSearch = false;
+		autoStartImport = false;
 		resumeDialog = '';
 		modal = '';
 		selectedDetailTab = 'recipe';
@@ -4730,6 +4825,7 @@
 			pantryInput = '';
 			importSession = emptyImportSession();
 			resumeDialog = '';
+			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
 			resetPantryFilters();
@@ -4912,6 +5008,7 @@
 				onMutated: () => {
 					leftHousehold = true;
 					kitchenSync?.clearContext();
+					clearOnlineSearchState();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -4977,20 +5074,33 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		const currentQuery = searchQuery;
 		if (!user) {
+			if (installationAuthMode !== 'invalid') {
+				resumeDialog = 'search';
+				notify(
+					managedAuth
+						? 'Sign in through your organization to search recipes online.'
+						: 'Sign in or create an account to search recipes online.'
+				);
+			}
 			openAuthentication();
+			recordAIContinuation({ kind: 'search', query: currentQuery });
 			return;
 		}
+		const trimmedQuery = currentQuery.trim();
+		if (trimmedQuery !== searchedQuery) {
+			searchedQuery = '';
+			searchResults = [];
+		}
+		const effectivePrompt = (trimmedQuery || 'seasonal weeknight recipes').slice(0, 2000);
 		const current = startAIRequest();
 		busy = true;
 		error = '';
 		try {
-			const result = await ai(
-				'search',
-				{ prompt: (prompt.trim() || 'seasonal weeknight recipes').slice(0, 2000) },
-				current.signal
-			);
+			const result = await ai('search', { prompt: effectivePrompt }, current.signal);
 			if (current.signal.aborted) return;
+			searchedQuery = trimmedQuery;
 			searchResults = result.results;
 		} catch (e) {
 			if (current.signal.aborted) {
@@ -5365,13 +5475,21 @@
 							</h2>
 						</div>
 						<div class="recipe-actions">
-							<button class="secondary" onclick={openNewRecipe}><Plus size={17} />New recipe</button
+							<button class="secondary" type="button" onclick={openNewRecipe}
+								><Plus size={17} aria-hidden="true" />New recipe</button
 							>
-							<button class="secondary" onclick={() => openImport()}
-								><Plus size={17} />Import</button
+							<button class="secondary" type="button" onclick={() => openImport()}
+								><Plus size={17} aria-hidden="true" />Import</button
 							>
+							{#if capabilities.recipeSearch}<button
+									class="secondary recipe-search-action"
+									type="button"
+									onclick={() => openOnlineSearch()}
+									><Search size={17} aria-hidden="true" />Find recipes online</button
+								>{/if}
 							<button
 								class="primary"
+								type="button"
 								onclick={() => {
 									modal = 'generate';
 									error = '';
@@ -5544,15 +5662,23 @@
 											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 											: 'No recipes match your current search or filters.'}
 								</p>
-								<button
-									type="button"
-									class="secondary"
-									use:focusHandoff={{
-										within: '.recipe-section',
-										target: '.filter-tabs button.active, .search-box input'
-									}}
-									onclick={resetRecipeFilters}>Reset filters</button
-								>
+								<div class="empty-state-actions">
+									{#if capabilities.recipeSearch}<button
+											type="button"
+											class="primary"
+											onclick={() => openOnlineSearch(query.trim())}
+											><Search size={17} aria-hidden="true" />Find recipes online</button
+										>{/if}
+									<button
+										type="button"
+										class="secondary"
+										use:focusHandoff={{
+											within: '.recipe-section',
+											target: '.filter-tabs button.active, .search-box input'
+										}}
+										onclick={resetRecipeFilters}>Reset filters</button
+									>
+								</div>
 							</div>{:else}<div class="empty-state">
 								<Heart size={36} />
 								<h2>No recipes found</h2>
@@ -5562,10 +5688,9 @@
 								>
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
-							onclick={() => {
-								modal = 'search';
-								error = '';
-							}}>Find recipes online <ArrowUpRight size={16} /></button
+							type="button"
+							onclick={() => openOnlineSearch()}
+							>Find recipes online <ArrowUpRight size={16} aria-hidden="true" /></button
 						>{/if}
 				</section>
 			{:else if page === 'pantry'}
@@ -6474,6 +6599,13 @@
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
 				{voiceBusy}
+				autoCapture={autoStartImport}
+				onconsumeautocapture={() => {
+					autoStartImport = false;
+				}}
+				onbacktosearch={importFromSearch && searchResults.length > 0
+					? returnFromImportToSearch
+					: undefined}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -7581,18 +7713,28 @@
 			<form novalidate bind:this={dialogFormEl} onsubmit={internetSearch}>
 				{#if !capabilities.recipeSearch}<p class="field-help" id="search-unavailable-help">
 						Web search is unavailable. Ask the server operator to enable online recipe search.
+					</p>{:else if !user}<p class="field-help" id="search-guest-help">
+						{managedAuth
+							? 'Sign in through your organization to search recipes online. Your query will run after you sign in.'
+							: 'Sign in or create an account to search recipes online. Your query will run after you sign in.'}
 					</p>{/if}
 				<FormField
 					id="search-query"
 					label="What are you craving?"
 					help="Search by dish, ingredient, or cuisine, or leave blank for seasonal ideas."
-					helpIds={[!capabilities.recipeSearch ? 'search-unavailable-help' : undefined]}
+					helpIds={[
+						!capabilities.recipeSearch
+							? 'search-unavailable-help'
+							: !user
+								? 'search-guest-help'
+								: undefined
+					]}
 					errorId={error ? 'search-form-error' : undefined}
 					invalid={Boolean(error)}
 				>
 					{#snippet children(field)}
 						<input
-							bind:value={prompt}
+							bind:value={searchQuery}
 							maxlength="2000"
 							placeholder="Lemony weeknight pasta…"
 							{...field}
@@ -7606,31 +7748,42 @@
 							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Search cancelled. Your query is still here.')}
 							>Cancel</button
+						>{:else if searchQuery || searchResults.length > 0}<button
+							class="secondary"
+							type="button"
+							use:focusHandoff={{ target: '#search-query' }}
+							onclick={clearSearchDialog}>Clear</button
 						>{/if}
 					<button
 						type="submit"
 						class="primary full"
 						disabled={!capabilities.recipeSearch}
 						use:busyAction={busy}
-						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
+						><Search size={17} aria-hidden="true" />{busy
+							? 'Looking for something good…'
+							: 'Search recipes'}</button
 					>
 				</div>
 				{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 			</form>
-			<button type="button" class="secondary full" onclick={() => openImport()}
-				><Plus size={17} />Import text, a link, or a photo</button
+			<button
+				type="button"
+				class="secondary full"
+				onclick={() => openImport(undefined, { fromSearch: searchResults.length > 0 })}
+				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
 				{#each searchResults as result}<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
-							><b>{result.title}<ArrowUpRight size={17} /></b>
+							><b>{result.title}<ArrowUpRight size={17} aria-hidden="true" /></b>
 							<p>{result.description}</p></a
 						><button
+							type="button"
 							class="secondary"
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) importRecipe(result.url);
-							}}><Plus size={16} /> Import recipe</button
+							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
 						>
 					</div>{/each}
 			</div>

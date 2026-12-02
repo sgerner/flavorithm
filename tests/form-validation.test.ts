@@ -835,6 +835,22 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'import-source-help import-link-help import-recipe-url-error'
 	);
 
+	importCompiled.sandbox.__onImportInit = undefined;
+	const importFromSearchHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://recipes.example/laksa'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			onbacktosearch: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(importFromSearchHtml, 'RecipeImport back to search results');
+	assert.match(importFromSearchHtml, /Back to search results/);
+
 	importCompiled.sandbox.__onImportInit = (api: { markDraftInvalid: () => void }) =>
 		api.markDraftInvalid();
 	const importDraftHtml = render(importCompiled.exports.default, {
@@ -1309,6 +1325,10 @@ const pageHookCode = `
 		set kitchen(value: AppState) { kitchen = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get query() { return query; },
+		set query(value: string) { query = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
 		get authMode() { return authMode; },
@@ -1389,6 +1409,8 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 type PageFormApi = {
 	kitchen: AppState;
 	user: User | null;
+	page: string;
+	query: string;
 	modal: string;
 	authMode: string;
 	name: string;
@@ -1607,6 +1629,46 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		getTagById(searchTags, 'search-query')?.attrs['aria-describedby'],
 		'search-query-help search-unavailable-help search-form-error'
 	);
+
+	const guestEnabledSearchHtml = renderPageModal((api) => {
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+		api.user = null;
+		api.modal = 'search';
+	});
+	const guestEnabledSearchTags = assertValidRenderedAccessibility(
+		guestEnabledSearchHtml,
+		'+page guest search enabled'
+	);
+	assert.equal(
+		getTagById(guestEnabledSearchTags, 'search-query')?.attrs['aria-describedby'],
+		'search-query-help search-guest-help'
+	);
+	assert.doesNotMatch(guestEnabledSearchHtml, /BRAVE_SEARCH_API_KEY/);
+	assert.match(
+		findElementTextById(guestEnabledSearchHtml, 'search-guest-help') ?? '',
+		/Sign in or create an account to search recipes online/
+	);
+
+	for (const targetPage of ['discover', 'saved'] as const) {
+		const filteredEmptyHtml = renderPageModal((api) => {
+			api.capabilities = { emailDelivery: false, recipeSearch: true };
+			api.page = targetPage;
+			if (targetPage === 'saved') {
+				api.kitchen.recipes[0].saved = true;
+			}
+			api.query = 'nonexistent-laksa-query';
+			api.modal = '';
+		});
+		assertValidRenderedAccessibility(filteredEmptyHtml, `+page ${targetPage} filtered empty`);
+		assert.match(
+			filteredEmptyHtml,
+			/<div class="recipe-actions">[\s\S]*?recipe-search-action[\s\S]*?Find recipes online/
+		);
+		assert.match(
+			filteredEmptyHtml,
+			/filtered-recipe-empty[\s\S]*?empty-state-actions[\s\S]*?Find recipes online[\s\S]*?Reset filters/
+		);
+	}
 
 	const cliRecoverHtml = renderPageModal((api) => {
 		api.capabilities = { emailDelivery: false, recipeSearch: false };

@@ -149,6 +149,12 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 		assert.equal(resolvePostSetupAction(continuation, false), 'settings');
 		assert.equal(resolvePostSetupAction(continuation, true), 'resume');
 	}
+
+	assert.equal(
+		resolvePostSetupAction({ kind: 'search', query: 'chickpea curry' }, false),
+		'resume'
+	);
+	assert.equal(resolvePostSetupAction({ kind: 'search', query: 'chickpea curry' }, true), 'resume');
 });
 
 test('scan MIME allowlist matches hidden file input accept attribute and excludes gif', () => {
@@ -394,6 +400,23 @@ function injectContinuationHook(svelteSource: string): string {
 		set importSession(value: any) { importSession = value; },
 		get resumeDialog() { return resumeDialog; },
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
+		get query() { return query; },
+		set query(value: string) { query = value; },
+		get searchQuery() { return searchQuery; },
+		set searchQuery(value: string) { searchQuery = value; },
+		get searchedQuery() { return searchedQuery; },
+		set searchedQuery(value: string) { searchedQuery = value; },
+		get searchResults() { return searchResults; },
+		set searchResults(value: { title: string; url: string; description: string }[]) { searchResults = value; },
+		get capabilities() { return capabilities; },
+		set capabilities(value: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = value; },
+		get importFromSearch() { return importFromSearch; },
+		get autoStartImport() { return autoStartImport; },
+		get authMode() { return authMode; },
+		set authMode(value: 'login' | 'register') { authMode = value; },
+		set name(value: string) { name = value; },
+		set email(value: string) { email = value; },
+		set password(value: string) { password = value; },
 		get selected() { return selected; },
 		set selected(value: Recipe | null) { selected = value; },
 		get selectedMealServings() { return selectedMealServings; },
@@ -427,6 +450,15 @@ function injectContinuationHook(svelteSource: string): string {
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
+		useFirstIngredients,
+		cookFromPantry,
+		openOnlineSearch,
+		clearSearchDialog,
+		internetSearch,
+		authenticate,
+		openImport,
+		importRecipe,
+		returnFromImportToSearch,
 		generate,
 		askButler,
 		captureImport,
@@ -480,6 +512,17 @@ type PageContinuationApi = {
 		assumptions: string[];
 	};
 	resumeDialog: ResumeDialog;
+	query: string;
+	searchQuery: string;
+	searchedQuery: string;
+	searchResults: { title: string; url: string; description: string }[];
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
+	readonly importFromSearch: boolean;
+	readonly autoStartImport: boolean;
+	authMode: 'login' | 'register';
+	name: string;
+	email: string;
+	password: string;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
 	selectedDetailTab: 'recipe' | 'nutrition';
@@ -510,6 +553,15 @@ type PageContinuationApi = {
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
+	useFirstIngredients: (items?: AppState['pantry']) => void;
+	cookFromPantry: () => void;
+	openOnlineSearch: (initialQuery?: string) => void;
+	clearSearchDialog: () => void;
+	internetSearch: (event?: SubmitEvent) => Promise<void>;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	openImport: (text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) => void;
+	importRecipe: (url: string) => void;
+	returnFromImportToSearch: () => void;
 	generate: () => Promise<void>;
 	askButler: (
 		message: string,
@@ -1645,5 +1697,350 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 		assert.equal(docElementStyleProps.has('--toast-clearance'), false);
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('online search isolates query from pantry prompts, resumes after guest sign-in without AI setup, pairs results across close, resets on logout, and recovers from failed imports', async () => {
+	const searchCalls: Array<{ prompt: string }> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}'));
+				if (body.action === 'login' || body.action === 'register') {
+					return new Response(JSON.stringify({ user: userA }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+				return new Response(JSON.stringify({ state: null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body ?? '{}'));
+				return new Response(JSON.stringify({ state: body.state }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"v1"' }
+				});
+			}
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'search') {
+					searchCalls.push({ prompt: body.prompt });
+					if (body.prompt === 'failing query') {
+						return new Response(JSON.stringify({ error: 'Upstream search failed.' }), {
+							status: 502,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					return new Response(
+						JSON.stringify({
+							results: [
+								{
+									title: 'Crispy Spinach Enchiladas',
+									url: 'https://recipes.example/enchiladas',
+									description: 'Baked spinach and feta enchiladas.'
+								}
+							]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+
+		// 1. Pantry shortcuts populate AI generation prompt without altering online search query or results.
+		const soonDate = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+		api.kitchen.pantry = [
+			{
+				id: 'p-spinach',
+				name: 'Baby spinach',
+				quantity: 2,
+				unit: 'cups',
+				category: 'Produce',
+				expires: soonDate
+			}
+		];
+		api.useFirstIngredients([api.kitchen.pantry[0]]);
+		assert.match(api.prompt, /^Use these ingredients first/);
+		assert.equal(api.searchQuery, '');
+		assert.equal(api.searchResults.length, 0);
+
+		api.cookFromPantry();
+		assert.match(api.prompt, /^Build practical recipes around what is currently in my pantry/);
+		assert.equal(api.searchQuery, '');
+
+		// 2. Filtered empty state carries over trimmed local query into online search.
+		api.query = '  crispy enchiladas  ';
+		api.openOnlineSearch(api.query.trim());
+		assert.equal(api.modal, 'search');
+		assert.equal(api.searchQuery, 'crispy enchiladas');
+
+		// 3. Guest search announces account requirement via toast, opens auth, and restores search query on cancel.
+		await api.internetSearch();
+		assert.equal(api.modal, 'auth');
+		assert.match(api.toastMessage, /Sign in or create an account to search recipes online/);
+		assert.equal(api.pendingAIContinuation?.kind, 'search');
+		assert.equal(
+			(api.pendingAIContinuation as { kind: 'search'; query: string } | null)?.query,
+			'crispy enchiladas'
+		);
+		assert.equal(searchCalls.length, 0);
+
+		api.closeDialog();
+		assert.equal(api.modal, 'search');
+		assert.equal(api.searchQuery, 'crispy enchiladas');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(searchCalls.length, 0);
+
+		// 4. Completing sign-in reopens search and runs the pending query without requiring an AI connection.
+		await api.internetSearch();
+		assert.equal(api.modal, 'auth');
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'correct-horse-battery';
+		await api.authenticate({ preventDefault() {} } as unknown as SubmitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		assert.equal(api.isAIReady(), false, 'Expected signed-in user to have no AI connection');
+		assert.equal(api.modal, 'search');
+		assert.deepEqual(searchCalls, [{ prompt: 'crispy enchiladas' }]);
+		assert.equal(api.searchedQuery, 'crispy enchiladas');
+		assert.equal(api.searchResults.length, 1);
+		assert.equal(
+			(api.searchResults as { url: string }[])[0]?.url,
+			'https://recipes.example/enchiladas'
+		);
+		assert.match(
+			api.prompt,
+			/^Build practical recipes around what is currently in my pantry/,
+			'Expected AI generation prompt to remain isolated'
+		);
+
+		// 5. Closing search snaps unsubmitted edits back to the matched query so query and results stay paired.
+		api.searchQuery = 'unsubmitted ramen';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		api.openOnlineSearch();
+		assert.equal(api.modal, 'search');
+		assert.equal(api.searchQuery, 'crispy enchiladas');
+		assert.equal(api.searchResults.length, 1);
+
+		// 6. Import handoff preserves Undo for existing unsaved drafts, enables auto-capture, and falls back to search on error/cancel.
+		api.importSession = {
+			url: '',
+			text: 'unsaved handwritten chili notes',
+			photo: '',
+			photoName: '',
+			draft: null,
+			baseline: null,
+			assumptions: []
+		};
+		api.importRecipe('https://recipes.example/enchiladas');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://recipes.example/enchiladas');
+		assert.equal(api.importFromSearch, true);
+		assert.equal(api.autoStartImport, true);
+		assert.equal(api.toastMessage, 'Recipe link loaded. Undo to restore your previous import.');
+		assert.ok(api.toastUndo);
+
+		// Undo restores previous import session and clears autoStartImport / importFromSearch.
+		api.toastUndo?.();
+		assert.equal(api.importSession.text, 'unsaved handwritten chili notes');
+		assert.equal(api.importFromSearch, false);
+		assert.equal(api.autoStartImport, false);
+
+		// Re-importing from search and closing before draft review falls back to active search results.
+		api.openOnlineSearch();
+		api.importRecipe('https://recipes.example/enchiladas');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importFromSearch, true);
+		api.closeDialog();
+		assert.equal(api.modal, 'search');
+		assert.equal(api.searchResults.length, 1);
+
+		// Explicit one-tap returnFromImportToSearch also returns to search results.
+		api.importRecipe('https://recipes.example/enchiladas');
+		assert.equal(api.modal, 'import');
+		api.returnFromImportToSearch();
+		assert.equal(api.modal, 'search');
+		assert.equal(api.importFromSearch, false);
+
+		// 7. Clear button resets query and results; failed new queries and blank filtered empty states never keep mismatched results; signing out resets both.
+		api.searchQuery = 'failing query';
+		await api.internetSearch();
+		assert.equal(api.searchedQuery, '');
+		assert.equal(api.searchResults.length, 0);
+
+		api.searchQuery = 'enchiladas';
+		await api.internetSearch();
+		assert.equal(api.searchResults.length, 1);
+
+		// Blank local query from a tag/pantry filtered empty state carries over '' and clears mismatched results.
+		api.query = '';
+		api.openOnlineSearch(api.query.trim());
+		assert.equal(api.searchQuery, '');
+		assert.equal(api.searchedQuery, '');
+		assert.equal(api.searchResults.length, 0);
+
+		api.searchQuery = 'enchiladas';
+		await api.internetSearch();
+		assert.equal(api.searchResults.length, 1);
+		api.clearSearchDialog();
+		assert.equal(api.searchQuery, '');
+		assert.equal(api.searchedQuery, '');
+		assert.equal(api.searchResults.length, 0);
+
+		api.searchQuery = 'enchiladas';
+		await api.internetSearch();
+		assert.equal(api.searchResults.length, 1);
+		await api.logout();
+		assert.equal(api.user, null);
+		assert.equal(api.searchQuery, '');
+		assert.equal(api.searchedQuery, '');
+		assert.equal(api.searchResults.length, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('RecipeImport autoCapture starts extraction immediately, supports instant Cancel, and aborts on Back to search results', async () => {
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const importHook = `
+	(globalThis as any).__onRecipeImportInit?.({
+		get busy() { return busy; },
+		get error() { return error; },
+		get retryAvailable() { return retryAvailable; },
+		cancelPrepare,
+		returnToSearch
+	});
+`;
+	const scriptCloseIdx = rawImport.lastIndexOf('</script>');
+	const hookedImportSource =
+		rawImport.slice(0, scriptCloseIdx) + importHook + rawImport.slice(scriptCloseIdx);
+	const importScriptStart = hookedImportSource.indexOf('<script lang="ts">');
+	const importClientJs = ts.transpileModule(
+		compile(hookedImportSource.slice(importScriptStart, scriptCloseIdx + importHook.length + 9), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let importApi!: {
+		readonly busy: boolean;
+		readonly error: string;
+		readonly retryAvailable: boolean;
+		cancelPrepare: () => void;
+		returnToSearch: () => void;
+	};
+	const importExports: { default?: any } = {};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			const map: Record<string, unknown> = {
+				svelte: { ...svelte, onDestroy: () => {} },
+				'svelte/internal/client': svelteClient,
+				'svelte/internal/disclose-version': {},
+				'@lucide/svelte': iconProxy,
+				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+				'#lib/form-validation.ts': formValidationMod,
+				'#lib/import-session.ts': importSessionMod,
+				'#lib/motion.ts': { revealMotion: () => ({}) },
+				'#lib/recipe-draft.ts': recipeDraftMod,
+				'./FormField.svelte': { default: noopComponent }
+			};
+			if (id in map) return map[id];
+			throw new Error(`Unexpected RecipeImport dependency ${id}`);
+		},
+		AbortController,
+		Error,
+		URL,
+		Promise,
+		Object,
+		Array,
+		Boolean,
+		Number,
+		String,
+		Math,
+		console,
+		__onRecipeImportInit: (value: typeof importApi) => {
+			importApi = value;
+		}
+	};
+	importSandbox.globalThis = importSandbox;
+	runInNewContext(importClientJs, importSandbox);
+
+	let captureCalls = 0;
+	let observedSignal: AbortSignal | undefined;
+	let consumedCount = 0;
+	let backCount = 0;
+
+	const session = {
+		...importSessionMod.emptyImportSession(),
+		url: 'https://recipes.example/blocked-paywall'
+	};
+	const disposeFirst = svelteClient.effect_root(() => {
+		importExports.default(null, {
+			session,
+			autoCapture: true,
+			onconsumeautocapture: () => {
+				consumedCount++;
+			},
+			onbacktosearch: () => {
+				backCount++;
+			},
+			capture: async (_input: unknown, signal: AbortSignal) => {
+				captureCalls++;
+				observedSignal = signal;
+				return new Promise(() => {});
+			},
+			save: () => {},
+			dictate: () => {}
+		});
+	});
+
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(consumedCount, 1);
+		assert.equal(captureCalls, 1);
+		assert.equal(importApi.busy, true);
+		assert.equal(observedSignal?.aborted, false);
+
+		// Immediate Cancel aborts in-flight extraction and keeps URL for retry or Back to search results.
+		importApi.cancelPrepare();
+		assert.equal(observedSignal?.aborted, true);
+		assert.equal(importApi.busy, false);
+		assert.equal(importApi.retryAvailable, true);
+		assert.match(importApi.error, /Request cancelled/);
+
+		importApi.returnToSearch();
+		assert.equal(backCount, 1);
+	} finally {
+		disposeFirst();
 	}
 });

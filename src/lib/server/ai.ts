@@ -1806,6 +1806,177 @@ function invalidProviderResult() {
 	);
 }
 
+const RECIPE_SEARCH_BOILERPLATE = [
+	'use these ingredients first, prioritizing them because they are expiring:',
+	'use these ingredients first',
+	'prioritizing them because they are expiring:',
+	'prioritizing them because they are expiring',
+	'build a practical recipe that uses as much of them as possible while following my preferences.',
+	'build a practical recipe that uses as much of them as possible',
+	'build practical recipes around what is currently in my pantry:',
+	'build practical recipes around what is currently in my pantry',
+	'what is currently in my pantry:',
+	'what is currently in my pantry',
+	'uses as much of them as possible',
+	'while following my preferences',
+	'following my dietary preferences',
+	'following my preferences'
+] as const;
+
+const RECIPE_SEARCH_ALWAYS_STRIP_WORDS = new Set([
+	'please',
+	'find',
+	'search',
+	'suggest',
+	'recommend',
+	'generate',
+	'prioritize',
+	'prioritizing',
+	'expiring',
+	'pantry',
+	'preferences',
+	'dietary',
+	'online',
+	'web'
+]);
+
+const RECIPE_SEARCH_VERBOSE_INSTRUCTION_WORDS = new Set([
+	'can',
+	'could',
+	'would',
+	'you',
+	'show',
+	'give',
+	'make',
+	'build',
+	'create',
+	'cook',
+	'me',
+	'my',
+	'our',
+	'i',
+	'im',
+	'id',
+	'want',
+	'need',
+	'like',
+	'looking',
+	'practical',
+	'because',
+	'they',
+	'are',
+	'is',
+	'currently',
+	'stocked',
+	'ingredients',
+	'ingredient',
+	'following',
+	'while',
+	'that',
+	'which',
+	'uses',
+	'use',
+	'using',
+	'much',
+	'them',
+	'possible',
+	'around',
+	'what',
+	'these',
+	'those',
+	'first',
+	'some',
+	'any',
+	'ideas',
+	'idea',
+	'something'
+]);
+
+const RECIPE_SEARCH_CONNECTOR_WORDS = new Set([
+	'a',
+	'an',
+	'the',
+	'for',
+	'with',
+	'from',
+	'into',
+	'about',
+	'and',
+	'or',
+	'of',
+	'to',
+	'in',
+	'on',
+	'at',
+	'by',
+	'as'
+]);
+
+function trimAsciiHyphens(token: string): string {
+	let start = 0;
+	let end = token.length;
+	while (start < end && token.charCodeAt(start) === 45) start++;
+	while (end > start && token.charCodeAt(end - 1) === 45) end--;
+	return start === 0 && end === token.length ? token : token.slice(start, end);
+}
+
+export function normalizeRecipeSearchQuery(rawPrompt: string): string {
+	let text = rawPrompt.slice(0, 2000).trim();
+	if (!text) return 'seasonal weeknight recipes';
+
+	let strippedBoilerplate = false;
+	let lower = text.toLowerCase();
+	for (const phrase of RECIPE_SEARCH_BOILERPLATE) {
+		let idx = lower.indexOf(phrase);
+		while (idx !== -1) {
+			strippedBoilerplate = true;
+			text = `${text.slice(0, idx)} ${text.slice(idx + phrase.length)}`;
+			lower = text.toLowerCase();
+			idx = lower.indexOf(phrase);
+		}
+	}
+
+	const rawTokens = text
+		.replace(/['’]/g, '')
+		.replace(/[^\p{L}\p{N}-]+/gu, ' ')
+		.trim()
+		.split(' ')
+		.filter(Boolean);
+	if (!rawTokens.length) return 'seasonal weeknight recipes';
+
+	const isVerbosePrompt = strippedBoilerplate || rawTokens.length > 5;
+	const seen = new Set<string>();
+	const keywords: string[] = [];
+	let hadPluralRecipes = false;
+
+	for (const token of rawTokens) {
+		const cleaned = trimAsciiHyphens(token);
+		if (!cleaned) continue;
+		const normalized = cleaned.toLowerCase();
+		if (normalized === 'recipe' || normalized === 'recipes') {
+			if (normalized === 'recipes' && !isVerbosePrompt) hadPluralRecipes = true;
+			continue;
+		}
+		if (RECIPE_SEARCH_ALWAYS_STRIP_WORDS.has(normalized)) continue;
+		if (
+			isVerbosePrompt &&
+			(RECIPE_SEARCH_VERBOSE_INSTRUCTION_WORDS.has(normalized) ||
+				RECIPE_SEARCH_CONNECTOR_WORDS.has(normalized))
+		) {
+			continue;
+		}
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		keywords.push(cleaned);
+		if (keywords.length >= 10) break;
+	}
+
+	if (!keywords.length) return 'seasonal weeknight recipes';
+	const joined = keywords.join(' ').slice(0, 110).trim();
+	if (!joined) return 'seasonal weeknight recipes';
+	return `${joined} ${hadPluralRecipes ? 'recipes' : 'recipe'}`;
+}
+
 async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: AbortSignal) {
 	const searchKey = typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
 	if (!searchKey) {
@@ -1815,7 +1986,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 		);
 	}
 	const url = new URL('https://api.search.brave.com/res/v1/web/search');
-	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
+	url.searchParams.set('q', normalizeRecipeSearchQuery(prompt));
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
 	const response = await fetchWithTimeout(

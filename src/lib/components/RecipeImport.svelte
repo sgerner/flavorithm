@@ -41,7 +41,10 @@
 		capture,
 		save,
 		dictate,
-		voiceBusy = false
+		voiceBusy = false,
+		autoCapture = false,
+		onconsumeautocapture,
+		onbacktosearch
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -53,6 +56,9 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		voiceBusy?: boolean;
+		autoCapture?: boolean;
+		onconsumeautocapture?: () => void;
+		onbacktosearch?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -210,9 +216,11 @@
 	let captureGeneration = 0;
 	let alive = true;
 	let observedSession = untrack(() => session);
+	let autoCapturedSession: ImportSession | null = null;
 	$effect(() => {
 		if (session !== observedSession) {
 			observedSession = session;
+			autoCapturedSession = null;
 			captureGeneration++;
 			controller?.abort();
 			controller = undefined;
@@ -226,6 +234,15 @@
 		}
 		if (session.draft !== null && session.baseline === null) {
 			session.baseline = createDraftBaseline(session.draft);
+		}
+		if (!autoCapture) {
+			autoCapturedSession = null;
+		} else if (autoCapturedSession !== session && !isReviewingImportDraft(session)) {
+			autoCapturedSession = session;
+			untrack(() => {
+				onconsumeautocapture?.();
+				void runCapture();
+			});
 		}
 	});
 	onDestroy(() => {
@@ -317,8 +334,11 @@
 		const text = event.dataTransfer?.getData('text/plain') || '';
 		if (text) session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
 	}
-	async function prepare(event: SubmitEvent) {
+	function prepare(event: SubmitEvent) {
 		event.preventDefault();
+		void runCapture();
+	}
+	async function runCapture() {
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
@@ -390,6 +410,15 @@
 		busy = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
+	}
+	function returnToSearch() {
+		if (busy) {
+			captureGeneration++;
+			controller?.abort();
+			controller = undefined;
+			busy = false;
+		}
+		onbacktosearch?.();
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
@@ -569,6 +598,9 @@
 					type="button"
 					use:focusHandoff={{ within: '.capture-actions', target: 'button[type="submit"]' }}
 					onclick={cancelPrepare}>Cancel</button
+				>{/if}
+			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}
+					><ChevronLeft size={18} aria-hidden="true" />Back to search results</button
 				>{/if}
 			<button
 				class="primary full"
