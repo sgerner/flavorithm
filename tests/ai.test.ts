@@ -7,11 +7,13 @@ import {
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	importRecipeFromUrl,
 	normalizeAnthropicJsonSchema,
 	parseModelJson,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
+	validateAIRequest,
 	validateCaptureRecipeUrl
 } from '../src/lib/server/ai.ts';
 
@@ -198,7 +200,14 @@ test('AI accepts persisted edited recipes with long descriptions and steps', asy
 	assert.match(generationPrompt, /Chickpea Tomato Skillet/);
 });
 
-test('vision sends image bytes to Anthropic as a base64 image block and validates ingredients', async () => {
+test('vision sends image bytes to Anthropic as a base64 image block and validates ingredients', async (t) => {
+	let base64Decodes = 0;
+	const originalBufferFrom = Buffer.from.bind(Buffer);
+	t.mock.method(Buffer, 'from', ((...args: [unknown, unknown?]) => {
+		if (args[1] === 'base64') base64Decodes += 1;
+		return Reflect.apply(originalBufferFrom, Buffer, args);
+	}) as typeof Buffer.from);
+
 	let observedUrl = '';
 	let observedHeaders: Headers | undefined;
 	let observedBody: any;
@@ -229,6 +238,7 @@ test('vision sends image bytes to Anthropic as a base64 image block and validate
 		fetcher
 	);
 
+	assert.equal(base64Decodes, 1);
 	assert.equal(observedUrl, 'https://api.anthropic.com/v1/messages');
 	assert.equal(observedHeaders?.get('x-api-key'), 'anthropic-temporary-key');
 	assert.deepEqual(observedBody.messages[0].content[0], {
@@ -435,7 +445,14 @@ test('capture skips fetching links accompanied by notes in prompt and bounds ass
 	}
 });
 
-test('capture sends photo bytes to Anthropic and includes assumptions in its response schema', async () => {
+test('capture sends photo bytes to Anthropic and includes assumptions in its response schema', async (t) => {
+	let base64Decodes = 0;
+	const originalBufferFrom = Buffer.from.bind(Buffer);
+	t.mock.method(Buffer, 'from', ((...args: [unknown, unknown?]) => {
+		if (args[1] === 'base64') base64Decodes += 1;
+		return Reflect.apply(originalBufferFrom, Buffer, args);
+	}) as typeof Buffer.from);
+
 	let observedBody: any;
 	const fetcher: typeof fetch = async (_input, init) => {
 		observedBody = JSON.parse(String(init?.body));
@@ -455,6 +472,7 @@ test('capture sends photo bytes to Anthropic and includes assumptions in its res
 		fetcher
 	)) as any;
 
+	assert.equal(base64Decodes, 1);
 	assert.equal(observedBody.messages[0].content[0].type, 'image');
 	assert.equal(observedBody.output_config.format.type, 'json_schema');
 	assert.deepEqual(observedBody.output_config.format.schema.properties.assumptions, {
@@ -787,6 +805,167 @@ test('malformed HTML token scans stay linear for repeated unclosed tags and angl
 		0,
 		`child parser regression failed or timed out: ${child.error?.message ?? child.stderr}`
 	);
+});
+
+test('validateAIRequest, runAIRequest, and importRecipeFromUrl preserve preflight error order and shared provider/reasoning checks', async () => {
+	assert.throws(
+		() => validateAIRequest({ action: 'search', prompt: '' }),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'A search query is required.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest(
+				{ action: 'generate', provider: 'chatgpt', model: 'gpt-4.1', preferences },
+				{ requireRouteConnectionId: true }
+			),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Select a connected ChatGPT account.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest(
+				{
+					action: 'generate',
+					provider: 'chatgpt',
+					model: '   ',
+					connectionId: 'acct-1',
+					preferences
+				},
+				{ requireRouteConnectionId: true }
+			),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'A provider, model, and API key are required.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				reasoning: { enabled: false, effort: 'low' },
+				preferences
+			}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Turn thinking on before choosing a reasoning level or budget.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key'
+			}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Preferences are required to generate recipes.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'nutrition',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key'
+			}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'A recipe is required to estimate nutrition.'
+	);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'chat',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key'
+			}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message ===
+				'A conversation ending with a user message and kitchen context are required.'
+	);
+
+	// Missing ChatGPT connection returns 401 chatgpt_reauth_required in both runAIRequest and importRecipeFromUrl.
+	await assert.rejects(
+		runAIRequest({
+			action: 'generate',
+			provider: 'chatgpt',
+			model: 'gpt-4.1',
+			preferences
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 401 &&
+			error.code === 'chatgpt_reauth_required' &&
+			error.message === 'Connect a ChatGPT account before using your plan.'
+	);
+
+	const unstructuredHtml =
+		'<html><body><main><h1>Plain Pasta</h1><p>Boil 200 g pasta for 10 minutes.</p></main></body></html>';
+	const unstructuredFetcher = async () =>
+		new Response(unstructuredHtml, { headers: { 'content-type': 'text/html' } });
+
+	for (const [fallback, expectedStatus, expectedCode, expectedMessage] of [
+		[
+			{ provider: 'chatgpt', model: 'gpt-4.1' },
+			401,
+			'chatgpt_reauth_required',
+			'Connect a ChatGPT account before using your plan.'
+		],
+		[
+			{ provider: 'openai', model: '', apiKey: 'key' },
+			400,
+			undefined,
+			'A provider, model, and API key are required.'
+		],
+		[
+			{ provider: 'azure', model: 'gpt-4', apiKey: 'key' },
+			400,
+			undefined,
+			'This provider needs an integration that Flavorithm does not support yet.'
+		],
+		[
+			{
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'key',
+				reasoning: { enabled: false, budgetTokens: 1024 }
+			},
+			400,
+			undefined,
+			'Turn thinking on before choosing a reasoning level or budget.'
+		]
+	] as const) {
+		await assert.rejects(
+			importRecipeFromUrl(
+				{
+					url: 'https://recipes.example.test/plain-pasta',
+					authenticated: true,
+					resolveFallback: async () => fallback
+				},
+				unstructuredFetcher
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === expectedStatus &&
+				error.code === expectedCode &&
+				error.message === expectedMessage
+		);
+	}
 });
 
 test('deeply nested JSON-LD scalar values are bounded and fall back safely', async () => {
@@ -1471,7 +1650,10 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 	};
 	await assert.rejects(
 		runAIRequest({ action: 'capture' }, noFetch),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Add recipe text, a photo, or a recipe URL to create a draft.'
 	);
 	await assert.rejects(
 		runAIRequest(
@@ -1533,7 +1715,10 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 			},
 			noFetch
 		),
-		(error: unknown) => error instanceof AIRequestError && error.status === 413
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 413 &&
+			error.message === 'Recipe photos must be 5 MB or smaller.'
 	);
 	await assert.rejects(
 		runAIRequest(
@@ -1546,7 +1731,10 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 			},
 			noFetch
 		),
-		(error: unknown) => error instanceof AIRequestError && error.status === 413
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 413 &&
+			error.message === 'Ingredient photos must be 5 MB or smaller.'
 	);
 
 	const anthropicOversizedBase64 = `data:image/jpeg;base64,${Buffer.alloc(3_932_161).toString('base64')}`;
@@ -1562,7 +1750,10 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 				},
 				noFetch
 			),
-			(error: unknown) => error instanceof AIRequestError && error.status === 413
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 413 &&
+				error.message === 'Photos sent to Anthropic must be 5 MB or smaller after encoding.'
 		);
 	}
 	assert.equal(fetches, 0);
@@ -2028,10 +2219,11 @@ test('capture page transport caps arbitrary-host pages at one megabyte', async (
 	);
 });
 
-test('models catalog discovers providers and marks image input models', () => {
+test('models catalog discovers providers, validates HTTPS documentation URLs, and marks image input models', () => {
 	const catalog = {
 		openai: {
 			name: 'OpenAI',
+			doc: 'https://platform.openai.com/docs',
 			models: {
 				'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text', 'image'] } },
 				'o1-mini': { name: 'o1 mini', modalities: { input: ['text'] } }
@@ -2039,9 +2231,19 @@ test('models catalog discovers providers and marks image input models', () => {
 		},
 		anthropic: {
 			name: 'Anthropic',
+			doc: 'http://insecure.example/docs',
 			models: { 'claude-sonnet': { modalities: { input: ['text', 'image'] } } }
 		},
-		google: { name: 'Google', models: { gemini: { modalities: { input: ['text', 'image'] } } } }
+		google: {
+			name: 'Google',
+			doc: 12345,
+			models: { gemini: { modalities: { input: ['text', 'image'] } } }
+		},
+		groq: {
+			name: 'Groq',
+			doc: 'https://user:pass@console.groq.com/docs',
+			models: { llama: { modalities: { input: ['text'] } } }
+		}
 	};
 	assert.deepEqual(transformModelCatalog(catalog), {
 		providers: [
@@ -2049,6 +2251,7 @@ test('models catalog discovers providers and marks image input models', () => {
 				id: 'openai',
 				name: 'OpenAI',
 				supported: true,
+				documentation: 'https://platform.openai.com/docs',
 				models: [
 					{ id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true },
 					{ id: 'o1-mini', name: 'o1 mini', vision: false }
@@ -2065,9 +2268,79 @@ test('models catalog discovers providers and marks image input models', () => {
 				name: 'Google',
 				supported: true,
 				models: [{ id: 'gemini', name: 'gemini', vision: true }]
+			},
+			{
+				id: 'groq',
+				name: 'Groq',
+				supported: true,
+				models: [{ id: 'llama', name: 'llama', vision: false }]
 			}
 		]
 	});
+});
+
+test('search and model catalog fetches preserve service-specific timeout, parse, and upstream status errors', async () => {
+	const previous = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	try {
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
+				throw new DOMException('Timed out', 'TimeoutError');
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 504 &&
+				error.code === 'timeout' &&
+				error.message === 'recipe search request timed out.'
+		);
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => new Response('not-json')),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 502 &&
+				error.message === 'recipe search returned an invalid response.'
+		);
+		await assert.rejects(
+			runAIRequest(
+				{ action: 'search', prompt: 'pasta' },
+				async () => new Response('bad request', { status: 400 })
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.code === 'invalid_input' &&
+				error.message === 'Recipe search rejected this request. Check your query and try again.'
+		);
+	} finally {
+		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previous;
+	}
+
+	await assert.rejects(
+		getSupportedModels(async () => {
+			throw new DOMException('Timed out', 'TimeoutError');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 504 &&
+			error.code === 'timeout' &&
+			error.message === 'Model catalog request timed out.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('not-json')),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 502 &&
+			error.message === 'Model catalog returned an invalid response.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('{}', { status: 400 })),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.code === 'invalid_input' &&
+			error.message === 'Model catalog rejected this request. Check your query and try again.'
+	);
 });
 
 test('model endpoint fetch uses the public models.dev catalog URL', async () => {
@@ -2716,6 +2989,10 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 
 	// End-to-end compatible-provider call with reasoning trace + prose + fenced JSON succeeds without 502.
 	const { seedRecipes } = await import('../src/lib/data.ts');
+	assert.deepEqual(parseModelJson('```json\n{"calories": 180}\n```'), { calories: 180 });
+	assert.deepEqual(parseModelJson('<think>Estimate</think>\n```json\n{"calories": 220}\n```'), {
+		calories: 220
+	});
 	const groqResult = await runAIRequest(
 		{
 			action: 'nutrition',
