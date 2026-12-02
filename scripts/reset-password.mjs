@@ -255,13 +255,21 @@ function isDirectExecution() {
 
 async function main() {
 	const { email, databasePath, passwordStdin } = parseArguments(process.argv.slice(2));
-	const password = passwordStdin ? readStdinPassword() : randomBytes(24).toString('base64url');
-	const updated = await resetLocalUserPasswordInDatabase(databasePath, email, password);
+	if (passwordStdin) {
+		const updated = await resetLocalUserPasswordInDatabase(
+			databasePath,
+			email,
+			readStdinPassword()
+		);
+		console.log(`Reset local password for ${updated.email} in ${databasePath}.`);
+		console.log('Revoked all active sessions and pending password reset links for this account.');
+		return;
+	}
+	const generated = randomBytes(24).toString('base64url');
+	const updated = await resetLocalUserPasswordInDatabase(databasePath, email, generated);
 	console.log(`Reset local password for ${updated.email} in ${databasePath}.`);
 	console.log('Revoked all active sessions and pending password reset links for this account.');
-	if (!passwordStdin) {
-		console.log(`Generated password (shown once): ${password}`);
-	}
+	console.log(`Generated password (shown once): ${generated}`);
 }
 
 if (isDirectExecution()) {
