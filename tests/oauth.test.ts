@@ -2260,9 +2260,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		email: 'live-codex@example.com',
 		scopes: ['codex.subscription'],
 		credentials: {
-			accessToken: 'codex-v1',
-			refreshToken: 'codex-refresh-v1',
-			idToken: 'codex-id-v1',
+			accessToken: 'tok-1',
+			refreshToken: 'ref-1',
+			idToken: 'id-1',
 			codexAccountId: 'acct-v1'
 		},
 		expiresAt: Date.now() + 3_600_000,
@@ -2295,9 +2295,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		email: 'live-codex@example.com',
 		scopes: ['codex.subscription'],
 		credentials: {
-			accessToken: 'codex-v1b',
-			refreshToken: 'codex-refresh-v1b',
-			idToken: 'codex-id-v1b',
+			accessToken: 'tok-1b',
+			refreshToken: 'ref-1b',
+			idToken: 'id-1b',
 			codexAccountId: 'acct-v1b'
 		},
 		expiresAt: Date.now() + 3_600_000,
@@ -2330,9 +2330,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		email: 'live-codex@example.com',
 		scopes: ['codex.subscription'],
 		credentials: {
-			accessToken: 'codex-rot-v1',
-			refreshToken: 'codex-rot-refresh-v1',
-			idToken: 'codex-rot-id-v1',
+			accessToken: 'crot-1',
+			refreshToken: 'ref-1',
+			idToken: 'id-1',
 			codexAccountId: 'acct-rot-v1'
 		},
 		expiresAt: Date.now() + 3_600_000,
@@ -2353,11 +2353,7 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		codexAccount.id,
 		capturingFetcher
 	);
-	assert.equal(
-		decipherSpy.mock.callCount(),
-		1,
-		'initial access resolution decrypted codex-rot-v1 once'
-	);
+	assert.equal(decipherSpy.mock.callCount(), 1, 'initial access resolution decrypted crot-1 once');
 	assert.equal(
 		storage.claimChatGPTRefreshLease(
 			user.user.id,
@@ -2373,9 +2369,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 			accountId: codexAccount.id,
 			leaseToken: 'concurrent-rotator',
 			credentials: {
-				accessToken: 'codex-rot-v2',
-				refreshToken: 'codex-rot-refresh-v2',
-				idToken: 'codex-rot-id-v2',
+				accessToken: 'crot-2',
+				refreshToken: 'ref-2',
+				idToken: 'id-2',
 				codexAccountId: 'acct-rot-v2'
 			},
 			expiresAt: Date.now() + 3_600_000,
@@ -2386,11 +2382,11 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 	);
 
 	const rotatedConn = await pendingRotatedConn;
-	assert.equal(rotatedConn.accessToken, 'codex-rot-v2');
+	assert.equal(rotatedConn.accessToken, 'crot-2');
 	assert.equal(rotatedConn.codex, true);
 	assert.equal(decipherSpy.mock.callCount(), 2, 'decrypts once per distinct credential envelope');
 	await rotatedConn.fetcher('https://api.openai.com/v1/models');
-	assert.equal(capturedAuthHeader, 'Bearer codex-rot-v2');
+	assert.equal(capturedAuthHeader, 'Bearer crot-2');
 	assert.equal(capturedAccountHeader, 'acct-rot-v2');
 
 	// 3. Mid-flight disconnect and credential rotation between forceRefreshChatGPTAccess and buildChatGPTConnection in withChatGPTConnection 401 retry.
@@ -2402,9 +2398,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		email: 'live-siwc@example.com',
 		scopes: [...requestedScopes],
 		credentials: {
-			accessToken: 'siwc-retry-v1',
-			refreshToken: 'siwc-retry-refresh-v1',
-			idToken: 'siwc-retry-id-v1'
+			accessToken: 'sret-1',
+			refreshToken: 'ref-1',
+			idToken: 'id-1'
 		},
 		expiresAt: Date.now() + 3_600_000,
 		earliestRefreshAt: 0
@@ -2435,13 +2431,13 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 						persisted.mode,
 						persisted.credentialEnvelope
 					);
-					sawPersistedV2BeforeDisconnect = creds.accessToken === 'siwc-retry-v2';
+					sawPersistedV2BeforeDisconnect = creds.accessToken === 'sret-2';
 				}
 				storage.clearChatGPTCredentials(user.user.id, siwcAccount.id);
 			};
 			return responseJson({
-				access_token: 'siwc-retry-v2',
-				refresh_token: 'siwc-retry-refresh-v2',
+				access_token: 'sret-2',
+				refresh_token: 'ref-2',
 				expires_in: 3600,
 				scope: requestedScopes.join(' '),
 				earliest_refresh_at: 0
@@ -2452,7 +2448,7 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		await assert.rejects(
 			oauth.withChatGPTConnection(user.user.id, siwcAccount.id, nativeFetch, async (conn) => {
 				disconnectRetryOps += 1;
-				assert.equal(conn.accessToken, 'siwc-retry-v1');
+				assert.equal(conn.accessToken, 'sret-1');
 				throw new ChatGPTInferenceError('Revoked mid-TTL', 401, 'token_expired');
 			}),
 			{ status: 401, code: 'chatgpt_account_reauth_required' }
@@ -2470,9 +2466,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 			email: 'live-siwc@example.com',
 			scopes: [...requestedScopes],
 			credentials: {
-				accessToken: 'siwc-rot-v1',
-				refreshToken: 'siwc-rot-refresh-v1',
-				idToken: 'siwc-rot-id-v1'
+				accessToken: 'srot-1',
+				refreshToken: 'ref-1',
+				idToken: 'id-1'
 			},
 			expiresAt: Date.now() + 3_600_000,
 			earliestRefreshAt: 0
@@ -2489,7 +2485,7 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 						persisted.mode,
 						persisted.credentialEnvelope
 					);
-					sawPersistedV2BeforeRotation = creds.accessToken === 'siwc-rot-v2';
+					sawPersistedV2BeforeRotation = creds.accessToken === 'srot-2';
 				}
 				assert.equal(
 					storage.claimChatGPTRefreshLease(
@@ -2506,9 +2502,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 						accountId: siwcAccount.id,
 						leaseToken: 'retry-rotator',
 						credentials: {
-							accessToken: 'siwc-rot-v3',
-							refreshToken: 'siwc-rot-refresh-v3',
-							idToken: 'siwc-rot-id-v3'
+							accessToken: 'srot-3',
+							refreshToken: 'ref-3',
+							idToken: 'id-3'
 						},
 						expiresAt: Date.now() + 3_600_000,
 						earliestRefreshAt: 0,
@@ -2518,8 +2514,8 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 				);
 			};
 			return responseJson({
-				access_token: 'siwc-rot-v2',
-				refresh_token: 'siwc-rot-refresh-v2',
+				access_token: 'srot-2',
+				refresh_token: 'ref-2',
 				expires_in: 3600,
 				scope: requestedScopes.join(' '),
 				earliest_refresh_at: 0
@@ -2541,8 +2537,8 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 			}
 		);
 		assert.equal(sawPersistedV2BeforeRotation, true);
-		assert.equal(retryResult, 'siwc-rot-v3');
-		assert.deepEqual(tokensSeenByOperation, ['siwc-rot-v1', 'siwc-rot-v3']);
+		assert.equal(retryResult, 'srot-3');
+		assert.deepEqual(tokensSeenByOperation, ['srot-1', 'srot-3']);
 		assert.equal(
 			refreshPostAttempts - postsBeforeRetryRotation,
 			1,
@@ -2552,8 +2548,8 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 		// 3c. Preserves #146 conditional clearing guard if retry also 401s after another worker rotates to v4.
 		refreshCustomResponse = async () =>
 			responseJson({
-				access_token: 'siwc-rot-v3b',
-				refresh_token: 'siwc-rot-refresh-v3b',
+				access_token: 'srot-3b',
+				refresh_token: 'ref-3b',
 				expires_in: 3600,
 				scope: requestedScopes.join(' '),
 				earliest_refresh_at: 0
@@ -2563,7 +2559,7 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 			oauth.withChatGPTConnection(user.user.id, siwcAccount.id, nativeFetch, async (conn) => {
 				retryCall += 1;
 				if (retryCall === 2) {
-					assert.equal(conn.accessToken, 'siwc-rot-v3b');
+					assert.equal(conn.accessToken, 'srot-3b');
 					assert.equal(
 						storage.claimChatGPTRefreshLease(
 							user.user.id,
@@ -2579,9 +2575,9 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 							accountId: siwcAccount.id,
 							leaseToken: 'post-retry-rotator',
 							credentials: {
-								accessToken: 'siwc-rot-v4',
-								refreshToken: 'siwc-rot-refresh-v4',
-								idToken: 'siwc-rot-id-v4'
+								accessToken: 'srot-4',
+								refreshToken: 'ref-4',
+								idToken: 'id-4'
 							},
 							expiresAt: Date.now() + 3_600_000,
 							earliestRefreshAt: 0,
@@ -2603,7 +2599,7 @@ test('buildChatGPTConnection verifies live connected state and credential versio
 				preservedAfterRetryRace.mode,
 				preservedAfterRetryRace.credentialEnvelope!
 			).accessToken,
-			'siwc-rot-v4'
+			'srot-4'
 		);
 	} finally {
 		refreshCustomResponse = null;
