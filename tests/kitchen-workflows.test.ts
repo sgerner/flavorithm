@@ -33,7 +33,10 @@ import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import {
+	activeMealPlanScopes,
+	addDaysToCalendarKey,
 	addPantryItems,
+	affectedMealPlanScopes,
 	backfillSampleData,
 	clearSampleData,
 	completeMeal,
@@ -45,13 +48,16 @@ import {
 	expiryStatus,
 	filterPantryItems,
 	filterShoppingItems,
+	formatRangeScopeKey,
 	formatShoppingExportText,
 	gatePantryIntake,
 	hasSampleData,
 	listPantryCategories,
+	MAX_SHOPPING_RANGE_DAYS,
 	movePurchasesToPantry,
 	normalizeIngredientName,
 	normalizePantryDraft,
+	parseMealPlanScope,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
 	promoteSampleMeal,
@@ -59,6 +65,8 @@ import {
 	recipeForEdit,
 	recipeNeedsNutritionRefresh,
 	reconcileShoppingList,
+	refreshMealPlanScope,
+	refreshRangeShopping,
 	refreshWeekShopping,
 	resolveShoppingFilter,
 	restockDepletedPantryItems,
@@ -66,14 +74,17 @@ import {
 	retireCheckedShoppingItems,
 	revertShoppingItem,
 	saveEditedRecipe,
+	scopeCoversDate,
 	shopForScope,
 	snapshotShoppingItem,
 	transferPurchasedItemsToPantry,
 	upsertMeal,
 	upsertRecipe,
+	validateShoppingDateRange,
 	weekStartForDate,
 	type ShoppingFilter
 } from '../src/lib/kitchen-workflows.ts';
+import { mergeKitchenStates } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -3071,4 +3082,390 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('validateShoppingDateRange and parseMealPlanScope validate 1..31 day spans and parse range:* and week:* scopes', () => {
+	assert.equal(MAX_SHOPPING_RANGE_DAYS, 31);
+	assert.equal(addDaysToCalendarKey('2026-10-29', 4), '2026-11-02');
+	assert.equal(addDaysToCalendarKey('invalid', 3), '');
+
+	const singleDay = validateShoppingDateRange('2026-10-24', '2026-10-24');
+	assert.deepEqual(singleDay, {
+		ok: true,
+		startDate: '2026-10-24',
+		endDate: '2026-10-24',
+		spanDays: 1,
+		sourceKey: 'range:2026-10-24..2026-10-24'
+	});
+
+	const maxSpan = validateShoppingDateRange('2026-10-01', '2026-10-31');
+	assert.equal(maxSpan.ok, true);
+	if (maxSpan.ok) {
+		assert.equal(maxSpan.spanDays, 31);
+		assert.equal(maxSpan.sourceKey, 'range:2026-10-01..2026-10-31');
+		assert.ok(maxSpan.sourceKey.length <= 200);
+	}
+
+	assert.equal(validateShoppingDateRange('2026-10-25', '2026-10-24').ok, false);
+	assert.equal(validateShoppingDateRange('2026-10-01', '2026-11-01').ok, false);
+	assert.equal(validateShoppingDateRange('2026-02-29', '2026-03-01').ok, false);
+	assert.equal(validateShoppingDateRange('2026-10-1', '2026-10-05').ok, false);
+
+	const parsedRange = parseMealPlanScope('range:2026-10-24..2026-10-29');
+	assert.deepEqual(parsedRange, {
+		kind: 'range',
+		sourceKey: 'range:2026-10-24..2026-10-29',
+		startDate: '2026-10-24',
+		endDate: '2026-10-29',
+		spanDays: 6
+	});
+	assert.equal(scopeCoversDate(parsedRange!, '2026-10-24'), true);
+	assert.equal(scopeCoversDate(parsedRange!, '2026-10-29'), true);
+	assert.equal(scopeCoversDate(parsedRange!, '2026-10-23'), false);
+
+	const parsedWeek = parseMealPlanScope('week:2026-10-19');
+	assert.deepEqual(parsedWeek, {
+		kind: 'week',
+		sourceKey: 'week:2026-10-19',
+		startDate: '2026-10-19',
+		endDate: '2026-10-25',
+		spanDays: 7
+	});
+
+	assert.equal(parseMealPlanScope('range:2026-10-01..2026-11-01'), undefined);
+	assert.equal(parseMealPlanScope('recipe:stew'), undefined);
+	assert.equal(parseMealPlanScope(undefined), undefined);
+
+	assert.deepEqual(
+		activeMealPlanScopes([
+			shopping('r1', 'spinach', 2, 'cup', false, 'range:2026-10-24..2026-10-29'),
+			shopping('w1', 'carrot', 3, 'each', false, 'week:2026-10-19'),
+			shopping('rec1', 'onion', 1, 'each', false, 'recipe:soup'),
+			shopping('bad', 'salt', 1, 'tsp', false, 'range:2026-10-01..2026-11-05')
+		]),
+		['range:2026-10-24..2026-10-29', 'week:2026-10-19']
+	);
+});
+
+test('Saturday-through-Thursday custom date range evaluates pantry once across week boundaries and merges conflict-free', () => {
+	const now = new Date('2026-10-24T12:00:00Z');
+	const saag = recipe({
+		id: 'saag',
+		title: 'Saag Paneer',
+		servings: 2,
+		ingredients: [{ name: 'spinach', quantity: 1.5, unit: 'cup' }]
+	});
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Spinach Rigatoni',
+		servings: 2,
+		ingredients: [{ name: 'spinach', quantity: 2.5, unit: 'cup' }]
+	});
+	const base = state({
+		recipes: [saag, pasta],
+		pantry: [
+			{
+				id: 'p-spinach',
+				name: 'spinach',
+				quantity: 2,
+				unit: 'cup',
+				category: 'Produce',
+				expires: '2026-10-30'
+			}
+		],
+		meals: [
+			{ id: 'sat-dinner', date: '2026-10-24', slot: 'Dinner', recipeId: 'saag', servings: 2 },
+			{ id: 'tue-dinner', date: '2026-10-27', slot: 'Dinner', recipeId: 'pasta', servings: 2 }
+		],
+		shopping: []
+	});
+
+	// Separate weekly scopes would subtract the 2-cup pantry lot twice (0 + 0.5 = 0.5 cup).
+	// A single contiguous range:2026-10-24..2026-10-29 evaluates buildShoppingList once (4 - 2 = 2 cups).
+	const ranged = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
+	assert.equal(ranged.shopping.length, 1);
+	assert.equal(ranged.shopping[0].name, 'spinach');
+	assert.equal(ranged.shopping[0].quantity, 2);
+	assert.equal(ranged.shopping[0].unit, 'cup');
+	assert.equal(ranged.shopping[0].sourceKey, formatRangeScopeKey('2026-10-24', '2026-10-29'));
+	assert.ok(validateAppState(ranged));
+
+	// Deterministic generatedShoppingId keeps 3-way offline sync conflict-free when two devices generate the same range
+	const local = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
+	const remote = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.deepEqual(merged.conflicts, []);
+	assert.equal(merged.state.shopping.length, 1);
+	assert.equal(merged.state.shopping[0].id, ranged.shopping[0].id);
+});
+
+test('meal, recipe, sample-data, shopping, and pantry workflows reconcile independent range:* and legacy week:* scopes', () => {
+	const now = new Date('2026-10-19T12:00:00Z');
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'avocado', quantity: 2, unit: 'each' }]
+	});
+	const curry = recipe({
+		id: 'curry',
+		title: 'Chickpea Curry',
+		servings: 2,
+		ingredients: [{ name: 'coconut milk', quantity: 1, unit: 'can' }]
+	});
+
+	// Twice-weekly ranges (Mon..Wed and Thu..Sun) plus a legacy next-week scope
+	let current = state({
+		recipes: [tacos, curry],
+		pantry: [],
+		meals: [
+			{ id: 'm-mon', date: '2026-10-19', slot: 'Dinner', recipeId: 'tacos', servings: 2 },
+			{ id: 'm-fri', date: '2026-10-23', slot: 'Dinner', recipeId: 'curry', servings: 2 },
+			{ id: 'm-next', date: '2026-10-27', slot: 'Dinner', recipeId: 'tacos', servings: 2 }
+		],
+		shopping: []
+	});
+	current = refreshRangeShopping(current, '2026-10-19', '2026-10-21', now);
+	current = refreshRangeShopping(current, '2026-10-22', '2026-10-25', now);
+	current = refreshWeekShopping(current, '2026-10-26', now);
+	assert.deepEqual(activeMealPlanScopes(current.shopping), [
+		'range:2026-10-19..2026-10-21',
+		'range:2026-10-22..2026-10-25',
+		'week:2026-10-26'
+	]);
+
+	// 1. upsertMeal on Tuesday refreshes only range:2026-10-19..2026-10-21 without creating week:2026-10-19
+	current = upsertMeal(
+		current,
+		{ id: 'm-tue', date: '2026-10-20', slot: 'Dinner', recipeId: 'tacos', servings: 2 },
+		now
+	);
+	assert.equal(
+		current.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && i.name === 'avocado'
+		)?.quantity,
+		4
+	);
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-10-19'),
+		false
+	);
+
+	// Moving m-tue to Saturday refreshes both range:2026-10-19..2026-10-21 and range:2026-10-22..2026-10-25
+	current = upsertMeal(
+		current,
+		{ id: 'm-tue', date: '2026-10-24', slot: 'Dinner', recipeId: 'tacos', servings: 2 },
+		now
+	);
+	assert.equal(
+		current.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && i.name === 'avocado'
+		)?.quantity,
+		2
+	);
+	assert.equal(
+		current.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-22..2026-10-25' && i.name === 'avocado'
+		)?.quantity,
+		2
+	);
+
+	// 2. upsertRecipe refreshes both covering range:* and week:* scopes
+	current = upsertRecipe(
+		current,
+		{ ...tacos, ingredients: [{ name: 'avocado', quantity: 3, unit: 'each' }] },
+		now
+	);
+	assert.equal(
+		current.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && i.name === 'avocado'
+		)?.quantity,
+		3
+	);
+	assert.equal(
+		current.shopping.find((i) => i.sourceKey === 'week:2026-10-26' && i.name === 'avocado')
+			?.quantity,
+		3
+	);
+
+	// 3. deleteShoppingItem & restoreShoppingItem reconcile checked range:* rows while keeping unchecked dismissals suppressed
+	const monRangeItem = current.shopping.find(
+		(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && i.name === 'avocado'
+	)!;
+	const afterUncheckedDelete = deleteShoppingItem(current, monRangeItem.id, now);
+	assert.equal(
+		afterUncheckedDelete.some((i) => i.sourceKey === 'range:2026-10-19..2026-10-21'),
+		false
+	);
+
+	const checkedMonItem = { ...monRangeItem, quantity: 2, checked: true };
+	const withCheckedAndRemainder = refreshMealPlanScope(
+		{
+			...current,
+			shopping: current.shopping.map((i) => (i.id === monRangeItem.id ? checkedMonItem : i))
+		},
+		'range:2026-10-19..2026-10-21',
+		now
+	);
+	assert.equal(
+		withCheckedAndRemainder.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && !i.checked
+		)?.quantity,
+		1
+	);
+	const afterCheckedDelete = deleteShoppingItem(withCheckedAndRemainder, checkedMonItem.id, now);
+	assert.equal(
+		afterCheckedDelete.find((i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && !i.checked)
+			?.quantity,
+		3
+	);
+	const afterCheckedRestore = restoreShoppingItem(
+		{ ...withCheckedAndRemainder, shopping: afterCheckedDelete },
+		checkedMonItem,
+		now
+	);
+	assert.equal(
+		afterCheckedRestore.find((i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && !i.checked)
+			?.quantity,
+		1
+	);
+
+	// 4. addPantryItems and movePurchasesToPantry retire checked range:* rows and refresh active range:* and week:* scopes
+	const afterAddPantry = addPantryItems(
+		withCheckedAndRemainder,
+		[
+			{
+				id: 'add-avo',
+				name: 'avocado',
+				quantity: 2,
+				unit: 'each',
+				category: 'Produce',
+				checked: true
+			}
+		],
+		now,
+		() => 'p-avo-1'
+	);
+	assert.equal(
+		afterAddPantry.shopping.some(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && i.checked
+		),
+		false
+	);
+	assert.equal(
+		afterAddPantry.shopping.find(
+			(i) => i.sourceKey === 'range:2026-10-19..2026-10-21' && !i.checked
+		)?.quantity,
+		1
+	);
+	assert.equal(
+		afterAddPantry.shopping.find((i) => i.sourceKey === 'week:2026-10-26' && !i.checked)?.quantity,
+		1
+	);
+
+	const thuCoconut = afterAddPantry.shopping.find(
+		(i) => i.sourceKey === 'range:2026-10-22..2026-10-25' && i.name === 'coconut milk'
+	)!;
+	const movedToPantry = movePurchasesToPantry(
+		{
+			...afterAddPantry,
+			shopping: afterAddPantry.shopping.map((i) =>
+				i.id === thuCoconut.id ? { ...i, checked: true } : i
+			)
+		},
+		now,
+		() => 'p-coconut'
+	);
+	assert.equal(
+		movedToPantry.shopping.some(
+			(i) => i.sourceKey === 'range:2026-10-22..2026-10-25' && i.name === 'coconut milk'
+		),
+		false
+	);
+
+	// 5. completeMeal retires uncovered demand from covering range:* checked rows when deductPantry is true
+	const withCheckedSatAvocado = {
+		...afterAddPantry,
+		shopping: afterAddPantry.shopping.map((i) =>
+			i.sourceKey === 'range:2026-10-22..2026-10-25' && i.name === 'avocado'
+				? { ...i, quantity: 1, checked: true }
+				: i
+		)
+	};
+	const completedMon = completeMeal(
+		withCheckedSatAvocado,
+		'm-mon',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	// m-mon needed 3 avocados; 2 came from pantry (leaving 0 in pantry), and m-mon does NOT retire Thu..Sun's checked row
+	assert.equal(completedMon.pantry.find((p) => p.name === 'avocado')?.quantity, 0);
+	assert.equal(
+		completedMon.shopping.find((i) => i.sourceKey === 'range:2026-10-22..2026-10-25' && i.checked)
+			?.quantity,
+		1
+	);
+	// Completing m-tue (on 2026-10-24) with deductPantry: true retires Thu..Sun's covering checked avocado row
+	const completedSat = completeMeal(
+		completedMon,
+		'm-tue',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(
+		completedSat.shopping.some(
+			(i) => i.sourceKey === 'range:2026-10-22..2026-10-25' && i.name === 'avocado'
+		),
+		false
+	);
+
+	// 6. deleteMeal, deleteRecipe, and clearSampleData refresh active range:* and week:* scopes
+	const afterDeleteMeal = deleteMeal(completedSat, 'm-fri', now);
+	assert.equal(
+		afterDeleteMeal.shopping.some((i) => i.sourceKey === 'range:2026-10-22..2026-10-25'),
+		false
+	);
+	const afterDeleteRecipe = deleteRecipe(afterDeleteMeal, 'tacos', now);
+	assert.equal(
+		afterDeleteRecipe.shopping.some((i) => i.sourceKey === 'week:2026-10-26'),
+		false
+	);
+
+	const withSample = refreshRangeShopping(
+		state({
+			recipes: [curry],
+			pantry: [
+				{
+					id: 'sample-coconut',
+					name: 'coconut milk',
+					quantity: 1,
+					unit: 'can',
+					category: 'Pantry',
+					sample: true
+				}
+			],
+			meals: [
+				{ id: 'user-meal', date: '2026-10-24', slot: 'Dinner', recipeId: 'curry', servings: 2 },
+				{
+					id: 'sample-meal',
+					date: '2026-10-25',
+					slot: 'Dinner',
+					recipeId: 'curry',
+					servings: 2,
+					sample: true
+				}
+			],
+			shopping: []
+		}),
+		'2026-10-24',
+		'2026-10-26',
+		now
+	);
+	assert.equal(withSample.shopping[0].quantity, 1); // 2 cans needed - 1 sample can = 1
+	const clearedSample = clearSampleData(withSample, now);
+	assert.equal(clearedSample.meals.length, 1);
+	assert.equal(clearedSample.pantry.length, 0);
+	assert.equal(clearedSample.shopping.length, 1);
+	assert.equal(clearedSample.shopping[0].sourceKey, 'range:2026-10-24..2026-10-26');
+	assert.equal(clearedSample.shopping[0].quantity, 1); // 1 user meal remaining, 0 pantry = 1 can
 });

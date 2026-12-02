@@ -1256,3 +1256,168 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
+
+test('shopping.generate validates custom date ranges (1..31 days), preserves JSON Schema compatibility, and reconciles range:* scopes', () => {
+	// Schema validation boundaries
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24',
+			endDate: '2026-10-29'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24',
+			endDate: '2026-10-24'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-01',
+			endDate: '2026-10-31'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			weekStart: '2026-10-19'
+		}).success,
+		true
+	);
+	assert.equal(ButlerCommandSchema.safeParse({ type: 'shopping.generate' }).success, true);
+
+	// Invalid spans, partial dates, invalid calendar dates, and mixed weekStart + startDate/endDate
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-25',
+			endDate: '2026-10-24'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-01',
+			endDate: '2026-11-01'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			endDate: '2026-10-29'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			weekStart: '2026-10-19',
+			startDate: '2026-10-24',
+			endDate: '2026-10-29'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-02-30',
+			endDate: '2026-03-02'
+		}).success,
+		false
+	);
+
+	// Provider JSON Schema compatibility
+	const jsonSchema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants: Record<string, any>[] =
+		jsonSchema.properties?.commands?.items?.oneOf ??
+		jsonSchema.properties?.commands?.items?.anyOf ??
+		[];
+	const shoppingGenerateVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'shopping.generate'
+	);
+	assert.ok(shoppingGenerateVariant);
+	assert.equal(shoppingGenerateVariant.additionalProperties, false);
+	assert.ok(shoppingGenerateVariant.properties.weekStart);
+	assert.ok(shoppingGenerateVariant.properties.startDate);
+	assert.ok(shoppingGenerateVariant.properties.endDate);
+
+	// Cross-week Saturday-through-Thursday Butler generation deducts pantry stock once
+	const saturdayNow = new Date(2026, 9, 24, 12, 0, 0); // Local 2026-10-24
+	const current = createInitialState();
+	const recipe = current.recipes[0];
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'carrot', quantity: 3, unit: 'each' }];
+	current.pantry = [
+		{ id: 'p-carrot', name: 'carrot', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	current.meals = [
+		{ id: 'tue-skipped', date: '2026-10-20', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'sat-dinner', date: '2026-10-24', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'thu-dinner', date: '2026-10-29', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	current.shopping = [];
+
+	assert.throws(() =>
+		applyButlerCommands(
+			current,
+			[{ type: 'shopping.generate', startDate: '2026-10-01', endDate: '2026-11-01' }],
+			saturdayNow
+		)
+	);
+	assert.throws(() =>
+		applyButlerCommands(
+			current,
+			[{ type: 'shopping.generate', startDate: '2026-10-29', endDate: '2026-10-24' }],
+			saturdayNow
+		)
+	);
+
+	const crossWeek = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		saturdayNow
+	).state;
+	assert.equal(crossWeek.shopping.length, 1);
+	assert.equal(crossWeek.shopping[0].sourceKey, 'range:2026-10-24..2026-10-29');
+	assert.equal(crossWeek.shopping[0].quantity, 4); // (3 + 3) - 2 = 4
+
+	// Default omitted-date shopping.generate when shopping is empty starts at today (2026-10-24..2026-10-25), excluding Tuesday
+	const defaultToday = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate' }],
+		saturdayNow
+	).state;
+	assert.equal(defaultToday.shopping.length, 1);
+	assert.equal(defaultToday.shopping[0].sourceKey, 'range:2026-10-24..2026-10-25');
+	assert.equal(defaultToday.shopping[0].quantity, 1); // 3 - 2 = 1 (tue-skipped excluded!)
+
+	// shopping.delete on a checked range:* row reconciles the range scope
+	const checkedItem = { ...crossWeek.shopping[0], quantity: 2, checked: true };
+	const withChecked = applyButlerCommands(
+		{ ...crossWeek, shopping: [checkedItem] },
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		saturdayNow
+	).state;
+	assert.equal(withChecked.shopping.find((i) => !i.checked)?.quantity, 2);
+	const afterCheckedDelete = applyButlerCommands(
+		withChecked,
+		[{ type: 'shopping.delete', id: checkedItem.id }],
+		saturdayNow
+	).state;
+	assert.equal(afterCheckedDelete.shopping.find((i) => !i.checked)?.quantity, 4);
+});

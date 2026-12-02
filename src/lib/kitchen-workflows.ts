@@ -426,16 +426,29 @@ function formatCalendarKey(date: { year: number; month: number; day: number }): 
 	return `${date.year}-${String(date.month + 1).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
 }
 
-function mondayKeyForParts(parts: { year: number; month: number; day: number }): string {
+function addDaysToParts(parts: { year: number; month: number; day: number }, days: number): string {
 	const day = new Date(0);
-	day.setUTCFullYear(parts.year, parts.month, parts.day);
+	day.setUTCFullYear(parts.year, parts.month, parts.day + days);
 	day.setUTCHours(12, 0, 0, 0);
-	day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
 	return formatCalendarKey({
 		year: day.getUTCFullYear(),
 		month: day.getUTCMonth(),
 		day: day.getUTCDate()
 	});
+}
+
+function mondayKeyForParts(parts: { year: number; month: number; day: number }): string {
+	const day = new Date(0);
+	day.setUTCFullYear(parts.year, parts.month, parts.day);
+	day.setUTCHours(12, 0, 0, 0);
+	return addDaysToParts(parts, -((day.getUTCDay() + 6) % 7));
+}
+
+/** Add an integer day offset to a YYYY-MM-DD calendar key without timezone drift. */
+export function addDaysToCalendarKey(value: string, days: number): string {
+	const parsed = parseCalendarKey(value);
+	if (!parsed || !Number.isFinite(days)) return '';
+	return addDaysToParts(parsed, Math.trunc(days));
 }
 
 /** Return the Monday YYYY-MM-DD calendar key for a local date string or Date instance. */
@@ -451,23 +464,108 @@ export function weekStartForDate(value: string | Date | undefined): string {
 	return mondayKeyForParts(parts);
 }
 
-function weekDatesForStart(startDate: string): Set<string> | undefined {
-	const parsed = parseCalendarKey(startDate);
-	if (!parsed) return undefined;
-	const dates = new Set<string>();
-	for (let offset = 0; offset < 7; offset++) {
-		const day = new Date(0);
-		day.setUTCFullYear(parsed.year, parsed.month, parsed.day + offset);
-		day.setUTCHours(12, 0, 0, 0);
-		dates.add(
-			formatCalendarKey({
-				year: day.getUTCFullYear(),
-				month: day.getUTCMonth(),
-				day: day.getUTCDate()
-			})
-		);
+export const MAX_SHOPPING_RANGE_DAYS = 31;
+
+export type MealPlanScope = {
+	kind: 'week' | 'range';
+	sourceKey: string;
+	startDate: string;
+	endDate: string;
+	spanDays: number;
+};
+
+export type ShoppingDateRangeValidation =
+	| {
+			ok: true;
+			startDate: string;
+			endDate: string;
+			spanDays: number;
+			sourceKey: string;
+	  }
+	| {
+			ok: false;
+			error: string;
+	  };
+
+/** Build a deterministic range:<startDate>..<endDate> shopping scope key. */
+export function formatRangeScopeKey(startDate: string, endDate: string): string {
+	return `range:${startDate.trim()}..${endDate.trim()}`;
+}
+
+/** Validate an inclusive shopping date range from 1 to 31 calendar days. */
+export function validateShoppingDateRange(
+	startDate: string | undefined,
+	endDate: string | undefined
+): ShoppingDateRangeValidation {
+	const trimmedStart = (startDate ?? '').trim();
+	const trimmedEnd = (endDate ?? '').trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedStart) || !/^\d{4}-\d{2}-\d{2}$/.test(trimmedEnd)) {
+		return { ok: false, error: 'Choose valid start and end dates in YYYY-MM-DD format.' };
 	}
-	return dates;
+	const startParts = parseCalendarKey(trimmedStart);
+	const endParts = parseCalendarKey(trimmedEnd);
+	if (!startParts || !endParts) {
+		return { ok: false, error: 'Choose valid calendar start and end dates.' };
+	}
+	const spanDays = dateOrdinal(endParts) - dateOrdinal(startParts) + 1;
+	if (spanDays < 1) {
+		return { ok: false, error: 'Start date must be on or before end date.' };
+	}
+	if (spanDays > MAX_SHOPPING_RANGE_DAYS) {
+		return {
+			ok: false,
+			error: `Choose a date range of up to ${MAX_SHOPPING_RANGE_DAYS} days.`
+		};
+	}
+	return {
+		ok: true,
+		startDate: trimmedStart,
+		endDate: trimmedEnd,
+		spanDays,
+		sourceKey: formatRangeScopeKey(trimmedStart, trimmedEnd)
+	};
+}
+
+/** Parse a meal-plan shopping scope key (range:<start>..<end> or legacy week:<start>). */
+export function parseMealPlanScope(sourceKey: string | undefined): MealPlanScope | undefined {
+	if (!sourceKey) return undefined;
+	const weekMatch = /^week:(\d{4}-\d{2}-\d{2})$/.exec(sourceKey);
+	if (weekMatch) {
+		const startParts = parseCalendarKey(weekMatch[1]);
+		if (!startParts) return undefined;
+		return {
+			kind: 'week',
+			sourceKey,
+			startDate: weekMatch[1],
+			endDate: addDaysToParts(startParts, 6),
+			spanDays: 7
+		};
+	}
+	const rangeMatch = /^range:(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$/.exec(sourceKey);
+	if (rangeMatch) {
+		const validated = validateShoppingDateRange(rangeMatch[1], rangeMatch[2]);
+		if (!validated.ok) return undefined;
+		return {
+			kind: 'range',
+			sourceKey: validated.sourceKey,
+			startDate: validated.startDate,
+			endDate: validated.endDate,
+			spanDays: validated.spanDays
+		};
+	}
+	return undefined;
+}
+
+function isExactCalendarKey(value: string): boolean {
+	return /^\d{4}-\d{2}-\d{2}$/.test(value) && Boolean(parseCalendarKey(value));
+}
+
+/** Return true when a YYYY-MM-DD calendar date falls within a meal-plan scope's inclusive span. */
+export function scopeCoversDate(
+	scope: Pick<MealPlanScope, 'startDate' | 'endDate'>,
+	date: string
+): boolean {
+	return isExactCalendarKey(date) && date >= scope.startDate && date <= scope.endDate;
 }
 
 /** Extract valid YYYY-MM-DD start dates for all active week:<startDate> scopes in shopping. */
@@ -480,18 +578,51 @@ export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
 	return [...weeks];
 }
 
-function refreshWeekShoppingItems(
+/** Extract canonical sourceKeys for all active range:* and week:* meal-plan scopes in shopping. */
+export function activeMealPlanScopes(shopping: ShoppingItem[]): string[] {
+	const scopes = new Set<string>();
+	for (const item of shopping) {
+		const parsed = parseMealPlanScope(item.sourceKey);
+		if (parsed) scopes.add(parsed.sourceKey);
+	}
+	return [...scopes];
+}
+
+function refreshMealPlanScopeItems(
 	state: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'>,
-	startDate: string | undefined,
+	sourceKey: string | undefined,
 	now: Date = new Date()
 ): ShoppingItem[] | undefined {
-	if (!startDate) return undefined;
-	const dates = weekDatesForStart(startDate);
-	if (!dates) return undefined;
+	const scope = parseMealPlanScope(sourceKey);
+	if (!scope) return undefined;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const meals = state.meals.filter((meal) => !meal.completedAt && dates.has(meal.date));
+	const meals = state.meals.filter(
+		(meal) => !meal.completedAt && scopeCoversDate(scope, meal.date)
+	);
 	const additions = buildShoppingList(state.recipes, state.pantry, meals, safeNow);
-	return reconcileShoppingList(state.shopping, additions, `week:${startDate}`);
+	return reconcileShoppingList(state.shopping, additions, scope.sourceKey);
+}
+
+/** Refresh one meal-plan shopping scope (range:<start>..<end> or week:<start>) from incomplete planned meals. */
+export function refreshMealPlanScope(
+	state: AppState,
+	sourceKey: string | undefined,
+	now: Date = new Date()
+): AppState {
+	const shopping = refreshMealPlanScopeItems(state, sourceKey, now);
+	return shopping ? { ...state, shopping } : state;
+}
+
+/** Refresh one custom date-range shopping scope (1 to 31 inclusive days) from incomplete planned meals. */
+export function refreshRangeShopping(
+	state: AppState,
+	startDate: string | undefined,
+	endDate: string | undefined,
+	now: Date = new Date()
+): AppState {
+	const validated = validateShoppingDateRange(startDate, endDate);
+	if (!validated.ok) return state;
+	return refreshMealPlanScope(state, validated.sourceKey, now);
 }
 
 /** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
@@ -500,14 +631,19 @@ export function refreshWeekShopping(
 	startDate: string | undefined,
 	now: Date = new Date()
 ): AppState {
-	const shopping = refreshWeekShoppingItems(state, startDate, now);
-	return shopping ? { ...state, shopping } : state;
+	if (!startDate) return state;
+	return refreshMealPlanScope(state, `week:${startDate}`, now);
 }
 
-function refreshWeeks(state: AppState, weekStarts: Iterable<string>, now: Date): AppState {
+/** Refresh each unique meal-plan scope key in order. */
+export function refreshMealPlanScopes(
+	state: AppState,
+	scopeKeys: Iterable<string>,
+	now: Date = new Date()
+): AppState {
 	let next = state;
-	for (const startDate of new Set(weekStarts)) {
-		next = refreshWeekShopping(next, startDate, now);
+	for (const scopeKey of new Set(scopeKeys)) {
+		next = refreshMealPlanScope(next, scopeKey, now);
 	}
 	return next;
 }
@@ -527,20 +663,18 @@ function nextFreeItemId(item: ShoppingItem, usedIds: Set<string>): string {
 	return candidate;
 }
 
-function reconcileWeekScope(
+function reconcileMealPlanScope(
 	shopping: ShoppingItem[],
 	state: Pick<AppState, 'recipes' | 'pantry' | 'meals'>,
 	sourceKey: string | undefined,
 	now: Date
 ): ShoppingItem[] {
-	const match = /^week:(\d{4}-\d{2}-\d{2})$/.exec(sourceKey ?? '');
-	if (!match) return shopping;
-	return refreshWeekShoppingItems({ ...state, shopping }, match[1], now) ?? shopping;
+	return refreshMealPlanScopeItems({ ...state, shopping }, sourceKey, now) ?? shopping;
 }
 
 /**
- * Remove one shopping row by ID and refresh its weekly meal-plan scope when a checked
- * purchase is deleted. Unchecked deletions skip weekly reconciliation so dismissed
+ * Remove one shopping row by ID and refresh its meal-plan scope when a checked
+ * purchase is deleted. Unchecked deletions skip reconciliation so dismissed
  * deficits do not immediately reappear.
  */
 export function deleteShoppingItem(
@@ -552,7 +686,7 @@ export function deleteShoppingItem(
 	if (!removed) return state.shopping;
 	const remaining = state.shopping.filter((item) => item.id !== itemId);
 	if (!removed.checked) return remaining;
-	const reconciled = reconcileWeekScope(remaining, state, removed.sourceKey, now);
+	const reconciled = reconcileMealPlanScope(remaining, state, removed.sourceKey, now);
 	return reconciled.length > MAX_SHOPPING_ITEMS ? remaining : reconciled;
 }
 
@@ -633,13 +767,13 @@ export function restoreShoppingItem(
 	}
 
 	const reconciled = restoredItem.checked
-		? reconcileWeekScope(next, state, restoredItem.sourceKey, now)
+		? reconcileMealPlanScope(next, state, restoredItem.sourceKey, now)
 		: next;
 	return reconciled.length > MAX_SHOPPING_ITEMS ? existing : reconciled;
 }
 
 /**
- * Reconcile explicit user shopping for a recipe or week scope.
+ * Reconcile explicit user shopping for a recipe, week, or custom date-range scope.
  * Clears a recipe:<id> scope first when all of its existing rows are already checked,
  * while preserving partial mid-trip checked rows when unchecked rows remain.
  */
@@ -857,7 +991,7 @@ export function transferPurchasedItemsToPantry(
 
 /**
  * Add pantry entries, retire matching checked shopping rows per scope up to non-expired
- * added quantities, and refresh active weekly scopes once.
+ * added quantities, and refresh active meal-plan scopes once.
  */
 export function addPantryItems(
 	state: AppState,
@@ -866,15 +1000,15 @@ export function addPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const weeks = activeWeeklyScopes(state.shopping);
+	const scopes = activeMealPlanScopes(state.shopping);
 	const pantry = transferPurchasedItemsToPantry(state.pantry, additions, createId);
 	const shopping = retireCheckedShoppingItems(state.shopping, additions, safeNow);
-	return refreshWeeks({ ...state, pantry, shopping }, weeks, safeNow);
+	return refreshMealPlanScopes({ ...state, pantry, shopping }, scopes, safeNow);
 }
 
 /**
  * Move all checked shopping purchases into pantry, remove those checked rows,
- * and refresh active weekly scopes once.
+ * and refresh active meal-plan scopes once.
  */
 export function movePurchasesToPantry(
 	state: AppState,
@@ -885,10 +1019,10 @@ export function movePurchasesToPantry(
 	const checked = state.shopping.filter((item) => item.checked);
 	const { accepted } = gatePantryIntake(state.pantry, checked);
 	const acceptedIds = new Set(accepted.map((item) => item.id));
-	const weeks = activeWeeklyScopes(state.shopping);
+	const scopes = activeMealPlanScopes(state.shopping);
 	const pantry = transferPurchasedItemsToPantry(state.pantry, accepted, createId);
 	const shopping = state.shopping.filter((item) => !acceptedIds.has(item.id));
-	return refreshWeeks({ ...state, pantry, shopping }, weeks, safeNow);
+	return refreshMealPlanScopes({ ...state, pantry, shopping }, scopes, safeNow);
 }
 
 /** Move selected or all depleted pantry items into the shopping list without duplicating compatible unchecked entries. */
@@ -1033,18 +1167,45 @@ function consumePantry(
 	return { pantry: remaining, uncoveredByBucket };
 }
 
-function affectedWeekStarts(shopping: ShoppingItem[], dates: Iterable<string>): string[] {
-	const targetDates = [...new Set([...dates].filter((date) => Boolean(parseCalendarKey(date))))];
-	const weeks = new Set<string>();
+/**
+ * Return meal-plan scope keys impacted by changes on `dates`: every active `range:*` or `week:*`
+ * scope whose span covers a target date, falling back to `week:<monday>` when no active scope
+ * covers `date` and no active `range:*` scope overlaps that calendar week.
+ */
+export function affectedMealPlanScopes(
+	shopping: ShoppingItem[],
+	dates: Iterable<string>
+): string[] {
+	const targetDates = [
+		...new Set([...dates].map((date) => date.trim()).filter((date) => isExactCalendarKey(date)))
+	];
+	const existingScopes = activeMealPlanScopes(shopping)
+		.map((key) => parseMealPlanScope(key))
+		.filter((scope): scope is MealPlanScope => Boolean(scope));
+	const scopes = new Set<string>();
 	for (const date of targetDates) {
-		const start = weekStartForDate(date);
-		if (parseCalendarKey(start)) weeks.add(start);
+		let covered = false;
+		for (const scope of existingScopes) {
+			if (scopeCoversDate(scope, date)) {
+				scopes.add(scope.sourceKey);
+				covered = true;
+			}
+		}
+		if (!covered) {
+			const start = weekStartForDate(date);
+			const weekScope = parseMealPlanScope(`week:${start}`);
+			if (weekScope) {
+				const overlapsActiveRange = existingScopes.some(
+					(scope) =>
+						scope.kind === 'range' &&
+						scope.startDate <= weekScope.endDate &&
+						scope.endDate >= weekScope.startDate
+				);
+				if (!overlapsActiveRange) scopes.add(weekScope.sourceKey);
+			}
+		}
 	}
-	for (const existingWeek of activeWeeklyScopes(shopping)) {
-		const window = weekDatesForStart(existingWeek);
-		if (window && targetDates.some((date) => window.has(date))) weeks.add(existingWeek);
-	}
-	return [...weeks];
+	return [...scopes];
 }
 
 /**
@@ -1152,7 +1313,11 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	const plannedMealDates = next.meals
 		.filter((meal) => !meal.completedAt && meal.recipeId === updated.id)
 		.map((meal) => meal.date);
-	next = refreshWeeks(next, affectedWeekStarts(next.shopping, plannedMealDates), safeNow);
+	next = refreshMealPlanScopes(
+		next,
+		affectedMealPlanScopes(next.shopping, plannedMealDates),
+		safeNow
+	);
 	next = refreshRecipeShopping(next, updated.id, safeNow);
 	return next;
 }
@@ -1166,12 +1331,12 @@ export function saveEditedRecipe(
 	return upsertRecipe(state, { ...updated, saved: true }, now);
 }
 
-/** Delete a recipe, its scheduled/completed meals, rating, and recipe shopping scope, then refresh weeks. */
+/** Delete a recipe, its scheduled/completed meals, rating, and recipe shopping scope, then refresh meal-plan scopes. */
 export function deleteRecipe(state: AppState, recipeId: string, now: Date = new Date()): AppState {
 	if (!state.recipes.some((recipe) => recipe.id === recipeId)) return state;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const impactedMeals = state.meals.filter((meal) => meal.recipeId === recipeId);
-	const weeksToRefresh = affectedWeekStarts(
+	const scopesToRefresh = affectedMealPlanScopes(
 		state.shopping,
 		impactedMeals.map((meal) => meal.date)
 	);
@@ -1186,13 +1351,17 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 		delete ratings[recipeId];
 		preferences = { ...state.preferences, ratings };
 	}
-	return refreshWeeks({ ...state, recipes, meals, shopping, preferences }, weeksToRefresh, safeNow);
+	return refreshMealPlanScopes(
+		{ ...state, recipes, meals, shopping, preferences },
+		scopesToRefresh,
+		safeNow
+	);
 }
 
 /**
  * Add or update a meal (preserving completion metadata on already-cooked meals, clamping
  * leftover updates, and stripping completion fields on uncompleted meals) and refresh both
- * previous and target weeks when planned meals change.
+ * previous and target meal-plan scopes when planned meals change.
  */
 export function upsertMeal(
 	state: AppState,
@@ -1228,28 +1397,28 @@ export function upsertMeal(
 		? state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
 		: [...state.meals, nextMeal];
 	const dates = previous ? [previous.date, nextMeal.date] : [nextMeal.date];
-	const weeksToRefresh = affectedWeekStarts(state.shopping, dates);
-	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, dates);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
-/** Remove a planned or completed meal and refresh its weekly shopping scope. */
+/** Remove a planned or completed meal and refresh its covering meal-plan scopes. */
 export function deleteMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const removed = state.meals.find((meal) => meal.id === mealId);
 	if (!removed) return state;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
-	const weeksToRefresh = affectedWeekStarts(state.shopping, [removed.date]);
-	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [removed.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /**
- * Mark a planned meal complete and refresh affected weekly shopping scopes. When
+ * Mark a planned meal complete and refresh affected meal-plan shopping scopes. When
  * `options.deductPantry` is opted in (`true`), consumes non-expired pantry stock first
- * (soonest-expiry order) and retires only any uncovered demand in place from the meal's
- * `week:<startDate>` checked rows, refreshing active weekly scopes for updated pantry stock.
- * When `options.deductPantry` is `false` (e.g., takeout, dining out, or leaving stock
- * untouched), both pantry quantities and weekly checked purchases stay intact so unconsumed
- * groceries continue to cover later planned meals when weekly scopes refresh.
+ * (soonest-expiry order) and retires only any uncovered demand in place from covering
+ * `range:*` or `week:*` checked rows (independently per scope), refreshing active meal-plan
+ * scopes for updated pantry stock. When `options.deductPantry` is `false` (e.g., takeout,
+ * dining out, or leaving stock untouched), both pantry quantities and checked purchases stay
+ * intact so unconsumed groceries continue to cover later planned meals when scopes refresh.
  */
 export function completeMeal(
 	state: AppState,
@@ -1272,32 +1441,38 @@ export function completeMeal(
 		return { ...userMeal, completedAt: safeNow.toISOString(), leftoverServings };
 	});
 
-	const weekStart = parseCalendarKey(target.date) ? weekStartForDate(target.date) : '';
-	const weekSourceKey = weekStart ? `week:${weekStart}` : undefined;
-	const weeksToRefresh = [
-		...affectedWeekStarts(state.shopping, [target.date]),
-		...(options.deductPantry && recipe ? activeWeeklyScopes(state.shopping) : [])
+	const targetDate = target.date.trim();
+	const scopesToRefresh = [
+		...affectedMealPlanScopes(state.shopping, [targetDate]),
+		...(options.deductPantry && recipe ? activeMealPlanScopes(state.shopping) : [])
 	];
 
 	let pantry = state.pantry;
 	let shopping = state.shopping;
 
-	// Intentionally gate weekly checked-row retirement alongside pantry deduction:
+	// Intentionally gate meal-plan checked-row retirement alongside pantry deduction:
 	// checked rows represent unconsumed groceries on hand, and uncovered demand is only
 	// defined after deducting pantry stock. When deductPantry is false, neither pantry
 	// stock nor checked groceries were consumed by this meal.
 	if (options.deductPantry && recipe) {
 		const consumed = consumePantry(state.pantry, recipe, target.servings, safeNow);
 		pantry = consumed.pantry;
-		if (weekSourceKey && consumed.uncoveredByBucket.size > 0) {
-			const weekBudget = new Map(consumed.uncoveredByBucket);
-			shopping = retireCheckedByScopeBudget(shopping, (scopeKey) =>
-				scopeKey === weekSourceKey ? weekBudget : undefined
-			);
+		if (isExactCalendarKey(targetDate) && consumed.uncoveredByBucket.size > 0) {
+			const budgetsByScope = new Map<string, Map<string, number>>();
+			shopping = retireCheckedByScopeBudget(shopping, (scopeKey) => {
+				const scope = parseMealPlanScope(scopeKey);
+				if (!scope || !scopeCoversDate(scope, targetDate)) return undefined;
+				let budget = budgetsByScope.get(scope.sourceKey);
+				if (!budget) {
+					budget = new Map(consumed.uncoveredByBucket);
+					budgetsByScope.set(scope.sourceKey, budget);
+				}
+				return budget;
+			});
 		}
 	}
 
-	return refreshWeeks({ ...state, meals, pantry, shopping }, weeksToRefresh, safeNow);
+	return refreshMealPlanScopes({ ...state, meals, pantry, shopping }, scopesToRefresh, safeNow);
 }
 
 const seedPantryById = new Map(seedPantry.map((item) => [item.id, item]));
@@ -1388,47 +1563,31 @@ export function backfillSampleData(state: AppState): AppState {
 	return { ...state, pantry, meals, recipes };
 }
 
-function weekEndKey(startKey: string): string | undefined {
-	const parsed = parseCalendarDate(startKey);
-	if (!parsed) return undefined;
-	const end = new Date(0);
-	end.setFullYear(parsed.year, parsed.month, parsed.day + 6);
-	end.setHours(12, 0, 0, 0);
-	return `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`;
-}
-
 /**
  * Remove untouched sample staples, meals, and bookmarks while keeping all user-added or
- * promoted kitchen data and refreshing generated weekly shopping lists.
+ * promoted kitchen data and refreshing generated meal-plan shopping lists.
  */
 export function clearSampleData(state: AppState, now: Date = new Date()): AppState {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const pantry = state.pantry.filter((item) => !item.sample).map((item) => ({ ...item }));
 	const meals = state.meals.filter((meal) => !meal.sample).map((meal) => ({ ...meal }));
 	const recipes = state.recipes.map((recipe) => {
 		const { sampleSaved, ...rest } = recipe;
 		return sampleSaved ? { ...rest, saved: false } : { ...rest };
 	});
+	const shopping = state.shopping.map((item) => ({ ...item }));
+	const scopes = activeMealPlanScopes(shopping);
 
-	let shopping = state.shopping.map((item) => ({ ...item }));
-	const weeks = new Set(
-		shopping.flatMap((item) => item.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1] ?? [])
+	return refreshMealPlanScopes(
+		{
+			...state,
+			pantry,
+			recipes,
+			meals,
+			shopping,
+			preferences: structuredClone(state.preferences)
+		},
+		scopes,
+		safeNow
 	);
-	for (const startKey of weeks) {
-		const endKey = weekEndKey(startKey);
-		if (!endKey) continue;
-		const weekMeals = meals.filter(
-			(meal) => !meal.completedAt && meal.date >= startKey && meal.date <= endKey
-		);
-		const additions = buildShoppingList(recipes, pantry, weekMeals, now);
-		shopping = reconcileShoppingList(shopping, additions, `week:${startKey}`);
-	}
-
-	return {
-		...state,
-		pantry,
-		recipes,
-		meals,
-		shopping,
-		preferences: structuredClone(state.preferences)
-	};
 }

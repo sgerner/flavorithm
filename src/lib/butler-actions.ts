@@ -289,6 +289,20 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'shopping.generate') {
+		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
+		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
+		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
+		const rangeDetail =
+			startDate && endDate
+				? startDate === endDate
+					? `Dates: ${startDate}`
+					: `Dates: ${startDate} to ${endDate}`
+				: weekStart
+					? `Week of: ${weekStart}`
+					: 'Refresh from your meal plan and pantry';
+		return ['Shopping list', rangeDetail].join('\n');
+	}
 
 	const target = typeof record?.id === 'string' ? record.id : undefined;
 	const mealTarget = findMeal(target, kitchen, batch);
@@ -389,9 +403,14 @@ function describe(
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
-				summary: command.weekStart
-					? `Week of ${command.weekStart}`
-					: 'Refresh from your meal plan and pantry.'
+				summary:
+					command.startDate && command.endDate
+						? command.startDate === command.endDate
+							? `Meals on ${command.startDate}`
+							: `${command.startDate} to ${command.endDate}`
+						: command.weekStart
+							? `Week of ${command.weekStart}`
+							: 'Refresh from your meal plan and pantry.'
 			};
 		case 'preferences.update':
 			return {
