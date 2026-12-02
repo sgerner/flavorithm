@@ -1124,7 +1124,11 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.equal(scraped.recipe.time, 90);
 	assert.equal(scraped.recipe.nutrition.calories, 0);
 	assert.equal(scraped.recipe.nutritionStale, true);
-	assert.ok(scraped.assumptions.some((note) => /Skipped page nutrition.*100 g/i.test(note)));
+	assert.ok(
+		scraped.assumptions.includes(
+			'Skipped page nutrition for serving size "100 g" because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
 
 	const unstructuredHtml =
 		'<!doctype html><html><body><article><h1>Pan Steak</h1><p>Sear steak with salt to taste.</p></article></body></html>';
@@ -1178,4 +1182,138 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('importRecipeFromUrl normalizes JSON-LD Recipe nodes in a single pass and preserves exact skipped-nutrition notes', async (t) => {
+	const per100gHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Single-Pass Focaccia',
+		recipeYield: '6 servings',
+		totalTime: 'PT45M',
+		recipeIngredient: ['500 g bread flour', '380 ml warm water'],
+		recipeInstructions: ['Mix dough and proof.', 'Dimple with olive oil and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '100 g',
+			calories: '260 kcal',
+			proteinContent: '8 g'
+		}
+	});
+
+	const originalJsonParse = JSON.parse;
+	let nameReads = 0;
+	t.mock.method(
+		JSON,
+		'parse',
+		(text: string, reviver?: (key: string, value: unknown) => unknown) => {
+			const parsed = originalJsonParse(text, reviver);
+			if (
+				parsed &&
+				typeof parsed === 'object' &&
+				!Array.isArray(parsed) &&
+				parsed['@type'] === 'Recipe'
+			) {
+				const recipeName = parsed.name;
+				Object.defineProperty(parsed, 'name', {
+					enumerable: true,
+					configurable: true,
+					get() {
+						nameReads += 1;
+						return recipeName;
+					}
+				});
+			}
+			return parsed;
+		}
+	);
+
+	const originalWeakSetAdd = WeakSet.prototype.add;
+	let skippedNutritionWeakSetAdds = 0;
+	t.mock.method(WeakSet.prototype, 'add', function (this: WeakSet<object>, value: object) {
+		if (
+			value &&
+			typeof value === 'object' &&
+			(value as { title?: unknown }).title === 'Single-Pass Focaccia'
+		) {
+			skippedNutritionWeakSetAdds += 1;
+		}
+		return originalWeakSetAdd.call(this, value);
+	});
+
+	const singlePassResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/single-pass-focaccia' },
+		async () => new Response(per100gHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+
+	t.mock.restoreAll();
+
+	assert.equal(nameReads, 1);
+	assert.equal(skippedNutritionWeakSetAdds, 1);
+	assert.ok(
+		singlePassResult.assumptions.includes(
+			'Skipped page nutrition for serving size "100 g" because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
+
+	const mismatchedServingsHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Oatmeal Cookies',
+		recipeYield: '4 servings, makes 12 cookies',
+		totalTime: 'PT25M',
+		recipeIngredient: ['2 cups rolled oats', '1 cup flour'],
+		recipeInstructions: ['Mix dough.', 'Bake cookies for 12 minutes.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 cookie',
+			calories: '150 kcal',
+			proteinContent: '3 g'
+		}
+	});
+	const mismatchedResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/oatmeal-cookies' },
+		async () =>
+			new Response(mismatchedServingsHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(mismatchedResult.recipe.servings, 4);
+	assert.equal(mismatchedResult.recipe.nutrition.calories, 0);
+	assert.ok(
+		mismatchedResult.assumptions.includes(
+			'Skipped page nutrition for "1 cookie" because the draft uses 4 servings; defaulted to 0 for review.'
+		)
+	);
+
+	const wholeRecipeNutritionHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sunday Pot Roast',
+		recipeYield: '6 servings',
+		totalTime: 'PT180M',
+		recipeIngredient: ['3 lb chuck roast', '2 cups beef broth'],
+		recipeInstructions: ['Sear roast.', 'Braise until tender.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '2400 kcal for the whole recipe',
+			proteinContent: '180 g per recipe'
+		}
+	});
+	const wholeRecipeResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/pot-roast' },
+		async () =>
+			new Response(wholeRecipeNutritionHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(wholeRecipeResult.recipe.nutrition.calories, 0);
+	assert.ok(
+		wholeRecipeResult.assumptions.includes(
+			'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
 });

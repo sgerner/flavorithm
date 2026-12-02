@@ -1177,6 +1177,60 @@ test('capture skips multi-serving, weight, volume, and container servingSize bas
 			false
 		);
 	}
+
+	const exactNoteCases = [
+		{
+			recipeYield: '4 servings',
+			nutrition: { servingSize: '250 g', calories: '500 kcal' },
+			expectedNote:
+				'Skipped page nutrition for serving size "250 g" and estimated values per serving.'
+		},
+		{
+			recipeYield: '12 cookies',
+			nutrition: { servingSize: '1 cookie', calories: '160 kcal' },
+			expectedNote:
+				'Skipped page nutrition for "1 cookie" because the draft uses 2 servings, and estimated values per serving.'
+		},
+		{
+			recipeYield: '4 servings',
+			nutrition: { servingSize: '1 serving', calories: '1,200 kcal for the whole recipe' },
+			expectedNote:
+				'Skipped page nutrition because values were not per single serving, and estimated values per serving.'
+		}
+	];
+
+	for (const entry of exactNoteCases) {
+		const html = `<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Exact Skipped Note Check',
+			recipeYield: entry.recipeYield,
+			totalTime: 'PT25M',
+			recipeIngredient: ['1 cup lentils'],
+			recipeInstructions: ['Simmer until tender.'],
+			nutrition: entry.nutrition
+		})}</script>`;
+
+		const captureResult = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/exact-note'
+			},
+			async () =>
+				jsonResponse({
+					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+				}),
+			async () => new Response(html, { headers: { 'content-type': 'text/html' } })
+		)) as any;
+
+		assert.ok(
+			captureResult.assumptions.includes(entry.expectedNote),
+			`expected exact note ${JSON.stringify(entry.expectedNote)} in ${JSON.stringify(captureResult.assumptions)}`
+		);
+	}
 });
 
 test('capture aligns draft schemas for slow-cooker times, empty or long text, 1100-char steps, and coerced zero quantities', async () => {
