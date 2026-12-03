@@ -1718,7 +1718,9 @@ test('local fallback decryption and unreadable personal envelopes report disconn
 	const { defaultPreferences } = await import('../src/lib/data.ts');
 	const user = await createLocalUser('oauth-unreadable-personal@example.com');
 
-	const emptyKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-key-'));
+	const emptyKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-empty-'));
+	const staleKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-stale-'));
+	const badLenKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-badlen-'));
 	const previousDbPath = process.env.FLAVORITHM_DB_PATH;
 	process.env.FLAVORITHM_DB_PATH = join(emptyKeyDir, 'test.sqlite');
 	try {
@@ -1748,18 +1750,21 @@ test('local fallback decryption and unreadable personal envelopes report disconn
 		});
 		await assert.rejects(stat(join(emptyKeyDir, 'oauth.key')), { code: 'ENOENT' });
 
-		await writeFile(join(emptyKeyDir, 'oauth.key'), randomBytes(32), { mode: 0o600 });
+		process.env.FLAVORITHM_DB_PATH = join(staleKeyDir, 'test.sqlite');
+		await writeFile(join(staleKeyDir, 'oauth.key'), randomBytes(32), { mode: 0o644 });
 		assert.equal(
 			storage.canDecryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted),
 			true
 		);
+		assert.equal(((await stat(join(staleKeyDir, 'oauth.key'))).mode & 0o777) === 0o600, true);
 		assert.equal(
 			storage.decryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted)
 				.accessToken,
 			'env-local-access'
 		);
 
-		await writeFile(join(emptyKeyDir, 'oauth.key'), Buffer.from('bad-len'), { mode: 0o600 });
+		process.env.FLAVORITHM_DB_PATH = join(badLenKeyDir, 'oauth.key-db.sqlite');
+		await writeFile(join(badLenKeyDir, 'oauth.key'), Buffer.from('bad-len'), { mode: 0o600 });
 		assert.equal(
 			storage.canDecryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted),
 			true
@@ -1774,6 +1779,8 @@ test('local fallback decryption and unreadable personal envelopes report disconn
 		if (previousDbPath === undefined) delete process.env.FLAVORITHM_DB_PATH;
 		else process.env.FLAVORITHM_DB_PATH = previousDbPath;
 		await rm(emptyKeyDir, { recursive: true, force: true });
+		await rm(staleKeyDir, { recursive: true, force: true });
+		await rm(badLenKeyDir, { recursive: true, force: true });
 	}
 
 	const saved = storage.saveChatGPTAccount({
