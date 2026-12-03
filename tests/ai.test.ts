@@ -4,14 +4,19 @@ import { beforeEach, test } from 'node:test';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
+	AIRequestSchema,
+	aiValidation,
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
+	parseAIRequest,
+	parseDataImage,
 	parseModelJson,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
+	validateAIRequest,
 	validateCaptureRecipeUrl
 } from '../src/lib/server/ai.ts';
 
@@ -1592,6 +1597,245 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 		),
 		(error: unknown) => error instanceof AIRequestError && error.status === 502
 	);
+});
+
+test('parseDataImage, validateAIRequest, and runAIRequest enforce base64 remainders/trailing bits, 5 MB boundaries, AbortSignal 499, and onValidated order in a single pass', async (t) => {
+	assert.throws(
+		() => parseDataImage(undefined),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'An image is required for ingredient recognition.'
+	);
+	assert.throws(
+		() => parseDataImage(`data:image/png;base64,${'A'.repeat(7_000_000)}`),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image is too large.'
+	);
+
+	for (const badFormat of [
+		'data:image/svg+xml;base64,aGVsbG8=',
+		'data:image/png,aGVsbG8=',
+		'data:image/png;base64,',
+		'data:image/png;base64,=',
+		'data:image/png;base64,==',
+		'data:image/png;base64,a===',
+		'data:image/png;base64,aG=sbG8=',
+		'data:image/png;base64,ab-_',
+		'data:image/png;base64,aGVs bG8='
+	]) {
+		assert.throws(
+			() => parseDataImage(badFormat),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.',
+			`expected format error for ${badFormat}`
+		);
+	}
+
+	for (const badBase64 of [
+		'data:image/png;base64,A',
+		'data:image/png;base64,AAAAA',
+		'data:image/png;base64,A=',
+		'data:image/png;base64,A==',
+		'data:image/png;base64,AQ=',
+		'data:image/png;base64,AAE==',
+		'data:image/png;base64,AAAA=',
+		'data:image/png;base64,AAAA==',
+		'data:image/png;base64,AB',
+		'data:image/png;base64,AB==',
+		'data:image/png;base64,AAB',
+		'data:image/png;base64,AAB='
+	]) {
+		assert.throws(
+			() => parseDataImage(badBase64),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image data is not valid base64.',
+			`expected invalid base64 error for ${badBase64}`
+		);
+	}
+
+	assert.deepEqual(parseDataImage('DATA:IMAGE/JPG;BASE64,AQ=='), {
+		mediaType: 'image/jpeg',
+		base64: 'AQ==',
+		dataUrl: 'DATA:IMAGE/JPG;BASE64,AQ==',
+		byteLength: 1
+	});
+	assert.deepEqual(parseDataImage('data:image/webp;base64,AAE='), {
+		mediaType: 'image/webp',
+		base64: 'AAE=',
+		dataUrl: 'data:image/webp;base64,AAE=',
+		byteLength: 2
+	});
+	assert.deepEqual(parseDataImage('data:image/gif;base64,aGVsbG8'), {
+		mediaType: 'image/gif',
+		base64: 'aGVsbG8',
+		dataUrl: 'data:image/gif;base64,aGVsbG8',
+		byteLength: 5
+	});
+
+	// Exact 5 MB decoded boundary (and 5 MB base64 boundary for Anthropic) passes, +1 byte returns 413 without calling onValidated.
+	const exactFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024).toString('base64')}`;
+	const overFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024 + 1).toString('base64')}`;
+	const exactAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_160).toString('base64')}`;
+	const overAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_161).toString('base64')}`;
+
+	assert.ok(
+		validateAIRequest({
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: exactFiveMbImage
+		})
+	);
+	assert.ok(
+		validateAIRequest({
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: exactAnthropicImage
+		})
+	);
+
+	let invalidValidatedCalls = 0;
+	for (const invalidPayload of [
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: 'data:image/png;base64,AB=='
+		},
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: overFiveMbImage
+		},
+		{
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: overAnthropicImage
+		}
+	]) {
+		await assert.rejects(
+			runAIRequest(
+				invalidPayload,
+				async () => {
+					throw new Error('provider must not run');
+				},
+				undefined,
+				undefined,
+				undefined,
+				() => {
+					invalidValidatedCalls += 1;
+				}
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError && (error.status === 400 || error.status === 413)
+		);
+	}
+	assert.equal(invalidValidatedCalls, 0);
+
+	// Single-pass reuse across parseAIRequest -> validateAIRequest -> runAIRequest preserves onValidated order and never mutates request.reasoning.
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+	const events: string[] = [];
+	const parsedCapture = parseAIRequest({
+		action: 'capture',
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'anthropic-key',
+		reasoning: { enabled: true },
+		image: 'data:image/png;base64,aGVsbG8='
+	});
+	const validatedCapture = validateAIRequest(parsedCapture, { requireRouteConnectionId: true });
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	let observedAnthropicThinking: unknown;
+	await runAIRequest(
+		validatedCapture,
+		async (input, init) => {
+			const url = String(input);
+			if (url === 'https://models.dev/api.json') {
+				events.push('catalog');
+				return jsonResponse({
+					anthropic: {
+						name: 'Anthropic',
+						models: {
+							'claude-sonnet-4-6': {
+								name: 'Claude Sonnet 4.6',
+								reasoning: true,
+								reasoning_options: [
+									{ type: 'toggle' },
+									{ type: 'budget_tokens', min: 1024, max: 16384 }
+								],
+								modalities: { input: ['text', 'image'], output: ['text'] }
+							}
+						}
+					}
+				});
+			}
+			events.push('provider');
+			const body = JSON.parse(String(init?.body));
+			observedAnthropicThinking = body.thinking;
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(capturedRecipe) }]
+			});
+		},
+		undefined,
+		undefined,
+		undefined,
+		() => {
+			events.push('onValidated');
+		}
+	);
+
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+	assert.deepEqual(events, ['onValidated', 'catalog', 'provider']);
+	assert.deepEqual(observedAnthropicThinking, { type: 'enabled', budget_tokens: 2048 });
+	assert.deepEqual(
+		validatedCapture.reasoning,
+		{ enabled: true },
+		'runAIRequest must not mutate validated request.reasoning'
+	);
+
+	// Pre-aborted signal on runAIRequest entry with a pre-validated request rejects with 499 before onValidated or fetcher.
+	const abortedController = new AbortController();
+	abortedController.abort();
+	let abortedValidatedCalls = 0;
+	await assert.rejects(
+		runAIRequest(
+			validatedCapture,
+			async () => {
+				throw new Error('fetcher must not run when signal is already aborted');
+			},
+			undefined,
+			undefined,
+			abortedController.signal,
+			() => {
+				abortedValidatedCalls += 1;
+			}
+		),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(abortedValidatedCalls, 0);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
 });
 
 test('search fails with a clear configuration error when Brave is not configured', async () => {

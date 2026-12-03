@@ -43,8 +43,7 @@ export const POST: RequestHandler = async (event) => {
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
 
-		let parsed = parseAIRequest(body, event.request.signal);
-		const record = body as Record<string, unknown>;
+		const parsed = parseAIRequest(body, event.request.signal);
 		const isSearch = parsed.action === 'search';
 		const host = isSearch ? null : getHostAIFor(currentUser.id);
 
@@ -66,19 +65,21 @@ export const POST: RequestHandler = async (event) => {
 				explicitPersonal || (!explicitHost && (hasPersonalApiKey || hasPersonalChatGPT));
 
 			if (host && !usePersonal) {
-				const {
-					reasoning: _reasoning,
-					apiKey: _apiKey,
-					usePersonalAI: _usePersonalAI,
-					...rest
-				} = record;
-				body = {
-					...rest,
-					provider: 'chatgpt',
-					model: host.model,
-					connectionId: host.accountId
-				};
-				parsed = parseAIRequest(body, event.request.signal);
+				const hostModel = host.model.trim();
+				if (hostModel.length > 200 || host.accountId.length > 100) {
+					throw new AIRequestError('Invalid AI request.');
+				}
+				if (event.request.signal.aborted) {
+					throw new AIRequestError('The AI request was cancelled.', 499, {
+						code: 'request_cancelled'
+					});
+				}
+				delete parsed.reasoning;
+				delete parsed.apiKey;
+				delete parsed.usePersonalAI;
+				parsed.provider = 'chatgpt';
+				parsed.model = hostModel;
+				parsed.connectionId = host.accountId;
 				usingHostAI = true;
 				hostTarget = { userId: host.userId, accountId: host.accountId };
 			} else if (!host && explicitHost) {
@@ -116,7 +117,7 @@ export const POST: RequestHandler = async (event) => {
 					'chatgpt_account_not_found'
 				);
 			}
-			validateAIRequest(body, {
+			const validatedRequest = validateAIRequest(parsed, {
 				signal: event.request.signal,
 				requireRouteConnectionId: true
 			});
@@ -127,7 +128,7 @@ export const POST: RequestHandler = async (event) => {
 				event.fetch,
 				(resolved) =>
 					runAIRequest(
-						body,
+						validatedRequest,
 						resolved.fetcher,
 						undefined,
 						{
@@ -145,13 +146,13 @@ export const POST: RequestHandler = async (event) => {
 			});
 		}
 
-		validateAIRequest(body, {
+		const validatedRequest = validateAIRequest(parsed, {
 			signal: event.request.signal,
 			requireRouteConnectionId: true
 		});
 		return Response.json(
 			await runAIRequest(
-				body,
+				validatedRequest,
 				event.fetch,
 				undefined,
 				undefined,
