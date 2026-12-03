@@ -924,3 +924,115 @@ test('unauthenticated password reset request and completion routes enforce per-I
 		else process.env.ORIGIN = previousOrigin;
 	}
 });
+
+test('consumeRateLimit caps buckets at 10,000, retains active keys, throttles sweeps, and survives backward clock shifts', () => {
+	const originalDateNow = Date.now;
+	let mockNow = originalDateNow() + 10_000_000;
+	Date.now = () => mockNow;
+	try {
+		// Seed keys that will be refreshed via increment, window reset, and 429 rejection,
+		// followed by cold keys that must be evicted ahead of the refreshed active keys.
+		backend.consumeRateLimit('rate-cap:incremented', 2, 300_000);
+		backend.consumeRateLimit('rate-cap:window-reset', 1, 1_000);
+		backend.consumeRateLimit('ai-user:probed-target', 1, 300_000);
+		backend.consumeRateLimit('rate-cap:cold-evict-1', 1, 300_000);
+		backend.consumeRateLimit('rate-cap:cold-evict-2', 1, 300_000);
+		backend.consumeRateLimit('rate-cap:cold-evict-3', 1, 300_000);
+
+		mockNow += 2_000;
+		// Refresh via increment (count -> 2).
+		backend.consumeRateLimit('rate-cap:incremented', 2, 300_000);
+		// Refresh via expired-window reset (count -> 1, new 300s window).
+		backend.consumeRateLimit('rate-cap:window-reset', 1, 300_000);
+		// Refresh via 429 hit and verify message + retryAfter stay intact.
+		assert.throws(() => backend.consumeRateLimit('ai-user:probed-target', 1, 300_000), {
+			name: 'ApiError',
+			status: 429,
+			retryAfter: 298,
+			message: 'Hourly AI limit reached (1 requests per hour). Try again in 5 minutes.'
+		});
+
+		// Fill remaining 9,997 slots (3 active + 9,997 filler = 10,000 total buckets).
+		for (let index = 0; index < 9_997; index++) {
+			backend.consumeRateLimit(`rate-cap:filler-${index}`, 1, 300_000);
+		}
+
+		// Cold keys inserted before the active-key refreshes were evicted at the 10,000 cap.
+		// Checking the 3 cold keys re-inserts them at the newest end and evicts filler-0..2,
+		// so inspect the 3 refreshed active keys first while they sit at positions 0..2.
+		assert.throws(() => backend.consumeRateLimit('rate-cap:incremented', 2, 300_000), {
+			status: 429,
+			retryAfter: 298,
+			message: 'Too many attempts. Try again in 5 minutes.'
+		});
+		assert.throws(() => backend.consumeRateLimit('rate-cap:window-reset', 1, 300_000), {
+			status: 429,
+			retryAfter: 300
+		});
+		assert.throws(() => backend.consumeRateLimit('ai-user:probed-target', 1, 300_000), {
+			status: 429,
+			retryAfter: 298
+		});
+		// Cold keys were evicted when capacity reached 10,000, so they accept a fresh attempt.
+		backend.consumeRateLimit('rate-cap:cold-evict-1', 1, 300_000);
+		backend.consumeRateLimit('rate-cap:cold-evict-2', 1, 300_000);
+		backend.consumeRateLimit('rate-cap:cold-evict-3', 1, 300_000);
+		// And the oldest surviving filler keys (filler-0..2) were just evicted by those 3 insertions,
+		// whereas filler-3 (the 10,000th newest entry before this check) is still retained.
+		assert.throws(() => backend.consumeRateLimit('rate-cap:filler-3', 1, 300_000), { status: 429 });
+		backend.consumeRateLimit('rate-cap:filler-0', 1, 300_000);
+
+		// Advance past all 300s windows + 60s cleanup interval so a sweep clears prior buckets
+		// and records lastRateLimitCleanupAt = sweepStart.
+		mockNow += 400_000;
+		const sweepStart = mockNow;
+		backend.consumeRateLimit('rate-sweep:live-oldest', 1, 300_000);
+		for (let index = 0; index < 5_000; index++) {
+			backend.consumeRateLimit(`rate-sweep:short-${index}`, 1, 5_000);
+		}
+		for (let index = 0; index < 4_999; index++) {
+			backend.consumeRateLimit(`rate-sweep:live-fill-${index}`, 1, 300_000);
+		}
+
+		// After 10s (< 60s cleanup interval), the 5,000 short buckets are expired,
+		// but sweeps are throttled: inserting one new key hits the 10,000 cap and evicts live-oldest.
+		mockNow = sweepStart + 10_000;
+		backend.consumeRateLimit('rate-sweep:within-cooldown', 1, 300_000);
+		backend.consumeRateLimit('rate-sweep:live-oldest', 1, 300_000);
+
+		// Once 60s elapses from sweepStart, the next call sweeps all remaining expired short buckets,
+		// freeing ~5,000 slots so 4,000 new insertions do not evict live-fill-0.
+		mockNow = sweepStart + 60_000;
+		for (let index = 0; index < 4_000; index++) {
+			backend.consumeRateLimit(`rate-sweep:after-cooldown-${index}`, 1, 300_000);
+		}
+		assert.throws(() => backend.consumeRateLimit('rate-sweep:live-fill-0', 1, 300_000), {
+			status: 429
+		});
+
+		// Step Date.now backward (simulating mock clock reset after a future sweep timestamp)
+		// and verify sweeps still resume after 60s at the earlier timeline.
+		mockNow = originalDateNow() + 1_000_000;
+		const resetBaseline = mockNow;
+		backend.consumeRateLimit('rate-clock:live-sentinel', 1, 300_000);
+		for (let index = 0; index < 5_000; index++) {
+			backend.consumeRateLimit(`rate-clock:short-${index}`, 1, 5_000);
+		}
+		for (let index = 0; index < 4_999; index++) {
+			backend.consumeRateLimit(`rate-clock:live-fill-${index}`, 1, 300_000);
+		}
+		mockNow = resetBaseline + 60_000;
+		for (let index = 0; index < 4_000; index++) {
+			backend.consumeRateLimit(`rate-clock:after-reset-${index}`, 1, 300_000);
+		}
+		assert.throws(() => backend.consumeRateLimit('rate-clock:live-sentinel', 1, 300_000), {
+			status: 429
+		});
+
+		// Expire synthetic test buckets before restoring Date.now.
+		mockNow += 400_000;
+		backend.consumeRateLimit('rate-clock:cleanup', 1, 1);
+	} finally {
+		Date.now = originalDateNow;
+	}
+});

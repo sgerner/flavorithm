@@ -1203,20 +1203,49 @@ export function sendEmailVerificationEmail(
 	);
 }
 
+const RATE_LIMIT_SWEEP_THRESHOLD = 2_000;
+const RATE_LIMIT_CLEANUP_INTERVAL_MS = 60_000;
+const RATE_LIMIT_MAX_BUCKETS = 10_000;
 type RateBucket = { count: number; resetAt: number };
 const rateBuckets = new Map<string, RateBucket>();
+let lastRateLimitCleanupAt: number | null = null;
+
+function setBoundedRateBucket(key: string, bucket: RateBucket, exists: boolean): void {
+	if (exists) {
+		rateBuckets.delete(key);
+		rateBuckets.set(key, bucket);
+		return;
+	}
+	while (rateBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+		const oldest = rateBuckets.keys().next().value;
+		if (oldest === undefined) break;
+		rateBuckets.delete(oldest);
+	}
+	rateBuckets.set(key, bucket);
+}
+
 export function consumeRateLimit(key: string, limit: number, windowMs: number): void {
 	const now = Date.now();
-	if (rateBuckets.size > 2_000) {
-		for (const [bucketKey, bucket] of rateBuckets)
+	if (lastRateLimitCleanupAt !== null && now < lastRateLimitCleanupAt) {
+		lastRateLimitCleanupAt = null;
+	}
+	if (
+		rateBuckets.size > RATE_LIMIT_SWEEP_THRESHOLD &&
+		(lastRateLimitCleanupAt === null ||
+			now - lastRateLimitCleanupAt >= RATE_LIMIT_CLEANUP_INTERVAL_MS)
+	) {
+		for (const [bucketKey, bucket] of rateBuckets) {
 			if (bucket.resetAt <= now) rateBuckets.delete(bucketKey);
+		}
+		lastRateLimitCleanupAt = now;
 	}
 	const current = rateBuckets.get(key);
 	if (!current || current.resetAt <= now) {
-		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+		setBoundedRateBucket(key, { count: 1, resetAt: now + windowMs }, current !== undefined);
 		return;
 	}
 	if (current.count >= limit) {
+		setBoundedRateBucket(key, current, true);
 		const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
 		const wait = formatRetryWait(retryAfter);
 		const message = key.startsWith('ai-user:')
@@ -1225,6 +1254,7 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 		throw new ApiError(429, message, retryAfter);
 	}
 	current.count += 1;
+	setBoundedRateBucket(key, current, true);
 }
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
