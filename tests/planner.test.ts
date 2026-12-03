@@ -374,7 +374,11 @@ function createModuleMap() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
@@ -1956,16 +1960,68 @@ test('markMealCooked sets cooked servings and focusRating, restores snapshots af
 					unit: 'clove',
 					checked: true,
 					sourceKey: 'week:2026-11-23'
+				},
+				{
+					id: 'needed-garlic',
+					name: 'garlic',
+					quantity: 4,
+					unit: 'clove',
+					checked: false,
+					sourceKey: 'week:2026-11-23'
 				}
 			]
 		};
 
+		// 1. Default opt-in contract (#85/#97): openCookDialog defaults deductPantry=false; completing without deduction
+		// preserves pantry stock and checked weekly rows while refreshing unchecked weekly shopping demand, and Undo restores all three.
+		api.openCookDialog(meal);
+		assert.equal(api.deductPantry, false);
+		api.leftoverServings = 1;
+		await api.markMealCooked();
+
+		assert.equal(api.selected?.id, recipe.id);
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedFocusRating, true);
+		assert.equal(api.kitchen.pantry[0].quantity, 5);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 6);
+		// With meal (6 servings = 6 cloves) completed and secondMeal (4 servings = 4 cloves) covered by checked-garlic (6 cloves),
+		// #97's weekly refresh removes the unchecked garlic deficit.
+		assert.equal(
+			api.kitchen.shopping.some((item) => !item.checked && item.name === 'garlic'),
+			false
+		);
+
+		api.toastUndo!();
+		assert.equal(api.kitchen.meals.find((entry) => entry.id === meal.id)?.completedAt, undefined);
+		assert.equal(api.kitchen.pantry[0].quantity, 5);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'checked-garlic')?.quantity, 6);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'needed-garlic')?.quantity, 4);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedFocusRating, false);
+
+		// 2. Stale remote completion while cookMeal is open dismisses cleanly without mutating pantry/shopping or attaching Undo.
+		api.openCookDialog(meal);
+		api.deductPantry = true;
+		api.kitchen.meals = api.kitchen.meals.map((entry) =>
+			entry.id === meal.id ? { ...entry, completedAt: '2026-11-23T18:00:00.000Z' } : entry
+		);
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.pantry[0].quantity, 5);
+		assert.equal(api.toastUndo, null);
+		api.kitchen.meals = api.kitchen.meals.map((entry) => {
+			if (entry.id !== meal.id) return entry;
+			const { completedAt: _completedAt, ...rest } = entry;
+			return rest;
+		});
+
+		// 3. Explicit opt-in deductPantry=true deducts pantry stock and retires uncovered checked weekly rows.
 		api.openCookDialog(meal);
 		api.deductPantry = true;
 		api.leftoverServings = 2;
 		await api.markMealCooked();
 
-		assert.equal(api.selected?.id, recipe.id);
+		assert.equal((api.selected as Recipe | null)?.id, recipe.id);
 		assert.equal(api.selectedMealServings, 6);
 		assert.equal(api.selectedFocusRating, true);
 		assert.match(api.toast, /Marked cooked\. How did you like Sheet-Pan Harissa Salmon\?/);
