@@ -1555,7 +1555,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		const meal = api.kitchen.meals[0];
 		api.editingMealId = meal.id;
 		api.modal = 'editMeal';
-		api.mealDate = '2026-11-30';
+		api.mealDate = meal.date;
 		api.mealSlot = 'Breakfast';
 		api.plannedServings = 0;
 		api.formSubmitted = true;
