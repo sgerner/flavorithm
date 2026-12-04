@@ -7,6 +7,7 @@ import {
 	normalizeName,
 	promoteSampleIngredient
 } from './kitchen-workflows.ts';
+import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
 import type { AppState, Ingredient } from './types.ts';
 
 export type ButlerAction = {
@@ -60,6 +61,8 @@ export function buildButlerActions(
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
 				break;
 			case 'recipe.open':
+			case 'recipe.duplicate':
+			case 'recipe.share':
 				share(index, `recipe:${command.id}`);
 				break;
 			case 'recipe.complete':
@@ -182,7 +185,9 @@ export function buildButlerActions(
 }
 
 function isKitchenMutation(command: ButlerCommand): boolean {
-	return !['navigate', 'recipe.open', 'ui'].includes(command.type);
+	return !['navigate', 'recipe.open', 'recipe.duplicate', 'recipe.share', 'ui'].includes(
+		command.type
+	);
 }
 
 function isCompletionCommand(
@@ -624,6 +629,48 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'recipe.duplicate') {
+		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
+		const recipe = findRecipe(recipeId, kitchen, batch);
+		const title = recipe?.title ?? 'Recipe';
+		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		const scalingWarning = recipe ? validateDuplicateRecipeScaling(recipe, servings) : '';
+		return [
+			title,
+			'Action: Open a copy in the recipe editor',
+			servings !== undefined ? `Servings: ${servings}` : '',
+			scalingWarning ? `Note: ${scalingWarning}` : ''
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
+	if (type === 'recipe.share') {
+		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
+		const recipe = findRecipe(recipeId, kitchen, batch);
+		const title = recipe?.title ?? 'Recipe';
+		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		return [
+			title,
+			'Action: Share plain-text recipe',
+			servings !== undefined ? `Servings: ${servings}` : ''
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
+	if (type === 'shopping.generate') {
+		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
+		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
+		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
+		const rangeDetail =
+			startDate && endDate
+				? startDate === endDate
+					? `Dates: ${startDate}`
+					: `Dates: ${startDate} to ${endDate}`
+				: weekStart
+					? `Week of: ${weekStart}`
+					: 'Refresh from your meal plan and pantry';
+		return ['Shopping list', rangeDetail].join('\n');
+	}
 
 	const target = typeof record?.id === 'string' ? record.id : undefined;
 	const mealTarget = findMeal(target, kitchen, batch);
@@ -735,9 +782,14 @@ function describe(
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
-				summary: command.weekStart
-					? `Week of ${command.weekStart}`
-					: 'Refresh from your meal plan and pantry.'
+				summary:
+					command.startDate && command.endDate
+						? command.startDate === command.endDate
+							? `Meals on ${command.startDate}`
+							: `${command.startDate} to ${command.endDate}`
+						: command.weekStart
+							? `Week of ${command.weekStart}`
+							: 'Refresh from your meal plan and pantry.'
 			};
 		case 'preferences.update':
 			return {
@@ -746,7 +798,7 @@ function describe(
 				summary: `${Object.keys(command.preferences).length} preference${Object.keys(command.preferences).length === 1 ? '' : 's'} changed`
 			};
 		case 'recipe.open': {
-			const title = kitchen.recipes.find((item) => item.id === command.id)?.title ?? 'Recipe';
+			const title = findRecipe(command.id, kitchen, batch)?.title ?? 'Recipe';
 			if (command.mode === 'cook') {
 				const meal = kitchen.meals.find(
 					(item) => item.recipeId === command.id && !item.completedAt
@@ -763,6 +815,30 @@ function describe(
 				label: 'Open recipe',
 				title,
 				summary: `${command.mode ?? 'detail'} view`
+			};
+		}
+		case 'recipe.duplicate': {
+			const recipe = findRecipe(command.id, kitchen, batch);
+			const servings = command.servings ?? recipe?.servings;
+			return {
+				label: 'Duplicate recipe',
+				title: recipe?.title ?? 'Recipe',
+				summary:
+					servings !== undefined
+						? `Open a copy in the editor · ${servings} ${servings === 1 ? 'serving' : 'servings'}`
+						: 'Open a copy in the recipe editor.'
+			};
+		}
+		case 'recipe.share': {
+			const recipe = findRecipe(command.id, kitchen, batch);
+			const servings = command.servings ?? recipe?.servings;
+			return {
+				label: 'Share recipe',
+				title: recipe?.title ?? 'Recipe',
+				summary:
+					servings !== undefined
+						? `Plain-text recipe · ${servings} ${servings === 1 ? 'serving' : 'servings'}`
+						: 'Share, copy, or download plain text.'
 			};
 		}
 		case 'navigate': {

@@ -72,7 +72,26 @@
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
 	let pasteIngredientsError = $state('');
-	let submitted = $state(false);
+	const isBlankNewDraft = untrack(
+		() =>
+			mode === 'create' &&
+			!initialDraft.title.trim() &&
+			initialDraft.ingredients.length === 1 &&
+			!initialDraft.ingredients[0].name.trim() &&
+			initialDraft.steps.length === 1 &&
+			!initialDraft.steps[0].trim()
+	);
+	let submitted = $state(
+		untrack(
+			() =>
+				!isBlankNewDraft &&
+				validateRecipeDraftFields(initialDraft, {
+					tagsText: initialTagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				}).hasErrors
+		)
+	);
 	let uploadError = $state('');
 	let uploading = $state(false);
 	let confirmingDiscard = $state(false);
@@ -256,7 +275,11 @@
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
 	}
-	export function handleEscape(event?: KeyboardEvent) {
+	export function handleEscape(event?: {
+		defaultPrevented?: boolean;
+		repeat?: boolean;
+		preventDefault?: () => void;
+	}) {
 		if (event?.defaultPrevented) return;
 		event?.preventDefault?.();
 		if (event?.repeat) return;

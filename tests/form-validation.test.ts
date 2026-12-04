@@ -48,6 +48,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -58,6 +59,7 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	proxy: <T extends object>(value: T) => T;
 	user_effect: (fn: () => void | (() => void)) => void;
 	tick: () => Promise<void>;
 	untrack: <T>(fn: () => T) => T;
@@ -183,10 +185,15 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('1,000 ml milk'), '');
+	assert.equal(validatePantryInput('1,500 g flour, sifted [Baking]'), '');
 	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
 	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('0,000 ml milk'), /quantity above zero/);
+	assert.match(validatePantryInput('0-2 eggs'), /quantity above zero/);
+	assert.match(validatePantryInput('0 g flour, finely chopped'), /quantity above zero/);
 	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
 	assert.match(validatePantryInput('[,]'), /quantity above zero/);
 
@@ -348,6 +355,7 @@ function compileServerModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -371,6 +379,7 @@ function compileServerModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
@@ -959,11 +968,29 @@ test('rendered components resolve every aria-describedby and label[for] without 
 			capture: async () => null,
 			save: () => {},
 			dictate: () => {},
-			openSettings: () => {}
+			openSettings: () => {},
+			onbacktosearch: () => {}
 		}
 	}).body;
 	assertValidRenderedAccessibility(missingAiHtml, 'RecipeImport HTTP 422 missing AI recovery');
 	assert.match(missingAiHtml, /class="secondary full"[^>]*>[\s\S]*Open Settings/);
+	assert.match(missingAiHtml, /Back to search results/);
+
+	importCompiled.sandbox.__onImportInit = undefined;
+	const importFromSearchHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://recipes.example/laksa'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			onbacktosearch: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(importFromSearchHtml, 'RecipeImport back to search results');
+	assert.match(importFromSearchHtml, /Back to search results/);
 
 	importCompiled.sandbox.__onImportInit = undefined;
 	const visionDisabledHtml = render(importCompiled.exports.default, {
@@ -1500,6 +1527,8 @@ const pageHookCode = `
 		set kitchen(value: AppState) { kitchen = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get query() { return query; },
+		set query(value: string) { query = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
 		get authMode() { return authMode; },
@@ -1558,6 +1587,21 @@ const pageHookCode = `
 		set dialogFormEl(value: HTMLFormElement) { dialogFormEl = value; },
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get filter() { return filter; },
+		set filter(value: string) { filter = value; },
+		get hideConflictingRecipes() { return hideConflictingRecipes; },
+		set hideConflictingRecipes(value: boolean) { hideConflictingRecipes = value; },
+		get recipes() { return recipes; },
+		get rankedPickerRecipes() { return rankedPickerRecipes; },
+		get quizDietaryOpen() { return quizDietaryOpen; },
+		get quizDiet() { return quizDiet; },
+		get kitchenLoaded() { return kitchenLoaded; },
+		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		get syncing() { return syncing; },
+		set syncing(value: boolean) { syncing = value; },
+		get showPreferenceSetupPrompt() { return showPreferenceSetupPrompt; },
 		get pantryFieldError() { return pantryFieldError; },
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		addIngredients,
@@ -1581,6 +1625,9 @@ const pageHookCode = `
 		openOnboarding,
 		openGenerate,
 		finishOnboarding,
+		dismissPreferencePrompt,
+		resetRecipeFilters,
+		openRecipePicker,
 		openRecipeCookDialog,
 		get generateMaxTime() { return generateMaxTime; },
 		set generateMaxTime(value: number) { generateMaxTime = value as any; },
@@ -1591,6 +1638,11 @@ const pageHookCode = `
 	});
 `;
 
+const syncStatusSsrMod = compileServerModule(
+	'src/lib/components/SyncStatus.svelte',
+	readFileSync('src/lib/components/SyncStatus.svelte', 'utf8')
+).exports;
+
 const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	...dialogPrimitivesMap,
@@ -1598,12 +1650,14 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
 	'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/SearchPicker.svelte': searchPickerSsrMod,
 	'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-	'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/SyncStatus.svelte': syncStatusSsrMod,
 	'#lib/components/AIConnection.svelte': aiConnectionSsrMod,
 	'#lib/components/VoiceSettings.svelte': voiceSettingsSsrMod,
 	'#lib/components/RecipeImport.svelte': {
+		__esModule: true,
 		default: noopComponent,
 		emptyImportSession: importSessionMod.emptyImportSession
 	}
@@ -1612,6 +1666,7 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 type PageFormApi = {
 	kitchen: AppState;
 	user: User | null;
+	query: string;
 	modal: string;
 	authMode: string;
 	name: string;
@@ -1646,6 +1701,16 @@ type PageFormApi = {
 	dialogFormEl: HTMLFormElement;
 	readonly authEmailError: string;
 	readonly authPasswordError: string;
+	page: string;
+	filter: string;
+	hideConflictingRecipes: boolean;
+	readonly recipes: AppState['recipes'];
+	readonly rankedPickerRecipes: AppState['recipes'];
+	readonly quizDietaryOpen: boolean;
+	readonly quizDiet: string;
+	kitchenLoaded: boolean;
+	syncing: boolean;
+	readonly showPreferenceSetupPrompt: boolean;
 	readonly pantryFieldError: string;
 	readonly toast: string;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
@@ -1667,6 +1732,9 @@ type PageFormApi = {
 	openOnboarding: () => void;
 	openGenerate: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
+	dismissPreferencePrompt: () => void;
+	resetRecipeFilters: () => void;
+	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
 	generateMaxTime: number;
 	generateDiet: string;
@@ -1918,6 +1986,46 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'search-query-help search-unavailable-help search-form-error'
 	);
 
+	const guestEnabledSearchHtml = renderPageModal((api) => {
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+		api.user = null;
+		api.modal = 'search';
+	});
+	const guestEnabledSearchTags = assertValidRenderedAccessibility(
+		guestEnabledSearchHtml,
+		'+page guest search enabled'
+	);
+	assert.equal(
+		getTagById(guestEnabledSearchTags, 'search-query')?.attrs['aria-describedby'],
+		'search-query-help search-guest-help'
+	);
+	assert.doesNotMatch(guestEnabledSearchHtml, /BRAVE_SEARCH_API_KEY/);
+	assert.match(
+		findElementTextById(guestEnabledSearchHtml, 'search-guest-help') ?? '',
+		/Sign in or create an account to search recipes online/
+	);
+
+	for (const targetPage of ['discover', 'saved'] as const) {
+		const filteredEmptyHtml = renderPageModal((api) => {
+			api.capabilities = { emailDelivery: false, recipeSearch: true };
+			api.page = targetPage;
+			if (targetPage === 'saved') {
+				api.kitchen.recipes[0].saved = true;
+			}
+			api.query = 'nonexistent-laksa-query';
+			api.modal = '';
+		});
+		assertValidRenderedAccessibility(filteredEmptyHtml, `+page ${targetPage} filtered empty`);
+		assert.match(
+			filteredEmptyHtml,
+			/<div class="recipe-actions">[\s\S]*?recipe-search-action[\s\S]*?Find recipes online/
+		);
+		assert.match(
+			filteredEmptyHtml,
+			/filtered-recipe-empty[\s\S]*?empty-state-actions[\s\S]*?Find recipes online[\s\S]*?Reset filters/
+		);
+	}
+
 	const cliRecoverHtml = renderPageModal((api) => {
 		api.capabilities = { emailDelivery: false, recipeSearch: false };
 		api.modal = 'recover';
@@ -1927,7 +2035,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	assert.equal(getTagById(cliRecoverTags, 'cli-recover-email')?.attrs['aria-invalid'], 'false');
 	assert.match(
 		cliRecoverHtml,
-		/npm run auth:reset-password -- --email cook@example\.com --password-stdin/
+		/npm run auth:reset-password -- --email 'cook@example\.com' --password-stdin/
 	);
 
 	const cliRecoverInvalidHtml = renderPageModal((api) => {
@@ -1949,7 +2057,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	);
 	assert.match(
 		cliRecoverInvalidHtml,
-		/npm run auth:reset-password -- --email you@example\.com --password-stdin/
+		/npm run auth:reset-password -- --email 'you@example\.com' --password-stdin/
 	);
 
 	const settingsInvalidHtml = renderPageModal((api) => {
@@ -2013,6 +2121,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2036,6 +2145,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -2049,11 +2159,13 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
@@ -2445,6 +2557,7 @@ function compileClientScriptModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2469,6 +2582,7 @@ function compileClientScriptModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -3070,6 +3184,828 @@ test('RecipeImport review parses multi-line pastes and fractions and saves tags,
 			disposePageUndo();
 			pageForImport.clearTimers();
 		}
+	} finally {
+		dispose();
+		importClientCompiled.clearTimers();
+	}
+});
+
+test('RecipeDetail SSR renders #96 conflict banner, uncertain-match handling, and ingredient annotations', () => {
+	const rawDetail = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+	const detailCompiled = compileServerModule(
+		'src/lib/components/RecipeDetail.svelte',
+		rawDetail,
+		dialogPrimitivesMap
+	);
+	const initial = createInitialState();
+	const tofuRecipe = initial.recipes.find((item) => item.id === 'maple-chili-tofu')!;
+	const dalRecipe = initial.recipes.find((item) => item.id === 'coconut-red-lentil-dal')!;
+	const baseCallbacks = {
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		busy: false
+	};
+
+	const conflictHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: tofuRecipe,
+			preferences: { diet: 'vegan', allergies: 'soy, sesame' }
+		}
+	}).body;
+	assertValidRenderedAccessibility(conflictHtml, 'RecipeDetail with conflict');
+	assert.match(conflictHtml, /class="[^"]*conflict-banner[^"]*"[^>]*role="region"/);
+	assert.match(conflictHtml, /Allergen alert/);
+	assert.match(conflictHtml, /Contains avoided soy, sesame/);
+	assert.match(
+		conflictHtml,
+		/always verify every ingredient, substitution, and package label before cooking\./
+	);
+	const highlightedRows =
+		conflictHtml.match(/<li[^>]*class="[^"]*conflict-ingredient[^"]*"/g) ?? [];
+	assert.equal(highlightedRows.length, 3);
+	assert.match(
+		conflictHtml,
+		/extra-firm tofu[\s\S]*?ingredient-conflict-tag[^>]*>avoided: soy<\/small>/
+	);
+	assert.match(
+		conflictHtml,
+		/low-sodium soy sauce[\s\S]*?ingredient-conflict-tag[^>]*>avoided: soy<\/small>/
+	);
+	assert.match(
+		conflictHtml,
+		/sesame oil[\s\S]*?ingredient-conflict-tag[^>]*>avoided: sesame<\/small>/
+	);
+
+	const compliantHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: dalRecipe,
+			preferences: { diet: 'vegan', allergies: 'soy, sesame' }
+		}
+	}).body;
+	assert.doesNotMatch(compliantHtml, /class="[^"]*conflict-banner/);
+	assert.doesNotMatch(compliantHtml, /conflict-ingredient/);
+
+	const caseinateRecipe = {
+		...dalRecipe,
+		id: 'caseinate-chai',
+		title: 'Cardamom creamer chai',
+		ingredients: [
+			{ name: 'black tea', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+		]
+	};
+	const caseinateDetailHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: caseinateRecipe,
+			preferences: { diet: 'none', allergies: 'milk' }
+		}
+	}).body;
+	assertValidRenderedAccessibility(
+		caseinateDetailHtml,
+		'RecipeDetail with caseinate milk advisory'
+	);
+	assert.match(caseinateDetailHtml, /Allergen alert/);
+	assert.match(caseinateDetailHtml, /Contains avoided dairy/);
+	assert.match(
+		caseinateDetailHtml,
+		/non-dairy creamer \(sodium caseinate\)[\s\S]*?ingredient-conflict-tag[^>]*>avoided: dairy<\/small>/
+	);
+
+	// Uncertain-match handling: unlabeled oats under gluten-free and unrecognized allergy text.
+	const oatsRecipe = {
+		...dalRecipe,
+		id: 'warm-oats',
+		title: 'Warm spiced oats',
+		tags: ['vegan'],
+		ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }]
+	};
+	const oatsDetailHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: oatsRecipe,
+			preferences: { diet: 'gluten-free', allergies: '' }
+		}
+	}).body;
+	assertValidRenderedAccessibility(oatsDetailHtml, 'RecipeDetail with gluten label-check guidance');
+	assert.match(oatsDetailHtml, /Check labels/);
+	assert.match(oatsDetailHtml, /Check label for gluten \(oats\)/);
+	assert.match(
+		oatsDetailHtml,
+		/rolled oats[\s\S]*?ingredient-conflict-tag[^>]*>check label: oats<\/small>/
+	);
+});
+
+test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onboarding dietary auto-expand, and cross-auth setup prompt stay consistent', async () => {
+	// 1. SSR checks: Settings, taste, pickRecipe, Discover cards, and quiz-dietary auto-expansion.
+	const collapsedOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = '';
+		api.openOnboarding();
+	});
+	assert.doesNotMatch(collapsedOnboardingHtml, /<details[^>]*class="quiz-dietary"[^>]*\bopen\b/);
+
+	const expandedOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Vegan';
+		api.kitchen.preferences.allergies = 'soy, sesame';
+		api.openOnboarding();
+	});
+	assert.match(expandedOnboardingHtml, /<details[^>]*class="quiz-dietary"[^>]*\bopen\b/);
+
+	const settingsHtml = renderPageModal((api) => {
+		api.kitchen.preferences.maxTime = 30;
+		api.kitchen.preferences.complexity = 'Adventurous';
+		api.kitchen.preferences.cuisines = ['Japanese', 'Italian'];
+		api.kitchen.preferences.diet = 'pescatarian';
+		api.kitchen.preferences.allergies = 'chicken';
+		api.modal = 'settings';
+	});
+	assert.match(
+		settingsHtml,
+		/30 minutes · Adventurous · Japanese, Italian · Pescatarian · Avoids: chicken/
+	);
+
+	const tasteHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'vegan';
+		api.kitchen.preferences.allergies = 'soy, sesame';
+		api.modal = 'taste';
+	});
+	assert.match(tasteHtml, /Vegan · Avoids: soy, sesame/);
+
+	const pickerHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'pescatarian';
+		api.kitchen.preferences.cuisines = ['Japanese', 'Italian'];
+		api.kitchen.preferences.allergies = 'chicken';
+		api.openRecipePicker({ date: '2026-11-24', slot: 'Dinner' });
+	});
+	const pickerDialogStart = pickerHtml.indexOf('aria-label="Choose a recipe"');
+	assert.ok(pickerDialogStart !== -1);
+	const pickerDialogHtml = pickerHtml.slice(pickerDialogStart);
+	assert.match(pickerDialogHtml, /class="[^"]*picker-conflict-warning[^"]*"/);
+	assert.match(pickerDialogHtml, /Diet &amp; allergen alert/);
+	assert.match(
+		pickerDialogHtml,
+		/Conflicts with Pescatarian \(poultry\) · Contains avoided chicken/
+	);
+	assert.doesNotMatch(pickerDialogHtml, /type="search"/);
+	const salmonPos = pickerDialogHtml.indexOf('Sesame salmon rice bowls');
+	const chickenPos = pickerDialogHtml.indexOf('Lemon-herb chicken');
+	assert.ok(salmonPos !== -1 && chickenPos > salmonPos);
+
+	// Unconfigured local, OIDC, and proxy users all render the same Discover setup prompt.
+	for (const mode of ['local', 'oidc', 'proxy'] as const) {
+		pageSsrCompiled.sandbox.__onPageFormInit = (api: PageFormApi) => {
+			api.user = {
+				id: `u-${mode}`,
+				name: 'Alex Chef',
+				email: 'alex@example.com',
+				householdId: 'hh-1',
+				emailVerified: true
+			};
+			api.kitchen = dataMod.createNewUserState();
+			api.kitchenLoaded = true;
+			api.syncing = false;
+			api.page = 'discover';
+		};
+		const discoverHtml = render(pageSsrCompiled.exports.default, {
+			props: { data: { authMode: mode, loginUrl: '/auth/login', logoutUrl: '/auth/logout' } }
+		}).body;
+		assert.match(discoverHtml, /class="[^"]*preference-setup-prompt[^"]*"[^>]*role="region"/);
+		assert.match(discoverHtml, /Set preferences/);
+		assert.match(discoverHtml, /Dismiss recipe preferences prompt/);
+	}
+
+	// 2. Reactive VM checks: all Discover filter tabs keep compliant recipes ahead of conflicts,
+	// session hide-conflicts toggle hides/resets cleanly, and local registration lands in kitchen.
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/status.ts': statusMod,
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+
+	const registeredState = dataMod.createNewUserState();
+	const exports: { default?: any } = {};
+	let api!: PageFormApi;
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: makeMemoryStorage(),
+		window: { location: { assign: () => {}, reload: () => {} } },
+		navigator: { onLine: true },
+		fetch: async (url: string, init?: RequestInit) => {
+			if (url === '/api/auth' && init?.method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						user: {
+							id: 'u-new-local',
+							name: 'Jamie Cook',
+							email: 'jamie@example.com',
+							householdId: 'hh-local',
+							emailVerified: false
+						}
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/state') {
+				return new Response(JSON.stringify({ state: registeredState }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json', etag: '"v1"' }
+				});
+			}
+			if (url === '/api/connections/chatgpt') {
+				return new Response(JSON.stringify({ host: null, accounts: [] }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({}), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPageFormInit = (captured: PageFormApi) => {
+		api = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox, { filename: 'page-dietary.cjs' });
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default({}, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		// Local registration lands directly in the kitchen (modal === '') with setup prompt visible.
+		api.modal = 'auth';
+		api.authMode = 'register';
+		api.name = 'Jamie Cook';
+		api.email = 'jamie@example.com';
+		api.password = 'correct horse battery';
+		await api.authenticate({ preventDefault() {} } as SubmitEvent);
+		assert.equal(api.modal, '');
+		assert.equal(api.showPreferenceSetupPrompt, true);
+
+		api.dismissPreferencePrompt();
+		assert.equal(api.kitchen.preferences.onboardingStatus, 'skipped');
+		assert.equal(api.showPreferenceSetupPrompt, false);
+
+		// Switching across all Discover tabs preserves compliant recipes above conflicting ones.
+		api.kitchen.preferences.diet = 'pescatarian';
+		api.kitchen.preferences.cuisines = ['Japanese', 'Italian'];
+		api.kitchen.preferences.allergies = 'chicken';
+		// Give conflicting chicken recipes 5-star ratings to verify conflict demotion still wins across tabs.
+		for (const item of api.kitchen.recipes) {
+			if (item.id === 'lemon-herb-chicken' || item.id === 'chicken-shawarma-wraps') {
+				item.rating = 5;
+			}
+		}
+
+		for (const tab of [
+			'For you',
+			'Quick & easy',
+			'Plant-powered',
+			'Comfort food',
+			'High protein'
+		]) {
+			api.filter = tab;
+			const list = api.recipes;
+			let seenConflict = false;
+			for (const entry of list) {
+				const isConflict = discoveryMod.evaluateRecipeConflicts(
+					entry,
+					api.kitchen.preferences
+				).hasConflict;
+				if (isConflict) seenConflict = true;
+				else
+					assert.equal(
+						seenConflict,
+						false,
+						`Tab "${tab}" ranked compliant ${entry.id} below a conflicting recipe`
+					);
+			}
+		}
+
+		// Session hideConflictingRecipes toggle removes chicken conflicts on Discover without mutating
+		// existing recipe records or removing saved bookmarks from Saved.
+		api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')!.saved = true;
+		const recipesBeforeFilter = JSON.stringify(api.kitchen.recipes);
+		api.filter = 'High protein';
+		assert.equal(
+			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
+			true
+		);
+		api.hideConflictingRecipes = true;
+		assert.equal(
+			api.recipes.some((r) => r.id === 'lemon-herb-chicken' || r.id === 'chicken-shawarma-wraps'),
+			false
+		);
+		assert.equal(
+			api.recipes.some((r) => r.id === 'sesame-salmon-bowls'),
+			true
+		);
+		api.page = 'saved';
+		assert.equal(
+			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
+			true
+		);
+		api.page = 'discover';
+		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
+
+		api.resetRecipeFilters();
+		assert.equal(api.filter, 'For you');
+		assert.equal(api.hideConflictingRecipes, false);
+
+		// Auto-expand dietary section on reopen with active diet/allergies.
+		api.openOnboarding();
+		assert.equal(api.quizDietaryOpen, true);
+		assert.equal(api.quizDiet, 'pescatarian');
+		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
+
+		// Milk allergy flags non-dairy creamer (sodium caseinate) across Discover cards, picker, and ranking.
+		const caseinateCardRecipe = {
+			...api.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!,
+			id: 'caseinate-creamer-bowl',
+			title: 'Velvet nondairy creamer coffee',
+			time: 20,
+			tags: ['quick', 'dairy-free'],
+			rating: 5,
+			saved: false,
+			ingredients: [
+				{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+				{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+			]
+		};
+		api.modal = '';
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.cuisines = [];
+		api.kitchen.preferences.allergies = 'milk';
+		api.kitchen.recipes = [caseinateCardRecipe, ...api.kitchen.recipes];
+
+		for (const tab of ['For you', 'Quick & easy'] as const) {
+			api.filter = tab;
+			const ids = api.recipes.map((r) => r.id);
+			const caseinateIdx = ids.indexOf('caseinate-creamer-bowl');
+			const compliantIdx = ids.indexOf('sesame-salmon-bowls');
+			assert.ok(
+				compliantIdx !== -1 && caseinateIdx > compliantIdx,
+				`Tab "${tab}" should rank compliant recipes ahead of non-dairy creamer (sodium caseinate)`
+			);
+		}
+
+		api.hideConflictingRecipes = true;
+		assert.equal(
+			api.recipes.some((r) => r.id === 'caseinate-creamer-bowl'),
+			false
+		);
+		api.hideConflictingRecipes = false;
+	} finally {
+		dispose();
+	}
+
+	// 3. Guidance parity across Discover, Choose-a-recipe picker, and RecipeDetail (both hard & uncertain matches).
+	const rawDetail = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+	const detailCompiled = compileServerModule(
+		'src/lib/components/RecipeDetail.svelte',
+		rawDetail,
+		dialogPrimitivesMap
+	);
+	for (const scenario of [
+		{
+			name: 'caseinate milk derivative',
+			title: 'Velvet nondairy creamer coffee',
+			ingredients: [
+				{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+				{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+			],
+			preferences: { diet: 'none', allergies: 'milk' }
+		},
+		{
+			name: 'uncertain gluten cross-contact oats',
+			title: 'Warm spiced rolled oats',
+			ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }],
+			preferences: { diet: 'gluten-free', allergies: '' }
+		},
+		{
+			name: 'unrecognized allergy text',
+			title: 'Simple cucumber salad',
+			ingredients: [{ name: 'cucumber', quantity: 1, unit: 'whole' }],
+			preferences: { diet: 'none', allergies: 'peantus' }
+		}
+	] as const) {
+		let targetRecipe!: Recipe;
+		const renderSurface = (configure: (ssr: PageFormApi) => void) => {
+			pageSsrCompiled.sandbox.__onPageFormInit = (ssr: PageFormApi) => {
+				const dalBase = ssr.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+				targetRecipe = {
+					...dalBase,
+					id: 'parity-target',
+					title: scenario.title,
+					tags: ['quick'],
+					rating: 5,
+					ingredients: [...scenario.ingredients]
+				};
+				ssr.kitchen.recipes = [targetRecipe, ...ssr.kitchen.recipes];
+				ssr.kitchen.preferences.diet = scenario.preferences.diet;
+				ssr.kitchen.preferences.cuisines = [];
+				ssr.kitchen.preferences.allergies = scenario.preferences.allergies;
+				ssr.kitchenLoaded = true;
+				ssr.syncing = false;
+				configure(ssr);
+			};
+			return render(pageSsrCompiled.exports.default, {
+				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			}).body;
+		};
+
+		const discoverHtml = renderSurface((ssr) => {
+			ssr.page = 'discover';
+		});
+		const pickerHtmlScenario = renderSurface((ssr) => {
+			ssr.openRecipePicker({ date: '2026-11-24', slot: 'Breakfast' });
+		});
+		const pickerSlice = pickerHtmlScenario.slice(
+			pickerHtmlScenario.indexOf('aria-label="Choose a recipe"')
+		);
+		const detailHtml = render(detailCompiled.exports.default, {
+			props: {
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false,
+				recipe: targetRecipe,
+				preferences: scenario.preferences
+			}
+		}).body;
+
+		const expected = discoveryMod.evaluateRecipeConflicts(targetRecipe, scenario.preferences);
+		assert.equal(expected.hasConflict, true, `expected conflict for ${scenario.name}`);
+		for (const [surfaceName, html] of [
+			['Discover', discoverHtml],
+			['Planner picker', pickerSlice],
+			['RecipeDetail', detailHtml]
+		] as const) {
+			assert.equal(
+				html.includes(expected.badge),
+				true,
+				`${surfaceName} missing badge "${expected.badge}" for ${scenario.name}`
+			);
+			assert.equal(
+				html.includes(expected.summary),
+				true,
+				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
+			);
+		}
+	}
+});
+
+test('RecipeImport promotes attached capture photos to covers on save, preserves draft photos without saving invalid URLs when promotion fails, and retains review/undo state', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const attachedPhotoDataUrl =
+		'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA=';
+	const promotedCoverPath = `/api/recipe-covers/${'c'.repeat(64)}`;
+
+	// 1. SSR review preview with attached capture photo auto-opens More recipe details and stays accessible.
+	const importSsrCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		{ './FormField.svelte': formFieldMod }
+	);
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.image = '';
+	baseDraft.saved = false;
+	const ssrHtml = render(importSsrCompiled.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: attachedPhotoDataUrl,
+				photoName: 'skillet-chickpeas.jpg',
+				draft: structuredClone(baseDraft),
+				baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(ssrHtml, 'RecipeImport promoted capture photo review');
+	assert.match(
+		ssrHtml,
+		/<details[^>]*class="[^"]*import-notes[^"]*"[^>]*\bopen\b[^>]*><summary>More recipe details<\/summary>/
+	);
+	assert.equal(ssrHtml.includes(`src="${attachedPhotoDataUrl}"`), true);
+	assert.match(ssrHtml, /Using your attached recipe photo as the cover\./);
+	assert.match(ssrHtml, />Remove cover<\/button>/);
+
+	// 2. Client promotion, failure preservation, retry recovery, opt-out, and Save Undo.
+	let prepareShouldFail = true;
+	let fetchShouldReject = false;
+	let nextUploadResponse: { status: number; body: Record<string, unknown> } = {
+		status: 500,
+		body: { error: 'Cover storage unavailable.' }
+	};
+	let coverUploadCalls = 0;
+
+	type ImportPromotionApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly promotingPhotoCover: boolean;
+		readonly moreDetailsOpen: boolean;
+		readonly error: string;
+		removeCover: () => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const importClientCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onImportPromotionMount?.({
+			get session() { return session; },
+			get promotingPhotoCover() { return promotingPhotoCover; },
+			get moreDetailsOpen() { return moreDetailsOpen; },
+			get error() { return error; },
+			removeCover,
+			saveDraft
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCoverFromDataUrl: async (dataUrl: string) => {
+					assert.equal(dataUrl, attachedPhotoDataUrl);
+					if (prepareShouldFail) {
+						throw new Error('This photo is too detailed. Try a smaller photo.');
+					}
+					return new Blob(['promoted-cover'], { type: 'image/jpeg' });
+				}
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					coverUploadCalls += 1;
+					if (fetchShouldReject) {
+						throw new TypeError('NetworkError when attempting to fetch resource.');
+					}
+					return new Response(JSON.stringify(nextUploadResponse.body), {
+						status: nextUploadResponse.status,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({}), { status: 200 });
+			}
+		}
+	);
+
+	const session = svelteClient.proxy<importSessionMod.ImportSession>({
+		...importSessionMod.emptyImportSession(),
+		photo: attachedPhotoDataUrl,
+		photoName: 'skillet-chickpeas.jpg',
+		draft: structuredClone(baseDraft),
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	});
+	const savedRecipes: Recipe[] = [];
+	let importApi!: ImportPromotionApi;
+	importClientCompiled.sandbox.__onImportPromotionMount = (captured: ImportPromotionApi) => {
+		importApi = captured;
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importClientCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: true,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.moreDetailsOpen, true);
+
+		// Failure A: image re-encode fails -> preserves session.photo, keeps draft.image empty, never saves.
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 0);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.photoName, 'skillet-chickpeas.jpg');
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'This photo is too detailed. Try a smaller photo.');
+
+		// Failure B: POST /api/recipe-covers HTTP 500 -> preserves session.photo, keeps draft.image empty, never saves.
+		prepareShouldFail = false;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 1);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'Cover storage unavailable.');
+
+		// Failure C: network error during POST /api/recipe-covers -> preserves session.photo, keeps draft.image empty, never saves.
+		fetchShouldReject = true;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 2);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'NetworkError when attempting to fetch resource.');
+		fetchShouldReject = false;
+
+		// Failure D: malformed response returning data: or non-COVER_PATH URL -> rejected without saving invalid URL.
+		for (const invalidImage of [attachedPhotoDataUrl, 'http://127.0.0.1/bad-cover.jpg']) {
+			nextUploadResponse = { status: 200, body: { image: invalidImage } };
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedRecipes.length, 0, `must not save invalid promoted URL ${invalidImage}`);
+			assert.equal(session.photo, attachedPhotoDataUrl);
+			assert.equal(session.draft?.image, '');
+			assert.equal(importApi.promotingPhotoCover, true);
+			assert.equal(importApi.error, 'Could not upload the cover photo.');
+		}
+		assert.equal(coverUploadCalls, 4);
+
+		// If input changes during promotion, keep both the new input and the uploaded cover.
+		nextUploadResponse = { status: 200, body: { image: promotedCoverPath } };
+		const pendingSave = importApi.saveDraft(submitEvent);
+		session.draft!.title = 'Updated while uploading';
+		await pendingSave;
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.match(importApi.error, /draft changed while uploading/i);
+
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].title, 'Updated while uploading');
+		assert.equal(savedRecipes[0].image, promotedCoverPath);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.equal(importApi.promotingPhotoCover, false);
+
+		// Save + Undo restores session.photo and promoted cover path; Remove cover opts out cleanly.
+		let pageUndoApi!: PageFormApi;
+		const pageForImport = compileClientScriptModule(
+			'src/routes/+page.svelte',
+			rawPageSource,
+			pageHookCode
+		);
+		pageForImport.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+			pageUndoApi = captured;
+		};
+		const disposePageUndo = svelteClient.effect_root(() => {
+			pageForImport.exports.default(
+				{},
+				{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			);
+		});
+		try {
+			pageUndoApi.modal = 'import';
+			pageUndoApi.importSession = importSessionMod.cloneImportSession(session);
+			pageUndoApi.saveImportedRecipe(savedRecipes[0]);
+			assert.equal(pageUndoApi.modal, '');
+			assert.ok(pageUndoApi.toastUndo);
+
+			pageUndoApi.toastUndo();
+			assert.equal(pageUndoApi.modal, 'import');
+			assert.equal(pageUndoApi.importSession.reviewingDraft, true);
+			assert.equal(pageUndoApi.importSession.photo, attachedPhotoDataUrl);
+			assert.equal(pageUndoApi.importSession.photoName, 'skillet-chickpeas.jpg');
+			assert.equal(pageUndoApi.importSession.draft?.image, promotedCoverPath);
+		} finally {
+			disposePageUndo();
+			pageForImport.clearTimers();
+		}
+
+		// Opt-out via Remove cover clears draft.image, sets skipPhotoCover, and saves without re-uploading.
+		importApi.removeCover();
+		assert.equal(session.draft?.image, '');
+		assert.equal(session.skipPhotoCover, true);
+		assert.equal(importApi.promotingPhotoCover, false);
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 2);
+		assert.equal(savedRecipes[1].image, '');
 	} finally {
 		dispose();
 		importClientCompiled.clearTimers();

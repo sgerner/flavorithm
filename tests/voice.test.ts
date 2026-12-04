@@ -30,6 +30,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -582,6 +583,52 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 					quantity: 2,
 					unit: 'lbs',
 					checked: false
+				}
+			]
+		}
+	);
+
+	// Optional trailing [Category] tags attach canonical/custom categories without breaking comma handling
+	let tagId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 avocados [Produce], 1 qt milk [dairy]', {
+			createId: () => `tag-${++tagId}`
+		}),
+		{
+			items: [
+				{
+					id: 'tag-1',
+					name: 'avocados',
+					quantity: 2,
+					unit: 'piece',
+					checked: false,
+					category: 'Produce'
+				},
+				{
+					id: 'tag-2',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs'
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('tahini [Oils, condiments]', {
+			split: true,
+			createId: () => 'tag-comma'
+		}),
+		{
+			items: [
+				{
+					id: 'tag-comma',
+					name: 'tahini',
+					quantity: 1,
+					unit: 'piece',
+					checked: false,
+					category: 'Oils, condiments'
 				}
 			]
 		}
@@ -1644,6 +1691,7 @@ function createVoicePageHarness(options: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -1669,6 +1717,7 @@ function createVoicePageHarness(options: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,

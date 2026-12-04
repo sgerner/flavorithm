@@ -4,9 +4,15 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
+	RESET_TOKEN_SESSION_KEY,
+	clearSessionResetToken,
 	entitledChatGPTAccountId,
+	isConnectivityLogoutError,
+	persistSessionResetToken,
 	prepareGuestKitchenForAuth,
+	readSessionResetToken,
 	reconcileChatGPTPreferences,
+	resolveInitialResetToken,
 	runConcurrentModelCatalog,
 	runHouseholdTransition,
 	runLocalAuthenticateWorkflow,
@@ -1138,6 +1144,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -1592,4 +1599,53 @@ test('same-user reopening Settings on a non-ChatGPT provider observes changed ho
 	} finally {
 		harness.cleanup();
 	}
+});
+
+test('resolveInitialResetToken stores reset tokens only in sessionStorage for tab reload reopen and clears on dismissal or managed auth', () => {
+	const sessionStorage = memoryStorage();
+	const localStorage = memoryStorage();
+
+	const fromUrl = resolveInitialResetToken({
+		urlResetToken: 'reset-tok-123',
+		managedAuth: false,
+		sessionStorage
+	});
+	assert.deepEqual(fromUrl, { resetToken: 'reset-tok-123', openResetModal: true });
+	assert.equal(sessionStorage.getItem(RESET_TOKEN_SESSION_KEY), 'reset-tok-123');
+	assert.equal(localStorage.length, 0);
+
+	// Simulating a tab reload after history.replaceState scrubbed ?reset from the URL:
+	const reloaded = resolveInitialResetToken({
+		urlResetToken: null,
+		managedAuth: false,
+		sessionStorage
+	});
+	assert.deepEqual(reloaded, { resetToken: 'reset-tok-123', openResetModal: false });
+	assert.equal(readSessionResetToken(sessionStorage), 'reset-tok-123');
+
+	// Oversized or blank tokens are ignored.
+	assert.equal(persistSessionResetToken(sessionStorage, '   '), false);
+	assert.equal(persistSessionResetToken(sessionStorage, 'x'.repeat(513)), false);
+
+	// Managed auth clears any stored session reset token.
+	const managed = resolveInitialResetToken({
+		urlResetToken: 'ignored-managed-token',
+		managedAuth: true,
+		sessionStorage
+	});
+	assert.deepEqual(managed, { resetToken: '', openResetModal: false });
+	assert.equal(readSessionResetToken(sessionStorage), '');
+
+	persistSessionResetToken(sessionStorage, 'dismiss-me');
+	clearSessionResetToken(sessionStorage);
+	assert.equal(readSessionResetToken(sessionStorage), '');
+});
+
+test('isConnectivityLogoutError distinguishes unreachable offline logout failures from HTTP error responses', () => {
+	assert.equal(isConnectivityLogoutError(new TypeError('Failed to fetch')), true);
+	assert.equal(isConnectivityLogoutError(new Error('NetworkError when attempting to fetch')), true);
+	assert.equal(
+		isConnectivityLogoutError(Object.assign(new Error('Forbidden'), { status: 403 })),
+		false
+	);
 });

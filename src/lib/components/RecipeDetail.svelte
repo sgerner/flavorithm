@@ -36,6 +36,8 @@
 		Bookmark,
 		ShoppingBasket,
 		CalendarPlus,
+		Share2,
+		Copy,
 		Star,
 		ArrowUpRight,
 		ChefHat,
@@ -49,15 +51,22 @@
 		shop,
 		plan,
 		cook = () => {},
+		share = () => {},
+		duplicate = () => {},
 		rate,
 		nutrition,
 		oncancel,
 		edit,
 		remove,
 		toggleHidden,
+		filterByTag,
+		filterByCuisine,
+		activeTags = [],
+		activeCuisine = '',
 		onaskbasil,
 		busy,
 		initialServings,
+		focusRating = false,
 		preferences,
 		returnFocus,
 		fallbackFocus,
@@ -70,15 +79,22 @@
 		shop: (servings: number) => void;
 		plan: (servings: number) => void;
 		cook?: (servings: number) => void;
+		share?: (servings: number) => void;
+		duplicate?: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
 		oncancel?: () => void;
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		filterByTag?: (tag: string) => void;
+		filterByCuisine?: (cuisine: string) => void;
+		activeTags?: string[];
+		activeCuisine?: string;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
+		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
@@ -158,6 +174,20 @@
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
 	}
+
+	function normalizeFacetKey(value: string): string {
+		return value.trim().replace(/\s+/g, ' ').toLowerCase();
+	}
+
+	function isCuisineActive(cuisine: string): boolean {
+		const target = normalizeFacetKey(cuisine);
+		return Boolean(target) && normalizeFacetKey(activeCuisine) === target;
+	}
+
+	function isTagActive(tag: string): boolean {
+		const target = normalizeFacetKey(tag);
+		return Boolean(target) && activeTags.some((entry) => normalizeFacetKey(entry) === target);
+	}
 </script>
 
 <ModalDialog
@@ -175,7 +205,14 @@
 	></div>
 	<div class="detail-body">
 		{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
-				{[recipe.cuisine, recipe.difficulty].filter(Boolean).join(' · ')}
+				{#if recipe.cuisine.trim()}<button
+						type="button"
+						class="cuisine-badge"
+						class:active={isCuisineActive(recipe.cuisine)}
+						aria-pressed={isCuisineActive(recipe.cuisine)}
+						onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
+					>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
+					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 			</div>{/if}
 		<h2>{recipe.title}</h2>
 		<p class="muted">{recipe.description}</p>
@@ -192,7 +229,15 @@
 		</div>
 		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 				{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-				{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+				{#each recipe.tags as tag}<li>
+						<button
+							type="button"
+							class="recipe-badge"
+							class:active={isTagActive(tag)}
+							aria-pressed={isTagActive(tag)}
+							onclick={() => filterByTag?.(tag)}>{tag}</button
+						>
+					</li>{/each}
 			</ul>{/if}
 		<div class="detail-actions">
 			<button
@@ -223,6 +268,24 @@
 					if (isValidServings(servingCount)) shop(servingCount);
 				}}><ShoppingBasket size={17} /> Shopping list</button
 			><button
+				class="secondary recipe-manage-button"
+				disabled={!validServings}
+				aria-describedby={!validServings
+					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+					: undefined}
+				onclick={() => {
+					if (isValidServings(servingCount)) share(servingCount);
+				}}><Share2 size={17} /> Share</button
+			><button
+				class="secondary recipe-manage-button"
+				disabled={!validServings}
+				aria-describedby={!validServings
+					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+					: undefined}
+				onclick={() => {
+					if (isValidServings(servingCount)) duplicate(servingCount);
+				}}><Copy size={17} /> Duplicate</button
+			><button
 				type="button"
 				class="secondary recipe-manage-button"
 				onclick={() => onaskbasil?.(activeServings)}
@@ -243,7 +306,7 @@
 		</div>
 		<p class="field-help" id="servings-help">
 			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
-			or shop.
+			shop, share, or duplicate.
 		</p>
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
@@ -468,6 +531,9 @@
 							type="button"
 							role="radio"
 							tabindex={ratingTabIndex(recipe.rating, n)}
+							data-dialog-initial-focus={focusRating && ratingTabIndex(recipe.rating, n) === 0
+								? ''
+								: undefined}
 							aria-checked={recipe.rating === n}
 							aria-label={starRatingLabel(n)}
 							onclick={() => rate(toggleRecipeRating(recipe.rating, n))}

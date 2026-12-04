@@ -18,8 +18,8 @@ function addUnits(
 	for (const alias of aliases) unitAliases[alias] = info;
 }
 
-addUnits('mass', 'metric', 1, 'g', ['g', 'gram', 'grams']);
-addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilogram', 'kilograms']);
+addUnits('mass', 'metric', 1, 'g', ['g', 'gr', 'gram', 'grams']);
+addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilo', 'kilos', 'kilogram', 'kilograms']);
 addUnits('mass', 'metric', 0.001, 'mg', ['mg', 'milligram', 'milligrams']);
 addUnits('mass', 'customary', 28.349523125, 'oz', ['oz', 'ounce', 'ounces']);
 addUnits('mass', 'customary', 453.59237, 'lb', ['lb', 'lbs', 'pound', 'pounds']);
@@ -31,8 +31,14 @@ addUnits('volume', 'metric', 1, 'ml', [
 	'millilitres'
 ]);
 addUnits('volume', 'metric', 1000, 'l', ['l', 'liter', 'liters', 'litre', 'litres']);
-addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'teaspoon', 'teaspoons']);
-addUnits('volume', 'customary', 14.78676478, 'tbsp', ['tbsp', 'tablespoon', 'tablespoons']);
+addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'tsps', 'teaspoon', 'teaspoons']);
+addUnits('volume', 'customary', 14.78676478, 'tbsp', [
+	'tbsp',
+	'tbs',
+	'tbsps',
+	'tablespoon',
+	'tablespoons'
+]);
 addUnits('volume', 'customary', 236.5882365, 'cup', ['cup', 'cups']);
 addUnits('volume', 'customary', 29.5735295625, 'fl oz', [
 	'fl oz',
@@ -59,16 +65,44 @@ addUnits('count', 'count', 1, 'each', [
 	'large'
 ]);
 addUnits('count:bunch', 'count', 1, 'bunch', ['bunch', 'bunches']);
+addUnits('count:sprig', 'count', 1, 'sprig', ['sprig', 'sprigs']);
+addUnits('count:stalk', 'count', 1, 'stalk', ['stalk', 'stalks']);
+addUnits('count:leaf', 'count', 1, 'leaf', ['leaf', 'leaves']);
 addUnits('count:clove', 'count', 1, 'clove', ['clove', 'cloves']);
 addUnits('count:head', 'count', 1, 'head', [
 	'head',
 	'heads',
 	'small head',
 	'medium head',
-	'large head'
+	'large head',
+	'small heads',
+	'medium heads',
+	'large heads'
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
-addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
+addUnits('count:fillet', 'count', 1, 'fillet', ['fillet', 'fillets', 'filet', 'filets']);
+addUnits('count:sheet', 'count', 1, 'sheet', ['sheet', 'sheets']);
+addUnits('count:handful', 'count', 1, 'handful', ['handful', 'handfuls']);
+addUnits('count:can', 'count', 1, 'can', ['can', 'cans', 'tin', 'tins']);
+addUnits('count:jar', 'count', 1, 'jar', ['jar', 'jars']);
+addUnits('count:loaf', 'count', 1, 'loaf', ['loaf', 'loaves']);
+addUnits('count:bottle', 'count', 1, 'bottle', ['bottle', 'bottles']);
+addUnits('count:package', 'count', 1, 'package', [
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets'
+]);
+addUnits('count:pouch', 'count', 1, 'pouch', ['pouch', 'pouches']);
+addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
+addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
+addUnits('count:carton', 'count', 1, 'carton', ['carton', 'cartons']);
+addUnits('count:tub', 'count', 1, 'tub', ['tub', 'tubs']);
+addUnits('count:container', 'count', 1, 'container', ['container', 'containers']);
+addUnits('count:stick', 'count', 1, 'stick', ['stick', 'sticks']);
+addUnits('count:ear', 'count', 1, 'ear', ['ear', 'ears']);
 addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
 addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
 
@@ -119,11 +153,17 @@ const ingredientAliases: Record<string, string> = {
 	potatoes: 'potato',
 	'boneless chicken thighs': 'chicken thigh',
 	'chicken thighs': 'chicken thigh',
+	'fresh basil': 'basil',
+	'fresh chives': 'chives',
+	'fresh cilantro': 'cilantro',
+	'fresh dill': 'dill',
+	'fresh mint': 'mint',
+	'fresh oregano': 'oregano',
 	'fresh parsley': 'parsley',
 	'fresh rosemary': 'rosemary',
+	'fresh sage': 'sage',
+	'fresh tarragon': 'tarragon',
 	'fresh thyme': 'thyme',
-	'fresh mint': 'mint',
-	'fresh dill': 'dill',
 	'extra virgin olive oil': 'olive oil',
 	'extra-virgin olive oil': 'olive oil',
 	'plain greek yogurt': 'greek yogurt',
@@ -160,21 +200,700 @@ function cleanText(value: string): string {
 		.replace(/[.,;:]$/, '');
 }
 
+function stripParentheticals(value: string): string {
+	if (!value.includes('(')) return value;
+	let out = '';
+	let depth = 0;
+	let unclosedSegment = '';
+	for (let i = 0; i < value.length; i += 1) {
+		const ch = value[i];
+		if (ch === '(') {
+			if (depth === 0) unclosedSegment = '(';
+			else unclosedSegment += ch;
+			depth += 1;
+		} else if (ch === ')' && depth > 0) {
+			depth -= 1;
+			if (depth === 0) {
+				unclosedSegment = '';
+				out += ' ';
+			} else {
+				unclosedSegment += ch;
+			}
+		} else if (depth > 0) {
+			unclosedSegment += ch;
+		} else {
+			out += ch;
+		}
+	}
+	if (depth > 0) out += unclosedSegment;
+	const stripped = out
+		.replace(/\s+/g, ' ')
+		.replace(/[.,;:]$/, '')
+		.trim();
+	return stripped || value;
+}
+
+const UNIT_ANNOTATION_MODIFIER_WORDS = new Set([
+	'drained',
+	'rinsed',
+	'washed',
+	'packed',
+	'firmly',
+	'lightly',
+	'loosely',
+	'tightly',
+	'heaping',
+	'heaped',
+	'level',
+	'scant',
+	'rounded',
+	'generous',
+	'melted',
+	'softened',
+	'sifted',
+	'crushed',
+	'mashed',
+	'pressed',
+	'cubed',
+	'diced',
+	'chopped',
+	'sliced',
+	'minced',
+	'halved',
+	'quartered',
+	'peeled',
+	'seeded',
+	'pitted',
+	'trimmed',
+	'thawed',
+	'defrosted',
+	'unopened',
+	'opened',
+	'chilled',
+	'warmed',
+	'cooled',
+	'divided',
+	'optional',
+	'well',
+	'and',
+	'or',
+	'&'
+]);
+
+const SIZED_CONTAINER_BASES = new Set([
+	'can',
+	'cans',
+	'tin',
+	'tins',
+	'jar',
+	'jars',
+	'bottle',
+	'bottles',
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets',
+	'pack',
+	'packs',
+	'pouch',
+	'pouches',
+	'bag',
+	'bags',
+	'box',
+	'boxes',
+	'carton',
+	'cartons',
+	'tub',
+	'tubs',
+	'container',
+	'containers'
+]);
+
+const sortedSizedContainerBases = [...SIZED_CONTAINER_BASES].sort((a, b) => b.length - a.length);
+
+const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
+
+function singularizeCustomUnitBase(base: string): string {
+	const known = unitAliases[base];
+	if (known && !MODIFIER_UNIT_ALIASES.has(base)) return known.display;
+	if (!/^[a-z][a-z\s-]*$/.test(base)) return base;
+	if (base.endsWith('ies') && base.length > 4) return `${base.slice(0, -3)}y`;
+	if (/(?:ches|shes|xes|zes|ses)$/.test(base) && base.length > 4) return base.slice(0, -2);
+	if (base.endsWith('s') && !base.endsWith('ss') && base.length > 3) return base.slice(0, -1);
+	return base;
+}
+
+function splitUnitParentheticals(value: string): { base: string; groups: string[] } | undefined {
+	const firstOpen = value.indexOf('(');
+	if (firstOpen <= 0) return undefined;
+	const base = cleanText(value.slice(0, firstOpen));
+	if (!base) return undefined;
+	const groups: string[] = [];
+	let cursor = firstOpen;
+	while (cursor < value.length) {
+		while (cursor < value.length && value[cursor] === ' ') cursor += 1;
+		if (cursor >= value.length) break;
+		if (value[cursor] !== '(') return undefined;
+		const closeIdx = value.indexOf(')', cursor + 1);
+		if (closeIdx < 0) return undefined;
+		const inner = value.slice(cursor + 1, closeIdx);
+		if (inner.includes('(')) return undefined;
+		const cleanedInner = cleanText(inner);
+		if (cleanedInner) groups.push(cleanedInner);
+		cursor = closeIdx + 1;
+	}
+	return groups.length > 0 ? { base, groups } : undefined;
+}
+
+function isPureUnitAnnotationModifier(clause: string): boolean {
+	const tokens = clause.replace(/[-_]+/g, ' ').split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return true;
+	let sawMeaningfulModifier = false;
+	for (const token of tokens) {
+		if (!UNIT_ANNOTATION_MODIFIER_WORDS.has(token)) return false;
+		if (token !== 'and' && token !== 'or' && token !== '&' && token !== 'well') {
+			sawMeaningfulModifier = true;
+		}
+	}
+	return sawMeaningfulModifier;
+}
+
+function normalizeQuantityUnitClause(rawClause: string): string | undefined {
+	let working = rawClause
+		.trim()
+		.replace(/^(?:net\s+wt\.?|net\s+weight|about|approx\.?|approximately)\s+/i, '')
+		.trim();
+	if (!working) return undefined;
+
+	const normalized = normalizeGroupedDigits(working);
+	const commaDecimalMatch = /^(\d+),(\d{1,2})(?=\s|-|[a-zA-Z]|$)/.exec(normalized);
+	const parsedQty = commaDecimalMatch
+		? {
+				value: Number(`${commaDecimalMatch[1]}.${commaDecimalMatch[2]}`),
+				length: commaDecimalMatch[0].length
+			}
+		: consumeSingleNumber(normalized);
+	if (!parsedQty || !(parsedQty.value > 0)) return undefined;
+
+	let rest = normalized
+		.slice(parsedQty.length)
+		.replace(/^[\s\-–—]+/, '')
+		.trim();
+	if (!rest) return undefined;
+
+	const slashIdx = rest.indexOf('/');
+	if (slashIdx > 0) {
+		const afterSlash = rest.slice(slashIdx + 1).trim();
+		if (consumeSingleNumber(afterSlash)) {
+			rest = rest.slice(0, slashIdx).trim();
+		}
+	}
+
+	const normalizedUnitRest = rest.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+	for (const alias of sortedUnitAliases) {
+		if (MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		const info = unitAliases[alias];
+		if (info.dimension !== 'mass' && info.dimension !== 'volume') continue;
+		if (!normalizedUnitRest.startsWith(alias)) continue;
+		const tail = normalizedUnitRest.slice(alias.length).replace(/^\.+/, '').trim();
+		if (!tail || isPureUnitAnnotationModifier(tail)) {
+			return `${roundParsedQuantity(parsedQty.value)} ${info.display}`;
+		}
+	}
+	return undefined;
+}
+
+function normalizeUnitAnnotation(inner: string): string[] {
+	const normalizedClauses: string[] = [];
+	for (const rawPart of inner.split(/[,;]+/)) {
+		const clause = cleanText(rawPart);
+		if (!clause || isPureUnitAnnotationModifier(clause)) continue;
+		const quantityClause = normalizeQuantityUnitClause(clause);
+		normalizedClauses.push(quantityClause ?? clause);
+	}
+	return normalizedClauses;
+}
+
 export function normalizeName(name: string): string {
-	const cleaned = cleanText(name);
+	const cleaned = stripParentheticals(cleanText(name));
 	return ingredientAliases[cleaned] ?? singulars[cleaned] ?? cleaned;
+}
+
+export const CANONICAL_PANTRY_CATEGORIES = [
+	'Produce',
+	'Dairy & eggs',
+	'Proteins',
+	'Grains',
+	'Canned goods',
+	'Oils & condiments',
+	'Spices',
+	'Pantry'
+] as const;
+
+const canonicalCategoryAliases: Record<string, string> = {
+	produce: 'Produce',
+	'fruits & vegetables': 'Produce',
+	vegetables: 'Produce',
+	fruit: 'Produce',
+	fruits: 'Produce',
+	dairy: 'Dairy & eggs',
+	eggs: 'Dairy & eggs',
+	'dairy & eggs': 'Dairy & eggs',
+	'dairy and eggs': 'Dairy & eggs',
+	protein: 'Proteins',
+	proteins: 'Proteins',
+	meat: 'Proteins',
+	seafood: 'Proteins',
+	'meat & seafood': 'Proteins',
+	grain: 'Grains',
+	grains: 'Grains',
+	'grains & pasta': 'Grains',
+	canned: 'Canned goods',
+	'canned goods': 'Canned goods',
+	oils: 'Oils & condiments',
+	'oils & condiments': 'Oils & condiments',
+	'oils and condiments': 'Oils & condiments',
+	condiments: 'Oils & condiments',
+	spice: 'Spices',
+	spices: 'Spices',
+	'spices & seasonings': 'Spices',
+	seasonings: 'Spices',
+	pantry: 'Pantry'
+};
+
+export function canonicalizePantryCategory(category: string): string {
+	const trimmed = category.trim().replace(/\s+/g, ' ').slice(0, 100);
+	if (!trimmed) return 'Pantry';
+	return canonicalCategoryAliases[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function extractIngredientCategoryTag(rawName: string): {
+	name: string;
+	category?: string;
+} {
+	const trimmed = rawName.trim().replace(/\s+/g, ' ');
+	const match = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(trimmed);
+	if (match && match[1].trim()) {
+		const name = match[1]
+			.trim()
+			.replace(/[.,;:]$/, '')
+			.trim()
+			.slice(0, 200);
+		const rawCategory = match[2].trim().replace(/\s+/g, ' ').slice(0, 100);
+		if (name) {
+			return rawCategory ? { name, category: canonicalizePantryCategory(rawCategory) } : { name };
+		}
+	}
+	return { name: trimmed.slice(0, 200) };
+}
+
+const exactCategoryByNormalizedName: Record<string, string> = {
+	// Produce
+	apple: 'Produce',
+	arugula: 'Produce',
+	asparagus: 'Produce',
+	avocado: 'Produce',
+	banana: 'Produce',
+	basil: 'Produce',
+	'bell pepper': 'Produce',
+	'red bell pepper': 'Produce',
+	blueberry: 'Produce',
+	blueberries: 'Produce',
+	'bok choy': 'Produce',
+	broccoli: 'Produce',
+	'broccoli floret': 'Produce',
+	'brussels sprouts': 'Produce',
+	'butternut squash': 'Produce',
+	cabbage: 'Produce',
+	carrot: 'Produce',
+	cauliflower: 'Produce',
+	celery: 'Produce',
+	'cherry tomato': 'Produce',
+	'cherry tomatoes': 'Produce',
+	chives: 'Produce',
+	cilantro: 'Produce',
+	cucumber: 'Produce',
+	dill: 'Produce',
+	eggplant: 'Produce',
+	garlic: 'Produce',
+	ginger: 'Produce',
+	'fresh ginger': 'Produce',
+	'green bean': 'Produce',
+	'green beans': 'Produce',
+	jalapeno: 'Produce',
+	kale: 'Produce',
+	'baby kale': 'Produce',
+	lemon: 'Produce',
+	'lemon juice': 'Produce',
+	lettuce: 'Produce',
+	lime: 'Produce',
+	'lime juice': 'Produce',
+	mango: 'Produce',
+	mint: 'Produce',
+	mushroom: 'Produce',
+	mushrooms: 'Produce',
+	onion: 'Produce',
+	'red onion': 'Produce',
+	'yellow onion': 'Produce',
+	'white onion': 'Produce',
+	orange: 'Produce',
+	parsley: 'Produce',
+	peach: 'Produce',
+	pear: 'Produce',
+	peas: 'Produce',
+	potato: 'Produce',
+	'sweet potato': 'Produce',
+	'sweet potatoes': 'Produce',
+	radish: 'Produce',
+	raspberry: 'Produce',
+	raspberries: 'Produce',
+	rosemary: 'Produce',
+	sage: 'Produce',
+	scallion: 'Produce',
+	shallot: 'Produce',
+	shallots: 'Produce',
+	spinach: 'Produce',
+	strawberry: 'Produce',
+	strawberries: 'Produce',
+	tarragon: 'Produce',
+	thyme: 'Produce',
+	tomato: 'Produce',
+	zucchini: 'Produce',
+
+	// Dairy & eggs
+	butter: 'Dairy & eggs',
+	'unsalted butter': 'Dairy & eggs',
+	'salted butter': 'Dairy & eggs',
+	buttermilk: 'Dairy & eggs',
+	cheddar: 'Dairy & eggs',
+	cheese: 'Dairy & eggs',
+	'cottage cheese': 'Dairy & eggs',
+	cream: 'Dairy & eggs',
+	'cream cheese': 'Dairy & eggs',
+	egg: 'Dairy & eggs',
+	feta: 'Dairy & eggs',
+	'goat cheese': 'Dairy & eggs',
+	'greek yogurt': 'Dairy & eggs',
+	gruyere: 'Dairy & eggs',
+	'half and half': 'Dairy & eggs',
+	'heavy cream': 'Dairy & eggs',
+	milk: 'Dairy & eggs',
+	'whole milk': 'Dairy & eggs',
+	'skim milk': 'Dairy & eggs',
+	'2% milk': 'Dairy & eggs',
+	'oat milk': 'Dairy & eggs',
+	'almond milk': 'Dairy & eggs',
+	'soy milk': 'Dairy & eggs',
+	mozzarella: 'Dairy & eggs',
+	parmesan: 'Dairy & eggs',
+	ricotta: 'Dairy & eggs',
+	'sour cream': 'Dairy & eggs',
+	yogurt: 'Dairy & eggs',
+
+	// Proteins
+	bacon: 'Proteins',
+	beef: 'Proteins',
+	'ground beef': 'Proteins',
+	chicken: 'Proteins',
+	'chicken breast': 'Proteins',
+	'chicken thigh': 'Proteins',
+	cod: 'Proteins',
+	fish: 'Proteins',
+	ham: 'Proteins',
+	lamb: 'Proteins',
+	pork: 'Proteins',
+	'ground pork': 'Proteins',
+	salmon: 'Proteins',
+	'salmon fillet': 'Proteins',
+	'salmon fillets': 'Proteins',
+	sausage: 'Proteins',
+	seitan: 'Proteins',
+	shrimp: 'Proteins',
+	steak: 'Proteins',
+	tempeh: 'Proteins',
+	tofu: 'Proteins',
+	'extra-firm tofu': 'Proteins',
+	'firm tofu': 'Proteins',
+	'silken tofu': 'Proteins',
+	turkey: 'Proteins',
+	'ground turkey': 'Proteins',
+
+	// Grains
+	bagel: 'Grains',
+	barley: 'Grains',
+	'basmati rice': 'Grains',
+	bread: 'Grains',
+	'sourdough bread': 'Grains',
+	'brown rice': 'Grains',
+	bulgur: 'Grains',
+	couscous: 'Grains',
+	farro: 'Grains',
+	flatbread: 'Grains',
+	'jasmine rice': 'Grains',
+	lentil: 'Grains',
+	lentils: 'Grains',
+	'red lentils': 'Grains',
+	'green lentils': 'Grains',
+	noodles: 'Grains',
+	'rice noodles': 'Grains',
+	oats: 'Grains',
+	'rolled oats': 'Grains',
+	orzo: 'Grains',
+	pasta: 'Grains',
+	penne: 'Grains',
+	pita: 'Grains',
+	polenta: 'Grains',
+	quinoa: 'Grains',
+	rice: 'Grains',
+	spaghetti: 'Grains',
+	tortilla: 'Grains',
+	tortillas: 'Grains',
+
+	// Canned goods
+	bean: 'Canned goods',
+	'black beans': 'Canned goods',
+	'cannellini beans': 'Canned goods',
+	'kidney beans': 'Canned goods',
+	'pinto beans': 'Canned goods',
+	'white beans': 'Canned goods',
+	broth: 'Canned goods',
+	'chicken broth': 'Canned goods',
+	'vegetable broth': 'Canned goods',
+	'beef broth': 'Canned goods',
+	'canned tomatoes': 'Canned goods',
+	'crushed tomatoes': 'Canned goods',
+	'diced tomatoes': 'Canned goods',
+	chickpea: 'Canned goods',
+	'coconut milk': 'Canned goods',
+	'light coconut milk': 'Canned goods',
+	stock: 'Canned goods',
+	'chicken stock': 'Canned goods',
+	'vegetable stock': 'Canned goods',
+	'tomato paste': 'Canned goods',
+	'tomato sauce': 'Canned goods',
+	tuna: 'Canned goods',
+
+	// Oils & condiments
+	'apple cider vinegar': 'Oils & condiments',
+	'balsamic vinegar': 'Oils & condiments',
+	'avocado oil': 'Oils & condiments',
+	'canola oil': 'Oils & condiments',
+	'chili crisp': 'Oils & condiments',
+	'coconut oil': 'Oils & condiments',
+	'dijon mustard': 'Oils & condiments',
+	'fish sauce': 'Oils & condiments',
+	honey: 'Oils & condiments',
+	'hot sauce': 'Oils & condiments',
+	ketchup: 'Oils & condiments',
+	'maple syrup': 'Oils & condiments',
+	mayonnaise: 'Oils & condiments',
+	miso: 'Oils & condiments',
+	mustard: 'Oils & condiments',
+	'olive oil': 'Oils & condiments',
+	'peanut butter': 'Oils & condiments',
+	'red wine vinegar': 'Oils & condiments',
+	'rice vinegar': 'Oils & condiments',
+	salsa: 'Oils & condiments',
+	'sesame oil': 'Oils & condiments',
+	'soy sauce': 'Oils & condiments',
+	'low-sodium soy sauce': 'Oils & condiments',
+	sriracha: 'Oils & condiments',
+	tahini: 'Oils & condiments',
+	tamari: 'Oils & condiments',
+	'vegetable oil': 'Oils & condiments',
+	vinegar: 'Oils & condiments',
+	'white wine vinegar': 'Oils & condiments',
+	'worcestershire sauce': 'Oils & condiments',
+
+	// Spices
+	allspice: 'Spices',
+	'bay leaf': 'Spices',
+	'bay leaves': 'Spices',
+	'black pepper': 'Spices',
+	cardamom: 'Spices',
+	cayenne: 'Spices',
+	'chili flakes': 'Spices',
+	'chili powder': 'Spices',
+	cinnamon: 'Spices',
+	coriander: 'Spices',
+	'ground coriander': 'Spices',
+	cumin: 'Spices',
+	'ground cumin': 'Spices',
+	'curry powder': 'Spices',
+	'garlic powder': 'Spices',
+	'kosher salt': 'Spices',
+	nutmeg: 'Spices',
+	'onion powder': 'Spices',
+	oregano: 'Spices',
+	'dried oregano': 'Spices',
+	paprika: 'Spices',
+	'smoked paprika': 'Spices',
+	pepper: 'Spices',
+	'red pepper flakes': 'Spices',
+	saffron: 'Spices',
+	salt: 'Spices',
+	'sea salt': 'Spices',
+	sumac: 'Spices',
+	turmeric: 'Spices'
+};
+
+export function inferIngredientCategory(rawName: string, unit?: string): string {
+	const extracted = extractIngredientCategoryTag(rawName);
+	if (extracted.category) return extracted.category;
+	const cleanedRaw = cleanText(extracted.name);
+	if (!cleanedRaw) return 'Pantry';
+	const normalized = normalizeName(extracted.name);
+	const cleanedUnit = unit ? cleanText(unit) : '';
+	const isCanUnit =
+		cleanedUnit === 'can' ||
+		cleanedUnit === 'cans' ||
+		cleanedUnit === 'tin' ||
+		cleanedUnit === 'tins' ||
+		cleanedUnit.startsWith('can ') ||
+		cleanedUnit.startsWith('cans ') ||
+		cleanedUnit.startsWith('tin ') ||
+		cleanedUnit.startsWith('tins ');
+
+	// Keep shelf-stable baking/dry staples in Pantry
+	if (
+		/\b(flour|cornstarch|baking powder|baking soda|yeast|sugar|cocoa|chocolate|vanilla extract|coffee|tea)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Pantry';
+	}
+
+	// Canned / jarred overrides before fresh produce/dairy keywords
+	if (/\bcoconuts?\s+milk\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\btomato\s+(?:paste|sauce|puree)\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\b(?:canned|diced|crushed|stewed)\s+tomatoes?\b/.test(cleanedRaw)) return 'Canned goods';
+	if (
+		isCanUnit &&
+		/\b(?:tomatoes?|beans?|chickpeas?|corn|lentils?|tuna|salmon)\b/.test(cleanedRaw)
+	) {
+		return 'Canned goods';
+	}
+	if (
+		/\b(?:dried|ground)\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|tarragon|ginger)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Spices';
+	}
+	if (
+		/\bfresh\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|tarragon|chives|cilantro|ginger)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Produce';
+	}
+
+	const direct =
+		exactCategoryByNormalizedName[normalized] ?? exactCategoryByNormalizedName[cleanedRaw];
+	if (direct) return direct;
+
+	if (/\b(?:broth|stock|chickpeas?|garbanzo)\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\bgreen\s+beans?\b|\bstring\s+beans?\b/.test(cleanedRaw)) return 'Produce';
+	if (/\b(?:cannellini|kidney|pinto|black|navy|white|refried)\s+beans?\b/.test(cleanedRaw)) {
+		return 'Canned goods';
+	}
+	if (
+		/\b(?:olive|sesame|avocado|canola|vegetable|coconut|peanut|sunflower)\s+oil\b/.test(cleanedRaw)
+	) {
+		return 'Oils & condiments';
+	}
+	if (
+		/\b(?:vinegar|soy sauce|tamari|fish sauce|hot sauce|worcestershire|mustard|mayonnaise|ketchup|sriracha|chili crisp|tahini|miso|maple syrup|honey)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Oils & condiments';
+	}
+	if (
+		/\b(?:milk|yogurt|yoghurt|butter|cream|cheddar|mozzarella|parmesan|feta|ricotta|gouda|brie|cheese|eggs?)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Dairy & eggs';
+	}
+	if (
+		/\b(?:chicken|turkey|beef|pork|lamb|bacon|sausage|steak|salmon|shrimp|prawns?|cod|halibut|tilapia|tofu|tempeh|seitan)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Proteins';
+	}
+	if (
+		/\b(?:rice|pasta|orzo|farro|quinoa|couscous|oats|oatmeal|barley|bulgur|polenta|noodles?|spaghetti|penne|rigatoni|fusilli|macaroni|bread|sourdough|flatbread|tortillas?|pita|bagels?|lentils?)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Grains';
+	}
+	if (
+		/\b(?:cumin|paprika|coriander|turmeric|cinnamon|nutmeg|cayenne|curry powder|chili powder|chili flakes|pepper flakes|garlic powder|onion powder|kosher salt|sea salt|black pepper|seasoning)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Spices';
+	}
+	if (
+		/\b(?:spinach|kale|arugula|lettuce|broccoli|cauliflower|cabbage|carrot|carrots|celery|cucumber|cucumbers|tomato|tomatoes|potato|potatoes|onion|onions|shallot|shallots|scallion|scallions|garlic|ginger|avocado|avocados|lemon|lemons|lime|limes|apple|apples|banana|bananas|berries|blueberries|strawberries|raspberries|zucchini|squash|mushroom|mushrooms|asparagus|eggplant|peppers?|bell pepper|jalapeno|cilantro|parsley|basil|mint|dill|rosemary|thyme|chives)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Produce';
+	}
+
+	return 'Pantry';
+}
+
+export function lookupUnitInfo(unit: string): UnitInfo | undefined {
+	const cleaned = cleanText(unit);
+	return cleaned ? unitAliases[cleaned] : undefined;
 }
 
 export function unitInfo(unit: string): UnitInfo {
 	const cleaned = cleanText(unit);
-	return (
-		unitAliases[cleaned] ?? {
-			dimension: `unit:${cleaned}`,
-			factor: 1,
-			display: cleaned || 'each',
-			system: 'custom'
+	const direct = unitAliases[cleaned];
+	if (direct) return direct;
+
+	const segmented = cleaned.includes('(') ? splitUnitParentheticals(cleaned) : undefined;
+	if (segmented) {
+		const annotations: string[] = [];
+		for (const group of segmented.groups) {
+			annotations.push(...normalizeUnitAnnotation(group));
 		}
-	);
+		if (annotations.length === 0) {
+			const baseInfo = unitAliases[segmented.base];
+			if (baseInfo) return baseInfo;
+			const canonicalBase = singularizeCustomUnitBase(segmented.base);
+			return {
+				dimension: `unit:${canonicalBase}`,
+				factor: 1,
+				display: canonicalBase || 'each',
+				system: 'custom'
+			};
+		}
+		const canonicalBase = singularizeCustomUnitBase(segmented.base);
+		const canonicalDisplay = `${canonicalBase} (${annotations.join(', ')})`;
+		return {
+			dimension: `unit:${canonicalDisplay}`,
+			factor: 1,
+			display: canonicalDisplay,
+			system: 'custom'
+		};
+	}
+
+	return {
+		dimension: `unit:${cleaned}`,
+		factor: 1,
+		display: cleaned || 'each',
+		system: 'custom'
+	};
 }
 
 const MIN_READABLE_SHOPPING_QUANTITY = 0.05;
@@ -195,59 +914,675 @@ function minReadableShoppingQuantity(unit: UnitInfo): number {
 	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
 }
 
+const COMPOUND_EGG_SECOND_WORDS = new Set([
+	'white',
+	'whites',
+	'yolk',
+	'yolks',
+	'noodle',
+	'noodles',
+	'roll',
+	'rolls',
+	'wrapper',
+	'wrappers',
+	'pasta',
+	'substitute',
+	'replacer',
+	'wash',
+	'salad',
+	'drop',
+	'tart',
+	'tarts',
+	'custard',
+	'crepe',
+	'crepes',
+	'fu',
+	'foo',
+	'benedict',
+	'beater',
+	'beaters',
+	'carton',
+	'cartons'
+]);
+const COMPOUND_WHOLE_SECOND_WORDS = new Set([
+	'wheat',
+	'grain',
+	'grains',
+	'milk',
+	'meal',
+	'oat',
+	'oats',
+	'rolled',
+	'berry',
+	'kernel',
+	'bean',
+	'beans',
+	'rye',
+	'spelt',
+	'barley',
+	'buckwheat',
+	'leaf',
+	'leaves',
+	'seed',
+	'seeds'
+]);
+
+const PREP_STANDALONE_PHRASES = new Set([
+	'to taste',
+	'as needed',
+	'if needed',
+	'if desired',
+	'if using',
+	'room temperature',
+	'at room temperature',
+	'for serving',
+	'for garnish',
+	'for garnishing',
+	'for drizzling',
+	'for dusting',
+	'for greasing',
+	'for frying',
+	'for brushing',
+	'for topping',
+	'for dipping',
+	'for the pan',
+	'stems removed',
+	'stem removed',
+	'seeds removed',
+	'seed removed',
+	'skin removed',
+	'skins removed',
+	'core removed',
+	'cores removed',
+	'husks removed',
+	'ribs removed',
+	'fat trimmed',
+	'ends trimmed',
+	'rind removed',
+	'shells removed',
+	'pits removed',
+	'bones removed',
+	'patted dry',
+	'squeezed dry',
+	'drained well',
+	'rinsed well',
+	'cut in half',
+	'in half',
+	'in halves',
+	'in quarters',
+	'into wedges',
+	'into cubes',
+	'into pieces',
+	'into strips',
+	'into rounds',
+	'on the bias'
+]);
+
+const PREP_CUT_VERBS = new Set([
+	'cut',
+	'sliced',
+	'chopped',
+	'diced',
+	'torn',
+	'broken',
+	'split',
+	'divided',
+	'halved',
+	'quartered'
+]);
+
+const PREP_VERBS = new Set([
+	'chopped',
+	'diced',
+	'minced',
+	'sliced',
+	'grated',
+	'shredded',
+	'crushed',
+	'peeled',
+	'unpeeled',
+	'seeded',
+	'deseeded',
+	'cored',
+	'halved',
+	'quartered',
+	'cubed',
+	'julienned',
+	'torn',
+	'trimmed',
+	'rinsed',
+	'drained',
+	'melted',
+	'softened',
+	'beaten',
+	'whisked',
+	'sifted',
+	'toasted',
+	'roasted',
+	'warmed',
+	'cooled',
+	'chilled',
+	'thawed',
+	'defrosted',
+	'divided',
+	'optional',
+	'juiced',
+	'zested',
+	'mashed',
+	'crumbled',
+	'pitted',
+	'deveined',
+	'shelled',
+	'shucked',
+	'scrubbed',
+	'washed',
+	'soaked',
+	'blanched',
+	'steamed',
+	'cooked',
+	'boiled',
+	'hard-boiled',
+	'soft-boiled',
+	'poached',
+	'charred',
+	'bruised',
+	'smashed',
+	'flattened',
+	'pounded',
+	'scored',
+	'packed',
+	'boneless',
+	'skinless',
+	'unsalted',
+	'warm',
+	'lukewarm',
+	'cold',
+	'hot'
+]);
+
+const PREP_MODIFIERS = new Set([
+	'and',
+	'or',
+	'&',
+	'finely',
+	'roughly',
+	'coarsely',
+	'thinly',
+	'thickly',
+	'freshly',
+	'lightly',
+	'well',
+	'very',
+	'extra',
+	'firmly',
+	'loosely',
+	'gently',
+	'lengthwise',
+	'crosswise',
+	'diagonally',
+	'horizontally',
+	'vertically',
+	'small',
+	'medium',
+	'large',
+	'fine',
+	'coarse',
+	'thin',
+	'thick',
+	'dry'
+]);
+
+function isAsciiDigit(ch: string | undefined): boolean {
+	return Boolean(ch && ch >= '0' && ch <= '9');
+}
+
+function isAsciiAlpha(ch: string | undefined): boolean {
+	return Boolean(ch && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')));
+}
+
+function isAsciiDigitCode(code: number): boolean {
+	return code >= 48 && code <= 57;
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function computeThousandsMask(text: string): Uint8Array {
+	const length = text.length;
+	const mask = new Uint8Array(length);
+	let i = 0;
+	while (i < length) {
+		if (!isAsciiDigitCode(text.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		const prevCode = i > 0 ? text.charCodeAt(i - 1) : 0;
+		let runEnd = i + 1;
+		while (runEnd < length && isAsciiDigitCode(text.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		const firstDigits = runEnd - i;
+		if (firstDigits >= 1 && firstDigits <= 3 && !isAsciiAlphaCode(prevCode) && prevCode !== 46) {
+			let cursor = runEnd;
+			while (
+				cursor + 3 < length &&
+				text.charCodeAt(cursor) === 44 &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 1)) &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 2)) &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 3)) &&
+				(cursor + 4 >= length || !isAsciiDigitCode(text.charCodeAt(cursor + 4)))
+			) {
+				mask[cursor] = 1;
+				cursor += 4;
+			}
+			i = cursor;
+			continue;
+		}
+		i = runEnd;
+	}
+	return mask;
+}
+
+function normalizeGroupedDigits(text: string): string {
+	if (!text.includes(',')) return text;
+	const mask = computeThousandsMask(text);
+	let out = '';
+	for (let i = 0; i < text.length; i += 1) {
+		if (mask[i] === 1) continue;
+		out += text[i];
+	}
+	return out;
+}
+
+function computeBalancedParenMask(text: string): Uint8Array {
+	const length = text.length;
+	const mask = new Uint8Array(length);
+	let lineStart = 0;
+	for (let i = 0; i <= length; i += 1) {
+		const code = i < length ? text.charCodeAt(i) : 10;
+		if (code !== 10 && code !== 13) continue;
+		let hasOpen = false;
+		for (let j = lineStart; j < i; j += 1) {
+			if (text.charCodeAt(j) === 40) {
+				hasOpen = true;
+				break;
+			}
+		}
+		if (hasOpen) {
+			const stack: number[] = [];
+			for (let j = lineStart; j < i; j += 1) {
+				const c = text.charCodeAt(j);
+				if (c === 40) {
+					stack.push(j);
+				} else if (c === 41 && stack.length > 0) {
+					const openIdx = stack.pop()!;
+					if (stack.length === 0) {
+						for (let k = openIdx + 1; k < j; k += 1) {
+							mask[k] = 1;
+						}
+					}
+				}
+			}
+		}
+		lineStart = i + 1;
+	}
+	return mask;
+}
+
+function extractTrailingCategoryBracket(text: string): { body: string; category?: string } {
+	if (!text.endsWith(']')) return { body: text };
+	let openBracket = -1;
+	for (let i = text.length - 2; i >= 0; i -= 1) {
+		const ch = text[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return { body: text };
+	const itemText = text.slice(0, openBracket).trim();
+	if (!itemText) return { body: text };
+	const parsedCategory = text
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 60);
+	return {
+		body: itemText.replace(/[.,;:]$/, '').trim(),
+		category: parsedCategory || undefined
+	};
+}
+
+function isPreparationClause(rawClause: string): boolean {
+	let cleaned = rawClause.toLowerCase().trim();
+	while (cleaned.length > 0 && '.,;:'.includes(cleaned[cleaned.length - 1])) {
+		cleaned = cleaned.slice(0, -1).trim();
+	}
+	cleaned = cleaned.replace(/\s+/g, ' ');
+	if (!cleaned) return false;
+	const first = cleaned[0];
+	if (first === '[' || isAsciiDigit(first) || first in unicodeFractions) return false;
+
+	if (cleaned.startsWith('and ')) cleaned = cleaned.slice(4).trim();
+	else if (cleaned.startsWith('or ')) cleaned = cleaned.slice(3).trim();
+	else if (cleaned.startsWith('& ')) cleaned = cleaned.slice(2).trim();
+	if (!cleaned) return false;
+
+	if (PREP_STANDALONE_PHRASES.has(cleaned)) return true;
+	if (cleaned === 'plus more' || cleaned.startsWith('plus more ')) return true;
+
+	const words = cleaned.split(' ');
+	let wordIdx = 0;
+	while (wordIdx < words.length && PREP_MODIFIERS.has(words[wordIdx])) {
+		wordIdx += 1;
+	}
+	if (
+		wordIdx + 2 <= words.length &&
+		PREP_CUT_VERBS.has(words[wordIdx]) &&
+		(words[wordIdx + 1] === 'into' || words[wordIdx + 1] === 'in') &&
+		words.length > wordIdx + 2
+	) {
+		return true;
+	}
+
+	let hasPrepVerb = false;
+	for (const word of words) {
+		if (PREP_VERBS.has(word)) {
+			hasPrepVerb = true;
+		} else if (!PREP_MODIFIERS.has(word)) {
+			return false;
+		}
+	}
+	return hasPrepVerb;
+}
+
+function splitUnprotectedLineCommas(text: string): string[] {
+	if (!text.includes(',')) return [text];
+	const length = text.length;
+	const thousandsMask = computeThousandsMask(text);
+	const parenMask = text.includes('(') ? computeBalancedParenMask(text) : undefined;
+	const parts: string[] = [];
+	let start = 0;
+	let bracketCursor = 0;
+	for (let i = 0; i < length; i += 1) {
+		if (text.charCodeAt(i) !== 44) continue;
+		if (bracketCursor < i + 1) bracketCursor = i + 1;
+		while (bracketCursor < length) {
+			const code = text.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && text.charCodeAt(bracketCursor) === 93) continue;
+		if (parenMask && parenMask[i] === 1) continue;
+		if (thousandsMask[i] === 1) continue;
+		parts.push(text.slice(start, i));
+		start = i + 1;
+	}
+	parts.push(text.slice(start));
+	return parts;
+}
+
 function roundParsedQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
-	const mixedAscii = /^(\d+)(?:\s+|-)(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+function isQuantityBoundaryChar(ch: string | undefined): boolean {
+	if (!ch) return true;
+	return ch === ' ' || ch === '\t' || isAsciiAlpha(ch) || ch === '(' || ch === '\u00d7';
+}
+
+function consumeSingleNumber(text: string): { value: number; length: number } | undefined {
+	const mixedAscii = /^(\d+)(\s+|-)(\d+)\s*[\/⁄]\s*(\d+)/.exec(text);
 	if (mixedAscii) {
 		const whole = Number(mixedAscii[1]);
-		const num = Number(mixedAscii[2]);
-		const den = Number(mixedAscii[3]);
-		const rest = mixedAscii[4].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(whole + num / den), rest };
+		const sep = mixedAscii[2];
+		const num = Number(mixedAscii[3]);
+		const den = Number(mixedAscii[4]);
+		if (sep !== '-' || (den > 0 && num < den)) {
+			const value = den > 0 ? whole + num / den : 0;
+			return { value, length: mixedAscii[0].length };
+		}
 	}
 
-	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (mixedUnicode) {
 		const whole = Number(mixedUnicode[1]);
 		const frac = unicodeFractions[mixedUnicode[2]] ?? 0;
-		const rest = mixedUnicode[3].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(whole + frac), rest };
+		return { value: whole + frac, length: mixedUnicode[0].length };
 	}
 
-	const asciiFraction = /^(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const asciiFraction = /^(\d+)\s*[\/⁄]\s*(\d+)/.exec(text);
 	if (asciiFraction) {
 		const num = Number(asciiFraction[1]);
 		const den = Number(asciiFraction[2]);
-		const rest = asciiFraction[3].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(num / den), rest };
+		return { value: den > 0 ? num / den : 0, length: asciiFraction[0].length };
 	}
 
-	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (singleUnicode) {
 		const frac = unicodeFractions[singleUnicode[1]] ?? 0;
-		const rest = singleUnicode[2].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(frac), rest };
+		return { value: frac, length: singleUnicode[0].length };
 	}
 
-	const decimal = /^(\d+(?:\.\d+)?|\.\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const decimal = /^(\d+(?:\.\d+)?|\.\d+)/.exec(text);
 	if (decimal) {
-		const quantity = Number(decimal[1]);
-		const rest = decimal[2].trim();
-		if (!rest || !Number.isFinite(quantity)) return undefined;
-		return { quantity: roundParsedQuantity(quantity), rest };
+		const value = Number(decimal[1]);
+		if (Number.isFinite(value)) {
+			return { value, length: decimal[0].length };
+		}
 	}
 
 	return undefined;
+}
+
+function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
+	const normalized = normalizeGroupedDigits(text);
+	const first = consumeSingleNumber(normalized);
+	if (!first || !Number.isFinite(first.value)) return undefined;
+
+	const afterFirst = normalized.slice(first.length);
+	const rangeOp = /^\s*[-\u2013\u2014]\s*/.exec(afterFirst) ?? /^\s+to\s+/i.exec(afterFirst);
+	if (rangeOp) {
+		const afterOp = afterFirst.slice(rangeOp[0].length);
+		const second = consumeSingleNumber(afterOp);
+		if (second && isQuantityBoundaryChar(afterOp[second.length])) {
+			const rest = afterOp.slice(second.length).trim();
+			if (!rest) return { quantity: 0, rest: '' };
+			return { quantity: roundParsedQuantity(first.value), rest };
+		}
+	}
+
+	if (!isQuantityBoundaryChar(afterFirst[0])) return undefined;
+	const rest = afterFirst.trim();
+	if (!rest) return undefined;
+	return { quantity: roundParsedQuantity(first.value), rest };
+}
+
+function cleanCandidateName(raw: string): string {
+	let candidate = raw.replace(/^\.?\s+/, '').trim();
+	if (/^of$/i.test(candidate)) candidate = '';
+	else candidate = candidate.replace(/^of\s+/i, '').trim();
+	return candidate
+		.replace(/[.,;:]$/, '')
+		.trim()
+		.slice(0, 100)
+		.trim();
+}
+
+function secondAlphaWordAfterPrefix(lower: string, prefixLen: number): string {
+	const sep = lower[prefixLen];
+	if (sep !== ' ' && sep !== '-') return '';
+	const remainder = lower.slice(prefixLen + 1).trimStart();
+	let end = 0;
+	while (end < remainder.length && isAsciiAlpha(remainder[end])) {
+		end += 1;
+	}
+	return remainder.slice(0, end);
+}
+
+function isCompoundEggName(text: string): boolean {
+	const lower = text.toLowerCase().trim();
+	if (lower.startsWith('eggs')) {
+		return COMPOUND_EGG_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 4));
+	}
+	if (lower.startsWith('egg')) {
+		return COMPOUND_EGG_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 3));
+	}
+	return false;
+}
+
+function isCompoundWholeName(text: string): boolean {
+	const lower = text.toLowerCase().trim();
+	if (lower.startsWith('wholemeal') && !isAsciiAlpha(lower[9])) return true;
+	if (!lower.startsWith('whole')) return false;
+	return COMPOUND_WHOLE_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 5));
+}
+
+function matchLeadingContainerBase(text: string): { base: string; rest: string } | undefined {
+	const trimmed = text.trim();
+	if (!trimmed) return undefined;
+	const lower = trimmed.toLowerCase();
+	for (const candidate of sortedSizedContainerBases) {
+		if (!lower.startsWith(candidate)) continue;
+		const after = trimmed.slice(candidate.length);
+		if (!/^\.?\s+/.test(after)) continue;
+		const name = cleanCandidateName(after);
+		if (name) return { base: candidate, rest: name };
+	}
+	return undefined;
+}
+
+function matchParenthesizedUnit(text: string): { unit: string; name: string } | undefined {
+	if (!text.startsWith('(')) return undefined;
+	const closeIdx = text.indexOf(')');
+	if (closeIdx <= 1) return undefined;
+	const inner = text.slice(1, closeIdx);
+	if (inner.includes('(')) return undefined;
+	const afterParen = text.slice(closeIdx + 1);
+	if (!afterParen.startsWith(' ') && !afterParen.startsWith('\t')) return undefined;
+	const rawUnit = cleanText(inner).slice(0, 40).trim();
+	if (!rawUnit) return undefined;
+
+	const annotations = normalizeUnitAnnotation(rawUnit);
+	const hasSizeAnnotation = annotations.some((entry) =>
+		Boolean(normalizeQuantityUnitClause(entry))
+	);
+	if (annotations.length === 0 || hasSizeAnnotation) {
+		const containerAfterParen = matchLeadingContainerBase(afterParen);
+		if (containerAfterParen) {
+			const resolvedContainer = unitInfo(`${containerAfterParen.base} (${rawUnit})`);
+			return {
+				unit: resolvedContainer.display.slice(0, 40),
+				name: containerAfterParen.rest
+			};
+		}
+	}
+
+	const candidateName = cleanCandidateName(afterParen);
+	if (!candidateName) return undefined;
+	const resolved = unitInfo(rawUnit);
+	return { unit: resolved.display.slice(0, 40), name: candidateName };
+}
+
+function matchAdjacentSizedContainer(text: string): { unit: string; name: string } | undefined {
+	const normalized = normalizeGroupedDigits(text);
+	const qty = consumeSingleNumber(normalized);
+	if (!qty || !(qty.value > 0)) return undefined;
+	const afterQty = normalized.slice(qty.length).replace(/^[\s\-–—]+/, '');
+	if (!afterQty) return undefined;
+	const lowerAfterQty = afterQty.toLowerCase();
+	for (const alias of sortedUnitAliases) {
+		if (MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		const info = unitAliases[alias];
+		if (info.dimension !== 'mass' && info.dimension !== 'volume') continue;
+		if (!lowerAfterQty.startsWith(alias)) continue;
+		const afterSizeUnit = afterQty.slice(alias.length);
+		if (!/^\.?\s+/.test(afterSizeUnit)) continue;
+		const container = matchLeadingContainerBase(afterSizeUnit.replace(/^\.?\s+/, ''));
+		if (container) {
+			const resolved = unitInfo(
+				`${container.base} (${roundParsedQuantity(qty.value)} ${info.display})`
+			);
+			return { unit: resolved.display.slice(0, 40), name: container.rest };
+		}
+	}
+	return undefined;
+}
+
+function matchUnitAlias(
+	text: string,
+	excludeModifiers: boolean
+): { unit: string; name: string } | undefined {
+	const parenMatch = matchParenthesizedUnit(text);
+	if (parenMatch) return parenMatch;
+
+	const lowerText = text.toLowerCase();
+	for (const alias of sortedUnitAliases) {
+		if (excludeModifiers && MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		if (alias === 'whole' && isCompoundWholeName(text)) continue;
+		if ((alias === 'egg' || alias === 'eggs') && isCompoundEggName(text)) continue;
+		if (!lowerText.startsWith(alias)) continue;
+		const afterAlias = text.slice(alias.length);
+		if (!/^\.?\s+/.test(afterAlias)) continue;
+		const trimmedAfterAlias = afterAlias.replace(/^\.?\s+/, '');
+		if (
+			unitAliases[alias].system === 'count' &&
+			!MODIFIER_UNIT_ALIASES.has(alias) &&
+			trimmedAfterAlias.startsWith('(')
+		) {
+			const closeIdx = trimmedAfterAlias.indexOf(')');
+			if (closeIdx > 1 && !trimmedAfterAlias.slice(1, closeIdx).includes('(')) {
+				const parenPart = trimmedAfterAlias.slice(0, closeIdx + 1);
+				const afterParen = trimmedAfterAlias.slice(closeIdx + 1);
+				if (afterParen.startsWith(' ') || afterParen.startsWith('\t')) {
+					const nameAfterParen = cleanCandidateName(afterParen);
+					if (nameAfterParen) {
+						const inner = cleanText(parenPart.slice(1, -1));
+						const annotations = normalizeUnitAnnotation(inner);
+						const hasSizeAnnotation = annotations.some((entry) =>
+							Boolean(normalizeQuantityUnitClause(entry))
+						);
+						if (annotations.length === 0 || hasSizeAnnotation || SIZED_CONTAINER_BASES.has(alias)) {
+							const combined = unitInfo(`${unitAliases[alias].display} ${parenPart}`);
+							return {
+								unit: combined.display.slice(0, 40),
+								name: nameAfterParen
+							};
+						}
+					}
+				}
+			}
+		}
+		const candidateName = cleanCandidateName(afterAlias);
+		if (candidateName) {
+			return {
+				unit: unitAliases[alias].display,
+				name: candidateName
+			};
+		}
+	}
+	return undefined;
+}
+
+function stripTrailingPreparationClauses(text: string): string {
+	if (!text.includes(',')) return text;
+	const chunks = splitUnprotectedLineCommas(text);
+	if (chunks.length <= 1) return text;
+	let keepCount = chunks.length;
+	while (keepCount > 1) {
+		const tail = chunks[keepCount - 1].trim();
+		if (tail && isPreparationClause(tail)) {
+			keepCount -= 1;
+		} else {
+			break;
+		}
+	}
+	if (keepCount === chunks.length) return text;
+	const head = chunks.slice(0, keepCount).join(',').trim();
+	return head || text;
 }
 
 function isBracketOnlySegment(value: string): boolean {
@@ -270,30 +1605,23 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	if (!working || isBracketOnlySegment(working)) return undefined;
 
 	let category = 'Pantry';
-	if (working.endsWith(']')) {
-		let openBracket = -1;
-		for (let i = working.length - 2; i >= 0; i -= 1) {
-			const ch = working[i];
-			if (ch === ']') break;
-			if (ch === '[') {
-				openBracket = i;
-				break;
-			}
-		}
-		if (openBracket > 0) {
-			const itemText = working.slice(0, openBracket).trim();
-			if (itemText) {
-				const parsedCategory = working
-					.slice(openBracket + 1, -1)
-					.trim()
-					.replace(/\s+/g, ' ')
-					.slice(0, 60);
-				working = itemText.replace(/[.,;:]$/, '').trim();
-				if (parsedCategory) category = parsedCategory;
-			}
+	const outerBracket = extractTrailingCategoryBracket(working);
+	const hadOuterCategory = outerBracket.body !== working;
+	working = outerBracket.body;
+	if (outerBracket.category) category = outerBracket.category;
+
+	const strippedPrep = stripTrailingPreparationClauses(working);
+	if (strippedPrep !== working) {
+		working = strippedPrep.replace(/[.,;:]$/, '').trim();
+		if (!hadOuterCategory) {
+			const innerBracket = extractTrailingCategoryBracket(working);
+			working = innerBracket.body;
+			if (innerBracket.category) category = innerBracket.category;
 		}
 	}
-	if (!working || /^[\d\s\/⁄.\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) return undefined;
+	if (!working || /^[\d\s\/⁄.,\-\u2013\u2014¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) {
+		return undefined;
+	}
 
 	const leading = parseLeadingQuantity(working);
 	if (!leading) {
@@ -302,28 +1630,31 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	}
 	if (!(leading.quantity > 0)) return undefined;
 
-	const { quantity, rest } = leading;
-	const lowerRest = rest.toLowerCase();
-	for (const alias of sortedUnitAliases) {
-		if (!lowerRest.startsWith(alias)) continue;
-		const afterAlias = rest.slice(alias.length);
-		if (!/^\.?\s+/.test(afterAlias)) continue;
-		let candidateName = afterAlias.replace(/^\.?\s+/, '').trim();
-		if (/^of$/i.test(candidateName)) candidateName = '';
-		else candidateName = candidateName.replace(/^of\s+/i, '').trim();
-		candidateName = candidateName
-			.replace(/[.,;:]$/, '')
-			.trim()
-			.slice(0, 100)
-			.trim();
-		if (candidateName) {
+	const { quantity } = leading;
+	const rest = leading.rest.replace(/^(?:[xX](?:\s+|$)|\u00d7\s*)/, '').trim();
+	if (!rest) return undefined;
+
+	const sizePrefix = /^(?:extra[- ]large|small|medium|large|whole)\s+(.+)$/i.exec(rest);
+	if (sizePrefix) {
+		const realUnitAfterSize = matchUnitAlias(sizePrefix[1].trim(), true);
+		if (realUnitAfterSize) {
 			return {
-				name: candidateName,
+				name: realUnitAfterSize.name,
 				quantity,
-				unit: unitAliases[alias].display,
+				unit: realUnitAfterSize.unit,
 				category
 			};
 		}
+	}
+
+	const matchedUnit = matchUnitAlias(rest, false) ?? matchAdjacentSizedContainer(rest);
+	if (matchedUnit) {
+		return {
+			name: matchedUnit.name,
+			quantity,
+			unit: matchedUnit.unit,
+			category
+		};
 	}
 
 	const fallbackName = rest
@@ -336,9 +1667,48 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 }
 
 export function splitIngredientSegments(input: string): string[] {
-	const segments: string[] = [];
 	const length = input.length;
+	if (length === 0) return [''];
+
+	const thousandsMask = input.includes(',') ? computeThousandsMask(input) : undefined;
+	const parenMask = input.includes('(') ? computeBalancedParenMask(input) : undefined;
+
+	const advanceBracketCursor = (cursor: number, minPos: number): number => {
+		let pos = cursor < minPos ? minPos : cursor;
+		while (pos < length) {
+			const code = input.charCodeAt(pos);
+			if (code === 91 || code === 93) break;
+			pos += 1;
+		}
+		return pos;
+	};
+
+	const isProtectedDelimiterRun = (
+		start: number,
+		end: number,
+		bCursor: number
+	): { protected: boolean; nextBracketCursor: number } => {
+		const nextBC = advanceBracketCursor(bCursor, end);
+		if (nextBC < length && input.charCodeAt(nextBC) === 93) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		if (parenMask && parenMask[start] === 1) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		if (
+			thousandsMask &&
+			end === start + 1 &&
+			input.charCodeAt(start) === 44 &&
+			thousandsMask[start] === 1
+		) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		return { protected: false, nextBracketCursor: nextBC };
+	};
+
+	const segments: string[] = [];
 	let segmentStart = 0;
+	let hasIngredientHead = false;
 	let bracketCursor = 0;
 	let i = 0;
 
@@ -351,18 +1721,59 @@ export function splitIngredientSegments(input: string): string[] {
 		while (runEnd < length && isIngredientDelimiter(input.charCodeAt(runEnd))) {
 			runEnd += 1;
 		}
-		if (bracketCursor < runEnd) bracketCursor = runEnd;
-		while (bracketCursor < length) {
-			const code = input.charCodeAt(bracketCursor);
-			if (code === 91 || code === 93) break;
-			bracketCursor += 1;
-		}
-		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
+		const runCheck = isProtectedDelimiterRun(i, runEnd, bracketCursor);
+		bracketCursor = runCheck.nextBracketCursor;
+		if (runCheck.protected) {
 			i = runEnd;
 			continue;
 		}
+
+		if (runEnd === i + 1 && input.charCodeAt(i) === 44) {
+			if (!hasIngredientHead) {
+				const headTrimmed = input.slice(segmentStart, i).trim();
+				if (headTrimmed && !isBracketOnlySegment(headTrimmed)) {
+					hasIngredientHead = true;
+				}
+			}
+			if (hasIngredientHead) {
+				let cursor = runEnd;
+				let peekBC = bracketCursor;
+				while (cursor < length) {
+					if (!isIngredientDelimiter(input.charCodeAt(cursor))) {
+						cursor += 1;
+						continue;
+					}
+					let nextRunEnd = cursor + 1;
+					while (nextRunEnd < length && isIngredientDelimiter(input.charCodeAt(nextRunEnd))) {
+						nextRunEnd += 1;
+					}
+					const peek = isProtectedDelimiterRun(cursor, nextRunEnd, peekBC);
+					peekBC = peek.nextBracketCursor;
+					if (peek.protected) {
+						cursor = nextRunEnd;
+						continue;
+					}
+					break;
+				}
+				const nextClause = input.slice(runEnd, cursor).trim();
+				const { body } = extractTrailingCategoryBracket(nextClause);
+				if (isPreparationClause(body)) {
+					bracketCursor = peekBC;
+					i = cursor;
+					continue;
+				}
+				segments.push(input.slice(segmentStart, i));
+				segmentStart = runEnd;
+				hasIngredientHead = false;
+				bracketCursor = peekBC;
+				i = cursor;
+				continue;
+			}
+		}
+
 		segments.push(input.slice(segmentStart, i));
 		segmentStart = runEnd;
+		hasIngredientHead = false;
 		i = runEnd;
 	}
 

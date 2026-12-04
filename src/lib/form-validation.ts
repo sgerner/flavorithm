@@ -1,4 +1,4 @@
-import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { formatRecipeQuantity, parseIngredientLine, splitIngredientSegments } from './domain.ts';
 import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
@@ -7,6 +7,7 @@ import {
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
+	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
 	isPublicHttpsUrl,
 	isValidServings,
@@ -196,6 +197,40 @@ export function validatePassword(
 	return '';
 }
 
+export function validatePantryDraft(draft: {
+	name: string;
+	quantity: number | string | null | undefined;
+	unit: string;
+	category: string;
+	expires: string;
+}) {
+	const name = draft.name.trim();
+	const quantity =
+		draft.quantity == null || String(draft.quantity).trim() === '' ? 0 : Number(draft.quantity);
+	const expiry = draft.expires.trim();
+	const parsedExpiry = new Date(`${expiry}T00:00:00Z`);
+	return {
+		name: !name
+			? 'Enter an ingredient name.'
+			: name.length > 200
+				? 'Use 200 characters or fewer.'
+				: '',
+		quantity:
+			!Number.isFinite(quantity) || quantity < 0 || quantity > MAX_INGREDIENT_QUANTITY
+				? 'Enter an amount from 0 to 1,000,000.'
+				: '',
+		unit: draft.unit.trim().length > 40 ? 'Use 40 characters or fewer.' : '',
+		category: draft.category.trim().length > 100 ? 'Use 100 characters or fewer.' : '',
+		expires:
+			expiry &&
+			(!/^\d{4}-\d{2}-\d{2}$/.test(expiry) ||
+				Number.isNaN(parsedExpiry.getTime()) ||
+				parsedExpiry.toISOString().slice(0, 10) !== expiry)
+				? 'Enter a valid best-before date.'
+				: ''
+	};
+}
+
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
 	let hasToken = false;
@@ -376,10 +411,19 @@ export function validateRecipeDraftFields(
 		if (
 			typeof item.quantity !== 'number' ||
 			!Number.isFinite(item.quantity) ||
-			item.quantity <= 0 ||
-			item.quantity > MAX_INGREDIENT_QUANTITY
+			item.quantity <= 0
 		) {
-			row.quantity = `Enter a quantity above 0 (up to 1,000,000) for ingredient ${index + 1}.`;
+			row.quantity = `Enter a quantity from 0.000001 to 1,000,000 for ingredient ${index + 1}.`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity < MIN_INGREDIENT_QUANTITY) {
+			const formattedQty = formatRecipeQuantity(item.quantity);
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) is below the 0.000001 minimum. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a smaller unit).`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity > MAX_INGREDIENT_QUANTITY) {
+			const formattedQty = item.quantity.toLocaleString('en-US', { maximumFractionDigits: 2 });
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) exceeds the 1,000,000 limit. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a larger unit).`;
 			record(`Quantity for ingredient ${index + 1}`);
 		}
 		if (!unit) {
