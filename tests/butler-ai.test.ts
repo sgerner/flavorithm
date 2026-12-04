@@ -427,3 +427,54 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 		'broth-2': 2
 	});
 });
+
+test('butler chat prompt resolves selectedRecipeId references and preserves recipe ID on adaptations', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const pinned = structuredClone(kitchen.recipes[0]);
+	const adapted = {
+		...pinned,
+		tags: [...pinned.tags, 'Vegan', 'Spicy'],
+		ingredients: [...pinned.ingredients, { name: 'crushed red pepper', quantity: 0.5, unit: 'tsp' }]
+	};
+
+	const result = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Make this recipe vegan and spicier.' }],
+			context: JSON.stringify({
+				...kitchen,
+				selectedRecipeId: pinned.id,
+				today: '2026-10-23'
+			})
+		},
+		provider(
+			{
+				reply: 'I have prepared a vegan, briskly spiced revision for your review.',
+				commands: [{ type: 'recipe.upsert', recipe: adapted }]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /When selectedRecipeId is set in context/);
+				assert.match(system, /"this recipe"/);
+				assert.match(system, /"step 2"/);
+				assert.match(
+					system,
+					/preserve selectedRecipeId as recipe\.id along with unchanged fields on recipe\.upsert adaptations/
+				);
+				assert.match(
+					String(body.messages[1].content),
+					new RegExp(`"selectedRecipeId":"${pinned.id}"`)
+				);
+			}
+		)
+	)) as { reply: string; commands: unknown[] };
+
+	const applied = applyButlerCommands(kitchen, result.commands).state;
+	const updated = applied.recipes.find((recipe) => recipe.id === pinned.id);
+	assert.ok(updated);
+	assert.equal(applied.recipes.length, kitchen.recipes.length);
+	assert.ok(updated.tags.includes('Vegan'));
+	assert.ok(updated.ingredients.some((item) => item.name === 'crushed red pepper'));
+});

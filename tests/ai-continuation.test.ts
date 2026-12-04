@@ -11,6 +11,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -746,6 +747,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -1585,6 +1587,7 @@ function compileSvelteServerComponent(
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -1702,6 +1705,7 @@ function renderContinuationPage(setup: (api: PageContinuationApi) => void): stri
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -2232,6 +2236,7 @@ test('handleWindowKeydown Escape invokes RecipeEditor.requestCancel so unsaved d
 					if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
 						return {};
 					if (id === '@lucide/svelte') return iconProxy;
+					if (id === '#lib/aria-labels.ts') return ariaLabelsMod;
 					if (id === '#lib/cover-upload.ts') return coverUploadMod;
 					if (id === '#lib/focus.ts')
 						return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
