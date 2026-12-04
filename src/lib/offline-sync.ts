@@ -116,7 +116,8 @@ function rememberValidatedSlot(
 	storageKey: string,
 	raw: string,
 	pending: PendingKitchen,
-	slotCache?: PendingSlotCache
+	slotCache?: PendingSlotCache,
+	alreadyIsolated = false
 ): void {
 	if (!slotCache) return;
 	if (
@@ -136,26 +137,55 @@ function rememberValidatedSlot(
 		const oldest = slotCache.keys().next().value;
 		if (oldest !== undefined) slotCache.delete(oldest);
 	}
+	const clonedBase = alreadyIsolated ? pending.base : cloneJsonValue(pending.base);
+	const clonedLocal =
+		pending.local === pending.base
+			? clonedBase
+			: shareStateRefsAgainst(
+					clonedBase,
+					alreadyIsolated ? pending.local : cloneJsonValue(pending.local)
+				);
+	const clonedFoldedFrom = pending.foldedFrom
+		? pending.foldedFrom.map((ref) => ({ ...ref }))
+		: undefined;
 	slotCache.set(storageKey, {
 		raw,
 		userId: pending.userId,
 		householdId: pending.householdId,
-		pending: cloneJsonValue(pending)
+		pending: {
+			...pending,
+			base: clonedBase,
+			local: clonedLocal,
+			...(clonedFoldedFrom ? { foldedFrom: clonedFoldedFrom } : {})
+		}
 	});
+}
+
+function shallowClonePendingEnvelope(pending: PendingKitchen): PendingKitchen {
+	return {
+		...pending,
+		...(pending.foldedFrom ? { foldedFrom: pending.foldedFrom.map((ref) => ({ ...ref })) } : {})
+	};
 }
 
 function parsePendingSlot(
 	storageKey: string,
 	raw: string,
 	user: User,
-	slotCache?: PendingSlotCache
+	slotCache?: PendingSlotCache,
+	readonlySlots = false
 ): PendingKitchen | null {
 	const cached = readCachedSlot(storageKey, raw, user, slotCache);
-	if (cached) return cloneJsonValue(cached);
+	if (cached) {
+		return readonlySlots ? shallowClonePendingEnvelope(cached) : cloneJsonValue(cached);
+	}
 	const parsed = parsePending(JSON.parse(raw), user);
 	if (!parsed) return null;
 	rememberValidatedSlot(storageKey, raw, parsed, slotCache);
-	return slotCache ? cloneJsonValue(parsed) : parsed;
+	if (!slotCache) return parsed;
+	const stored = readCachedSlot(storageKey, raw, user, slotCache);
+	if (stored && readonlySlots) return shallowClonePendingEnvelope(stored);
+	return cloneJsonValue(stored ?? parsed);
 }
 
 /**
@@ -388,9 +418,10 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 export function readPendingJournal(
 	storage: StorageLike,
 	user: User,
-	options?: { slotCache?: PendingSlotCache }
+	options?: { slotCache?: PendingSlotCache; readonlySlots?: boolean }
 ): PendingJournalRead {
 	const slotCache = options?.slotCache;
+	const readonlySlots = Boolean(options?.readonlySlots);
 	const byWriter = new Map<string, PendingJournalRecord>();
 	let error = '';
 	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
@@ -399,7 +430,7 @@ export function readPendingJournal(
 			const mainKey = key(user);
 			serialized = storage.getItem(mainKey);
 			if (serialized === null) return { records: [], error: '' };
-			const pending = parsePendingSlot(mainKey, serialized, user, slotCache);
+			const pending = parsePendingSlot(mainKey, serialized, user, slotCache, readonlySlots);
 			if (!pending) {
 				slotCache?.delete(mainKey);
 				quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
@@ -437,7 +468,7 @@ export function readPendingJournal(
 				raw = storage.getItem(storageKey);
 				if (raw === null) continue;
 				const writerId = decodeURIComponent(rawSuffix);
-				const pending = parsePendingSlot(storageKey, raw, user, slotCache);
+				const pending = parsePendingSlot(storageKey, raw, user, slotCache, readonlySlots);
 				if (!writerId || !pending || pending.writerId !== writerId) {
 					slotCache?.delete(storageKey);
 					quarantineSlot(storage, user, storageKey, writerId || rawSuffix || 'empty', raw);
@@ -460,7 +491,7 @@ export function readPendingJournal(
 		try {
 			serialized = storage.getItem(mainKey);
 			if (serialized !== null) {
-				const pending = parsePendingSlot(mainKey, serialized, user, slotCache);
+				const pending = parsePendingSlot(mainKey, serialized, user, slotCache, readonlySlots);
 				if (!pending) {
 					slotCache?.delete(mainKey);
 					quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
@@ -498,7 +529,7 @@ export function readPendingJournal(
 export function writePending(
 	storage: StorageLike,
 	pending: PendingKitchen,
-	options?: { prevalidated?: boolean; slotCache?: PendingSlotCache }
+	options?: { prevalidated?: boolean; alreadyIsolated?: boolean; slotCache?: PendingSlotCache }
 ): void {
 	const storageKey = key({ id: pending.userId, householdId: pending.householdId });
 	const raw = JSON.stringify(pending);
@@ -506,7 +537,7 @@ export function writePending(
 	const slotCache = options?.slotCache;
 	if (!slotCache) return;
 	if (options?.prevalidated || (isKitchenState(pending.base) && isKitchenState(pending.local))) {
-		rememberValidatedSlot(storageKey, raw, pending, slotCache);
+		rememberValidatedSlot(storageKey, raw, pending, slotCache, Boolean(options?.alreadyIsolated));
 	} else {
 		slotCache.delete(storageKey);
 	}
@@ -515,7 +546,7 @@ export function writePending(
 export function writePendingJournal(
 	storage: StorageLike,
 	pending: PendingKitchen,
-	options?: { prevalidated?: boolean; slotCache?: PendingSlotCache }
+	options?: { prevalidated?: boolean; alreadyIsolated?: boolean; slotCache?: PendingSlotCache }
 ): void {
 	if (!pending.writerId)
 		throw new Error('A writer ID is required for a durable offline journal entry.');
@@ -525,7 +556,7 @@ export function writePendingJournal(
 	const slotCache = options?.slotCache;
 	if (!slotCache) return;
 	if (options?.prevalidated || (isKitchenState(pending.base) && isKitchenState(pending.local))) {
-		rememberValidatedSlot(storageKey, raw, pending, slotCache);
+		rememberValidatedSlot(storageKey, raw, pending, slotCache, Boolean(options?.alreadyIsolated));
 	} else {
 		slotCache.delete(storageKey);
 	}
@@ -715,7 +746,7 @@ function shareCollectionRefsAgainst(
 	return sharedArr;
 }
 
-function shareStateRefsAgainst(
+export function shareStateRefsAgainst(
 	primaryRef: AppState,
 	targetState: AppState,
 	fallbackRef?: AppState
