@@ -650,6 +650,52 @@ test('parseQuickShoppingItems delegates to canonical domain units, supports mixe
 		}
 	);
 
+	// Optional trailing [Category] tags attach canonical/custom categories without breaking comma handling
+	let tagId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 avocados [Produce], 1 qt milk [dairy]', {
+			createId: () => `tag-${++tagId}`
+		}),
+		{
+			items: [
+				{
+					id: 'tag-1',
+					name: 'avocados',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					category: 'Produce'
+				},
+				{
+					id: 'tag-2',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs'
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('tahini [Oils, condiments]', {
+			split: true,
+			createId: () => 'tag-comma'
+		}),
+		{
+			items: [
+				{
+					id: 'tag-comma',
+					name: 'tahini',
+					quantity: 1,
+					unit: 'each',
+					checked: false,
+					category: 'Oils, condiments'
+				}
+			]
+		}
+	);
+
 	// Zero quantities return an actionable error in typed, voice, and mixed modes
 	assert.deepEqual(parseQuickShoppingItems('0 lemons'), {
 		items: [],

@@ -1,4 +1,4 @@
-import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { formatRecipeQuantity, parseIngredientLine, splitIngredientSegments } from './domain.ts';
 import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
@@ -7,6 +7,7 @@ import {
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
 	MAX_SERVINGS,
+	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
 	isPublicHttpsUrl,
 	isValidServings,
@@ -384,10 +385,19 @@ export function validateRecipeDraftFields(
 		if (
 			typeof item.quantity !== 'number' ||
 			!Number.isFinite(item.quantity) ||
-			item.quantity <= 0 ||
-			item.quantity > MAX_INGREDIENT_QUANTITY
+			item.quantity <= 0
 		) {
-			row.quantity = `Enter a quantity above 0 (up to 1,000,000) for ingredient ${index + 1}.`;
+			row.quantity = `Enter a quantity from 0.000001 to 1,000,000 for ingredient ${index + 1}.`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity < MIN_INGREDIENT_QUANTITY) {
+			const formattedQty = formatRecipeQuantity(item.quantity);
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) is below the 0.000001 minimum. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a smaller unit).`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity > MAX_INGREDIENT_QUANTITY) {
+			const formattedQty = item.quantity.toLocaleString('en-US', { maximumFractionDigits: 2 });
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) exceeds the 1,000,000 limit. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a larger unit).`;
 			record(`Quantity for ingredient ${index + 1}`);
 		}
 		if (!unit) {

@@ -1,4 +1,5 @@
 import {
+	canonicalizePantryCategory,
 	hasNonPositiveLeadingQuantity,
 	parseIngredientLine,
 	roundShoppingQuantity
@@ -38,6 +39,14 @@ export function isVoiceTargetActive(
 	return view.modal === target;
 }
 
+function stripTrailingChars(value: string, chars: string): string {
+	let end = value.length;
+	while (end > 0 && chars.includes(value[end - 1])) {
+		end -= 1;
+	}
+	return end === value.length ? value : value.slice(0, end);
+}
+
 export function appendVoiceTranscript(
 	current: string,
 	transcript: string,
@@ -47,7 +56,7 @@ export function appendVoiceTranscript(
 	const incoming = transcript.trim();
 	if (!incoming) return maxLength !== undefined ? current.slice(0, maxLength) : current;
 	const existing =
-		separator === '\n' ? current.replace(/\s+$/, '') : current.replace(/[\s,;.]+$/, '');
+		separator === '\n' ? current.trimEnd() : stripTrailingChars(current, ' \t\r\n,;.').trimEnd();
 	const merged = existing ? `${existing}${separator}${incoming}` : incoming;
 	return maxLength !== undefined ? merged.slice(0, maxLength) : merged;
 }
@@ -63,25 +72,91 @@ export type QuickShoppingParseResult = {
 	error?: string;
 };
 
+function isQuickShoppingDelimiter(code: number): boolean {
+	return code === 44 || code === 59 || code === 10 || code === 13;
+}
+
+function splitQuickShoppingSegments(chunk: string): string[] {
+	const length = chunk.length;
+	if (length === 0) return [];
+	const segments: string[] = [];
+	let segmentStart = 0;
+	let bracketCursor = 0;
+	let i = 0;
+	while (i < length) {
+		if (!isQuickShoppingDelimiter(chunk.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		let runEnd = i + 1;
+		while (runEnd < length && isQuickShoppingDelimiter(chunk.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		if (bracketCursor < runEnd) bracketCursor = runEnd;
+		while (bracketCursor < length) {
+			const code = chunk.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && chunk.charCodeAt(bracketCursor) === 93) {
+			i = runEnd;
+			continue;
+		}
+		const part = chunk.slice(segmentStart, i).trim();
+		if (part) segments.push(part);
+		segmentStart = runEnd;
+		i = runEnd;
+	}
+	const tail = chunk.slice(segmentStart).trim();
+	if (tail) segments.push(tail);
+	return segments;
+}
+
+function extractQuickShoppingCategory(raw: string): {
+	body: string;
+	category?: string;
+} {
+	const trimmed = raw.trim();
+	if (!trimmed.endsWith(']')) return { body: trimmed };
+	let openBracket = -1;
+	for (let i = trimmed.length - 2; i >= 0; i -= 1) {
+		const ch = trimmed[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return { body: trimmed };
+	const body = stripTrailingChars(trimmed.slice(0, openBracket).trim(), '.,;:').trim();
+	if (!body) return { body: trimmed };
+	const rawCategory = trimmed
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 100);
+	return rawCategory ? { body, category: canonicalizePantryCategory(rawCategory) } : { body };
+}
+
 function parseQuickShoppingChunk(
 	chunk: string,
 	split: boolean,
 	createId: () => string
 ): QuickShoppingParseResult {
-	const segments = (split ? chunk.split(/[,;\r\n]+(?![^\[\]]*\])/) : [chunk])
-		.map((segment) => segment.trim())
-		.filter(Boolean);
+	const segments = split ? splitQuickShoppingSegments(chunk) : [chunk.trim()].filter(Boolean);
 	const items: ShoppingItem[] = [];
 	for (let i = 0; i < segments.length; i++) {
-		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
+		let value = split ? stripTrailingChars(segments[i], '.').trim() : segments[i];
 		if (split && segments.length > 1 && i > 0) {
 			value = value.replace(/^([-*•]\s+)?and\s+/i, '$1').trim();
 		}
 		if (!value) continue;
-		if (hasNonPositiveLeadingQuantity(value)) {
+		const tagged = extractQuickShoppingCategory(value);
+		if (!tagged.body) continue;
+		if (hasNonPositiveLeadingQuantity(tagged.body)) {
 			return { items: [], error: 'Enter a quantity above zero.' };
 		}
-		const parsed = parseIngredientLine(value, { maxNameLength: 200 });
+		const parsed = parseIngredientLine(tagged.body, { maxNameLength: 200 });
 		if (!parsed) continue;
 		const quantity = Math.min(1_000_000, roundShoppingQuantity(parsed.quantity) || parsed.quantity);
 		items.push({
@@ -89,7 +164,8 @@ function parseQuickShoppingChunk(
 			name: parsed.name,
 			quantity,
 			unit: parsed.unit.slice(0, 40),
-			checked: false
+			checked: false,
+			...(tagged.category ? { category: tagged.category } : {})
 		});
 	}
 	return { items };
@@ -103,19 +179,28 @@ export function parseQuickShoppingItems(
 		typeof options === 'function' ? { createId: options } : (options ?? {});
 	const createId = resolvedOptions.createId ?? (() => globalThis.crypto.randomUUID());
 	const split = resolvedOptions.split ?? true;
-	const prefix = resolvedOptions.typedPrefix?.replace(/[\s,;.]+$/, '').trim() ?? '';
+	const prefix = resolvedOptions.typedPrefix
+		? stripTrailingChars(resolvedOptions.typedPrefix, ' \t\r\n,;.').trim()
+		: '';
 	if (split && prefix) {
 		const trimmed = input.trim();
-		if (trimmed.replace(/[\s,;.]+$/, '').trim() === prefix) {
+		if (stripTrailingChars(trimmed, ' \t\r\n,;.').trim() === prefix) {
 			return parseQuickShoppingChunk(prefix, false, createId);
 		}
 		if (trimmed.startsWith(prefix)) {
-			const remainder = trimmed.slice(prefix.length);
-			const separatorMatch = /^\s*[,;\r\n]+\s*(.*)$/s.exec(remainder);
-			if (separatorMatch) {
+			let idx = prefix.length;
+			while (idx < trimmed.length && (trimmed[idx] === ' ' || trimmed[idx] === '\t')) {
+				idx += 1;
+			}
+			let sawSeparator = false;
+			while (idx < trimmed.length && isQuickShoppingDelimiter(trimmed.charCodeAt(idx))) {
+				sawSeparator = true;
+				idx += 1;
+			}
+			if (sawSeparator) {
 				const prefixResult = parseQuickShoppingChunk(prefix, false, createId);
 				if (prefixResult.error) return prefixResult;
-				const suffixResult = parseQuickShoppingChunk(separatorMatch[1], true, createId);
+				const suffixResult = parseQuickShoppingChunk(trimmed.slice(idx).trim(), true, createId);
 				if (suffixResult.error) return suffixResult;
 				return { items: [...prefixResult.items, ...suffixResult.items] };
 			}
@@ -291,11 +376,11 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 	const text = incoming.trim();
 	if (!text) return target === 'import' ? current.slice(0, 20000) : current;
 	if (target === 'import') {
-		const base = current.replace(/\s+$/, '');
+		const base = current.trimEnd();
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
 	const maxLength = target === 'shopping' ? 2000 : 20000;
-	const cleaned = text.replace(/\.+$/, '').trim();
+	const cleaned = stripTrailingChars(text, '.').trim();
 	if (!cleaned) return current.slice(0, maxLength);
 	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }

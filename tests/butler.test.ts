@@ -202,12 +202,32 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 15);
+	assert.equal(variants.length, 17);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
 	assert.equal(recipeComplete.properties.servings.minimum, 1);
 	assert.equal(recipeComplete.properties.servings.maximum, 10000);
+
+	const recipeDuplicate = variants.find(
+		(item) => item.properties.type.const === 'recipe.duplicate'
+	)!;
+	assert.deepEqual(recipeDuplicate.required, ['type', 'id']);
+	assert.deepEqual(recipeDuplicate.properties.servings, {
+		description: 'Optional target whole serving count (1–10,000) to scale the duplicated draft.',
+		type: 'integer',
+		minimum: 1,
+		maximum: 10000
+	});
+
+	const recipeShare = variants.find((item) => item.properties.type.const === 'recipe.share')!;
+	assert.deepEqual(recipeShare.required, ['type', 'id']);
+	assert.deepEqual(recipeShare.properties.servings, {
+		description: 'Optional target whole serving count (1–10,000) to scale shared ingredients.',
+		type: 'integer',
+		minimum: 1,
+		maximum: 10000
+	});
 
 	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.servings, {
@@ -1696,6 +1716,58 @@ test('butler schemas and commands preserve shopping categories, maintain pantry 
 		checked: false,
 		category: 'Canned goods'
 	});
+});
+
+test('recipe.duplicate and recipe.share validate existing IDs and serving bounds and emit effects without mutating kitchen state', () => {
+	const current = createInitialState();
+	const snapshot = structuredClone(current);
+	const savedTarget = current.recipes[0];
+	const unsavedTarget = {
+		...structuredClone(current.recipes[1]),
+		id: 'unsaved-dish',
+		saved: false
+	};
+	current.recipes.push(unsavedTarget);
+	const withUnsavedSnapshot = structuredClone(current);
+
+	const result = applyButlerCommands(current, [
+		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
+		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
+		{ type: 'recipe.share', id: savedTarget.id }
+	]);
+	assert.deepEqual(result.state, withUnsavedSnapshot);
+	assert.deepEqual(current, withUnsavedSnapshot);
+	assert.deepEqual(result.effects, [
+		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
+		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
+		{ type: 'recipe.share', id: savedTarget.id }
+	]);
+
+	// Missing recipe IDs and invalid serving counts fail validation atomically
+	assert.throws(() =>
+		applyButlerCommands(snapshot, [{ type: 'recipe.duplicate', id: 'missing-recipe' }])
+	);
+	assert.throws(() =>
+		applyButlerCommands(snapshot, [{ type: 'recipe.share', id: 'missing-recipe' }])
+	);
+	for (const invalidServings of [0, -2, 2.5, 10_001, Number.NaN]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.duplicate',
+				id: savedTarget.id,
+				servings: invalidServings
+			}).success,
+			false
+		);
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.share',
+				id: savedTarget.id,
+				servings: invalidServings
+			}).success,
+			false
+		);
+	}
 });
 
 test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {

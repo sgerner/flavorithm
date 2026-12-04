@@ -4,9 +4,15 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
+	RESET_TOKEN_SESSION_KEY,
+	clearSessionResetToken,
 	entitledChatGPTAccountId,
+	isConnectivityLogoutError,
+	persistSessionResetToken,
 	prepareGuestKitchenForAuth,
+	readSessionResetToken,
 	reconcileChatGPTPreferences,
+	resolveInitialResetToken,
 	runConcurrentModelCatalog,
 	runHouseholdTransition,
 	runLocalAuthenticateWorkflow,
@@ -988,6 +994,7 @@ async function createSettingsWorkflowHarness() {
 	const stateSchemaMod = await import('../src/lib/state-schema.ts');
 	const voiceCaptureMod = await import('../src/lib/voice-capture.ts');
 	const voiceConfigMod = await import('../src/lib/voice-config.ts');
+	const voiceControllerMod = await import('../src/lib/voice-controller.ts');
 
 	const nodeRequire = createRequire(import.meta.url);
 	const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -1167,6 +1174,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': {
 			...aiConnectionsMod,
 			buildConnectionOptions: wrappedBuildConnectionOptions
@@ -1185,6 +1193,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
@@ -1592,4 +1601,53 @@ test('same-user reopening Settings on a non-ChatGPT provider observes changed ho
 	} finally {
 		harness.cleanup();
 	}
+});
+
+test('resolveInitialResetToken stores reset tokens only in sessionStorage for tab reload reopen and clears on dismissal or managed auth', () => {
+	const sessionStorage = memoryStorage();
+	const localStorage = memoryStorage();
+
+	const fromUrl = resolveInitialResetToken({
+		urlResetToken: 'reset-tok-123',
+		managedAuth: false,
+		sessionStorage
+	});
+	assert.deepEqual(fromUrl, { resetToken: 'reset-tok-123', openResetModal: true });
+	assert.equal(sessionStorage.getItem(RESET_TOKEN_SESSION_KEY), 'reset-tok-123');
+	assert.equal(localStorage.length, 0);
+
+	// Simulating a tab reload after history.replaceState scrubbed ?reset from the URL:
+	const reloaded = resolveInitialResetToken({
+		urlResetToken: null,
+		managedAuth: false,
+		sessionStorage
+	});
+	assert.deepEqual(reloaded, { resetToken: 'reset-tok-123', openResetModal: false });
+	assert.equal(readSessionResetToken(sessionStorage), 'reset-tok-123');
+
+	// Oversized or blank tokens are ignored.
+	assert.equal(persistSessionResetToken(sessionStorage, '   '), false);
+	assert.equal(persistSessionResetToken(sessionStorage, 'x'.repeat(513)), false);
+
+	// Managed auth clears any stored session reset token.
+	const managed = resolveInitialResetToken({
+		urlResetToken: 'ignored-managed-token',
+		managedAuth: true,
+		sessionStorage
+	});
+	assert.deepEqual(managed, { resetToken: '', openResetModal: false });
+	assert.equal(readSessionResetToken(sessionStorage), '');
+
+	persistSessionResetToken(sessionStorage, 'dismiss-me');
+	clearSessionResetToken(sessionStorage);
+	assert.equal(readSessionResetToken(sessionStorage), '');
+});
+
+test('isConnectivityLogoutError distinguishes unreachable offline logout failures from HTTP error responses', () => {
+	assert.equal(isConnectivityLogoutError(new TypeError('Failed to fetch')), true);
+	assert.equal(isConnectivityLogoutError(new Error('NetworkError when attempting to fetch')), true);
+	assert.equal(
+		isConnectivityLogoutError(Object.assign(new Error('Forbidden'), { status: 403 })),
+		false
+	);
 });
