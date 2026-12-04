@@ -19,6 +19,7 @@ import {
 	refreshRecipeShopping,
 	refreshWeekShopping,
 	refreshWeeks,
+	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	shoppingDismissalLimitMessage,
 	unitInfo,
@@ -104,7 +105,8 @@ const pantry = z.object({
 	unit: z.string().max(40),
 	category: z.string().max(80),
 	expires: z.union([date, z.literal('')]).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional()
 });
 const meal = z.object({
 	id,
@@ -131,10 +133,15 @@ const shopping = z.object({
 	quantity,
 	unit: z.string().max(40),
 	checked: z.boolean(),
+	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
 	requirementKey: z.string().max(260).optional(),
 	requirementQuantity: z.number().nonnegative().max(10_000_000_000).optional(),
-	customized: z.boolean().optional()
+	customized: z.boolean().optional(),
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional(),
+	restockUnit: z.string().max(40).optional(),
+	restockSample: z.boolean().optional()
 });
 const preferences = z
 	.object({
@@ -218,6 +225,34 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 		id,
 		mode: z.enum(['detail', 'edit', 'cook']).optional()
 	}),
+	z
+		.object({
+			type: z.literal('recipe.duplicate'),
+			id: id.describe('ID of the recipe in kitchen.recipes to duplicate into the recipe editor.'),
+			servings: z
+				.number()
+				.int()
+				.min(1)
+				.max(10000)
+				.optional()
+				.describe('Optional target whole serving count (1–10,000) to scale the duplicated draft.')
+		})
+		.describe(
+			'Open a prefilled copy of an existing recipe in the recipe editor without saving yet.'
+		),
+	z
+		.object({
+			type: z.literal('recipe.share'),
+			id: id.describe('ID of the recipe in kitchen.recipes to share as plain text.'),
+			servings: z
+				.number()
+				.int()
+				.min(1)
+				.max(10000)
+				.optional()
+				.describe('Optional target whole serving count (1–10,000) to scale shared ingredients.')
+		})
+		.describe('Share, copy, or download a single recipe as plain text.'),
 	z.object({
 		type: z.literal('ui'),
 		action: z.enum([
@@ -252,7 +287,10 @@ export const ButlerResponseSchema = z.object({
 });
 export type ButlerCommand = z.infer<typeof ButlerCommandSchema>;
 export type ButlerResponse = z.infer<typeof ButlerResponseSchema>;
-export type ButlerEffect = Extract<ButlerCommand, { type: 'navigate' | 'recipe.open' | 'ui' }>;
+export type ButlerEffect = Extract<
+	ButlerCommand,
+	{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }
+>;
 
 function upsert<T extends { id: string }>(items: T[], item: T): T[] {
 	return items.some((value) => value.id === item.id)
@@ -457,8 +495,14 @@ export function applyButlerCommands(
 			}
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
-				const promoted = promoteSampleIngredient(command.item);
-				const previous = state.pantry.find((item) => item.id === promoted.id);
+				const previous = state.pantry.find((item) => item.id === command.item.id);
+				const rawPromoted = promoteSampleIngredient(command.item);
+				const restockQuantity = resolvePantryRestockBaseline(rawPromoted, previous);
+				const { restockQuantity: _prevRestock, ...promotedBase } = rawPromoted;
+				const promoted: Ingredient = {
+					...promotedBase,
+					...(restockQuantity !== undefined ? { restockQuantity } : {})
+				};
 				const added = addedNonExpiredPantryItem(previous, promoted, safeNow);
 				pantryMutations.push({
 					kind: 'upsert',
@@ -501,7 +545,7 @@ export function applyButlerCommands(
 			case 'meal.delete': {
 				requireId(state.meals, command.id);
 				const removed = state.meals.find((item) => item.id === command.id);
-				if (removed) touchedWeeks.add(weekStartForDate(removed.date));
+				if (removed && !removed.completedAt) touchedWeeks.add(weekStartForDate(removed.date));
 				state = deleteMeal(state, command.id, safeNow);
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
@@ -548,24 +592,24 @@ export function applyButlerCommands(
 			case 'shopping.upsert': {
 				flushPendingShoppingRefreshes();
 				explicitDeletedShoppingIds.delete(command.item.id);
-				const previous = state.shopping.find((value) => value.id === command.item.id);
-				const sourceKey = command.item.sourceKey ?? previous?.sourceKey;
+				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
+				const previous = state.shopping.find((value) => value.id === cleanItem.id);
+				const sourceKey = cleanItem.sourceKey ?? previous?.sourceKey;
 				const nextItem: ShoppingItem = {
-					...command.item,
+					...cleanItem,
 					...(sourceKey ? { sourceKey } : {}),
-					...((command.item.requirementKey ?? previous?.requirementKey)
-						? { requirementKey: command.item.requirementKey ?? previous?.requirementKey }
+					...((cleanItem.requirementKey ?? previous?.requirementKey)
+						? { requirementKey: cleanItem.requirementKey ?? previous?.requirementKey }
 						: {}),
-					...((command.item.requirementQuantity ?? previous?.requirementQuantity) !== undefined
+					...((cleanItem.requirementQuantity ?? previous?.requirementQuantity) !== undefined
 						? {
-								requirementQuantity:
-									command.item.requirementQuantity ?? previous?.requirementQuantity
+								requirementQuantity: cleanItem.requirementQuantity ?? previous?.requirementQuantity
 							}
 						: {})
 				};
 				if (
 					sourceKey &&
-					(command.item.customized ??
+					(cleanItem.customized ??
 						(!previous ||
 							Boolean(previous.customized) ||
 							previous.name !== nextItem.name ||
@@ -671,6 +715,8 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'recipe.open':
+			case 'recipe.duplicate':
+			case 'recipe.share':
 				requireId(state.recipes, command.id);
 				effects.push(command);
 				break;

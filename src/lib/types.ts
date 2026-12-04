@@ -8,6 +8,7 @@ export type Ingredient = {
 	category: string;
 	expires?: string;
 	sample?: boolean;
+	restockQuantity?: number;
 };
 export type RecipeIngredient = { name: string; quantity: number; unit: string };
 export type Recipe = {
@@ -62,6 +63,10 @@ export type ShoppingItem = {
 	requirementKey?: string;
 	requirementQuantity?: number;
 	customized?: boolean;
+	sample?: boolean;
+	restockQuantity?: number;
+	restockUnit?: string;
+	restockSample?: boolean;
 };
 export type Preferences = {
 	diet: string;

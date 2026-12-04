@@ -124,6 +124,11 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
 		result.push({
 			id,
 			name,
@@ -131,7 +136,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			unit,
 			category,
 			...(expires ? { expires } : {}),
-			...(sample !== undefined ? { sample } : {})
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {})
 		});
 	}
 	return result;
@@ -308,6 +314,20 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
 				: undefined;
 		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
+		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
+		const restockUnit =
+			restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
+				? raw.restockUnit.trim().slice(0, 40)
+				: undefined;
+		const restockSample =
+			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
+				? raw.restockSample
+				: undefined;
 		result.push({
 			id,
 			name,
@@ -318,7 +338,11 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			...(sourceKey !== undefined ? { sourceKey } : {}),
 			...(requirementKey !== undefined ? { requirementKey } : {}),
 			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
-			...(customized !== undefined ? { customized } : {})
+			...(customized !== undefined ? { customized } : {}),
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {}),
+			...(restockUnit !== undefined ? { restockUnit } : {}),
+			...(restockSample !== undefined ? { restockSample } : {})
 		});
 	}
 	return result;
