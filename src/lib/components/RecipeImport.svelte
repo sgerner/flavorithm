@@ -23,6 +23,10 @@
 	import { revealMotion } from '#lib/motion.ts';
 	import {
 		createDraftBaseline,
+		DRAFT_ADD_INGREDIENT_LABEL,
+		DRAFT_ADD_INGREDIENT_ROW_LABEL,
+		DRAFT_ADD_STEP_LABEL,
+		DRAFT_ADD_STEP_ROW_LABEL,
 		insertDraftItem,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
@@ -44,6 +48,7 @@
 		clearVoice,
 		voiceBusy = false,
 		voiceBlocking = voiceBusy,
+		voiceRetained = false,
 		stopVoice
 	}: {
 		session: ImportSession;
@@ -58,6 +63,7 @@
 		clearVoice?: () => void;
 		voiceBusy?: boolean;
 		voiceBlocking?: boolean;
+		voiceRetained?: boolean;
 		stopVoice?: () => void;
 	} = $props();
 	let busy = $state(false);
@@ -357,6 +363,7 @@
 			busy ||
 			reading ||
 			voiceBlocking ||
+			voiceRetained ||
 			!alive ||
 			(!url && !session.text.trim() && !session.photo)
 		)
@@ -605,7 +612,7 @@
 			<button
 				class="primary full"
 				type="submit"
-				disabled={!session.url.trim() && !session.text.trim() && !session.photo}
+				disabled={voiceRetained || (!session.url.trim() && !session.text.trim() && !session.photo)}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
@@ -616,10 +623,11 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
+				disabled={voiceRetained}
 				use:busyAction={voiceBlocking}
 				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
-					if (voiceBlocking) return;
+					if (voiceBlocking || voiceRetained) return;
 					stopVoice?.();
 					error = '';
 					captureSubmitted = false;
@@ -684,6 +692,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_INGREDIENT_LABEL}
 				disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 				onclick={() => void addIngredient()}><Plus size={17} />Add</button
 			>
@@ -771,6 +780,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_INGREDIENT_ROW_LABEL}
 			disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 			onclick={() => void addIngredient()}><Plus size={17} />Add ingredient</button
 		>
@@ -779,6 +789,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_STEP_LABEL}
 				disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 				onclick={() => void addStep()}><Plus size={17} />Add</button
 			>
@@ -835,6 +846,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_STEP_ROW_LABEL}
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 			onclick={() => void addStep()}><Plus size={17} />Add step</button
 		>

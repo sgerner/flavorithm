@@ -10,6 +10,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -136,6 +137,8 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
 	assert.equal(resolvePostSetupAction(null, false), 'none');
 	assert.equal(resolvePostSetupAction(null, true), 'none');
+	assert.equal(resolvePostSetupAction(null, false, true), 'settings');
+	assert.equal(resolvePostSetupAction(null, true, true), 'settings');
 
 	const continuations: PendingAIContinuation[] = [
 		{ kind: 'import' },
@@ -148,6 +151,8 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 	for (const continuation of continuations) {
 		assert.equal(resolvePostSetupAction(continuation, false), 'settings');
 		assert.equal(resolvePostSetupAction(continuation, true), 'resume');
+		assert.equal(resolvePostSetupAction(continuation, false, true), 'settings');
+		assert.equal(resolvePostSetupAction(continuation, true, true), 'settings');
 	}
 });
 
@@ -694,6 +699,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,

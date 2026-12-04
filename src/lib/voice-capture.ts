@@ -1,9 +1,15 @@
-import type { ShoppingItem } from './types.ts';
+import type { ShoppingItem, User } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
 export type ResumeDialog = '' | VoiceDialog;
+
+export function formatVoiceSessionIdentity(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): string {
+	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
+}
 
 export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
@@ -264,7 +270,10 @@ export function resolveClosedDialog(
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
@@ -332,7 +341,10 @@ export function resolveClosedVoiceContinuation(
 } {
 	if (
 		continuation &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
 		if (isVoiceDialog(continuation.surface)) {
 			return {
@@ -487,6 +499,14 @@ export class VoiceCapture {
 		this.setRetained(false);
 	}
 
+	private detachRecognition(recognition = this.recognition) {
+		if (!recognition) return;
+		recognition.onresult = undefined;
+		recognition.onerror = undefined;
+		recognition.onend = undefined;
+		if (this.recognition === recognition) this.recognition = undefined;
+	}
+
 	private release() {
 		clearTimeout(this.timer);
 		this.timer = undefined;
@@ -502,7 +522,9 @@ export class VoiceCapture {
 		this.cancelled = true;
 		this.stopping = true;
 		this.abort.abort();
-		this.recognition?.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
 		if (this.recorder?.state === 'recording') this.recorder.stop();
 		this.clearRetained();
 		this.release();
@@ -517,7 +539,9 @@ export class VoiceCapture {
 		this.cancelled = true;
 		this.stopping = true;
 		this.abort.abort();
-		this.recognition?.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
 		if (this.recorder?.state === 'recording') this.recorder.stop();
 		this.release();
 		this.setRetained(true);
@@ -590,6 +614,7 @@ export class VoiceCapture {
 							this.stopping = true;
 						}
 					}
+					this.detachRecognition(recognition);
 					this.release();
 					if (!this.cancelled) this.setState('idle');
 				};
