@@ -1,18 +1,36 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import {
+	validateCronExpression,
+	validateDependabotYaml,
+	validateWorkflowYaml,
+	verifyGithubConfigs
+} from '../scripts/verify-github-configs.mjs';
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
+const githubConfigsScriptPath = resolve('scripts/verify-github-configs.mjs');
+const dependabotPath = resolve('.github/dependabot.yml');
 const workflowsDirectory = resolve('.github/workflows');
 const ciWorkflowPath = resolve('.github/workflows/ci.yml');
 const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
+const packageJsonPath = resolve('package.json');
 const agentsDocPath = resolve('AGENTS.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
@@ -898,16 +916,79 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 
 	const [, publishStepsSection = ''] = publishSection.split(/\n    steps:\n/);
 	assert.match(publishStepsSection, /ref:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/);
+	assert.match(
+		publishStepsSection,
+		/uses:\s*actions\/setup-node@[0-9a-f]{40}\s+#\s*v\d+(?:\.\d+)*[\s\S]*?node-version:\s*24[\s\S]*?cache:\s*npm/
+	);
+	assert.match(publishStepsSection, /run:\s*npm ci --ignore-scripts/);
+	assert.doesNotMatch(
+		publishStepsSection,
+		/\bnpm run build\b/,
+		'publish should rely on FLAVORITHM_SMOKE_URL against the rebuilt container without a redundant host build'
+	);
 	assert.equal(
 		(
 			publishStepsSection.match(
 				/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g
 			) ?? []
 		).length,
-		2
+		5
+	);
+	assert.equal(
+		(publishStepsSection.match(/GHCR_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/g) ?? [])
+			.length,
+		1,
+		'GHCR_TOKEN must only be exposed to the final image push step'
 	);
 	assert.doesNotMatch(publishStepsSection, /github\.event\.workflow_run\.head_sha/);
 	assert.doesNotMatch(publishStepsSection, /github\.event\.inputs\.commit_sha/);
+
+	assert.equal(
+		(publishStepsSection.match(/--read-only/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+	);
+	assert.equal(
+		(publishStepsSection.match(/--cap-drop ALL/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+	);
+	assert.equal(
+		(publishStepsSection.match(/--security-opt no-new-privileges:true/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+	);
+	assert.match(
+		publishStepsSection,
+		/image="ghcr\.io\/\$\{REPOSITORY,,\}:sha-\$COMMIT_SHA"[\s\S]*?"\$image"\s+npm run readiness/
+	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5187\s+npm run test:smoke/
+	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/
+	);
+	assert.match(publishStepsSection, /--password-stdin/);
+	assert.match(
+		publishStepsSection,
+		/docker logout ghcr\.io[\s\S]*?trap\s+\w+\s+EXIT|trap\s+['"][^'"]*docker logout ghcr\.io[^'"]*['"]\s+EXIT/
+	);
+	assert.match(publishStepsSection, /GHCR_MAX_RETRIES:-3/);
+	assert.match(publishStepsSection, /401\|403[\s\S]*?denied/);
+
+	const buildIndex = publishStepsSection.indexOf('docker build ');
+	const readinessIndex = publishStepsSection.indexOf('npm run readiness');
+	const smokeIndex = publishStepsSection.indexOf('npm run test:smoke');
+	const ssoIndex = publishStepsSection.indexOf('npm run test:sso');
+	const loginIndex = publishStepsSection.indexOf('docker login ghcr.io');
+	const pushIndex = publishStepsSection.indexOf('docker push ');
+	assert.ok(buildIndex !== -1 && readinessIndex > buildIndex, 'readiness must run after build');
+	assert.ok(smokeIndex > readinessIndex, 'HTTP smoke test must run after readiness');
+	assert.ok(ssoIndex > smokeIndex, 'SSO smoke test must run after HTTP smoke test');
+	assert.ok(loginIndex > ssoIndex, 'GHCR login must run only after all container checks pass');
+	assert.ok(pushIndex > loginIndex, 'GHCR push must run after GHCR login');
 
 	const extractIfExpression = (section: string): string => {
 		const lines = section.split('\n');
@@ -1096,6 +1177,246 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 	}
 });
 
+function extractPublishStepScript(workflow: string): string {
+	const [, publishSection = ''] = workflow.split(/\n  publish:\n/);
+	const match = publishSection.match(
+		/- name: Publish commit image\n(?: {8}[A-Za-z_][A-Za-z0-9_-]*:.*\n(?: {10}.*\n)*)* {8}run: \|\n((?: {10}.*\n|\n)+)/
+	);
+	assert.ok(match?.[1], 'expected Publish commit image run: | block in container.yml');
+	return match[1]
+		.split('\n')
+		.map((line) => (line.startsWith('          ') ? line.slice(10) : line))
+		.join('\n');
+}
+
+type MockDockerStep = {
+	exitCode: number;
+	stdout?: string;
+	stderr?: string;
+};
+
+async function runPublishCommitScript(options: {
+	loginSteps?: MockDockerStep[];
+	pushSteps?: MockDockerStep[];
+	logoutExitCode?: number;
+	env?: Record<string, string | undefined>;
+}): Promise<{
+	status: number | null;
+	stdout: string;
+	stderr: string;
+	invocations: Array<{ args: string[]; stdin: string }>;
+	sleeps: string[];
+}> {
+	const workflow = readFileSync(containerWorkflowPath, 'utf8');
+	const script = extractPublishStepScript(workflow);
+	const directory = mkdtempSync(join(tmpdir(), 'flavorithm-publish-step-'));
+	const binDir = join(directory, 'bin');
+	const statePath = join(directory, 'docker-state.json');
+	const invocationsPath = join(directory, 'invocations.jsonl');
+	const sleepsPath = join(directory, 'sleeps.log');
+	const scriptFile = join(directory, 'publish-step.sh');
+
+	try {
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(
+			statePath,
+			JSON.stringify({
+				loginIndex: 0,
+				pushIndex: 0,
+				loginSteps: options.loginSteps ?? [{ exitCode: 0, stdout: 'Login Succeeded' }],
+				pushSteps: options.pushSteps ?? [{ exitCode: 0, stdout: 'sha256:deadbeef size: 1234' }],
+				logoutExitCode: options.logoutExitCode ?? 0
+			}),
+			'utf8'
+		);
+		writeFileSync(scriptFile, `set -eo pipefail\n${script}\n`, 'utf8');
+
+		const mockDockerPath = join(binDir, 'docker');
+		writeFileSync(
+			mockDockerPath,
+			`#!/usr/bin/env node
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const stdin = args.includes('--password-stdin') ? readFileSync(0, 'utf8') : '';
+appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify({ args, stdin }) + '\\n', 'utf8');
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const subcommand = args[0];
+if (subcommand === 'logout') {
+	process.exit(state.logoutExitCode ?? 0);
+}
+const key = subcommand === 'login' ? 'login' : 'push';
+const indexKey = key + 'Index';
+const stepsKey = key + 'Steps';
+const steps = state[stepsKey] || [];
+const idx = state[indexKey] || 0;
+const step = steps[Math.min(idx, steps.length - 1)] || { exitCode: 0 };
+state[indexKey] = idx + 1;
+writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(state), 'utf8');
+if (step.stdout) process.stdout.write(step.stdout + '\\n');
+if (step.stderr) process.stderr.write(step.stderr + '\\n');
+process.exit(step.exitCode ?? 0);
+`,
+			'utf8'
+		);
+		chmodSync(mockDockerPath, 0o755);
+
+		const mockSleepPath = join(binDir, 'sleep');
+		writeFileSync(
+			mockSleepPath,
+			`#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+appendFileSync(${JSON.stringify(sleepsPath)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');
+`,
+			'utf8'
+		);
+		chmodSync(mockSleepPath, 0o755);
+
+		const childEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			PATH: `${binDir}:${process.env.PATH ?? ''}`,
+			GHCR_TOKEN: testGithubToken,
+			GHCR_USER: 'sgerner',
+			COMMIT_SHA: defaultSha,
+			REPOSITORY: 'Sgerner/Flavorithm',
+			...options.env
+		};
+		for (const [key, value] of Object.entries(childEnv)) {
+			if (value === undefined) delete childEnv[key];
+		}
+
+		const { status, stdout, stderr } = await new Promise<{
+			status: number | null;
+			stdout: string;
+			stderr: string;
+		}>((resolveRun, rejectRun) => {
+			const child = spawn('bash', ['--noprofile', '--norc', scriptFile], {
+				env: childEnv,
+				stdio: ['ignore', 'pipe', 'pipe']
+			});
+			let out = '';
+			let err = '';
+			child.stdout.setEncoding('utf8');
+			child.stderr.setEncoding('utf8');
+			child.stdout.on('data', (chunk) => (out += chunk));
+			child.stderr.on('data', (chunk) => (err += chunk));
+			child.on('error', rejectRun);
+			child.on('close', (code) => resolveRun({ status: code, stdout: out, stderr: err }));
+		});
+
+		const invocations = existsSync(invocationsPath)
+			? readFileSync(invocationsPath, 'utf8')
+					.trim()
+					.split('\n')
+					.filter(Boolean)
+					.map((line) => JSON.parse(line) as { args: string[]; stdin: string })
+			: [];
+		const sleeps = existsSync(sleepsPath)
+			? readFileSync(sleepsPath, 'utf8').trim().split('\n').filter(Boolean)
+			: [];
+
+		return { status, stdout, stderr, invocations, sleeps };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+test('publish commit script retries transient GHCR login and push errors, aborts on permanent auth errors, and logs out on EXIT', async () => {
+	const recovered = await runPublishCommitScript({
+		loginSteps: [
+			{ exitCode: 1, stderr: 'Error response from daemon: 503 Service Unavailable' },
+			{ exitCode: 1, stderr: 'error parsing HTTP 429 response body: rate limit exceeded' },
+			{ exitCode: 0, stdout: 'Login Succeeded' }
+		],
+		pushSteps: [
+			{
+				exitCode: 1,
+				stdout: 'a401f8b9c403: Pushing [===>] 401.2kB/1.403MB',
+				stderr: 'received unexpected HTTP status: 502 Bad Gateway'
+			},
+			{ exitCode: 1, stderr: 'net/http: TLS handshake timeout' },
+			{ exitCode: 1, stderr: 'connection reset by peer' },
+			{ exitCode: 0, stdout: `sha-${defaultSha}: digest: sha256:abcd size: 999` }
+		]
+	});
+	assert.equal(recovered.status, 0, recovered.stderr);
+	assert.deepEqual(recovered.sleeps, ['1', '2', '1', '2', '4']);
+	const loginCalls = recovered.invocations.filter((call) => call.args[0] === 'login');
+	const pushCalls = recovered.invocations.filter((call) => call.args[0] === 'push');
+	const logoutCalls = recovered.invocations.filter((call) => call.args[0] === 'logout');
+	assert.equal(loginCalls.length, 3, '2 transient login failures + 1 success');
+	for (const call of loginCalls) {
+		assert.deepEqual(call.args, ['login', 'ghcr.io', '--username', 'sgerner', '--password-stdin']);
+		assert.equal(call.stdin, testGithubToken, 'stdin token must be supplied on every retry');
+	}
+	assert.equal(pushCalls.length, 4, '3 transient push failures + 1 success');
+	assert.deepEqual(pushCalls[0]?.args, ['push', `ghcr.io/sgerner/flavorithm:sha-${defaultSha}`]);
+	assert.equal(logoutCalls.length, 1);
+	assert.deepEqual(logoutCalls[0]?.args, ['logout', 'ghcr.io']);
+
+	const exhausted = await runPublishCommitScript({
+		loginSteps: [{ exitCode: 0 }],
+		pushSteps: [
+			{ exitCode: 1, stderr: `503 Service Unavailable (${testGithubToken})` },
+			{ exitCode: 1, stderr: '503 Service Unavailable' },
+			{ exitCode: 1, stderr: '503 Service Unavailable' },
+			{ exitCode: 1, stderr: '503 Service Unavailable' }
+		],
+		logoutExitCode: 1
+	});
+	assert.notEqual(exhausted.status, 0);
+	assert.deepEqual(exhausted.sleeps, ['1', '2', '4']);
+	assert.equal(
+		exhausted.invocations.filter((call) => call.args[0] === 'push').length,
+		4,
+		'initial attempt plus 3 retries'
+	);
+	assert.equal(
+		exhausted.invocations.filter((call) => call.args[0] === 'logout').length,
+		1,
+		'EXIT trap must still run docker logout ghcr.io'
+	);
+	assert.doesNotMatch(exhausted.stderr, new RegExp(testGithubToken));
+	assert.doesNotMatch(exhausted.stdout, new RegExp(testGithubToken));
+
+	for (const permanentLoginError of [
+		'Error response from daemon: login attempt failed with status: 401 Unauthorized',
+		'Error response from daemon: login attempt failed with status: 403 Forbidden',
+		'denied: permission_denied: read_package'
+	]) {
+		const failedLogin = await runPublishCommitScript({
+			loginSteps: [{ exitCode: 1, stderr: permanentLoginError }]
+		});
+		assert.notEqual(failedLogin.status, 0);
+		assert.deepEqual(failedLogin.sleeps, []);
+		assert.equal(
+			failedLogin.invocations.filter((call) => call.args[0] === 'login').length,
+			1,
+			`permanent login error must not retry: ${permanentLoginError}`
+		);
+		assert.equal(failedLogin.invocations.filter((call) => call.args[0] === 'push').length, 0);
+		assert.equal(failedLogin.invocations.filter((call) => call.args[0] === 'logout').length, 1);
+	}
+
+	for (const permanentPushError of [
+		'denied: installation not allowed to Write organization package',
+		'unexpected status from PUT request: 403 Forbidden',
+		'error: HTTP 401'
+	]) {
+		const failedPush = await runPublishCommitScript({
+			loginSteps: [{ exitCode: 0 }],
+			pushSteps: [{ exitCode: 1, stderr: permanentPushError }]
+		});
+		assert.notEqual(failedPush.status, 0);
+		assert.deepEqual(failedPush.sleeps, []);
+		assert.equal(
+			failedPush.invocations.filter((call) => call.args[0] === 'push').length,
+			1,
+			`permanent push error must not retry: ${permanentPushError}`
+		);
+		assert.equal(failedPush.invocations.filter((call) => call.args[0] === 'logout').length, 1);
+	}
+});
+
 function isAllowedWorkflowUsesSpec(rawSpec: string): boolean {
 	const trimmed = rawSpec.trim();
 	const withoutComment = trimmed.replace(/\s+#.*$/, '').trim();
@@ -1175,10 +1496,11 @@ function extractNpmCiCommands(source: string): string[] {
 		.filter((segment) => /\bnpm\s+ci\b/.test(segment));
 }
 
-test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
+test('CI, Security, Publish container, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
 	const targets = [
 		{ label: '.github/workflows/ci.yml', path: ciWorkflowPath, minCommands: 1 },
-		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 1 },
+		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 2 },
+		{ label: '.github/workflows/container.yml', path: containerWorkflowPath, minCommands: 1 },
 		{ label: 'Dockerfile', path: dockerfilePath, minCommands: 2 }
 	];
 
@@ -1199,6 +1521,35 @@ test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci comm
 	}
 });
 
+test('security workflow projects Svelte components to TypeScript before CodeQL init and analyze', () => {
+	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
+	const auditIdx = securityWorkflow.indexOf('\n  audit:');
+	const codeqlJob = auditIdx === -1 ? securityWorkflow : securityWorkflow.slice(0, auditIdx);
+
+	const setupNodeIdx = codeqlJob.indexOf('uses: actions/setup-node@');
+	const nodeVersionMatch = codeqlJob.match(/node-version:\s*24\b/);
+	const npmCiIdx = codeqlJob.indexOf('run: npm ci --ignore-scripts');
+	const projectIdx = codeqlJob.indexOf('run: node scripts/project-svelte-for-codeql.mjs');
+	const initIdx = codeqlJob.indexOf('uses: github/codeql-action/init@');
+	const analyzeIdx = codeqlJob.indexOf('uses: github/codeql-action/analyze@');
+
+	assert.notEqual(setupNodeIdx, -1, 'Expected codeql job to set up Node.js');
+	assert.ok(nodeVersionMatch, 'Expected codeql job to use node-version: 24');
+	assert.ok(npmCiIdx > setupNodeIdx, 'Expected npm ci --ignore-scripts after setup-node');
+	assert.ok(
+		projectIdx > npmCiIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run after npm ci --ignore-scripts'
+	);
+	assert.ok(
+		initIdx > projectIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run before github/codeql-action/init'
+	);
+	assert.ok(
+		analyzeIdx > initIdx,
+		'Expected github/codeql-action/analyze to run after github/codeql-action/init'
+	);
+});
+
 test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
 	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
@@ -1217,4 +1568,456 @@ test('security workflow and AGENTS.md audit the full lockfile at high severity w
 		agentsDoc,
 		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
 	);
+});
+
+test('verify-github-configs validates live Dependabot and workflow YAML offline and is wired into check and AGENTS.md', () => {
+	const result = verifyGithubConfigs();
+	assert.equal(result.dependabotFile, '.github/dependabot.yml');
+	assert.deepEqual(result.workflowFiles, [
+		'.github/workflows/ci.yml',
+		'.github/workflows/container.yml',
+		'.github/workflows/security.yml'
+	]);
+
+	const cliRun = spawnSync(process.execPath, [githubConfigsScriptPath], {
+		encoding: 'utf8'
+	});
+	assert.equal(cliRun.status, 0, cliRun.stderr);
+	assert.equal(cliRun.stderr, '');
+
+	const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+		scripts?: Record<string, string>;
+		dependencies?: Record<string, string>;
+		devDependencies?: Record<string, string>;
+	};
+	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-github-configs\.mjs\b/);
+	assert.equal(pkg.scripts?.test, 'node scripts/run-tests.mjs');
+	assert.match(pkg.devDependencies?.yaml ?? '', /^\^2\.9\./);
+	assert.equal(pkg.dependencies?.yaml, undefined);
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const checkStepLine =
+		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
+	assert.match(checkStepLine, /\.github\/dependabot\.yml/);
+	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
+});
+
+test('schedule validator enforces field-specific POSIX cron ranges, step bounds, and calendar dates', () => {
+	for (const validCron of [
+		'23 14 * * 1',
+		'0 9 * * 1',
+		'*/15 0-23/2 1,15 1-12/3 1-5',
+		'5/15 * 29 2 *',
+		'0 0 31 1,3,5 *'
+	]) {
+		assert.doesNotThrow(
+			() => validateCronExpression(validCron),
+			`Expected cron expression '${validCron}' to be accepted`
+		);
+	}
+
+	const invalidCronCases: Array<{
+		label: string;
+		cron: string;
+		expectedError: RegExp;
+	}> = [
+		{ label: 'too few fields', cron: '0 9 * *', expectedError: /expected 5 fields/ },
+		{ label: 'too many fields', cron: '0 9 * * 1 2026', expectedError: /expected 5 fields/ },
+		{ label: 'non-cron text', cron: 'every monday', expectedError: /expected 5 fields/ },
+		{ label: 'minute > 59', cron: '60 14 * * 1', expectedError: /minute.*0-59/ },
+		{ label: 'minute range > 59', cron: '0-60 14 * * 1', expectedError: /minute.*0-59/ },
+		{ label: 'hour > 23', cron: '23 24 * * 1', expectedError: /hour.*0-23/ },
+		{ label: 'hour range > 23', cron: '0 12-25 * * *', expectedError: /hour.*0-23/ },
+		{ label: 'day-of-month < 1', cron: '0 0 0 * *', expectedError: /day-of-month.*1-31/ },
+		{ label: 'day-of-month > 31', cron: '0 0 32 * *', expectedError: /day-of-month.*1-31/ },
+		{ label: 'month < 1', cron: '0 0 1 0 *', expectedError: /month.*1-12/ },
+		{ label: 'month > 12', cron: '0 0 1 13 *', expectedError: /month.*1-12/ },
+		{ label: 'day-of-week > 6', cron: '0 0 * * 7', expectedError: /day-of-week.*0-6/ },
+		{ label: 'day-of-week range > 6', cron: '0 0 * * 1-7', expectedError: /day-of-week.*0-6/ },
+		{ label: 'inverted range', cron: '30-10 * * * *', expectedError: /minute.*start <= end/ },
+		{ label: 'zero step', cron: '*/0 * * * *', expectedError: /minute cron step/ },
+		{ label: 'range zero step', cron: '0-30/0 * * * *', expectedError: /minute cron step/ },
+		{ label: 'minute step > 59', cron: '*/60 * * * *', expectedError: /minute cron step.*1-59/ },
+		{ label: 'hour step > 23', cron: '0 */24 * * *', expectedError: /hour cron step.*1-23/ },
+		{
+			label: 'day-of-month step > 30',
+			cron: '0 0 */31 * *',
+			expectedError: /day-of-month cron step.*1-30/
+		},
+		{
+			label: 'day-of-month step 32',
+			cron: '0 0 */32 * *',
+			expectedError: /day-of-month cron step.*1-30/
+		},
+		{ label: 'month step > 11', cron: '0 0 1 */12 *', expectedError: /month cron step.*1-11/ },
+		{ label: 'month step 13', cron: '0 0 1 */13 *', expectedError: /month cron step.*1-11/ },
+		{
+			label: 'day-of-week step > 6',
+			cron: '0 0 * * */7',
+			expectedError: /day-of-week cron step.*1-6/
+		},
+		{
+			label: 'subrange step larger than subrange span',
+			cron: '10-20/15 * * * *',
+			expectedError: /minute cron step.*1-10/
+		},
+		{
+			label: 'offset step starting at field max',
+			cron: '59/5 * * * *',
+			expectedError: /minute cron step/
+		},
+		{ label: 'double slash step', cron: '*/5/2 * * * *', expectedError: /malformed.*cron step/ },
+		{ label: 'missing step value', cron: '*/ * * * *', expectedError: /minute cron step/ },
+		{ label: 'empty comma list item', cron: '1,,5 * * * *', expectedError: /empty list item/ },
+		{ label: 'impossible February 30', cron: '0 0 30 2 *', expectedError: /never occurs in month/ },
+		{ label: 'impossible April 31', cron: '0 0 31 4 *', expectedError: /never occurs in month/ }
+	];
+
+	const liveSecurity = readFileSync(securityWorkflowPath, 'utf8');
+	const liveDependabot = readFileSync(dependabotPath, 'utf8');
+
+	for (const testCase of invalidCronCases) {
+		assert.throws(
+			() => validateCronExpression(testCase.cron),
+			testCase.expectedError,
+			`Expected cron validator to reject ${testCase.label} ('${testCase.cron}')`
+		);
+		assert.throws(
+			() =>
+				validateWorkflowYaml(
+					liveSecurity.replace("cron: '23 14 * * 1'", `cron: '${testCase.cron}'`),
+					'.github/workflows/security.yml'
+				),
+			testCase.expectedError,
+			`Expected workflow schedule validator to reject ${testCase.label}`
+		);
+		assert.throws(
+			() =>
+				validateDependabotYaml(
+					liveDependabot.replace(
+						'    schedule:\n      interval: weekly\n    open-pull-requests-limit: 5',
+						`    schedule:\n      interval: cron\n      cronjob: '${testCase.cron}'\n    open-pull-requests-limit: 5`
+					),
+					'.github/dependabot.yml'
+				),
+			testCase.expectedError,
+			`Expected Dependabot cronjob validator to reject ${testCase.label}`
+		);
+	}
+});
+
+test('Dependabot validator enforces YAML validity, schedule policies, tracked targets, and prettier* isolation without upstream key brittleness', () => {
+	const liveDependabot = readFileSync(dependabotPath, 'utf8');
+	const parsedLive = validateDependabotYaml(liveDependabot);
+	assert.equal(parsedLive.version, 2);
+	assert.ok(Array.isArray(parsedLive.updates));
+	assert.equal(parsedLive.updates.length, 5);
+
+	const validCronAndExtraUpstreamOptions = liveDependabot.replace(
+		'    schedule:\n      interval: weekly\n    open-pull-requests-limit: 5',
+		"    schedule:\n      interval: cron\n      cronjob: '0 9 * * 1'\n    open-pull-requests-limit: 5\n    labels: [dependencies]\n    cooldown:\n      default-days: 3"
+	);
+	assert.doesNotThrow(() => validateDependabotYaml(validCronAndExtraUpstreamOptions));
+
+	const rejectedDependabotMutations: Array<{
+		label: string;
+		yaml: string;
+		expectedError: RegExp;
+	}> = [
+		{
+			label: 'unsupported schedule interval',
+			yaml: liveDependabot.replace('interval: weekly', 'interval: biweekly'),
+			expectedError: /schedule\.interval/
+		},
+		{
+			label: 'cron interval missing cronjob',
+			yaml: liveDependabot.replace('interval: weekly', 'interval: cron'),
+			expectedError: /cronjob is required/
+		},
+		{
+			label: 'cronjob specified on non-cron interval',
+			yaml: liveDependabot.replace(
+				'      interval: weekly\n    open-pull-requests-limit: 5',
+				"      interval: weekly\n      cronjob: '0 9 * * 1'\n    open-pull-requests-limit: 5"
+			),
+			expectedError: /cronjob is only valid/
+		},
+		{
+			label: 'duplicate YAML keys',
+			yaml: liveDependabot.replace(
+				'      interval: weekly\n    open-pull-requests-limit: 5',
+				'      interval: weekly\n      interval: daily\n    open-pull-requests-limit: 5'
+			),
+			expectedError: /Map keys must be unique/i
+		},
+		{
+			label: 'malformed YAML syntax',
+			yaml: `${liveDependabot}  - package-ecosystem: [unclosed\n`,
+			expectedError: /Invalid YAML/
+		},
+		{
+			label: 'multi-document YAML stream',
+			yaml: `${liveDependabot}---\nversion: 2\nupdates: []\n`,
+			expectedError: /Invalid YAML/
+		},
+		{
+			label: 'missing required skynet docker-compose target',
+			yaml: liveDependabot.replace(
+				'  - package-ecosystem: docker-compose\n    directory: /deploy/skynet\n    schedule:\n      interval: weekly\n',
+				''
+			),
+			expectedError: /missing required 'docker-compose'.*\/deploy\/skynet/
+		},
+		{
+			label: 'missing github-actions wildcard group',
+			yaml: liveDependabot.replace("    groups:\n      actions:\n        patterns: ['*']\n", ''),
+			expectedError: /github-actions must group '\*'/
+		},
+		{
+			label: 'missing exclude-patterns on compatible-updates',
+			yaml: liveDependabot.replace("        exclude-patterns: ['prettier*']\n", ''),
+			expectedError: /compatible-updates\.exclude-patterns/
+		},
+		{
+			label: 'compatible-updates excluding non-prettier pattern only',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']",
+				"        exclude-patterns: ['eslint*']"
+			),
+			expectedError: /compatible-updates\.exclude-patterns.*prettier\*/
+		},
+		{
+			label: 'missing formatters group',
+			yaml: liveDependabot.replace(
+				"      formatters:\n        patterns: ['prettier*']\n        update-types: [minor, patch]\n",
+				''
+			),
+			expectedError: /groups\.formatters/
+		},
+		{
+			label: 'major updates allowed in compatible-updates',
+			yaml: liveDependabot.replace(
+				"      compatible-updates:\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"      compatible-updates:\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [major, minor, patch]"
+			),
+			expectedError: /compatible-updates.*\[minor, patch\]/
+		},
+		{
+			label: 'additional wildcard npm group missing prettier* exclusion',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']"
+			),
+			expectedError: /all-dev.*exclude-patterns/
+		}
+	];
+
+	for (const mutation of rejectedDependabotMutations) {
+		assert.throws(
+			() => validateDependabotYaml(mutation.yaml, '.github/dependabot.yml'),
+			mutation.expectedError,
+			`Expected Dependabot validator to reject ${mutation.label}`
+		);
+	}
+});
+
+test('workflow validator enforces YAML validity, repo CI security policies, and step sanity without upstream key brittleness', () => {
+	const liveCi = readFileSync(ciWorkflowPath, 'utf8');
+	const liveContainer = readFileSync(containerWorkflowPath, 'utf8');
+	const liveSecurity = readFileSync(securityWorkflowPath, 'utf8');
+
+	assert.equal(validateWorkflowYaml(liveCi, '.github/workflows/ci.yml').name, 'CI');
+	assert.equal(
+		validateWorkflowYaml(liveContainer, '.github/workflows/container.yml').name,
+		'Publish container'
+	);
+	assert.equal(
+		validateWorkflowYaml(liveSecurity, '.github/workflows/security.yml').name,
+		'Security'
+	);
+
+	const withBenignUpstreamKeys = `${liveCi}\nrun-name: CI #${'${{ github.run_number }}'}\ndefaults:\n  run:\n    shell: bash\n`;
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(withBenignUpstreamKeys, '.github/workflows/ci.yml')
+	);
+
+	const rejectedWorkflowMutations: Array<{
+		label: string;
+		yaml: string;
+		expectedError: RegExp;
+	}> = [
+		{
+			label: 'duplicate job keys',
+			yaml: `${liveSecurity}\n  audit:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - run: echo duplicate\n`,
+			expectedError: /Map keys must be unique/i
+		},
+		{
+			label: 'top-level write permission grant',
+			yaml: liveCi.replace('permissions:\n  contents: read', 'permissions:\n  contents: write'),
+			expectedError: /top-level permissions/
+		},
+		{
+			label: 'missing top-level concurrency config',
+			yaml: liveCi.replace(
+				"concurrency:\n  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\n",
+				''
+			),
+			expectedError: /concurrency/
+		},
+		{
+			label: 'missing job timeout-minutes',
+			yaml: liveCi.replace('    timeout-minutes: 20\n', ''),
+			expectedError: /timeout-minutes/
+		},
+		{
+			label: 'packages: write granted on non-publish job',
+			yaml: liveContainer.replace('      packages: read', '      packages: write'),
+			expectedError: /packages: write is restricted/
+		},
+		{
+			label: 'publish job omitting needs: gate while keeping packages: write',
+			yaml: liveContainer.replace('    needs: gate\n', ''),
+			expectedError: /packages: write is restricted/
+		},
+		{
+			label: 'unpinned external uses action tag',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@v7.0.1'
+			),
+			expectedError: /40-char lowercase commit SHA/
+		},
+		{
+			label: 'pinned external uses action missing version comment',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+			),
+			expectedError: /# vX\.Y\.Z/
+		},
+		{
+			label: 'mismatched codeql-action SHAs within job',
+			yaml: liveSecurity.replace(
+				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
+				'uses: github/codeql-action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+			),
+			expectedError: /codeql-action.*same commit SHA/
+		},
+		{
+			label: 'actions/checkout missing persist-credentials: false',
+			yaml: liveCi.replace('        with:\n          persist-credentials: false\n', ''),
+			expectedError: /persist-credentials: false/
+		},
+		{
+			label: 'actions/setup-node targeting wrong Node major',
+			yaml: liveCi.replace('node-version: 24', 'node-version: 22'),
+			expectedError: /node-version: 24/
+		},
+		{
+			label: 'npm ci without --ignore-scripts',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci'),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'needs referencing nonexistent job',
+			yaml: liveContainer.replace('    needs: gate', '    needs: missing-gate'),
+			expectedError: /needs must reference other defined jobs/
+		},
+		{
+			label: 'job depending on itself in needs',
+			yaml: liveContainer.replace('    needs: gate', '    needs: publish'),
+			expectedError: /needs must reference other defined jobs/
+		},
+		{
+			label: 'step omitting both uses and run',
+			yaml: liveContainer.replace('        run: node scripts/verify-publish-gates.mjs', ''),
+			expectedError: /must define either 'uses' or 'run'/
+		},
+		{
+			label: 'step combining both uses and run',
+			yaml: liveContainer.replace(
+				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        run: echo invalid'
+			),
+			expectedError: /must define either 'uses' or 'run', not both/
+		}
+	];
+
+	for (const mutation of rejectedWorkflowMutations) {
+		assert.throws(
+			() => validateWorkflowYaml(mutation.yaml, '.github/workflows/mutation.yml'),
+			mutation.expectedError,
+			`Expected workflow validator to reject ${mutation.label}`
+		);
+	}
+});
+
+test('verify-github-configs rejects missing files, misplaced packages: write, and exits non-zero on invalid workspace configs', () => {
+	const tempRoot = mkdtempSync(join(tmpdir(), 'flavorithm-github-configs-'));
+	try {
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/Missing required Dependabot configuration/
+		);
+
+		const githubDir = join(tempRoot, '.github');
+		const workflowsDir = join(githubDir, 'workflows');
+		mkdirSync(githubDir, { recursive: true });
+		writeFileSync(join(githubDir, 'dependabot.yml'), readFileSync(dependabotPath, 'utf8'));
+
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/Missing required GitHub Actions directory/
+		);
+
+		mkdirSync(workflowsDir, { recursive: true });
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/No GitHub Actions workflow YAML files found/
+		);
+
+		writeFileSync(
+			join(workflowsDir, 'rogue-publish.yml'),
+			readFileSync(containerWorkflowPath, 'utf8'),
+			'utf8'
+		);
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/rogue-publish\.yml.*packages: write is only permitted in \.github\/workflows\/container\.yml/
+		);
+		rmSync(join(workflowsDir, 'rogue-publish.yml'));
+
+		writeFileSync(
+			join(workflowsDir, 'broken.yml'),
+			[
+				'name: Broken',
+				'on: push',
+				'permissions:',
+				'  contents: read',
+				'concurrency:',
+				'  group: broken-${{ github.run_id }}',
+				'  cancel-in-progress: true',
+				'jobs:',
+				'  build:',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - name: Missing action and command',
+				''
+			].join('\n'),
+			'utf8'
+		);
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/\.github\/workflows\/broken\.yml.*must define either 'uses' or 'run'/
+		);
+
+		const failedCli = spawnSync(process.execPath, [githubConfigsScriptPath, '--root', tempRoot], {
+			encoding: 'utf8'
+		});
+		assert.equal(failedCli.status, 1);
+		assert.match(failedCli.stderr, /\.github\/workflows\/broken\.yml/);
+	} finally {
+		rmSync(tempRoot, { recursive: true, force: true });
+	}
 });

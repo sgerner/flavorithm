@@ -62,6 +62,8 @@ chmod 600 backups/flavorithm.sqlite
 if docker compose exec -T flavorithm test -f /app/data/oauth.key; then
   docker cp "$container_id:/app/data/oauth.key" backups/oauth.key
   chmod 600 backups/oauth.key
+else
+  rm -f backups/oauth.key
 fi
 ```
 
@@ -92,25 +94,32 @@ docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh 
   rm -f /app/data/flavorithm.sqlite-wal /app/data/flavorithm.sqlite-shm
 ' < backups/flavorithm.sqlite
 
-# Restore oauth.key whenever present (including Codex device-code and host-AI setups).
+# Restore oauth.key whenever present (including Codex device-code and host-AI setups),
+# or remove any stale target oauth.key when the backup omits it.
 if [ -f backups/oauth.key ]; then
   docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh flavorithm:local -c '
     cat > /app/data/oauth.key
     chmod 600 /app/data/oauth.key
   ' < backups/oauth.key
+else
+  docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh flavorithm:local -c '
+    rm -f /app/data/oauth.key
+  '
 fi
 
 docker compose up -d flavorithm
-# On Skynet, restart flavorithm-updater only after flavorithm starts with the restored database and key:
-# docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.yml up -d flavorithm-updater
+# On Skynet, rebuild and restart flavorithm-updater only after flavorithm starts with the restored database and key:
+# docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.yml up -d --build flavorithm-updater
 ```
 
 If the deployment configures `FLAVORITHM_OAUTH_ENCRYPTION_KEY` (for registered
 hosted OAuth or Codex fallback when `oauth.key` is absent), restore that
 matching value in `.env` before starting `flavorithm`. Preserve `oauth.key`
 whenever the backup includes it so existing Codex and host-AI credentials still
-decrypt. Do not copy a database by itself while the app is running: SQLite may
-have committed data in its WAL that is not in the main database file.
+decrypt, and remove `/app/data/oauth.key` when the backup omits it so a stale
+file key does not shadow `FLAVORITHM_OAUTH_ENCRYPTION_KEY`. Do not copy a
+database by itself while the app is running: SQLite may have committed data in
+its WAL that is not in the main database file.
 
 ## Deploy on Skynet with Authentik
 
@@ -128,8 +137,9 @@ existing services:
 - [`deploy/skynet/compose.override.yml`](../deploy/skynet/compose.override.yml)
   removes the public host port, uses the persistent app-data bind mount,
   connects `flavorithm` to the private `flavorithm-whisper` CPU transcription
-  service on the internal `voice` network, and defines the `flavorithm-updater`
-  GitHub source updater.
+  service on the internal `voice` network, and defines the hardened
+  `flavorithm-updater` GitHub source updater built from
+  [`deploy/skynet/Dockerfile.updater`](../deploy/skynet/Dockerfile.updater).
 - [`deploy/skynet/setup-whisper.sh`](../deploy/skynet/setup-whisper.sh)
   downloads `ggml-base.bin` into `/home/skynet/opt/appdata/flavorithm-whisper`,
   pulls and starts `flavorithm-whisper` alongside `flavorithm`, and waits until
@@ -180,7 +190,7 @@ mkdir -p /home/skynet/opt/appdata/flavorithm-updater
 printf '%s\n%s\n' "$(git rev-parse HEAD)" "$(docker inspect --format '{{.Image}}' flavorithm)" \
   > /home/skynet/opt/appdata/flavorithm-updater/deployed-state
 docker tag flavorithm:local flavorithm:rollback
-docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.yml up -d flavorithm-updater
+docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.yml up -d --build flavorithm-updater
 ```
 
 `setup-whisper.sh` downloads `ggml-base.bin` once under
@@ -190,9 +200,10 @@ docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.ym
 detects that Whisper is unreachable and keeps `Automatic` voice input on browser
 dictation until `setup-whisper.sh` completes.
 
-The updater copies itself into an isolated `0700` temporary directory
-(`mktemp -d`) at startup and checks the public `main` branch every 15 minutes
-without requiring GitHub credentials. Private deployments (or deployments
+Built from `deploy/skynet/Dockerfile.updater` with `git`, `curl`, and `jq`
+baked into a read-only container image, the updater copies itself into an
+isolated `0700` temporary directory (`mktemp -d`) at startup and checks the
+public `main` branch every 15 minutes without requiring GitHub credentials. Private deployments (or deployments
 needing authenticated GitHub API rate limits) can optionally set
 `FLAVORITHM_GITHUB_TOKEN` in `.env` using a fine-grained token scoped to the
 repository with read-only **Actions** permission (plus read-only **Contents**

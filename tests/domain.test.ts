@@ -1,22 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
-import { rankRecipes } from '../src/lib/discovery.ts';
+import {
+	cuisineMatchWeight,
+	evaluateRecipeConflicts,
+	formatSavedPreferencesSummary,
+	hasActiveDietaryRestrictions,
+	rankPantryRecipes,
+	rankRecipes
+} from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
 	formatRecipeQuantity,
 	normalizeName,
 	parseCalendarDate,
+	parseIngredientBatch,
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
 	resolveShoppingQuantity,
+	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
 import {
+	addPantryItems,
 	clearSampleData,
 	completeMeal,
-	transferPurchasedItemsToPantry
+	parseIngredientBatch as workflowParseIngredientBatch,
+	splitIngredientSegments as workflowSplitIngredientSegments,
+	transferPurchasedItemsToPantry,
+	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
 
@@ -194,6 +207,31 @@ test('overdue meals enforce a today floor while keeping today-expiring, ISO, and
 	);
 	assert.equal(invalidNow.length, 1);
 	assert.equal(invalidNow[0].quantity, 50);
+
+	// Malformed expiry lots are rejected before unit registration so they never alter unit selection
+	const malformedUnitIgnored = buildShoppingList(
+		[recipe({ ingredients: [{ name: 'flour', quantity: 1, unit: 'kg' }] })],
+		[
+			{ ...pantry('flour', 1, 'lb'), id: 'malformed-lb', expires: '2026-02-30' },
+			pantry('flour', 0.996, 'kg')
+		],
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		malformedUnitIgnored.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'flour', quantity: 4, unit: 'g' }]
+	);
+	assert.deepEqual(buildShoppingList([], [pantry('flour', 1, 'kg')]), []);
+	assert.deepEqual(
+		buildShoppingList(
+			[tomatoRecipe],
+			[pantry('tomato', 50, 'g')],
+			[{ id: 'missing', date: '2026-10-22', slot: 'Dinner', recipeId: 'unknown', servings: 2 }],
+			now
+		),
+		[]
+	);
 });
 
 test('a blank recipe serving baseline cannot use pantry stock to claim the recipe is covered', () => {
@@ -595,7 +633,107 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 	assert.equal(parseIngredientLine('1/0 cup milk'), undefined);
 });
 
-test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
+test('splitIngredientSegments, parseIngredientBatch, and parseIngredientLine handle nested, unmatched, and empty brackets linearly', () => {
+	assert.equal(workflowSplitIngredientSegments, splitIngredientSegments);
+	assert.equal(workflowParseIngredientBatch, parseIngredientBatch);
+
+	// Delimiters inside brackets or before an unmatched closing bracket stay unsplit;
+	// delimiters after ] or after an unclosed [ without a later ] split normally.
+	assert.deepEqual(splitIngredientSegments(''), ['']);
+	assert.deepEqual(splitIngredientSegments('spinach, 200g pasta; 2 eggs [Dairy, eggs; fresh]'), [
+		'spinach',
+		' 200g pasta',
+		' 2 eggs [Dairy, eggs; fresh]'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs, milk ] extra, 3 apples'), [
+		'2 eggs, milk ] extra',
+		' 3 apples'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs [Dairy, 3 apples; 1 lemon'), [
+		'2 eggs [Dairy',
+		' 3 apples',
+		' 1 lemon'
+	]);
+
+	// Nested, consecutive, empty, and bracket-only category cases
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]]'), {
+		name: '[a [b]]',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]]'), {
+		name: 'spinach [a [b]]',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]'), {
+		name: '[a',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]'), {
+		name: 'spinach [a',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a] [b]'), {
+		name: '[a]',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a] [b]'), {
+		name: 'spinach [a]',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs []'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [   ]'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs, [  Dairy   &   Eggs  ].'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Dairy & Eggs'
+	});
+	assert.equal(parseIngredientLine(`2 eggs [${'c'.repeat(80)}]`)?.category.length, 60);
+	assert.equal(parseIngredientLine('[]'), undefined);
+	assert.equal(parseIngredientLine('[   ]'), undefined);
+	assert.equal(parseIngredientLine('- [Produce]'), undefined);
+	assert.equal(parseIngredientLine('[,]'), undefined);
+
+	// Batch parsing ignores whitespace-only segments and counts only rejected non-empty segments
+	const batch = parseIngredientBatch(
+		' , \r\n ;; 3 avocados [Produce] ,, 0 g flour ; [Dairy, eggs] ;\n 2 eggs [] ; 1/0 cup milk ;   '
+	);
+	assert.deepEqual(batch, {
+		items: [
+			{ name: 'avocados', quantity: 3, unit: 'each', category: 'Produce' },
+			{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' }
+		],
+		rejectedCount: 3
+	});
+	assert.deepEqual(parseIngredientBatch(' , ; \r\n '), {
+		items: [],
+		rejectedCount: 0
+	});
+});
+
+test('parseIngredientLine recognizes all 112 registered unit aliases while keeping compound egg names intact', () => {
 	const allAliases = [
 		'g',
 		'gram',
@@ -666,6 +804,9 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		'small head',
 		'medium head',
 		'large head',
+		'small heads',
+		'medium heads',
+		'large heads',
 		'slice',
 		'slices',
 		'can',
@@ -673,9 +814,41 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		'pinch',
 		'pinches',
 		'dash',
-		'dashes'
+		'dashes',
+		'stalk',
+		'stalks',
+		'jar',
+		'jars',
+		'loaf',
+		'loaves',
+		'bag',
+		'bags',
+		'bottle',
+		'bottles',
+		'box',
+		'boxes',
+		'package',
+		'packages',
+		'pkg',
+		'pkgs',
+		'packet',
+		'packets',
+		'sprig',
+		'sprigs',
+		'stick',
+		'sticks',
+		'carton',
+		'cartons',
+		'tub',
+		'tubs',
+		'ear',
+		'ears',
+		'fillet',
+		'fillets',
+		'filet',
+		'filets'
 	];
-	assert.equal(allAliases.length, 77);
+	assert.equal(allAliases.length, 112);
 	for (const alias of allAliases) {
 		const parsed = parseIngredientLine(`2 ${alias} test ingredient`);
 		assert.ok(parsed, `expected ${alias} to parse`);
@@ -683,6 +856,216 @@ test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 		assert.equal(parsed.unit, unitInfo(alias).display);
 		assert.equal(parsed.name, 'test ingredient');
 	}
+	for (const alias of ['egg', 'eggs']) {
+		assert.deepEqual(parseIngredientLine(`2 ${alias} whites`), {
+			name: `${alias} whites`,
+			quantity: 2,
+			unit: 'each',
+			category: 'Pantry'
+		});
+	}
+});
+
+test('parseIngredientLines handles thousands commas, preparation clauses, ranges, multipliers, size-modified units, and parenthesized custom units', () => {
+	// Thousands commas & preparation clauses
+	assert.deepEqual(
+		parseIngredientLines(
+			[
+				'1,500 g chicken breast, finely diced [Protein]',
+				'1,000 ml whole milk',
+				'1 bell pepper, cored, seeded, and diced [Produce]',
+				'1 lb pork shoulder, cut into 1-inch cubes, 2 tbsp olive oil, plus more for the pan'
+			].join('\n')
+		),
+		[
+			{ name: 'chicken breast', quantity: 1500, unit: 'g', category: 'Protein' },
+			{ name: 'whole milk', quantity: 1000, unit: 'ml', category: 'Pantry' },
+			{ name: 'bell pepper', quantity: 1, unit: 'each', category: 'Produce' },
+			{ name: 'pork shoulder', quantity: 1, unit: 'lb', category: 'Pantry' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp', category: 'Pantry' }
+		]
+	);
+	assert.deepEqual(parseIngredientLines('2 eggs, crushed tomatoes'), [
+		{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' },
+		{ name: 'crushed tomatoes', quantity: 1, unit: 'each', category: 'Pantry' }
+	]);
+	assert.deepEqual(splitIngredientSegments('1 onion, finely chopped, 0 g flour; 1,000 ml milk'), [
+		'1 onion, finely chopped',
+		' 0 g flour',
+		' 1,000 ml milk'
+	]);
+	assert.deepEqual(parseIngredientBatch('1 onion, finely chopped, 0 g flour; 1,000 ml milk'), {
+		items: [
+			{ name: 'onion', quantity: 1, unit: 'each', category: 'Pantry' },
+			{ name: 'milk', quantity: 1000, unit: 'ml', category: 'Pantry' }
+		],
+		rejectedCount: 1
+	});
+
+	// Hyphen, en-dash, and 'to' ranges vs mixed fractions and hyphenated names
+	assert.deepEqual(parseIngredientLine('2-3 cloves garlic'), {
+		name: 'garlic',
+		quantity: 2,
+		unit: 'clove',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2\u20133 stalks celery [Produce]'), {
+		name: 'celery',
+		quantity: 2,
+		unit: 'stalk',
+		category: 'Produce'
+	});
+	assert.deepEqual(parseIngredientLine('1 to 2 lbs chicken thighs'), {
+		name: 'chicken thighs',
+		quantity: 1,
+		unit: 'lb',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1,000-1,500 g chuck roast'), {
+		name: 'chuck roast',
+		quantity: 1000,
+		unit: 'g',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1/2 to 1 cup coconut milk'), {
+		name: 'coconut milk',
+		quantity: 0.5,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1-1/2 cups broth'), {
+		name: 'broth',
+		quantity: 1.5,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 tofu steaks'), {
+		name: 'tofu steaks',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2-liter bottle sparkling water'), {
+		name: '2-liter bottle sparkling water',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.equal(parseIngredientLine('0-2 eggs'), undefined);
+	assert.equal(parseIngredientLine('0,000 ml milk'), undefined);
+	assert.equal(parseIngredientLine('1,000'), undefined);
+	assert.equal(parseIngredientLine('1-2'), undefined);
+	assert.equal(parseIngredientLine('1 to 2'), undefined);
+
+	// Multipliers
+	assert.deepEqual(parseIngredientLine('2 x cans black beans'), {
+		name: 'black beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2x jars marinara sauce'), {
+		name: 'marinara sauce',
+		quantity: 2,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 \u00d7 avocados'), {
+		name: 'avocados',
+		quantity: 3,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('4\u00d7 large eggs'), {
+		name: 'eggs',
+		quantity: 4,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 xanthan gum'), {
+		name: 'xanthan gum',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.equal(parseIngredientLine('2 x'), undefined);
+	assert.equal(parseIngredientLine('2 \u00d7'), undefined);
+
+	// Egg, compound whole names, and size-modified units
+	assert.deepEqual(parseIngredientLine('2 egg whites'), {
+		name: 'egg whites',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 egg noodles'), {
+		name: 'egg noodles',
+		quantity: 3,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 whole wheat tortillas'), {
+		name: 'whole wheat tortillas',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole grain bread'), {
+		name: 'whole grain bread',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole milk'), {
+		name: 'whole milk',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 whole lemons'), {
+		name: 'lemons',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 large carrots'), {
+		name: 'carrots',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 large heads of broccoli'), {
+		name: 'broccoli',
+		quantity: 2,
+		unit: 'head',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('3 medium stalks of celery'), {
+		name: 'celery',
+		quantity: 3,
+		unit: 'stalk',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 whole loaf of whole wheat bread'), {
+		name: 'whole wheat bread',
+		quantity: 1,
+		unit: 'loaf',
+		category: 'Pantry'
+	});
+
+	// Parenthesized custom units from vision scans
+	assert.deepEqual(parseIngredientLine('2 (punnet) strawberries [Produce]'), {
+		name: 'strawberries',
+		quantity: 2,
+		unit: 'punnet',
+		category: 'Produce'
+	});
+	assert.deepEqual(parseIngredientLine('1 (pack) large tortillas [Bakery]'), {
+		name: 'large tortillas',
+		quantity: 1,
+		unit: 'pack',
+		category: 'Bakery'
+	});
 });
 
 test('quick-add, dictated, and scanned lines match in rankRecipes, buildShoppingList, and completeMeal', () => {
@@ -787,4 +1170,516 @@ test('quick-add, dictated, and scanned lines match in rankRecipes, buildShopping
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'avocado')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'olive oil')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'parsley')?.quantity, 1);
+});
+
+test('starter recipes include qualifying pescatarian, vegetarian, gluten-free, and dairy-free tags', () => {
+	const byId = new Map(seedRecipes.map((item) => [item.id, item]));
+	assert.equal(seedRecipes.length, 8);
+
+	assert.ok(byId.get('lemon-herb-chicken')?.tags.includes('gluten-free'));
+	assert.equal(byId.get('lemon-herb-chicken')?.tags.includes('dairy-free'), false);
+
+	assert.ok(byId.get('sesame-salmon-bowls')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('sesame-salmon-bowls')?.tags.includes('dairy-free'));
+	assert.equal(byId.get('sesame-salmon-bowls')?.tags.includes('gluten-free'), false);
+
+	assert.ok(byId.get('tomato-butter-beans')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('tomato-butter-beans')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('lemon-chickpea-orzo')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('lemon-chickpea-orzo')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('vegan'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('dairy-free'));
+
+	assert.ok(byId.get('roasted-veg-farro')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('roasted-veg-farro')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('vegan'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('gluten-free'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('dairy-free'));
+});
+
+test('cuisine matching supports *-inspired and regional labels and Adventurous maps to hard difficulty', () => {
+	assert.equal(cuisineMatchWeight('Italian', 'Italian-inspired'), 1);
+	assert.equal(cuisineMatchWeight('Japanese', 'Japanese-inspired'), 1);
+	assert.equal(cuisineMatchWeight('Middle Eastern', 'Middle Eastern-inspired'), 1);
+	assert.ok(cuisineMatchWeight('Mediterranean', 'Greek-inspired') >= 0.9);
+	assert.ok(cuisineMatchWeight('Indian', 'South Asian-inspired') >= 0.95);
+	assert.ok(cuisineMatchWeight('Japanese', 'Asian-inspired') > 0);
+	assert.ok(cuisineMatchWeight('Thai', 'Asian-inspired') > 0);
+	assert.ok(
+		cuisineMatchWeight('Japanese', 'Japanese-inspired') >
+			cuisineMatchWeight('Japanese', 'Asian-inspired')
+	);
+
+	const initial = createInitialState();
+	const easyDish = recipe({ id: 'easy-dish', difficulty: 'Easy', cuisine: 'French' });
+	const challengingDish = recipe({
+		id: 'challenging-dish',
+		difficulty: 'Hard',
+		cuisine: 'French'
+	});
+	const rankedAdventurous = rankRecipes([easyDish, challengingDish], [], {
+		...initial.preferences,
+		complexity: 'Adventurous',
+		cuisines: [],
+		diet: 'none',
+		maxTime: 60
+	});
+	assert.equal(rankedAdventurous[0].id, 'challenging-dish');
+});
+
+test('vegan diet with soy and sesame allergies ranks coconut-red-lentil-dal ahead of tofu and dairy dishes', () => {
+	const initial = createInitialState();
+	const veganNoSoySesame = {
+		...initial.preferences,
+		diet: 'vegan',
+		allergies: 'soy, sesame',
+		cuisines: []
+	};
+
+	const ranked = rankRecipes(initial.recipes, initial.pantry, veganNoSoySesame, new Date(), {
+		includeConflicts: true
+	});
+	assert.equal(ranked.length, initial.recipes.length);
+	assert.equal(ranked[0].id, 'coconut-red-lentil-dal');
+
+	const dalReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!,
+		veganNoSoySesame
+	);
+	assert.equal(dalReport.hasConflict, false);
+
+	const tofuReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'maple-chili-tofu')!,
+		veganNoSoySesame
+	);
+	assert.equal(tofuReport.hasConflict, true);
+	assert.deepEqual(tofuReport.allergenMatches, ['soy', 'sesame']);
+	assert.deepEqual(tofuReport.matchingIngredientIndices, [0, 4, 8]);
+	assert.deepEqual(tofuReport.ingredientReasons[0], ['avoided: soy']);
+	assert.deepEqual(tofuReport.ingredientReasons[4], ['avoided: soy']);
+	assert.deepEqual(tofuReport.ingredientReasons[8], ['avoided: sesame']);
+	assert.equal(tofuReport.badge, 'Allergen alert');
+	assert.equal(tofuReport.summary, 'Contains avoided soy, sesame');
+
+	// Even when tofu and feta are heavily stocked in pantry, rankPantryRecipes keeps compliant dal first.
+	const pantryRanked = rankPantryRecipes(
+		initial.recipes,
+		[
+			pantry('red lentils', 1, 'cup'),
+			pantry('extra-firm tofu', 24, 'oz'),
+			pantry('low-sodium soy sauce', 1, 'cup'),
+			pantry('feta', 8, 'oz'),
+			pantry('orzo', 2, 'cups')
+		],
+		veganNoSoySesame
+	);
+	assert.equal(pantryRanked[0].id, 'coconut-red-lentil-dal');
+});
+
+test('pescatarian diet with Japanese + Italian cuisines and chicken allergy ranks salmon and beans ahead of chicken', () => {
+	const initial = createInitialState();
+	const pescatarianPrefs = {
+		...initial.preferences,
+		diet: 'pescatarian',
+		cuisines: ['Japanese', 'Italian'],
+		allergies: 'chicken'
+	};
+
+	const ranked = rankRecipes(initial.recipes, initial.pantry, pescatarianPrefs, new Date(), {
+		includeConflicts: true
+	});
+	const topTwo = ranked.slice(0, 2).map((item) => item.id);
+	assert.ok(topTwo.includes('sesame-salmon-bowls'));
+	assert.ok(topTwo.includes('tomato-butter-beans'));
+
+	const chickenIndex = ranked.findIndex((item) => item.id === 'lemon-herb-chicken');
+	const shawarmaIndex = ranked.findIndex((item) => item.id === 'chicken-shawarma-wraps');
+	assert.ok(chickenIndex >= 6);
+	assert.ok(shawarmaIndex >= 6);
+
+	const chickenReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'lemon-herb-chicken')!,
+		pescatarianPrefs
+	);
+	assert.equal(chickenReport.hasConflict, true);
+	assert.deepEqual(chickenReport.allergenMatches, ['chicken']);
+	assert.deepEqual(chickenReport.dietCategories, ['poultry']);
+	assert.equal(chickenReport.badge, 'Diet & allergen alert');
+	assert.equal(
+		chickenReport.summary,
+		'Conflicts with Pescatarian (poultry) · Contains avoided chicken'
+	);
+});
+
+test('culinary compound ingredient names, uncertain-match handling, and preference summaries stay consistent with #96', () => {
+	const initial = createInitialState();
+	const trickRecipe = recipe({
+		id: 'compound-safe',
+		tags: ['vegan', 'gluten-free', 'dairy-free'],
+		ingredients: [
+			{ name: 'butter beans', quantity: 1, unit: 'can' },
+			{ name: 'butternut squash', quantity: 10, unit: 'oz' },
+			{ name: 'light coconut milk', quantity: 1, unit: 'cup' },
+			{ name: 'chickpeas', quantity: 1, unit: 'can' },
+			{ name: 'eggplant', quantity: 1, unit: 'whole' },
+			{ name: 'gluten-free buckwheat groats', quantity: 1, unit: 'cup' },
+			{ name: 'nutmeg', quantity: 0.25, unit: 'tsp' }
+		]
+	});
+
+	const safeReport = evaluateRecipeConflicts(trickRecipe, {
+		diet: 'vegan',
+		allergies: 'dairy, milk, eggs, chicken, wheat, gluten, tree nuts'
+	});
+	assert.equal(safeReport.hasConflict, false);
+	assert.deepEqual(safeReport.matchingIngredientIndices, []);
+
+	// Uncertain gluten cross-contact ingredients (unlabeled buckwheat / oats) surface #96's Check labels guidance.
+	const unlabeledBuckwheat = recipe({
+		id: 'unlabeled-buckwheat',
+		ingredients: [{ name: 'buckwheat groats', quantity: 1, unit: 'cup' }]
+	});
+	const buckwheatReport = evaluateRecipeConflicts(unlabeledBuckwheat, {
+		diet: 'gluten-free',
+		allergies: ''
+	});
+	assert.equal(buckwheatReport.hasConflict, true);
+	assert.deepEqual(buckwheatReport.labelCheckItems, ['buckwheat']);
+	assert.equal(buckwheatReport.badge, 'Check labels');
+	assert.equal(buckwheatReport.summary, 'Check label for gluten (buckwheat)');
+
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: '' }), false);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'none' }), false);
+	assert.equal(
+		hasActiveDietaryRestrictions({ diet: 'none', allergies: 'No known food allergies' }),
+		false
+	);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'Vegan', allergies: '' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'soy' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'peantus' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'severe allergy' }), true);
+	assert.equal(
+		formatSavedPreferencesSummary({
+			...initial.preferences,
+			maxTime: 30,
+			complexity: 'Adventurous',
+			cuisines: ['Japanese', 'Italian'],
+			diet: 'Pescatarian',
+			allergies: 'chicken, peanuts'
+		}),
+		'30 minutes · Adventurous · Japanese, Italian · Pescatarian · Avoids: chicken, peanut'
+	);
+	assert.equal(
+		formatSavedPreferencesSummary({
+			...initial.preferences,
+			maxTime: 45,
+			complexity: 'Easy',
+			cuisines: [],
+			diet: 'none',
+			allergies: 'severe allergy'
+		}),
+		'45 minutes · Easy · Open to every cuisine · No dietary restriction · Avoids: severe allergy'
+	);
+});
+
+test('ranking and conflict evaluation keep existing recipe records non-destructive including legacy tag sets', () => {
+	const initial = createInitialState();
+	const legacyRecipes = structuredClone(initial.recipes).map((item) => {
+		if (item.id === 'sesame-salmon-bowls') {
+			return { ...item, tags: ['high-protein', 'quick', 'dairy-free'], saved: true };
+		}
+		if (item.id === 'tomato-butter-beans') {
+			return { ...item, tags: ['vegetarian', 'quick', 'comfort-food'], saved: true };
+		}
+		if (item.id === 'coconut-red-lentil-dal') {
+			return { ...item, tags: ['vegan', 'comfort-food', 'meal-prep'] };
+		}
+		return item;
+	});
+	const snapshotBefore = structuredClone(legacyRecipes);
+
+	const rankedPescatarian = rankRecipes(
+		legacyRecipes,
+		[],
+		{
+			...initial.preferences,
+			diet: 'pescatarian',
+			cuisines: ['Japanese', 'Italian'],
+			allergies: 'chicken'
+		},
+		new Date(),
+		{ includeConflicts: true }
+	);
+	assert.deepEqual(
+		rankedPescatarian
+			.slice(0, 2)
+			.map((item) => item.id)
+			.sort(),
+		['sesame-salmon-bowls', 'tomato-butter-beans']
+	);
+
+	const rankedGlutenFree = rankPantryRecipes(
+		legacyRecipes,
+		[pantry('red lentils', 1, 'cup'), pantry('orzo', 2, 'cups')],
+		{
+			...initial.preferences,
+			diet: 'gluten-free',
+			allergies: 'dairy',
+			cuisines: []
+		}
+	);
+	assert.equal(rankedGlutenFree[0].id, 'coconut-red-lentil-dal');
+	assert.deepEqual(legacyRecipes, snapshotBefore);
+});
+
+test('matches caseinate milk derivatives despite nondairy qualifiers and demotes them in ranking', () => {
+	const initial = createInitialState();
+
+	for (const dairyItem of [
+		'non-dairy creamer (sodium caseinate)',
+		'nondairy creamer (sodium caseinate)',
+		'non-dairy sodium caseinate',
+		'sodium caseinate (non-dairy)',
+		'nondairy creamer - sodium caseinate',
+		'caseinate',
+		'sodium caseinate',
+		'calcium caseinate',
+		'crème fraîche'
+	]) {
+		const dish = recipe({
+			id: `caseinate-${dairyItem}`,
+			tags: ['dairy-free', 'quick'],
+			ingredients: [{ name: dairyItem, quantity: 2, unit: 'tbsp' }]
+		});
+
+		const milkReport = evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'milk' });
+		assert.equal(milkReport.hasConflict, true, `expected milk allergy to flag "${dairyItem}"`);
+		assert.deepEqual(milkReport.allergenMatches, ['dairy']);
+		assert.deepEqual(milkReport.matchingIngredientIndices, [0]);
+		assert.deepEqual(milkReport.ingredientReasons[0], ['avoided: dairy']);
+		assert.equal(milkReport.badge, 'Allergen alert');
+		assert.equal(milkReport.summary, 'Contains avoided dairy');
+
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'dairy' }).hasConflict,
+			true,
+			`expected dairy allergy to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'dairy-free', allergies: '' }).hasConflict,
+			true,
+			`expected dairy-free diet to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'vegan', allergies: '' }).hasConflict,
+			true,
+			`expected vegan diet to flag "${dairyItem}"`
+		);
+	}
+
+	for (const safeCreamer of ['non-dairy creamer', 'caseinate-free non-dairy creamer']) {
+		const safeDish = recipe({
+			id: `safe-${safeCreamer}`,
+			ingredients: [{ name: safeCreamer, quantity: 2, unit: 'tbsp' }]
+		});
+		const safeReport = evaluateRecipeConflicts(safeDish, {
+			diet: 'dairy-free',
+			allergies: 'milk'
+		});
+		assert.equal(safeReport.hasConflict, false, `expected "${safeCreamer}" to stay safe`);
+	}
+
+	const caseinateLatte = recipe({
+		id: 'caseinate-latte',
+		title: 'Spiced creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 5,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const safeOatLatte = recipe({
+		id: 'safe-oat-latte',
+		title: 'Oat creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 3,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const dal = initial.recipes.find((item) => item.id === 'coconut-red-lentil-dal')!;
+	const milkPrefs = {
+		...initial.preferences,
+		diet: 'none',
+		allergies: 'milk',
+		cuisines: []
+	};
+
+	const ranked = rankRecipes([caseinateLatte, safeOatLatte, dal], [], milkPrefs, new Date(), {
+		includeConflicts: true
+	});
+	assert.equal(ranked[ranked.length - 1]?.id, 'caseinate-latte');
+	assert.ok(ranked.findIndex((item) => item.id === 'safe-oat-latte') < ranked.length - 1);
+	assert.ok(ranked.findIndex((item) => item.id === 'coconut-red-lentil-dal') < ranked.length - 1);
+
+	const pantryRanked = rankPantryRecipes(
+		[caseinateLatte, safeOatLatte],
+		[pantry('brewed coffee', 2, 'cups'), pantry('non-dairy creamer (sodium caseinate)', 8, 'tbsp')],
+		milkPrefs
+	);
+	assert.deepEqual(
+		pantryRanked.map((item) => item.id),
+		['safe-oat-latte', 'caseinate-latte']
+	);
+});
+
+test('parseIngredientBatch preserves #97 meal-deduction quantities and #160 culinary shopping units', () => {
+	const batch = parseIngredientBatch(
+		'1 gallon vegetable broth [Pantry, Stock]; 1 lb cheddar [Dairy, Cheese], 1 1/2 cups whole milk [Dairy], , [Ignored]'
+	);
+	assert.equal(batch.rejectedCount, 1);
+	assert.deepEqual(
+		batch.items.map((item) => ({
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category
+		})),
+		[
+			{ name: 'vegetable broth', quantity: 1, unit: 'gal', category: 'Pantry, Stock' },
+			{ name: 'cheddar', quantity: 1, unit: 'lb', category: 'Dairy, Cheese' },
+			{ name: 'whole milk', quantity: 1.5, unit: 'cup', category: 'Dairy' }
+		]
+	);
+
+	const soup = recipe({
+		id: 'soup',
+		title: 'Cheddar chowder',
+		servings: 2,
+		ingredients: [
+			{ name: 'vegetable broth', quantity: 15, unit: 'cup' },
+			{ name: 'cheddar', quantity: 15, unit: 'oz' },
+			{ name: 'whole milk', quantity: 1.375, unit: 'cup' }
+		]
+	});
+	const panSauce = recipe({
+		id: 'pan-sauce',
+		title: 'Quick pan sauce',
+		servings: 2,
+		ingredients: [
+			{ name: 'vegetable broth', quantity: 18, unit: 'tbsp' },
+			{ name: 'cheddar', quantity: 3, unit: 'oz' },
+			{ name: 'whole milk', quantity: 0.25, unit: 'cup' }
+		]
+	});
+
+	const now = new Date('2026-10-19T12:00:00Z');
+	let state = {
+		...createNewUserState(),
+		recipes: [soup, panSauce]
+	};
+	state = upsertMeal(
+		state,
+		{ id: 'm1', date: '2026-10-19', slot: 'Dinner', recipeId: 'soup', servings: 2 },
+		now
+	);
+	state = upsertMeal(
+		state,
+		{ id: 'm2', date: '2026-10-21', slot: 'Dinner', recipeId: 'pan-sauce', servings: 2 },
+		now
+	);
+	state = addPantryItems(
+		state,
+		batch.items.map((item, idx) => ({
+			id: `pantry-in-${idx}`,
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category,
+			checked: true
+		})),
+		now,
+		(() => {
+			let n = 0;
+			return () => `lot-${++n}`;
+		})()
+	);
+
+	// Weekly demand across m1 + m2 minus parsed bulk pantry stock stays in #160 culinary units
+	assert.deepEqual(
+		state.shopping
+			.filter((item) => !item.checked)
+			.map((item) => ({
+				name: normalizeName(item.name),
+				quantity: item.quantity,
+				formatted: formatRecipeQuantity(item.quantity),
+				unit: item.unit
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: 'cheddar', quantity: 2, formatted: '2', unit: 'oz' },
+			{ name: 'vegetable broth', quantity: 2, formatted: '2', unit: 'tbsp' },
+			{ name: 'whole milk', quantity: 2, formatted: '2', unit: 'tbsp' }
+		]
+	);
+
+	// Opting out of pantry deduction (#85/#97) keeps parsed stock intact so m2 needs nothing
+	const skippedDeduction = completeMeal(
+		state,
+		'm1',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-10-19T18:00:00Z')
+	);
+	assert.deepEqual(
+		skippedDeduction.pantry.map((item) => ({ quantity: item.quantity, unit: item.unit })),
+		[
+			{ quantity: 1, unit: 'gal' },
+			{ quantity: 1, unit: 'lb' },
+			{ quantity: 1.5, unit: 'cup' }
+		]
+	);
+	assert.deepEqual(
+		skippedDeduction.shopping.filter((item) => !item.checked),
+		[]
+	);
+
+	// Opting in (#97) deducts parsed stock and refreshes m2 shortages in #160 culinary units
+	const deducted = completeMeal(
+		state,
+		'm1',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-19T18:00:00Z')
+	);
+	assert.deepEqual(
+		deducted.pantry.map((item) => ({ quantity: item.quantity, unit: item.unit })),
+		[
+			{ quantity: 0.0625, unit: 'gal' },
+			{ quantity: 0.0625, unit: 'lb' },
+			{ quantity: 0.125, unit: 'cup' }
+		]
+	);
+	assert.deepEqual(
+		deducted.shopping
+			.filter((item) => !item.checked)
+			.map((item) => ({
+				name: normalizeName(item.name),
+				quantity: item.quantity,
+				unit: item.unit
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: 'cheddar', quantity: 2, unit: 'oz' },
+			{ name: 'vegetable broth', quantity: 2, unit: 'tbsp' },
+			{ name: 'whole milk', quantity: 2, unit: 'tbsp' }
+		]
+	);
 });

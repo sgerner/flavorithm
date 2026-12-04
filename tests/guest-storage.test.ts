@@ -242,14 +242,26 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.shopping[0].quantity, 0);
 	assert.equal(sanitized.shopping[0].unit, 'piece');
 	assert.equal(sanitized.shopping[1].quantity, 1_000_000);
+	assert.equal(sanitized.preferences.diet.length, 200);
+	assert.equal(sanitized.preferences.allergies.length, 2_000);
 	assert.equal(sanitized.preferences.maxTime, 45);
 	assert.equal(sanitized.preferences.cuisines?.length, 8);
 	assert.equal(sanitized.preferences.reasoning?.effort, undefined);
 	assert.equal(sanitized.preferences.reasoning?.budgetTokens, 32_768);
 	assert.deepEqual(sanitized.preferences.ratings, { 'recipe-0': 5, 'recipe-1': 0 });
 
+	const longGuestAllergies = `${'peanuts, sesame, '.repeat(70)}tail-marker`;
+	assert.ok(longGuestAllergies.length > 500 && longGuestAllergies.length <= 2_000);
+	const legacyPrefs = sanitizeKitchenState({
+		...initial,
+		preferences: { ...initial.preferences, diet: 'Vegetarian', allergies: longGuestAllergies }
+	});
+	assert.equal(legacyPrefs.preferences.diet, 'Vegetarian');
+	assert.equal(legacyPrefs.preferences.allergies, longGuestAllergies);
+
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
+	assert.ok(validateAppState(legacyPrefs));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -341,4 +353,106 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	const manualAfterCleanup = cleaned.recipes.find((item) => item.id === 'manual-pasta');
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
+});
+
+test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {
+	const raw = {
+		...createNewUserState(),
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			},
+			{
+				id: 'p-bad-baseline',
+				name: 'salt',
+				quantity: 0,
+				unit: 'tsp',
+				category: 'Spices',
+				restockQuantity: 0
+			}
+		],
+		shopping: [
+			{
+				id: 's-beans',
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can (15 oz)',
+				checked: false,
+				category: '  Canned goods  ',
+				sample: true
+			},
+			{
+				id: 's-week-pasta',
+				name: 'pasta',
+				quantity: 500,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 500,
+				restockUnit: 'g',
+				restockSample: false
+			},
+			{
+				id: 's-orphan-floor',
+				name: 'rice',
+				quantity: 1,
+				unit: 'cup',
+				checked: false,
+				category: '   ',
+				restockQuantity: -5,
+				restockUnit: 'cup',
+				restockSample: true
+			}
+		]
+	};
+
+	const sanitized = sanitizeKitchenState(raw);
+	const validated = validateAppState(sanitized);
+	assert.ok(validated);
+	assert.deepEqual(validated.pantry[0], {
+		id: 'p-pasta',
+		name: 'pasta',
+		quantity: 0,
+		unit: 'g',
+		category: 'Grains',
+		restockQuantity: 500
+	});
+	assert.equal('restockQuantity' in validated.pantry[1]!, false);
+	assert.deepEqual(validated.shopping[0], {
+		id: 's-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods',
+		sample: true
+	});
+	assert.deepEqual(validated.shopping[1], {
+		id: 's-week-pasta',
+		name: 'pasta',
+		quantity: 500,
+		unit: 'g',
+		checked: false,
+		category: 'Grains',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 500,
+		restockUnit: 'g',
+		restockSample: false
+	});
+	assert.deepEqual(validated.shopping[2], {
+		id: 's-orphan-floor',
+		name: 'rice',
+		quantity: 1,
+		unit: 'cup',
+		checked: false
+	});
+	for (const entry of [...validated.pantry, ...validated.shopping]) {
+		assert.equal(Object.values(entry).includes(undefined), false);
+	}
 });

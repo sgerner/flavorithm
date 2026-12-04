@@ -27,6 +27,7 @@ import {
 } from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -750,6 +751,7 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 		{
 			...baseModMap,
 			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/recipe-cover.ts': coverMod,
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/import-session.ts': importSessionMod,
 			'#lib/recipe-draft.ts': recipeDraftMod
@@ -773,6 +775,23 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 	assert.equal(importBtnNames.includes('Add photo'), true, 'RecipeImport keeps Add photo');
 	assert.equal(importBtnNames.includes('Use voice'), true, 'RecipeImport keeps Use voice');
 	assertLabelInName(importDoc, importIds);
+
+	const reviewSession = importSessionMod.emptyImportSession();
+	reviewSession.draft = sampleRecipe;
+	reviewSession.reviewingDraft = true;
+	const importReviewDoc = parseHtml(
+		render(RecipeImportServer, {
+			props: {
+				session: reviewSession,
+				canUploadCover: true,
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {},
+				voiceBusy: false
+			}
+		}).body
+	);
+	assertLabelInName(importReviewDoc, buildIdMap(importReviewDoc));
 });
 
 test('+page.svelte centralizes action labels, avatar Settings routing, household topbar button, and WCAG 2.5.3 Label in Name', () => {
@@ -821,6 +840,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,

@@ -255,6 +255,62 @@ test('state validation rejects malformed values and registration enforces the UI
 		() => backend.registerUser('Short Password', 'short@example.com', 'too-short'),
 		{ status: 400 }
 	);
+
+	const valid2000 = backend.validateAppState({
+		pantry: [],
+		recipes: [],
+		meals: [],
+		shopping: [],
+		preferences: { ...data.defaultPreferences, allergies: 'a'.repeat(2_000) }
+	});
+	assert.equal(valid2000?.preferences.allergies.length, 2_000);
+	assert.equal(
+		backend.validateAppState({
+			pantry: [],
+			recipes: [],
+			meals: [],
+			shopping: [],
+			preferences: { ...data.defaultPreferences, allergies: 'a'.repeat(2_001) }
+		}),
+		null
+	);
+
+	const legacyUser = await backend.registerUser(
+		'Legacy Example',
+		'legacy-prefs@example.com',
+		'a secure legacy password'
+	);
+	const legacyAllergies = `${'peanuts 🥜, shellfish, '.repeat(75)}tail-marker`;
+	assert.ok(legacyAllergies.length > 500 && legacyAllergies.length <= 2_000);
+	backend
+		.getDatabase()
+		.prepare('UPDATE user_preferences SET preferences_json = ? WHERE user_id = ?')
+		.run(
+			JSON.stringify({
+				...data.defaultPreferences,
+				diet: 'Gluten-Free',
+				allergies: legacyAllergies
+			}),
+			legacyUser.user.id
+		);
+	const loadedLegacy = backend.getState(legacyUser.user);
+	assert.ok(loadedLegacy);
+	assert.equal(loadedLegacy.preferences.diet, 'Gluten-Free');
+	assert.equal(loadedLegacy.preferences.allergies, legacyAllergies);
+
+	const validatedLegacy = backend.validateAppState({
+		...loadedLegacy,
+		pantry: [{ id: 'rice', name: 'Rice', quantity: 2, unit: 'cup', category: 'Grains' }]
+	});
+	assert.ok(validatedLegacy);
+	backend.saveState(legacyUser.user, validatedLegacy, {
+		ifMatch: backend.getStateEtag(legacyUser.user),
+		ifNoneMatch: null
+	});
+	const roundTrippedLegacy = backend.getState(legacyUser.user);
+	assert.equal(roundTrippedLegacy?.preferences.diet, 'Gluten-Free');
+	assert.equal(roundTrippedLegacy?.preferences.allergies, legacyAllergies);
+	assert.equal(roundTrippedLegacy?.pantry[0]?.name, 'Rice');
 });
 
 test('account deletion confirms the password and preserves a shared household for remaining members', async () => {
@@ -626,6 +682,47 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.equal(validated.pantry[0].unit.length, 40);
 	assert.equal(validated.pantry[0].category.length, 100);
 	assert.equal(validated.pantry[0].expires, undefined);
+
+	const withBlankName = structuredClone(state) as Record<string, unknown>;
+	(withBlankName.pantry as Array<Record<string, unknown>>)[0].name = '   ';
+	assert.equal(backend.validateAppState(withBlankName), null);
+
+	const originalName = state.pantry[0].name;
+	const fallbackDraft = normalizePantryDraft(
+		{
+			name: '   ',
+			quantity: 3,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: ''
+		},
+		{ name: originalName, quantity: state.pantry[0].quantity }
+	);
+	state.pantry[0] = {
+		id: state.pantry[0].id,
+		...fallbackDraft
+	};
+	const validatedFallback = backend.validateAppState(state);
+	assert.ok(validatedFallback);
+	assert.equal(validatedFallback.pantry[0].name, originalName);
+
+	const clampedNameDraft = normalizePantryDraft(
+		{
+			name: `  ${'k'.repeat(199)}   tail`,
+			quantity: 1,
+			unit: 'loaf',
+			category: 'Bakery',
+			expires: ''
+		},
+		{ name: originalName, quantity: state.pantry[0].quantity }
+	);
+	state.pantry[0] = {
+		id: state.pantry[0].id,
+		...clampedNameDraft
+	};
+	const validatedClamped = backend.validateAppState(state);
+	assert.ok(validatedClamped);
+	assert.equal(validatedClamped.pantry[0].name.length, 199);
 });
 
 async function assertUnauthorizedWithoutCode(fn: () => Promise<unknown>) {

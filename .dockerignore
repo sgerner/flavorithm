@@ -4,6 +4,7 @@
 .svelte-kit
 .vite
 build
+codeql-svelte
 dist
 coverage
 node_modules
@@ -13,6 +14,7 @@ deploy
 docs
 scripts
 !scripts/readiness.mjs
+!scripts/reset-password.mjs
 tests
 Dockerfile
 .dockerignore
