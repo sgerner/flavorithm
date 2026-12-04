@@ -17,6 +17,7 @@ import {
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
+	validateAIRequest,
 	validateCaptureRecipeUrl
 } from '../src/lib/server/ai.ts';
 
@@ -304,7 +305,7 @@ test('vision prompt requests canonical units and forwards AbortSignal cancellati
 	await assert.rejects(() => pending);
 });
 
-test('capture turns recipe text into an unsaved validated draft and never fetches embedded links', async () => {
+test('capture turns plain text into ai-generated drafts and fetches single embedded links as web-import drafts', async () => {
 	let observedBody: any;
 	let pageFetches = 0;
 	const fetcher: typeof fetch = async (_input, init) => {
@@ -314,19 +315,18 @@ test('capture turns recipe text into an unsaved validated draft and never fetche
 		});
 	};
 
-	const result = (await runAIRequest(
+	const plainResult = (await runAIRequest(
 		{
 			action: 'capture',
 			provider: 'openai',
 			model: 'gpt-4.1-mini',
 			apiKey: 'temporary-capture-key',
-			prompt:
-				'Grandma’s chickpea skillet: chickpeas, tomatoes, simmer until tender. See https://www.allrecipes.com/recipe/example'
+			prompt: 'Grandma’s chickpea skillet: chickpeas, tomatoes, simmer until tender.'
 		},
 		fetcher,
 		async () => {
 			pageFetches += 1;
-			throw new Error('embedded links should never be fetched');
+			throw new Error('plain text without links should not fetch');
 		}
 	)) as any;
 
@@ -343,15 +343,43 @@ test('capture turns recipe text into an unsaved validated draft and never fetche
 		/Record generated or materially clarified steps in assumptions/
 	);
 	assert.match(observedBody.messages[1].content, /Grandma’s chickpea skillet/);
-	assert.match(result.recipe.id, /^[0-9a-f-]{36}$/i);
-	assert.equal(result.recipe.saved, false);
-	assert.equal(result.recipe.image, '');
-	assert.equal(result.recipe.source, undefined);
-	assert.equal(result.recipe.provenance, 'ai-generated');
-	assert.equal(result.assumptions.length, capturedRecipe.assumptions.length + 1);
-	assert.match(result.assumptions[0], /not fetched/i);
-	assert.deepEqual(result.assumptions.slice(1), capturedRecipe.assumptions);
-	assert.equal(JSON.stringify(result).includes('temporary-capture-key'), false);
+	assert.match(plainResult.recipe.id, /^[0-9a-f-]{36}$/i);
+	assert.equal(plainResult.recipe.saved, false);
+	assert.equal(plainResult.recipe.image, '');
+	assert.equal(plainResult.recipe.source, undefined);
+	assert.equal(plainResult.recipe.provenance, 'ai-generated');
+	assert.deepEqual(plainResult.assumptions, capturedRecipe.assumptions);
+	assert.equal(JSON.stringify(plainResult).includes('temporary-capture-key'), false);
+
+	let fetchedUrl = '';
+	const pageHtml = structuredRecipeHtml({ calories: '380 kcal' });
+	const embeddedLinkResult = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'temporary-capture-key',
+			prompt:
+				'Grandma’s chickpea skillet: chickpeas, tomatoes, simmer until tender. See https://www.allrecipes.com/recipe/example'
+		},
+		fetcher,
+		async (url) => {
+			pageFetches += 1;
+			fetchedUrl = url;
+			return new Response(pageHtml, { headers: { 'content-type': 'text/html' } });
+		}
+	)) as any;
+
+	assert.equal(pageFetches, 1);
+	assert.equal(fetchedUrl, 'https://www.allrecipes.com/recipe/example');
+	assert.match(observedBody.messages[1].content, /User notes for the fetched recipe:/);
+	assert.match(observedBody.messages[1].content, /Grandma’s chickpea skillet/);
+	assert.equal(embeddedLinkResult.recipe.source, 'https://www.allrecipes.com/recipe/example');
+	assert.equal(embeddedLinkResult.recipe.provenance, 'web-import');
+	assert.equal(
+		embeddedLinkResult.assumptions.some((note: string) => /not fetched/i.test(note)),
+		false
+	);
 });
 
 test('capture fetches url while applying prompt as user notes and preserves web-import provenance', async () => {
@@ -637,13 +665,15 @@ test('capture preserves adapted nutrition on notes or image, skips ambiguous con
 	assert.equal(zeroMacroCapture.recipe.nutritionStale, true);
 });
 
-test('capture skips fetching links accompanied by notes in prompt and bounds assumptions warnings', async () => {
+test('capture fetches single embedded links with notes and warns only when multiple links prevent fetching', async () => {
 	let pageFetches = 0;
+	let observedPrompt = '';
 	const maxAssumptions = Array.from({ length: 30 }, (_, index) =>
 		`Assumption ${index + 1}: ${'x'.repeat(300)}`.slice(0, 300)
 	);
-	const fetcher: typeof fetch = async () =>
-		jsonResponse({
+	const fetcher: typeof fetch = async (_input, init) => {
+		observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+		return jsonResponse({
 			choices: [
 				{
 					message: {
@@ -655,8 +685,9 @@ test('capture skips fetching links accompanied by notes in prompt and bounds ass
 				}
 			]
 		});
+	};
 
-	const result = (await runAIRequest(
+	const singleLinkWithNotes = (await runAIRequest(
 		{
 			action: 'capture',
 			provider: 'openai',
@@ -668,11 +699,39 @@ test('capture skips fetching links accompanied by notes in prompt and bounds ass
 		fetcher,
 		async () => {
 			pageFetches += 1;
-			throw new Error('unseparated links in prompt must not be fetched');
+			return new Response(structuredRecipeHtml({ calories: '380 kcal' }), {
+				headers: { 'content-type': 'text/html' }
+			});
 		}
 	)) as any;
 
-	assert.equal(pageFetches, 0);
+	assert.equal(pageFetches, 1);
+	assert.match(observedPrompt, /Make it vegetarian and halve the salt\./);
+	assert.equal(singleLinkWithNotes.recipe.source, 'https://recipes.example.test/chili');
+	assert.equal(singleLinkWithNotes.recipe.provenance, 'web-import');
+	assert.equal(
+		singleLinkWithNotes.assumptions.some((note: string) => /not fetched/i.test(note)),
+		false
+	);
+
+	const result = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: '',
+			prompt:
+				'Compare https://recipes.example.test/chili-one and https://recipes.example.test/chili-two\nMake it vegetarian and halve the salt.'
+		},
+		fetcher,
+		async () => {
+			pageFetches += 1;
+			throw new Error('multi-link prompts must not be fetched');
+		}
+	)) as any;
+
+	assert.equal(pageFetches, 1);
 	assert.equal(result.recipe.source, undefined);
 	assert.equal(result.recipe.provenance, 'ai-generated');
 	assert.equal(result.assumptions.length, 30);
@@ -1623,7 +1682,8 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 			provider: 'openai',
 			model: 'gpt-4.1-mini',
 			apiKey: 'capture-key',
-			prompt: 'https://recipes.example.test/braise\nAdd salt to taste.'
+			prompt:
+				'https://recipes.example.test/braise-one\nhttps://recipes.example.test/braise-two\nAdd salt to taste.'
 		},
 		async () =>
 			jsonResponse({
@@ -1643,7 +1703,7 @@ test('capture aligns draft schemas for slow-cooker times, empty or long text, 11
 				]
 			}),
 		async () => {
-			throw new Error('unseparated links in prompt must not be fetched');
+			throw new Error('multi-link prompts must not be fetched');
 		}
 	)) as any;
 
@@ -4065,4 +4125,132 @@ test('generate, capture, and import preserve optional ingredient notes, ingredie
 	assert.match(captureUrlPrompt, /Make the dough/);
 	assert.deepEqual(urlCaptureResult.recipe.ingredients, structuredImport.recipe.ingredients);
 	assert.deepEqual(urlCaptureResult.recipe.stepSections, structuredImport.recipe.stepSections);
+});
+
+test('capture fetches mobile share strings once, strips duplicate page titles, and extracts HTML5 microdata recipes when JSON-LD is absent', async () => {
+	let shareFetches = 0;
+	let sharePrompt = '';
+	const microdataHtml = `<!doctype html>
+<html>
+  <head>
+    <title>Crispy Smashed Potatoes | Example Kitchen</title>
+  </head>
+  <body>
+    <article itemscope itemtype="https://schema.org/Recipe">
+      <header>
+        <h1 itemprop="name">Crispy Smashed Potatoes</h1>
+        <span itemprop="author" itemscope itemtype="https://schema.org/Person">
+          <span itemprop="name">Chef Alex</span>
+        </span>
+      </header>
+      <meta itemprop="description" content="Golden crisp edges and fluffy centers.">
+      <img itemprop="image" src="https://cdn.example.test/smashed-potatoes.jpg" alt="Potatoes">
+      <meta itemprop="recipeYield" content="4 servings">
+      <time itemprop="prepTime" datetime="PT15M">15 mins</time>
+      <time itemprop="cookTime" datetime="PT30M">30 mins</time>
+      <ul>
+        <li itemprop="recipeIngredient">1.5 lbs baby potatoes</li>
+        <li itemprop="recipeIngredient">2 tbsp olive oil</li>
+        <li itemprop="recipeIngredient">1 tsp flaky salt</li>
+      </ul>
+      <div itemprop="recipeInstructions" itemscope itemtype="https://schema.org/HowToSection">
+        <meta itemprop="name" content="Roast">
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Boil potatoes until tender.<br>Drain thoroughly.</p>
+        </div>
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Smash on sheet pan and roast at 425°F.</p>
+        </div>
+      </div>
+      <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+        <meta itemprop="servingSize" content="1 serving">
+        <span itemprop="calories">290 calories</span>
+        <span itemprop="fatContent">11 g</span>
+        <span itemprop="saturatedFatContent">1.5 g</span>
+        <span itemprop="sodiumContent">490 mg</span>
+        <span itemprop="carbohydrateContent">42 g</span>
+        <span itemprop="fiberContent">5 g</span>
+        <span itemprop="sugarContent">2 g</span>
+        <span itemprop="proteinContent">5 g</span>
+      </div>
+    </article>
+  </body>
+</html>`;
+
+	const result = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			prompt: 'Crispy Smashed Potatoes https://recipes.example.test/smashed-potatoes'
+		},
+		async (_input, init) => {
+			sharePrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								title: 'Crispy Smashed Potatoes',
+								image: 'https://hallucinated.example.test/fake.jpg',
+								nutrition: {
+									calories: 999,
+									fat: 99,
+									saturatedFat: 99,
+									sodium: 999,
+									carbs: 99,
+									fiber: 99,
+									sugar: 99,
+									protein: 99
+								}
+							})
+						}
+					}
+				]
+			});
+		},
+		async (url) => {
+			shareFetches += 1;
+			assert.equal(url, 'https://recipes.example.test/smashed-potatoes');
+			return new Response(microdataHtml, { headers: { 'content-type': 'text/html' } });
+		}
+	)) as any;
+
+	assert.equal(shareFetches, 1);
+	assert.match(sharePrompt, /Structured recipe data from the fetched page:/);
+	assert.match(sharePrompt, /"time":\s*45/);
+	assert.doesNotMatch(sharePrompt, /User notes for the fetched recipe:/);
+	assert.doesNotMatch(sharePrompt, /Chef Alex/);
+	assert.equal(result.recipe.provenance, 'web-import');
+	assert.equal(result.recipe.source, 'https://recipes.example.test/smashed-potatoes');
+	assert.equal(result.recipe.image, 'https://cdn.example.test/smashed-potatoes.jpg');
+	assert.equal(result.recipe.nutrition.calories, 290);
+	assert.equal(result.recipe.nutrition.protein, 5);
+	assert.equal(
+		result.assumptions.some((note: string) => /not fetched/i.test(note)),
+		false
+	);
+
+	assert.ok(
+		validateAIRequest({
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'Crispy Smashed Potatoes https://recipes.example.test/smashed-potatoes'
+		})
+	);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				prompt: 'Try this tonight: https://127.0.0.1/private-recipe'
+			}),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
 });
