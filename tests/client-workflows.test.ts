@@ -963,6 +963,7 @@ async function createSettingsWorkflowHarness() {
 	const svelte = await import('svelte');
 	const svelteAnimate = await import('svelte/animate');
 	const actionLabelsMod = await import('../src/lib/action-labels.ts');
+	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
 	const butlerMod = await import('../src/lib/butler.ts');
@@ -1133,6 +1134,7 @@ async function createSettingsWorkflowHarness() {
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
@@ -1258,6 +1260,12 @@ async function createSettingsWorkflowHarness() {
 		exports: exportsObj,
 		require: (spec: string) => {
 			if (spec in modMap) return modMap[spec];
+			if (spec.startsWith('#lib/components/') && spec.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (spec.startsWith('#lib/') && spec.endsWith('.ts')) {
+				return nodeRequire(`../src/lib/${spec.slice('#lib/'.length)}`);
+			}
 			throw new Error(`Unmapped module in Settings harness: ${spec}`);
 		},
 		globalThis: null as unknown,
