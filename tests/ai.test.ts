@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { beforeEach, test } from 'node:test';
+import { buildAIPayload } from '../src/lib/ai-connections.ts';
+import { createInitialState } from '../src/lib/data.ts';
+import { normalizeDiet } from '../src/lib/discovery.ts';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
@@ -386,7 +389,250 @@ test('capture fetches url while applying prompt as user notes and preserves web-
 	assert.doesNotMatch(observedPrompt, /Recipe text supplied by the user:/);
 	assert.equal(result.recipe.source, 'https://recipes.example.test/chickpea-skillet');
 	assert.equal(result.recipe.provenance, 'web-import');
+	assert.deepEqual(result.recipe.nutrition, capturedRecipe.nutrition);
 	assert.deepEqual(result.assumptions, capturedRecipe.assumptions);
+});
+
+test('capture preserves adapted nutrition on notes or image, skips ambiguous container-yield source macros, merges explicit slice counts, and flags all-zero nutrition stale', async () => {
+	const adaptedNutrition = {
+		calories: 510,
+		fat: 18,
+		saturatedFat: 3,
+		sodium: 490,
+		carbs: 44,
+		fiber: 10,
+		sugar: 6,
+		protein: 34
+	};
+	const zeroNutrition = {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	};
+	const perServingSourceHtml = structuredRecipeHtml({
+		servingSize: '1 serving',
+		calories: '290 kcal',
+		fatContent: '6 g',
+		saturatedFatContent: '1 g',
+		sodiumContent: '310 mg',
+		carbohydrateContent: '41 g',
+		fiberContent: '5 g',
+		sugarContent: '4 g',
+		proteinContent: '9 g'
+	});
+	const ambiguousLoafCompleteHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Whole Loaf Banana Bread',
+		recipeYield: '1 loaf',
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '2200 kcal',
+			fatContent: '68 g',
+			saturatedFatContent: '36 g',
+			sodiumContent: '1850 mg',
+			carbohydrateContent: '340 g',
+			fiberContent: '14 g',
+			sugarContent: '180 g',
+			proteinContent: '38 g'
+		}
+	})}</script>`;
+	const explicitSliceLoafHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sliced Banana Bread',
+		recipeYield: ['1 loaf', '12 slices'],
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix, bake, and slice into 12 pieces.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '185 kcal',
+			fatContent: '5.5 g',
+			saturatedFatContent: '3 g',
+			sodiumContent: '155 mg',
+			carbohydrateContent: '28 g',
+			fiberContent: '1.2 g',
+			sugarContent: '15 g',
+			proteinContent: '3.2 g'
+		}
+	})}</script>`;
+	const unsupportedBasisHtml = structuredRecipeHtml({
+		servingSize: '100 g',
+		calories: '180 kcal',
+		proteinContent: '6 g'
+	});
+
+	for (const sourcePageHtml of [
+		perServingSourceHtml,
+		explicitSliceLoafHtml,
+		ambiguousLoafCompleteHtml
+	]) {
+		const withNotes = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/tofu-bowl',
+				prompt: 'Add 8 oz extra-firm tofu and double the edamame.'
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									...capturedRecipe,
+									nutrition: adaptedNutrition,
+									assumptions: ['Added extra-firm tofu and doubled edamame.']
+								})
+							}
+						}
+					]
+				}),
+			async () => new Response(sourcePageHtml, { headers: { 'content-type': 'text/html' } })
+		)) as any;
+
+		assert.deepEqual(withNotes.recipe.nutrition, adaptedNutrition);
+		assert.equal(withNotes.recipe.nutritionStale, undefined);
+		assert.deepEqual(withNotes.assumptions, ['Added extra-firm tofu and doubled edamame.']);
+	}
+
+	const withPhotoOnUnsupportedBasis = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/annotated-card',
+			image: 'data:image/png;base64,aGVsbG8='
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								nutrition: adaptedNutrition,
+								assumptions: ['Applied handwritten substitutions from photo.']
+							})
+						}
+					}
+				]
+			}),
+		async () => new Response(unsupportedBasisHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.deepEqual(withPhotoOnUnsupportedBasis.recipe.nutrition, adaptedNutrition);
+	assert.equal(
+		withPhotoOnUnsupportedBasis.assumptions.some((note: string) =>
+			/Skipped page nutrition/i.test(note)
+		),
+		false
+	);
+	assert.deepEqual(withPhotoOnUnsupportedBasis.assumptions, [
+		'Applied handwritten substitutions from photo.'
+	]);
+
+	const unadaptedAmbiguousLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/whole-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			}),
+		async () =>
+			new Response(ambiguousLoafCompleteHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.deepEqual(unadaptedAmbiguousLoaf.recipe.nutrition, capturedRecipe.nutrition);
+	assert.ok(
+		unadaptedAmbiguousLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition.*1 loaf/i.test(note)
+		)
+	);
+
+	const unadaptedExplicitSliceLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/sliced-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({ ...capturedRecipe, servings: 12 })
+						}
+					}
+				]
+			}),
+		async () => new Response(explicitSliceLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.servings, 12);
+	assert.deepEqual(unadaptedExplicitSliceLoaf.recipe.nutrition, {
+		calories: 185,
+		fat: 5.5,
+		saturatedFat: 3,
+		sodium: 155,
+		carbs: 28,
+		fiber: 1.2,
+		sugar: 15,
+		protein: 3.2
+	});
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.nutritionStale, undefined);
+	assert.equal(
+		unadaptedExplicitSliceLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition/i.test(note)
+		),
+		false
+	);
+
+	const zeroMacroCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			prompt: 'Quick cucumber salad with rice vinegar.'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								nutrition: zeroNutrition
+							})
+						}
+					}
+				]
+			})
+	)) as any;
+
+	assert.equal(zeroMacroCapture.recipe.nutritionStale, true);
 });
 
 test('capture skips fetching links accompanied by notes in prompt and bounds assumptions warnings', async () => {
@@ -746,6 +992,80 @@ test('capture uses article content when the page has no main element', async () 
 	assert.match(observedPrompt, /3 potatoes/);
 	assert.match(observedPrompt, /Roast the potatoes until tender/);
 	assert.doesNotMatch(observedPrompt, /Site navigation|Legal links/);
+});
+
+test('capture collapses raw HTML indentation incrementally before applying the 20,000-character limit', async () => {
+	let observedPrompt = '';
+	const indentedWrappers = `${' '.repeat(40)}<div>\n${' '.repeat(40)}</div>\n`.repeat(600);
+	const pageHtml = `<!doctype html><html><body>
+		${indentedWrappers}
+		<div class="recipe-body">
+			${' '.repeat(32)}<h1>Indented Saffron Risotto</h1>
+			${' '.repeat(32)}<p>Ingredients: 1.5 cups arborio rice, 4 cups warm stock, pinch of saffron.</p>
+			${' '.repeat(32)}<p>Stir stock ladle by ladle until creamy and al dente.</p>
+		</div>
+	</body></html>`;
+	assert.ok(
+		pageHtml.indexOf('Indented Saffron Risotto') > 40_000,
+		'raw HTML indentation before recipe should exceed 20,000 raw characters'
+	);
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/indented-risotto'
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(pageHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedPrompt, /Indented Saffron Risotto/);
+	assert.match(observedPrompt, /1\.5 cups arborio rice/);
+	assert.match(observedPrompt, /Stir stock ladle by ladle/);
+});
+
+test('capture falls back to documentText when article or main holds only minor widget text', async () => {
+	for (const widgetHtml of [
+		'<article class="author-card"><p>By Chef Elena • Updated today</p></article>',
+		'<main class="promo-strip"><p>Weekly newsletter</p></main><article class="share-box"><p>Pin this dish</p></article>'
+	]) {
+		let observedPrompt = '';
+		const pageHtml = `<!doctype html><html><body>
+			<div class="entry-content">
+				<h1>Braised White Beans &amp; Greens</h1>
+				<p>Ingredients: 2 cans cannellini beans, 4 cloves garlic, 1 bunch Tuscan kale, 2 cups vegetable broth.</p>
+				<p>Simmer the beans with garlic and broth for 20 minutes, then fold in chopped kale until tender.</p>
+			</div>
+			${widgetHtml}
+		</body></html>`;
+
+		await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/widget-page'
+			},
+			async (_input, init) => {
+				observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+				return jsonResponse({
+					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+				});
+			},
+			async () => new Response(pageHtml, { headers: { 'content-type': 'text/html' } })
+		);
+
+		assert.match(observedPrompt, /Braised White Beans & Greens/);
+		assert.match(observedPrompt, /2 cans cannellini beans/);
+		assert.match(observedPrompt, /fold in chopped kale until tender/);
+	}
 });
 
 test('malformed HTML token scans stay linear for repeated unclosed tags and angle brackets', () => {
@@ -2195,6 +2515,136 @@ test('length and max_tokens cutoffs return 422 output_truncated with clear recov
 	}
 });
 
+test('client AI payloads carry full untruncated 2,000-char allergies across supported actions and reject over-limit inputs', async () => {
+	const previousBrave = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	try {
+		const kitchen = createInitialState();
+		const prefix = 'soy, sesame, ';
+		const tail = 'severe peanut allergy';
+		const storedAllergies =
+			`${prefix.repeat(Math.floor((2_000 - tail.length) / prefix.length))}`.padEnd(
+				2_000 - tail.length,
+				' '
+			) + tail;
+		assert.equal(storedAllergies.length, 2_000);
+		kitchen.preferences.diet = 'Low-Carb';
+		kitchen.preferences.allergies = storedAllergies;
+		kitchen.preferences.complexity = 'Moderate'.padEnd(95, ' ');
+		kitchen.preferences.theme = 'nosh';
+		kitchen.preferences.provider = 'openai';
+		kitchen.preferences.model = 'gpt-4o-mini';
+		kitchen.recipes[0].rating = 5;
+
+		let activeAction: 'generate' | 'vision' | 'nutrition' | 'search' | 'capture' | 'chat' =
+			'generate';
+		const capturedProviderBodies: string[] = [];
+		const providerFetcher: typeof fetch = async (input, init) => {
+			if (new URL(String(input)).origin === 'https://api.search.brave.com') {
+				return jsonResponse({
+					web: {
+						results: [
+							{
+								title: 'Tofu Bowl',
+								url: 'https://recipes.example/tofu',
+								description: 'Quick bowl.'
+							}
+						]
+					}
+				});
+			}
+			if (typeof init?.body === 'string') {
+				capturedProviderBodies.push(init.body);
+			}
+			const mockContent =
+				activeAction === 'vision'
+					? { ingredients: [{ name: 'broccoli', quantity: 1, unit: 'head', category: 'Produce' }] }
+					: activeAction === 'nutrition'
+						? nutrition
+						: activeAction === 'capture'
+							? { ...generatedRecipe, assumptions: [] }
+							: activeAction === 'chat'
+								? { reply: 'Noted.', commands: [] }
+								: { recipes: [generatedRecipe] };
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify(mockContent)
+						}
+					}
+				]
+			});
+		};
+
+		const chatContext = JSON.stringify({
+			preferences: {
+				diet: normalizeDiet(kitchen.preferences.diet),
+				allergies: kitchen.preferences.allergies
+			}
+		});
+
+		for (const [action, extra] of [
+			['generate', {}],
+			['vision', { image: 'data:image/png;base64,aGVsbG8=' }],
+			['nutrition', { recipe: kitchen.recipes[0] }],
+			['search', { prompt: 'weeknight bowls' }],
+			['capture', { prompt: 'Chickpea Tomato Skillet: 1 can chickpeas, 2 cups tomatoes.' }],
+			[
+				'chat',
+				{
+					messages: [{ role: 'user', content: 'What can I cook?' }],
+					context: chatContext
+				}
+			]
+		] as const) {
+			activeAction = action;
+			const payload = buildAIPayload(action, {
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
+				apiKey: 'temporary-test-key',
+				pantry: kitchen.pantry,
+				recipes: kitchen.recipes,
+				prompt: 'quick dinner',
+				extra
+			});
+			assert.equal(kitchen.preferences.allergies, storedAllergies);
+			if (action === 'generate') {
+				const aiPreferences = payload.preferences as { diet: string; allergies: string };
+				assert.equal(aiPreferences.diet, 'low-carb');
+				assert.equal(aiPreferences.allergies, storedAllergies);
+				assert.equal(aiPreferences.allergies.length, 2_000);
+			}
+			await assert.doesNotReject(() => runAIRequest(payload, providerFetcher));
+		}
+
+		assert.equal(
+			capturedProviderBodies.filter((body) => body.includes(storedAllergies)).length,
+			2,
+			'expected generate and chat outbound AI provider prompts to carry full untruncated 2,000-character allergies text'
+		);
+
+		await assert.rejects(
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'temporary-test-key',
+					preferences: { ...preferences, allergies: 'x'.repeat(2_001) }
+				},
+				providerFetcher
+			),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	} finally {
+		if (previousBrave === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previousBrave;
+	}
+});
+
 test('reasoning models under Model default receive token headroom without sending explicit reasoning overrides', async () => {
 	let openAIBody: any;
 	await runAIRequest(
@@ -2743,157 +3193,4 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 		}
 	);
 	assert.deepEqual(groqResult, nutrition);
-});
-
-test('runAIRequest accepts 600 to 2,000 allergy characters without prompt truncation across generate, chat, search, nutrition, and vision and rejects >2,000', async () => {
-	const allergies900 = 'salmon, sesame, soy, chicken, peanuts, '.repeat(24).slice(0, 900);
-	const tailToken = ', lupin-sentinel-tail';
-	const allergies2000 =
-		'tree nuts, shellfish, dairy, '.repeat(75).slice(0, 2_000 - tailToken.length) + tailToken;
-	assert.equal(allergies900.length, 900);
-	assert.equal(allergies2000.length, 2_000);
-
-	for (const allergies of [allergies900, allergies2000]) {
-		const prefs = { ...preferences, diet: 'dairy-free', allergies };
-		let generateBody = '';
-
-		const genResult = (await runAIRequest(
-			{
-				action: 'generate',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				preferences: prefs,
-				prompt: 'Quick weeknight lentils'
-			},
-			async (_input, init) => {
-				generateBody = String(init?.body ?? '');
-				return jsonResponse({
-					choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
-				});
-			}
-		)) as any;
-		assert.equal(genResult.recipes.length, 1);
-		assert.ok(
-			generateBody.includes(allergies),
-			'Expected full untruncated allergies string in outbound generate prompt'
-		);
-
-		let chatBody = '';
-		const chatResult = (await runAIRequest(
-			{
-				action: 'chat',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				preferences: prefs,
-				messages: [{ role: 'user', content: 'Suggest a safe dinner.' }],
-				context: JSON.stringify({
-					recipes: [],
-					meals: [],
-					pantry: [],
-					shopping: [],
-					preferences: prefs,
-					today: '2026-11-21'
-				})
-			},
-			async (_input, init) => {
-				chatBody = String(init?.body ?? '');
-				return jsonResponse({
-					choices: [
-						{
-							message: { content: JSON.stringify({ reply: 'Safe dinner planned.', commands: [] }) }
-						}
-					]
-				});
-			}
-		)) as any;
-		assert.equal(chatResult.reply, 'Safe dinner planned.');
-		assert.ok(
-			chatBody.includes(allergies),
-			'Expected full untruncated allergies string in outbound chat prompt'
-		);
-
-		const nutritionResult = (await runAIRequest(
-			{
-				action: 'nutrition',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				preferences: prefs,
-				recipe: { id: 'dal-1', ...generatedRecipe }
-			},
-			async () =>
-				jsonResponse({
-					choices: [{ message: { content: JSON.stringify(nutrition) } }]
-				})
-		)) as any;
-		assert.equal(nutritionResult.calories, nutrition.calories);
-
-		const visionResult = (await runAIRequest(
-			{
-				action: 'vision',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				preferences: prefs,
-				image: 'data:image/jpeg;base64,aGVsbG8='
-			},
-			async () =>
-				jsonResponse({
-					choices: [
-						{
-							message: {
-								content: JSON.stringify({
-									ingredients: [{ name: 'lime', quantity: 2, unit: 'whole', category: 'Produce' }]
-								})
-							}
-						}
-					]
-				})
-		)) as any;
-		assert.equal(visionResult.ingredients.length, 1);
-	}
-
-	const savedBraveKey = process.env.BRAVE_SEARCH_API_KEY;
-	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
-	try {
-		const searchResult = (await runAIRequest(
-			{
-				action: 'search',
-				prompt: 'coconut lentil dal',
-				preferences: { ...preferences, allergies: allergies2000 }
-			},
-			async () =>
-				jsonResponse({
-					web: {
-						results: [
-							{
-								title: 'Coconut Dal',
-								url: 'https://www.seriouseats.com/coconut-dal',
-								description: 'Rich red lentil dal.'
-							}
-						]
-					}
-				})
-		)) as any;
-		assert.equal(searchResult.results.length, 1);
-	} finally {
-		if (savedBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
-		else process.env.BRAVE_SEARCH_API_KEY = savedBraveKey;
-	}
-
-	await assert.rejects(
-		runAIRequest(
-			{
-				action: 'generate',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				preferences: { ...preferences, allergies: 'x'.repeat(2_001) }
-			},
-			async () => jsonResponse({})
-		),
-		(err: unknown) => err instanceof AIRequestError && err.status === 400
-	);
 });

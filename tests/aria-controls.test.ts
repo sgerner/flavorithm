@@ -10,6 +10,7 @@ import { render } from 'svelte/server';
 import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -22,7 +23,6 @@ import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
-import * as preferencesMod from '../src/lib/preferences.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
@@ -787,10 +787,10 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
-				'#lib/preferences.ts': preferencesMod,
 				'#lib/data.ts': dataMod,
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,

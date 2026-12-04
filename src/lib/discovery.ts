@@ -1,17 +1,43 @@
 import type { Ingredient, Preferences, Recipe } from './types';
 import { seedRecipes } from './data.ts';
+import { normalizeName } from './domain.ts';
 import {
 	convertCompatibleQuantity,
 	expiryStatus,
 	normalizeIngredientName
 } from './kitchen-workflows.ts';
-import { formatDietLabel, normalizeDiet } from './preferences.ts';
 
-const UNCERTAIN_MATCH_PENALTY = 110;
-const UNCERTAIN_MATCH_STEP_PENALTY = 15;
-const DIET_CONFLICT_PENALTY = 120;
-const ALLERGEN_CONFLICT_BASE_PENALTY = 220;
-const ALLERGEN_CONFLICT_STEP_PENALTY = 30;
+export const DIET_OPTIONS = [
+	{ value: 'none', label: 'No dietary restriction' },
+	{ value: 'vegetarian', label: 'Vegetarian' },
+	{ value: 'vegan', label: 'Vegan' },
+	{ value: 'pescatarian', label: 'Pescatarian' },
+	{ value: 'gluten-free', label: 'Gluten-free' },
+	{ value: 'dairy-free', label: 'Dairy-free' },
+	{ value: 'low-carb', label: 'Low-carb' }
+] as const;
+
+export type DietValue = (typeof DIET_OPTIONS)[number]['value'];
+
+export const MAX_ALLERGIES_LENGTH = 2_000;
+
+export const COOKING_TIME_VALUES = [15, 30, 45, 60, 120] as const;
+export type CookingTimeOption = (typeof COOKING_TIME_VALUES)[number];
+
+export const COOKING_TIME_OPTIONS: ReadonlyArray<{
+	value: CookingTimeOption;
+	label: string;
+	shortLabel: string;
+}> = [
+	{ value: 15, label: '15 minutes', shortLabel: '15 min' },
+	{ value: 30, label: '30 minutes', shortLabel: '30 min' },
+	{ value: 45, label: '45 minutes', shortLabel: '45 min' },
+	{ value: 60, label: '60 minutes', shortLabel: '60 min' },
+	{ value: 120, label: '120 minutes', shortLabel: '120 min' }
+];
+
+export const COMPLEXITY_VALUES = ['Easy', 'Moderate', 'Adventurous'] as const;
+export type ComplexityOption = (typeof COMPLEXITY_VALUES)[number];
 
 export type DietConflictCategory =
 	'meat' | 'poultry' | 'seafood' | 'dairy' | 'egg' | 'honey' | 'gluten' | 'carb';
@@ -22,10 +48,12 @@ export type RecipeConflictReport = {
 	dietLabel: string;
 	dietCategories: DietConflictCategory[];
 	allergenMatches: string[];
-	uncertainMatches: string[];
+	labelCheckItems: string[];
 	unrecognizedAllergens: string[];
 	matchingIngredientIndices: number[];
 	ingredientReasons: Record<number, string[]>;
+	badge: string;
+	summary: string;
 };
 
 function foldAscii(value: string): string {
@@ -45,29 +73,7 @@ function normalized(value: string): string {
 	return foldAscii(value);
 }
 
-function difficultyKey(value: string): string {
-	const cleaned = normalized(value);
-	if (/easy|simple|beginner|low/.test(cleaned)) return 'easy';
-	if (/medium|moderate|intermediate/.test(cleaned)) return 'medium';
-	if (/hard|challenging|advanced|high|adventurous|ambitious|complex/.test(cleaned)) return 'hard';
-	return cleaned;
-}
-
-function cuisineGroup(value: string): string {
-	const base = normalized(value)
-		.replace(/(?:[-\s]+(?:inspired|style|cuisine))+$/g, '')
-		.trim();
-	if (base === 'south asian') return 'indian';
-	return base;
-}
-
-function matchesCuisine(left: string, right: string): boolean {
-	const a = cuisineGroup(left);
-	const b = cuisineGroup(right);
-	return Boolean(a && b && a === b);
-}
-
-const NONE_ALLERGY_ALIASES = new Set([
+const NONE_DIET_ALIASES = new Set([
 	'',
 	'none',
 	'any',
@@ -76,7 +82,11 @@ const NONE_ALLERGY_ALIASES = new Set([
 	'no-preference',
 	'no dietary restriction',
 	'no dietary restrictions',
-	'a bit of everything',
+	'a bit of everything'
+]);
+
+const NONE_ALLERGY_ALIASES = new Set([
+	...NONE_DIET_ALIASES,
 	'no',
 	'na',
 	'n a',
@@ -92,6 +102,129 @@ const NONE_ALLERGY_ALIASES = new Set([
 	'no restriction',
 	'no restrictions'
 ]);
+
+const CANONICAL_DIETS: Record<string, DietValue> = {
+	vegetarian: 'vegetarian',
+	vegan: 'vegan',
+	pescatarian: 'pescatarian',
+	pescetarian: 'pescatarian',
+	'gluten-free': 'gluten-free',
+	'dairy-free': 'dairy-free',
+	'low-carb': 'low-carb'
+};
+
+/** Normalize diet strings case-insensitively across canonical diet options. */
+export function normalizeDiet(value: string | undefined | null): string {
+	const cleaned = normalized(value ?? '');
+	if (NONE_DIET_ALIASES.has(cleaned)) return 'none';
+	const hyphenated = cleaned.replace(/[\s_]+/g, '-');
+	if (NONE_DIET_ALIASES.has(hyphenated)) return 'none';
+	return CANONICAL_DIETS[hyphenated] ?? cleaned;
+}
+
+/** Resolve a human-readable label for a saved or buffered diet value. */
+export function dietLabel(value: string | undefined | null): string {
+	const canonical = normalizeDiet(value);
+	const found = DIET_OPTIONS.find((option) => option.value === canonical);
+	if (found) return found.label;
+	return canonical
+		? canonical.charAt(0).toUpperCase() + canonical.slice(1)
+		: 'No dietary restriction';
+}
+
+/** Normalize a diet value to a canonical picker option so UI selects never go blank. */
+export function normalizeDietOption(value: string | undefined | null): DietValue {
+	const canonical = normalizeDiet(value);
+	return DIET_OPTIONS.some((option) => option.value === canonical)
+		? (canonical as DietValue)
+		: 'none';
+}
+
+/** Normalize a cooking time value to a supported picker option so controls never go blank. */
+export function normalizeCookingTimeOption(
+	value: unknown,
+	fallback: CookingTimeOption = 45
+): CookingTimeOption {
+	const numeric =
+		typeof value === 'number'
+			? value
+			: typeof value === 'string' && value.trim() !== ''
+				? Number(value)
+				: Number.NaN;
+	if (!Number.isFinite(numeric) || numeric <= 0) return fallback;
+	return COOKING_TIME_VALUES.reduce((closest, candidate) =>
+		Math.abs(candidate - numeric) < Math.abs(closest - numeric) ? candidate : closest
+	);
+}
+
+/** Normalize a complexity string to one of the canonical picker options. */
+export function normalizeComplexityOption(
+	value: unknown,
+	fallback: ComplexityOption = 'Easy'
+): ComplexityOption {
+	if (typeof value !== 'string') return fallback;
+	const cleaned = foldAscii(value);
+	if (/easy|simple|beginner|low/.test(cleaned)) return 'Easy';
+	if (/moderate|medium|intermediate/.test(cleaned)) return 'Moderate';
+	if (/adventurous|hard|challenging|advanced|high|ambitious|complex/.test(cleaned)) {
+		return 'Adventurous';
+	}
+	return fallback;
+}
+
+/** Return stored or draft allergy text as a string without truncating. */
+export function normalizeAllergies(value: unknown, fallback = ''): string {
+	return typeof value === 'string' ? value : fallback;
+}
+
+export function hasActiveDiet(diet: string | undefined | null): boolean {
+	return normalizeDiet(diet) !== 'none';
+}
+
+export function hasActiveDietaryRestrictions(
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): boolean {
+	return (
+		hasActiveDiet(preferences.diet) || normalizeAllergies(preferences.allergies).trim().length > 0
+	);
+}
+
+export type GenerateDraft = {
+	maxTime: CookingTimeOption;
+	diet: DietValue;
+	allergies: string;
+};
+
+export function createGenerateDraft(
+	preferences: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): GenerateDraft {
+	return {
+		maxTime: normalizeCookingTimeOption(preferences.maxTime),
+		diet: normalizeDietOption(preferences.diet),
+		allergies: normalizeAllergies(preferences.allergies)
+	};
+}
+
+export function mergeGeneratePreferences(
+	preferences: Preferences,
+	draft: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): Preferences {
+	const canonicalSavedDiet = normalizeDiet(preferences.diet);
+	const savedIsCustomDiet =
+		canonicalSavedDiet !== 'none' &&
+		!DIET_OPTIONS.some((option) => option.value === canonicalSavedDiet);
+	const diet =
+		savedIsCustomDiet && draft.diet === 'none' ? canonicalSavedDiet : normalizeDiet(draft.diet);
+	const rawAllergies = normalizeAllergies(draft.allergies);
+	const allergies =
+		rawAllergies === preferences.allergies ? preferences.allergies : rawAllergies.trim();
+	return {
+		...preferences,
+		maxTime: draft.maxTime,
+		diet,
+		allergies
+	};
+}
 
 const IRREGULAR_SINGULARS: Record<string, string> = {
 	anchovies: 'anchovy',
@@ -156,12 +289,7 @@ function wordTokens(value: string): string[] {
 		.map(singularizeWord);
 }
 
-type ParsedPhrase = {
-	raw: string[];
-	singular: string[];
-};
-
-function phraseTokens(phrase: string): ParsedPhrase {
+function phraseTokens(phrase: string): { raw: string[]; singular: string[] } {
 	const raw = foldAscii(phrase)
 		.split(/[^a-z0-9]+/)
 		.filter(Boolean);
@@ -170,7 +298,7 @@ function phraseTokens(phrase: string): ParsedPhrase {
 
 function buildTokenVariants(rawText: string): { canonical: string; tokenSets: string[][] } {
 	const raw = foldAscii(rawText);
-	const canonical = foldAscii(normalizeIngredientName(raw));
+	const canonical = foldAscii(normalizeName(rawText));
 	const rawWords = raw.split(/[^a-z0-9]+/).filter(Boolean);
 	const canonicalWords = canonical.split(/[^a-z0-9]+/).filter(Boolean);
 	return {
@@ -183,6 +311,11 @@ function buildTokenVariants(rawText: string): { canonical: string; tokenSets: st
 		]
 	};
 }
+
+type ParsedPhrase = {
+	raw: string[];
+	singular: string[];
+};
 
 function stripSpanFromTokens(
 	tokens: readonly string[],
@@ -301,7 +434,6 @@ const FISH_TERMS = [
 	'capelin',
 	'milkfish',
 	'fish sauce',
-	'pad thai sauce',
 	'nam pla',
 	'nuoc mam',
 	'worcestershire',
@@ -544,7 +676,6 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 		labelExemptions: ['vegan', 'plant based', 'fish free', 'shellfish free', 'seafood free'],
 		spanExemptions: [
 			'vegan fish sauce',
-			'vegan pad thai sauce',
 			'vegan worcestershire',
 			'vegan oyster sauce',
 			'oyster mushroom',
@@ -576,8 +707,6 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 		terms: [
 			'dairy',
 			'milk',
-			'milk chocolate',
-			'white chocolate',
 			'butter',
 			'ghee',
 			'cream',
@@ -640,6 +769,9 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'fromage',
 			'whey',
 			'casein',
+			'caseinate',
+			'lactalbumin',
+			'lactoglobulin',
 			'lactose',
 			'custard',
 			'pastry cream',
@@ -653,7 +785,7 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'gelato',
 			'brioche'
 		],
-		labelExemptions: ['dairy free', 'non dairy', 'nondairy', 'milk free', 'vegan', 'plant based'],
+		labelExemptions: ['dairy free', 'non dairy', 'nondairy', 'vegan', 'plant based'],
 		spanExemptions: [
 			'sunflower seed butter',
 			'coconut milk',
@@ -670,9 +802,6 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'soy milk',
 			'soy cream',
 			'soy yogurt',
-			'soya milk',
-			'soya cream',
-			'soya yogurt',
 			'cashew milk',
 			'cashew cream',
 			'cashew yogurt',
@@ -904,10 +1033,7 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'lager',
 			'stout'
 		],
-		labelExemptions: ['gluten free', 'gf', 'wheat free'],
-		// Cross-contact grains (oat flour, buckwheat flour, soba noodle) are omitted from safe
-		// gluten exemptions here so they fail conservatively as uncertain label-check items unless
-		// explicitly qualified as gluten-free/gf on that phrase.
+		labelExemptions: ['gluten free', 'gf'],
 		spanExemptions: [
 			'tamari',
 			'coconut amino',
@@ -929,7 +1055,6 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'arrowroot',
 			'arrowroot flour',
 			'chickpea flour',
-			'garbanzo flour',
 			'besan',
 			'gram flour',
 			'sorghum flour',
@@ -940,12 +1065,15 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'millet flour',
 			'chestnut flour',
 			'hazelnut flour',
+			'buckwheat flour',
+			'oat flour',
+			'oat bran',
 			'rice bran',
 			'corn tortilla',
 			'cassava tortilla',
 			'almond flour tortilla',
 			'rice noodle',
-			'rice vermicelli',
+			'soba noodle',
 			'rice paper',
 			'rice wrapper',
 			'spring roll rice paper',
@@ -964,13 +1092,7 @@ const CATEGORY_RULES: Record<DietConflictCategory, CategoryRule> = {
 			'crab cake',
 			'lettuce wrap',
 			'ginger beer',
-			'root beer',
-			'buckwheat',
-			'buckwheat flour',
-			'oat flour',
-			'oat bran',
-			'soba',
-			'soba noodle'
+			'root beer'
 		],
 		tagTerms: ['gluten', 'wheat', 'pasta', 'bread', 'pastry'],
 		tagExemptions: ['gluten-free', 'gluten free', 'grain-free']
@@ -1200,13 +1322,12 @@ const ALLERGEN_EXPANSIONS: Record<string, AllergenExpansion> = {
 			'tamari',
 			'shoyu',
 			'natto',
-			'soy sauce',
 			'teriyaki sauce',
 			'hoisin sauce',
 			'textured vegetable protein',
 			'tvp'
 		],
-		labelExemptions: ['soy free', 'soya free']
+		labelExemptions: ['soy free']
 	},
 	sesame: {
 		terms: [
@@ -1260,74 +1381,10 @@ const ALLERGEN_EXPANSIONS: Record<string, AllergenExpansion> = {
 	fish: {
 		terms: FISH_TERMS,
 		labelExemptions: ['vegan', 'plant based', 'fish free', 'seafood free'],
-		spanExemptions: ['vegan fish sauce', 'vegan pad thai sauce', 'vegan worcestershire', 'solely']
+		spanExemptions: ['vegan fish sauce', 'vegan worcestershire', 'solely']
 	},
 	dairy: {
 		terms: CATEGORY_RULES.dairy.terms,
-		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
-		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
-	},
-	butter: {
-		terms: ['butter', 'buttermilk', 'ghee'],
-		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
-		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
-	},
-	cream: {
-		terms: [
-			'cream',
-			'creme fraiche',
-			'sour cream',
-			'heavy cream',
-			'whipping cream',
-			'whipped cream',
-			'clotted cream',
-			'double cream',
-			'mascarpone',
-			'ice cream'
-		],
-		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
-		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
-	},
-	cheese: {
-		terms: [
-			'cheese',
-			'feta',
-			'parmesan',
-			'parmigiano',
-			'pecorino',
-			'mozzarella',
-			'cheddar',
-			'ricotta',
-			'gouda',
-			'brie',
-			'camembert',
-			'gruyere',
-			'emmental',
-			'swiss',
-			'provolone',
-			'monterey jack',
-			'pepper jack',
-			'mascarpone',
-			'paneer',
-			'halloumi',
-			'burrata',
-			'cotija',
-			'queso',
-			'manchego',
-			'asiago',
-			'fontina',
-			'havarti',
-			'muenster',
-			'colby',
-			'gorgonzola',
-			'roquefort',
-			'stilton',
-			'blue cheese',
-			'cream cheese',
-			'cottage cheese',
-			'quark',
-			'fromage'
-		],
 		labelExemptions: CATEGORY_RULES.dairy.labelExemptions,
 		spanExemptions: CATEGORY_RULES.dairy.spanExemptions
 	},
@@ -1335,11 +1392,6 @@ const ALLERGEN_EXPANSIONS: Record<string, AllergenExpansion> = {
 		terms: CATEGORY_RULES.egg.terms,
 		labelExemptions: CATEGORY_RULES.egg.labelExemptions,
 		spanExemptions: CATEGORY_RULES.egg.spanExemptions
-	},
-	honey: {
-		terms: CATEGORY_RULES.honey.terms,
-		labelExemptions: CATEGORY_RULES.honey.labelExemptions,
-		spanExemptions: CATEGORY_RULES.honey.spanExemptions
 	},
 	wheat: {
 		terms: CATEGORY_RULES.gluten.terms,
@@ -1430,7 +1482,10 @@ const ALLERGEN_SYNONYMS: Record<string, string> = {
 	lactose: 'dairy',
 	milk: 'dairy',
 	casein: 'dairy',
+	caseinate: 'dairy',
 	whey: 'dairy',
+	lactalbumin: 'dairy',
+	lactoglobulin: 'dairy',
 	crustacean: 'shellfish',
 	mollusc: 'shellfish',
 	mollusk: 'shellfish',
@@ -1465,6 +1520,14 @@ const PHRASE_SYNONYMS: Record<string, string> = {
 	'goat milk': 'dairy',
 	'sheep milk': 'dairy',
 	'buffalo milk': 'dairy',
+	'milk derivative': 'dairy',
+	'milk protein': 'dairy',
+	'milk solid': 'dairy',
+	'sodium caseinate': 'dairy',
+	'calcium caseinate': 'dairy',
+	'potassium caseinate': 'dairy',
+	'ammonium caseinate': 'dairy',
+	'magnesium caseinate': 'dairy',
 	'mustard seed': 'mustard',
 	'mustard oil': 'mustard',
 	'sesame seed': 'sesame',
@@ -1487,61 +1550,46 @@ const PHRASE_SYNONYMS: Record<string, string> = {
 	'egg yolk': 'egg'
 };
 
-const KNOWN_MULTIWORD_ALLERGENS: Set<string> = (() => {
-	const set = new Set([
-		'tree nut',
-		'pine nut',
-		'brazil nut',
-		'bell pepper',
-		'black pepper',
-		'white pepper',
-		'chili pepper',
-		'cayenne pepper',
-		'hot pepper',
-		'sweet potato',
-		'green bean',
-		'string bean',
-		'fava bean',
-		'kidney bean',
-		'black bean',
-		'pinto bean',
-		'lima bean',
-		'soy sauce',
-		'fish sauce',
-		'oyster sauce',
-		'worcestershire sauce',
-		'passion fruit',
-		'dragon fruit',
-		'star fruit',
-		'star anise',
-		'brussels sprout',
-		'bok choy',
-		'spring onion',
-		'green onion',
-		'sunflower seed',
-		'pumpkin seed',
-		'poppy seed',
-		'celery seed',
-		'fennel seed',
-		'chia seed',
-		'flax seed',
-		'hemp seed',
-		'monosodium glutamate'
-	]);
-	for (const rule of Object.values(CATEGORY_RULES)) {
-		for (const term of rule.terms) {
-			const words = wordTokens(term);
-			if (words.length >= 2) set.add(words.join(' '));
-		}
-	}
-	for (const expansion of Object.values(ALLERGEN_EXPANSIONS)) {
-		for (const term of expansion.terms) {
-			const words = wordTokens(term);
-			if (words.length >= 2) set.add(words.join(' '));
-		}
-	}
-	return set;
-})();
+const KNOWN_MULTIWORD_ALLERGENS = new Set([
+	'tree nut',
+	'pine nut',
+	'brazil nut',
+	'bell pepper',
+	'black pepper',
+	'white pepper',
+	'chili pepper',
+	'cayenne pepper',
+	'hot pepper',
+	'sweet potato',
+	'green bean',
+	'string bean',
+	'fava bean',
+	'kidney bean',
+	'black bean',
+	'pinto bean',
+	'lima bean',
+	'soy sauce',
+	'fish sauce',
+	'oyster sauce',
+	'worcestershire sauce',
+	'passion fruit',
+	'dragon fruit',
+	'star fruit',
+	'star anise',
+	'brussels sprout',
+	'bok choy',
+	'spring onion',
+	'green onion',
+	'sunflower seed',
+	'pumpkin seed',
+	'poppy seed',
+	'celery seed',
+	'fennel seed',
+	'chia seed',
+	'flax seed',
+	'hemp seed',
+	'monosodium glutamate'
+]);
 
 const ALLERGY_STOPWORDS = new Set([
 	'i',
@@ -2094,7 +2142,6 @@ function parseAllergyInput(value: string | undefined | null): {
 		return { allergens: [], emptyStopwordSegments: [] };
 	}
 
-	// Parse the entire stored allergy text without slicing or truncation.
 	const primarySegments = raw.split(/[,;\r\n/|•&]+/);
 	const segments: string[] = [];
 	for (const piece of primarySegments) {
@@ -2261,8 +2308,6 @@ const GENERIC_PRODUCT_HEAD_WORDS = new Set([
 	'yogurt',
 	'yoghurt',
 	'butter',
-	'chocolate',
-	'chip',
 	'custard',
 	'curd',
 	'mayo',
@@ -2272,7 +2317,6 @@ const GENERIC_PRODUCT_HEAD_WORDS = new Set([
 	'broth',
 	'stock',
 	'paste',
-	'kimchi',
 	'oil',
 	'extract',
 	'powder',
@@ -2351,40 +2395,33 @@ const GLUTEN_ALL_TERMS = [
 	...CATEGORY_RULES.gluten.terms,
 	...GLUTEN_LABEL_CHECK_RULES.flatMap((rule) => rule.terms)
 ];
-const SEAFOOD_UNCERTAIN_TERMS = [
-	'kimchi',
-	'curry paste',
-	'red curry paste',
-	'green curry paste',
-	'yellow curry paste',
-	'thai curry paste',
-	'massaman curry paste',
-	'panang curry paste'
-];
-const DAIRY_UNCERTAIN_TERMS = [
-	'chocolate',
-	'dark chocolate',
-	'chocolate chip',
-	'semisweet chocolate',
-	'bittersweet chocolate'
-];
 const MEAT_AND_POULTRY_TERMS = [
 	...CATEGORY_RULES.meat.terms,
 	...CATEGORY_RULES.poultry.terms,
 	'turkey bacon',
-	'beef bacon',
-	'broth',
-	'stock'
+	'beef bacon'
 ];
-const MEAT_POULTRY_SEAFOOD_TERMS = [
-	...MEAT_AND_POULTRY_TERMS,
-	...CATEGORY_RULES.seafood.terms,
-	...SEAFOOD_UNCERTAIN_TERMS
-];
+const MEAT_POULTRY_SEAFOOD_TERMS = [...MEAT_AND_POULTRY_TERMS, ...CATEGORY_RULES.seafood.terms];
+const UNNEGATABLE_MILK_DERIVATIVES = new Set<string>([
+	'whey',
+	'casein',
+	'caseinate',
+	'lactalbumin',
+	'lactoglobulin',
+	'lactose'
+]);
+const NEGATABLE_DAIRY_TERMS = CATEGORY_RULES.dairy.terms.filter(
+	(term) => !UNNEGATABLE_MILK_DERIVATIVES.has(term)
+);
 const ANIMAL_PRODUCT_TERMS = [
 	...MEAT_POULTRY_SEAFOOD_TERMS,
 	...CATEGORY_RULES.dairy.terms,
-	...DAIRY_UNCERTAIN_TERMS,
+	...CATEGORY_RULES.egg.terms,
+	...CATEGORY_RULES.honey.terms
+];
+const NEGATABLE_ANIMAL_PRODUCT_TERMS = [
+	...MEAT_POULTRY_SEAFOOD_TERMS,
+	...NEGATABLE_DAIRY_TERMS,
 	...CATEGORY_RULES.egg.terms,
 	...CATEGORY_RULES.honey.terms
 ];
@@ -2398,22 +2435,22 @@ const ANIMAL_TERM_LOOKUP = new Set<string>(
 
 const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => {
 	const rawDomains: Record<string, readonly string[]> = {
-		vegan: ANIMAL_PRODUCT_TERMS,
+		vegan: NEGATABLE_ANIMAL_PRODUCT_TERMS,
 		vegetarian: MEAT_POULTRY_SEAFOOD_TERMS,
-		'plant based': ANIMAL_PRODUCT_TERMS,
+		'plant based': NEGATABLE_ANIMAL_PRODUCT_TERMS,
 		meatless: MEAT_AND_POULTRY_TERMS,
 		'meat free': MEAT_AND_POULTRY_TERMS,
 		beyond: MEAT_AND_POULTRY_TERMS,
 		impossible: MEAT_AND_POULTRY_TERMS,
-		'poultry free': [...CATEGORY_RULES.poultry.terms, 'broth', 'stock'],
-		'chicken free': [...CHICKEN_DOMAIN_TERMS, 'broth', 'stock'],
-		'seafood free': [...CATEGORY_RULES.seafood.terms, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
-		'fish free': [...FISH_TERMS, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
-		'shellfish free': [...SHELLFISH_TERMS, ...SEAFOOD_UNCERTAIN_TERMS, 'broth', 'stock'],
-		'dairy free': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
-		'non dairy': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
-		nondairy: [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
-		'milk free': [...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS],
+		'poultry free': CATEGORY_RULES.poultry.terms,
+		'chicken free': CHICKEN_DOMAIN_TERMS,
+		'seafood free': CATEGORY_RULES.seafood.terms,
+		'fish free': FISH_TERMS,
+		'shellfish free': SHELLFISH_TERMS,
+		'dairy free': NEGATABLE_DAIRY_TERMS,
+		'non dairy': NEGATABLE_DAIRY_TERMS,
+		nondairy: NEGATABLE_DAIRY_TERMS,
+		'milk free': NEGATABLE_DAIRY_TERMS,
 		'egg free': CATEGORY_RULES.egg.terms,
 		'honey free': CATEGORY_RULES.honey.terms,
 		'gluten free': GLUTEN_ALL_TERMS,
@@ -2945,133 +2982,12 @@ const COMPILED_GLUTEN_LABEL_CHECKS = GLUTEN_LABEL_CHECK_RULES.map((rule) => ({
 	label: rule.label,
 	phrases: compilePhraseList(rule.terms)
 }));
+
 const COMPILED_GLUTEN_CHECK_MODIFIERS = compileScopedModifiers(
 	CATEGORY_RULES.gluten.labelExemptions,
 	compilePhraseList(GLUTEN_ALL_TERMS)
 );
 const COMPILED_GLUTEN_ALL_PHRASES = compilePhraseList(GLUTEN_ALL_TERMS);
-
-const COMPILED_DAIRY_UNCERTAIN_PHRASES = compilePhraseList(DAIRY_UNCERTAIN_TERMS);
-const COMPILED_DAIRY_UNCERTAIN_SPANS = compilePhraseList([
-	'cocoa powder',
-	'cacao powder',
-	'cocoa nib',
-	'cacao nib',
-	'cocoa bean',
-	'cacao bean',
-	'cocoa butter',
-	'cacao butter',
-	'chocolate mint',
-	'chocolate pepper'
-]);
-const COMPILED_DAIRY_UNCERTAIN_MODIFIERS = compileScopedModifiers(
-	CATEGORY_RULES.dairy.labelExemptions,
-	compilePhraseList([...CATEGORY_RULES.dairy.terms, ...DAIRY_UNCERTAIN_TERMS])
-);
-const COMPILED_DAIRY_ALL_PHRASES = compilePhraseList([
-	...CATEGORY_RULES.dairy.terms,
-	...DAIRY_UNCERTAIN_TERMS
-]);
-
-const COMPILED_BROTH_PHRASES = compilePhraseList(['broth', 'stock']);
-const COMPILED_SAFE_BROTH_SPANS = compilePhraseList([
-	'vegetable broth',
-	'vegetable stock',
-	'veggie broth',
-	'veggie stock',
-	'mushroom broth',
-	'mushroom stock',
-	'kombu broth',
-	'kombu stock',
-	'kelp broth',
-	'kelp stock',
-	'seaweed broth',
-	'seaweed stock',
-	'herb broth',
-	'herb stock',
-	'bean broth',
-	'bean stock',
-	'onion broth',
-	'onion stock',
-	'garlic broth',
-	'tomato broth',
-	'corn stock',
-	'corn broth',
-	'miso broth'
-]);
-const COMPILED_BROTH_MODIFIERS = compileScopedModifiers(
-	[
-		'vegan',
-		'vegetarian',
-		'plant based',
-		'meatless',
-		'meat free',
-		'poultry free',
-		'chicken free',
-		'seafood free',
-		'fish free',
-		'shellfish free'
-	],
-	compilePhraseList(MEAT_POULTRY_SEAFOOD_TERMS)
-);
-const COMPILED_BROTH_NEGATABLE = compilePhraseList(MEAT_POULTRY_SEAFOOD_TERMS);
-
-const COMPILED_SEAFOOD_UNCERTAIN_RULES = [
-	{ label: 'kimchi', phrases: compilePhraseList(['kimchi']) },
-	{
-		label: 'curry paste',
-		phrases: compilePhraseList([
-			'curry paste',
-			'red curry paste',
-			'green curry paste',
-			'yellow curry paste',
-			'thai curry paste',
-			'massaman curry paste',
-			'panang curry paste'
-		])
-	}
-];
-const COMPILED_SEAFOOD_UNCERTAIN_MODIFIERS = compileScopedModifiers(
-	['vegan', 'vegetarian', 'plant based', 'seafood free', 'fish free', 'shellfish free'],
-	compilePhraseList([...CATEGORY_RULES.seafood.terms, ...SEAFOOD_UNCERTAIN_TERMS])
-);
-const COMPILED_SEAFOOD_UNCERTAIN_NEGATABLE = compilePhraseList([
-	...CATEGORY_RULES.seafood.terms,
-	...SEAFOOD_UNCERTAIN_TERMS
-]);
-
-const COMPILED_OPAQUE_FLAVOR_PHRASES = compilePhraseList([
-	'natural flavor',
-	'natural flavoring',
-	'artificial flavor',
-	'artificial flavoring',
-	'mystery sauce',
-	'secret sauce'
-]);
-
-const BROTH_SENSITIVE_ALLERGENS = new Set([
-	'meat',
-	'poultry',
-	'chicken',
-	'turkey',
-	'duck',
-	'beef',
-	'pork',
-	'lamb',
-	'veal',
-	'seafood',
-	'fish',
-	'shellfish'
-]);
-const DAIRY_SENSITIVE_ALLERGENS = new Set(['dairy', 'milk', 'lactose', 'casein', 'whey']);
-const SEAFOOD_SENSITIVE_ALLERGENS = new Set([
-	'seafood',
-	'fish',
-	'shellfish',
-	'shrimp',
-	'prawn',
-	'anchovy'
-]);
 
 function clauseMatchesRule(
 	clause: string,
@@ -3161,125 +3077,25 @@ function ingredientGlutenLabelChecks(rawText: string): string[] {
 	return found;
 }
 
-function collectRowUncertainMatches(
-	rawText: string,
-	options: {
-		checkGluten: boolean;
-		matchedHardGluten: boolean;
-		checkDairy: boolean;
-		matchedHardDairy: boolean;
-		checkBroth: boolean;
-		matchedHardAnimal: boolean;
-		checkSeafoodPaste: boolean;
-		matchedHardSeafood: boolean;
-		hasAnyRestriction: boolean;
-	}
-): string[] {
-	const found: string[] = [];
-	const pushUnique = (label: string) => {
-		if (!found.includes(label)) found.push(label);
-	};
-
-	if (options.checkGluten && !options.matchedHardGluten) {
-		for (const label of ingredientGlutenLabelChecks(rawText)) {
-			pushUnique(label);
-		}
-	}
-
-	const clauses = splitIntoScopedClauses(rawText);
-	for (const clause of clauses) {
-		if (options.checkDairy && !options.matchedHardDairy) {
-			if (
-				clauseMatchesRule(
-					clause,
-					COMPILED_DAIRY_UNCERTAIN_SPANS,
-					COMPILED_DAIRY_UNCERTAIN_MODIFIERS,
-					COMPILED_DAIRY_ALL_PHRASES,
-					COMPILED_DAIRY_UNCERTAIN_PHRASES
-				)
-			) {
-				pushUnique('chocolate');
-			}
-		}
-
-		if (options.checkBroth && !options.matchedHardAnimal) {
-			if (
-				clauseMatchesRule(
-					clause,
-					COMPILED_SAFE_BROTH_SPANS,
-					COMPILED_BROTH_MODIFIERS,
-					COMPILED_BROTH_NEGATABLE,
-					COMPILED_BROTH_PHRASES
-				)
-			) {
-				pushUnique('unspecified broth/stock');
-			}
-		}
-
-		if (options.checkSeafoodPaste && !options.matchedHardSeafood) {
-			for (const rule of COMPILED_SEAFOOD_UNCERTAIN_RULES) {
-				if (
-					clauseMatchesRule(
-						clause,
-						[],
-						COMPILED_SEAFOOD_UNCERTAIN_MODIFIERS,
-						COMPILED_SEAFOOD_UNCERTAIN_NEGATABLE,
-						rule.phrases
-					)
-				) {
-					pushUnique(rule.label);
-				}
-			}
-		}
-
-		if (options.hasAnyRestriction) {
-			const variants = buildTokenVariants(clause);
-			if (matchesAnyCompiledPhrase(variants.tokenSets, COMPILED_OPAQUE_FLAVOR_PHRASES)) {
-				pushUnique('unspecified flavorings');
-			}
-		}
-	}
-
-	return found;
-}
-
-/**
- * Deterministically evaluate recipe ingredients, tags, and title against active diet and full
- * stored allergy text, failing conservatively on uncertain or unrecognized matches.
- */
+/** Evaluate recipe ingredients and tags deterministically against active diet and full allergy preferences. */
 export function evaluateRecipeConflicts(
 	recipe: Recipe,
 	preferences: Pick<Preferences, 'diet' | 'allergies'>
 ): RecipeConflictReport {
-	const diet = normalizeDiet(preferences.diet, 'none').toLowerCase();
-	const resolvedDietLabel = formatDietLabel(diet);
+	const diet = normalizeDiet(preferences.diet);
+	const resolvedDietLabel = dietLabel(diet);
 	const disallowedCategories = DIET_EXCLUDED_CATEGORIES[diet] ?? [];
 	const { allergens: parsedAllergens, emptyStopwordSegments } = parseAllergyInput(
 		preferences.allergies
 	);
-	const hasAnyRestriction =
-		disallowedCategories.length > 0 ||
-		parsedAllergens.length > 0 ||
-		emptyStopwordSegments.length > 0;
 
-	const checkGluten =
+	const checkGlutenLabelCrossContact =
 		disallowedCategories.includes('gluten') ||
 		parsedAllergens.some((allergen) => Boolean(ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels));
-	const checkDairy =
-		disallowedCategories.includes('dairy') ||
-		parsedAllergens.some((allergen) => DAIRY_SENSITIVE_ALLERGENS.has(allergen));
-	const checkBroth =
-		disallowedCategories.includes('meat') ||
-		disallowedCategories.includes('poultry') ||
-		disallowedCategories.includes('seafood') ||
-		parsedAllergens.some((allergen) => BROTH_SENSITIVE_ALLERGENS.has(allergen));
-	const checkSeafoodPaste =
-		disallowedCategories.includes('seafood') ||
-		parsedAllergens.some((allergen) => SEAFOOD_SENSITIVE_ALLERGENS.has(allergen));
 
 	const matchedCategories = new Set<DietConflictCategory>();
 	const matchedAllergens = new Set<string>();
-	const matchedUncertain = new Set<string>();
+	const matchedLabelChecks = new Set<string>();
 	const ingredientReasons: Record<number, string[]> = {};
 
 	const addIngredientReason = (index: number, reason: string) => {
@@ -3288,64 +3104,35 @@ export function evaluateRecipeConflicts(
 		ingredientReasons[index] = list;
 	};
 
-	const inspectTextField = (text: string, ingredientIndex?: number) => {
-		let matchedHardGluten = false;
-		let matchedHardDairy = false;
-		let matchedHardAnimal = false;
-		let matchedHardSeafood = false;
-
-		for (const category of disallowedCategories) {
-			if (ingredientMatchesCategory(text, category)) {
-				matchedCategories.add(category);
-				if (ingredientIndex !== undefined) addIngredientReason(ingredientIndex, category);
-				if (category === 'gluten') matchedHardGluten = true;
-				if (category === 'dairy') matchedHardDairy = true;
-				if (category === 'meat' || category === 'poultry' || category === 'seafood') {
-					matchedHardAnimal = true;
-				}
-				if (category === 'seafood') matchedHardSeafood = true;
-			}
-		}
-
-		for (const allergen of parsedAllergens) {
-			if (ingredientMatchesAllergen(text, allergen)) {
-				matchedAllergens.add(allergen);
-				if (ingredientIndex !== undefined) {
-					addIngredientReason(ingredientIndex, `avoided: ${allergen}`);
-				}
-				if (ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels) matchedHardGluten = true;
-				if (DAIRY_SENSITIVE_ALLERGENS.has(allergen)) matchedHardDairy = true;
-				if (BROTH_SENSITIVE_ALLERGENS.has(allergen)) matchedHardAnimal = true;
-				if (SEAFOOD_SENSITIVE_ALLERGENS.has(allergen)) matchedHardSeafood = true;
-			}
-		}
-
-		const uncertain = collectRowUncertainMatches(text, {
-			checkGluten,
-			matchedHardGluten,
-			checkDairy,
-			matchedHardDairy,
-			checkBroth,
-			matchedHardAnimal,
-			checkSeafoodPaste,
-			matchedHardSeafood,
-			hasAnyRestriction
-		});
-		for (const label of uncertain) {
-			matchedUncertain.add(label);
-			if (ingredientIndex !== undefined) {
-				addIngredientReason(ingredientIndex, `uncertain: ${label}`);
-			}
-		}
-	};
+	const recipeHasLowCarbTag = recipe.tags.some((tag) =>
+		/^(?:low[\s-]carb|keto)$/i.test(tag.trim())
+	);
 
 	recipe.ingredients.forEach((ingredient, index) => {
-		inspectTextField(ingredient.name, index);
+		let matchedHardGlutenOnRow = false;
+		for (const category of disallowedCategories) {
+			if (ingredientMatchesCategory(ingredient.name, category)) {
+				matchedCategories.add(category);
+				addIngredientReason(index, category);
+				if (category === 'gluten') matchedHardGlutenOnRow = true;
+			}
+		}
+		for (const allergen of parsedAllergens) {
+			if (ingredientMatchesAllergen(ingredient.name, allergen)) {
+				matchedAllergens.add(allergen);
+				addIngredientReason(index, `avoided: ${allergen}`);
+				if (ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels) {
+					matchedHardGlutenOnRow = true;
+				}
+			}
+		}
+		if (checkGlutenLabelCrossContact && !matchedHardGlutenOnRow) {
+			for (const labelCheck of ingredientGlutenLabelChecks(ingredient.name)) {
+				matchedLabelChecks.add(labelCheck);
+				addIngredientReason(index, `check label: ${labelCheck}`);
+			}
+		}
 	});
-
-	if (recipe.title?.trim()) {
-		inspectTextField(recipe.title);
-	}
 
 	for (const category of disallowedCategories) {
 		if (recipe.tags.some((tag) => tagMatchesCategory(tag, category))) {
@@ -3359,28 +3146,13 @@ export function evaluateRecipeConflicts(
 		}
 	}
 
-	const recipeHasLowCarbTag = recipe.tags.some((tag) =>
-		/^(?:low[\s-]carb|keto)$/i.test(tag.trim())
-	);
 	if (
 		disallowedCategories.includes('carb') &&
 		!recipeHasLowCarbTag &&
-		!recipe.nutritionStale &&
 		Number.isFinite(recipe.nutrition?.carbs)
 	) {
 		const netCarbs = Math.max(0, recipe.nutrition.carbs - (recipe.nutrition.fiber || 0));
-		if (netCarbs > 30 || recipe.nutrition.carbs > 35) {
-			matchedCategories.add('carb');
-		}
-	}
-
-	if (
-		hasAnyRestriction &&
-		recipe.ingredients.length === 0 &&
-		matchedCategories.size === 0 &&
-		matchedAllergens.size === 0
-	) {
-		matchedUncertain.add('missing ingredient list');
+		if (netCarbs > 30) matchedCategories.add('carb');
 	}
 
 	const unrecognizedAllergens: string[] = [...emptyStopwordSegments];
@@ -3392,15 +3164,48 @@ export function evaluateRecipeConflicts(
 
 	const dietCategories = disallowedCategories.filter((category) => matchedCategories.has(category));
 	const allergenMatches = parsedAllergens.filter((allergen) => matchedAllergens.has(allergen));
-	const uncertainMatches = [...matchedUncertain];
+	const labelCheckItems = [...matchedLabelChecks];
 	const matchingIngredientIndices = Object.keys(ingredientReasons)
 		.map(Number)
 		.sort((a, b) => a - b);
 	const hasConflict =
 		dietCategories.length > 0 ||
 		allergenMatches.length > 0 ||
-		uncertainMatches.length > 0 ||
+		labelCheckItems.length > 0 ||
 		unrecognizedAllergens.length > 0;
+
+	let badge = '';
+	const summaryParts: string[] = [];
+	const hasAllergenSignal =
+		allergenMatches.length > 0 ||
+		unrecognizedAllergens.length > 0 ||
+		(labelCheckItems.length > 0 && !disallowedCategories.includes('gluten'));
+	const hasDietSignal =
+		dietCategories.length > 0 ||
+		(labelCheckItems.length > 0 && disallowedCategories.includes('gluten'));
+
+	if (hasDietSignal && hasAllergenSignal) {
+		badge = 'Diet & allergen alert';
+	} else if (allergenMatches.length > 0) {
+		badge = 'Allergen alert';
+	} else if (dietCategories.length > 0) {
+		badge = `${resolvedDietLabel} conflict`;
+	} else if (labelCheckItems.length > 0 || unrecognizedAllergens.length > 0) {
+		badge = 'Check labels';
+	}
+
+	if (dietCategories.length > 0) {
+		summaryParts.push(`Conflicts with ${resolvedDietLabel} (${dietCategories.join(', ')})`);
+	}
+	if (allergenMatches.length > 0) {
+		summaryParts.push(`Contains avoided ${allergenMatches.join(', ')}`);
+	}
+	if (labelCheckItems.length > 0) {
+		summaryParts.push(`Check label for gluten (${labelCheckItems.join(', ')})`);
+	}
+	if (unrecognizedAllergens.length > 0) {
+		summaryParts.push('Allergy text not understood — check labels');
+	}
 
 	return {
 		hasConflict,
@@ -3408,31 +3213,21 @@ export function evaluateRecipeConflicts(
 		dietLabel: resolvedDietLabel,
 		dietCategories,
 		allergenMatches,
-		uncertainMatches,
+		labelCheckItems,
 		unrecognizedAllergens,
 		matchingIngredientIndices,
-		ingredientReasons
+		ingredientReasons,
+		badge,
+		summary: summaryParts.join(' · ')
 	};
 }
 
-function recipeMatchesDietTag(recipe: Recipe, diet: string): boolean {
-	const tags = new Set(recipe.tags.map(normalized));
-	switch (diet) {
-		case 'vegan':
-			return tags.has('vegan');
-		case 'vegetarian':
-			return tags.has('vegetarian') || tags.has('vegan');
-		case 'pescatarian':
-			return tags.has('pescatarian') || tags.has('vegetarian') || tags.has('vegan');
-		case 'dairy-free':
-			return tags.has('dairy-free') || tags.has('vegan');
-		case 'gluten-free':
-			return tags.has('gluten-free');
-		case 'low-carb':
-			return tags.has('low-carb') || tags.has('keto');
-		default:
-			return recipe.tags.some((tag) => normalized(tag).includes(diet));
-	}
+function difficultyKey(value: string): string {
+	const cleaned = normalized(value);
+	if (/easy|simple|beginner|low/.test(cleaned)) return 'easy';
+	if (/medium|moderate|intermediate/.test(cleaned)) return 'medium';
+	if (/hard|challenging|advanced|high/.test(cleaned)) return 'hard';
+	return cleaned;
 }
 
 function recipeRating(recipe: Recipe, preferences: Preferences): number | undefined {
@@ -3504,7 +3299,8 @@ function scoreRecipe(
 	const rating = recipeRating(recipe, preferences);
 	if (rating !== undefined) score += (rating - 3) * 5;
 
-	score += averageSignal(rated, (other) => matchesCuisine(other.cuisine, recipe.cuisine)) * 4.5;
+	score +=
+		averageSignal(rated, (other) => normalized(other.cuisine) === normalized(recipe.cuisine)) * 4.5;
 	const candidateTags = new Set(recipe.tags.map(normalized));
 	score +=
 		averageSignal(rated, (other) => other.tags.some((tag) => candidateTags.has(normalized(tag)))) *
@@ -3517,7 +3313,8 @@ function scoreRecipe(
 	score += learnedTimeSignal(recipe, rated) * 2.5;
 
 	const preferredCuisines = preferences.cuisines ?? [];
-	if (preferredCuisines.some((cuisine) => matchesCuisine(cuisine, recipe.cuisine))) score += 5;
+	if (preferredCuisines.some((cuisine) => normalized(cuisine) === normalized(recipe.cuisine)))
+		score += 5;
 
 	if (Number.isFinite(preferences.maxTime) && preferences.maxTime > 0) {
 		if (recipe.time <= preferences.maxTime) score += 2;
@@ -3533,27 +3330,9 @@ function scoreRecipe(
 		if (preferredDifficulty === difficultyKey(recipe.difficulty)) score += 2.5;
 	}
 
-	// Diet and allergy signals rank verified-compatible ideas first and demote confirmed or
-	// uncertain matches conservatively, while keeping every recipe visible in discovery.
-	const report = evaluateRecipeConflicts(recipe, preferences);
-	if (report.diet && report.diet !== 'none') {
-		if (!report.hasConflict && recipeMatchesDietTag(recipe, report.diet)) {
-			score += 2;
-		}
-		if (report.dietCategories.length > 0) {
-			score -= DIET_CONFLICT_PENALTY + (report.dietCategories.length - 1) * 15;
-		}
-	}
-
-	if (report.allergenMatches.length > 0) {
-		score -=
-			ALLERGEN_CONFLICT_BASE_PENALTY +
-			(report.allergenMatches.length - 1) * ALLERGEN_CONFLICT_STEP_PENALTY;
-	}
-
-	const uncertainCount = report.uncertainMatches.length + report.unrecognizedAllergens.length;
-	if (uncertainCount > 0) {
-		score -= UNCERTAIN_MATCH_PENALTY + (uncertainCount - 1) * UNCERTAIN_MATCH_STEP_PENALTY;
+	const diet = normalizeDiet(preferences.diet);
+	if (diet !== 'none') {
+		if (recipe.tags.some((tag) => normalized(tag).includes(diet))) score += 2;
 	}
 
 	const pantryMatch = pantryScores(recipe, pantryItems);
@@ -3620,12 +3399,16 @@ export function rankRecipes(
 	recipes: Recipe[],
 	pantry: Ingredient[],
 	preferences: Preferences,
-	now: Date = new Date()
+	now: Date = new Date(),
+	options?: { includeConflicts?: boolean }
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const eligible = options?.includeConflicts
+		? recipes
+		: recipes.filter((recipe) => !evaluateRecipeConflicts(recipe, preferences).hasConflict);
 	const rated = ratedSignals(recipes, preferences);
 	const pantryIndex = buildPantryIndex(pantry, safeNow);
-	return recipes
+	return eligible
 		.map((recipe, index) => ({
 			recipe,
 			index,

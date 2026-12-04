@@ -57,7 +57,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Japanese-inspired',
-		tags: ['high-protein', 'quick', 'dairy-free', 'pescatarian'],
+		tags: ['high-protein', 'quick', 'dairy-free'],
 		ingredients: [
 			{ name: 'salmon fillets', quantity: 10, unit: 'oz' },
 			{ name: 'jasmine rice', quantity: 0.75, unit: 'cup' },
@@ -185,7 +185,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Asian-inspired',
-		tags: ['vegan', 'vegetarian', 'high-protein', 'dairy-free'],
+		tags: ['vegan', 'high-protein', 'dairy-free'],
 		ingredients: [
 			{ name: 'extra-firm tofu', quantity: 12, unit: 'oz' },
 			{ name: 'broccoli', quantity: 1, unit: 'large head' },
@@ -312,7 +312,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'South Asian-inspired',
-		tags: ['vegan', 'vegetarian', 'dairy-free', 'gluten-free', 'comfort-food', 'meal-prep'],
+		tags: ['vegan', 'comfort-food', 'meal-prep'],
 		ingredients: [
 			{ name: 'red lentils', quantity: 0.75, unit: 'cup' },
 			{ name: 'light coconut milk', quantity: 1, unit: 'cup' },

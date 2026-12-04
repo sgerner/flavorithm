@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { COVER_PATH } from '#lib/cover-upload.ts';
-import { MAX_ALLERGIES_LENGTH } from '#lib/preferences.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
@@ -61,7 +60,7 @@ export const recipeSchema = z.object({
 
 export const preferencesSchema = z.object({
 	diet: z.string().max(200),
-	allergies: z.string().max(MAX_ALLERGIES_LENGTH),
+	allergies: z.string().max(2_000),
 	maxTime: z.number().min(0).max(100_000),
 	complexity: z.string().max(100),
 	cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),

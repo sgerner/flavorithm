@@ -242,14 +242,26 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.shopping[0].quantity, 0);
 	assert.equal(sanitized.shopping[0].unit, 'piece');
 	assert.equal(sanitized.shopping[1].quantity, 1_000_000);
+	assert.equal(sanitized.preferences.diet.length, 200);
+	assert.equal(sanitized.preferences.allergies.length, 2_000);
 	assert.equal(sanitized.preferences.maxTime, 45);
 	assert.equal(sanitized.preferences.cuisines?.length, 8);
 	assert.equal(sanitized.preferences.reasoning?.effort, undefined);
 	assert.equal(sanitized.preferences.reasoning?.budgetTokens, 32_768);
 	assert.deepEqual(sanitized.preferences.ratings, { 'recipe-0': 5, 'recipe-1': 0 });
 
+	const longGuestAllergies = `${'peanuts, sesame, '.repeat(70)}tail-marker`;
+	assert.ok(longGuestAllergies.length > 500 && longGuestAllergies.length <= 2_000);
+	const legacyPrefs = sanitizeKitchenState({
+		...initial,
+		preferences: { ...initial.preferences, diet: 'Vegetarian', allergies: longGuestAllergies }
+	});
+	assert.equal(legacyPrefs.preferences.diet, 'Vegetarian');
+	assert.equal(legacyPrefs.preferences.allergies, longGuestAllergies);
+
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
+	assert.ok(validateAppState(legacyPrefs));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -341,57 +353,4 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	const manualAfterCleanup = cleaned.recipes.find((item) => item.id === 'manual-pasta');
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
-});
-
-test('sanitizeKitchenState normalizes legacy capitalized diets on read and preserves up to 2,000 allergy characters', () => {
-	const legacyCases: Array<[string, string]> = [
-		['', 'none'],
-		['   ', 'none'],
-		['None', 'none'],
-		['A bit of everything', 'none'],
-		['No dietary restriction', 'none'],
-		['Vegetarian', 'vegetarian'],
-		['VEGAN', 'vegan'],
-		['Pescatarian', 'pescatarian'],
-		['Gluten-free', 'gluten-free'],
-		['Gluten Free', 'gluten-free'],
-		['Dairy-free', 'dairy-free'],
-		['Dairy Free', 'dairy-free'],
-		['Low-carb', 'low-carb'],
-		['Low Carb', 'low-carb'],
-		['Mediterranean', 'Mediterranean']
-	];
-
-	for (const [inputDiet, expectedDiet] of legacyCases) {
-		const candidate = createInitialState();
-		candidate.preferences.diet = inputDiet;
-		const sanitized = sanitizeKitchenState(candidate);
-		assert.equal(sanitized.preferences.diet, expectedDiet, `diet ${JSON.stringify(inputDiet)}`);
-		assert.ok(validateAppState(sanitized));
-	}
-
-	const allergies1200 = 'salmon, sesame, soy, chicken, tree nuts, '.repeat(30).slice(0, 1_200);
-	const allergies2000 = 'peanuts, shellfish, dairy, '.repeat(80).slice(0, 2_000);
-	const allergies2400 = 'almond, '.repeat(300);
-	assert.equal(allergies1200.length, 1_200);
-	assert.equal(allergies2000.length, 2_000);
-	assert.equal(allergies2400.length, 2_400);
-
-	const state1200 = createInitialState();
-	state1200.preferences.allergies = allergies1200;
-	const sanitized1200 = sanitizeKitchenState(state1200);
-	assert.equal(sanitized1200.preferences.allergies, allergies1200);
-	assert.ok(validateAppState(sanitized1200));
-
-	const state2000 = createInitialState();
-	state2000.preferences.allergies = allergies2000;
-	const sanitized2000 = sanitizeKitchenState(state2000);
-	assert.equal(sanitized2000.preferences.allergies, allergies2000);
-	assert.ok(validateAppState(sanitized2000));
-
-	const state2400 = createInitialState();
-	state2400.preferences.allergies = allergies2400;
-	const sanitized2400 = sanitizeKitchenState(state2400);
-	assert.equal(sanitized2400.preferences.allergies.length, 2_000);
-	assert.ok(validateAppState(sanitized2400));
 });
