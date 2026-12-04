@@ -1,5 +1,5 @@
 import { buildButlerActions, type ButlerAction } from './butler-actions.ts';
-import { sanitizeKitchenState } from './guest-storage.ts';
+import { canonicalEqual } from './offline-sync.ts';
 import type { AppState, Recipe } from './types.ts';
 
 export type ButlerTurn = { role: 'user' | 'assistant'; content: string };
@@ -93,7 +93,32 @@ export function shouldRestoreDraft(currentDraft: string, pendingPrompt: string):
 }
 
 export function snapshotButlerKitchen(kitchen: AppState): string {
-	return JSON.stringify(sanitizeKitchenState(kitchen));
+	return JSON.stringify(kitchen);
+}
+
+const MAX_PARSED_SNAPSHOTS = 8;
+const parsedSnapshotCache = new Map<string, unknown>();
+
+export function matchesButlerSnapshot(snapshot: string | undefined, kitchen: AppState): boolean {
+	if (!snapshot) return false;
+	try {
+		let parsed: unknown;
+		if (parsedSnapshotCache.has(snapshot)) {
+			parsed = parsedSnapshotCache.get(snapshot);
+			parsedSnapshotCache.delete(snapshot);
+			parsedSnapshotCache.set(snapshot, parsed);
+		} else {
+			parsed = JSON.parse(snapshot);
+			if (parsedSnapshotCache.size >= MAX_PARSED_SNAPSHOTS) {
+				const oldest = parsedSnapshotCache.keys().next().value;
+				if (oldest !== undefined) parsedSnapshotCache.delete(oldest);
+			}
+			parsedSnapshotCache.set(snapshot, parsed);
+		}
+		return canonicalEqual(parsed, kitchen);
+	} catch {
+		return false;
+	}
 }
 
 export function restoreButlerRecipeDrafts(
@@ -285,7 +310,7 @@ export function createButlerChat(options: {
 		await options.beforeApply?.();
 		if (!alive || token !== generation || activeOwner !== options.getOwner()) return;
 		try {
-			if (message.snapshot !== snapshotButlerKitchen(options.getKitchen())) {
+			if (!matchesButlerSnapshot(message.snapshot, options.getKitchen())) {
 				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
 			}
 			const previousSnapshot = message.snapshot;

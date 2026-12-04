@@ -3,11 +3,18 @@ import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
+const validPublicHttpsUrls = new Set<string>();
+
 function isPublicHttpsUrl(value: string): boolean {
-	if (!value) return true;
+	if (!value || validPublicHttpsUrls.has(value)) return true;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		const valid = url.protocol === 'https:' && !url.username && !url.password;
+		if (valid) {
+			if (validPublicHttpsUrls.size >= 1_024) validPublicHttpsUrls.clear();
+			validPublicHttpsUrls.add(value);
+		}
+		return valid;
 	} catch {
 		return false;
 	}
@@ -79,9 +86,9 @@ export const preferencesSchema = z.object({
 			budgetTokens: z.number().int().min(0).max(32_768).optional()
 		})
 		.optional(),
+	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional(),
 	chatgptAccountId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional(),
-	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+	usePersonalAI: z.boolean().optional()
 });
 
 export const appStateSchema = z.object({
@@ -94,7 +101,8 @@ export const appStateSchema = z.object({
 				unit: z.string().max(40),
 				category: z.string().max(100),
 				expires: z.string().max(50).optional(),
-				sample: z.boolean().optional()
+				sample: z.boolean().optional(),
+				restockQuantity: z.number().positive().max(1_000_000).optional()
 			})
 		)
 		.max(1_000),
@@ -121,7 +129,12 @@ export const appStateSchema = z.object({
 				quantity: z.number().min(0).max(1_000_000),
 				unit: z.string().max(40),
 				checked: z.boolean(),
-				sourceKey: z.string().max(200).optional()
+				category: z.string().max(100).optional(),
+				sourceKey: z.string().max(200).optional(),
+				sample: z.boolean().optional(),
+				restockQuantity: z.number().positive().max(1_000_000).optional(),
+				restockUnit: z.string().max(40).optional(),
+				restockSample: z.boolean().optional()
 			})
 		)
 		.max(1_000),

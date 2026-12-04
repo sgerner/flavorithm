@@ -22,7 +22,7 @@
 	import { previewButlerCommand } from '#lib/butler-actions.ts';
 	import {
 		createButlerChat,
-		snapshotButlerKitchen,
+		matchesButlerSnapshot,
 		type ButlerChatAction as Action,
 		type ButlerChatMessage as Message,
 		type ButlerChatResult,
@@ -110,7 +110,6 @@
 	let reaction = $state<'idle' | 'speaking' | 'pleased'>('idle');
 	let reactionTimer: ReturnType<typeof setTimeout> | undefined;
 	const working = $derived(busy || !!applying);
-	const kitchenSnapshot = $derived(snapshotButlerKitchen(kitchen));
 	const mood = $derived(working ? 'thinking' : error ? 'concerned' : reaction);
 	const actionLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
@@ -443,7 +442,7 @@
 												class="butler-primary action-button"
 												class:destructive={action.destructive}
 												onclick={() => applyAction(message, action)}
-												disabled={message.snapshot !== kitchenSnapshot}
+												disabled={!matchesButlerSnapshot(message.snapshot, kitchen)}
 												use:busyAction={working}
 												use:focusHandoff={{ target: '#butler-message' }}
 											>
@@ -480,7 +479,7 @@
 										>{/if}
 								</section>
 							{/each}
-							{#if message.actions.some((action) => action.status === 'pending') && message.snapshot !== kitchenSnapshot}<p
+							{#if message.actions.some((action) => action.status === 'pending') && !matchesButlerSnapshot(message.snapshot, kitchen)}<p
 									class="stale-proposal"
 								>
 									Kitchen changed. Ask Basil to update these actions.

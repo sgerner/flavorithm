@@ -1365,11 +1365,9 @@ export function saveStateWithEtag(
 		shopping: value.shopping
 	};
 	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
-	const { ratings: previousRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
 	const personalPreferences: Preferences =
-		rawRatings.length > 0 || previousRatings !== undefined
-			? { ...preferencesWithoutRatings, ratings }
-			: preferencesWithoutRatings;
+		rawRatings.length > 0 ? { ...preferencesWithoutRatings, ratings } : preferencesWithoutRatings;
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();

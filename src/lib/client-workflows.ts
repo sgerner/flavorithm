@@ -1,12 +1,15 @@
 import {
 	HOST_CONNECTION_ID,
-	type ConnectionModel,
-	type ConnectionProvider
+	type CatalogProvider,
+	type ConnectionModel
 } from '#lib/ai-connections.ts';
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
+import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
+
+export { canonicalEqual };
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -182,20 +185,24 @@ export async function runSignedInHydration<TState, TConnections>(options: {
  */
 export async function runConcurrentModelCatalog(options: {
 	connectionsTask?: Promise<void>;
+	skipPublicCatalog?: boolean;
 	isCurrent: () => boolean;
 	getEntitledAccountId: () => string | null;
-	fetchPublicCatalog: () => Promise<{ providers: ConnectionProvider[] }>;
+	fetchPublicCatalog: () => Promise<{ providers: CatalogProvider[] }>;
 	fetchAccountCatalog: (
 		accountId: string
 	) => Promise<{ providers: Array<{ models: ConnectionModel[] }> }>;
 	onResult: (result: {
-		catalog: SettledValue<{ providers: ConnectionProvider[] }>;
+		catalog: SettledValue<{ providers: CatalogProvider[] } | null>;
 		account: SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>;
 		queriedAccountId: string | null;
 	}) => void | Promise<void>;
 }): Promise<void> {
 	let queriedAccountId = options.getEntitledAccountId();
-	const catalogTask = settle(options.fetchPublicCatalog());
+	const catalogTask: Promise<SettledValue<{ providers: CatalogProvider[] } | null>> =
+		options.skipPublicCatalog
+			? Promise.resolve({ status: 'fulfilled' as const, value: null })
+			: settle(options.fetchPublicCatalog());
 	let accountTask: Promise<
 		SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>
 	> | null = queriedAccountId ? settle(options.fetchAccountCatalog(queriedAccountId)) : null;
@@ -463,4 +470,156 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+/**
+ * Return true when command execution changed any kitchen collection or preference relative to previousState.
+ */
+export function hasKitchenUndoDelta(previousState: AppState, appliedState: AppState): boolean {
+	return !canonicalEqual(previousState, appliedState);
+}
+
+/**
+ * Verify every lot, item, recipe, meal, and preference modified between previousState and
+ * appliedState still matches appliedState in currentState before applying a three-way undo.
+ */
+export function hasUnalteredTouchedEntities(
+	previousState: AppState,
+	appliedState: AppState,
+	currentState: AppState
+): boolean {
+	for (const section of ['pantry', 'shopping', 'recipes', 'meals'] as const) {
+		const previousById = new Map(previousState[section].map((item) => [item.id, item]));
+		const appliedById = new Map(appliedState[section].map((item) => [item.id, item]));
+		const currentById = new Map(currentState[section].map((item) => [item.id, item]));
+		for (const id of new Set([...previousById.keys(), ...appliedById.keys()])) {
+			const before = previousById.get(id);
+			const after = appliedById.get(id);
+			if (canonicalEqual(before, after)) continue;
+			if (!canonicalEqual(currentById.get(id), after)) return false;
+		}
+	}
+	const previousPrefs = previousState.preferences as Record<string, unknown>;
+	const appliedPrefs = appliedState.preferences as Record<string, unknown>;
+	const currentPrefs = currentState.preferences as Record<string, unknown>;
+	for (const key of new Set([...Object.keys(previousPrefs), ...Object.keys(appliedPrefs)])) {
+		if (key === 'ratings') {
+			const previousRatings = previousState.preferences.ratings ?? {};
+			const appliedRatings = appliedState.preferences.ratings ?? {};
+			const currentRatings = currentState.preferences.ratings ?? {};
+			for (const recipeId of new Set([
+				...Object.keys(previousRatings),
+				...Object.keys(appliedRatings)
+			])) {
+				if (canonicalEqual(previousRatings[recipeId], appliedRatings[recipeId])) continue;
+				if (!canonicalEqual(currentRatings[recipeId], appliedRatings[recipeId])) return false;
+			}
+			continue;
+		}
+		if (canonicalEqual(previousPrefs[key], appliedPrefs[key])) continue;
+		if (!canonicalEqual(currentPrefs[key], appliedPrefs[key])) return false;
+	}
+	return true;
+}
+
+/**
+ * Reverse the delta from previousState -> appliedState onto currentState via three-way merge while
+ * preserving disjoint edits and blocking Undo when touched entities changed or conflicts arise.
+ */
+export function mergeKitchenUndo(
+	appliedState: AppState,
+	previousState: AppState,
+	currentState: AppState
+): AppState | null {
+	if (hasUnalteredTouchedEntities(previousState, appliedState, currentState)) {
+		const merged = mergeKitchenStates(appliedState, previousState, currentState);
+		if (!merged.conflicts.length) return merged.state;
+	}
+	const sanitizedApplied = sanitizeKitchenState(appliedState);
+	if (!canonicalEqual(appliedState, sanitizedApplied)) {
+		const sanitizedPrevious = sanitizeKitchenState(previousState);
+		const sanitizedCurrent = sanitizeKitchenState(currentState);
+		if (hasUnalteredTouchedEntities(sanitizedPrevious, sanitizedApplied, sanitizedCurrent)) {
+			const merged = mergeKitchenStates(sanitizedApplied, sanitizedPrevious, sanitizedCurrent);
+			if (!merged.conflicts.length) return merged.state;
+		}
+	}
+	return null;
+}
+
+export const RESET_TOKEN_SESSION_KEY = 'flavorithm-reset-token';
+const MAX_RESET_TOKEN_LENGTH = 512;
+
+type ResetTokenSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** Store an active password reset token in tab-scoped sessionStorage only (never localStorage). */
+export function persistSessionResetToken(
+	sessionStorage: Pick<Storage, 'setItem'> | null | undefined,
+	token: string
+): boolean {
+	const trimmed = token.trim();
+	if (!trimmed || trimmed.length > MAX_RESET_TOKEN_LENGTH || !sessionStorage) return false;
+	try {
+		sessionStorage.setItem(RESET_TOKEN_SESSION_KEY, trimmed);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Read a tab-scoped password reset token from sessionStorage if valid. */
+export function readSessionResetToken(
+	sessionStorage: Pick<Storage, 'getItem'> | null | undefined
+): string {
+	if (!sessionStorage) return '';
+	try {
+		const raw = sessionStorage.getItem(RESET_TOKEN_SESSION_KEY);
+		const trimmed = typeof raw === 'string' ? raw.trim() : '';
+		return trimmed && trimmed.length <= MAX_RESET_TOKEN_LENGTH ? trimmed : '';
+	} catch {
+		return '';
+	}
+}
+
+/** Remove any tab-scoped password reset token from sessionStorage. */
+export function clearSessionResetToken(
+	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
+): void {
+	if (!sessionStorage) return;
+	try {
+		sessionStorage.removeItem(RESET_TOKEN_SESSION_KEY);
+	} catch {
+		// Ignore blocked or unavailable sessionStorage.
+	}
+}
+
+/**
+ * Resolve the active password reset token at page mount:
+ * - Managed-auth installations clear any stored token and never open local password reset.
+ * - A fresh `?reset=` query token is saved to tab-scoped sessionStorage and opens the reset dialog.
+ * - Reloading the tab after `?reset=` was scrubbed restores the token for one-click reopen in Sign in.
+ */
+export function resolveInitialResetToken(options: {
+	urlResetToken: string | null;
+	managedAuth: boolean;
+	sessionStorage?: ResetTokenSessionStorage | null;
+}): { resetToken: string; openResetModal: boolean } {
+	if (options.managedAuth) {
+		clearSessionResetToken(options.sessionStorage);
+		return { resetToken: '', openResetModal: false };
+	}
+	const incoming = options.urlResetToken?.trim() ?? '';
+	if (incoming && incoming.length <= MAX_RESET_TOKEN_LENGTH) {
+		persistSessionResetToken(options.sessionStorage, incoming);
+		return { resetToken: incoming, openResetModal: true };
+	}
+	const stored = readSessionResetToken(options.sessionStorage);
+	return { resetToken: stored, openResetModal: false };
+}
+
+/** True when a logout request failed because the network/server was unreachable rather than an HTTP response error. */
+export function isConnectivityLogoutError(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return true;
+	const status = (error as { status?: unknown }).status;
+	return typeof status !== 'number';
 }
