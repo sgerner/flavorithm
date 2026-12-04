@@ -4,10 +4,12 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
+import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
+
+export { formatRetryWait };
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -236,15 +238,6 @@ export class ApiError extends Error {
 	}
 }
 
-export function formatRetryWait(seconds: number): string {
-	const safeSeconds = Math.max(1, Math.ceil(seconds));
-	if (safeSeconds >= 60) {
-		const minutes = Math.ceil(safeSeconds / 60);
-		return `${minutes} minute${minutes === 1 ? '' : 's'}`;
-	}
-	return `${safeSeconds} second${safeSeconds === 1 ? '' : 's'}`;
-}
-
 export function errorResponse(error: unknown): Response {
 	const status = error instanceof ApiError ? error.status : 500;
 	const message = error instanceof ApiError ? error.message : 'An unexpected server error occurred';
@@ -307,21 +300,7 @@ function assertCurrentHousehold(user: User): DbUserRow {
 	return current;
 }
 
-export function getUserFromSession(token: string | undefined): User | null {
-	const now = Date.now();
-	cleanupExpiredSessions(now);
-	if (!token || token.length > 200) return null;
-	const row = db
-		.prepare(
-			`
-			SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-    FROM sessions JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND sessions.auth_source = 'local'
-  `
-		)
-		.get(hashToken(token), now) as DbUserRow | undefined;
-	return row ? toUser(row) : null;
-}
+type SessionAuthSource = 'local' | 'oidc' | 'proxy';
 
 let lastSessionCleanupAt = 0;
 function cleanupExpiredSessions(now: number): void {
@@ -331,23 +310,36 @@ function cleanupExpiredSessions(now: number): void {
 	lastSessionCleanupAt = now;
 }
 
+function findSessionUser(
+	token: string | undefined,
+	scope: { source: 'local' } | { source: 'oidc'; issuer: string; clientId: string }
+): User | null {
+	const now = Date.now();
+	cleanupExpiredSessions(now);
+	if (!token || token.length > 200) return null;
+	const baseSql = `SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
+		FROM sessions JOIN users ON users.id = sessions.user_id
+		WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND sessions.auth_source = ?`;
+	const row = (
+		scope.source === 'oidc'
+			? db
+					.prepare(`${baseSql} AND sessions.issuer = ? AND sessions.client_id = ?`)
+					.get(hashToken(token), now, scope.source, scope.issuer, scope.clientId)
+			: db.prepare(baseSql).get(hashToken(token), now, scope.source)
+	) as DbUserRow | undefined;
+	return row ? toUser(row) : null;
+}
+
+export function getUserFromSession(token: string | undefined): User | null {
+	return findSessionUser(token, { source: 'local' });
+}
+
 export function getUserFromOidcSession(
 	token: string | undefined,
 	issuer: string,
 	clientId: string
 ): User | null {
-	const now = Date.now();
-	cleanupExpiredSessions(now);
-	if (!token || token.length > 200) return null;
-	const row = db
-		.prepare(
-			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-			 FROM sessions JOIN users ON users.id = sessions.user_id
-			 WHERE sessions.token_hash = ? AND sessions.expires_at > ?
-			   AND sessions.auth_source = 'oidc' AND sessions.issuer = ? AND sessions.client_id = ?`
-		)
-		.get(hashToken(token), now, issuer, clientId) as DbUserRow | undefined;
-	return row ? toUser(row) : null;
+	return findSessionUser(token, { source: 'oidc', issuer, clientId });
 }
 
 /** Return the stored hash for a live session without exposing its bearer token. */
@@ -403,9 +395,20 @@ export function getSessionBinding(token: string | undefined): string | null {
 	return row ? binding : null;
 }
 
-export function deleteSession(token: string | undefined): void {
+function deleteSessionByToken(token: string | undefined, authSource?: SessionAuthSource): void {
 	if (!token || token.length > 200) return;
+	if (authSource) {
+		db.prepare('DELETE FROM sessions WHERE token_hash = ? AND auth_source = ?').run(
+			hashToken(token),
+			authSource
+		);
+		return;
+	}
 	db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+}
+
+export function deleteSession(token: string | undefined): void {
+	deleteSessionByToken(token);
 }
 
 export function createOidcLoginTransaction(input: {
@@ -453,7 +456,7 @@ export function consumeOidcLoginTransaction(
 
 function createSession(
 	user: User,
-	source: 'local' | 'oidc' | 'proxy' = 'local',
+	source: SessionAuthSource = 'local',
 	issuer?: string,
 	subject?: string,
 	clientId?: string,
@@ -539,17 +542,11 @@ export function ensureProxyBindingSession(
 }
 
 export function revokeProxyBindingSession(token: string | undefined): void {
-	if (!token || token.length > 200) return;
-	db.prepare("DELETE FROM sessions WHERE token_hash = ? AND auth_source = 'proxy'").run(
-		hashToken(token)
-	);
+	deleteSessionByToken(token, 'proxy');
 }
 
 export function revokeOidcSession(token: string | undefined): void {
-	if (!token || token.length > 200) return;
-	db.prepare("DELETE FROM sessions WHERE token_hash = ? AND auth_source = 'oidc'").run(
-		hashToken(token)
-	);
+	deleteSessionByToken(token, 'oidc');
 }
 
 async function passwordDigest(password: string): Promise<string> {
@@ -619,13 +616,87 @@ function provisionUserAccount(input: {
 	});
 }
 
+type DbLocalUserRow = DbUserRow & { password_hash: string; sso_only: number };
+type DbExternalIdentityRow = DbUserRow & { external_email: string };
+
+function assertPasswordLength(
+	password: string,
+	message = 'Password must be at least 10 characters long'
+): void {
+	if (password.length < 10 || password.length > 128) {
+		throw new ApiError(400, message);
+	}
+}
+
+function requireLocalUser(userId: string, ssoForbiddenMessage: string): DbLocalUserRow {
+	const row = db
+		.prepare(
+			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+		)
+		.get(userId) as DbLocalUserRow | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.sso_only) {
+		throw new ApiError(403, ssoForbiddenMessage);
+	}
+	return row;
+}
+
+async function assertCurrentPassword(
+	currentPassword: string | undefined,
+	passwordHash: string
+): Promise<void> {
+	if (
+		!currentPassword ||
+		currentPassword.length > 128 ||
+		!(await verifyPassword(currentPassword, passwordHash))
+	) {
+		throw new ApiError(401, 'Current password is incorrect');
+	}
+}
+
+function assertPasswordUnchanged(currentHash: string, expectedHash: string): void {
+	if (currentHash !== expectedHash) {
+		throw new ApiError(409, 'Your password changed. Try again.');
+	}
+}
+
+function revokeUserSessionsAndPasswordResets(userId: string): void {
+	db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+	db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+}
+
+function getExternalIdentityUser(
+	issuer: string,
+	subject: string
+): DbExternalIdentityRow | undefined {
+	return db
+		.prepare(
+			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at,
+			        external_identities.email AS external_email
+			 FROM external_identities JOIN users ON users.id = external_identities.user_id
+			 WHERE external_identities.issuer = ? AND external_identities.subject = ?`
+		)
+		.get(issuer, subject) as DbExternalIdentityRow | undefined;
+}
+
+function resolveExternalEmailVerifiedAt(
+	existing: Pick<DbUserRow, 'email' | 'email_verified_at'>,
+	nextEmail: string,
+	emailVerified: boolean,
+	now: number
+): number | null {
+	if (existing.email.toLowerCase() !== nextEmail) {
+		return emailVerified ? now : null;
+	}
+	return emailVerified ? (existing.email_verified_at ?? now) : (existing.email_verified_at ?? null);
+}
+
 export async function registerUser(
 	name: string,
 	rawEmail: string,
 	password: string
 ): Promise<{ user: User; token: string; expiresAt: number }> {
-	if (password.length < 10 || password.length > 128)
-		throw new ApiError(400, 'Password must be at least 10 characters long');
+	assertPasswordLength(password);
 	const email = rawEmail.trim().toLowerCase();
 	if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email))
 		throw new ApiError(409, 'An account with that email already exists');
@@ -671,23 +742,14 @@ export function resolveExternalIdentity(input: {
 		throw new ApiError(401, 'The identity provider did not provide a valid email address');
 	}
 	const now = Date.now();
-	const existingIdentity = db
-		.prepare(
-			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at,
-			        external_identities.email AS external_email
-			 FROM external_identities JOIN users ON users.id = external_identities.user_id
-			 WHERE external_identities.issuer = ? AND external_identities.subject = ?`
-		)
-		.get(issuer, subject) as (DbUserRow & { external_email: string }) | undefined;
+	const existingIdentity = getExternalIdentityUser(issuer, subject);
 	if (existingIdentity) {
-		const emailChanged = existingIdentity.email.toLowerCase() !== email;
-		const emailVerifiedAt = emailChanged
-			? input.emailVerified
-				? now
-				: null
-			: input.emailVerified
-				? (existingIdentity.email_verified_at ?? now)
-				: (existingIdentity.email_verified_at ?? null);
+		const emailVerifiedAt = resolveExternalEmailVerifiedAt(
+			existingIdentity,
+			email,
+			input.emailVerified,
+			now
+		);
 		if (
 			existingIdentity.name === name &&
 			existingIdentity.email === email &&
@@ -700,26 +762,18 @@ export function resolveExternalIdentity(input: {
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const identity = db
-			.prepare(
-				`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-				 FROM external_identities JOIN users ON users.id = external_identities.user_id
-				 WHERE external_identities.issuer = ? AND external_identities.subject = ?`
-			)
-			.get(issuer, subject) as DbUserRow | undefined;
+		const identity = getExternalIdentityUser(issuer, subject);
 		if (identity) {
 			const collision = db
 				.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id <> ?')
 				.get(email, identity.id) as { id: string } | undefined;
 			if (collision) throw new ApiError(409, 'This identity cannot be linked to the account');
-			const emailChanged = identity.email.toLowerCase() !== email;
-			const emailVerifiedAt = emailChanged
-				? input.emailVerified
-					? now
-					: null
-				: input.emailVerified
-					? (identity.email_verified_at ?? now)
-					: (identity.email_verified_at ?? null);
+			const emailVerifiedAt = resolveExternalEmailVerifiedAt(
+				identity,
+				email,
+				input.emailVerified,
+				now
+			);
 			db.prepare('UPDATE users SET name = ?, email = ?, email_verified_at = ? WHERE id = ?').run(
 				name,
 				email,
@@ -764,13 +818,7 @@ export function resolveExternalIdentity(input: {
 			)
 		) {
 			// A concurrent request may have created the same identity between lookup and insert.
-			const existing = db
-				.prepare(
-					`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-					 FROM external_identities JOIN users ON users.id = external_identities.user_id
-					 WHERE external_identities.issuer = ? AND external_identities.subject = ?`
-				)
-				.get(issuer, subject) as DbUserRow | undefined;
+			const existing = getExternalIdentityUser(issuer, subject);
 			if (existing) return toUser(existing);
 		}
 		throw error;
@@ -786,7 +834,7 @@ export async function loginUser(
 		.prepare(
 			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE email = ?'
 		)
-		.get(email) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
+		.get(email) as DbLocalUserRow | undefined;
 	// Use a fixed dummy digest for unknown accounts to reduce account-enumeration timing differences.
 	const valid = await verifyPassword(
 		password,
@@ -850,9 +898,11 @@ export async function issuePasswordReset(
 }
 
 export async function resetUserPassword(token: string, password: string): Promise<void> {
-	if (token.length < 20 || token.length > 200 || password.length < 10 || password.length > 128) {
-		throw new ApiError(400, 'Reset link is invalid or expired. Request a new one.');
+	const invalidResetMessage = 'Reset link is invalid or expired. Request a new one.';
+	if (token.length < 20 || token.length > 200) {
+		throw new ApiError(400, invalidResetMessage);
 	}
+	assertPasswordLength(password, invalidResetMessage);
 	const tokenHash = await hashPasswordResetToken(token);
 	const now = Date.now();
 	const existing = db
@@ -862,8 +912,7 @@ export async function resetUserPassword(token: string, password: string): Promis
 			 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
 		)
 		.get(tokenHash, now) as { user_id: string; sso_only: number } | undefined;
-	if (!existing || existing.sso_only)
-		throw new ApiError(400, 'Reset link is invalid or expired. Request a new one.');
+	if (!existing || existing.sso_only) throw new ApiError(400, invalidResetMessage);
 	const passwordHash = await passwordDigest(password);
 
 	db.exec('BEGIN IMMEDIATE');
@@ -872,14 +921,13 @@ export async function resetUserPassword(token: string, password: string): Promis
 			.prepare('SELECT user_id FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?')
 			.get(tokenHash, Date.now()) as { user_id: string } | undefined;
 		if (!current || current.user_id !== existing.user_id) {
-			throw new ApiError(400, 'Reset link is invalid or expired. Request a new one.');
+			throw new ApiError(400, invalidResetMessage);
 		}
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
 			passwordHash,
 			current.user_id
 		);
-		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(current.user_id);
-		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(current.user_id);
+		revokeUserSessionsAndPasswordResets(current.user_id);
 		db.exec('COMMIT');
 	} catch (error) {
 		db.exec('ROLLBACK');
@@ -892,44 +940,18 @@ export async function rotateUserCredentials(
 	currentPassword: string,
 	newPassword: string
 ): Promise<{ user: User; token: string; expiresAt: number }> {
-	if (newPassword.length < 10 || newPassword.length > 128) {
-		throw new ApiError(400, 'Password must be at least 10 characters long');
-	}
-	const row = db
-		.prepare(
-			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
-		)
-		.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
-	if (row.sso_only) {
-		throw new ApiError(403, 'Local password authentication is disabled for this account.');
-	}
-	if (
-		!currentPassword ||
-		currentPassword.length > 128 ||
-		!(await verifyPassword(currentPassword, row.password_hash))
-	) {
-		throw new ApiError(401, 'Current password is incorrect');
-	}
+	assertPasswordLength(newPassword);
+	const ssoForbiddenMessage = 'Local password authentication is disabled for this account.';
+	const row = requireLocalUser(userId, ssoForbiddenMessage);
+	await assertCurrentPassword(currentPassword, row.password_hash);
 	const passwordHash = await passwordDigest(newPassword);
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const current = db
-			.prepare(
-				'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
-			)
-			.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
-		if (!current) throw new ApiError(401, 'Authentication required');
-		if (current.sso_only) {
-			throw new ApiError(403, 'Local password authentication is disabled for this account.');
-		}
-		if (current.password_hash !== row.password_hash) {
-			throw new ApiError(409, 'Your password changed. Try again.');
-		}
+		const current = requireLocalUser(userId, ssoForbiddenMessage);
+		assertPasswordUnchanged(current.password_hash, row.password_hash);
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
-		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
-		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+		revokeUserSessionsAndPasswordResets(userId);
 		const user = toUser(current);
 		const session = createSession(user);
 		db.exec('COMMIT');
@@ -947,15 +969,8 @@ export async function updateAccountProfile(
 	if (input.name === undefined && input.email === undefined) {
 		throw new ApiError(400, 'Provide a display name or email address to update');
 	}
-	const row = db
-		.prepare(
-			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
-		)
-		.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
-	if (row.sso_only) {
-		throw new ApiError(403, 'Local account profile controls are disabled for this account.');
-	}
+	const ssoForbiddenMessage = 'Local account profile controls are disabled for this account.';
+	const row = requireLocalUser(userId, ssoForbiddenMessage);
 
 	const nextName = input.name !== undefined ? input.name.trim() : row.name;
 	if (nextName.length < 2 || nextName.length > 80) {
@@ -968,28 +983,14 @@ export async function updateAccountProfile(
 	}
 	const emailChanged = nextEmail !== row.email.toLowerCase();
 	if (emailChanged) {
-		if (
-			!input.currentPassword ||
-			input.currentPassword.length > 128 ||
-			!(await verifyPassword(input.currentPassword, row.password_hash))
-		) {
-			throw new ApiError(401, 'Current password is incorrect');
-		}
+		await assertCurrentPassword(input.currentPassword, row.password_hash);
 	}
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const current = db
-			.prepare(
-				'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
-			)
-			.get(userId) as (DbUserRow & { password_hash: string; sso_only: number }) | undefined;
-		if (!current) throw new ApiError(401, 'Authentication required');
-		if (current.sso_only) {
-			throw new ApiError(403, 'Local account profile controls are disabled for this account.');
-		}
-		if (emailChanged && current.password_hash !== row.password_hash) {
-			throw new ApiError(409, 'Your password changed. Try again.');
+		const current = requireLocalUser(userId, ssoForbiddenMessage);
+		if (emailChanged) {
+			assertPasswordUnchanged(current.password_hash, row.password_hash);
 		}
 		if (current.email.toLowerCase() !== row.email.toLowerCase()) {
 			throw new ApiError(409, 'Your account changed. Reload Settings and try again.');
@@ -1007,8 +1008,7 @@ export async function updateAccountProfile(
 				userId
 			);
 			db.prepare('DELETE FROM email_verification_tokens WHERE user_id = ?').run(userId);
-			db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
-			db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+			revokeUserSessionsAndPasswordResets(userId);
 			const updated = getCurrentUser(userId);
 			if (!updated) throw new ApiError(401, 'Authentication required');
 			const user = toUser(updated);
@@ -1034,9 +1034,7 @@ export async function resetLocalUserPassword(
 	emailInput: string,
 	password: string
 ): Promise<{ email: string }> {
-	if (password.length < 10 || password.length > 128) {
-		throw new ApiError(400, 'Password must be between 10 and 128 characters long');
-	}
+	assertPasswordLength(password, 'Password must be between 10 and 128 characters long');
 	const email = emailInput.trim().toLowerCase();
 	if (!email || email.length > 254 || !z.email().safeParse(email).success) {
 		throw new ApiError(400, 'Please provide a valid email address');
@@ -1060,8 +1058,7 @@ export async function resetLocalUserPassword(
 			throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
 		}
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, current.id);
-		db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(current.id);
-		db.prepare('DELETE FROM sessions WHERE user_id = ?').run(current.id);
+		revokeUserSessionsAndPasswordResets(current.id);
 		db.exec('COMMIT');
 		return { email: current.email };
 	} catch (error) {
@@ -1203,16 +1200,41 @@ export function sendEmailVerificationEmail(
 	);
 }
 
+const RATE_LIMIT_SWEEP_THRESHOLD = 2_000;
+const RATE_LIMIT_CLEANUP_INTERVAL_MS = 60_000;
+const RATE_LIMIT_MAX_BUCKETS = 10_000;
 type RateBucket = { count: number; resetAt: number };
 const rateBuckets = new Map<string, RateBucket>();
+let lastRateLimitCleanupAt: number | null = null;
+
 export function consumeRateLimit(key: string, limit: number, windowMs: number): void {
 	const now = Date.now();
-	if (rateBuckets.size > 2_000) {
-		for (const [bucketKey, bucket] of rateBuckets)
+	if (lastRateLimitCleanupAt !== null && now < lastRateLimitCleanupAt) {
+		lastRateLimitCleanupAt = null;
+	}
+	if (
+		rateBuckets.size > RATE_LIMIT_SWEEP_THRESHOLD &&
+		(lastRateLimitCleanupAt === null ||
+			now - lastRateLimitCleanupAt >= RATE_LIMIT_CLEANUP_INTERVAL_MS)
+	) {
+		for (const [bucketKey, bucket] of rateBuckets) {
 			if (bucket.resetAt <= now) rateBuckets.delete(bucketKey);
+		}
+		lastRateLimitCleanupAt = now;
 	}
 	const current = rateBuckets.get(key);
 	if (!current || current.resetAt <= now) {
+		if (!current && rateBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+			const retryAfter = Math.max(
+				1,
+				Math.ceil((RATE_LIMIT_CLEANUP_INTERVAL_MS - (now - (lastRateLimitCleanupAt ?? now))) / 1000)
+			);
+			throw new ApiError(
+				429,
+				`Too many attempts. Try again in ${formatRetryWait(retryAfter)}.`,
+				retryAfter
+			);
+		}
 		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
 		return;
 	}

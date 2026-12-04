@@ -979,3 +979,37 @@ test('unauthenticated password reset request and completion routes enforce per-I
 		else process.env.ORIGIN = previousOrigin;
 	}
 });
+
+test('rate limit stays enforced at capacity and expired slots are reclaimed on a bounded sweep', () => {
+	const originalDateNow = Date.now;
+	let now = originalDateNow() + 10_000_000;
+	Date.now = () => now;
+	try {
+		backend.consumeRateLimit('rate-cap:existing', 2, 300_000);
+		for (let index = 0; index < 9_999; index++) {
+			backend.consumeRateLimit(`rate-cap:short-${index}`, 1, 5_000);
+		}
+		backend.consumeRateLimit('rate-cap:existing', 2, 300_000);
+		assert.throws(() => backend.consumeRateLimit('rate-cap:new', 1, 300_000), { status: 429 });
+		assert.throws(() => backend.consumeRateLimit('rate-cap:existing', 2, 300_000), {
+			status: 429,
+			retryAfter: 300
+		});
+
+		now += 10_000;
+		assert.throws(() => backend.consumeRateLimit('rate-cap:new', 1, 300_000), {
+			status: 429,
+			retryAfter: 50
+		});
+		now += 50_000;
+		backend.consumeRateLimit('rate-cap:new', 1, 300_000);
+		assert.throws(() => backend.consumeRateLimit('rate-cap:existing', 2, 300_000), {
+			status: 429,
+			retryAfter: 240
+		});
+	} finally {
+		now += 400_000;
+		backend.consumeRateLimit('rate-cap:cleanup', 1, 1);
+		Date.now = originalDateNow;
+	}
+});
