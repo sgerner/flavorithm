@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
+import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
@@ -34,6 +34,7 @@ import * as dataMod from '../src/lib/data.ts';
 import { defaultPreferences } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
@@ -663,7 +664,11 @@ function createReactivePage(options?: {
 			prepareAIPhoto: preparePhoto
 		},
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -1497,7 +1502,11 @@ function compileSvelteServerComponent(
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -1609,7 +1618,11 @@ function renderContinuationPage(setup: (api: PageContinuationApi) => void): stri
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -1759,28 +1772,33 @@ test('shared .scan-status banner renders across all five views while modal !== p
 		assert.match(mainHtml, /Scanning photo for ingredients…/);
 		assert.match(mainHtml, />Cancel<\/button>/);
 
+		const nativeDisabledAttr = /(?:^|\s)disabled(?=[\s=>])/;
 		if (view === 'discover') {
 			const dictateButtons = [
 				...mainHtml.matchAll(/<button[^>]*aria-label="Dictate ingredients"[^>]*>/g)
 			];
 			assert.equal(dictateButtons.length, 2);
 			for (const [tag] of dictateButtons) {
-				assert.match(tag, /\bdisabled\b/);
+				assert.doesNotMatch(tag, nativeDisabledAttr);
 			}
 		}
 		if (view === 'pantry') {
-			assert.match(mainHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Dictate ingredients<\/button>/);
+			const [pantryDictate] =
+				mainHtml.match(/<button[^>]*>[\s\S]*?Dictate ingredients<\/button>/) ?? [];
+			assert.ok(pantryDictate, 'expected pantry Dictate ingredients button');
+			assert.doesNotMatch(pantryDictate, nativeDisabledAttr);
 		}
 		if (view === 'shopping') {
 			const [shoppingMicTag] =
 				mainHtml.match(/<button[^>]*aria-label="Dictate shopping items"[^>]*>/) ?? [];
 			assert.ok(shoppingMicTag, 'expected shopping mic button');
-			assert.match(shoppingMicTag, /\bdisabled\b/);
+			assert.doesNotMatch(shoppingMicTag, nativeDisabledAttr);
 			assert.match(shoppingMicTag, /aria-disabled="true"/);
 		}
 	}
 
-	// When modal === 'pantry', .main-content omits .scan-status while the dialog renders one and disables Dictate ingredients + Add ingredients
+	const nativeDisabledAttr = /(?:^|\s)disabled(?=[\s=>])/;
+	// When modal === 'pantry', .main-content omits .scan-status while the dialog renders one and keeps Dictate ingredients + Add ingredients focusable for busyAction
 	const pantryModalHtml = renderContinuationPage((api) => {
 		api.page = 'discover';
 		api.scanBusy = true;
@@ -1796,13 +1814,17 @@ test('shared .scan-status banner renders across all five views while modal !== p
 	);
 	const dialogHtml = pantryModalHtml.slice(mainEnd);
 	assert.equal((dialogHtml.match(/class="scan-status\b/g) ?? []).length, 1);
-	assert.match(dialogHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Dictate ingredients<\/button>/);
-	assert.match(
-		dialogHtml,
-		/<button[^>]*type="submit"[^>]*\bdisabled\b[^>]*>[\s\S]*?Add ingredients[\s\S]*?<\/button>/
-	);
+	const [dialogDictate] =
+		dialogHtml.match(/<button[^>]*>[\s\S]*?Dictate ingredients<\/button>/) ?? [];
+	assert.ok(dialogDictate);
+	assert.doesNotMatch(dialogDictate, nativeDisabledAttr);
+	const [dialogSubmit] =
+		dialogHtml.match(/<button[^>]*type="submit"[^>]*>[\s\S]*?Add ingredients[\s\S]*?<\/button>/) ??
+		[];
+	assert.ok(dialogSubmit);
+	assert.doesNotMatch(dialogSubmit, nativeDisabledAttr);
 
-	// RecipeImport disables Use voice when scanBusy is true and enables it when false
+	// RecipeImport keeps Use voice focusable (no native disabled) and wires scanBusy into use:busyAction + onclick guard
 	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
 	const importMod = compileSvelteServerComponent(
 		'src/lib/components/RecipeImport.svelte',
@@ -1818,21 +1840,105 @@ test('shared .scan-status banner renders across all five views while modal !== p
 			scanBusy: true
 		}
 	}).body;
-	assert.match(importScanBusyHtml, /<button[^>]*\bdisabled\b[^>]*>[\s\S]*?Use voice<\/button>/);
+	const [busyUseVoice] = importScanBusyHtml.match(/<button[^>]*>[\s\S]*?Use voice<\/button>/) ?? [];
+	assert.ok(busyUseVoice);
+	assert.doesNotMatch(busyUseVoice, nativeDisabledAttr);
 
-	const importIdleHtml = render(importMod.exports.default, {
-		props: {
-			session: importMod.exports.emptyImportSession(),
-			capture: async () => null,
-			save: () => {},
-			dictate: () => {},
-			voiceBusy: false,
-			scanBusy: false
-		}
-	}).body;
-	const [idleUseVoice] = importIdleHtml.match(/<button[^>]*>[\s\S]*?Use voice<\/button>/) ?? [];
-	assert.ok(idleUseVoice);
-	assert.doesNotMatch(idleUseVoice, /\bdisabled\b/);
+	// Verify Svelte 5 AST wires use:busyAction={...scanBusy...} across +page.svelte and RecipeImport.svelte
+	const collectButtons = (source: string) => {
+		const ast = parse(source, { modern: true });
+		const buttons: Array<{ snippet: string; attrs: any[] }> = [];
+		const visit = (node: any) => {
+			if (!node || typeof node !== 'object') return;
+			if (node.type === 'RegularElement' && node.name === 'button') {
+				buttons.push({
+					snippet: source.slice(node.start, node.end),
+					attrs: node.attributes ?? []
+				});
+			}
+			for (const value of Object.values(node)) {
+				if (Array.isArray(value)) value.forEach(visit);
+				else if (value && typeof value === 'object') visit(value);
+			}
+		};
+		visit(ast.fragment);
+		return buttons;
+	};
+	const hasScanBusyAction = (button: { snippet: string; attrs: any[] }) =>
+		button.attrs.some(
+			(attr) =>
+				attr.type === 'UseDirective' &&
+				attr.name === 'busyAction' &&
+				attr.expression &&
+				/\bscanBusy\b/.test(button.snippet)
+		);
+
+	const pageButtons = collectButtons(rawPageSource);
+	const dictateIngredientButtons = pageButtons.filter((b) =>
+		b.snippet.includes('ACTION_LABELS.dictateIngredients')
+	);
+	assert.equal(dictateIngredientButtons.length, 4, 'expected 4 Dictate ingredients buttons');
+	for (const btn of dictateIngredientButtons) {
+		assert.equal(hasScanBusyAction(btn), true, `expected scanBusy busyAction on ${btn.snippet}`);
+	}
+	const shoppingDictateBtn = pageButtons.find((b) =>
+		b.snippet.includes('aria-label="Dictate shopping items"')
+	);
+	assert.ok(shoppingDictateBtn);
+	assert.equal(hasScanBusyAction(shoppingDictateBtn), true);
+	const voiceRetryBtn = pageButtons.find((b) => b.snippet.includes('Retry transcription'));
+	assert.ok(voiceRetryBtn);
+	assert.equal(hasScanBusyAction(voiceRetryBtn), true);
+	const pantrySubmitBtn = pageButtons.find(
+		(b) => b.snippet.includes('type="submit"') && b.snippet.includes('ACTION_LABELS.addIngredients')
+	);
+	assert.ok(pantrySubmitBtn);
+	assert.equal(hasScanBusyAction(pantrySubmitBtn), true);
+	const sharedScanCancelBtn = pageButtons.find(
+		(b) => b.snippet.includes('cancelScan()') && b.snippet.includes('pantry-summary div button')
+	);
+	assert.ok(sharedScanCancelBtn, 'expected focusHandoff on shared .scan-status Cancel button');
+
+	const importButtons = collectButtons(rawImport);
+	const importVoiceBtn = importButtons.find((b) => b.snippet.includes('Use voice'));
+	assert.ok(importVoiceBtn);
+	assert.equal(hasScanBusyAction(importVoiceBtn), true);
+	assert.match(importVoiceBtn.snippet, /!scanBusy/);
+
+	// Verify real focusMod.busyAction sets aria-disabled="true" and blocks click when scanBusy is true, then re-enables when false
+	const attrs = new Map<string, string>();
+	const listeners = new Map<string, Array<(e: any) => void>>();
+	const mockButton = {
+		tagName: 'BUTTON',
+		type: 'button',
+		getAttribute: (k: string) => attrs.get(k) ?? null,
+		setAttribute: (k: string, v: string) => {
+			attrs.set(k, v);
+		},
+		removeAttribute: (k: string) => {
+			attrs.delete(k);
+		},
+		closest: () => null,
+		addEventListener: (type: string, fn: (e: any) => void) => {
+			listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+		},
+		removeEventListener: () => {}
+	} as unknown as HTMLElement;
+	const action = focusMod.busyAction(mockButton, true);
+	assert.equal(attrs.get('aria-disabled'), 'true');
+	let clickPrevented = false;
+	for (const fn of listeners.get('click') ?? []) {
+		fn({
+			preventDefault: () => {
+				clickPrevented = true;
+			},
+			stopImmediatePropagation: () => {}
+		});
+	}
+	assert.equal(clickPrevented, true);
+	action.update(false);
+	assert.equal(attrs.has('aria-disabled'), false);
+	action.destroy();
 });
 
 test('scanBusy blocks addIngredients and dictation entry points, and Undo restores pantryInput only when no newer text exists', async () => {
@@ -2057,7 +2163,8 @@ test('handleWindowKeydown Escape invokes RecipeEditor.requestCancel so unsaved d
 					if (id === 'svelte/internal/disclose-version') return {};
 					if (id === '@lucide/svelte') return iconProxy;
 					if (id === '#lib/cover-upload.ts') return coverUploadMod;
-					if (id === '#lib/focus.ts') return { focusTrap: () => ({}) };
+					if (id === '#lib/focus.ts')
+						return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
 					if (id === '#lib/form-validation.ts') return formValidationMod;
 					if (id === '#lib/motion.ts')
 						return {
@@ -2237,7 +2344,8 @@ test('editing pantryDraft commits before ButlerChat, askButler, applyButler, ope
 				if (id === '#lib/ai-continuation.ts') return aiContinuationMod;
 				if (id === '#lib/butler-actions.ts') return butlerActionsMod;
 				if (id === '#lib/butler-chat.ts') return butlerChatMod;
-				if (id === '#lib/focus.ts') return { focusTrap: () => ({}) };
+				if (id === '#lib/focus.ts')
+					return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
 				throw new Error(`Unexpected ButlerChat client dependency ${id}`);
 			},
 			Number,
