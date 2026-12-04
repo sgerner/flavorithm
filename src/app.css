@@ -1530,6 +1530,7 @@ textarea[aria-invalid='true'] {
 .invite-code {
 	display: flex;
 	justify-content: space-between;
+	gap: 12px;
 	background: var(--wash);
 	padding: 12px;
 	margin-top: 15px;
@@ -1537,7 +1538,14 @@ textarea[aria-invalid='true'] {
 	overflow-wrap: anywhere;
 }
 .invite-code code {
+	flex: 1;
+	min-width: 0;
 	font-size: 14px;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.invite-code > button {
+	flex-shrink: 0;
 }
 .pick-list {
 	margin-top: 25px;
@@ -3199,11 +3207,6 @@ textarea[aria-invalid='true'] {
 	.invite-code {
 		gap: 10px;
 		flex-wrap: wrap;
-	}
-
-	.invite-code code {
-		min-width: 0;
-		overflow-wrap: anywhere;
 	}
 
 	.recipe-dialog {
@@ -5066,4 +5069,24 @@ textarea[aria-invalid='true'] {
 }
 .cli-recovery-box .invite-code {
 	margin: 12px 0;
+}
+.reset-reopen-banner,
+.unsynced-exit-confirm {
+	margin: 14px 0;
+	padding: 12px 14px;
+	background: var(--wash);
+	border: 1px solid var(--line);
+	border-radius: 10px;
+}
+.reset-reopen-banner p,
+.unsynced-exit-confirm p {
+	margin: 0 0 10px;
+	font-size: 14px;
+}
+.reset-reopen-actions,
+.unsynced-exit-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
 }

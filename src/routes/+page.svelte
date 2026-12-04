@@ -265,9 +265,12 @@
 		type ConnectionProvider
 	} from '#lib/ai-connections.ts';
 	import {
+		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		entitledChatGPTAccountId,
+		isConnectivityLogoutError,
 		reconcileChatGPTPreferences,
+		resolveInitialResetToken,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
 		runLocalAuthenticateWorkflow,
@@ -555,6 +558,7 @@
 			notify('Sign-in is unavailable because authentication is misconfigured.');
 			return;
 		}
+		if (resetToken) authMode = 'login';
 		mobileNav = false;
 		modal = 'auth';
 	}
@@ -579,6 +583,8 @@
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		pendingSyncEchoJson = null;
 		unmodifiedSyncEchoJson = null;
+		pendingUnsyncedExit = null;
+		joinDiscardConfirmed = false;
 	}
 	function saveLastAccount(account: User) {
 		if (managedAuth) return;
@@ -964,6 +970,13 @@
 	let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
 	let deletePassword = $state('');
 	let resetToken = $state('');
+	let cliRecoverCopied = $state(false);
+	let cliRecoverCopyTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingUnsyncedExit = $state<null | {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	}>(null);
+	let joinDiscardConfirmed = $state(false);
 	let mealDateError = $derived(
 		formSubmitted && (modal === 'plan' || modal === 'editMeal')
 			? validateMealDate(
@@ -1053,6 +1066,37 @@
 			? email.trim().toLowerCase()
 			: 'you@example.com'
 	);
+	function quotePosixShellArgument(value: string): string {
+		return `'${value.replace(/'/g, "'\\''")}'`;
+	}
+	let cliRecoverCommand = $derived(
+		`npm run auth:reset-password -- --email ${quotePosixShellArgument(cliRecoverCommandEmail)} --password-stdin`
+	);
+	function clearPendingResetToken() {
+		resetToken = '';
+		clearSessionResetToken(safeBrowserStorage('sessionStorage'));
+	}
+	function copyCliRecoverCommand() {
+		const command = cliRecoverCommand;
+		if (!navigator.clipboard?.writeText) {
+			notify('Select and copy the command manually.');
+			return;
+		}
+		navigator.clipboard
+			.writeText(command)
+			.then(() => {
+				clearTimeout(cliRecoverCopyTimer);
+				cliRecoverCopied = true;
+				cliRecoverCopyTimer = setTimeout(() => {
+					cliRecoverCopied = false;
+				}, 2500);
+				notify('Reset command copied.');
+			})
+			.catch(() => {
+				cliRecoverCopied = false;
+				notify('Select and copy the command manually.');
+			});
+	}
 	let resetPasswordError = $derived(
 		formSubmitted && modal === 'reset' ? validatePassword(password, 'reset') : ''
 	);
@@ -1808,7 +1852,7 @@
 	});
 	function safeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
 		try {
-			return typeof window !== 'undefined' ? window[kind] : (globalThis[kind] ?? null);
+			return (typeof window !== 'undefined' ? window[kind] : undefined) ?? globalThis[kind] ?? null;
 		} catch {
 			return null;
 		}
@@ -1916,9 +1960,15 @@
 		if (returnFromChatGPT) {
 			modal = 'settings';
 		}
-		if (reset && !managedAuth) {
-			resetToken = reset;
-			modal = 'reset';
+		const resolvedReset = resolveInitialResetToken({
+			urlResetToken: reset,
+			managedAuth,
+			sessionStorage: safeBrowserStorage('sessionStorage')
+		});
+		if (resolvedReset.resetToken) {
+			resetToken = resolvedReset.resetToken;
+			authMode = 'login';
+			if (resolvedReset.openResetModal) modal = 'reset';
 		}
 		if (returnFromChatGPT || reset || verificationToken) {
 			pageUrl.searchParams.delete('chatgpt');
@@ -1930,6 +1980,7 @@
 			.then(async (data) => {
 				updateAuthMetadata(data);
 				if (managedAuth) {
+					clearPendingResetToken();
 					localStorage.removeItem('flavorithm-last-account');
 					clearGuestData(localStorage);
 					quarantineLegacyKitchen(localStorage);
@@ -2113,6 +2164,7 @@
 			clearInterval(leaseRefreshTimer);
 			kitchenSync?.releaseLease();
 			clearTimeout(saveTimer);
+			clearTimeout(cliRecoverCopyTimer);
 			connectionPoll?.stop();
 			connectionPopup?.close();
 			aiController?.abort();
@@ -2178,7 +2230,28 @@
 	function exportPendingChanges() {
 		void exportKitchen();
 	}
-	async function flushKitchen() {
+	function scheduleAutoSyncIfReady() {
+		clearTimeout(saveTimer);
+		if (user && pendingSync && !syncing && !syncErrors && online) {
+			saveTimer = setTimeout(() => {
+				void retrySync();
+			}, 500);
+		}
+	}
+	function cancelUnsyncedExit() {
+		pendingUnsyncedExit = null;
+		joinDiscardConfirmed = false;
+		error = '';
+		scheduleAutoSyncIfReady();
+	}
+	function isUnsyncedChangesError(value: unknown): boolean {
+		return Boolean(
+			value &&
+			typeof value === 'object' &&
+			(value as { code?: unknown }).code === 'unsynced_changes'
+		);
+	}
+	async function flushKitchen(options?: { allowUnsynced?: boolean }) {
 		commitInlineEdits();
 		clearTimeout(saveTimer);
 		await writeChain;
@@ -2191,11 +2264,15 @@
 			pendingSyncEchoJson = null;
 			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
 			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
-			await kitchenSync.sync();
-			if (kitchenSync.snapshot())
-				throw new Error(
-					'Sync or back up your pending kitchen changes before switching accounts or households.'
+			if (online) await kitchenSync.sync();
+			if (kitchenSync.snapshot() && !options?.allowUnsynced && !kitchenSync.hasMatchingBackup?.()) {
+				throw Object.assign(
+					new Error(
+						'Sync or back up your pending kitchen changes before switching accounts or households.'
+					),
+					{ code: 'unsynced_changes' }
 				);
+			}
 		}
 	}
 
@@ -2414,7 +2491,44 @@
 			syncing = false;
 		}
 	}
-	async function logout() {
+	function clearSignedInBrowserState() {
+		cancelScan(true);
+		kitchenSync?.clearContext();
+		clearPinnedButlerRecipe();
+		clearHouseholdViewState();
+		try {
+			safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
+		} catch {
+			// Ignore blocked browser storage.
+		}
+		user = null;
+		syncStatusOwner(true);
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
+		resetAccountForms(null);
+		clearActiveInvite();
+		joinCode = '';
+		members = [];
+		householdInvites = [];
+		canManageHousehold = false;
+		clearVoiceSession();
+		pantryInput = '';
+		importSession = emptyImportSession();
+		resumeDialog = '';
+		clearPendingAIState();
+		resetPantryFilters();
+		kitchen = createInitialState();
+		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+		const store = safeBrowserStorage('localStorage');
+		if (store) {
+			clearGuestData(store);
+			quarantineLegacyKitchen(store);
+		}
+		clearAIConnectionState();
+		stateEtag = null;
+		syncing = false;
+	}
+	async function logout(eventOrOptions?: Event | { discardUnsynced?: boolean }) {
 		cancelScan(true);
 		if (managedAuth) {
 			if (!providerLogoutUrl) return;
@@ -2427,43 +2541,62 @@
 			window.location.assign(providerLogoutUrl);
 			return;
 		}
+		const discardUnsynced = Boolean(
+			eventOrOptions &&
+			typeof eventOrOptions === 'object' &&
+			'discardUnsynced' in eventOrOptions &&
+			eventOrOptions.discardUnsynced
+		);
 		try {
 			syncing = true;
 			clearTimeout(saveTimer);
-			await flushKitchen();
-			await request('/api/auth', { action: 'logout' });
-			kitchenSync?.clearContext();
-			clearPinnedButlerRecipe();
-			clearHouseholdViewState();
-			localStorage.removeItem('flavorithm-last-account');
-			user = null;
-			syncStatusOwner(true);
-			editingRecipe = null;
-			editingRecipeMode = 'edit';
-			resetAccountForms(null);
-			inviteCode = '';
-			currentInviteId = '';
-			joinCode = '';
-			members = [];
-			householdInvites = [];
-			canManageHousehold = false;
-			clearVoiceSession();
-			pantryInput = '';
-			importSession = emptyImportSession();
-			resumeDialog = '';
-			clearPendingAIState();
-			resetPantryFilters();
-			kitchen = createInitialState();
-			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
-			clearGuestData(localStorage);
-			quarantineLegacyKitchen(localStorage);
-			clearAIConnectionState();
-			stateEtag = null;
-			syncing = false;
+			await flushKitchen({ allowUnsynced: discardUnsynced });
+			const hadBackedUpPending = Boolean(!discardUnsynced && kitchenSync?.snapshot());
+			let loggedOutOnServer = false;
+			if (online) {
+				try {
+					await request('/api/auth', { action: 'logout' });
+					loggedOutOnServer = true;
+				} catch (logoutError) {
+					if (!isConnectivityLogoutError(logoutError)) throw logoutError;
+				}
+			}
+			if (!loggedOutOnServer) {
+				error = discardUnsynced
+					? 'Reconnect to finish signing out. Unsynced changes have been kept.'
+					: hadBackedUpPending
+						? 'Backup saved. Reconnect to finish signing out; you remain signed in until the server confirms.'
+						: 'Reconnect to finish signing out; you remain signed in until the server confirms.';
+				modal = 'settings';
+				scheduleAutoSyncIfReady();
+				return;
+			}
+			if (discardUnsynced && user) {
+				kitchenSync?.discardPending?.($state.snapshot(user));
+			}
+			clearSignedInBrowserState();
 			modal = '';
-			notify('Signed out. Your household is safely saved.');
+			notify(
+				discardUnsynced
+					? 'Signed out. Unsynced changes were discarded.'
+					: hadBackedUpPending
+						? 'Signed out on this device.'
+						: 'Signed out. Your household is safely saved.'
+			);
 		} catch (e) {
+			syncing = false;
+			if (isUnsyncedChangesError(e)) {
+				pendingUnsyncedExit = { kind: 'logout' };
+				error = '';
+				mobileNav = false;
+				if (modal !== 'settings') modal = 'settings';
+				scheduleAutoSyncIfReady();
+				return;
+			}
+			scheduleAutoSyncIfReady();
 			notify((e as Error).message);
+		} finally {
+			syncing = false;
 		}
 	}
 
@@ -4905,18 +5038,24 @@
 			invites?: HouseholdInvite[];
 			canManage?: boolean;
 		}>,
-		afterMutated?: () => void
+		options?: {
+			allowUnsynced?: boolean;
+			beforeClearContext?: () => void;
+			afterMutated?: () => void;
+		}
 	) {
 		let mutated = false;
 		syncing = true;
 		try {
 			clearTimeout(saveTimer);
-			await flushKitchen();
+			await flushKitchen({ allowUnsynced: options?.allowUnsynced });
+			pendingUnsyncedExit = null;
 			await runHouseholdTransition({
 				mutateHousehold,
 				onMutated: () => {
 					mutated = true;
 					statusStore.reset();
+					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -4925,7 +5064,7 @@
 					kitchen = createNewUserState();
 					joinCode = '';
 					clearActiveInvite();
-					afterMutated?.();
+					options?.afterMutated?.();
 				},
 				refreshAuth,
 				fetchState: () => request('/api/state'),
@@ -4939,7 +5078,10 @@
 			syncing = false;
 		}
 	}
-	async function join(eventOrConfirm?: SubmitEvent | boolean) {
+	async function join(
+		eventOrConfirm?: SubmitEvent | boolean,
+		options?: { discardUnsynced?: boolean }
+	) {
 		if (
 			eventOrConfirm &&
 			typeof eventOrConfirm === 'object' &&
@@ -4949,6 +5091,10 @@
 		}
 		if (householdBusy) return;
 		const confirmed = eventOrConfirm === true;
+		const discardUnsynced = Boolean(
+			options?.discardUnsynced || (confirmed && joinDiscardConfirmed)
+		);
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		error = '';
 		if (validateInviteCode(joinCode)) {
 			if (modal !== 'household') modal = 'household';
@@ -4960,22 +5106,42 @@
 		formSubmitted = false;
 		householdBusy = true;
 		try {
-			await executeHouseholdTransition(() =>
-				request('/api/household', {
-					action: 'join',
-					code: joinCode.trim(),
-					...(confirmed ? { confirmReplace: true } : {})
-				})
+			await executeHouseholdTransition(
+				() =>
+					request('/api/household', {
+						action: 'join',
+						code: joinCode.trim(),
+						...(confirmed ? { confirmReplace: true } : {})
+					}),
+				{
+					allowUnsynced: discardUnsynced,
+					beforeClearContext: () => {
+						if (discardUnsynced && departingUser) {
+							kitchenSync?.discardPending?.(departingUser);
+						}
+						joinDiscardConfirmed = false;
+					}
+				}
 			);
 			modal = 'household';
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
+			if (isUnsyncedChangesError(e)) {
+				pendingUnsyncedExit = { kind: 'join', confirmJoinReplace: confirmed };
+				error = '';
+				scheduleAutoSyncIfReady();
+				return;
+			}
 			const err = e as Error & { status?: number; code?: string };
 			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
 				error = '';
+				joinDiscardConfirmed = discardUnsynced;
+				pendingUnsyncedExit = null;
 				modal = 'confirmJoin';
+				scheduleAutoSyncIfReady();
 				return;
 			}
+			joinDiscardConfirmed = false;
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
@@ -5081,6 +5247,10 @@
 		}
 		formSubmitted = false;
 		error = '';
+		pendingUnsyncedExit = null;
+		joinDiscardConfirmed = false;
+		cliRecoverCopied = false;
+		clearTimeout(cliRecoverCopyTimer);
 	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
@@ -5331,17 +5501,28 @@
 				}
 				kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 			}
+			const exportedBackupPayload = currentUser ? (kitchenSync?.exportBackup?.() ?? null) : null;
 			const result = await exportKitchenArchive({
 				user: currentUser,
 				state: currentState,
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
-				quarantined: currentUser ? kitchenSync?.quarantined() : undefined,
+				quarantined: currentUser ? kitchenSync?.quarantined?.() : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser ? fetch : undefined
 			});
 			download(result.json, result.filename, 'application/json');
+			if (
+				currentUser &&
+				user?.id === currentUser.id &&
+				user?.householdId === currentUser.householdId
+			) {
+				kitchenSync?.markBackedUp?.(exportedBackupPayload);
+				if (pendingUnsyncedExit && kitchenSync?.hasMatchingBackup?.()) {
+					pendingUnsyncedExit = null;
+				}
+			}
 			notify(result.notice);
 		} catch (e) {
 			notify((e as Error).message || 'Could not export your kitchen.');
@@ -5562,8 +5743,19 @@
 		try {
 			if (modal === 'reset') {
 				await request('/api/auth', { action: 'resetPassword', token: resetToken, password });
+				const retainedEmail = email;
+				clearPendingResetToken();
+				if (
+					user ||
+					members.length ||
+					householdInvites.length ||
+					canManageHousehold ||
+					safeBrowserStorage('localStorage')?.getItem('flavorithm-last-account')
+				) {
+					clearSignedInBrowserState();
+				}
+				email = retainedEmail;
 				password = '';
-				resetToken = '';
 				modal = 'auth';
 				authMode = 'login';
 				notify('Password reset. Sign in with your new password.');
@@ -5581,21 +5773,39 @@
 			busy = false;
 		}
 	}
-	async function leaveHousehold() {
+	async function leaveHousehold(eventOrOptions?: Event | { discardUnsynced?: boolean }) {
 		if (busy || householdBusy) return;
+		const discardUnsynced = Boolean(
+			eventOrOptions &&
+			typeof eventOrOptions === 'object' &&
+			'discardUnsynced' in eventOrOptions &&
+			eventOrOptions.discardUnsynced
+		);
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		busy = true;
 		householdBusy = true;
 		error = '';
 		try {
-			await executeHouseholdTransition(
-				() => request('/api/household', { action: 'leave' }),
-				() => {
+			await executeHouseholdTransition(() => request('/api/household', { action: 'leave' }), {
+				allowUnsynced: discardUnsynced,
+				beforeClearContext: () => {
+					if (discardUnsynced && departingUser) {
+						kitchenSync?.discardPending?.(departingUser);
+					}
+				},
+				afterMutated: () => {
 					memberToRemove = null;
 				}
-			);
+			});
 			modal = '';
 			notify('You now have your own kitchen.');
 		} catch (e) {
+			if (isUnsyncedChangesError(e)) {
+				pendingUnsyncedExit = { kind: 'leave' };
+				error = '';
+				scheduleAutoSyncIfReady();
+				return;
+			}
 			error = (e as Error).message;
 		} finally {
 			busy = false;
@@ -7362,6 +7572,25 @@
 		{:else if modal === 'auth'}<span class="dialog-spark">✳</span>
 			<h2>{authMode === 'register' ? 'Create an account' : 'Sign in'}</h2>
 			<p class="muted">Sync your pantry, recipes, and household.</p>
+			{#if resetToken}
+				<div class="reset-reopen-banner" role="status">
+					<p>You have an active password reset link in this tab.</p>
+					<div class="reset-reopen-actions">
+						<button
+							type="button"
+							class="secondary"
+							use:focusHandoff={{ target: '#reset-password', fallback: '.dialog-close' }}
+							onclick={() => {
+								modal = 'reset';
+								formSubmitted = false;
+								error = '';
+							}}>Reopen password reset</button
+						><button type="button" class="text-button" onclick={clearPendingResetToken}
+							>Dismiss</button
+						>
+					</div>
+				</div>
+			{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={authenticate}>
 				{#if authMode === 'register'}<FormField
 						id="auth-name"
@@ -7810,6 +8039,7 @@
 					>{#if user && !managedAuth}<button
 							class="text-button danger"
 							onclick={() => {
+								pendingUnsyncedExit = null;
 								modal = 'delete';
 								error = '';
 							}}>Delete account</button
@@ -7817,6 +8047,24 @@
 				</div>
 			</div>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if pendingUnsyncedExit?.kind === 'logout'}
+				<div class="unsynced-exit-confirm" role="alert">
+					<p>
+						You have unsynced kitchen edits on this device. Export a backup first, or discard
+						unsynced edits to sign out now.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button type="button" class="secondary" onclick={exportKitchen}
+							><Download size={16} /> Export backup</button
+						><button
+							type="button"
+							class="primary danger-action"
+							onclick={() => void logout({ discardUnsynced: true })}
+							>Discard changes and sign out</button
+						><button type="button" class="text-button" onclick={cancelUnsyncedExit}>Cancel</button>
+					</div>
+				</div>
+			{/if}
 			<div class="dialog-actions">
 				{#if user && (!managedAuth || providerLogoutUrl)}<button
 						class="text-button"
@@ -7935,12 +8183,43 @@
 				>
 			</form>
 			{#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
+			{#if pendingUnsyncedExit?.kind === 'join'}
+				<div class="unsynced-exit-confirm" role="alert">
+					<p>
+						You have unsynced kitchen edits in your current household. Export a backup first, or
+						discard those unsynced edits to join this household.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button
+							type="button"
+							class="secondary"
+							use:busyAction={householdBusy}
+							onclick={() => {
+								if (!householdBusy) void exportKitchen();
+							}}><Download size={16} /> Export backup</button
+						><button
+							type="button"
+							class="primary danger-action"
+							use:busyAction={householdBusy}
+							onclick={() => void join(false, { discardUnsynced: true })}
+							>Discard changes and join</button
+						><button
+							type="button"
+							class="text-button"
+							use:busyAction={householdBusy}
+							onclick={cancelUnsyncedExit}>Cancel</button
+						>
+					</div>
+				</div>
+			{/if}
 			{#if members.length > 1}
 				<button
 					class="text-button danger full"
 					use:busyAction={householdBusy}
 					onclick={() => {
 						if (householdBusy) return;
+						pendingUnsyncedExit = null;
+						joinDiscardConfirmed = false;
 						modal = 'leave';
 						error = '';
 					}}>Leave this household</button
@@ -7967,12 +8246,36 @@
 				}}><Download size={17} /> Export backup</button
 			>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if pendingUnsyncedExit?.kind === 'join'}
+				<div class="unsynced-exit-confirm" role="alert">
+					<p>
+						You have unsynced kitchen edits in your current household. Export a backup above, or
+						discard those unsynced edits to replace your kitchen.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button
+							type="button"
+							class="primary danger-action"
+							use:busyAction={householdBusy}
+							onclick={() => void join(true, { discardUnsynced: true })}
+							>Discard changes and replace</button
+						><button
+							type="button"
+							class="text-button"
+							use:busyAction={householdBusy}
+							onclick={cancelUnsyncedExit}>Cancel</button
+						>
+					</div>
+				</div>
+			{/if}
 			<div class="dialog-actions">
 				<button
 					class="secondary"
 					use:busyAction={householdBusy}
 					onclick={() => {
 						if (householdBusy) return;
+						pendingUnsyncedExit = null;
+						joinDiscardConfirmed = false;
 						error = '';
 						modal = 'household';
 					}}>Cancel</button
@@ -8019,12 +8322,42 @@
 				</p>
 			{/if}
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if pendingUnsyncedExit?.kind === 'leave'}
+				<div class="unsynced-exit-confirm" role="alert">
+					<p>
+						You have unsynced kitchen edits in this household. Export a backup first, or discard
+						those unsynced edits to leave now.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button
+							type="button"
+							class="secondary"
+							use:busyAction={busy || householdBusy}
+							onclick={() => {
+								if (!busy && !householdBusy) void exportKitchen();
+							}}><Download size={16} /> Export backup</button
+						><button
+							type="button"
+							class="primary danger-action"
+							use:busyAction={busy || householdBusy}
+							onclick={() => void leaveHousehold({ discardUnsynced: true })}
+							>Discard changes and leave</button
+						><button
+							type="button"
+							class="text-button"
+							use:busyAction={busy || householdBusy}
+							onclick={cancelUnsyncedExit}>Cancel</button
+						>
+					</div>
+				</div>
+			{/if}
 			<div class="dialog-actions">
 				<button
 					class="secondary"
 					use:busyAction={busy || householdBusy}
 					onclick={() => {
 						if (busy || householdBusy) return;
+						pendingUnsyncedExit = null;
 						error = '';
 						modal = 'household';
 					}}>Stay in household</button
@@ -8117,19 +8450,17 @@
 								: 'Send reset link'}<ArrowRight size={17} /></button
 					>
 				</form>
-				{#if modal === 'recover'}
-					<button
-						type="button"
-						class="text-button full"
-						use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
-						onclick={() => {
-							modal = 'auth';
-							authMode = 'login';
-							formSubmitted = false;
-							error = '';
-						}}>Back to sign in</button
-					>
-				{/if}
+				<button
+					type="button"
+					class="text-button full"
+					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+					onclick={() => {
+						modal = 'auth';
+						authMode = 'login';
+						formSubmitted = false;
+						error = '';
+					}}>Back to sign in</button
+				>
 			{:else}
 				<p class="muted">
 					Email delivery is not configured on this server, so reset links cannot be sent by email.
@@ -8149,20 +8480,31 @@
 							maxlength="254"
 							autocomplete="email"
 							bind:value={email}
+							oninput={() => {
+								if (cliRecoverCopied) cliRecoverCopied = false;
+							}}
 							{...field}
 						/>
 					{/snippet}
 				</FormField>
 				<div class="cli-recovery-box">
-					<p class="field-help">
+					<p class="field-help" id="cli-recover-command-help">
 						A server operator can reset a local account password and revoke active sessions from the
 						host or container terminal:
 					</p>
 					<div class="invite-code">
-						<code
-							>npm run auth:reset-password -- --email {cliRecoverCommandEmail} --password-stdin</code
+						<code>{cliRecoverCommand}</code><button
+							type="button"
+							class="icon-button"
+							aria-label={cliRecoverCopied ? 'Reset command copied' : 'Copy reset command'}
+							aria-describedby="cli-recover-command-help"
+							onclick={copyCliRecoverCommand}
+							>{#if cliRecoverCopied}<Check size={17} />{:else}<Copy size={17} />{/if}</button
 						>
 					</div>
+					{#if cliRecoverCopied}
+						<p class="field-help" role="status">Reset command copied to clipboard.</p>
+					{/if}
 					<p class="field-help">
 						Pipe a replacement password via standard input (10–128 characters) to keep it out of
 						shell history and scrollback, or ask the server operator to configure email delivery.
