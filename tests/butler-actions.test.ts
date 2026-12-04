@@ -703,6 +703,72 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.doesNotMatch(deletePreview, /Kitchen update/);
 });
 
+test('recipe.duplicate and recipe.share build non-destructive action cards and previews without mutating kitchen state', () => {
+	const kitchen = createInitialState();
+	const snapshot = structuredClone(kitchen);
+	const first = kitchen.recipes[0];
+	const second = kitchen.recipes[1];
+
+	const actions = buildButlerActions(
+		[
+			{ type: 'recipe.duplicate', id: first.id, servings: 6 },
+			{ type: 'recipe.share', id: second.id, servings: 4 }
+		],
+		kitchen
+	);
+	assert.deepEqual(kitchen, snapshot);
+	assert.equal(actions.length, 2);
+
+	assert.equal(actions[0].label, 'Duplicate recipe');
+	assert.equal(actions[0].title, first.title);
+	assert.equal(actions[0].summary, 'Open a copy in the editor · 6 servings');
+	assert.equal(actions[0].destructive, false);
+
+	assert.equal(actions[1].label, 'Share recipe');
+	assert.equal(actions[1].title, second.title);
+	assert.equal(actions[1].summary, 'Plain-text recipe · 4 servings');
+	assert.equal(actions[1].destructive, false);
+
+	const duplicatePreview = previewButlerCommand(
+		actions[0].commands[0],
+		kitchen,
+		actions[0].commands
+	);
+	assert.match(duplicatePreview, /Action: Open a copy in the recipe editor/);
+	assert.match(duplicatePreview, /Servings: 6/);
+	assert.doesNotMatch(duplicatePreview, /Kitchen update/);
+
+	const bulkKitchen = structuredClone(kitchen);
+	bulkKitchen.recipes[0].servings = 1;
+	bulkKitchen.recipes[0].ingredients = [{ name: 'Water', quantity: 600_000, unit: 'g' }];
+	const overflowDuplicatePreview = previewButlerCommand(
+		{ type: 'recipe.duplicate', id: bulkKitchen.recipes[0].id, servings: 2 },
+		bulkKitchen
+	);
+	assert.match(
+		overflowDuplicatePreview,
+		/Note: Scaling "Water" to 2 servings produces 1,200,000 g/
+	);
+
+	const shareDefaultPreview = previewButlerCommand(
+		{ type: 'recipe.share', id: second.id },
+		kitchen
+	);
+	assert.match(shareDefaultPreview, /Action: Share plain-text recipe/);
+	assert.match(shareDefaultPreview, new RegExp(`Servings: ${second.servings}`));
+	assert.doesNotMatch(shareDefaultPreview, /Kitchen update/);
+
+	// Non-mutating duplicate/share effects do not get absorbed into shopping.generate plan mutations
+	const withShoppingRefresh = buildButlerActions(
+		[
+			{ type: 'shopping.generate', weekStart: '2026-10-19' },
+			{ type: 'recipe.share', id: first.id }
+		],
+		kitchen
+	);
+	assert.equal(withShoppingRefresh.length, 2);
+});
+
 test('shopping.generate cards and previews summarize multi-day ranges, single-day spans, legacy weeks, and default refreshes', () => {
 	const kitchen = createInitialState();
 

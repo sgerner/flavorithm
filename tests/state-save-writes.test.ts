@@ -573,3 +573,61 @@ test('If-None-Match: * initializes missing household_state at version 1 while pr
 		{ status: 401 }
 	);
 });
+
+test('PUT /api/state persists restock baselines, shopping categories, and scoped floors deterministically and skips identical ETag rewrites', async () => {
+	const { user } = await backend.registerUser(
+		'Restock ETag Tester',
+		`restock-etag-${Date.now()}@example.test`,
+		'correct-horse-battery-staple'
+	);
+	const initialEtag = backend.getStateEtag(user);
+	const payload: AppState = {
+		...data.createNewUserState(),
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			}
+		],
+		shopping: [
+			{
+				id: 's-chickpeas',
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can (15 oz)',
+				checked: false,
+				category: 'Canned goods'
+			},
+			{
+				id: 's-week-broth',
+				name: 'broth',
+				quantity: 500,
+				unit: 'ml',
+				checked: false,
+				category: 'Canned goods',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 500,
+				restockUnit: 'ml'
+			}
+		]
+	};
+
+	const firstRes = await putStateDirect(user, payload, { ifMatch: initialEtag });
+	assert.equal(firstRes.status, 200);
+	const savedEtag = firstRes.headers.get('etag')!;
+	const vAfterFirst = getVersionRows(user).household?.version;
+
+	// Re-sending the exact state skips household_state write and keeps identical ETag & version
+	const secondRes = await putStateDirect(user, structuredClone(payload), { ifMatch: savedEtag });
+	assert.equal(secondRes.status, 200);
+	assert.equal(secondRes.headers.get('etag'), savedEtag);
+	assert.equal(getVersionRows(user).household?.version, vAfterFirst);
+
+	const loaded = backend.getState(user)!;
+	assert.deepEqual(loaded.pantry, payload.pantry);
+	assert.deepEqual(loaded.shopping, payload.shopping);
+});
