@@ -1210,20 +1210,6 @@ type RateBucket = { count: number; resetAt: number };
 const rateBuckets = new Map<string, RateBucket>();
 let lastRateLimitCleanupAt: number | null = null;
 
-function setBoundedRateBucket(key: string, bucket: RateBucket, exists: boolean): void {
-	if (exists) {
-		rateBuckets.delete(key);
-		rateBuckets.set(key, bucket);
-		return;
-	}
-	while (rateBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
-		const oldest = rateBuckets.keys().next().value;
-		if (oldest === undefined) break;
-		rateBuckets.delete(oldest);
-	}
-	rateBuckets.set(key, bucket);
-}
-
 export function consumeRateLimit(key: string, limit: number, windowMs: number): void {
 	const now = Date.now();
 	if (lastRateLimitCleanupAt !== null && now < lastRateLimitCleanupAt) {
@@ -1241,11 +1227,21 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 	}
 	const current = rateBuckets.get(key);
 	if (!current || current.resetAt <= now) {
-		setBoundedRateBucket(key, { count: 1, resetAt: now + windowMs }, current !== undefined);
+		if (!current && rateBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+			const retryAfter = Math.max(
+				1,
+				Math.ceil((RATE_LIMIT_CLEANUP_INTERVAL_MS - (now - (lastRateLimitCleanupAt ?? now))) / 1000)
+			);
+			throw new ApiError(
+				429,
+				`Too many attempts. Try again in ${formatRetryWait(retryAfter)}.`,
+				retryAfter
+			);
+		}
+		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
 		return;
 	}
 	if (current.count >= limit) {
-		setBoundedRateBucket(key, current, true);
 		const retryAfter = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
 		const wait = formatRetryWait(retryAfter);
 		const message = key.startsWith('ai-user:')
@@ -1254,7 +1250,6 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 		throw new ApiError(429, message, retryAfter);
 	}
 	current.count += 1;
-	setBoundedRateBucket(key, current, true);
 }
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
