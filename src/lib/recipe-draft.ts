@@ -1,3 +1,4 @@
+import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import { COVER_PATH } from '#lib/cover-upload.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
@@ -8,6 +9,11 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+
+export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');
+export const DRAFT_ADD_STEP_LABEL = prefixSafeLabel('Add', 'step');
+export const DRAFT_ADD_INGREDIENT_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_INGREDIENT_LABEL, 'row');
+export const DRAFT_ADD_STEP_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_STEP_LABEL, 'row');
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
@@ -242,6 +248,17 @@ export function isDraftNutritionStale(
 	if (hasNutritionChanged(draft.nutrition, baseline.nutrition)) return false;
 	if (hasIngredientsOrServingsChanged(draft, baseline)) return true;
 	return Boolean(draft.nutritionStale);
+}
+
+export function shouldOpenDraftNutrition(
+	draft:
+		| (Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'> & { nutritionStale?: boolean })
+		| null
+		| undefined,
+	baseline?: RecipeDraftBaseline | null
+): boolean {
+	if (!draft) return false;
+	return !isValidNutrition(draft.nutrition) || isDraftNutritionStale(draft, baseline);
 }
 
 export type DraftValidationResult =
