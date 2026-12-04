@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { setTimeout as pause } from 'node:timers/promises';
+import { waitForExternalServer, withSmokeServer } from './smoke-server.mjs';
 
 // A disposable built-server test. This is a fixture secret, never a deployment credential.
 const externalUrl = process.env.FLAVORITHM_SMOKE_URL?.trim();
@@ -10,34 +9,7 @@ const secret =
 const origin = process.env.ORIGIN
 	? new URL(process.env.ORIGIN).origin
 	: 'https://kitchen.example.test';
-const address = externalUrl ? new URL(externalUrl).origin : 'http://127.0.0.1:5188';
-const server = externalUrl
-	? null
-	: spawn(process.execPath, ['server.mjs'], {
-			env: {
-				...process.env,
-				HOST: '127.0.0.1',
-				PORT: '5188',
-				ORIGIN: origin,
-				FLAVORITHM_DB_PATH: ':memory:',
-				FLAVORITHM_AUTH_MODE: 'proxy',
-				FLAVORITHM_PROXY_SHARED_SECRET: secret,
-				FLAVORITHM_PROXY_SECRET_HEADER: 'x-flavorithm-proxy-secret',
-				FLAVORITHM_PROXY_SUBJECT_HEADER: 'x-authentik-uid',
-				FLAVORITHM_PROXY_EMAIL_HEADER: 'x-authentik-email',
-				FLAVORITHM_PROXY_NAME_HEADER: 'x-authentik-name',
-				FLAVORITHM_PROXY_ISSUER: 'smoke:authentik',
-				FLAVORITHM_PROXY_LOGOUT_URL: '',
-				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: ''
-			},
-			stdio: ['ignore', 'pipe', 'pipe']
-		});
-let output = '';
-if (server) {
-	server.stdout.on('data', (chunk) => (output += chunk));
-	server.stderr.on('data', (chunk) => (output += chunk));
-}
+
 /**
  * @param {string} subject
  * @param {string} [email]
@@ -49,42 +21,35 @@ const identity = (subject, email = `${subject}@example.test`) => ({
 	'x-authentik-email': email,
 	'x-authentik-name': 'SSO Test User'
 });
-/**
- * @param {string} path
- * @param {Record<string, string | null | undefined>} [headers]
- * @param {unknown} [body]
- * @param {string} [method]
- */
-async function request(path, headers = {}, body = undefined, method = body ? 'POST' : 'GET') {
-	/** @type {Record<string, string>} */
-	const extraHeaders = {};
-	for (const [key, value] of Object.entries(headers)) {
-		if (typeof value === 'string') extraHeaders[key] = value;
-	}
-	return fetch(address + path, {
-		method,
-		redirect: 'manual',
-		headers: {
-			Origin: origin,
-			...(body ? { 'Content-Type': 'application/json' } : {}),
-			...extraHeaders
-		},
-		body: body ? JSON.stringify(body) : undefined
-	});
-}
 
-try {
-	for (let attempt = 0; attempt < 150; attempt++) {
-		if (server && server.exitCode !== null)
-			throw new Error(`SSO server stopped: ${output.replaceAll(secret, '[redacted]')}`);
-		try {
-			await request('/api/auth');
-			break;
-		} catch {
-			if (attempt === 149) throw new Error('SSO smoke server did not start');
-			await pause(100);
+/**
+ * @param {string} address
+ */
+async function runSsoSmokeSuite(address) {
+	/**
+	 * @param {string} path
+	 * @param {Record<string, string | null | undefined>} [headers]
+	 * @param {unknown} [body]
+	 * @param {string} [method]
+	 */
+	async function request(path, headers = {}, body = undefined, method = body ? 'POST' : 'GET') {
+		/** @type {Record<string, string>} */
+		const extraHeaders = {};
+		for (const [key, value] of Object.entries(headers)) {
+			if (typeof value === 'string') extraHeaders[key] = value;
 		}
+		return fetch(address + path, {
+			method,
+			redirect: 'manual',
+			headers: {
+				Origin: origin,
+				...(body ? { 'Content-Type': 'application/json' } : {}),
+				...extraHeaders
+			},
+			body: body ? JSON.stringify(body) : undefined
+		});
 	}
+
 	assert.equal((await request('/api/state')).status, 401);
 	assert.equal((await (await request('/api/auth')).json()).user, null);
 	assert.equal((await request('/')).status, 403);
@@ -161,9 +126,33 @@ try {
 	console.log(
 		'SSO smoke passed: automatic provisioning, trusted proxy boundary, cookie bypass rejection, account isolation, local-auth blocking, and seeded state.'
 	);
-} finally {
-	if (server && server.exitCode === null && server.signalCode === null) {
-		server.kill('SIGTERM');
-		await new Promise((resolve) => server.once('exit', resolve));
-	}
+}
+
+if (externalUrl) {
+	const address = new URL(externalUrl).origin;
+	await waitForExternalServer(address, { path: '/api/auth', headers: { Origin: origin } });
+	await runSsoSmokeSuite(address);
+} else {
+	await withSmokeServer(
+		{
+			origin,
+			redact: [secret],
+			env: {
+				FLAVORITHM_DB_PATH: ':memory:',
+				FLAVORITHM_AUTH_MODE: 'proxy',
+				FLAVORITHM_PROXY_SHARED_SECRET: secret,
+				FLAVORITHM_PROXY_SECRET_HEADER: 'x-flavorithm-proxy-secret',
+				FLAVORITHM_PROXY_SUBJECT_HEADER: 'x-authentik-uid',
+				FLAVORITHM_PROXY_EMAIL_HEADER: 'x-authentik-email',
+				FLAVORITHM_PROXY_NAME_HEADER: 'x-authentik-name',
+				FLAVORITHM_PROXY_ISSUER: 'smoke:authentik',
+				FLAVORITHM_PROXY_LOGOUT_URL: '',
+				RESEND_API_KEY: '',
+				BRAVE_SEARCH_API_KEY: ''
+			}
+		},
+		async ({ baseUrl }) => {
+			await runSsoSmokeSuite(baseUrl);
+		}
+	);
 }
