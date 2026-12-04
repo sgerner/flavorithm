@@ -13,7 +13,7 @@
 Run checks in this order so build artifacts exist and stay current before smoke tests execute:
 
 1. `npm run format:check` — check Prettier formatting without changing files.
-2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` (including `scripts/project-svelte-for-codeql.mjs`) under Node 24 types, syntax-check `deploy/skynet/*.sh` with `sh -n`, and validate `.github/dependabot.yml` and `.github/workflows/*.yml` YAML schemas offline.
+2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` (including `scripts/project-svelte-for-codeql.mjs`) under Node 24 types, syntax-check `deploy/skynet/*.sh` with `sh -n`, and validate `.github/dependabot.yml` and `.github/workflows/*.yml` YAML and CI/Dependabot policies offline.
 3. `npm test` — run unit and integration tests recursively across `tests/**/*.test.ts` with a default 30-second timeout (`--test-timeout=30000`); pass `npm test -- tests/<file>.test.ts` or `npm test -- --test-name-pattern="<pattern>"` for fast targeted local checks.
 4. `node scripts/project-svelte-for-codeql.mjs` — project every `src/**/*.svelte` component into disposable unminified TypeScript modules under `codeql-svelte/src/` (ignored by Git, Prettier, and Docker) just as the Security workflow does before initializing CodeQL.
 5. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`); fails on application Svelte warnings.

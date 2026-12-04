@@ -1,8 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseDocument } from 'yaml';
-import { z } from 'zod';
+import { isScalar, parseDocument } from 'yaml';
 
 const DEFAULT_ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
 
@@ -17,902 +16,509 @@ const DEFAULT_ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
  * @property {string[]} workflowFiles
  */
 
-const identifierPattern = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-const envVarNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const githubExpressionPattern = /^\$\{\{[\s\S]+\}\}$/;
-const cronFieldTokenPattern = /^[0-9*,/-]+$/;
+/** @type {ReadonlyArray<{ name: string; min: number; max: number }>} */
+const CRON_FIELDS = [
+	{ name: 'minute', min: 0, max: 59 },
+	{ name: 'hour', min: 0, max: 23 },
+	{ name: 'day-of-month', min: 1, max: 31 },
+	{ name: 'month', min: 1, max: 12 },
+	{ name: 'day-of-week', min: 0, max: 6 }
+];
 
-const jobIdSchema = z.string().regex(identifierPattern, 'Expected valid GitHub Actions identifier');
-const stepIdSchema = z.string().regex(identifierPattern, 'Expected valid GitHub Actions step id');
-const envKeySchema = z
-	.string()
-	.regex(envVarNamePattern, 'Expected valid environment variable name');
-
-const scalarValueSchema = z.union([z.string(), z.number(), z.boolean()]);
-const nonEmptyStringSchema = z.string().trim().min(1);
-const nonEmptyStringListSchema = z.array(nonEmptyStringSchema).min(1);
-const expressionStringSchema = z
-	.string()
-	.trim()
-	.regex(githubExpressionPattern, 'Expected GitHub Actions ${{ ... }} expression');
-const booleanOrExpressionSchema = z.union([z.boolean(), expressionStringSchema]);
-const positiveNumberOrExpressionSchema = z.union([z.number().positive(), expressionStringSchema]);
-
-/**
- * @param {string} value
- * @returns {boolean}
- */
-function isValidPosixCron(value) {
-	const fields = value.trim().split(/\s+/);
-	if (fields.length !== 5) return false;
-	return fields.every((field) => field.length > 0 && cronFieldTokenPattern.test(field));
-}
-
-const cronExpressionSchema = z
-	.string()
-	.trim()
-	.min(1)
-	.refine(isValidPosixCron, 'Expected 5-field POSIX cron expression');
-
-const dependabotEcosystemSchema = z.enum([
-	'bazel',
-	'bun',
-	'bundler',
-	'cargo',
-	'composer',
-	'conda',
-	'devcontainers',
-	'docker',
-	'docker-compose',
-	'dotnet-sdk',
-	'elm',
-	'github-actions',
-	'gitsubmodule',
-	'gomod',
-	'gradle',
-	'helm',
-	'hex',
-	'julia',
-	'maven',
-	'mix',
-	'npm',
-	'nuget',
-	'pip',
-	'pub',
-	'rust-toolchain',
-	'swift',
-	'terraform',
-	'uv',
-	'vcpkg'
+const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DEPENDABOT_INTERVALS = new Set([
+	'daily',
+	'weekly',
+	'monthly',
+	'quarterly',
+	'semiannually',
+	'yearly',
+	'cron'
 ]);
 
-const dependabotScheduleSchema = z
-	.strictObject({
-		interval: z.enum(['daily', 'weekly', 'monthly', 'quarterly', 'semiannually', 'yearly', 'cron']),
-		day: z
-			.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'])
-			.optional(),
-		time: z
-			.string()
-			.regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Expected HH:MM 24-hour time')
-			.optional(),
-		timezone: nonEmptyStringSchema.optional(),
-		cronjob: cronExpressionSchema.optional()
-	})
-	.superRefine((schedule, ctx) => {
-		if (schedule.interval === 'cron' && !schedule.cronjob) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['cronjob'],
-				message: "schedule.cronjob is required when schedule.interval is 'cron'."
-			});
-		}
-		if (schedule.interval !== 'cron' && schedule.cronjob !== undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['cronjob'],
-				message: "schedule.cronjob is only valid when schedule.interval is 'cron'."
-			});
-		}
-	});
+/** @type {ReadonlyArray<readonly [string, string]>} */
+const REQUIRED_DEPENDABOT_TARGETS = [
+	['npm', '/'],
+	['github-actions', '/'],
+	['docker', '/'],
+	['docker', '/deploy/skynet'],
+	['docker-compose', '/deploy/skynet']
+];
 
-const dependabotGroupSchema = z
-	.strictObject({
-		'applies-to': z.enum(['version-updates', 'security-updates']).optional(),
-		'dependency-type': z.enum(['production', 'development']).optional(),
-		patterns: nonEmptyStringListSchema.optional(),
-		'exclude-patterns': nonEmptyStringListSchema.optional(),
-		'update-types': z
-			.array(z.enum(['major', 'minor', 'patch']))
-			.min(1)
-			.optional()
-	})
-	.superRefine((group, ctx) => {
-		if (
-			group.patterns === undefined &&
-			group['dependency-type'] === undefined &&
-			group['update-types'] === undefined
-		) {
-			ctx.addIssue({
-				code: 'custom',
-				message:
-					"Dependabot group must define at least one of 'patterns', 'dependency-type', or 'update-types'."
-			});
-		}
-	});
-
-const dependabotAllowItemSchema = z.strictObject({
-	'dependency-name': nonEmptyStringSchema.optional(),
-	'dependency-type': z.enum(['direct', 'indirect', 'all', 'production', 'development']).optional()
-});
-
-const dependabotIgnoreItemSchema = z.strictObject({
-	'dependency-name': nonEmptyStringSchema,
-	versions: nonEmptyStringListSchema.optional(),
-	'update-types': z
-		.array(
-			z.enum([
-				'version-update:semver-major',
-				'version-update:semver-minor',
-				'version-update:semver-patch'
-			])
-		)
-		.min(1)
-		.optional()
-});
-
-const dependabotCommitMessageSchema = z.strictObject({
-	prefix: z.string().trim().min(1).max(50).optional(),
-	'prefix-development': z.string().trim().min(1).max(50).optional(),
-	include: z.literal('scope').optional()
-});
-
-const dependabotCooldownSchema = z.strictObject({
-	'default-days': z.number().int().min(1).max(90).optional(),
-	'semver-major-days': z.number().int().min(1).max(90).optional(),
-	'semver-minor-days': z.number().int().min(1).max(90).optional(),
-	'semver-patch-days': z.number().int().min(1).max(90).optional(),
-	include: nonEmptyStringListSchema.optional(),
-	exclude: nonEmptyStringListSchema.optional()
-});
-
-const dependabotDirectorySchema = z
-	.string()
-	.trim()
-	.min(1)
-	.startsWith('/', "Dependabot directory path must start with '/'");
-
-const dependabotUpdateSchema = z
-	.strictObject({
-		'package-ecosystem': dependabotEcosystemSchema,
-		directory: dependabotDirectorySchema.optional(),
-		directories: z.array(dependabotDirectorySchema).min(1).optional(),
-		schedule: dependabotScheduleSchema,
-		'open-pull-requests-limit': z.number().int().min(0).max(100).optional(),
-		groups: z.record(nonEmptyStringSchema, dependabotGroupSchema).optional(),
-		allow: z.array(dependabotAllowItemSchema).min(1).optional(),
-		ignore: z.array(dependabotIgnoreItemSchema).min(1).optional(),
-		labels: nonEmptyStringListSchema.optional(),
-		assignees: nonEmptyStringListSchema.optional(),
-		reviewers: nonEmptyStringListSchema.optional(),
-		milestone: z.number().int().positive().optional(),
-		'pull-request-branch-name': z
-			.strictObject({
-				separator: z.enum(['-', '_', '/'])
-			})
-			.optional(),
-		'rebase-strategy': z.enum(['auto', 'disabled']).optional(),
-		'target-branch': nonEmptyStringSchema.optional(),
-		vendor: z.boolean().optional(),
-		'versioning-strategy': z
-			.enum(['auto', 'increase', 'increase-if-necessary', 'lockfile-only', 'widen'])
-			.optional(),
-		'commit-message': dependabotCommitMessageSchema.optional(),
-		'insecure-external-code-execution': z.enum(['allow', 'deny']).optional(),
-		registries: z.union([z.literal('*'), nonEmptyStringListSchema]).optional(),
-		cooldown: dependabotCooldownSchema.optional()
-	})
-	.superRefine((entry, ctx) => {
-		const hasDirectory = entry.directory !== undefined;
-		const hasDirectories = entry.directories !== undefined;
-		if (hasDirectory === hasDirectories) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['directory'],
-				message: "Dependabot update entry must specify exactly one of 'directory' or 'directories'."
-			});
-		}
-	});
+const DIGITS_PATTERN = /^\d+$/;
+const PINNED_ACTION_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@([0-9a-f]{40})$/;
+const ACTION_VERSION_COMMENT_PATTERN = /^\s*v\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?\s*$/;
 
 /**
- * @param {readonly ('major' | 'minor' | 'patch')[] | undefined} updateTypes
- * @returns {boolean}
+ * @param {unknown} condition
+ * @param {string} message
+ * @returns {asserts condition}
  */
-function isMinorAndPatchOnly(updateTypes) {
-	if (!updateTypes) return false;
-	if (new Set(updateTypes).size !== updateTypes.length) return false;
-	return (
-		updateTypes.includes('minor') && updateTypes.includes('patch') && !updateTypes.includes('major')
+function check(condition, message) {
+	if (!condition) throw new Error(message);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isPlainObject(value) {
+	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function isNonEmptyString(value) {
+	return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string[]}
+ */
+function isNonEmptyStringArray(value) {
+	return Array.isArray(value) && value.length > 0 && value.every(isNonEmptyString);
+}
+
+/**
+ * @param {string} raw
+ * @returns {number | null}
+ */
+function parseCronInt(raw) {
+	if (!DIGITS_PATTERN.test(raw)) return null;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+/**
+ * @param {string} token
+ * @param {{ name: string; min: number; max: number }} spec
+ * @param {string} label
+ * @returns {Set<number>}
+ */
+function parseCronField(token, spec, label) {
+	const segments = token.split(',');
+	check(
+		segments.every((s) => s.length > 0),
+		`${label}: invalid ${spec.name} cron field '${token}' (empty list item).`
 	);
-}
 
-/**
- * @param {string} glob
- * @returns {RegExp}
- */
-function dependabotGlobToRegExp(glob) {
-	const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
-	return new RegExp(`^${escaped}$`);
-}
+	/** @type {Set<number>} */
+	const values = new Set();
+	for (const segment of segments) {
+		const slashParts = segment.split('/');
+		check(slashParts.length <= 2, `${label}: malformed ${spec.name} cron step '${segment}'.`);
+		const [base = '', stepRaw] = slashParts;
 
-/**
- * @param {readonly string[] | undefined} patterns
- * @returns {boolean}
- */
-function canMatchPrettierPackages(patterns) {
-	if (!patterns) return true;
-	return patterns.some((pattern) => {
-		const matcher = dependabotGlobToRegExp(pattern);
-		return matcher.test('prettier') || matcher.test('prettier-plugin-svelte');
-	});
-}
-
-const dependabotConfigSchema = z
-	.strictObject({
-		version: z.literal(2),
-		'enable-beta-ecosystems': z.boolean().optional(),
-		registries: z
-			.record(nonEmptyStringSchema, z.record(nonEmptyStringSchema, z.unknown()))
-			.optional(),
-		updates: z.array(dependabotUpdateSchema).min(1)
-	})
-	.superRefine((config, ctx) => {
-		const npmIndices = config.updates
-			.map((entry, index) => (entry['package-ecosystem'] === 'npm' ? index : -1))
-			.filter((index) => index !== -1);
-
-		if (npmIndices.length === 0) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['updates'],
-				message: "Dependabot configuration must include an 'npm' package-ecosystem entry."
-			});
-			return;
+		let rangeStart = spec.min;
+		let rangeEnd = spec.max;
+		if (base !== '*') {
+			if (base.includes('-')) {
+				const dashParts = base.split('-');
+				check(dashParts.length === 2, `${label}: malformed ${spec.name} cron range '${base}'.`);
+				const start = parseCronInt(dashParts[0] ?? '');
+				const end = parseCronInt(dashParts[1] ?? '');
+				const inBounds =
+					start !== null &&
+					end !== null &&
+					start >= spec.min &&
+					start <= spec.max &&
+					end >= spec.min &&
+					end <= spec.max &&
+					start <= end;
+				check(
+					inBounds,
+					`${label}: ${spec.name} range '${base}' must stay within ${spec.min}-${spec.max} with start <= end.`
+				);
+				rangeStart = start;
+				rangeEnd = end;
+			} else {
+				const single = parseCronInt(base);
+				check(
+					single !== null && single >= spec.min && single <= spec.max,
+					`${label}: ${spec.name} value '${base}' must be within ${spec.min}-${spec.max}.`
+				);
+				rangeStart = single;
+				rangeEnd = stepRaw !== undefined ? spec.max : single;
+			}
 		}
 
-		for (const index of npmIndices) {
-			const entry = config.updates[index];
-			if (!entry) continue;
-			const groups = entry.groups;
-			const formatters = groups?.formatters;
-			if (!formatters) {
-				ctx.addIssue({
-					code: 'custom',
-					path: ['updates', index, 'groups', 'formatters'],
-					message: "npm Dependabot groups must define a 'formatters' group for prettier* updates."
-				});
-			} else {
-				if (!formatters.patterns?.includes('prettier*')) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'formatters', 'patterns'],
-						message: "npm 'formatters' group must include 'prettier*' in patterns."
-					});
-				}
-				if (
-					formatters['exclude-patterns']?.some(
-						(pattern) => pattern === '*' || pattern.startsWith('prettier')
-					)
-				) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'formatters', 'exclude-patterns'],
-						message: "npm 'formatters' group must not exclude 'prettier*'."
-					});
-				}
-				if (!isMinorAndPatchOnly(formatters['update-types'])) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'formatters', 'update-types'],
-						message: "npm 'formatters' group must restrict update-types to [minor, patch]."
-					});
-				}
-			}
-
-			const compatibleUpdates = groups?.['compatible-updates'];
-			if (!compatibleUpdates) {
-				ctx.addIssue({
-					code: 'custom',
-					path: ['updates', index, 'groups', 'compatible-updates'],
-					message: "npm Dependabot groups must define a 'compatible-updates' group."
-				});
-			} else {
-				if (!compatibleUpdates.patterns?.includes('*')) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'compatible-updates', 'patterns'],
-						message: "npm 'compatible-updates' group must include '*' in patterns."
-					});
-				}
-				if (!compatibleUpdates['exclude-patterns']?.includes('prettier*')) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'compatible-updates', 'exclude-patterns'],
-						message: "npm 'compatible-updates' group must include 'prettier*' in exclude-patterns."
-					});
-				}
-				if (!isMinorAndPatchOnly(compatibleUpdates['update-types'])) {
-					ctx.addIssue({
-						code: 'custom',
-						path: ['updates', index, 'groups', 'compatible-updates', 'update-types'],
-						message: "npm 'compatible-updates' group must restrict update-types to [minor, patch]."
-					});
-				}
-			}
-
-			if (groups) {
-				for (const [groupName, group] of Object.entries(groups)) {
-					if (groupName === 'formatters' || groupName === 'compatible-updates') continue;
-					if (
-						canMatchPrettierPackages(group.patterns) &&
-						!group['exclude-patterns']?.includes('prettier*')
-					) {
-						ctx.addIssue({
-							code: 'custom',
-							path: ['updates', index, 'groups', groupName, 'exclude-patterns'],
-							message: `npm group '${groupName}' matches prettier packages and must include 'prettier*' in exclude-patterns.`
-						});
-					}
-				}
-			}
+		let step = 1;
+		if (stepRaw !== undefined) {
+			const parsedStep = parseCronInt(stepRaw);
+			const maxStep = rangeEnd - rangeStart;
+			check(
+				parsedStep !== null && parsedStep >= 1 && parsedStep <= maxStep,
+				`${label}: invalid ${spec.name} cron step '${segment}' (expected 1-${Math.max(maxStep, 1)}).`
+			);
+			step = parsedStep;
 		}
-	});
 
-const permissionLevelSchema = z.enum(['read', 'write', 'none']);
-
-const workflowPermissionsSchema = z.union([
-	z.enum(['read-all', 'write-all']),
-	z.strictObject({
-		actions: permissionLevelSchema.optional(),
-		'artifact-metadata': permissionLevelSchema.optional(),
-		attestations: permissionLevelSchema.optional(),
-		checks: permissionLevelSchema.optional(),
-		contents: permissionLevelSchema.optional(),
-		deployments: permissionLevelSchema.optional(),
-		discussions: permissionLevelSchema.optional(),
-		'id-token': permissionLevelSchema.optional(),
-		issues: permissionLevelSchema.optional(),
-		models: permissionLevelSchema.optional(),
-		packages: permissionLevelSchema.optional(),
-		pages: permissionLevelSchema.optional(),
-		'pull-requests': permissionLevelSchema.optional(),
-		'repository-projects': permissionLevelSchema.optional(),
-		'security-events': permissionLevelSchema.optional(),
-		statuses: permissionLevelSchema.optional()
-	})
-]);
-
-const workflowEnvSchema = z.record(envKeySchema, scalarValueSchema);
-
-const workflowDefaultsSchema = z.strictObject({
-	run: z
-		.strictObject({
-			shell: nonEmptyStringSchema.optional(),
-			'working-directory': nonEmptyStringSchema.optional()
-		})
-		.refine(
-			(runDefaults) =>
-				runDefaults.shell !== undefined || runDefaults['working-directory'] !== undefined,
-			"defaults.run must specify 'shell' or 'working-directory'."
-		)
-});
-
-const workflowConcurrencySchema = z.union([
-	nonEmptyStringSchema,
-	z.strictObject({
-		group: nonEmptyStringSchema,
-		'cancel-in-progress': booleanOrExpressionSchema.optional()
-	})
-]);
+		for (let value = rangeStart; value <= rangeEnd; value += step) {
+			values.add(value);
+		}
+	}
+	return values;
+}
 
 /**
- * @param {{
- *   branches?: string[];
- *   'branches-ignore'?: string[];
- *   tags?: string[];
- *   'tags-ignore'?: string[];
- *   paths?: string[];
- *   'paths-ignore'?: string[];
- * }} filter
- * @param {z.RefinementCtx} ctx
+ * Validate a 5-field POSIX cron expression with field-specific ranges, step bounds,
+ * and reachable calendar day/month combinations.
+ *
+ * @param {string} expression
+ * @param {string} [label]
  * @returns {void}
  */
-function checkBranchTagPathFilterExclusivity(filter, ctx) {
-	if (filter.branches !== undefined && filter['branches-ignore'] !== undefined) {
-		ctx.addIssue({
-			code: 'custom',
-			path: ['branches-ignore'],
-			message: "Trigger cannot specify both 'branches' and 'branches-ignore'."
-		});
-	}
-	if (filter.tags !== undefined && filter['tags-ignore'] !== undefined) {
-		ctx.addIssue({
-			code: 'custom',
-			path: ['tags-ignore'],
-			message: "Trigger cannot specify both 'tags' and 'tags-ignore'."
-		});
-	}
-	if (filter.paths !== undefined && filter['paths-ignore'] !== undefined) {
-		ctx.addIssue({
-			code: 'custom',
-			path: ['paths-ignore'],
-			message: "Trigger cannot specify both 'paths' and 'paths-ignore'."
-		});
-	}
-}
-
-const pushTriggerSchema = z
-	.strictObject({
-		branches: nonEmptyStringListSchema.optional(),
-		'branches-ignore': nonEmptyStringListSchema.optional(),
-		tags: nonEmptyStringListSchema.optional(),
-		'tags-ignore': nonEmptyStringListSchema.optional(),
-		paths: nonEmptyStringListSchema.optional(),
-		'paths-ignore': nonEmptyStringListSchema.optional()
-	})
-	.superRefine(checkBranchTagPathFilterExclusivity)
-	.nullable();
-
-const pullRequestTriggerSchema = z
-	.strictObject({
-		types: nonEmptyStringListSchema.optional(),
-		branches: nonEmptyStringListSchema.optional(),
-		'branches-ignore': nonEmptyStringListSchema.optional(),
-		paths: nonEmptyStringListSchema.optional(),
-		'paths-ignore': nonEmptyStringListSchema.optional()
-	})
-	.superRefine(checkBranchTagPathFilterExclusivity)
-	.nullable();
-
-const workflowDispatchInputSchema = z
-	.strictObject({
-		description: nonEmptyStringSchema.optional(),
-		required: z.boolean().optional(),
-		default: scalarValueSchema.optional(),
-		type: z.enum(['boolean', 'choice', 'environment', 'number', 'string']).optional(),
-		options: nonEmptyStringListSchema.optional(),
-		deprecationMessage: nonEmptyStringSchema.optional()
-	})
-	.superRefine((input, ctx) => {
-		if (input.type === 'choice' && !input.options) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['options'],
-				message: "workflow_dispatch choice input must specify 'options'."
-			});
-		}
-		if (input.type !== 'choice' && input.options !== undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['options'],
-				message: "workflow_dispatch 'options' is only valid when type is 'choice'."
-			});
-		}
-	});
-
-const workflowDispatchTriggerSchema = z
-	.strictObject({
-		inputs: z.record(jobIdSchema, workflowDispatchInputSchema).optional()
-	})
-	.nullable();
-
-const workflowRunTriggerSchema = z
-	.strictObject({
-		workflows: nonEmptyStringListSchema,
-		types: z
-			.array(z.enum(['completed', 'requested', 'in_progress']))
-			.min(1)
-			.optional(),
-		branches: nonEmptyStringListSchema.optional(),
-		'branches-ignore': nonEmptyStringListSchema.optional()
-	})
-	.superRefine(checkBranchTagPathFilterExclusivity);
-
-const scheduleTriggerSchema = z
-	.array(
-		z.strictObject({
-			cron: cronExpressionSchema
-		})
-	)
-	.min(1);
-
-const typesOnlyTriggerSchema = z
-	.strictObject({
-		types: nonEmptyStringListSchema.optional()
-	})
-	.nullable();
-
-const bareEventNameSchema = z.enum([
-	'check_run',
-	'check_suite',
-	'create',
-	'delete',
-	'deployment',
-	'deployment_status',
-	'discussion',
-	'discussion_comment',
-	'fork',
-	'gollum',
-	'issue_comment',
-	'issues',
-	'label',
-	'merge_group',
-	'milestone',
-	'page_build',
-	'public',
-	'pull_request',
-	'pull_request_review',
-	'pull_request_review_comment',
-	'pull_request_target',
-	'push',
-	'registry_package',
-	'release',
-	'repository_dispatch',
-	'status',
-	'watch',
-	'workflow_call',
-	'workflow_dispatch'
-]);
-
-const workflowOnMappingSchema = z
-	.strictObject({
-		push: pushTriggerSchema.optional(),
-		pull_request: pullRequestTriggerSchema.optional(),
-		pull_request_target: pullRequestTriggerSchema.optional(),
-		workflow_dispatch: workflowDispatchTriggerSchema.optional(),
-		workflow_run: workflowRunTriggerSchema.optional(),
-		schedule: scheduleTriggerSchema.optional(),
-		merge_group: typesOnlyTriggerSchema.optional(),
-		release: typesOnlyTriggerSchema.optional(),
-		repository_dispatch: typesOnlyTriggerSchema.optional(),
-		issues: typesOnlyTriggerSchema.optional(),
-		issue_comment: typesOnlyTriggerSchema.optional(),
-		workflow_call: z
-			.strictObject({
-				inputs: z.record(jobIdSchema, z.record(nonEmptyStringSchema, z.unknown())).optional(),
-				outputs: z.record(jobIdSchema, z.record(nonEmptyStringSchema, z.unknown())).optional(),
-				secrets: z.record(jobIdSchema, z.record(nonEmptyStringSchema, z.unknown())).optional()
-			})
-			.nullable()
-			.optional()
-	})
-	.refine(
-		(triggers) => Object.keys(triggers).length > 0,
-		"Workflow 'on' mapping must configure at least one trigger."
+export function validateCronExpression(expression, label = 'schedule') {
+	check(isNonEmptyString(expression), `${label}: expected non-empty 5-field cron expression.`);
+	const fields = expression.trim().split(/\s+/);
+	check(
+		fields.length === CRON_FIELDS.length,
+		`${label}: invalid cron '${expression}' (expected 5 fields, got ${fields.length}).`
 	);
 
-const workflowOnSchema = z.union([
-	bareEventNameSchema,
-	z.array(bareEventNameSchema).min(1),
-	workflowOnMappingSchema
-]);
-
-const conditionExpressionSchema = z.union([z.boolean(), z.number(), nonEmptyStringSchema]);
-
-const workflowStepSchema = z
-	.strictObject({
-		id: stepIdSchema.optional(),
-		if: conditionExpressionSchema.optional(),
-		name: nonEmptyStringSchema.optional(),
-		uses: nonEmptyStringSchema.optional(),
-		run: nonEmptyStringSchema.optional(),
-		'working-directory': nonEmptyStringSchema.optional(),
-		shell: nonEmptyStringSchema.optional(),
-		with: z.record(nonEmptyStringSchema, scalarValueSchema).optional(),
-		env: workflowEnvSchema.optional(),
-		'continue-on-error': booleanOrExpressionSchema.optional(),
-		'timeout-minutes': positiveNumberOrExpressionSchema.optional()
-	})
-	.superRefine((step, ctx) => {
-		const hasUses = step.uses !== undefined;
-		const hasRun = step.run !== undefined;
-		if (!hasUses && !hasRun) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['run'],
-				message: "Workflow step must define either 'uses' or 'run'."
-			});
-		} else if (hasUses && hasRun) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['run'],
-				message: "Workflow step cannot define both 'uses' and 'run'."
-			});
-		}
-
-		if (hasRun && step.with !== undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['with'],
-				message: "Workflow 'run' step cannot specify 'with'."
-			});
-		}
-
-		if (hasUses && step.shell !== undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['shell'],
-				message: "Workflow 'uses' step cannot specify 'shell'."
-			});
-		}
-
-		if (hasUses && step['working-directory'] !== undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['working-directory'],
-				message: "Workflow 'uses' step cannot specify 'working-directory'."
-			});
-		}
-	});
-
-const runsOnSchema = z.union([
-	nonEmptyStringSchema,
-	nonEmptyStringListSchema,
-	z
-		.strictObject({
-			group: nonEmptyStringSchema.optional(),
-			labels: z.union([nonEmptyStringSchema, nonEmptyStringListSchema]).optional()
-		})
-		.refine(
-			(target) => target.group !== undefined || target.labels !== undefined,
-			"runs-on object must specify 'group' or 'labels'."
-		)
-]);
-
-const workflowEnvironmentSchema = z.union([
-	nonEmptyStringSchema,
-	z.strictObject({
-		name: nonEmptyStringSchema,
-		url: nonEmptyStringSchema.optional()
-	})
-]);
-
-const workflowStrategySchema = z.strictObject({
-	matrix: z.record(nonEmptyStringSchema, z.unknown()),
-	'fail-fast': booleanOrExpressionSchema.optional(),
-	'max-parallel': positiveNumberOrExpressionSchema.optional()
-});
-
-const workflowJobSchema = z
-	.strictObject({
-		name: nonEmptyStringSchema.optional(),
-		needs: z.union([jobIdSchema, z.array(jobIdSchema).min(1)]).optional(),
-		if: conditionExpressionSchema.optional(),
-		'runs-on': runsOnSchema,
-		'timeout-minutes': positiveNumberOrExpressionSchema.optional(),
-		permissions: workflowPermissionsSchema.optional(),
-		outputs: z.record(jobIdSchema, nonEmptyStringSchema).optional(),
-		env: workflowEnvSchema.optional(),
-		defaults: workflowDefaultsSchema.optional(),
-		concurrency: workflowConcurrencySchema.optional(),
-		environment: workflowEnvironmentSchema.optional(),
-		'continue-on-error': booleanOrExpressionSchema.optional(),
-		strategy: workflowStrategySchema.optional(),
-		steps: z.array(workflowStepSchema).min(1)
-	})
-	.superRefine((job, ctx) => {
-		const seenStepIds = new Set();
-		for (const [stepIndex, step] of job.steps.entries()) {
-			if (!step.id) continue;
-			if (seenStepIds.has(step.id)) {
-				ctx.addIssue({
-					code: 'custom',
-					path: ['steps', stepIndex, 'id'],
-					message: `Duplicate step id '${step.id}' within job.`
-				});
-			}
-			seenStepIds.add(step.id);
-		}
-	});
-
-const workflowConfigSchema = z
-	.strictObject({
-		name: nonEmptyStringSchema,
-		'run-name': nonEmptyStringSchema.optional(),
-		on: workflowOnSchema,
-		permissions: workflowPermissionsSchema.optional(),
-		env: workflowEnvSchema.optional(),
-		defaults: workflowDefaultsSchema.optional(),
-		concurrency: workflowConcurrencySchema.optional(),
-		jobs: z.record(jobIdSchema, workflowJobSchema)
-	})
-	.superRefine((workflow, ctx) => {
-		const jobIds = Object.keys(workflow.jobs);
-		if (jobIds.length === 0) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['jobs'],
-				message: 'Workflow must define at least one job.'
-			});
-			return;
-		}
-
-		/** @type {Map<string, string[]>} */
-		const needsByJob = new Map();
-
-		for (const [jobId, job] of Object.entries(workflow.jobs)) {
-			const rawNeeds = job.needs;
-			const dependencies =
-				typeof rawNeeds === 'string' ? [rawNeeds] : Array.isArray(rawNeeds) ? rawNeeds : [];
-			const seenNeeds = new Set();
-			/** @type {string[]} */
-			const validDependencies = [];
-
-			for (const [depIndex, dependency] of dependencies.entries()) {
-				const issuePath = Array.isArray(rawNeeds)
-					? ['jobs', jobId, 'needs', depIndex]
-					: ['jobs', jobId, 'needs'];
-
-				if (seenNeeds.has(dependency)) {
-					ctx.addIssue({
-						code: 'custom',
-						path: issuePath,
-						message: `Job '${jobId}' lists duplicate dependency '${dependency}' in needs.`
-					});
-					continue;
-				}
-				seenNeeds.add(dependency);
-
-				if (dependency === jobId) {
-					ctx.addIssue({
-						code: 'custom',
-						path: issuePath,
-						message: `Job '${jobId}' cannot depend on itself in needs.`
-					});
-					continue;
-				}
-
-				if (!Object.hasOwn(workflow.jobs, dependency)) {
-					ctx.addIssue({
-						code: 'custom',
-						path: issuePath,
-						message: `Job '${jobId}' references unknown job '${dependency}' in needs.`
-					});
-					continue;
-				}
-
-				validDependencies.push(dependency);
-			}
-
-			needsByJob.set(jobId, validDependencies);
-		}
-
-		/** @type {Map<string, 'visiting' | 'visited'>} */
-		const visitState = new Map();
-
-		/**
-		 * @param {string} jobId
-		 * @param {string[]} stack
-		 * @returns {void}
-		 */
-		const detectCycles = (jobId, stack) => {
-			const state = visitState.get(jobId);
-			if (state === 'visited') return;
-			if (state === 'visiting') {
-				const cycleStart = stack.indexOf(jobId);
-				const cycle = [...stack.slice(cycleStart >= 0 ? cycleStart : 0), jobId].join(' -> ');
-				ctx.addIssue({
-					code: 'custom',
-					path: ['jobs', jobId, 'needs'],
-					message: `Circular job dependency detected in needs: ${cycle}.`
-				});
-				return;
-			}
-			visitState.set(jobId, 'visiting');
-			for (const dep of needsByJob.get(jobId) ?? []) {
-				detectCycles(dep, [...stack, jobId]);
-			}
-			visitState.set(jobId, 'visited');
-		};
-
-		for (const jobId of jobIds) {
-			if (!visitState.has(jobId)) {
-				detectCycles(jobId, []);
-			}
-		}
-	});
-
-/**
- * @param {readonly PropertyKey[]} issuePath
- * @returns {string}
- */
-function formatIssuePath(issuePath) {
-	if (issuePath.length === 0) return '<root>';
-	return issuePath.map((segment) => String(segment)).join('.');
+	const expanded = CRON_FIELDS.map((spec, i) => parseCronField(fields[i] ?? '', spec, label));
+	const domValues = expanded[2];
+	const monthValues = expanded[3];
+	if (domValues && monthValues) {
+		const reachable = [...monthValues].some((month) =>
+			[...domValues].some((day) => day <= (MAX_DAYS_PER_MONTH[month] ?? 31))
+		);
+		check(reachable, `${label}: day-of-month '${fields[2]}' never occurs in month '${fields[3]}'.`);
+	}
 }
 
 /**
- * @param {string} label
- * @param {z.ZodError} error
- * @returns {Error}
- */
-function buildZodValidationError(label, error) {
-	const details = error.issues
-		.map((issue) => `${formatIssuePath(issue.path)}: ${issue.message}`)
-		.join('; ');
-	return new Error(`Invalid GitHub YAML schema in ${label}: ${details}`);
-}
-
-/**
- * Parse a YAML string into a plain JavaScript object while rejecting syntax errors,
- * duplicate keys, multi-document streams, and non-mapping roots.
- *
  * @param {string} source
- * @param {string} [label]
- * @returns {Record<string, unknown>}
+ * @param {string} label
+ * @returns {{ doc: ReturnType<typeof parseDocument>; mapping: Record<string, unknown> }}
  */
-export function parseYamlMapping(source, label = '<yaml>') {
+function parseYamlDocument(source, label) {
 	const doc = parseDocument(source, { uniqueKeys: true });
 	if (doc.errors.length > 0) {
-		const messages = doc.errors.map((err) => err.message.trim()).join('; ');
-		throw new Error(`Invalid YAML in ${label}: ${messages}`);
+		throw new Error(
+			`Invalid YAML in ${label}: ${doc.errors.map((err) => err.message.trim()).join('; ')}`
+		);
 	}
-
 	/** @type {unknown} */
 	let parsed;
 	try {
 		parsed = doc.toJS({ maxAliasCount: 100 });
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		throw new Error(`Invalid YAML in ${label}: ${message}`, { cause: error });
+		const msg = error instanceof Error ? error.message : String(error);
+		throw new Error(`Invalid YAML in ${label}: ${msg}`, { cause: error });
 	}
-
-	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-		throw new Error(`Invalid YAML in ${label}: top-level value must be a mapping object.`);
-	}
-
-	return /** @type {Record<string, unknown>} */ (parsed);
+	check(isPlainObject(parsed), `Invalid YAML in ${label}: top-level value must be a mapping.`);
+	return { doc, mapping: parsed };
 }
 
 /**
- * Validate a `.github/dependabot.yml` document offline.
+ * @param {string} source
+ * @param {string} [label]
+ * @returns {Record<string, unknown>}
+ */
+export function parseYamlMapping(source, label = '<yaml>') {
+	return parseYamlDocument(source, label).mapping;
+}
+
+/**
+ * @param {unknown} updateTypes
+ * @returns {boolean}
+ */
+function isMinorAndPatchOnly(updateTypes) {
+	return (
+		isNonEmptyStringArray(updateTypes) &&
+		updateTypes.length === 2 &&
+		updateTypes.includes('minor') &&
+		updateTypes.includes('patch')
+	);
+}
+
+/**
+ * @param {unknown} patterns
+ * @returns {boolean}
+ */
+function canMatchPrettierPackages(patterns) {
+	if (!isNonEmptyStringArray(patterns)) return true;
+	return patterns.some((glob) => {
+		const re = new RegExp(`^${glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`);
+		return re.test('prettier') || re.test('prettier-plugin-svelte');
+	});
+}
+
+/**
+ * Validate `.github/dependabot.yml` YAML syntax, schedules, and Flavorithm's Dependabot policies.
  *
  * @param {string} source
  * @param {string} [label]
- * @returns {z.infer<typeof dependabotConfigSchema>}
+ * @returns {Record<string, unknown>}
  */
 export function validateDependabotYaml(source, label = '.github/dependabot.yml') {
-	const parsed = parseYamlMapping(source, label);
-	const result = dependabotConfigSchema.safeParse(parsed);
-	if (!result.success) {
-		throw buildZodValidationError(label, result.error);
+	const config = parseYamlMapping(source, label);
+	check(config.version === 2, `${label}: version must be 2.`);
+	check(Array.isArray(config.updates) && config.updates.length > 0, `${label}: updates required.`);
+
+	/** @type {Set<string>} */
+	const coveredTargets = new Set();
+
+	for (const [index, entry] of config.updates.entries()) {
+		const ctx = `${label} updates[${index}]`;
+		check(isPlainObject(entry), `${ctx}: expected mapping object.`);
+		const ecosystem = entry['package-ecosystem'];
+		check(isNonEmptyString(ecosystem), `${ctx}: package-ecosystem is required.`);
+
+		const dirs = Array.isArray(entry.directories)
+			? entry.directories
+			: isNonEmptyString(entry.directory)
+				? [entry.directory]
+				: [];
+		check(
+			isNonEmptyStringArray(dirs) && dirs.every((dir) => dir.trim().startsWith('/')),
+			`${ctx}: directory paths must start with '/'.`
+		);
+		for (const dir of dirs) coveredTargets.add(`${ecosystem}:${dir.trim()}`);
+
+		const schedule = entry.schedule;
+		check(
+			isPlainObject(schedule) &&
+				isNonEmptyString(schedule.interval) &&
+				DEPENDABOT_INTERVALS.has(schedule.interval),
+			`${ctx}: unsupported schedule.interval.`
+		);
+		if (schedule.interval === 'cron') {
+			check(isNonEmptyString(schedule.cronjob), `${ctx}: cronjob is required for interval 'cron'.`);
+			validateCronExpression(schedule.cronjob, `${ctx}.schedule.cronjob`);
+		} else {
+			check(schedule.cronjob === undefined, `${ctx}: cronjob is only valid for interval 'cron'.`);
+		}
+
+		if (ecosystem === 'github-actions' && dirs.includes('/')) {
+			const actionsGroup = isPlainObject(entry.groups) ? entry.groups.actions : null;
+			check(
+				isPlainObject(actionsGroup) &&
+					isNonEmptyStringArray(actionsGroup.patterns) &&
+					actionsGroup.patterns.includes('*'),
+				`${ctx}: github-actions must group '*' updates under groups.actions.`
+			);
+		}
+
+		if (ecosystem === 'npm') {
+			const groups = isPlainObject(entry.groups) ? entry.groups : null;
+			const formatters = groups && isPlainObject(groups.formatters) ? groups.formatters : null;
+			check(Boolean(formatters), `${ctx}: npm updates must define groups.formatters.`);
+			check(
+				isNonEmptyStringArray(formatters?.patterns) && formatters.patterns.includes('prettier*'),
+				`${ctx}: groups.formatters.patterns must include 'prettier*'.`
+			);
+			check(
+				!Array.isArray(formatters?.['exclude-patterns']) ||
+					!formatters['exclude-patterns'].some(
+						(p) => typeof p === 'string' && (p === '*' || p.startsWith('prettier'))
+					),
+				`${ctx}: groups.formatters must not exclude 'prettier*'.`
+			);
+			check(
+				isMinorAndPatchOnly(formatters?.['update-types']),
+				`${ctx}: groups.formatters must restrict update-types to [minor, patch].`
+			);
+
+			const compat =
+				groups && isPlainObject(groups['compatible-updates']) ? groups['compatible-updates'] : null;
+			check(Boolean(compat), `${ctx}: npm updates must define groups.compatible-updates.`);
+			check(
+				isNonEmptyStringArray(compat?.patterns) && compat.patterns.includes('*'),
+				`${ctx}: groups.compatible-updates.patterns must include '*'.`
+			);
+			check(
+				isNonEmptyStringArray(compat?.['exclude-patterns']) &&
+					compat['exclude-patterns'].includes('prettier*'),
+				`${ctx}: groups.compatible-updates.exclude-patterns must include 'prettier*'.`
+			);
+			check(
+				isMinorAndPatchOnly(compat?.['update-types']),
+				`${ctx}: groups.compatible-updates must restrict update-types to [minor, patch].`
+			);
+
+			for (const [name, group] of Object.entries(groups ?? {})) {
+				if (name === 'formatters' || name === 'compatible-updates') continue;
+				check(isPlainObject(group), `${ctx}: groups.${name} must be an object.`);
+				check(
+					!Array.isArray(group['update-types']) || !group['update-types'].includes('major'),
+					`${ctx}: npm group '${name}' must not bundle major updates.`
+				);
+				const excludes = isNonEmptyStringArray(group['exclude-patterns'])
+					? group['exclude-patterns']
+					: [];
+				check(
+					!canMatchPrettierPackages(group.patterns) || excludes.includes('prettier*'),
+					`${ctx}: npm group '${name}' must include 'prettier*' in exclude-patterns.`
+				);
+			}
+		}
 	}
-	return result.data;
+
+	for (const [ecosystem, dir] of REQUIRED_DEPENDABOT_TARGETS) {
+		check(
+			coveredTargets.has(`${ecosystem}:${dir}`),
+			`${label}: missing required '${ecosystem}' update entry for '${dir}'.`
+		);
+	}
+	return config;
 }
 
 /**
- * Validate a GitHub Actions workflow YAML document offline.
+ * @param {string} source
+ * @returns {string[]}
+ */
+function extractNpmCiCommands(source) {
+	return source
+		.split(/\r?\n/)
+		.filter((line) => !/^\s*#/.test(line))
+		.join('\n')
+		.replace(/\\\n\s*/g, ' ')
+		.split(/\n|&&|\|\||;|\|/)
+		.map((s) => s.trim())
+		.filter((s) => /\bnpm\s+ci\b/.test(s));
+}
+
+/**
+ * Validate a GitHub Actions workflow YAML document for syntax, schedule cron syntax,
+ * and Flavorithm's CI security policies.
  *
  * @param {string} source
  * @param {string} [label]
- * @returns {z.infer<typeof workflowConfigSchema>}
+ * @returns {Record<string, unknown>}
  */
 export function validateWorkflowYaml(source, label = '.github/workflows/workflow.yml') {
-	const parsed = parseYamlMapping(source, label);
-	const result = workflowConfigSchema.safeParse(parsed);
-	if (!result.success) {
-		throw buildZodValidationError(label, result.error);
-	}
-	return result.data;
-}
+	const { doc, mapping: workflow } = parseYamlDocument(source, label);
+	check(isNonEmptyString(workflow.name), `${label}: top-level 'name' is required.`);
 
-/**
- * @param {string} rootDir
- * @param {string} targetPath
- * @returns {string}
- */
-function toRelativePosixPath(rootDir, targetPath) {
-	return relative(rootDir, targetPath).split(sep).join('/');
+	const onConfig = workflow.on;
+	check(
+		isNonEmptyString(onConfig) ||
+			isNonEmptyStringArray(onConfig) ||
+			(isPlainObject(onConfig) && Object.keys(onConfig).length > 0),
+		`${label}: 'on' must configure at least one trigger.`
+	);
+
+	if (isPlainObject(onConfig) && Object.hasOwn(onConfig, 'schedule')) {
+		const schedule = onConfig.schedule;
+		check(Array.isArray(schedule) && schedule.length > 0, `${label}: on.schedule cannot be empty.`);
+		for (const [i, item] of schedule.entries()) {
+			check(isPlainObject(item) && isNonEmptyString(item.cron), `${label}: schedule cron missing.`);
+			validateCronExpression(item.cron, `${label} on.schedule[${i}].cron`);
+		}
+	}
+
+	const perms = workflow.permissions;
+	check(
+		isPlainObject(perms) &&
+			perms.contents === 'read' &&
+			Object.values(perms).every((v) => v === 'read' || v === 'none'),
+		`${label}: top-level permissions must set contents: read without top-level write grants.`
+	);
+
+	const concurrency = workflow.concurrency;
+	check(
+		isPlainObject(concurrency) &&
+			isNonEmptyString(concurrency.group) &&
+			(typeof concurrency['cancel-in-progress'] === 'boolean' ||
+				isNonEmptyString(concurrency['cancel-in-progress'])),
+		`${label}: top-level concurrency must specify 'group' and 'cancel-in-progress'.`
+	);
+
+	const jobs = workflow.jobs;
+	check(isPlainObject(jobs) && Object.keys(jobs).length > 0, `${label}: jobs cannot be empty.`);
+
+	for (const [jobId, job] of Object.entries(jobs)) {
+		const jCtx = `${label} jobs.${jobId}`;
+		check(isPlainObject(job), `${jCtx}: job must be a mapping.`);
+		check(
+			typeof job['timeout-minutes'] === 'number' &&
+				Number.isFinite(job['timeout-minutes']) &&
+				job['timeout-minutes'] > 0,
+			`${jCtx}: timeout-minutes must be a positive number.`
+		);
+
+		const needs =
+			job.needs === undefined
+				? []
+				: isNonEmptyString(job.needs)
+					? [job.needs]
+					: isNonEmptyStringArray(job.needs)
+						? job.needs
+						: null;
+		check(
+			needs !== null && needs.every((dep) => dep !== jobId && Object.hasOwn(jobs, dep)),
+			`${jCtx}: needs must reference other defined jobs in this workflow.`
+		);
+
+		if (isPlainObject(job.permissions) && job.permissions.packages === 'write') {
+			check(
+				jobId === 'publish' && needs.includes('gate'),
+				`${jCtx}: packages: write is restricted to the 'publish' job gated by 'needs: gate'.`
+			);
+		}
+
+		check(Array.isArray(job.steps) && job.steps.length > 0, `${jCtx}: steps cannot be empty.`);
+		/** @type {Set<string>} */
+		const codeqlShas = new Set();
+
+		for (const [stepIndex, step] of job.steps.entries()) {
+			const sCtx = `${jCtx}.steps[${stepIndex}]`;
+			check(isPlainObject(step), `${sCtx}: step must be a mapping.`);
+			const hasUses = step.uses !== undefined;
+			const hasRun = step.run !== undefined;
+			check(hasUses !== hasRun, `${sCtx}: step must define either 'uses' or 'run', not both.`);
+
+			if (hasUses) {
+				check(isNonEmptyString(step.uses), `${sCtx}: uses must be a non-empty string.`);
+				const spec = step.uses.trim();
+				if (!spec.startsWith('./')) {
+					const shaMatch = spec.match(PINNED_ACTION_PATTERN);
+					const usesNode = doc.getIn(['jobs', jobId, 'steps', stepIndex, 'uses'], true);
+					const comment = isScalar(usesNode) ? (usesNode.comment ?? '') : '';
+					check(
+						Boolean(shaMatch) && ACTION_VERSION_COMMENT_PATTERN.test(comment),
+						`${sCtx}: external action '${spec}' must pin a 40-char lowercase commit SHA with a '# vX.Y.Z' comment.`
+					);
+					if (spec.startsWith('github/codeql-action/') && shaMatch?.[1]) {
+						codeqlShas.add(shaMatch[1]);
+					}
+				}
+				const withInputs = isPlainObject(step.with) ? step.with : null;
+				if (spec.startsWith('actions/checkout@')) {
+					check(
+						withInputs?.['persist-credentials'] === false,
+						`${sCtx}: actions/checkout must set with.persist-credentials: false.`
+					);
+				}
+				if (spec.startsWith('actions/setup-node@')) {
+					check(
+						String(withInputs?.['node-version'] ?? '') === '24',
+						`${sCtx}: actions/setup-node must set with.node-version: 24.`
+					);
+				}
+			} else {
+				check(isNonEmptyString(step.run), `${sCtx}: run must be a non-empty string.`);
+				for (const cmd of extractNpmCiCommands(step.run)) {
+					check(
+						/(?:^|\s)--ignore-scripts(?:\s|$)/.test(cmd),
+						`${sCtx}: npm ci command must include '--ignore-scripts' (got '${cmd}').`
+					);
+				}
+			}
+		}
+
+		check(
+			codeqlShas.size <= 1,
+			`${jCtx}: all github/codeql-action/* steps must pin the same commit SHA.`
+		);
+	}
+
+	return workflow;
 }
 
 /**
@@ -924,40 +530,49 @@ function toRelativePosixPath(rootDir, targetPath) {
 export function verifyGithubConfigs({ rootDir = DEFAULT_ROOT_DIR } = {}) {
 	const resolvedRoot = resolve(rootDir);
 	const dependabotPath = join(resolvedRoot, '.github', 'dependabot.yml');
-	if (!existsSync(dependabotPath)) {
-		throw new Error('Missing required Dependabot configuration at .github/dependabot.yml.');
-	}
+	check(
+		existsSync(dependabotPath),
+		'Missing required Dependabot configuration at .github/dependabot.yml.'
+	);
 
-	const dependabotRelPath = toRelativePosixPath(resolvedRoot, dependabotPath);
+	const dependabotRelPath = relative(resolvedRoot, dependabotPath).split(sep).join('/');
 	validateDependabotYaml(readFileSync(dependabotPath, 'utf8'), dependabotRelPath);
 
 	const workflowsDir = join(resolvedRoot, '.github', 'workflows');
-	if (!existsSync(workflowsDir)) {
-		throw new Error('Missing required GitHub Actions directory at .github/workflows.');
-	}
+	check(
+		existsSync(workflowsDir),
+		'Missing required GitHub Actions directory at .github/workflows.'
+	);
 
 	const workflowEntries = readdirSync(workflowsDir, { withFileTypes: true })
 		.filter((entry) => entry.isFile() && /\.ya?ml$/.test(entry.name))
 		.map((entry) => entry.name)
 		.sort();
-
-	if (workflowEntries.length === 0) {
-		throw new Error('No GitHub Actions workflow YAML files found in .github/workflows.');
-	}
+	check(
+		workflowEntries.length > 0,
+		'No GitHub Actions workflow YAML files found in .github/workflows.'
+	);
 
 	/** @type {string[]} */
-	const validatedWorkflows = [];
+	const workflowFiles = [];
 	for (const fileName of workflowEntries) {
 		const workflowPath = join(workflowsDir, fileName);
-		const workflowRelPath = toRelativePosixPath(resolvedRoot, workflowPath);
-		validateWorkflowYaml(readFileSync(workflowPath, 'utf8'), workflowRelPath);
-		validatedWorkflows.push(workflowRelPath);
+		const workflowRelPath = relative(resolvedRoot, workflowPath).split(sep).join('/');
+		const parsed = validateWorkflowYaml(readFileSync(workflowPath, 'utf8'), workflowRelPath);
+		if (workflowRelPath !== '.github/workflows/container.yml' && isPlainObject(parsed.jobs)) {
+			for (const [jobId, job] of Object.entries(parsed.jobs)) {
+				check(
+					!isPlainObject(job) ||
+						!isPlainObject(job.permissions) ||
+						job.permissions.packages !== 'write',
+					`${workflowRelPath} jobs.${jobId}: packages: write is only permitted in .github/workflows/container.yml.`
+				);
+			}
+		}
+		workflowFiles.push(workflowRelPath);
 	}
 
-	return {
-		dependabotFile: dependabotRelPath,
-		workflowFiles: validatedWorkflows
-	};
+	return { dependabotFile: dependabotRelPath, workflowFiles };
 }
 
 /**
@@ -985,9 +600,7 @@ function parseCliArgs(argv) {
 		const arg = argv[index];
 		if (arg === '--root') {
 			const value = argv[index + 1];
-			if (!value) {
-				throw new Error("Missing directory path after '--root'.");
-			}
+			check(Boolean(value), "Missing directory path after '--root'.");
 			options.rootDir = value;
 			index += 1;
 			continue;
@@ -1001,8 +614,7 @@ if (isDirectExecution()) {
 	try {
 		verifyGithubConfigs(parseCliArgs(process.argv.slice(2)));
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		console.error(message);
+		console.error(error instanceof Error ? error.message : String(error));
 		process.exitCode = 1;
 	}
 }

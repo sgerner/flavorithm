@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
+	validateCronExpression,
 	validateDependabotYaml,
 	validateWorkflowYaml,
 	verifyGithubConfigs
@@ -1601,17 +1602,122 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
 });
 
-test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, and broken prettier* group isolation', () => {
+test('schedule validator enforces field-specific POSIX cron ranges, step bounds, and calendar dates', () => {
+	for (const validCron of [
+		'23 14 * * 1',
+		'0 9 * * 1',
+		'*/15 0-23/2 1,15 1-12/3 1-5',
+		'5/15 * 29 2 *',
+		'0 0 31 1,3,5 *'
+	]) {
+		assert.doesNotThrow(
+			() => validateCronExpression(validCron),
+			`Expected cron expression '${validCron}' to be accepted`
+		);
+	}
+
+	const invalidCronCases: Array<{
+		label: string;
+		cron: string;
+		expectedError: RegExp;
+	}> = [
+		{ label: 'too few fields', cron: '0 9 * *', expectedError: /expected 5 fields/ },
+		{ label: 'too many fields', cron: '0 9 * * 1 2026', expectedError: /expected 5 fields/ },
+		{ label: 'non-cron text', cron: 'every monday', expectedError: /expected 5 fields/ },
+		{ label: 'minute > 59', cron: '60 14 * * 1', expectedError: /minute.*0-59/ },
+		{ label: 'minute range > 59', cron: '0-60 14 * * 1', expectedError: /minute.*0-59/ },
+		{ label: 'hour > 23', cron: '23 24 * * 1', expectedError: /hour.*0-23/ },
+		{ label: 'hour range > 23', cron: '0 12-25 * * *', expectedError: /hour.*0-23/ },
+		{ label: 'day-of-month < 1', cron: '0 0 0 * *', expectedError: /day-of-month.*1-31/ },
+		{ label: 'day-of-month > 31', cron: '0 0 32 * *', expectedError: /day-of-month.*1-31/ },
+		{ label: 'month < 1', cron: '0 0 1 0 *', expectedError: /month.*1-12/ },
+		{ label: 'month > 12', cron: '0 0 1 13 *', expectedError: /month.*1-12/ },
+		{ label: 'day-of-week > 6', cron: '0 0 * * 7', expectedError: /day-of-week.*0-6/ },
+		{ label: 'day-of-week range > 6', cron: '0 0 * * 1-7', expectedError: /day-of-week.*0-6/ },
+		{ label: 'inverted range', cron: '30-10 * * * *', expectedError: /minute.*start <= end/ },
+		{ label: 'zero step', cron: '*/0 * * * *', expectedError: /minute cron step/ },
+		{ label: 'range zero step', cron: '0-30/0 * * * *', expectedError: /minute cron step/ },
+		{ label: 'minute step > 59', cron: '*/60 * * * *', expectedError: /minute cron step.*1-59/ },
+		{ label: 'hour step > 23', cron: '0 */24 * * *', expectedError: /hour cron step.*1-23/ },
+		{
+			label: 'day-of-month step > 30',
+			cron: '0 0 */31 * *',
+			expectedError: /day-of-month cron step.*1-30/
+		},
+		{
+			label: 'day-of-month step 32',
+			cron: '0 0 */32 * *',
+			expectedError: /day-of-month cron step.*1-30/
+		},
+		{ label: 'month step > 11', cron: '0 0 1 */12 *', expectedError: /month cron step.*1-11/ },
+		{ label: 'month step 13', cron: '0 0 1 */13 *', expectedError: /month cron step.*1-11/ },
+		{
+			label: 'day-of-week step > 6',
+			cron: '0 0 * * */7',
+			expectedError: /day-of-week cron step.*1-6/
+		},
+		{
+			label: 'subrange step larger than subrange span',
+			cron: '10-20/15 * * * *',
+			expectedError: /minute cron step.*1-10/
+		},
+		{
+			label: 'offset step starting at field max',
+			cron: '59/5 * * * *',
+			expectedError: /minute cron step/
+		},
+		{ label: 'double slash step', cron: '*/5/2 * * * *', expectedError: /malformed.*cron step/ },
+		{ label: 'missing step value', cron: '*/ * * * *', expectedError: /minute cron step/ },
+		{ label: 'empty comma list item', cron: '1,,5 * * * *', expectedError: /empty list item/ },
+		{ label: 'impossible February 30', cron: '0 0 30 2 *', expectedError: /never occurs in month/ },
+		{ label: 'impossible April 31', cron: '0 0 31 4 *', expectedError: /never occurs in month/ }
+	];
+
+	const liveSecurity = readFileSync(securityWorkflowPath, 'utf8');
+	const liveDependabot = readFileSync(dependabotPath, 'utf8');
+
+	for (const testCase of invalidCronCases) {
+		assert.throws(
+			() => validateCronExpression(testCase.cron),
+			testCase.expectedError,
+			`Expected cron validator to reject ${testCase.label} ('${testCase.cron}')`
+		);
+		assert.throws(
+			() =>
+				validateWorkflowYaml(
+					liveSecurity.replace("cron: '23 14 * * 1'", `cron: '${testCase.cron}'`),
+					'.github/workflows/security.yml'
+				),
+			testCase.expectedError,
+			`Expected workflow schedule validator to reject ${testCase.label}`
+		);
+		assert.throws(
+			() =>
+				validateDependabotYaml(
+					liveDependabot.replace(
+						'    schedule:\n      interval: weekly\n    open-pull-requests-limit: 5',
+						`    schedule:\n      interval: cron\n      cronjob: '${testCase.cron}'\n    open-pull-requests-limit: 5`
+					),
+					'.github/dependabot.yml'
+				),
+			testCase.expectedError,
+			`Expected Dependabot cronjob validator to reject ${testCase.label}`
+		);
+	}
+});
+
+test('Dependabot validator enforces YAML validity, schedule policies, tracked targets, and prettier* isolation without upstream key brittleness', () => {
 	const liveDependabot = readFileSync(dependabotPath, 'utf8');
 	const parsedLive = validateDependabotYaml(liveDependabot);
 	assert.equal(parsedLive.version, 2);
+	assert.ok(Array.isArray(parsedLive.updates));
 	assert.equal(parsedLive.updates.length, 5);
 
-	const validCronSchedule = liveDependabot.replace(
+	const validCronAndExtraUpstreamOptions = liveDependabot.replace(
 		'    schedule:\n      interval: weekly\n    open-pull-requests-limit: 5',
-		"    schedule:\n      interval: cron\n      cronjob: '0 9 * * 1'\n    open-pull-requests-limit: 5"
+		"    schedule:\n      interval: cron\n      cronjob: '0 9 * * 1'\n    open-pull-requests-limit: 5\n    labels: [dependencies]\n    cooldown:\n      default-days: 3"
 	);
-	assert.equal(validateDependabotYaml(validCronSchedule).updates[0]?.schedule.interval, 'cron');
+	assert.doesNotThrow(() => validateDependabotYaml(validCronAndExtraUpstreamOptions));
 
 	const rejectedDependabotMutations: Array<{
 		label: string;
@@ -1637,27 +1743,6 @@ test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, an
 			expectedError: /cronjob is only valid/
 		},
 		{
-			label: 'unknown top-level key',
-			yaml: `${liveDependabot}unexpected-top-level: true\n`,
-			expectedError: /Unrecognized key/i
-		},
-		{
-			label: 'unknown update-level key',
-			yaml: liveDependabot.replace(
-				'    open-pull-requests-limit: 5',
-				'    open-pull-requests-limit: 5\n    unknown-flag: true'
-			),
-			expectedError: /Unrecognized key/i
-		},
-		{
-			label: 'unknown group-level key',
-			yaml: liveDependabot.replace(
-				"        exclude-patterns: ['prettier*']",
-				"        excludes: ['prettier*']"
-			),
-			expectedError: /Unrecognized key/i
-		},
-		{
 			label: 'duplicate YAML keys',
 			yaml: liveDependabot.replace(
 				'      interval: weekly\n    open-pull-requests-limit: 5',
@@ -1676,9 +1761,22 @@ test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, an
 			expectedError: /Invalid YAML/
 		},
 		{
+			label: 'missing required skynet docker-compose target',
+			yaml: liveDependabot.replace(
+				'  - package-ecosystem: docker-compose\n    directory: /deploy/skynet\n    schedule:\n      interval: weekly\n',
+				''
+			),
+			expectedError: /missing required 'docker-compose'.*\/deploy\/skynet/
+		},
+		{
+			label: 'missing github-actions wildcard group',
+			yaml: liveDependabot.replace("    groups:\n      actions:\n        patterns: ['*']\n", ''),
+			expectedError: /github-actions must group '\*'/
+		},
+		{
 			label: 'missing exclude-patterns on compatible-updates',
 			yaml: liveDependabot.replace("        exclude-patterns: ['prettier*']\n", ''),
-			expectedError: /compatible-updates.*exclude-patterns/
+			expectedError: /compatible-updates\.exclude-patterns/
 		},
 		{
 			label: 'compatible-updates excluding non-prettier pattern only',
@@ -1686,7 +1784,7 @@ test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, an
 				"        exclude-patterns: ['prettier*']",
 				"        exclude-patterns: ['eslint*']"
 			),
-			expectedError: /compatible-updates.*prettier\*/
+			expectedError: /compatible-updates\.exclude-patterns.*prettier\*/
 		},
 		{
 			label: 'missing formatters group',
@@ -1694,7 +1792,7 @@ test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, an
 				"      formatters:\n        patterns: ['prettier*']\n        update-types: [minor, patch]\n",
 				''
 			),
-			expectedError: /formatters/
+			expectedError: /groups\.formatters/
 		},
 		{
 			label: 'major updates allowed in compatible-updates',
@@ -1723,7 +1821,7 @@ test('Dependabot schema rejects invalid intervals, unknown or duplicate keys, an
 	}
 });
 
-test('workflow schema rejects duplicate or unknown keys, bad triggers or permissions, invalid needs, and malformed steps', () => {
+test('workflow validator enforces YAML validity, repo CI security policies, and step sanity without upstream key brittleness', () => {
 	const liveCi = readFileSync(ciWorkflowPath, 'utf8');
 	const liveContainer = readFileSync(containerWorkflowPath, 'utf8');
 	const liveSecurity = readFileSync(securityWorkflowPath, 'utf8');
@@ -1738,6 +1836,11 @@ test('workflow schema rejects duplicate or unknown keys, bad triggers or permiss
 		'Security'
 	);
 
+	const withBenignUpstreamKeys = `${liveCi}\nrun-name: CI #${'${{ github.run_number }}'}\ndefaults:\n  run:\n    shell: bash\n`;
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(withBenignUpstreamKeys, '.github/workflows/ci.yml')
+	);
+
 	const rejectedWorkflowMutations: Array<{
 		label: string;
 		yaml: string;
@@ -1745,66 +1848,85 @@ test('workflow schema rejects duplicate or unknown keys, bad triggers or permiss
 	}> = [
 		{
 			label: 'duplicate job keys',
-			yaml: `${liveSecurity}\n  audit:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo duplicate\n`,
+			yaml: `${liveSecurity}\n  audit:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - run: echo duplicate\n`,
 			expectedError: /Map keys must be unique/i
 		},
 		{
-			label: 'unknown top-level key',
-			yaml: `${liveCi}\nunexpected: true\n`,
-			expectedError: /Unrecognized key/i
+			label: 'top-level write permission grant',
+			yaml: liveCi.replace('permissions:\n  contents: read', 'permissions:\n  contents: write'),
+			expectedError: /top-level permissions/
 		},
 		{
-			label: 'unknown workflow trigger',
-			yaml: liveCi.replace('  pull_request:\n', '  pull_requests:\n'),
-			expectedError: /on/
-		},
-		{
-			label: 'workflow_run missing workflows list',
-			yaml: liveContainer.replace('    workflows: [CI, Security]\n', ''),
-			expectedError: /workflows/
-		},
-		{
-			label: 'invalid schedule cron expression',
-			yaml: liveSecurity.replace("cron: '23 14 * * 1'", "cron: 'every monday'"),
-			expectedError: /cron/i
-		},
-		{
-			label: 'unknown permission scope',
-			yaml: liveContainer.replace('packages: write', 'package: write'),
-			expectedError: /permissions/
-		},
-		{
-			label: 'invalid permission access level',
-			yaml: liveContainer.replace('packages: write', 'packages: admin'),
-			expectedError: /permissions/
-		},
-		{
-			label: 'unknown job key in container publish job',
-			yaml: liveContainer.replace(
-				'    runs-on: ubuntu-24.04\n    timeout-minutes: 20',
-				'    runs-on: ubuntu-24.04\n    timeout: 20'
+			label: 'missing top-level concurrency config',
+			yaml: liveCi.replace(
+				"concurrency:\n  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\n",
+				''
 			),
-			expectedError: /Unrecognized key/i
+			expectedError: /concurrency/
+		},
+		{
+			label: 'missing job timeout-minutes',
+			yaml: liveCi.replace('    timeout-minutes: 20\n', ''),
+			expectedError: /timeout-minutes/
+		},
+		{
+			label: 'packages: write granted on non-publish job',
+			yaml: liveContainer.replace('      packages: read', '      packages: write'),
+			expectedError: /packages: write is restricted/
+		},
+		{
+			label: 'publish job omitting needs: gate while keeping packages: write',
+			yaml: liveContainer.replace('    needs: gate\n', ''),
+			expectedError: /packages: write is restricted/
+		},
+		{
+			label: 'unpinned external uses action tag',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@v7.0.1'
+			),
+			expectedError: /40-char lowercase commit SHA/
+		},
+		{
+			label: 'pinned external uses action missing version comment',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+			),
+			expectedError: /# vX\.Y\.Z/
+		},
+		{
+			label: 'mismatched codeql-action SHAs within job',
+			yaml: liveSecurity.replace(
+				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
+				'uses: github/codeql-action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+			),
+			expectedError: /codeql-action.*same commit SHA/
+		},
+		{
+			label: 'actions/checkout missing persist-credentials: false',
+			yaml: liveCi.replace('        with:\n          persist-credentials: false\n', ''),
+			expectedError: /persist-credentials: false/
+		},
+		{
+			label: 'actions/setup-node targeting wrong Node major',
+			yaml: liveCi.replace('node-version: 24', 'node-version: 22'),
+			expectedError: /node-version: 24/
+		},
+		{
+			label: 'npm ci without --ignore-scripts',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci'),
+			expectedError: /--ignore-scripts/
 		},
 		{
 			label: 'needs referencing nonexistent job',
 			yaml: liveContainer.replace('    needs: gate', '    needs: missing-gate'),
-			expectedError: /unknown job 'missing-gate'/
+			expectedError: /needs must reference other defined jobs/
 		},
 		{
 			label: 'job depending on itself in needs',
 			yaml: liveContainer.replace('    needs: gate', '    needs: publish'),
-			expectedError: /cannot depend on itself/
-		},
-		{
-			label: 'duplicate job id in needs array',
-			yaml: liveContainer.replace('    needs: gate', '    needs: [gate, gate]'),
-			expectedError: /duplicate dependency 'gate'/
-		},
-		{
-			label: 'circular needs graph between jobs',
-			yaml: liveContainer.replace('  gate:\n    if: >-', '  gate:\n    needs: publish\n    if: >-'),
-			expectedError: /Circular job dependency/
+			expectedError: /needs must reference other defined jobs/
 		},
 		{
 			label: 'step omitting both uses and run',
@@ -1817,23 +1939,7 @@ test('workflow schema rejects duplicate or unknown keys, bad triggers or permiss
 				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
 				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        run: echo invalid'
 			),
-			expectedError: /cannot define both 'uses' and 'run'/
-		},
-		{
-			label: 'run step specifying with inputs',
-			yaml: liveCi.replace(
-				'      - name: Install dependencies\n        run: npm ci --ignore-scripts',
-				'      - name: Install dependencies\n        run: npm ci --ignore-scripts\n        with:\n          cache: npm'
-			),
-			expectedError: /'run' step cannot specify 'with'/
-		},
-		{
-			label: 'uses step specifying shell',
-			yaml: liveContainer.replace(
-				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
-				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        shell: bash'
-			),
-			expectedError: /'uses' step cannot specify 'shell'/
+			expectedError: /must define either 'uses' or 'run', not both/
 		}
 	];
 
@@ -1846,7 +1952,7 @@ test('workflow schema rejects duplicate or unknown keys, bad triggers or permiss
 	}
 });
 
-test('verify-github-configs rejects missing files and exits non-zero on invalid workspace configs', () => {
+test('verify-github-configs rejects missing files, misplaced packages: write, and exits non-zero on invalid workspace configs', () => {
 	const tempRoot = mkdtempSync(join(tmpdir(), 'flavorithm-github-configs-'));
 	try {
 		assert.throws(
@@ -1871,8 +1977,34 @@ test('verify-github-configs rejects missing files and exits non-zero on invalid 
 		);
 
 		writeFileSync(
+			join(workflowsDir, 'rogue-publish.yml'),
+			readFileSync(containerWorkflowPath, 'utf8'),
+			'utf8'
+		);
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/rogue-publish\.yml.*packages: write is only permitted in \.github\/workflows\/container\.yml/
+		);
+		rmSync(join(workflowsDir, 'rogue-publish.yml'));
+
+		writeFileSync(
 			join(workflowsDir, 'broken.yml'),
-			'name: Broken\non: push\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - name: Missing action and command\n',
+			[
+				'name: Broken',
+				'on: push',
+				'permissions:',
+				'  contents: read',
+				'concurrency:',
+				'  group: broken-${{ github.run_id }}',
+				'  cancel-in-progress: true',
+				'jobs:',
+				'  build:',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - name: Missing action and command',
+				''
+			].join('\n'),
 			'utf8'
 		);
 		assert.throws(
