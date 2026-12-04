@@ -19,6 +19,7 @@
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
+	import StatusRegion from './StatusRegion.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
 	import {
 		createButlerChat,
@@ -501,11 +502,11 @@
 				</article>
 			{/each}
 		</div>
-		{#if busy}<div class="butler-working" role="status">
-				<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span
+		<div class="butler-working" class:sr-only={!busy} role="status" aria-live="polite">
+			{#if busy}<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span
 					>Basil is considering…</span
-				>
-			</div>{/if}
+				>{/if}
+		</div>
 		{#if error}<div class="butler-error" role="alert">
 				<p>{error}</p>
 				{#if failedPrompt}<button
@@ -556,6 +557,7 @@
 			{#if syncing}<LoaderCircle size={12} class="spin" />Saving changes…{:else if pendingSync}Changes
 				awaiting sync{/if}
 		</div>
+		<StatusRegion modal />
 	</div>
 {/if}
 

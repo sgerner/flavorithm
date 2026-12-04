@@ -7,6 +7,7 @@ import {
 	normalizeName,
 	promoteSampleIngredient
 } from './kitchen-workflows.ts';
+import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
 import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types.ts';
 
 export type ButlerAction = {
@@ -165,7 +166,9 @@ function recordCommandInLookup(command: ButlerCommand, lookup: LookupState) {
 }
 
 export function isButlerKitchenMutation(command: ButlerCommand): boolean {
-	return !['navigate', 'recipe.open', 'ui'].includes(command.type);
+	return !['navigate', 'recipe.open', 'recipe.duplicate', 'recipe.share', 'ui'].includes(
+		command.type
+	);
 }
 
 function isOpenOnlyButlerAction(action: Pick<ButlerHistoryAction, 'commands'>): boolean {
@@ -431,6 +434,8 @@ export function buildButlerActions(
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
 				break;
 			case 'recipe.open':
+			case 'recipe.duplicate':
+			case 'recipe.share':
 				share(index, `recipe:${command.id}`);
 				break;
 			case 'recipe.complete':
@@ -1021,6 +1026,34 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'recipe.duplicate') {
+		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
+		const recipe = findBatchRecipe(recipeId);
+		const title = recipe?.title ?? 'Recipe';
+		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		const scalingWarning = recipe ? validateDuplicateRecipeScaling(recipe, servings) : '';
+		return [
+			title,
+			'Action: Open a copy in the recipe editor',
+			servings !== undefined ? `Servings: ${servings}` : '',
+			scalingWarning ? `Note: ${scalingWarning}` : ''
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
+	if (type === 'recipe.share') {
+		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
+		const recipe = findBatchRecipe(recipeId);
+		const title = recipe?.title ?? 'Recipe';
+		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		return [
+			title,
+			'Action: Share plain-text recipe',
+			servings !== undefined ? `Servings: ${servings}` : ''
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
 
 	const target = typeof record?.id === 'string' ? record.id : undefined;
 	const mealTarget = findBatchMeal(target);
@@ -1294,6 +1327,32 @@ function formatCommandDetail(
 				}
 				return `Open recipe: ${recipeTitle} · ${command.mode ?? 'detail'} view`;
 			}
+			case 'recipe.duplicate': {
+				const recipe = findRecipe(command.id, lookup);
+				const recipeTitle = cleanInline(recipe?.title ?? command.id);
+				const servings = command.servings ?? recipe?.servings;
+				const scalingWarning = recipe ? validateDuplicateRecipeScaling(recipe, servings) : '';
+				return [
+					`Duplicate recipe: ${recipeTitle}`,
+					'open a copy in the recipe editor',
+					servings !== undefined ? `${servings} serving${servings === 1 ? '' : 's'}` : '',
+					scalingWarning ? `Note: ${scalingWarning}` : ''
+				]
+					.filter(Boolean)
+					.join(' · ');
+			}
+			case 'recipe.share': {
+				const recipe = findRecipe(command.id, lookup);
+				const recipeTitle = cleanInline(recipe?.title ?? command.id);
+				const servings = command.servings ?? recipe?.servings;
+				return [
+					`Share recipe: ${recipeTitle}`,
+					'plain-text recipe',
+					servings !== undefined ? `${servings} serving${servings === 1 ? '' : 's'}` : ''
+				]
+					.filter(Boolean)
+					.join(' · ');
+			}
 			case 'navigate':
 				return `${description.label}: Navigate to ${description.title}`;
 			case 'ui':
@@ -1448,6 +1507,30 @@ function describe(
 				label: 'Open recipe',
 				title,
 				summary: `${command.mode ?? 'detail'} view`
+			};
+		}
+		case 'recipe.duplicate': {
+			const recipe = findRecipe(command.id, lookup);
+			const servings = command.servings ?? recipe?.servings;
+			return {
+				label: 'Duplicate recipe',
+				title: recipe?.title ?? 'Recipe',
+				summary:
+					servings !== undefined
+						? `Open a copy in the editor · ${servings} ${servings === 1 ? 'serving' : 'servings'}`
+						: 'Open a copy in the recipe editor.'
+			};
+		}
+		case 'recipe.share': {
+			const recipe = findRecipe(command.id, lookup);
+			const servings = command.servings ?? recipe?.servings;
+			return {
+				label: 'Share recipe',
+				title: recipe?.title ?? 'Recipe',
+				summary:
+					servings !== undefined
+						? `Plain-text recipe · ${servings} ${servings === 1 ? 'serving' : 'servings'}`
+						: 'Share, copy, or download plain text.'
 			};
 		}
 		case 'navigate': {
