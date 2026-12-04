@@ -35,6 +35,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -183,7 +184,7 @@ const pageHookBody = `{
 		get page() { return page; },
 		set page(value: string) { page = value; },
 		get selected() { return selected; },
-		set selected(value: Recipe | null) { selected = value; },
+		set selected(value: Recipe | null) { selectedId = value?.id ?? null; },
 		get editingRecipe() { return editingRecipe; },
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
 		get editingRecipeMode() { return editingRecipeMode; },
@@ -369,6 +370,7 @@ function renderPageSsrHtml(
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -393,6 +395,7 @@ function renderPageSsrHtml(
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -413,6 +416,7 @@ function renderPageSsrHtml(
 		'#lib/components/ToggleButton.svelte': noopModule,
 		'#lib/components/DisclosureButton.svelte': noopModule,
 		'#lib/components/Combobox.svelte': noopModule,
+		'#lib/components/SearchPicker.svelte': noopModule,
 		'#lib/components/StatusRegion.svelte': noopModule,
 		'./StatusRegion.svelte': noopModule,
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: syncExports.default },
@@ -620,7 +624,10 @@ type ManagedPageApi = {
 	confirmDeleteRecipe: () => void;
 	openImport: (text?: string) => void;
 	importRecipe: (url: string) => void;
-	captureImport: (mode: 'text' | 'photo', file?: File) => Promise<void>;
+	captureImport: (
+		input: { url?: string; prompt: string; image?: string },
+		signal: AbortSignal
+	) => Promise<any>;
 	saveImportedRecipe: (recipe: Recipe) => void;
 	generate: (event?: SubmitEvent) => Promise<void>;
 	refreshNutrition: () => Promise<void>;
@@ -837,6 +844,7 @@ async function mountManagedHarness(options: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -862,6 +870,7 @@ async function mountManagedHarness(options: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -893,7 +902,8 @@ async function mountManagedHarness(options: {
 		},
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/DisclosureButton.svelte': { default: noopComponent },
-		'#lib/components/Combobox.svelte': { default: noopComponent }
+		'#lib/components/Combobox.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent }
 	};
 
 	let capturedPage: ManagedPageApi | undefined;
@@ -1665,6 +1675,7 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 				checked: false
 			}
 		];
+		page.editingRecipeMode = 'create';
 		page.editingRecipe = makeRecipe('alice-draft', 'Alice Private Recipe');
 		page.importSession = { ...page.importSession, text: 'Alice private import' };
 		page.pantryInput = 'Alice pantry text';
@@ -1709,6 +1720,7 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 		assert.equal(localStore.has('flavorithm-last-account'), false);
 
 		// Switching household for the same user (realBob -> realAlice.householdId) also clears prior tab context
+		page.editingRecipeMode = 'create';
 		page.editingRecipe = makeRecipe('bob-personal-draft', 'Bob Personal Draft');
 		butler.open = true;
 		butler.messages = [{ id: 2, role: 'user', content: 'Bob personal household chat' }];
@@ -1769,6 +1781,7 @@ test('AI provider credential errors (#101 409/502/503 and bare local 401) never 
 
 		try {
 			const { page, butler, assignedUrls } = harness;
+			page.editingRecipeMode = 'create';
 			page.editingRecipe = makeRecipe('ai-draft', 'Lemon Risotto');
 			butler.open = true;
 			butler.draft = 'What herbs pair well with lemon risotto?';
@@ -2391,7 +2404,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		page.confirmDeleteRecipe();
 		page.openImport('Injected text');
 		page.importRecipe('https://recipes.example/secret');
-		await page.captureImport('text');
+		await page.captureImport({ prompt: 'Injected' }, new AbortController().signal);
 		page.saveImportedRecipe(makeRecipe('imported-locked', 'Imported While Locked'));
 		await page.generate(fakeSubmit);
 		await page.refreshNutrition();
