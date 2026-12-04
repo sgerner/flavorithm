@@ -4054,8 +4054,498 @@ function sameIdSet<T extends { id: string }>(left: T[], right: T[]): boolean {
 	return left.every((item) => jsonEqual(item, rightById.get(item.id)));
 }
 
-test('property: offline reload compaction chains for meals and shopping match single-delta reconciliation across 100 seeds', async () => {
-	for (let seed = 1; seed <= 100; seed += 1) {
+test('post-initialize deletion of peer meals and updates to peer quantities replay in causal order, record superseded peer writeIds, and advance createdAt', async () => {
+	let clock = 1_000;
+	const user = makeUser('handoff-user', 'handoff-home');
+	const starter = createInitialState();
+	const s0 = createNewUserState();
+	s0.recipes = [structuredClone(starter.recipes[0]), structuredClone(starter.recipes[1])];
+	s0.pantry = [
+		{ id: 'olive-oil', name: 'olive oil', quantity: 10, unit: 'tbsp', category: 'Pantry' }
+	];
+	const storage = memoryStorage();
+
+	let server = structuredClone(s0);
+	let currentEtag = 'v1';
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(server),
+			etag: currentEtag,
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (state: AppState) => {
+			server = requireValidState(state);
+			currentEtag = currentEtag === 'v1' ? 'v2' : 'v3';
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	// Tab 1 opens earlier (createdAt = 1000) and stages its own shopping item + pantry deduction (10 -> 8).
+	const tab1 = harness({
+		user,
+		storage,
+		writerId: 'a-older-tab',
+		now: () => clock,
+		leaseTtlMs: 120_000,
+		transport
+	});
+	tab1.controller.initialize(user, s0, 'v1');
+	const tab1Initial = structuredClone(s0);
+	tab1Initial.pantry[0].quantity = 8;
+	tab1Initial.shopping.push({
+		id: 'garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
+	});
+	tab1.state = tab1Initial;
+	tab1.controller.stage(tab1Initial);
+
+	// Tab 2 opens later (createdAt = 2000), restores Tab 1's state, adds a planned meal, and deducts olive oil (8 -> 6).
+	clock = 2_000;
+	const tab2 = harness({
+		user,
+		storage,
+		writerId: 'z-newer-peer',
+		now: () => clock,
+		leaseTtlMs: 120_000,
+		transport
+	});
+	assert.equal(tab2.controller.restore(user), true);
+	const tab2Edit = structuredClone(tab2.state);
+	tab2Edit.meals.push({
+		id: 'peer-meal',
+		date: '2026-11-15',
+		slot: 'Dinner',
+		recipeId: s0.recipes[0].id,
+		servings: 3
+	});
+	tab2Edit.pantry[0].quantity = 6;
+	tab2.state = tab2Edit;
+	tab2.controller.stage(tab2Edit);
+
+	const peerJournalRaw = JSON.parse(
+		storage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:z-newer-peer`
+		) || 'null'
+	);
+	assert.ok(peerJournalRaw?.writeId);
+
+	// Tab 1 calls initialize (adopting Tab 2's meal & quantity 6 into viewState), then deletes the peer meal and deducts olive oil 6 -> 4.
+	clock = 2_500;
+	tab1.controller.initialize(user, s0, 'v1');
+	assert.equal(
+		tab1.state.meals.some((m) => m.id === 'peer-meal'),
+		true
+	);
+	assert.equal(tab1.state.pantry[0].quantity, 6);
+
+	clock = 3_000;
+	const postHandoff = structuredClone(tab1.state);
+	postHandoff.meals = [];
+	postHandoff.pantry[0].quantity = 4;
+	tab1.state = postHandoff;
+	tab1.controller.stage(postHandoff);
+
+	const ownJournalRaw = JSON.parse(
+		storage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:a-older-tab`
+		) || 'null'
+	);
+	assert.ok(ownJournalRaw);
+	assert.ok(ownJournalRaw.createdAt > 2_000, 'stage must advance createdAt past observed peers');
+	assert.equal(
+		ownJournalRaw.foldedFrom?.some(
+			(ref: { writerId: string; writeId?: string }) =>
+				ref.writerId === 'z-newer-peer' && ref.writeId === peerJournalRaw.writeId
+		),
+		true,
+		'stage must record superseded peer writeId in foldedFrom'
+	);
+	assert.equal(tab1.statuses.at(-1)?.conflicts.length, 0);
+
+	// Even if leased Tab 2 stages another disjoint shopping item before sync, the deleted meal never revives.
+	clock = 3_500;
+	const tab2FollowUp = structuredClone(tab2.state);
+	tab2FollowUp.shopping.push({
+		id: 'lemons',
+		name: 'lemons',
+		quantity: 3,
+		unit: 'piece',
+		checked: false
+	});
+	tab2.state = tab2FollowUp;
+	tab2.controller.stage(tab2FollowUp);
+
+	await tab1.controller.sync();
+	assert.equal(tab1.statuses.at(-1)?.conflicts.length, 0);
+	assert.deepEqual(server.meals, [], 'deleted peer meal must remain absent after sync');
+	assert.equal(server.pantry[0].quantity, 4);
+	assert.deepEqual(server.shopping.map((item) => item.id).sort(), ['garlic', 'lemons']);
+});
+
+test('waking a sleeping tab via refreshLease after an offline revert or 65 sequential compactions keeps pending false and bounds lineage tombstones', () => {
+	let clock = 1_000;
+	const user = makeUser('wake-lineage-user', 'wake-lineage-home');
+	const base = createNewUserState();
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 100, unit: 'cup', category: 'Pantry' }];
+	const storage = memoryStorage();
+
+	// 1. Offline revert in Tab B while Tab A sleeps: waking Tab A sets pending = false and re-stages nothing.
+	const tabA = harness({
+		user,
+		storage,
+		writerId: 'sleeping-tab-a',
+		now: () => clock,
+		leaseTtlMs: 10_000
+	});
+	tabA.controller.initialize(user, base, 'etag-1');
+	const editA = structuredClone(base);
+	editA.pantry[0].quantity = 90;
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+
+	clock += 20_000;
+	const tabB = harness({
+		user,
+		storage,
+		writerId: 'reverting-tab-b',
+		now: () => clock,
+		leaseTtlMs: 10_000
+	});
+	assert.equal(tabB.controller.restore(user), true);
+	tabB.state = structuredClone(base);
+	tabB.controller.stage(structuredClone(base));
+	tabB.controller.releaseLease();
+	assert.equal(
+		[...storage.values.keys()].filter((k) => k.startsWith('flavorithm-pending-journal:')).length,
+		0
+	);
+
+	clock += 1_000;
+	tabA.controller.refreshLease();
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+	assert.equal(tabA.controller.snapshot(), null);
+	assert.equal(
+		[...storage.values.keys()].filter((k) => k.startsWith('flavorithm-pending-journal:')).length,
+		0
+	);
+
+	// 2. Sleeping tab across 65 sequential compactions (exceeding the 64-entry foldedFrom cap) + revert:
+	// waking via refreshLease never re-stages and keeps pending = false.
+	const editA2 = structuredClone(base);
+	editA2.pantry[0].quantity = 99;
+	tabA.state = editA2;
+	tabA.controller.stage(editA2);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+
+	clock += 20_000;
+	let lastReloadController = tabB.controller;
+	for (let reload = 1; reload <= 65; reload += 1) {
+		clock += 50;
+		const session = harness({
+			user,
+			storage,
+			now: () => clock,
+			leaseTtlMs: 10_000
+		});
+		assert.equal(session.controller.restore(user), true);
+		const next = structuredClone(session.state);
+		next.pantry[0].quantity = 99 - reload;
+		session.state = next;
+		session.controller.stage(next);
+		lastReloadController = session.controller;
+		if (reload < 65) session.controller.releaseLease();
+	}
+
+	// Waking while reload 65 is still active does not re-stage sleeping-tab-a's evicted slot.
+	tabA.controller.refreshLease();
+	assert.equal(
+		storage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:sleeping-tab-a`
+		),
+		null
+	);
+	assert.equal(
+		[...storage.values.keys()].filter((k) => k.startsWith('flavorithm-pending-journal:')).length,
+		1
+	);
+
+	// Reverting on the 65th compacted session and waking tabA keeps pending = false and re-stages nothing.
+	lastReloadController.stage(structuredClone(base));
+	lastReloadController.releaseLease();
+	clock += 50;
+	tabA.controller.refreshLease();
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+	assert.equal(tabA.controller.snapshot(), null);
+	assert.equal(
+		[...storage.values.keys()].filter((k) => k.startsWith('flavorithm-pending-journal:')).length,
+		0
+	);
+
+	// 3. Persistent lineage metadata is bounded to <= 256 entries and < 25 KiB across 300 compactions.
+	for (let cycle = 1; cycle <= 300; cycle += 1) {
+		clock += 20;
+		const session = harness({ user, storage, now: () => clock, leaseTtlMs: 10_000 });
+		if (!session.controller.restore(user)) {
+			session.controller.initialize(user, base, 'etag-1');
+		}
+		const next = structuredClone(session.state);
+		next.pantry[0].quantity = (cycle % 50) + 1;
+		session.state = next;
+		session.controller.stage(next);
+		session.controller.releaseLease();
+	}
+	const lineageRaw =
+		storage.getItem(
+			`flavorithm-sync-lineage:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`
+		) || '[]';
+	const lineageParsed = JSON.parse(lineageRaw);
+	assert.equal(Array.isArray(lineageParsed), true);
+	assert.ok(
+		lineageParsed.length <= 256,
+		`expected <= 256 lineage entries, got ${lineageParsed.length}`
+	);
+	assert.ok(
+		new TextEncoder().encode(lineageRaw).byteLength < 25 * 1024,
+		'lineage metadata must stay under 25 KiB'
+	);
+});
+
+test('sibling initialize with a newer server ETag retains unsynced ownDurable edits after slot eviction while honoring causal and receipt acknowledgements', async () => {
+	let clock = 1_000;
+	const user = makeUser('ack-user', 'ack-home');
+	const base = createNewUserState();
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	let currentEtag = 'etag-1';
+
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(server),
+			etag: currentEtag,
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (state: AppState) => {
+			server = requireValidState(state);
+			currentEtag = currentEtag === 'etag-2' ? 'etag-3' : 'etag-4';
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	const tabA = harness({
+		user,
+		storage,
+		writerId: 'tab-evicted-a',
+		now: () => clock,
+		leaseTtlMs: 10_000,
+		transport
+	});
+	tabA.controller.initialize(user, base, 'etag-1');
+	const editA = structuredClone(base);
+	editA.pantry.push({ id: 'oats', name: 'oats', quantity: 2, unit: 'cup', category: 'Pantry' });
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+
+	const journalKeyA = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:tab-evicted-a`;
+	assert.ok(storage.getItem(journalKeyA));
+
+	// Tab A's durable slot is evicted while sleeping, and sibling Tab B calls initialize with a newer server ETag.
+	clock += 20_000;
+	storage.removeItem(journalKeyA);
+	const serverV2 = structuredClone(base);
+	serverV2.shopping.push({
+		id: 'pasta',
+		name: 'pasta',
+		quantity: 1,
+		unit: 'box',
+		checked: false
+	});
+	server = structuredClone(serverV2);
+	currentEtag = 'etag-2';
+
+	const tabB = harness({
+		user,
+		storage,
+		writerId: 'tab-init-b',
+		now: () => clock,
+		leaseTtlMs: 10_000,
+		transport
+	});
+	tabB.controller.initialize(user, serverV2, 'etag-2');
+
+	// Waking Tab A via refreshLease must NOT mistake etag-2 for acknowledgement of oats: it re-stages oats!
+	clock += 100;
+	tabA.controller.refreshLease();
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+	assert.ok(
+		storage.getItem(journalKeyA),
+		'unsynced ownDurable edit must be retained and re-staged'
+	);
+	await tabA.controller.sync();
+	assert.deepEqual(
+		server.pantry.map((item) => item.id),
+		['oats']
+	);
+	assert.deepEqual(
+		server.shopping.map((item) => item.id),
+		['pasta']
+	);
+
+	// Conversely, when a conflict is resolved with sync('remote') (so local value is NOT in server state),
+	// the synced writeId receipt marks ownDurable acknowledged so waking Tab C does not re-stage.
+	const tabC = harness({
+		user,
+		storage,
+		writerId: 'tab-remote-c',
+		now: () => clock,
+		leaseTtlMs: 10_000,
+		transport
+	});
+	tabC.controller.initialize(user, server, currentEtag);
+	const conflictEdit = structuredClone(server);
+	conflictEdit.preferences.maxTime = 15;
+	tabC.state = conflictEdit;
+	tabC.controller.stage(conflictEdit);
+
+	clock += 20_000;
+	const serverConflict = structuredClone(server);
+	serverConflict.preferences.maxTime = 75;
+	server = structuredClone(serverConflict);
+	currentEtag = 'etag-conflict';
+
+	const resolverTab = harness({
+		user,
+		storage,
+		writerId: 'tab-resolver',
+		now: () => clock,
+		leaseTtlMs: 10_000,
+		transport
+	});
+	assert.equal(resolverTab.controller.restore(user), true);
+	await resolverTab.controller.sync();
+	assert.equal(resolverTab.statuses.at(-1)?.conflicts.length, 1);
+	await resolverTab.controller.sync('remote');
+	assert.equal(server.preferences.maxTime, 75);
+
+	clock += 100;
+	tabC.controller.refreshLease();
+	assert.equal(tabC.statuses.at(-1)?.pending, false);
+	assert.equal(tabC.controller.snapshot(), null);
+});
+
+test('staging a conflicting edit in a sibling tab after conflict preview halts sync and refreshes conflicts for review', async () => {
+	let clock = 1_000;
+	const user = makeUser('conflict-pin-user', 'conflict-pin-home');
+	const base = createNewUserState();
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	server.preferences.maxTime = 60;
+	server.preferences.allergies = 'peanuts';
+	let currentEtag = 'etag-2';
+	let putCount = 0;
+
+	let pendingGet: ReturnType<
+		typeof deferred<{
+			state: AppState;
+			etag: string;
+			userId: string;
+			householdId: string;
+		}>
+	> | null = null;
+
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => {
+			if (pendingGet) return pendingGet.promise;
+			return {
+				state: structuredClone(server),
+				etag: currentEtag,
+				userId: user.id,
+				householdId: user.householdId
+			};
+		},
+		put: async (state: AppState) => {
+			putCount += 1;
+			server = requireValidState(state);
+			currentEtag = 'etag-3';
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	const tab1 = harness({ user, storage, writerId: 'tab-review-1', now: () => clock, transport });
+	const tab2 = harness({ user, storage, writerId: 'tab-sibling-2', now: () => clock, transport });
+	tab1.controller.initialize(user, base, 'etag-1');
+	tab2.controller.initialize(user, base, 'etag-1');
+
+	// Tab 1 stages a maxTime edit and previews the conflict against server etag-2.
+	const edit1 = structuredClone(base);
+	edit1.preferences.maxTime = 20;
+	tab1.state = edit1;
+	tab1.controller.stage(edit1);
+	await tab1.controller.sync();
+	assert.equal(putCount, 0);
+	assert.deepEqual(tab1.statuses.at(-1)?.conflicts, [
+		{ path: 'kitchen.preferences.maxTime', local: 20, remote: 60 }
+	]);
+
+	// Case 1: Tab 2 stages a conflicting allergy edit before Tab 1 clicks "Use my values".
+	clock += 50;
+	const edit2 = structuredClone(base);
+	edit2.preferences.allergies = 'sesame';
+	tab2.state = edit2;
+	tab2.controller.stage(edit2);
+
+	await tab1.controller.sync('local');
+	assert.equal(putCount, 0, 'sync(local) must halt without PUT when sibling slot changed');
+	assert.equal(tab1.statuses.at(-1)?.pending, true);
+	assert.deepEqual(
+		tab1.statuses
+			.at(-1)
+			?.conflicts.map((item) => item.path)
+			.sort(),
+		['kitchen.preferences.allergies', 'kitchen.preferences.maxTime']
+	);
+
+	// Case 2: Tab 2 updates its conflicting allergy edit while Tab 1's resolution GET is in flight.
+	pendingGet = deferred();
+	const inFlightSync = tab1.controller.sync('local');
+	clock += 50;
+	const edit2Updated = structuredClone(edit2);
+	edit2Updated.preferences.allergies = 'soy';
+	tab2.state = edit2Updated;
+	tab2.controller.stage(edit2Updated);
+
+	pendingGet.resolve({
+		state: structuredClone(server),
+		etag: currentEtag,
+		userId: user.id,
+		householdId: user.householdId
+	});
+	pendingGet = null;
+	await inFlightSync;
+	assert.equal(putCount, 0, 'sync(local) must halt when sibling stages while GET is in flight');
+	assert.equal(
+		tab1.statuses.at(-1)?.conflicts.find((c) => c.path === 'kitchen.preferences.allergies')?.local,
+		'soy'
+	);
+
+	// Reviewing the refreshed conflict list and confirming now commits cleanly.
+	await tab1.controller.sync('local');
+	assert.equal(putCount, 1);
+	assert.equal(server.preferences.maxTime, 20);
+	assert.equal(server.preferences.allergies, 'soy');
+	assert.equal(tab1.statuses.at(-1)?.pending, false);
+});
+
+test('property: offline reload compaction chains for meals and shopping match single-delta reconciliation across 200 seeds', async () => {
+	for (let seed = 1; seed <= 200; seed += 1) {
 		const rng = createReloadRng(seed * 2_053 + 11);
 		let clock = 10_000;
 		const user = makeUser(`prop-u-${seed}`, `prop-h-${seed}`);
@@ -4410,4 +4900,485 @@ test('provisional revert restores loadError and hasPending surfaces corrupt-slot
 	assert.equal(guard.controller.hasPending(), false);
 	assert.match(guard.statuses.at(-1)?.error || '', /quarantined/i);
 	assert.equal(guard.controller.quarantined().length, 1);
+});
+
+test('property: multi-tab handoffs, partial creations, offline reverts, wakes, ETag advances, and concurrent conflict reviews across 200 seeds', async () => {
+	const starter = createInitialState();
+	for (let seed = 1; seed <= 200; seed += 1) {
+		const rng = createReloadRng(seed * 6_113 + 7);
+		let clock = 20_000;
+		const user = makeUser(`mt-u-${seed}`, `mt-h-${seed}`);
+		const s0 = createNewUserState();
+		s0.recipes = [0, 1].map((idx) => ({
+			...structuredClone(starter.recipes[idx]),
+			id: `mt-r-${idx}`,
+			saved: true,
+			sampleSaved: false
+		}));
+		s0.pantry = [{ id: 'mt-p-0', name: 'Flour', quantity: 10, unit: 'cup', category: 'Pantry' }];
+		delete s0.preferences.ratings;
+		delete s0.preferences.reasoning;
+
+		const storage = memoryStorage();
+		let server = structuredClone(s0);
+		let currentEtag = 'etag-1';
+		let puts = 0;
+
+		const transport = () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: currentEtag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state: AppState) => {
+				puts += 1;
+				server = requireValidState(state);
+				currentEtag = `etag-${puts + 2}`;
+				return { state: structuredClone(server), etag: currentEtag };
+			}
+		});
+
+		const scenario = seed % 4;
+		if (scenario === 0) {
+			// Cross-timestamp handoff + partial creation across two live tabs, then peer meal deletion.
+			const tab1 = harness({
+				user,
+				storage,
+				writerId: 'a-tab-1',
+				now: () => clock,
+				leaseTtlMs: 30_000,
+				transport
+			});
+			tab1.controller.initialize(user, s0, 'etag-1');
+			const s1 = structuredClone(s0);
+			s1.shopping.push({ id: 'sh-1', name: 'Salt', quantity: 1, unit: 'box', checked: false });
+			tab1.state = s1;
+			tab1.controller.stage(s1);
+
+			clock += 100;
+			const tab2 = harness({
+				user,
+				storage,
+				writerId: 'z-tab-2',
+				now: () => clock,
+				leaseTtlMs: 30_000,
+				transport
+			});
+			assert.equal(tab2.controller.restore(user), true);
+			const s2 = structuredClone(tab2.state);
+			s2.recipes.push({
+				...structuredClone(starter.recipes[2 % starter.recipes.length]),
+				id: `new-r-${seed}`,
+				title: `Created ${seed}`,
+				servings: 2,
+				time: 20
+			});
+			s2.meals.push({
+				id: `new-m-${seed}`,
+				date: '2026-11-12',
+				slot: 'Dinner',
+				recipeId: 'mt-r-0',
+				servings: 2
+			});
+			s2.pantry[0].quantity = 7;
+			s2.preferences.ratings = { [`new-r-${seed}`]: 4 };
+			s2.preferences.reasoning = { effort: 'medium', enabled: true };
+			tab2.state = s2;
+			tab2.controller.stage(s2);
+			if (rng() < 0.5) tab2.controller.releaseLease();
+
+			clock += 100;
+			tab1.controller.initialize(user, s0, 'etag-1');
+			const s3 = structuredClone(tab1.state);
+			s3.meals = s3.meals.filter((m) => m.id !== `new-m-${seed}`);
+			s3.recipes.find((r) => r.id === `new-r-${seed}`)!.servings = 4;
+			s3.pantry[0].quantity = 5;
+			s3.preferences.ratings = { ...(s3.preferences.ratings ?? {}), 'mt-r-0': 5 };
+			s3.preferences.reasoning = { ...(s3.preferences.reasoning ?? {}), budgetTokens: 1024 };
+			tab1.state = s3;
+			tab1.controller.stage(s3);
+
+			await tab1.controller.sync();
+			assert.equal(tab1.statuses.at(-1)?.conflicts.length, 0, `seed ${seed}: unexpected conflict`);
+			assert.equal(
+				server.meals.some((m) => m.id === `new-m-${seed}`),
+				false
+			);
+			assert.equal(server.recipes.find((r) => r.id === `new-r-${seed}`)?.servings, 4);
+			assert.equal(server.pantry[0].quantity, 5);
+			assert.deepEqual(server.preferences.ratings, { [`new-r-${seed}`]: 4, 'mt-r-0': 5 });
+		} else if (scenario === 1) {
+			// Offline revert + sleeping tab wake via refreshLease keeps pending false and re-stages nothing.
+			const tab1 = harness({
+				user,
+				storage,
+				writerId: 'sleep-1',
+				now: () => clock,
+				leaseTtlMs: 10_000,
+				transport
+			});
+			tab1.controller.initialize(user, s0, 'etag-1');
+			const edited = mutateReloadMealsAndShopping(s0, s0, rng);
+			tab1.state = edited;
+			tab1.controller.stage(edited);
+
+			clock += 20_000;
+			const tab2 = harness({
+				user,
+				storage,
+				writerId: 'revert-2',
+				now: () => clock,
+				leaseTtlMs: 10_000,
+				transport
+			});
+			tab2.controller.restore(user);
+			tab2.state = structuredClone(s0);
+			tab2.controller.stage(structuredClone(s0));
+			tab2.controller.releaseLease();
+
+			clock += 50;
+			tab1.controller.refreshLease();
+			assert.equal(tab1.statuses.at(-1)?.pending, false, `seed ${seed}: pending must stay false`);
+			assert.equal(tab1.controller.snapshot(), null);
+		} else if (scenario === 2) {
+			// Evicted slot + sibling initialize with newer server ETag retains unsynced ownDurable edits.
+			const tab1 = harness({
+				user,
+				storage,
+				writerId: 'evict-1',
+				now: () => clock,
+				leaseTtlMs: 10_000,
+				transport
+			});
+			tab1.controller.initialize(user, s0, 'etag-1');
+			const edited = structuredClone(s0);
+			edited.shopping.push({
+				id: `keep-${seed}`,
+				name: 'Keep',
+				quantity: 2,
+				unit: 'cup',
+				checked: false
+			});
+			tab1.state = edited;
+			tab1.controller.stage(edited);
+
+			clock += 20_000;
+			storage.removeItem(
+				`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:evict-1`
+			);
+			const serverAdvanced = structuredClone(s0);
+			serverAdvanced.preferences.maxTime = 35;
+			server = structuredClone(serverAdvanced);
+			currentEtag = 'etag-2';
+
+			const tab2 = harness({
+				user,
+				storage,
+				writerId: 'init-2',
+				now: () => clock,
+				leaseTtlMs: 10_000,
+				transport
+			});
+			tab2.controller.initialize(user, serverAdvanced, 'etag-2');
+
+			clock += 50;
+			tab1.controller.refreshLease();
+			assert.equal(tab1.statuses.at(-1)?.pending, true, `seed ${seed}: evicted edit dropped`);
+			await tab1.controller.sync();
+			assert.equal(
+				server.shopping.some((item) => item.id === `keep-${seed}`),
+				true
+			);
+			assert.equal(server.preferences.maxTime, 35);
+		} else {
+			// Concurrent conflict review: sibling stages conflicting edit after preview -> sync(choice) halts, then succeeds.
+			const remoteConflict = structuredClone(s0);
+			remoteConflict.preferences.maxTime = 55;
+			remoteConflict.preferences.allergies = 'soy';
+			server = structuredClone(remoteConflict);
+			currentEtag = 'etag-2';
+
+			const tab1 = harness({ user, storage, writerId: 'rev-1', now: () => clock, transport });
+			const tab2 = harness({ user, storage, writerId: 'rev-2', now: () => clock, transport });
+			tab1.controller.initialize(user, s0, 'etag-1');
+			tab2.controller.initialize(user, s0, 'etag-1');
+
+			const edit1 = structuredClone(s0);
+			edit1.preferences.maxTime = 25;
+			tab1.state = edit1;
+			tab1.controller.stage(edit1);
+			await tab1.controller.sync();
+			assert.equal(puts, 0);
+			assert.equal(tab1.statuses.at(-1)?.conflicts.length, 1);
+
+			clock += 20;
+			const edit2 = structuredClone(s0);
+			edit2.preferences.allergies = 'sesame';
+			tab2.state = edit2;
+			tab2.controller.stage(edit2);
+
+			const choice: 'local' | 'remote' = rng() < 0.5 ? 'local' : 'remote';
+			await tab1.controller.sync(choice);
+			assert.equal(puts, 0, `seed ${seed}: unreviewed sibling conflict was overwritten`);
+			assert.equal(tab1.statuses.at(-1)?.conflicts.length, 2);
+
+			await tab1.controller.sync(choice);
+			assert.equal(puts, 1);
+			assert.equal(server.preferences.maxTime, choice === 'local' ? 25 : 55);
+			assert.equal(server.preferences.allergies, choice === 'local' ? 'sesame' : 'soy');
+		}
+	}
+});
+
+test('in-flight revert during reviewedWriters conflict resolution retires folded lineage and refreshes remaining sibling conflicts', async () => {
+	let clock = 10_000;
+	const user = makeUser('reconcile-revert-u', 'reconcile-revert-h');
+	const storage = memoryStorage();
+	const base = createNewUserState();
+
+	const remoteConflict = structuredClone(base);
+	remoteConflict.preferences.maxTime = 60;
+	remoteConflict.preferences.allergies = 'soy';
+	let server = structuredClone(remoteConflict);
+	let currentEtag = 'etag-2';
+	let putCount = 0;
+	let pendingGet: ReturnType<
+		typeof deferred<{ state: AppState; etag: string; userId: string; householdId: string }>
+	> | null = null;
+
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => {
+			if (pendingGet) return pendingGet.promise;
+			return {
+				state: structuredClone(server),
+				etag: currentEtag,
+				userId: user.id,
+				householdId: user.householdId
+			};
+		},
+		put: async (state: AppState) => {
+			putCount += 1;
+			server = requireValidState(state);
+			currentEtag = `etag-${putCount + 2}`;
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	const tab2 = harness({ user, storage, writerId: 'writer-2', now: () => clock, transport });
+	tab2.controller.initialize(user, base, 'etag-1');
+
+	// Ancestor writer stages an offline edit and releases its lease so tab1 folds it.
+	const ancestor = harness({
+		user,
+		storage,
+		writerId: 'writer-anc',
+		now: () => clock,
+		transport
+	});
+	ancestor.controller.initialize(user, base, 'etag-1');
+	const ancEdit = structuredClone(base);
+	ancEdit.shopping.push({
+		id: 'oats',
+		name: 'rolled oats',
+		quantity: 2,
+		unit: 'cup',
+		checked: false
+	});
+	ancestor.state = ancEdit;
+	ancestor.controller.stage(ancEdit);
+	ancestor.controller.releaseLease();
+
+	clock += 50;
+	const tab1 = harness({ user, storage, writerId: 'writer-1', now: () => clock, transport });
+	assert.equal(tab1.controller.restore(user), true);
+	const edit1 = structuredClone(ancEdit);
+	edit1.preferences.maxTime = 25;
+	tab1.state = edit1;
+	tab1.controller.stage(edit1);
+
+	clock += 50;
+	const edit2 = structuredClone(base);
+	edit2.preferences.allergies = 'sesame';
+	tab2.state = edit2;
+	tab2.controller.stage(edit2);
+
+	// Preview conflicts across both writers (reviewedWriters pins writer-1 + writer-2).
+	await tab1.controller.sync();
+	assert.equal(putCount, 0);
+	assert.equal(tab1.statuses.at(-1)?.conflicts.length, 2);
+
+	// Start sync('local') with GET held in flight, then revert writer-1 (including folded ancestor) back to base.
+	pendingGet = deferred();
+	const inFlightChoice = tab1.controller.sync('local');
+	await Promise.resolve();
+	clock += 10;
+	tab1.state = structuredClone(base);
+	tab1.controller.stage(structuredClone(base));
+
+	pendingGet.resolve({
+		state: structuredClone(server),
+		etag: currentEtag,
+		userId: user.id,
+		householdId: user.householdId
+	});
+	pendingGet = null;
+	await inFlightChoice;
+
+	assert.equal(putCount, 0, 'in-flight revert during sync(local) must halt before PUT');
+	assert.deepEqual(tab1.statuses.at(-1)?.conflicts, [
+		{
+			path: 'kitchen.preferences.allergies',
+			local: 'sesame',
+			remote: 'soy'
+		}
+	]);
+
+	// Waking ancestor or tab1 never resurrects folded/reverted edits, and resolving the refreshed conflict saves cleanly.
+	clock += 60_000;
+	ancestor.controller.refreshLease();
+	tab1.controller.refreshLease();
+	await tab1.controller.sync('local');
+	assert.equal(putCount, 1);
+	assert.equal(server.preferences.maxTime, 60);
+	assert.equal(server.preferences.allergies, 'sesame');
+	assert.equal(server.shopping.length, 0);
+});
+
+test('markBackedUp tracks current unsynced edits per household and invalidates after newer edits', () => {
+	const storage = memoryStorage();
+	const userHomeA = makeUser('chef-backup', 'home-a');
+	const userHomeB = makeUser('chef-backup', 'home-b');
+	const initial = createNewUserState();
+	const tab = harness({
+		user: userHomeA,
+		storage,
+		writerId: 'writer-backup',
+		transport: () => transportFor(userHomeA, initial, 'v1')
+	});
+
+	tab.controller.initialize(userHomeA, initial, 'v1');
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+	assert.equal(tab.controller.markBackedUp(), false);
+
+	const editedOnce = createNewUserState();
+	editedOnce.pantry.push({
+		id: 'p-lemons',
+		name: 'Lemons',
+		quantity: 3,
+		unit: 'each',
+		category: 'Produce'
+	});
+	tab.controller.stage(editedOnce);
+	assert.ok(tab.controller.snapshot());
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+
+	assert.equal(tab.controller.markBackedUp(), true);
+	assert.equal(tab.controller.hasMatchingBackup(), true);
+
+	// Newer edits after exporting a backup must invalidate the backup match.
+	const editedTwice = structuredClone(editedOnce);
+	editedTwice.pantry.push({
+		id: 'p-garlic',
+		name: 'Garlic',
+		quantity: 1,
+		unit: 'head',
+		category: 'Produce'
+	});
+	tab.controller.stage(editedTwice);
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+
+	// Re-exporting marks the updated snapshot, but another household for the same user does not inherit it.
+	assert.equal(tab.controller.markBackedUp(), true);
+	assert.equal(tab.controller.hasMatchingBackup(), true);
+	tab.user = userHomeB;
+	tab.controller.initialize(userHomeB, initial, 'v1');
+	tab.controller.stage(editedTwice);
+	assert.equal(tab.controller.hasMatchingBackup(), false);
+});
+
+test('discardPending removes pending and quarantined entries only for the departing household while preserving other households and guest storage', () => {
+	const storage = memoryStorage();
+	const departing = makeUser('chef-1', 'home-departing');
+	const otherHousehold = makeUser('chef-1', 'home-staying');
+	const otherUser = makeUser('chef-2', 'home-departing');
+	const base = createNewUserState();
+
+	// Seed guest kitchen and other households' pending journals in shared storage.
+	storage.setItem('flavorithm-guest-kitchen', JSON.stringify(createInitialState()));
+	storage.setItem('flavorithm-started', 'yes');
+	storage.setItem('flavorithm-quarantined-legacy-kitchen', '{"pantry":[]}');
+
+	const otherHouseholdTab = harness({
+		user: otherHousehold,
+		storage,
+		writerId: 'writer-other-home',
+		transport: () => transportFor(otherHousehold, base, 'v1')
+	});
+	otherHouseholdTab.controller.initialize(otherHousehold, base, 'v1');
+	const otherHomeEdit = createNewUserState();
+	otherHomeEdit.pantry.push({
+		id: 'stay-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	otherHouseholdTab.controller.stage(otherHomeEdit);
+
+	const otherUserTab = harness({
+		user: otherUser,
+		storage,
+		writerId: 'writer-other-user',
+		transport: () => transportFor(otherUser, base, 'v1')
+	});
+	otherUserTab.controller.initialize(otherUser, base, 'v1');
+	const otherUserEdit = createNewUserState();
+	otherUserEdit.pantry.push({
+		id: 'user2-rice',
+		name: 'Rice',
+		quantity: 2,
+		unit: 'kg',
+		category: 'Grains'
+	});
+	otherUserTab.controller.stage(otherUserEdit);
+
+	const departingTab = harness({
+		user: departing,
+		storage,
+		writerId: 'writer-departing',
+		transport: () => transportFor(departing, base, 'v1')
+	});
+	departingTab.controller.initialize(departing, base, 'v1');
+	const departingEdit = createNewUserState();
+	departingEdit.pantry.push({
+		id: 'depart-milk',
+		name: 'Milk',
+		quantity: 1,
+		unit: 'L',
+		category: 'Dairy'
+	});
+	departingTab.controller.stage(departingEdit);
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(departing.id)}:${encodeURIComponent(departing.householdId)}:corrupt`,
+		'{"corrupt":true}'
+	);
+	assert.ok(departingTab.controller.snapshot());
+	assert.equal(departingTab.controller.quarantined().length, 1);
+
+	departingTab.controller.discardPending(departing);
+
+	assert.equal(departingTab.controller.snapshot(), null);
+	assert.equal(departingTab.controller.quarantined().length, 0);
+	assert.equal(departingTab.statuses.at(-1)?.pending, false);
+	assert.equal(departingTab.state.pantry.length, 0);
+
+	// Guest storage and other households/accounts remain completely intact.
+	assert.ok(storage.getItem('flavorithm-guest-kitchen'));
+	assert.equal(storage.getItem('flavorithm-started'), 'yes');
+	assert.equal(storage.getItem('flavorithm-quarantined-legacy-kitchen'), '{"pantry":[]}');
+	assert.equal(otherHouseholdTab.controller.snapshot()?.local.pantry[0]?.id, 'stay-olive-oil');
+	assert.equal(otherUserTab.controller.snapshot()?.local.pantry[0]?.id, 'user2-rice');
 });
