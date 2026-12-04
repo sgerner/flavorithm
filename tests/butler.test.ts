@@ -1689,6 +1689,21 @@ test('ButlerCommandSchema enforces COVER_PATH, public HTTPS URLs, non-blank pant
 			}
 		},
 		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: 'Family recipe card',
+				sourceName: 'Grandma'
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: '   '
+			}
+		},
+		{
 			type: 'pantry.upsert',
 			item: {
 				id: 'olive-oil',
@@ -1735,11 +1750,7 @@ test('ButlerCommandSchema enforces COVER_PATH, public HTTPS URLs, non-blank pant
 		},
 		{
 			type: 'recipe.upsert',
-			recipe: { ...baseRecipe, source: 'Family recipe card' }
-		},
-		{
-			type: 'recipe.upsert',
-			recipe: { ...baseRecipe, source: '   ' }
+			recipe: { ...baseRecipe, source: 'javascript:alert(1)' }
 		},
 		{
 			type: 'recipe.upsert',
@@ -1811,6 +1822,96 @@ test('ButlerCommandSchema enforces COVER_PATH, public HTTPS URLs, non-blank pant
 			`Expected invalid command to fail: ${JSON.stringify(invalid)}`
 		);
 	}
+});
+
+test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const { validateAppState } = await import('#lib/server/db.ts');
+	const { sanitizeKitchenState } = await import('#lib/guest-storage.ts');
+	const now = new Date('2026-11-29T12:00:00Z');
+	const current = createInitialState();
+	const baseRecipe = structuredClone(current.recipes[0]);
+
+	// 1. Plain-text source in recipe.upsert maps to sourceName while leaving source undefined.
+	const plainTextResult = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...baseRecipe,
+					id: 'grandma-pie',
+					title: 'Apple Pie',
+					source: 'Grandma’s handwritten recipe card'
+				}
+			}
+		],
+		now
+	);
+	const savedPie = plainTextResult.state.recipes.find((item) => item.id === 'grandma-pie')!;
+	assert.equal(savedPie.source, undefined);
+	assert.equal('source' in savedPie, false);
+	assert.equal(savedPie.sourceName, 'Grandma’s handwritten recipe card');
+	assert.ok(validateAppState(plainTextResult.state));
+	assert.equal(
+		sanitizeKitchenState(plainTextResult.state).recipes.find((r) => r.id === 'grandma-pie')
+			?.sourceName,
+		'Grandma’s handwritten recipe card'
+	);
+
+	// 2. Valid public HTTPS URL stays in source, and subsequent edits omitting source/sourceName preserve both.
+	const withBoth = applyButlerCommands(
+		plainTextResult.state,
+		[
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...savedPie,
+					source: 'https://www.seriouseats.com/apple-pie-recipe',
+					sourceName: 'Grandma & Serious Eats'
+				}
+			}
+		],
+		now
+	).state;
+	const omittedEdit = structuredClone(withBoth.recipes.find((item) => item.id === 'grandma-pie')!);
+	delete omittedEdit.source;
+	delete omittedEdit.sourceName;
+	omittedEdit.servings = 8;
+	const afterOmittedEdit = applyButlerCommands(
+		withBoth,
+		[{ type: 'recipe.upsert', recipe: omittedEdit }],
+		now
+	).state;
+	const editedPie = afterOmittedEdit.recipes.find((item) => item.id === 'grandma-pie')!;
+	assert.equal(editedPie.servings, 8);
+	assert.equal(editedPie.source, 'https://www.seriouseats.com/apple-pie-recipe');
+	assert.equal(editedPie.sourceName, 'Grandma & Serious Eats');
+	assert.ok(validateAppState(afterOmittedEdit));
+
+	// 3. Unsafe URL schemes and credentialed URLs fail ButlerCommandSchema.
+	for (const unsafeSource of [
+		'javascript:alert(1)',
+		'JavaScript:alert(document.cookie)',
+		'java\nscript:alert(1)',
+		'data:text/html,<svg onload=alert(1)>',
+		'vbscript:msgbox(1)',
+		'http://insecure.example/recipe',
+		'file:///etc/passwd',
+		'ftp://files.example/recipe.txt',
+		'//evil.example/recipe',
+		'https://user:pass@recipes.example/pie'
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, id: 'bad', source: unsafeSource }
+			}).success,
+			false,
+			`expected ButlerCommandSchema to reject ${unsafeSource}`
+		);
+	}
+	assert.doesNotThrow(() => z.toJSONSchema(ButlerResponseSchema));
 });
 
 test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
@@ -2563,7 +2664,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get apiKey() { return apiKey; },
 		set apiKey(v: string) { apiKey = v; },
 		get selected() { return selected; },
-		set selected(v: typeof selected) { selected = v; },
+		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -2577,7 +2678,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get activeButlerRecipe() { return activeButlerRecipe; },
 		get cookingSteps() { return cookingSteps; },
 		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
-		set recipeToDelete(v: typeof recipeToDelete) { recipeToDelete = v; },
+		set recipeToDelete(v: typeof recipeToDelete) { recipeToDeleteId = v?.id ?? null; },
 		set deletePassword(v: string) { deletePassword = v; },
 		setButlerChat(v: any) { butlerChat = v; },
 		askBasilFromRecipe,
@@ -2645,6 +2746,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 			if (id === '@lucide/svelte') return iconProxy;
 			if (id === '#lib/focus.ts') {
 				return {
+					activeFocusedElement: () => null,
 					focusTrap: () => ({}),
 					busyAction: () => ({}),
 					focusHandoff: () => ({})
@@ -3109,7 +3211,7 @@ test('ButlerCommandSchema enforces public HTTPS source URLs and saved-recipe imp
 		'http://example.com/recipe',
 		'javascript:alert(1)',
 		'https://user:pass@example.com/recipe',
-		'not-a-valid-url',
+		'https://[not-a-valid-url]',
 		`https://example.com/${'a'.repeat(4000)}`
 	]) {
 		assert.equal(

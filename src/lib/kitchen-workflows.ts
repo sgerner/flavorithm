@@ -2038,6 +2038,7 @@ function withPreferencesRatings(
 function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
 		'source',
+		'sourceName',
 		'provenance',
 		'importNotes',
 		'nutritionStale',
@@ -2068,9 +2069,6 @@ export function upsertRecipe(
 		if (recipe.saved === undefined && previous.saved !== undefined) {
 			updated.saved = previous.saved;
 		}
-		if (!options?.replaceSource && recipe.source === undefined && previous.source !== undefined) {
-			updated.source = previous.source;
-		}
 		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
 			updated.importNotes = [...previous.importNotes];
 		}
@@ -2082,6 +2080,22 @@ export function upsertRecipe(
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
+	}
+	if (recipe.source === undefined) {
+		if (!options?.replaceSource && previous?.source) updated.source = previous.source;
+		else delete updated.source;
+	} else {
+		const trimmedSource = recipe.source.trim();
+		if (trimmedSource) updated.source = trimmedSource;
+		else delete updated.source;
+	}
+	if (recipe.sourceName === undefined) {
+		if (!options?.replaceSource && previous?.sourceName) updated.sourceName = previous.sourceName;
+		else delete updated.sourceName;
+	} else {
+		const trimmedSourceName = recipe.sourceName.trim().slice(0, 200);
+		if (trimmedSourceName) updated.sourceName = trimmedSourceName;
+		else delete updated.sourceName;
 	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
