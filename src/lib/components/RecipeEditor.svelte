@@ -181,7 +181,7 @@
 		pasteStepsOpen = false;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function handleStepPaste(event: ClipboardEvent, index: number) {
 		const text = event.clipboardData?.getData('text/plain') ?? '';
@@ -193,7 +193,7 @@
 		draft.steps = applied.steps;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function addIngredient(afterIndex?: number) {
 		const after = afterIndex ?? draft.ingredients.length - 1;

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { completeMeal, refreshRecipeShopping, upsertMeal } from '../src/lib/kitchen-workflows.ts';
+import { formatRecipeShareText } from '../src/lib/recipe-collection.ts';
 import {
 	applyPastedSteps,
 	createDraftBaseline,
@@ -2345,6 +2346,7 @@ test('parseStructuredRecipeText extracts structured recipe text locally without 
 		[
 			'https://recipes.example.com/herbed-soup',
 			'Herbed Water Broth',
+			'Prep: 15 min · Whisk herbs into warm water.',
 			'Ingredients:',
 			'1 cup water',
 			'1 pinch sea salt',
@@ -2354,7 +2356,56 @@ test('parseStructuredRecipeText extracts structured recipe text locally without 
 	);
 	assert.ok(withBareSourceUrl);
 	assert.equal(withBareSourceUrl.recipe.title, 'Herbed Water Broth');
+	assert.equal(withBareSourceUrl.recipe.description, 'Prep: 15 min · Whisk herbs into warm water.');
+	assert.equal(withBareSourceUrl.recipe.time, 30);
 	assert.equal(withBareSourceUrl.recipe.source, 'https://recipes.example.com/herbed-soup');
+
+	const sharedText = formatRecipeShareText({
+		id: 'shared-1',
+		title: 'Lemon Herb Orzo',
+		description: 'Bright weeknight skillet orzo.',
+		image: '',
+		time: 25,
+		servings: 3,
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['weeknight', 'vegetarian'],
+		ingredients: [
+			{ name: 'orzo', quantity: 1.5, unit: 'cup' },
+			{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+		],
+		steps: ['Toast orzo in olive oil.', 'Simmer with broth and finish with lemon juice.'],
+		nutrition: {
+			calories: 320,
+			fat: 8,
+			saturatedFat: 1,
+			sodium: 410,
+			carbs: 52,
+			fiber: 3,
+			sugar: 2,
+			protein: 9
+		},
+		source: 'https://recipes.example.com/lemon-orzo',
+		saved: true
+	});
+	const roundTrippedShare = parseStructuredRecipeText(sharedText);
+	assert.ok(roundTrippedShare);
+	assert.equal(roundTrippedShare.recipe.title, 'Lemon Herb Orzo');
+	assert.equal(roundTrippedShare.recipe.description, 'Bright weeknight skillet orzo.');
+	assert.equal(roundTrippedShare.recipe.time, 25);
+	assert.equal(roundTrippedShare.recipe.servings, 3);
+	assert.equal(roundTrippedShare.recipe.cuisine, 'Mediterranean');
+	assert.equal(roundTrippedShare.recipe.difficulty, 'Easy');
+	assert.deepEqual(roundTrippedShare.recipe.tags, ['weeknight', 'vegetarian']);
+	assert.equal(roundTrippedShare.recipe.source, 'https://recipes.example.com/lemon-orzo');
+	assert.deepEqual(roundTrippedShare.recipe.ingredients, [
+		{ name: 'orzo', quantity: 1.5, unit: 'cup' },
+		{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+	]);
+	assert.deepEqual(roundTrippedShare.recipe.steps, [
+		'Toast orzo in olive oil.',
+		'Simmer with broth and finish with lemon juice.'
+	]);
 });
 
 test('parseStructuredRecipeText honors #177 colon headers, yield container rules, and #226 bracketed category markers in linear time', () => {

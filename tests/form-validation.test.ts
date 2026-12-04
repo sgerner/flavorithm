@@ -3850,6 +3850,7 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 		pasteStepsText: string;
 		readonly pasteStepsOpen: boolean;
 		readonly pasteStepsError: string;
+		setDraftFormEl: (el: HTMLFormElement) => void;
 		commitPastedSteps: () => Promise<void>;
 		handleStepPaste: (event: ClipboardEvent, index: number) => Promise<void>;
 		saveDraft: (event: SubmitEvent) => Promise<void>;
@@ -3862,6 +3863,7 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 			set pasteStepsText(v: string) { pasteStepsText = v; },
 			get pasteStepsOpen() { return pasteStepsOpen; },
 			get pasteStepsError() { return pasteStepsError; },
+			setDraftFormEl: (el: HTMLFormElement) => { draftFormEl = el; },
 			commitPastedSteps,
 			handleStepPaste,
 			saveDraft
@@ -3896,6 +3898,25 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 		);
 	});
 	try {
+		const focusedStepIndices: number[] = [];
+		importApi.setDraftFormEl({
+			querySelectorAll: (selector: string) =>
+				selector === '.draft-step'
+					? Array.from({ length: 5 }, (_, rowIdx) => ({
+							scrollIntoView: () => {},
+							querySelector: (inner: string) =>
+								inner === 'textarea'
+									? {
+											scrollIntoView: () => {},
+											focus: () => {
+												focusedStepIndices.push(rowIdx);
+											}
+										}
+									: null
+						}))
+					: []
+		} as unknown as HTMLFormElement);
+
 		await importApi.handleStepPaste(
 			{
 				clipboardData: {
@@ -3907,14 +3928,20 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 			0
 		);
 		assert.deepEqual(session.draft?.steps, ['Whisk marinade.', 'Bake 20 minutes.']);
+		assert.deepEqual(focusedStepIndices, [0]);
 
-		importApi.pasteStepsText = '3. Rest 5 minutes before slicing.';
+		importApi.pasteStepsText = '3. Rest 5 minutes.';
+		await importApi.commitPastedSteps();
+		assert.deepEqual(focusedStepIndices, [0, 2]);
+
+		importApi.pasteStepsText = '4. Slice and serve.';
 		await importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
 		assert.equal(savedImportRecipes.length, 1);
 		assert.deepEqual(savedImportRecipes[0].steps, [
 			'Whisk marinade.',
 			'Bake 20 minutes.',
-			'Rest 5 minutes before slicing.'
+			'Rest 5 minutes.',
+			'Slice and serve.'
 		]);
 	} finally {
 		disposeImport();

@@ -235,7 +235,7 @@
 		if (!alive) return;
 		const row =
 			draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function handleStepPaste(event: ClipboardEvent, index: number) {
 		const draft = session.draft;
@@ -250,7 +250,7 @@
 		if (!alive) return;
 		const row =
 			draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function uploadCover(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -1338,8 +1338,6 @@
 				use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
 				onclick={() => {
 					session.reviewingDraft = false;
-					pasteStepsOpen = false;
-					pasteStepsText = '';
 					pasteStepsError = '';
 					draftSubmitted = false;
 					error = '';

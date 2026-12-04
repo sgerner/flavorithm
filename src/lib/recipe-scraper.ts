@@ -12,6 +12,7 @@ export type ScrapedRecipeMetadata = {
 	image: string;
 	yield: string;
 	time: number;
+	difficulty?: string;
 	cuisine?: string;
 	tags?: string[];
 	ingredients: string[];
@@ -1379,7 +1380,11 @@ export function buildStructuredRecipeDraft(
 				.filter(Boolean)
 		)
 	].slice(0, 30);
-	const difficulty = inferDifficulty(time, steps.length, ingredients.length);
+	const difficulty =
+		decodeRecipeText(source.difficulty ?? '')
+			.replace(/\s+/g, ' ')
+			.trim()
+			.slice(0, 80) || inferDifficulty(time, steps.length, ingredients.length);
 
 	const uniqueIngredientNotes = [...new Set(ingredientNotes)];
 	const availableIngredientSlots = Math.max(0, MAX_ASSUMPTIONS - notes.length);
@@ -1514,9 +1519,15 @@ type ExtractedTextMeta = {
 	totalMinutes: number;
 	prepMinutes: number;
 	cookMinutes: number;
+	difficulty: string;
 	cuisine: string;
+	tags: string[];
 	sourceUrl: string;
 };
+
+const BARE_DIFFICULTY_PATTERN = /^(?:easy|medium|hard|beginner|intermediate|advanced)$/i;
+const LEADING_STEP_VERB_PATTERN =
+	/^(?:whisk|mix|stir|bake|cook|heat|add|combine|pour|preheat|season|bring|simmer|boil|roast|fry|saute|sauté|chop|slice|dice|mince|fold|beat|toss|serve|let|set|place|transfer|remove|drain|rinse)\b/i;
 
 function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 	const unwrapped = unwrapHeadingText(line);
@@ -1532,63 +1543,107 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 		if (candidate && !meta.sourceUrl) meta.sourceUrl = candidate;
 		return true;
 	}
+	const tagsLineMatch = /^tags?\s*:\s*(\S.*)$/i.exec(unwrapped);
+	if (tagsLineMatch) {
+		const parsedTags = tagsLineMatch[1]
+			.split(',')
+			.map((tag) => tag.trim())
+			.filter(Boolean);
+		if (parsedTags.length > 0) {
+			meta.tags.push(...parsedTags);
+			return true;
+		}
+	}
 	const segments = unwrapped
 		.split(/[|•·]/)
 		.map((part) => part.trim())
 		.filter(Boolean);
 	if (segments.length === 0) return false;
 
+	let stagedYield = '';
+	let stagedTotalMinutes = 0;
+	let stagedPrepMinutes = 0;
+	let stagedCookMinutes = 0;
+	let stagedDifficulty = '';
+	let stagedCuisine = '';
+	const stagedTags: string[] = [];
+	const bareCuisines: string[] = [];
+	let hasTimeOrYield = false;
 	let matchedCount = 0;
+
 	for (const segment of segments) {
-		const cuisineMatch = /^cuisine\s*:\s*(.+)$/i.exec(segment);
+		const cuisineMatch = /^cuisine\s*:\s*(\S.*)$/i.exec(segment);
 		if (cuisineMatch) {
-			if (!meta.cuisine) meta.cuisine = cuisineMatch[1].trim();
+			if (!stagedCuisine) stagedCuisine = cuisineMatch[1].trim();
 			matchedCount += 1;
 			continue;
 		}
-		if (/^(?:difficulty|skill(?:\s+level)?|course|category|author)\s*:\s*.+$/i.test(segment)) {
+		const difficultyMatch = /^(?:difficulty|skill(?:\s+level)?)\s*:\s*(\S.*)$/i.exec(segment);
+		if (difficultyMatch) {
+			if (!stagedDifficulty) stagedDifficulty = difficultyMatch[1].trim();
 			matchedCount += 1;
 			continue;
 		}
-		const yieldMatch = /^(?:servings?|serves?|yields?|makes|portions?)\s*[:\-–—]?\s*(.+)$/i.exec(
-			segment
-		);
+		const segTagsMatch = /^tags?\s*:\s*(\S.*)$/i.exec(segment);
+		if (segTagsMatch) {
+			stagedTags.push(
+				...segTagsMatch[1]
+					.split(',')
+					.map((tag) => tag.trim())
+					.filter(Boolean)
+			);
+			matchedCount += 1;
+			continue;
+		}
+		if (/^(?:course|category|author)\s*:\s*\S.*$/i.test(segment)) {
+			matchedCount += 1;
+			continue;
+		}
+		const yieldMatch =
+			/^(?:servings?|serves?|yields?|makes|portions?)(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
 		if (yieldMatch) {
 			const candidate = yieldMatch[1].trim();
 			if (!parseRecipeServings(candidate).inferred || parseLeadingNumber(candidate) !== undefined) {
-				if (!meta.yieldText) meta.yieldText = candidate;
+				if (!stagedYield) stagedYield = candidate;
+				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
 			}
 		}
 		if (/^\d+(?:\s*(?:[-–—]|to)\s*\d+)?\s+(?:servings?|portions?)$/i.test(segment)) {
-			if (!meta.yieldText) meta.yieldText = segment;
+			if (!stagedYield) stagedYield = segment;
+			hasTimeOrYield = true;
 			matchedCount += 1;
 			continue;
 		}
-		const prepMatch = /^prep(?:\s+time)?\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		const prepMatch = /^prep(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
 		if (prepMatch) {
 			const mins = parseDurationMinutes(prepMatch[1]);
 			if (mins > 0) {
-				meta.prepMinutes += mins;
+				stagedPrepMinutes += mins;
+				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
 			}
 		}
-		const cookMatch = /^cook(?:\s+time)?\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		const cookMatch = /^cook(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
 		if (cookMatch) {
 			const mins = parseDurationMinutes(cookMatch[1]);
 			if (mins > 0) {
-				meta.cookMinutes += mins;
+				stagedCookMinutes += mins;
+				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
 			}
 		}
-		const totalMatch = /^(?:total(?:\s+time)?|time|ready\s+in)\s*[:\-–—]?\s*(.+)$/i.exec(segment);
+		const totalMatch = /^(?:total(?:\s+time)?|time|ready\s+in)(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(
+			segment
+		);
 		if (totalMatch) {
 			const mins = parseDurationMinutes(totalMatch[1]);
 			if (mins > 0) {
-				meta.totalMinutes = mins;
+				stagedTotalMinutes = mins;
+				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
 			}
@@ -1600,13 +1655,48 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 				segment
 			)
 		) {
-			if (!meta.totalMinutes) meta.totalMinutes = bareDuration;
+			if (!stagedTotalMinutes) stagedTotalMinutes = bareDuration;
+			hasTimeOrYield = true;
 			matchedCount += 1;
 			continue;
 		}
+		if (segments.length >= 2 && BARE_DIFFICULTY_PATTERN.test(segment)) {
+			if (!stagedDifficulty) {
+				stagedDifficulty = `${segment[0].toUpperCase()}${segment.slice(1).toLowerCase()}`;
+			}
+			matchedCount += 1;
+			continue;
+		}
+		if (
+			segments.length >= 2 &&
+			segment.length <= 40 &&
+			!/\d/.test(segment) &&
+			/\p{L}/u.test(segment) &&
+			/^[\p{L}\s'’&-]+$/u.test(segment) &&
+			segment.split(/\s+/).length <= 3 &&
+			!LEADING_STEP_VERB_PATTERN.test(segment)
+		) {
+			bareCuisines.push(segment);
+		}
 	}
 
-	return matchedCount === segments.length;
+	if (hasTimeOrYield && bareCuisines.length <= 1) {
+		matchedCount += bareCuisines.length;
+		if (bareCuisines.length === 1 && !stagedCuisine) {
+			stagedCuisine = bareCuisines[0];
+		}
+	}
+
+	if (matchedCount !== segments.length) return false;
+
+	if (stagedYield && !meta.yieldText) meta.yieldText = stagedYield;
+	if (stagedTotalMinutes > 0 && !meta.totalMinutes) meta.totalMinutes = stagedTotalMinutes;
+	if (stagedPrepMinutes > 0) meta.prepMinutes += stagedPrepMinutes;
+	if (stagedCookMinutes > 0) meta.cookMinutes += stagedCookMinutes;
+	if (stagedDifficulty && !meta.difficulty) meta.difficulty = stagedDifficulty;
+	if (stagedCuisine && !meta.cuisine) meta.cuisine = stagedCuisine;
+	if (stagedTags.length > 0) meta.tags.push(...stagedTags);
+	return true;
 }
 
 export function parseStructuredRecipeText(
@@ -1624,7 +1714,9 @@ export function parseStructuredRecipeText(
 		totalMinutes: 0,
 		prepMinutes: 0,
 		cookMinutes: 0,
+		difficulty: '',
 		cuisine: '',
+		tags: [],
 		sourceUrl: ''
 	};
 
@@ -1762,7 +1854,9 @@ export function parseStructuredRecipeText(
 			image: '',
 			yield: meta.yieldText,
 			time,
+			...(meta.difficulty ? { difficulty: meta.difficulty } : {}),
 			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
+			...(meta.tags.length > 0 ? { tags: meta.tags } : {}),
 			ingredients: filteredIngredientLines,
 			steps: normalizedSteps
 		},

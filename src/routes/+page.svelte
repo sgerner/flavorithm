@@ -5644,7 +5644,13 @@
 				throw err;
 			}
 		}
-		if (!input.image && !explicitUrl && trimmedPrompt) {
+		if (
+			!input.image &&
+			!explicitUrl &&
+			trimmedPrompt &&
+			!extractedPrompt?.urlCount &&
+			!extractedPrompt?.hasUnsupportedScheme
+		) {
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
 				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
