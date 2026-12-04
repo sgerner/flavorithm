@@ -71,6 +71,7 @@ const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 const DEFAULT_MAX_TOTAL_RETRY_DELAY_MS = 180_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const USER_AGENT = 'flavorithm-publish-gate';
 
 /**
  * @param {string | undefined} rawValue
@@ -162,6 +163,21 @@ function sleep(ms) {
 }
 
 /**
+ * @param {RetryBudget} retryBudget
+ * @param {number} attempt
+ * @param {number | null} [retryAfterMs]
+ * @returns {number | null}
+ */
+function reserveRetryDelayMs(retryBudget, attempt, retryAfterMs = null) {
+	const rawDelayMs = retryAfterMs !== null ? retryAfterMs : retryBudget.baseDelayMs * 2 ** attempt;
+	const cappedDelayMs = Math.min(rawDelayMs, retryBudget.maxRetryDelayMs);
+	if (cappedDelayMs > 0 && retryBudget.remainingSleepMs <= 0) return null;
+	const delayMs = Math.min(cappedDelayMs, retryBudget.remainingSleepMs);
+	retryBudget.remainingSleepMs -= delayMs;
+	return delayMs;
+}
+
+/**
  * @param {URL | string} url
  * @param {RequestInit} init
  * @param {{
@@ -185,29 +201,16 @@ async function fetchWithRetry(url, init, { fetchImpl, retryBudget }) {
 			if (!isRetryableStatus || attempt === retryBudget.maxRetries) {
 				return response;
 			}
-			const rawDelayMs =
-				retryAfterMs !== null ? retryAfterMs : retryBudget.baseDelayMs * 2 ** attempt;
-			const cappedDelayMs = Math.min(rawDelayMs, retryBudget.maxRetryDelayMs);
-			if (cappedDelayMs > 0 && retryBudget.remainingSleepMs <= 0) {
-				return response;
-			}
-			const delayMs = Math.min(cappedDelayMs, retryBudget.remainingSleepMs);
-			retryBudget.remainingSleepMs -= delayMs;
+			const delayMs = reserveRetryDelayMs(retryBudget, attempt, retryAfterMs);
+			if (delayMs === null) return response;
 			await response.body?.cancel().catch(() => {});
 			await sleep(delayMs);
 		} catch (error) {
 			if (isRedirectError(error) || attempt === retryBudget.maxRetries) {
 				throw error;
 			}
-			const cappedDelayMs = Math.min(
-				retryBudget.baseDelayMs * 2 ** attempt,
-				retryBudget.maxRetryDelayMs
-			);
-			if (cappedDelayMs > 0 && retryBudget.remainingSleepMs <= 0) {
-				throw error;
-			}
-			const delayMs = Math.min(cappedDelayMs, retryBudget.remainingSleepMs);
-			retryBudget.remainingSleepMs -= delayMs;
+			const delayMs = reserveRetryDelayMs(retryBudget, attempt);
+			if (delayMs === null) throw error;
 			await sleep(delayMs);
 		}
 	}
@@ -265,6 +268,87 @@ function isNewerRun(candidate, current) {
 }
 
 /**
+ * @param {URL} githubApiBase
+ * @param {string} repository
+ * @param {string} endpointPath
+ * @returns {URL}
+ */
+function buildGithubRepoUrl(githubApiBase, repository, endpointPath) {
+	const baseHref = githubApiBase.href.replace(/\/+$/, '');
+	const [owner, repo] = repository.split('/');
+	return new URL(`${baseHref}/repos/${owner}/${repo}/${endpointPath}`);
+}
+
+/**
+ * @param {URL} url
+ * @param {{ token: string; fetchImpl: typeof fetch; retryBudget: RetryBudget }} options
+ * @returns {Promise<Response>}
+ */
+function fetchGithubApi(url, { token, fetchImpl, retryBudget }) {
+	return fetchWithRetry(
+		url,
+		{
+			headers: {
+				Accept: 'application/vnd.github+json',
+				Authorization: `Bearer ${token}`,
+				'X-GitHub-Api-Version': '2022-11-28',
+				'User-Agent': USER_AGENT
+			},
+			redirect: 'error'
+		},
+		{ fetchImpl, retryBudget }
+	);
+}
+
+/**
+ * @param {URL} url
+ * @param {{ accept: string; scheme: 'Basic' | 'Bearer'; secret: string; fetchImpl: typeof fetch; retryBudget: RetryBudget }} options
+ * @returns {Promise<Response>}
+ */
+async function fetchGhcr(url, { accept, scheme, secret, fetchImpl, retryBudget }) {
+	try {
+		return await fetchWithRetry(
+			url,
+			{
+				headers: {
+					Accept: accept,
+					Authorization: `${scheme} ${secret}`,
+					'User-Agent': USER_AGENT
+				},
+				redirect: 'error'
+			},
+			{ fetchImpl, retryBudget }
+		);
+	} catch (error) {
+		const rawMessage = error instanceof Error ? error.message : String(error);
+		throw new Error(redactSecret(rawMessage, secret), { cause: undefined });
+	}
+}
+
+/**
+ * @param {{ event?: unknown; head_branch?: unknown; head_repository?: unknown }} run
+ * @param {string} repository
+ * @returns {string | null}
+ */
+function getMainPushRejectionReason(run, repository) {
+	if (run.event !== 'push') return `ignoring ${run.event || 'non-push'} workflow_run`;
+	if (run.head_branch !== 'main') return `ignoring branch ${run.head_branch || 'unknown'}`;
+	const headRepo =
+		run.head_repository && typeof run.head_repository === 'object'
+			? /** @type {{ fork?: unknown; full_name?: unknown }} */ (run.head_repository)
+			: null;
+	if (
+		!headRepo ||
+		headRepo.fork === true ||
+		typeof headRepo.full_name !== 'string' ||
+		headRepo.full_name.toLowerCase() !== repository.toLowerCase()
+	) {
+		return 'ignoring fork or external repository workflow_run';
+	}
+	return null;
+}
+
+/**
  * @param {{
  *   githubApiBase: URL;
  *   repository: string;
@@ -283,22 +367,8 @@ async function checkMainAncestry({
 	fetchImpl,
 	retryBudget
 }) {
-	const baseHref = githubApiBase.href.replace(/\/+$/, '');
-	const [owner, repo] = repository.split('/');
-	const compareUrl = new URL(`${baseHref}/repos/${owner}/${repo}/compare/main...${headSha}`);
-	const response = await fetchWithRetry(
-		compareUrl,
-		{
-			headers: {
-				Accept: 'application/vnd.github+json',
-				Authorization: `Bearer ${token}`,
-				'X-GitHub-Api-Version': '2022-11-28',
-				'User-Agent': 'flavorithm-publish-gate'
-			},
-			redirect: 'error'
-		},
-		{ fetchImpl, retryBudget }
-	);
+	const compareUrl = buildGithubRepoUrl(githubApiBase, repository, `compare/main...${headSha}`);
+	const response = await fetchGithubApi(compareUrl, { token, fetchImpl, retryBudget });
 	if (response.status === 404) {
 		await response.body?.cancel().catch(() => {});
 		return {
@@ -339,10 +409,8 @@ async function fetchWorkflowRuns({
 	fetchImpl,
 	retryBudget
 }) {
-	const baseHref = githubApiBase.href.replace(/\/+$/, '');
-	const [owner, repo] = repository.split('/');
 	const makePageUrl = (/** @type {number} */ page) => {
-		const url = new URL(`${baseHref}/repos/${owner}/${repo}/actions/runs`);
+		const url = buildGithubRepoUrl(githubApiBase, repository, 'actions/runs');
 		url.searchParams.set('head_sha', headSha);
 		url.searchParams.set('event', 'push');
 		url.searchParams.set('branch', 'main');
@@ -361,19 +429,7 @@ async function fetchWorkflowRuns({
 		if (page > MAX_PAGES) {
 			throw new Error('Exceeded pagination limit while listing GitHub workflow runs.');
 		}
-		const response = await fetchWithRetry(
-			nextUrl,
-			{
-				headers: {
-					Accept: 'application/vnd.github+json',
-					Authorization: `Bearer ${token}`,
-					'X-GitHub-Api-Version': '2022-11-28',
-					'User-Agent': 'flavorithm-publish-gate'
-				},
-				redirect: 'error'
-			},
-			{ fetchImpl, retryBudget }
-		);
+		const response = await fetchGithubApi(nextUrl, { token, fetchImpl, retryBudget });
 		if (!response.ok) {
 			throw new Error(`GitHub workflow runs request failed (${response.status}).`);
 		}
@@ -432,25 +488,13 @@ async function checkGhcrTagExists({
 	tokenUrl.searchParams.set('scope', `repository:${imageRepository}:pull`);
 
 	const basicCredentials = Buffer.from(`${actor}:${token}`, 'utf8').toString('base64');
-	/** @type {Response} */
-	let tokenResponse;
-	try {
-		tokenResponse = await fetchWithRetry(
-			tokenUrl,
-			{
-				headers: {
-					Accept: 'application/json',
-					Authorization: `Basic ${basicCredentials}`,
-					'User-Agent': 'flavorithm-publish-gate'
-				},
-				redirect: 'error'
-			},
-			{ fetchImpl, retryBudget }
-		);
-	} catch (error) {
-		const rawMessage = error instanceof Error ? error.message : String(error);
-		throw new Error(redactSecret(rawMessage, basicCredentials), { cause: undefined });
-	}
+	const tokenResponse = await fetchGhcr(tokenUrl, {
+		accept: 'application/json',
+		scheme: 'Basic',
+		secret: basicCredentials,
+		fetchImpl,
+		retryBudget
+	});
 	if (!tokenResponse.ok) {
 		throw new Error(`GHCR token login failed (${tokenResponse.status}).`);
 	}
@@ -463,25 +507,13 @@ async function checkGhcrTagExists({
 	}
 
 	const manifestUrl = new URL(`${baseHref}/v2/${imageRepository}/manifests/${tag}`);
-	/** @type {Response} */
-	let manifestResponse;
-	try {
-		manifestResponse = await fetchWithRetry(
-			manifestUrl,
-			{
-				headers: {
-					Accept: MANIFEST_ACCEPT_HEADER,
-					Authorization: `Bearer ${registryToken}`,
-					'User-Agent': 'flavorithm-publish-gate'
-				},
-				redirect: 'error'
-			},
-			{ fetchImpl, retryBudget }
-		);
-	} catch (error) {
-		const rawMessage = error instanceof Error ? error.message : String(error);
-		throw new Error(redactSecret(rawMessage, registryToken), { cause: undefined });
-	}
+	const manifestResponse = await fetchGhcr(manifestUrl, {
+		accept: MANIFEST_ACCEPT_HEADER,
+		scheme: 'Bearer',
+		secret: registryToken,
+		fetchImpl,
+		retryBudget
+	});
 	if (manifestResponse.status === 200) {
 		await manifestResponse.body?.cancel().catch(() => {});
 		return true;
@@ -569,19 +601,8 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 			throw new Error('Event payload does not contain a workflow_run object.');
 		}
 
-		if (workflowRun.event !== 'push') {
-			return { ready: false, reason: `ignoring ${workflowRun.event || 'non-push'} workflow_run` };
-		}
-		if (workflowRun.head_branch !== 'main') {
-			return { ready: false, reason: `ignoring branch ${workflowRun.head_branch || 'unknown'}` };
-		}
-		if (
-			workflowRun.head_repository?.fork === true ||
-			typeof workflowRun.head_repository?.full_name !== 'string' ||
-			workflowRun.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
-		) {
-			return { ready: false, reason: 'ignoring fork or external repository workflow_run' };
-		}
+		const rejectionReason = getMainPushRejectionReason(workflowRun, repository);
+		if (rejectionReason !== null) return { ready: false, reason: rejectionReason };
 
 		if (
 			typeof workflowRun.head_sha !== 'string' ||
@@ -614,22 +635,9 @@ export async function verifyPublishGates({ env = process.env, event, fetchImpl =
 
 	for (const rawRun of runs) {
 		if (!rawRun || typeof rawRun !== 'object') continue;
-		const run =
-			/** @type {Record<string, unknown> & { head_repository?: { fork?: unknown; full_name?: unknown } | null }} */ (
-				rawRun
-			);
+		const run = /** @type {Record<string, unknown>} */ (rawRun);
 		if (typeof run.head_sha !== 'string' || run.head_sha.toLowerCase() !== headSha) continue;
-		if (run.event !== 'push') continue;
-		if (run.head_branch !== 'main') continue;
-		if (
-			!run.head_repository ||
-			typeof run.head_repository !== 'object' ||
-			run.head_repository.fork === true ||
-			typeof run.head_repository.full_name !== 'string' ||
-			run.head_repository.full_name.toLowerCase() !== repository.toLowerCase()
-		) {
-			continue;
-		}
+		if (getMainPushRejectionReason(run, repository) !== null) continue;
 		const normalizedPath = normalizeWorkflowPath(run.path);
 		if (!requiredPaths.has(normalizedPath)) continue;
 		if (typeof run.run_number !== 'number' || !Number.isFinite(run.run_number)) {
