@@ -599,6 +599,151 @@ test('mid-TTL revoked Codex token refreshes once, rebuilds codexSubscriptionFetc
 	assert.equal(oauth.listChatGPTAccounts(owner.userId)[0]?.connected, false);
 });
 
+test('readable expired attempts verify session and origin binding before returning 410 or deleting, and corrupt-row cleanup skips active leases', async (t) => {
+	const { createCipheriv, randomBytes } = await import('node:crypto');
+	const owner = await user();
+	const secondLogin = await db.loginUser(owner.user.email, 'correct horse battery');
+	const secondSessionBinding = db.getSessionBinding(secondLogin.token)!;
+	const stranger = await user();
+	const f = fixture();
+	let now = Date.now();
+	t.mock.method(Date, 'now', () => now);
+
+	// 1. Readable expired attempt: wrong session, wrong origin, or wrong user must return 404 without deleting the row.
+	const expired = await device.startCodexDevice(owner, f.fetcher);
+	now = expired.expiresAt + 1;
+
+	const wrongSessionInput = {
+		...owner,
+		sessionBinding: secondSessionBinding,
+		loginId: expired.loginId
+	};
+	await assert.rejects(device.pollCodexDevice(wrongSessionInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(wrongSessionInput), { status: 404 });
+	assert.ok(
+		storage.getCodexDeviceAttemptMeta(expired.loginId),
+		'expired readable attempt is retained when sessionBinding does not match'
+	);
+
+	const wrongOriginInput = {
+		...owner,
+		appUrl: new URL('https://other.flavorithm.example'),
+		loginId: expired.loginId
+	};
+	await assert.rejects(device.pollCodexDevice(wrongOriginInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(wrongOriginInput), { status: 404 });
+	assert.ok(
+		storage.getCodexDeviceAttemptMeta(expired.loginId),
+		'expired readable attempt is retained when origin does not match'
+	);
+
+	const wrongUserInput = { ...stranger, loginId: expired.loginId };
+	await assert.rejects(device.pollCodexDevice(wrongUserInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(wrongUserInput), { status: 404 });
+	assert.ok(storage.getCodexDeviceAttemptMeta(expired.loginId));
+
+	// Matching user + session + origin returns 410 and deletes the expired row.
+	await assert.rejects(device.pollCodexDevice({ ...owner, loginId: expired.loginId }, f.fetcher), {
+		status: 410
+	});
+	assert.equal(storage.getCodexDeviceAttemptMeta(expired.loginId), null);
+
+	const expiredCancel = await device.startCodexDevice(owner, f.fetcher);
+	now = expiredCancel.expiresAt + 1;
+	assert.throws(() => device.cancelCodexDevice({ ...owner, loginId: expiredCancel.loginId }), {
+		status: 410
+	});
+	assert.equal(storage.getCodexDeviceAttemptMeta(expiredCancel.loginId), null);
+
+	// 2. Restore cleanup with an active lease: unreadable attempts are never deleted while leased.
+	const restored = await device.startCodexDevice(owner, f.fetcher);
+	const rawRow = db
+		.getDatabase()
+		.prepare('SELECT envelope FROM codex_device_attempts WHERE id = ?')
+		.get(restored.loginId) as { envelope: string };
+	const decryptedPayload = storage.getCodexDeviceAttempt(restored.loginId)!.payload;
+
+	const missingRestoreKey = randomBytes(32);
+	const iv = randomBytes(12);
+	const cipher = createCipheriv('aes-256-gcm', missingRestoreKey, iv);
+	cipher.setAAD(
+		Buffer.from(`flavorithm:chatgpt:local-pending:${owner.userId}:device:${restored.loginId}`)
+	);
+	const ciphertext = Buffer.concat([cipher.update(decryptedPayload, 'utf8'), cipher.final()]);
+	const restoredEnvelope = JSON.stringify({
+		iv: iv.toString('base64url'),
+		tag: cipher.getAuthTag().toString('base64url'),
+		data: ciphertext.toString('base64url')
+	});
+	assert.notEqual(restoredEnvelope, rawRow.envelope);
+	db.getDatabase()
+		.prepare('UPDATE codex_device_attempts SET envelope = ? WHERE id = ?')
+		.run(restoredEnvelope, restored.loginId);
+
+	now += 6_000;
+	assert.equal(
+		storage.claimCodexDeviceAttempt(restored.loginId, 'active-restore-worker', now + 5_000),
+		true
+	);
+	const restoredInput = { ...owner, loginId: restored.loginId };
+	await assert.rejects(device.pollCodexDevice(restoredInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(restoredInput), { status: 404 });
+	assert.equal(
+		storage.getCodexDeviceAttemptMeta(restored.loginId)?.leaseToken,
+		'active-restore-worker',
+		'unreadable attempt with an active lease is retained across poll and cancel'
+	);
+
+	// Even if expires_at has passed while the lease is still active, corrupt-row cleanup skips the leased row.
+	db.getDatabase()
+		.prepare('UPDATE codex_device_attempts SET expires_at = ? WHERE id = ?')
+		.run(now - 1, restored.loginId);
+	await assert.rejects(device.pollCodexDevice(restoredInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(restoredInput), { status: 404 });
+	assert.equal(
+		storage.getCodexDeviceAttemptMeta(restored.loginId)?.leaseToken,
+		'active-restore-worker'
+	);
+	db.getDatabase()
+		.prepare('UPDATE codex_device_attempts SET expires_at = ? WHERE id = ?')
+		.run(restored.expiresAt, restored.loginId);
+
+	// Restoring FLAVORITHM_OAUTH_ENCRYPTION_KEY recovers the preserved attempt via fallback decryption.
+	process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = missingRestoreKey.toString('base64');
+	try {
+		assert.deepEqual(await device.pollCodexDevice(restoredInput, f.fetcher), { pending: true });
+		now += 91_000;
+		const recoveredResult = await device.pollCodexDevice(restoredInput, f.fetcher);
+		assert.equal('connected' in recoveredResult && recoveredResult.connected, true);
+	} finally {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+	}
+
+	// Corrupt envelope with an active lease stays until the lease expires, then cleans up for the owner only.
+	const corrupt = await device.startCodexDevice(owner, f.fetcher);
+	now += 6_000;
+	assert.equal(
+		storage.claimCodexDeviceAttempt(corrupt.loginId, 'active-corrupt-worker', now + 5_000),
+		true
+	);
+	db.getDatabase()
+		.prepare('UPDATE codex_device_attempts SET envelope = ? WHERE id = ?')
+		.run('{"iv":"bad","tag":"bad","data":"bad"}', corrupt.loginId);
+	const corruptInput = { ...owner, loginId: corrupt.loginId };
+	await assert.rejects(device.pollCodexDevice(corruptInput, f.fetcher), { status: 404 });
+	assert.throws(() => device.cancelCodexDevice(corruptInput), { status: 404 });
+	assert.ok(storage.getCodexDeviceAttemptMeta(corrupt.loginId));
+
+	now += 91_000;
+	await assert.rejects(
+		device.pollCodexDevice({ ...stranger, loginId: corrupt.loginId }, f.fetcher),
+		{ status: 404 }
+	);
+	assert.ok(storage.getCodexDeviceAttemptMeta(corrupt.loginId));
+	await assert.rejects(device.pollCodexDevice(corruptInput, f.fetcher), { status: 404 });
+	assert.equal(storage.getCodexDeviceAttemptMeta(corrupt.loginId), null);
+});
+
 test('missing codexAccountId clears credentials only after claiming the refresh lease', async (t) => {
 	const owner = await user();
 	const f = fixture();

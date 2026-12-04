@@ -94,6 +94,7 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -3680,6 +3681,7 @@ function createShoppingPageHarness() {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -4258,4 +4260,49 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('upsertRecipe preserves omitted metadata on existing recipes without inventing defaults and clears zero ratings', () => {
+	const now = new Date('2026-10-22T12:00:00Z');
+	const imported = recipe({
+		id: 'imported-curry',
+		title: 'Coconut Chickpea Curry',
+		servings: 4,
+		saved: true,
+		hidden: true,
+		rating: 5,
+		source: 'https://example.com/chickpea-curry',
+		provenance: 'web-import',
+		importNotes: ['Assumed full-fat coconut milk']
+	});
+	const initial = state({
+		recipes: [imported],
+		preferences: { ...createInitialState().preferences, ratings: { 'imported-curry': 5 } }
+	});
+
+	const minimalUpdate = recipe({
+		id: 'imported-curry',
+		title: 'Spiced Coconut Chickpea Curry',
+		servings: 6
+	});
+	delete minimalUpdate.saved;
+	delete minimalUpdate.hidden;
+	delete minimalUpdate.rating;
+	delete minimalUpdate.source;
+	delete minimalUpdate.provenance;
+	delete minimalUpdate.importNotes;
+
+	const preserved = upsertRecipe(initial, minimalUpdate, now);
+	const updated = preserved.recipes[0]!;
+	assert.equal(updated.saved, true);
+	assert.equal(updated.hidden, true);
+	assert.equal(updated.rating, 5);
+	assert.equal(preserved.preferences.ratings?.['imported-curry'], 5);
+	assert.equal(updated.source, 'https://example.com/chickpea-curry');
+	assert.equal(updated.provenance, 'web-import');
+	assert.deepEqual(updated.importNotes, ['Assumed full-fat coconut milk']);
+
+	const cleared = upsertRecipe(preserved, { ...minimalUpdate, rating: 0 }, now);
+	assert.equal('rating' in cleared.recipes[0]!, false);
+	assert.equal('ratings' in cleared.preferences, false);
 });

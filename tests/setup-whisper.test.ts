@@ -430,7 +430,7 @@ test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails w
 		mkdirSync(stubBin, { recursive: true });
 		mkdirSync(join(workspace, 'deploy', 'skynet'), { recursive: true });
 
-		for (const stub of ['svelte-kit', 'svelte-check', 'tsc']) {
+		for (const stub of ['svelte-kit', 'svelte-check', 'tsc', 'node']) {
 			const stubPath = join(stubBin, stub);
 			writeFileSync(stubPath, '#!/bin/sh\nexit 0\n');
 			chmodSync(stubPath, 0o755);
