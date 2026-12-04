@@ -2492,6 +2492,7 @@ function createShoppingPageHarness() {
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': shoppingSvelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': shoppingSvelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
