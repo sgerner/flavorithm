@@ -34,6 +34,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -1203,6 +1204,7 @@ const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.sve
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
+	'#lib/components/StatusRegion.svelte': { __esModule: true, default: () => {} },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
 	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
@@ -1317,6 +1319,32 @@ test(
 		await flushMicrotasks();
 		assert.equal(doc.activeElement, trigger);
 		assert.deepEqual(trigger.lastFocusOptions, { preventScroll: true });
+	})
+);
+
+test(
+	'focusTrap scrolls the marked initial control into view and restores focus to the opener',
+	withMockDOM(async (doc) => {
+		const trigger = doc.el('button');
+		const dialog = doc.el('div');
+		const close = doc.el('button');
+		const unratedStar = doc.el('button');
+		const selectedStar = doc.el('button');
+		unratedStar.setAttribute('data-dialog-initial-focus', '');
+		unratedStar.setAttribute('tabindex', '-1');
+		selectedStar.setAttribute('data-dialog-initial-focus', '');
+		dialog.append(close, unratedStar, selectedStar);
+		doc.body.append(trigger, dialog);
+		trigger.focus();
+
+		const trap = focusTrap(dialog as unknown as HTMLElement);
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, selectedStar);
+		assert.deepEqual(selectedStar.lastFocusOptions, { preventScroll: false });
+
+		trap.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, trigger);
 	})
 );
 
@@ -2040,6 +2068,101 @@ test(
 );
 
 test(
+	'ModalDialog onescape delegates Escape events with repeat state while keeping X button wired to onclose',
+	withMockDOM(async (doc, win) => {
+		const trigger = doc.el('button', { class: 'new-recipe-trigger' });
+		const editorRoot = doc.el('div');
+		doc.body.append(trigger, editorRoot);
+		trigger.focus();
+
+		let closeCalls = 0;
+		let discardCalls = 0;
+		let confirmingDiscard = false;
+		let windowEscapeCalls = 0;
+		win.addEventListener('keydown', (event) => {
+			if (event.key === 'Escape' && !event.defaultPrevented) {
+				windowEscapeCalls += 1;
+			}
+		});
+
+		const instance = mount(ModalDialog, {
+			target: editorRoot as unknown as Element,
+			props: {
+				label: 'New recipe',
+				onclose: () => {
+					closeCalls += 1;
+					confirmingDiscard = true;
+				},
+				onescape: (event: KeyboardEvent) => {
+					if (event.defaultPrevented) return;
+					event.preventDefault();
+					if (event.repeat) return;
+					if (confirmingDiscard) {
+						discardCalls += 1;
+						return;
+					}
+					confirmingDiscard = true;
+				},
+				children: createRawSnippet(() => ({
+					render: () =>
+						`<div class="editor-inner"><input id="editor-title" /><button type="button" class="keep-editing">Keep editing</button></div>`
+				}))
+			}
+		});
+		flushSync();
+		await flushMicrotasks();
+
+		const dialog = editorRoot.querySelector('[role="dialog"]')!;
+		const closeBtn = dialog.querySelector('.dialog-close')!;
+		const titleInput = dialog.querySelector('#editor-title')!;
+		const keepEditingBtn = dialog.querySelector('.keep-editing')!;
+
+		// 1st Escape inside form stops propagation before window and triggers onescape without calling onclose
+		titleInput.focus();
+		const firstNotPrevented = titleInput.dispatchEvent({
+			type: 'keydown',
+			key: 'Escape',
+			repeat: false,
+			bubbles: true
+		});
+		assert.equal(firstNotPrevented, false);
+		assert.equal(windowEscapeCalls, 0);
+		assert.equal(closeCalls, 0);
+		assert.equal(confirmingDiscard, true);
+		assert.equal(discardCalls, 0);
+
+		// Held-down Escape auto-repeat does NOT confirm discard
+		keepEditingBtn.focus();
+		keepEditingBtn.dispatchEvent({
+			type: 'keydown',
+			key: 'Escape',
+			repeat: true,
+			bubbles: true
+		});
+		assert.equal(discardCalls, 0);
+
+		// Clicking header X close button invokes onclose rather than onescape
+		closeBtn.dispatchEvent({ type: 'click', bubbles: true });
+		assert.equal(closeCalls, 1);
+		assert.equal(discardCalls, 0);
+
+		// 2nd deliberate Escape (even from .dialog-close) confirms discard
+		closeBtn.focus();
+		const secondNotPrevented = closeBtn.dispatchEvent({
+			type: 'keydown',
+			key: 'Escape',
+			repeat: false,
+			bubbles: true
+		});
+		assert.equal(secondNotPrevented, false);
+		assert.equal(windowEscapeCalls, 0);
+		assert.equal(discardCalls, 1);
+
+		await unmount(instance);
+	})
+);
+
+test(
 	'getFocusableControls matches details > summary:first-of-type and excludes bare, secondary, or closed-details controls',
 	withMockDOM(async (doc) => {
 		assert.ok(
@@ -2351,6 +2474,7 @@ test(
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
+			'./StatusRegion.svelte': { default: noop },
 			'#lib/action-labels.ts': actionLabelsMod,
 			'#lib/components/DialogCloseButton.svelte': { default: noop },
 			'#lib/components/ToggleButton.svelte': { default: noop },
@@ -2563,6 +2687,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
 		'#lib/components/DialogCloseButton.svelte': { default: noop },
 		'#lib/components/MobileDrawer.svelte': { default: noop },
@@ -2570,6 +2695,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/RecipeDetail.svelte': { default: noop },
 		'#lib/components/ButlerChat.svelte': { default: noop },
 		'#lib/components/RecipeEditor.svelte': { default: noop },
+		'#lib/components/StatusRegion.svelte': { default: noop },
 		'#lib/components/SyncStatus.svelte': { default: noop },
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
@@ -2757,6 +2883,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		assert.equal(prevented, true);
 		assert.equal(api.editingShoppingId, '');
 	} finally {
+		statusMod.resetStatus();
 		dispose();
 	}
 });
