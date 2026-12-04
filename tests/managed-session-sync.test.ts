@@ -278,7 +278,11 @@ const pageHookBody = `{
 		leaveHousehold,
 		sendEmailVerification,
 		saveAccountProfile,
-		submitPasswordChange
+		submitPasswordChange,
+		openSettings,
+		refreshAISettings,
+		openCookedRecipe,
+		isAIReady
 	}`;
 
 const pageClientJs = compileHookedClientScript(
@@ -659,6 +663,10 @@ type ManagedPageApi = {
 	sendEmailVerification: () => Promise<void>;
 	saveAccountProfile: (event: SubmitEvent) => Promise<void>;
 	submitPasswordChange: (event: SubmitEvent) => Promise<void>;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	refreshAISettings: () => Promise<void>;
+	openCookedRecipe: (recipe: Recipe, servings: number, focusRating: boolean) => void;
+	isAIReady: () => boolean;
 };
 
 type ButlerApi = {
@@ -2153,11 +2161,34 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			{ id: 'bob-rice', name: 'Bob Jasmine Rice', quantity: 2, unit: 'kg', category: 'Grains' }
 		]
 	};
+	const userAliceReassigned: User = {
+		...userAlice,
+		householdId: 'hh-reassigned'
+	};
+	let reassignedServerState: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [
+			{
+				id: 'reassigned-oats',
+				name: 'Reassigned Rolled Oats',
+				quantity: 1,
+				unit: 'bag',
+				category: 'Grains'
+			}
+		]
+	};
 
 	let stateOutage503 = false;
 	let sessionExpiredOnServer = false;
 	let activeServerUser: User = userAlice;
 	let apiCallCountWhileLocked = 0;
+	let settingsBackgroundCallsWhileLocked = 0;
+
+	const stateForServerUser = (target: User): AppState => {
+		if (target.id === userBob.id) return bobServerState;
+		if (target.householdId === userAliceReassigned.householdId) return reassignedServerState;
+		return aliceServerState;
+	};
 
 	const harness = await mountManagedHarness({
 		authMode: 'local',
@@ -2174,6 +2205,11 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 					activeServerUser = userBob;
 					return Response.json({ user: userBob });
 				}
+				if (body.password === 'reassigned-household-password') {
+					sessionExpiredOnServer = false;
+					activeServerUser = userAliceReassigned;
+					return Response.json({ user: userAliceReassigned });
+				}
 				sessionExpiredOnServer = false;
 				activeServerUser = userAlice;
 				return Response.json({ user: userAlice });
@@ -2188,10 +2224,12 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 				});
 			}
 			if (url.endsWith('/api/connections/chatgpt')) {
+				if (sessionExpiredOnServer) settingsBackgroundCallsWhileLocked += 1;
 				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
 			}
 			if (url.endsWith('/api/state')) {
 				if (sessionExpiredOnServer) {
+					apiCallCountWhileLocked += 1;
 					return Response.json(
 						{ error: 'Authentication required', code: 'session_expired' },
 						{ status: 401 }
@@ -2207,21 +2245,39 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 					const parsed = JSON.parse(String(init.body));
 					assert.equal(parsed.expectedUserId, activeServerUser.id);
 					assert.equal(parsed.expectedHouseholdId, activeServerUser.householdId);
-					if (activeServerUser.id === userAlice.id) {
+					if (
+						activeServerUser.id === userAlice.id &&
+						activeServerUser.householdId === userAlice.householdId
+					) {
 						aliceServerState = guestMod.sanitizeKitchenState(parsed.state);
 						return Response.json({ state: aliceServerState }, { headers: { ETag: '"alice-2"' } });
 					}
+					if (activeServerUser.householdId === userAliceReassigned.householdId) {
+						reassignedServerState = guestMod.sanitizeKitchenState(parsed.state);
+						return Response.json(
+							{ state: reassignedServerState },
+							{ headers: { ETag: '"reassigned-2"' } }
+						);
+					}
 					return Response.json({ state: bobServerState }, { headers: { ETag: '"bob-2"' } });
 				}
-				const targetState =
-					activeServerUser.id === userAlice.id ? aliceServerState : bobServerState;
+				const targetState = stateForServerUser(activeServerUser);
 				return Response.json(
 					{
 						state: targetState,
 						userId: activeServerUser.id,
 						householdId: activeServerUser.householdId
 					},
-					{ headers: { ETag: activeServerUser.id === userAlice.id ? '"alice-1"' : '"bob-1"' } }
+					{
+						headers: {
+							ETag:
+								activeServerUser.id === userBob.id
+									? '"bob-1"'
+									: activeServerUser.householdId === userAliceReassigned.householdId
+										? '"reassigned-1"'
+										: '"alice-1"'
+						}
+					}
 				);
 			}
 			if (url.endsWith('/api/export')) {
@@ -2232,8 +2288,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 						{ status: 401 }
 					);
 				}
-				const targetState =
-					activeServerUser.id === userAlice.id ? aliceServerState : bobServerState;
+				const targetState = stateForServerUser(activeServerUser);
 				return Response.json({
 					exportedAt: '2026-12-04T18:00:00.000Z',
 					user: activeServerUser,
@@ -2241,9 +2296,11 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 				});
 			}
 			if (url.endsWith('/api/voice')) {
+				if (sessionExpiredOnServer) settingsBackgroundCallsWhileLocked += 1;
 				return Response.json({ available: false });
 			}
-			if (url.endsWith('/api/models')) {
+			if (url.includes('/api/models')) {
+				if (sessionExpiredOnServer) settingsBackgroundCallsWhileLocked += 1;
 				return Response.json({ providers: [], accountModels: [] });
 			}
 			if (!sessionExpiredOnServer && url.endsWith('/api/household')) {
@@ -2389,8 +2446,13 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		await page.sendEmailVerification();
 		await page.saveAccountProfile(fakeSubmit);
 		await page.submitPasswordChange(fakeSubmit);
+		page.openCookedRecipe(initialRecipe, 4, true);
+		await page.refreshAISettings();
+		await page.retrySync();
 		await flushMicrotasks();
 
+		assert.equal(page.selected, null, 'openCookedRecipe is blocked while household is locked');
+		assert.equal(page.isAIReady(), false, 'AI readiness is false while household is locked');
 		assert.equal(
 			JSON.stringify(page.kitchen),
 			snapshotOnLock,
@@ -2404,6 +2466,18 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(apiCallCountWhileLocked, 0, 'locked mutators short-circuit before network calls');
 		assert.equal(page.modal, 'auth', 'locked edit prompt directs user to re-authenticate');
 
+		// Opening Settings while locked checks /api/auth only and suppresses /api/connections/chatgpt, /api/models, and /api/voice
+		settingsBackgroundCallsWhileLocked = 0;
+		await page.openSettings();
+		await flushMicrotasks();
+		assert.equal(page.modal, 'settings');
+		assert.equal(page.householdLocked, true);
+		assert.equal(
+			settingsBackgroundCallsWhileLocked,
+			0,
+			'openSettings while locked makes zero /api/connections/chatgpt, /api/models, or /api/voice requests'
+		);
+
 		// Attempt every export/share pathway while locked -> zero downloads
 		await page.exportKitchen();
 		page.exportPendingChanges();
@@ -2414,6 +2488,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(page.toast, 'Sign in again to export your kitchen.');
 
 		// Wrong password (401 on POST /api/auth) keeps household locked under Alice
+		page.modal = 'auth';
 		page.authFormMode = 'login';
 		page.email = userAlice.email;
 		page.password = 'wrong-password-123';
@@ -2423,7 +2498,39 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(page.householdLocked, true);
 		assert.equal(page.user?.id, userAlice.id);
 
-		// Signing in as a DIFFERENT identity (Bob) replaces tab context cleanly without exposing Alice's household or journal
+		// Signing in as the SAME user.id in a DIFFERENT household (userAliceReassigned) must NOT expose, edit, or export the old household
+		page.authFormMode = 'login';
+		page.email = userAlice.email;
+		page.password = 'reassigned-household-password';
+		await page.authenticate(fakeSubmit);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.user?.householdId, userAliceReassigned.householdId);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.deepEqual(
+			page.kitchen.pantry.map((item) => item.id),
+			['reassigned-oats'],
+			'same user.id in a reassigned household never exposes the old household state or pre-expiry journal'
+		);
+		assert.equal(
+			localStore.get(aliceJournalKey),
+			journalOnLock,
+			'old household journal remains isolated when same user.id authenticates in a different household'
+		);
+		await page.exportKitchen();
+		assert.equal(downloads.length, 1);
+		const reassignedExport = JSON.parse(downloads[0].text);
+		assert.deepEqual(
+			reassignedExport.state.pantry.map((item: { id: string }) => item.id),
+			['reassigned-oats'],
+			'exporting from reassigned household never leaks old household items'
+		);
+		downloads.length = 0;
+
+		// Signing in as a DIFFERENT user (Bob) also keeps Alice's old household and journal isolated
 		page.authFormMode = 'login';
 		page.email = userBob.email;
 		page.password = 'valid-bob-password';
@@ -2448,7 +2555,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			"Alice's pre-expiry journal remains intact while Bob uses the tab"
 		);
 
-		// Simulate Alice returning and experiencing expiry again, then re-authenticating as the SAME identity (Alice)
+		// Re-authenticating as the SAME (user.id, householdId) unlocks Alice's original household and flushes pre-expiry journal
 		activeServerUser = userAlice;
 		sessionExpiredOnServer = false;
 		await page.refreshAuth();
@@ -2456,6 +2563,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		await flushMicrotasks();
 
 		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.user?.householdId, userAlice.householdId);
 		assert.equal(page.sessionExpired, false);
 		assert.equal(page.householdLocked, false);
 		assert.ok(
@@ -2463,11 +2571,48 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			'same-identity authentication unlocks Alice household and flushes pre-expiry journal to server'
 		);
 
-		// Lock Alice once more via 401 on /api/export and re-authenticate directly via local sign-in as Alice -> unlocks editing & exporting
-		sessionExpiredOnServer = true;
-		await page.exportKitchen();
+		// Verify first-contact local-mode offline edit -> server session expiry -> online reconnectKitchen() (GET /api/auth -> { user: null } without prior 401 on /api/state) locks household instead of wiping tab identity
+		harness.setOnline(false);
+		page.kitchen.pantry = [
+			...page.kitchen.pantry,
+			{
+				id: 'offline-cardamom',
+				name: 'Offline Cardamom',
+				quantity: 2,
+				unit: 'jar',
+				category: 'Spices'
+			}
+		];
 		await flushMicrotasks();
-		assert.equal(page.householdLocked, true);
+		sessionExpiredOnServer = true;
+		apiCallCountWhileLocked = 0;
+		harness.setOnline(true);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(
+			page.sessionExpired,
+			true,
+			'local reconnect with GET /api/auth returning null marks sessionExpired'
+		);
+		assert.equal(
+			page.householdLocked,
+			true,
+			'local reconnect with GET /api/auth returning null locks the household view'
+		);
+		assert.equal(
+			page.user?.id,
+			userAlice.id,
+			'local reconnect expiry retains tab user identity instead of dropping to guest kitchen'
+		);
+		assert.equal(
+			apiCallCountWhileLocked,
+			0,
+			'local reconnect expiry locks before hitting /api/state'
+		);
+
+		// Attempt export while locked from local reconnect expiry -> blocked; also lock check on 401 /api/export fallback
+		await page.exportKitchen();
 		assert.equal(downloads.length, 0);
 
 		page.startSessionRenewal();
@@ -2481,6 +2626,10 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(page.sessionExpired, false);
 		assert.equal(page.householdLocked, false);
 		assert.equal(page.user?.id, userAlice.id);
+		assert.ok(
+			aliceServerState.pantry.some((item) => item.id === 'offline-cardamom'),
+			're-authenticating as same (user.id, householdId) flushes offline edit staged prior to local reconnect expiry'
+		);
 
 		// Editing and exporting work again now that the same identity is authenticated
 		page.shoppingText = 'Unlocked Olive Oil';
@@ -2502,6 +2651,9 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(unlockedExport.source, 'account');
 		assert.ok(
 			unlockedExport.state.pantry.some((item: { id: string }) => item.id === 'pre-expiry-saffron')
+		);
+		assert.ok(
+			unlockedExport.state.pantry.some((item: { id: string }) => item.id === 'offline-cardamom')
 		);
 	} finally {
 		harness.dispose();
@@ -2544,13 +2696,25 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 					const parsed = JSON.parse(String(init.body));
 					assert.equal(parsed.expectedUserId, oidcUser.id);
 					assert.equal(parsed.expectedHouseholdId, oidcUser.householdId);
-					if (oidcUser.id === userAlice.id) {
+					if (oidcUser.id === userAlice.id && oidcUser.householdId === userAlice.householdId) {
 						oidcAliceState = guestMod.sanitizeKitchenState(parsed.state);
 						return Response.json({ state: oidcAliceState }, { headers: { ETag: '"oidc-a2"' } });
 					}
+					if (oidcUser.householdId === userAliceReassigned.householdId) {
+						reassignedServerState = guestMod.sanitizeKitchenState(parsed.state);
+						return Response.json(
+							{ state: reassignedServerState },
+							{ headers: { ETag: '"oidc-r2"' } }
+						);
+					}
 					return Response.json({ state: bobServerState }, { headers: { ETag: '"oidc-b2"' } });
 				}
-				const st = oidcUser.id === userAlice.id ? oidcAliceState : bobServerState;
+				const st =
+					oidcUser.id === userAlice.id && oidcUser.householdId === userAlice.householdId
+						? oidcAliceState
+						: oidcUser.householdId === userAliceReassigned.householdId
+							? reassignedServerState
+							: bobServerState;
 				return Response.json(
 					{ state: st, userId: oidcUser.id, householdId: oidcUser.householdId },
 					{ headers: { ETag: '"oidc-1"' } }
@@ -2566,7 +2730,12 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 				return Response.json({
 					exportedAt: '2026-12-04T19:00:00.000Z',
 					user: oidcUser,
-					state: oidcUser.id === userAlice.id ? oidcAliceState : bobServerState
+					state:
+						oidcUser.id === userAlice.id && oidcUser.householdId === userAlice.householdId
+							? oidcAliceState
+							: oidcUser.householdId === userAliceReassigned.householdId
+								? reassignedServerState
+								: bobServerState
 				});
 			}
 			return Response.json({ available: false });
@@ -2608,8 +2777,34 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.equal(JSON.stringify(page.kitchen), lockedSnapshot);
 		assert.equal(downloads.length, 0);
 
-		// Same OIDC identity authenticates again -> unlocks household, syncs pre-expiry journal, and restores edits & exports
+		// Re-authenticating via OIDC as same user.id in a reassigned household does NOT expose or sync the old OIDC household
 		oidcExpired = false;
+		oidcUser = userAliceReassigned;
+		await page.refreshAuth();
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.user?.householdId, userAliceReassigned.householdId);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(
+			page.kitchen.pantry.some((item) => item.id === 'oidc-pesto'),
+			false,
+			'OIDC reassigned household does not expose old household pantry'
+		);
+		assert.equal(
+			page.kitchen.shopping.some((item) => item.id === 'oidc-capers'),
+			false,
+			'OIDC reassigned household does not replay old household journal'
+		);
+		assert.equal(
+			oidcAliceState.shopping.some((item) => item.id === 'oidc-capers'),
+			false,
+			'old OIDC household server state remains untouched until same (userId, householdId) authenticates'
+		);
+
+		// Same OIDC (user.id, householdId) authenticates again -> unlocks old household, syncs pre-expiry journal, and restores edits & exports
 		oidcUser = userAlice;
 		await page.refreshAuth();
 		await flushMicrotasks();

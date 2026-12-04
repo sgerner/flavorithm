@@ -1421,10 +1421,25 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.user?.householdId, 'house-shared');
 		assertClearedSessionState(api, imageInputStub);
 
-		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
+		// 6. refreshAuth() session expiry: locks household (retaining user identity), clears drafts/continuations/staged scan, and subsequent logout clears all state
 		seedSensitiveSessionState(api, imageInputStub);
 		currentAuthUser = null;
 		await api.refreshAuth();
+		assert.equal(api.user?.id, 'user-b');
+		assert.equal(api.isAIReady(), false);
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(imageInputStub.value, '');
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.editingRecipeMode, 'edit');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.importSession.url, '');
+		assert.equal(api.importSession.text, '');
+		assert.equal(api.resumeDialog, '');
+		await api.logout();
 		assert.equal(api.user, null);
 		assertClearedSessionState(api, imageInputStub);
 	} finally {

@@ -881,6 +881,7 @@
 	let probedVoiceOwner = $state('');
 	let shouldProbeLocalVoice = $derived(
 		Boolean(voiceOwner) &&
+			!sessionExpired &&
 			probedVoiceOwner !== voiceOwner &&
 			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
 	);
@@ -923,13 +924,13 @@
 		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
 			.then((r) => (r.ok ? r.json() : null))
 			.then((data) => {
-				if (!aborted && user?.id === owner) {
+				if (!aborted && user?.id === owner && !sessionExpired) {
 					localVoiceAvailable = Boolean(data?.localAvailable);
 				}
 			})
 			.catch(() => {})
 			.finally(() => {
-				if (!aborted && user?.id === owner) {
+				if (!aborted && user?.id === owner && !sessionExpired) {
 					probedVoiceOwner = owner;
 					localVoiceChecking = false;
 				}
@@ -1307,7 +1308,7 @@
 		};
 		const nextUser: User | null = data.user ?? null;
 		const modeChanged = previousMode !== installationAuthMode;
-		if ((managedAuth || wasSessionExpired) && previousUser && !nextUser && !modeChanged) {
+		if (previousUser && !nextUser && !modeChanged) {
 			handleExpiredSession();
 			return { ...data, stateLoaded: false, sessionExpired: true };
 		}
@@ -2411,24 +2412,29 @@
 								syncing = false;
 							},
 							openSettings: async () => {
-								if (online && kitchenSync?.snapshot()) await retrySync();
-								await openSettings();
+								if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
+								if (!sessionExpired) await openSettings();
 							},
 							onConnections: (result) => {
-								if (attempt !== connectionAttempt || user?.id !== owner) return;
+								if (attempt !== connectionAttempt || user?.id !== owner || sessionExpired) return;
 								chatGPT = normalizeChatGPTStatus(result);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
 							onConnectionsError: () => {
-								if (attempt !== connectionAttempt || user?.id !== owner) return;
+								if (attempt !== connectionAttempt || user?.id !== owner || sessionExpired) return;
 								notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.');
 							}
 						});
-						if (!returnFromChatGPT && online && kitchenSync?.snapshot()) {
+						if (!returnFromChatGPT && online && !sessionExpired && kitchenSync?.snapshot()) {
 							await retrySync();
 						}
-						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
+						if (
+							!returnFromChatGPT &&
+							attempt === connectionAttempt &&
+							user?.id === owner &&
+							!sessionExpired
+						) {
 							void loadModelCatalog();
 						}
 					} catch (stateError) {
@@ -2568,7 +2574,7 @@
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 	}
 	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
-		if (!online || !user || !kitchenSync) return;
+		if (!online || !user || sessionExpired || !kitchenSync) return;
 		try {
 			await kitchenSync.sync(prefer, prefer ? (expectedEtag ?? reviewedEtag) : undefined);
 		} catch (e) {
@@ -3104,7 +3110,7 @@
 	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
 		connectionsTask?.catch(() => {});
-		if (!user) return;
+		if (!user || sessionExpired) return;
 		if (force) publicCatalogPromise = null;
 		const skipPublicCatalog = !force && providers.length > 0;
 		const initialAccountId = entitledChatGPTAccountId(
@@ -3122,7 +3128,7 @@
 		const run = runConcurrentModelCatalog({
 			connectionsTask,
 			skipPublicCatalog,
-			isCurrent: () => version === catalogVersion && user?.id === owner,
+			isCurrent: () => version === catalogVersion && user?.id === owner && !sessionExpired,
 			getEntitledAccountId: () =>
 				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
 			fetchPublicCatalog: () => {
@@ -3155,7 +3161,7 @@
 						code === 'host_ai_unavailable'
 					) {
 						await refreshConnections().catch(() => {});
-						if (version !== catalogVersion || user?.id !== owner) return;
+						if (version !== catalogVersion || user?.id !== owner || sessionExpired) return;
 						const fallbackAccountId = entitledChatGPTAccountId(
 							kitchen.preferences,
 							chatGPT.accounts,
@@ -3166,10 +3172,10 @@
 								const fallback = await request(
 									`/api/models?connection=chatgpt&accountId=${encodeURIComponent(fallbackAccountId)}`
 								);
-								if (version !== catalogVersion || user?.id !== owner) return;
+								if (version !== catalogVersion || user?.id !== owner || sessionExpired) return;
 								accountModels = fallback?.providers[0]?.models || [];
 							} catch (fallbackError) {
-								if (version !== catalogVersion || user?.id !== owner) return;
+								if (version !== catalogVersion || user?.id !== owner || sessionExpired) return;
 								catalogError =
 									(fallbackError as Error)?.message || 'ChatGPT models could not be loaded.';
 							}
@@ -3196,7 +3202,7 @@
 		}
 	}
 	async function ensureModelCatalog() {
-		if (!user) return;
+		if (!user || sessionExpired) return;
 		if (catalogPromise) {
 			await catalogPromise.catch(() => {});
 			return;
@@ -3208,6 +3214,7 @@
 	function maybeNotifyHostAIDefault() {
 		if (
 			!user ||
+			sessionExpired ||
 			!consumeHostAIDefaultNotice({
 				userId: user.id,
 				storage: safeBrowserStorage('localStorage'),
@@ -3226,16 +3233,21 @@
 		);
 	}
 	async function refreshConnections() {
-		if (!user) return;
+		if (!user || sessionExpired) return;
 		const owner = user.id;
 		const attempt = connectionAttempt;
 		const result = await request('/api/connections/chatgpt');
-		if (attempt !== connectionAttempt || user?.id !== owner) return;
+		if (attempt !== connectionAttempt || user?.id !== owner || sessionExpired) return;
 		chatGPT = normalizeChatGPTStatus(result);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
 	async function refreshAISettings() {
+		if (!requireActiveHouseholdSession()) return;
+		if (!user) {
+			openAuthentication();
+			return;
+		}
 		error = '';
 		try {
 			await loadModelCatalog(refreshConnections(), true);
@@ -3259,8 +3271,8 @@
 					? 'voice-settings-heading'
 					: '';
 		await runOpenSettingsWorkflow({
-			initialUserId: user?.id ?? null,
-			getCurrentUserId: () => user?.id ?? null,
+			initialUserId: user && !sessionExpired ? user.id : null,
+			getCurrentUserId: () => (user && !sessionExpired ? user.id : null),
 			refreshAuth: async () => {
 				const result = await refreshAuth();
 				resetAccountForms(user);
@@ -3572,7 +3584,7 @@
 	}
 	function isAIReady() {
 		return hasAIConnection({
-			user,
+			user: sessionExpired ? null : user,
 			preferences: kitchen.preferences,
 			apiKey,
 			activeChatGPTAccount,
@@ -3824,6 +3836,7 @@
 		if (!selected) focusCookedRecipeRating = false;
 	});
 	function openCookedRecipe(recipe: Recipe, servings: number, focusRating: boolean) {
+		if (!requireActiveHouseholdSession()) return;
 		focusCookedRecipeRating = focusRating;
 		selectedMealServings = servings;
 		selectedDetailTab = 'recipe';
