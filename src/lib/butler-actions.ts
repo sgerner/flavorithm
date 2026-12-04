@@ -1,8 +1,18 @@
 import { z } from 'zod';
-import { ButlerCommandSchema, resolvePantryUpsertTargetId, type ButlerCommand } from './butler.ts';
-import { normalizeName } from './domain.ts';
-import { convertCompatibleQuantity } from './kitchen-workflows.ts';
-import type { AppState } from './types.ts';
+import { formatRecipeQuantity } from '#lib/domain.ts';
+import {
+	ButlerCommandSchema,
+	resolvePantryUpsertTargetId,
+	upsertPantryItem,
+	type ButlerCommand
+} from './butler.ts';
+import {
+	consumePantry,
+	convertCompatibleQuantity,
+	normalizeName,
+	promoteSampleIngredient
+} from './kitchen-workflows.ts';
+import type { AppState, Ingredient } from './types.ts';
 
 export type ButlerAction = {
 	id: string;
@@ -22,25 +32,20 @@ function dateInWeek(date: string | undefined, weekStart: string): boolean {
 	return date >= weekStart && date <= endKey;
 }
 
-function isOptOutCompletion(command: { type: string; deductPantry?: boolean }): boolean {
-	return (
-		(command.type === 'meal.complete' || command.type === 'recipe.complete') &&
-		command.deductPantry === false
-	);
-}
-
-function isOptInRecipeCompletion(
-	command: { type: string; id?: string; deductPantry?: boolean },
-	recipeId: string
-): boolean {
+function isOptInRecipeCompletion(command: ButlerCommand, recipeId: string): boolean {
 	return (
 		command.type === 'recipe.complete' && command.id === recipeId && command.deductPantry === true
 	);
 }
 
 /** Turn validated Butler commands into stable, readable action cards. */
-export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerAction[] {
+export function buildButlerActions(
+	input: unknown[],
+	kitchen: AppState,
+	now: Date = new Date()
+): ButlerAction[] {
 	const commands = z.array(ButlerCommandSchema).max(50).parse(input);
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const parents = commands.map((_, index) => index);
 	const find = (index: number): number => {
 		if (parents[index] !== index) parents[index] = find(parents[index]);
@@ -77,11 +82,12 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			case 'recipe.open':
 				share(index, `recipe:${command.id}`);
 				break;
-			case 'pantry.upsert':
-				share(index, `pantry:${resolvePantryUpsertTargetId(kitchen.pantry, command.item)}`);
+			case 'recipe.complete':
+				share(index, `recipe:${command.id}`);
+				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
 				break;
+			case 'pantry.upsert':
 			case 'pantry.delete':
-				share(index, `pantry:${command.id}`);
 				break;
 			case 'meal.upsert':
 				share(index, `meal:${command.meal.id}`);
@@ -90,12 +96,6 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			case 'meal.delete':
 			case 'meal.complete':
 				share(index, `meal:${command.id}`);
-				if (command.type === 'meal.complete' && command.deductPantry) {
-					commands.forEach((candidate, candidateIndex) => {
-						if (candidate.type === 'pantry.upsert' || candidate.type === 'pantry.delete')
-							join(index, candidateIndex);
-					});
-				}
 				break;
 			case 'shopping.upsert':
 				share(index, `shopping:${command.item.id}`);
@@ -115,10 +115,19 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 		}
 	});
 
-	// A plan refresh is the result of the whole proposed kitchen plan.
+	const hasCompletion = commands.some(isCompletionCommand);
+
+	// A plan refresh is the result of the whole proposed kitchen plan, while cook completions
+	// only admit pantry edits they actually depend on so unrelated pantry edits stay separate.
 	if (planIndex !== undefined)
 		commands.forEach((command, index) => {
-			if (index !== planIndex && isKitchenMutation(command)) join(index, planIndex!);
+			if (
+				index !== planIndex &&
+				isKitchenMutation(command) &&
+				(!hasCompletion || !isPantryWrite(command))
+			) {
+				join(index, planIndex!);
+			}
 		});
 	for (const { index, recipeId } of mealCommands) {
 		for (const recipeIndex of recipeChanges.get(recipeId) ?? []) join(index, recipeIndex);
@@ -146,26 +155,49 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 		}
 	}
 
-	const directRoots = commands.map((_, index) => find(index));
-	const isPantryMutation = (candidate: ButlerCommand) =>
-		candidate.type === 'pantry.upsert' || candidate.type === 'pantry.delete';
-	const directPantryRoots = new Set<number>();
-	commands.forEach((candidate, index) => {
-		if (isPantryMutation(candidate)) directPantryRoots.add(directRoots[index]);
+	const groupHasCompletion = (root: number): boolean =>
+		commands.some((command, index) => isCompletionCommand(command) && find(index) === root);
+
+	commands.forEach((command, index) => {
+		if (isCompletionCommand(command) && command.deductPantry) {
+			for (const candidateIndex of dependentPantryIndicesForCompletion(
+				commands,
+				index,
+				kitchen,
+				safeNow,
+				find,
+				groupHasCompletion
+			)) {
+				join(index, candidateIndex);
+			}
+		}
 	});
+
+	const unclaimedPantryById = new Map<string, number>();
+	commands.forEach((command, index) => {
+		if (!isPantryWrite(command) || groupHasCompletion(find(index))) return;
+		const pantryId =
+			command.type === 'pantry.upsert'
+				? resolvePantryUpsertTargetId(kitchen.pantry, command.item)
+				: command.id;
+		const previous = unclaimedPantryById.get(pantryId);
+		if (previous === undefined) unclaimedPantryById.set(pantryId, index);
+		else join(index, previous);
+	});
+
 	const componentHas = (
 		root: number,
 		predicate: (command: ButlerCommand, index: number) => boolean
 	) => commands.some((candidate, idx) => find(idx) === root && predicate(candidate, idx));
-	const isUnbridgedOptOut = (candidate: ButlerCommand, index: number) =>
-		isOptOutCompletion(candidate) && !directPantryRoots.has(directRoots[index]);
+	// Any pantry writes that genuinely belong with a cook completion were already joined above;
+	// dependent shopping removals must never bridge separate, unrelated, post-cook, or opt-out pantry writes into a completion card.
 	const joinDependent = (left: number, right: number) => {
 		const a = find(left);
 		const b = find(right);
 		if (a === b) return;
 		if (
-			(componentHas(a, isUnbridgedOptOut) && componentHas(b, isPantryMutation)) ||
-			(componentHas(b, isUnbridgedOptOut) && componentHas(a, isPantryMutation))
+			(componentHas(a, isCompletionCommand) && componentHas(b, isPantryWrite)) ||
+			(componentHas(b, isCompletionCommand) && componentHas(a, isPantryWrite))
 		) {
 			return;
 		}
@@ -199,12 +231,21 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 		};
 		const flushDependentTargets = () => {
 			const nonPantryTargets = dependentIndices.filter(
-				(targetIndex) => !componentHas(find(targetIndex), isPantryMutation)
+				(targetIndex) => !componentHas(find(targetIndex), isPantryWrite)
 			);
-			const pantryTargets = dependentIndices.filter((targetIndex) =>
-				componentHas(find(targetIndex), isPantryMutation)
-			);
-			for (const targetIndex of [...nonPantryTargets, ...pantryTargets]) {
+			const completionPantryTargets = dependentIndices.filter((targetIndex) => {
+				const root = find(targetIndex);
+				return componentHas(root, isPantryWrite) && componentHas(root, isCompletionCommand);
+			});
+			const standalonePantryTargets = dependentIndices.filter((targetIndex) => {
+				const root = find(targetIndex);
+				return componentHas(root, isPantryWrite) && !componentHas(root, isCompletionCommand);
+			});
+			for (const targetIndex of [
+				...nonPantryTargets,
+				...completionPantryTargets,
+				...standalonePantryTargets
+			]) {
 				joinDependent(index, targetIndex);
 			}
 		};
@@ -311,10 +352,7 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 			for (const [recipeId, indices] of recipeChanges) {
 				if (!recipeTouchesIngredient(recipeId)) continue;
 				for (const recipeIndex of indices) {
-					const recipeCommand = commands[recipeIndex] as {
-						type: string;
-						deductPantry?: boolean;
-					};
+					const recipeCommand = commands[recipeIndex];
 					if (
 						recipeCommand.type === 'recipe.complete'
 							? recipeCommand.deductPantry === true
@@ -382,6 +420,283 @@ export function buildButlerActions(input: unknown[], kitchen: AppState): ButlerA
 
 function isKitchenMutation(command: ButlerCommand): boolean {
 	return !['navigate', 'recipe.open', 'ui'].includes(command.type);
+}
+
+function isCompletionCommand(
+	command: ButlerCommand
+): command is Extract<ButlerCommand, { type: 'recipe.complete' | 'meal.complete' }> {
+	return command.type === 'recipe.complete' || command.type === 'meal.complete';
+}
+
+function isPantryWrite(
+	command: ButlerCommand
+): command is Extract<ButlerCommand, { type: 'pantry.upsert' | 'pantry.delete' }> {
+	return command.type === 'pantry.upsert' || command.type === 'pantry.delete';
+}
+
+function reducesIngredientStock(before: Ingredient | undefined, after: Ingredient): boolean {
+	if (!before || !(before.quantity > 0)) return false;
+	if (normalizeName(after.name) !== normalizeName(before.name)) return true;
+	const nextInBeforeUnit = convertCompatibleQuantity(after.quantity, after.unit, before.unit);
+	if (nextInBeforeUnit === undefined) return true;
+	return nextInBeforeUnit + 1e-9 < before.quantity;
+}
+
+function resolvedRecipeCompleteServings(
+	requestedServings: number | undefined,
+	recipeServings: number
+): number {
+	const raw = requestedServings ?? recipeServings;
+	return Number.isFinite(raw) && raw >= 1 ? Math.round(Math.min(10_000, raw) * 100) / 100 : 1;
+}
+
+function deductedPantryAmounts(
+	pantryBefore: Ingredient[],
+	recipe: AppState['recipes'][number],
+	servings: number,
+	now: Date
+): Map<string, number> {
+	const after = consumePantry(pantryBefore, recipe, servings, now);
+	const deducted = new Map<string, number>();
+	for (let i = 0; i < pantryBefore.length; i++) {
+		const beforeQty = pantryBefore[i].quantity;
+		const afterQty = after[i]?.quantity ?? beforeQty;
+		const delta = Math.round((beforeQty - afterQty) * 10_000) / 10_000;
+		if (delta > 0) deducted.set(pantryBefore[i].id, delta);
+	}
+	return deducted;
+}
+
+function deductionsDiffer(left: Map<string, number>, right: Map<string, number>): boolean {
+	if (left.size !== right.size) return true;
+	for (const [id, amount] of left) {
+		if (right.get(id) !== amount) return true;
+	}
+	return false;
+}
+
+type SimulatedKitchen = {
+	recipes: AppState['recipes'];
+	meals: AppState['meals'];
+	pantry: Ingredient[];
+};
+
+function stepSimulatedKitchen(
+	state: SimulatedKitchen,
+	entry: ButlerCommand,
+	now: Date
+): SimulatedKitchen {
+	let { recipes, meals, pantry } = state;
+	switch (entry.type) {
+		case 'recipe.upsert':
+			recipes = recipes.some((item) => item.id === entry.recipe.id)
+				? recipes.map((item) => (item.id === entry.recipe.id ? entry.recipe : item))
+				: [...recipes, entry.recipe];
+			break;
+		case 'recipe.delete':
+			recipes = recipes.filter((item) => item.id !== entry.id);
+			meals = meals.filter((item) => item.recipeId !== entry.id);
+			break;
+		case 'pantry.upsert': {
+			const promoted = promoteSampleIngredient(entry.item);
+			try {
+				pantry = upsertPantryItem(pantry, promoted);
+			} catch {
+				pantry = pantry.some((item) => item.id === promoted.id)
+					? pantry.map((item) => (item.id === promoted.id ? promoted : item))
+					: [...pantry, promoted];
+			}
+			break;
+		}
+		case 'pantry.delete':
+			pantry = pantry.filter((item) => item.id !== entry.id);
+			break;
+		case 'meal.upsert': {
+			const previous = meals.find((item) => item.id === entry.meal.id);
+			const nextMeal = previous?.completedAt
+				? { ...entry.meal, completedAt: previous.completedAt }
+				: { ...entry.meal, completedAt: undefined };
+			meals = previous
+				? meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
+				: [...meals, nextMeal];
+			break;
+		}
+		case 'meal.delete':
+			meals = meals.filter((item) => item.id !== entry.id);
+			break;
+		case 'meal.complete': {
+			const targetMeal = meals.find((item) => item.id === entry.id);
+			if (targetMeal && !targetMeal.completedAt) {
+				meals = meals.map((item) =>
+					item.id === entry.id ? { ...item, completedAt: now.toISOString() } : item
+				);
+				if (entry.deductPantry) {
+					const mealRecipe = recipes.find((item) => item.id === targetMeal.recipeId);
+					if (mealRecipe) {
+						pantry = consumePantry(pantry, mealRecipe, targetMeal.servings, now);
+					}
+				}
+			}
+			break;
+		}
+		case 'recipe.complete': {
+			if (entry.deductPantry) {
+				const entryRecipe = recipes.find((item) => item.id === entry.id);
+				if (entryRecipe) {
+					pantry = consumePantry(
+						pantry,
+						entryRecipe,
+						resolvedRecipeCompleteServings(entry.servings, entryRecipe.servings),
+						now
+					);
+				}
+			}
+			break;
+		}
+	}
+	return { recipes, meals, pantry };
+}
+
+function dependentPantryIndicesForCompletion(
+	commands: ButlerCommand[],
+	completionIndex: number,
+	kitchen: AppState,
+	now: Date,
+	find: (index: number) => number,
+	groupHasCompletion: (root: number) => boolean
+): number[] {
+	const completion = commands[completionIndex];
+	if (!completion || !isCompletionCommand(completion) || !completion.deductPantry) return [];
+
+	const simulateBefore = (excludedIndices?: ReadonlySet<number>): SimulatedKitchen => {
+		let state: SimulatedKitchen = {
+			recipes: kitchen.recipes,
+			meals: kitchen.meals,
+			pantry: kitchen.pantry
+		};
+		for (let i = 0; i < completionIndex; i++) {
+			if (excludedIndices?.has(i)) continue;
+			state = stepSimulatedKitchen(state, commands[i], now);
+		}
+		return state;
+	};
+
+	const baseline = simulateBefore();
+	let targetRecipe: AppState['recipes'][number] | undefined;
+	let servings: number;
+	if (completion.type === 'recipe.complete') {
+		targetRecipe = baseline.recipes.find((item) => item.id === completion.id);
+		if (!targetRecipe) return [];
+		servings = resolvedRecipeCompleteServings(completion.servings, targetRecipe.servings);
+	} else {
+		const targetMeal = baseline.meals.find((item) => item.id === completion.id);
+		if (!targetMeal || targetMeal.completedAt) return [];
+		targetRecipe = baseline.recipes.find((item) => item.id === targetMeal.recipeId);
+		if (!targetRecipe) return [];
+		servings = targetMeal.servings;
+	}
+
+	const recipeIngredientNames = new Set(
+		targetRecipe.ingredients
+			.filter(
+				(ing) => Number.isFinite(ing.quantity) && ing.quantity > 0 && Boolean(ing.unit.trim())
+			)
+			.map((ing) => normalizeName(ing.name))
+	);
+	if (recipeIngredientNames.size === 0) return [];
+
+	const completionRoot = find(completionIndex);
+	const lockedAfterDeduction = new Set<string>();
+	const candidatesByPantryId = new Map<string, number[]>();
+	let stepState: SimulatedKitchen = {
+		recipes: kitchen.recipes,
+		meals: kitchen.meals,
+		pantry: kitchen.pantry
+	};
+
+	for (let i = 0; i < completionIndex; i++) {
+		const entry = commands[i];
+		const nextStepState = stepSimulatedKitchen(stepState, entry, now);
+		if (entry.type === 'pantry.upsert') {
+			const promoted = promoteSampleIngredient(entry.item);
+			const targetId = resolvePantryUpsertTargetId(stepState.pantry, promoted);
+			const currentItem = kitchen.pantry.find((item) => item.id === targetId);
+			const stepItem = stepState.pantry.find((item) => item.id === targetId);
+			const afterItem = nextStepState.pantry.find((item) => item.id === targetId) ?? promoted;
+			const touchesRecipeIngredient =
+				(currentItem !== undefined && recipeIngredientNames.has(normalizeName(currentItem.name))) ||
+				(stepItem !== undefined && recipeIngredientNames.has(normalizeName(stepItem.name))) ||
+				recipeIngredientNames.has(normalizeName(promoted.name));
+			if (
+				!lockedAfterDeduction.has(targetId) &&
+				touchesRecipeIngredient &&
+				!reducesIngredientStock(currentItem, afterItem)
+			) {
+				const existingIndices = candidatesByPantryId.get(targetId) ?? [];
+				const resetChain =
+					(stepItem !== undefined && reducesIngredientStock(stepItem, afterItem)) ||
+					existingIndices.some((idx) => {
+						const root = find(idx);
+						return groupHasCompletion(root) && root !== completionRoot;
+					});
+				candidatesByPantryId.set(targetId, resetChain ? [i] : [...existingIndices, i]);
+			} else if (reducesIngredientStock(currentItem, afterItem)) {
+				candidatesByPantryId.delete(targetId);
+			}
+		} else if (entry.type === 'pantry.delete') {
+			candidatesByPantryId.delete(entry.id);
+		} else if (entry.type === 'meal.complete' && entry.deductPantry && find(i) === completionRoot) {
+			const mealTarget = stepState.meals.find((item) => item.id === entry.id);
+			const mealRecipe =
+				mealTarget && !mealTarget.completedAt
+					? stepState.recipes.find((item) => item.id === mealTarget.recipeId)
+					: undefined;
+			if (mealTarget && mealRecipe) {
+				for (const id of deductedPantryAmounts(
+					stepState.pantry,
+					mealRecipe,
+					mealTarget.servings,
+					now
+				).keys()) {
+					lockedAfterDeduction.add(id);
+				}
+			}
+		} else if (
+			entry.type === 'recipe.complete' &&
+			entry.deductPantry &&
+			find(i) === completionRoot
+		) {
+			const entryRecipe = stepState.recipes.find((item) => item.id === entry.id);
+			if (entryRecipe) {
+				for (const id of deductedPantryAmounts(
+					stepState.pantry,
+					entryRecipe,
+					resolvedRecipeCompleteServings(entry.servings, entryRecipe.servings),
+					now
+				).keys()) {
+					lockedAfterDeduction.add(id);
+				}
+			}
+		}
+		stepState = nextStepState;
+	}
+	if (candidatesByPantryId.size === 0) return [];
+
+	const baselineDeductions = deductedPantryAmounts(baseline.pantry, targetRecipe, servings, now);
+	const dependent: number[] = [];
+	for (const [pantryId, indices] of candidatesByPantryId) {
+		const withoutItem = simulateBefore(new Set(indices));
+		const withoutDeductions = deductedPantryAmounts(
+			withoutItem.pantry,
+			targetRecipe,
+			servings,
+			now
+		);
+		if (deductionsDiffer(baselineDeductions, withoutDeductions)) {
+			dependent.push(...indices);
+		}
+	}
+	return dependent;
 }
 
 function makeAction(
@@ -474,6 +789,8 @@ export function previewButlerCommand(
 				.map(([key, item]) => {
 					if (key === 'recipeId')
 						return `Recipe: ${findRecipe(String(item), kitchen, batch)?.title ?? String(item)}`;
+					if (key === 'quantity' && typeof item === 'number')
+						return `${words(key)}: ${formatRecipeQuantity(item)}`;
 					return `${words(key)}: ${typeof item === 'object' ? '\n' : ''}${format(item, depth + 1)}`;
 				})
 				.join('\n');
@@ -482,6 +799,26 @@ export function previewButlerCommand(
 
 	const record = command as Record<string, unknown> | undefined;
 	const type = record?.type;
+	if (type === 'recipe.complete') {
+		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
+		const recipe = findRecipe(recipeId, kitchen, batch);
+		const title = recipe?.title ?? 'Recipe';
+		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+		const deductPantry = record?.deductPantry === true;
+		const leftovers =
+			clampLeftovers(
+				typeof record?.leftoverServings === 'number' ? record.leftoverServings : 0,
+				servings
+			) ?? 0;
+		return [
+			title,
+			servings !== undefined ? `Servings: ${servings}` : '',
+			`Pantry deduction: ${deductPantry ? 'Deducts pantry stock' : 'Pantry stock unchanged'}`,
+			`Leftover servings: ${leftovers}`
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
 	if (type === 'meal.complete') {
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
 		const meal = findMeal(mealId, kitchen, batch);
@@ -565,13 +902,24 @@ function describe(
 				summary: 'Remove this recipe and its scheduled meals.'
 			};
 		}
+		case 'recipe.complete': {
+			const recipe = findRecipe(command.id, kitchen, batch);
+			const servings = command.servings ?? recipe?.servings;
+			const deduction = command.deductPantry ? 'Deducts pantry stock' : 'Pantry stock unchanged';
+			const leftovers = clampLeftovers(command.leftoverServings ?? 0, servings) ?? 0;
+			return {
+				label: 'Mark cooked',
+				title: recipe?.title ?? 'Recipe',
+				summary: `${servings ? `${servings} ${servings === 1 ? 'serving' : 'servings'}` : 'Unscheduled'} · ${deduction} · ${formatLeftovers(leftovers)}`
+			};
+		}
 		case 'pantry.upsert': {
 			const item = command.item;
 			const exists = kitchen.pantry.some((value) => value.id === item.id);
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Pantry · ${item.quantity} ${item.unit}${item.expires ? ` · expires ${item.expires}` : ''}`
+				summary: `Pantry · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}${item.expires ? ` · expires ${item.expires}` : ''}`
 			};
 		}
 		case 'pantry.delete': {
@@ -620,7 +968,7 @@ function describe(
 			return {
 				label: kitchen.shopping.some((value) => value.id === item.id) ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Shopping list · ${item.quantity} ${item.unit}`
+				summary: `Shopping list · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`
 			};
 		}
 		case 'shopping.delete': {
@@ -641,12 +989,26 @@ function describe(
 				title: 'Kitchen preferences',
 				summary: `${Object.keys(command.preferences).length} preference${Object.keys(command.preferences).length === 1 ? '' : 's'} changed`
 			};
-		case 'recipe.open':
+		case 'recipe.open': {
+			const title = kitchen.recipes.find((item) => item.id === command.id)?.title ?? 'Recipe';
+			if (command.mode === 'cook') {
+				const meal = kitchen.meals.find(
+					(item) => item.recipeId === command.id && !item.completedAt
+				);
+				return {
+					label: 'Cook recipe',
+					title,
+					summary: meal
+						? `Complete ${meal.slot.toLowerCase()} (${meal.date})`
+						: 'Open cook completion'
+				};
+			}
 			return {
 				label: 'Open recipe',
-				title: kitchen.recipes.find((item) => item.id === command.id)?.title ?? 'Recipe',
+				title,
 				summary: `${command.mode ?? 'detail'} view`
 			};
+		}
 		case 'navigate': {
 			const title = (
 				{
