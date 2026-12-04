@@ -574,43 +574,124 @@ function isReasoningActive(
 	);
 }
 
-type ParsedDataImage = ReturnType<typeof parseDataImage>;
+type DeepReadonly<T> = T extends (...args: never[]) => unknown
+	? T
+	: T extends readonly (infer U)[]
+		? readonly DeepReadonly<U>[]
+		: T extends object
+			? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+			: T;
 
-const parsedAIRequests = new WeakSet<AIRequest>();
-const validatedAIRequests = new WeakSet<AIRequest>();
-const validatedRequestImages = new WeakMap<AIRequest, ParsedDataImage>();
-
-function isParsedAIRequest(input: unknown): input is AIRequest {
-	return Boolean(input && typeof input === 'object' && parsedAIRequests.has(input as AIRequest));
+function deepFreeze<T>(value: T): DeepReadonly<T> {
+	if (!value || typeof value !== 'object') {
+		return value as DeepReadonly<T>;
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i += 1) {
+			deepFreeze(value[i]);
+		}
+	} else {
+		for (const key of Object.keys(value)) {
+			deepFreeze((value as Record<string, unknown>)[key]);
+		}
+	}
+	return Object.freeze(value) as DeepReadonly<T>;
 }
 
-function isValidatedAIRequest(input: unknown): input is AIRequest {
-	return Boolean(input && typeof input === 'object' && validatedAIRequests.has(input as AIRequest));
+export type ParsedDataImage = Readonly<{
+	mediaType: string;
+	base64: string;
+	dataUrl: string;
+	byteLength: number;
+}>;
+
+export type ParsedAIRequest = DeepReadonly<AIRequest>;
+export type ValidatedAIRequest = ParsedAIRequest & {
+	readonly parsedImage?: ParsedDataImage;
+};
+
+const parsedAIRequests = new WeakSet<ParsedAIRequest>();
+const validatedAIRequests = new WeakSet<ValidatedAIRequest>();
+
+function isParsedAIRequest(input: unknown): input is ParsedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		parsedAIRequests.has(input as ParsedAIRequest)
+	);
 }
 
-export function parseAIRequest(input: unknown, signal?: AbortSignal): AIRequest {
+function isValidatedAIRequest(input: unknown): input is ValidatedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		validatedAIRequests.has(input as ValidatedAIRequest)
+	);
+}
+
+export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRequest {
 	if (isParsedAIRequest(input)) {
 		assertRequestActive(signal);
 		return input;
 	}
+	if (isValidatedAIRequest(input)) {
+		assertRequestActive(signal);
+		const { parsedImage: _parsedImage, ...rest } = input;
+		const base: ParsedAIRequest = Object.freeze(rest);
+		parsedAIRequests.add(base);
+		return base;
+	}
 	const parsed = AIRequestSchema.safeParse(input);
 	if (!parsed.success) throw new AIRequestError('Invalid AI request.');
 	assertRequestActive(signal);
-	parsedAIRequests.add(parsed.data);
-	return parsed.data;
+	const frozen = deepFreeze(parsed.data);
+	parsedAIRequests.add(frozen);
+	return frozen;
+}
+
+export function withHostAIOverride(
+	input: unknown,
+	host: { model: string; accountId: string },
+	signal?: AbortSignal
+): ParsedAIRequest {
+	const base = parseAIRequest(input, signal);
+	if (typeof host?.model !== 'string' || typeof host?.accountId !== 'string') {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	const model = host.model.trim();
+	if (model.length > 200 || host.accountId.length > 100) {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	assertRequestActive(signal);
+	const { reasoning: _reasoning, apiKey: _apiKey, usePersonalAI: _usePersonalAI, ...rest } = base;
+	const overridden: ParsedAIRequest = Object.freeze({
+		...rest,
+		provider: 'chatgpt',
+		model,
+		connectionId: host.accountId
+	});
+	parsedAIRequests.add(overridden);
+	return overridden;
 }
 
 export function validateAIRequest(
 	input: unknown,
 	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
-): AIRequest {
+): ValidatedAIRequest {
 	if (isValidatedAIRequest(input)) {
 		assertRequestActive(options?.signal);
-		if (
-			options?.requireRouteConnectionId &&
-			input.provider === 'chatgpt' &&
-			input.action !== 'search'
-		) {
+		if (input.action === 'search') {
+			const searchKey =
+				typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
+			if (!searchKey) {
+				throw new AIRequestError(
+					'Recipe search is not configured on this installation. Ask the server operator to enable online recipe search.',
+					503
+				);
+			}
+		} else if (options?.requireRouteConnectionId && input.provider === 'chatgpt') {
 			if (!input.connectionId?.trim()) {
 				throw new AIRequestError('Select a connected ChatGPT account.');
 			}
@@ -632,8 +713,9 @@ export function validateAIRequest(
 				503
 			);
 		}
-		validatedAIRequests.add(request);
-		return request;
+		const snapshot: ValidatedAIRequest = Object.freeze({ ...request });
+		validatedAIRequests.add(snapshot);
+		return snapshot;
 	}
 
 	let parsedImage: ParsedDataImage | undefined;
@@ -719,11 +801,17 @@ export function validateAIRequest(
 		}
 	}
 
-	if (parsedImage) {
-		validatedRequestImages.set(request, parsedImage);
-	}
-	validatedAIRequests.add(request);
-	return request;
+	const frozenImage = parsedImage
+		? Object.isFrozen(parsedImage)
+			? parsedImage
+			: Object.freeze({ ...parsedImage })
+		: undefined;
+	const snapshot: ValidatedAIRequest = Object.freeze({
+		...request,
+		...(frozenImage ? { parsedImage: frozenImage } : {})
+	});
+	validatedAIRequests.add(snapshot);
+	return snapshot;
 }
 
 export type ChatGPTConnectionContext = {
@@ -771,7 +859,6 @@ export async function runAIRequest(
 		notifyValidated
 	);
 	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } = validated;
-	const validatedImage = validatedRequestImages.get(request);
 	if (request.action === 'capture') {
 		notifyValidated();
 		return captureRecipe(
@@ -783,15 +870,14 @@ export async function runAIRequest(
 			pageFetcher,
 			requestSignal,
 			reasoning,
-			reasoningActive,
-			validatedImage
+			reasoningActive
 		);
 	}
 
 	const prompt = buildPrompt(request);
 	const image =
 		request.action === 'vision'
-			? (validatedImage ?? aiValidation.parseDataImage(request.image))
+			? (request.parsedImage ?? aiValidation.parseDataImage(request.image))
 			: undefined;
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Ingredient photos must be 5 MB or smaller.', 413);
@@ -938,7 +1024,7 @@ async function validateProviderAndReasoning(
 	return { provider, selectedModel, selectedApiKey, reasoning, reasoningActive };
 }
 
-function buildPrompt(request: AIRequest): string {
+function buildPrompt(request: ParsedAIRequest): string {
 	switch (request.action) {
 		case 'chat': {
 			if (!request.messages?.length || request.messages.at(-1)?.role !== 'user' || !request.context)
@@ -999,7 +1085,9 @@ function buildPrompt(request: AIRequest): string {
 	}
 }
 
-function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 'id'>[] {
+function projectPantry(
+	pantry: ReadonlyArray<DeepReadonly<Omit<Ingredient, 'id'>>>
+): Omit<Ingredient, 'id'>[] {
 	return pantry.slice(0, 300).map(({ name, quantity, unit, category, expires }) => ({
 		name,
 		quantity,
@@ -1009,13 +1097,13 @@ function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 
 	}));
 }
 
-function projectPreferences(preferences: Preferences): Preferences {
+function projectPreferences(preferences: DeepReadonly<Preferences>): Preferences {
 	return {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
 		maxTime: preferences.maxTime,
 		complexity: preferences.complexity,
-		cuisines: preferences.cuisines ?? [],
+		cuisines: preferences.cuisines ? [...preferences.cuisines] : [],
 		theme: preferences.theme,
 		dark: preferences.dark,
 		provider: preferences.provider,
@@ -1023,9 +1111,18 @@ function projectPreferences(preferences: Preferences): Preferences {
 	};
 }
 
-function projectRecipe(
-	recipe: Omit<Recipe, 'id'> & { id?: string }
-): Omit<Recipe, 'id' | 'image' | 'source' | 'rating' | 'saved'> {
+function projectRecipe(recipe: DeepReadonly<Omit<Recipe, 'id'> & { id?: string }>): {
+	title: string;
+	description: string;
+	time: number;
+	servings: number;
+	difficulty: string;
+	cuisine: string;
+	tags: readonly string[];
+	ingredients: ReadonlyArray<DeepReadonly<Recipe['ingredients'][number]>>;
+	steps: readonly string[];
+	nutrition: DeepReadonly<Recipe['nutrition']>;
+} {
 	return {
 		title: recipe.title,
 		description: recipe.description,
@@ -1049,7 +1146,7 @@ function decodeBase64Sextet(code: number): number {
 	return -1;
 }
 
-export function parseDataImage(image: string | undefined) {
+export function parseDataImage(image: string | undefined): ParsedDataImage {
 	if (!image) throw new AIRequestError('An image is required for ingredient recognition.');
 	if (image.length > MAX_IMAGE_DATA_LENGTH) throw new AIRequestError('Image is too large.');
 	const headerMatch = /^data:image\/(png|jpe?g|webp|gif);base64,/i.exec(image.slice(0, 24));
@@ -1079,12 +1176,12 @@ export function parseDataImage(image: string | undefined) {
 	}
 	const rawMediaType = headerMatch[1].toLowerCase();
 	const mediaType = rawMediaType === 'jpg' ? 'jpeg' : rawMediaType;
-	return {
+	return Object.freeze({
 		mediaType: `image/${mediaType}`,
 		base64,
 		dataUrl: image,
 		byteLength: Math.floor((unpaddedLength * 3) / 4)
-	};
+	});
 }
 
 export const aiValidation = {
@@ -2273,7 +2370,7 @@ type ImportedRecipeData = {
 const skippedStructuredNutrition = new WeakSet<ImportedRecipeData>();
 
 async function captureRecipe(
-	request: AIRequest,
+	request: ValidatedAIRequest,
 	provider: AIProvider,
 	model: string,
 	apiKey: string,
@@ -2281,11 +2378,10 @@ async function captureRecipe(
 	pageFetcher: SecureRecipePageFetcher,
 	requestSignal?: AbortSignal,
 	reasoning = request.reasoning,
-	reasoningActive = Boolean(reasoning && reasoning.enabled !== false),
-	validatedImage?: ParsedDataImage
+	reasoningActive = Boolean(reasoning && reasoning.enabled !== false)
 ) {
 	const image =
-		validatedImage ?? (request.image ? aiValidation.parseDataImage(request.image) : undefined);
+		request.parsedImage ?? (request.image ? aiValidation.parseDataImage(request.image) : undefined);
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Recipe photos must be 5 MB or smaller.', 413);
 	}

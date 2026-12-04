@@ -17,7 +17,8 @@ import {
 	runAIRequest,
 	transformModelCatalog,
 	validateAIRequest,
-	validateCaptureRecipeUrl
+	validateCaptureRecipeUrl,
+	withHostAIOverride
 } from '../src/lib/server/ai.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
@@ -2153,6 +2154,208 @@ test('parseDataImage, validateAIRequest, and runAIRequest enforce base64 remaind
 	assert.equal(abortedValidatedCalls, 0);
 	assert.equal(schemaSpy.mock.callCount(), 1);
 	assert.equal(imageSpy.mock.callCount(), 1);
+});
+
+test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed image and isolates execution from post-validation request mutations', async (t) => {
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+
+	const originalVision = {
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-4.1-mini',
+		apiKey: 'key-1',
+		reasoning: { effort: 'low' },
+		pantry: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }],
+		image: 'data:image/png;base64,aGVsbG8='
+	};
+
+	const validatedVision = validateAIRequest(originalVision);
+	assert.notEqual(validatedVision, originalVision);
+	assert.equal(Object.isFrozen(validatedVision), true);
+	assert.equal(Object.isFrozen(validatedVision.reasoning), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry[0]), true);
+	assert.ok(validatedVision.parsedImage);
+	assert.equal(Object.isFrozen(validatedVision.parsedImage), true);
+	assert.deepEqual(validatedVision.parsedImage, {
+		mediaType: 'image/png',
+		base64: 'aGVsbG8=',
+		dataUrl: 'data:image/png;base64,aGVsbG8=',
+		byteLength: 5
+	});
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Direct mutation attempts on the validated snapshot, its nested fields, or its parsedImage fail.
+	assert.throws(() => {
+		(validatedVision as { image?: string }).image = 'data:image/jpeg;base64,AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.parsedImage as { base64: string }).base64 = 'AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.reasoning as { effort?: string }).effort = 'high';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.pantry[0] as { name: string }).name = 'Arsenic';
+	}, TypeError);
+
+	// Mutate the caller's original request after validation (including changing the image to an invalid/different payload,
+	// changing provider/model/apiKey, and mutating nested objects/arrays).
+	originalVision.provider = 'anthropic';
+	originalVision.model = 'claude-sonnet-4-6';
+	originalVision.apiKey = 'key-2';
+	originalVision.reasoning.effort = 'high';
+	originalVision.pantry[0].name = 'Mutated Ingredient';
+	originalVision.image = 'data:image/jpeg;base64,not-valid-base64';
+
+	let observedVisionUrl = '';
+	let observedVisionAuth = '';
+	let observedVisionBody: Record<string, any> | undefined;
+	await runAIRequest(validatedVision, async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			return jsonResponse({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-4.1-mini': {
+							name: 'GPT-4.1 mini',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		observedVisionUrl = url;
+		observedVisionAuth = new Headers(init?.headers).get('authorization') ?? '';
+		observedVisionBody = JSON.parse(String(init?.body));
+		return jsonResponse({
+			choices: [
+				{
+					finish_reason: 'stop',
+					message: {
+						content: JSON.stringify({
+							ingredients: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }]
+						})
+					}
+				}
+			]
+		});
+	});
+
+	assert.equal(observedVisionUrl, 'https://api.openai.com/v1/chat/completions');
+	assert.equal(observedVisionAuth, 'Bearer key-1');
+	assert.equal(observedVisionBody?.model, 'gpt-4.1-mini');
+	assert.equal(observedVisionBody?.reasoning_effort, 'low');
+	const sentImageUrl = observedVisionBody?.messages?.[1]?.content?.find(
+		(part: { type?: string }) => part.type === 'image_url'
+	)?.image_url?.url;
+	assert.equal(sentImageUrl, 'data:image/png;base64,aGVsbG8=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Also verify capture + chat + Host AI override snapshots isolate nested prompt/messages/image mutations.
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const originalCapture = {
+		action: 'capture' as const,
+		usePersonalAI: false,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'key-3',
+		reasoning: { enabled: false, effort: 'high' },
+		prompt: 'Original braised fennel notes',
+		image: 'data:image/webp;base64,AAE='
+	};
+	const parsedCapture = parseAIRequest(originalCapture);
+	assert.equal(Object.isFrozen(parsedCapture), true);
+	assert.throws(() => {
+		(parsedCapture as { prompt?: string }).prompt = 'Tampered parsed prompt';
+	}, TypeError);
+
+	const hostOverridden = withHostAIOverride(parsedCapture, {
+		model: '  gpt-5-codex  ',
+		accountId: 'host-acct-1'
+	});
+	assert.notEqual(hostOverridden, parsedCapture);
+	assert.equal(Object.isFrozen(hostOverridden), true);
+	assert.equal(hostOverridden.provider, 'chatgpt');
+	assert.equal(hostOverridden.model, 'gpt-5-codex');
+	assert.equal(hostOverridden.connectionId, 'host-acct-1');
+	assert.equal(hostOverridden.reasoning, undefined);
+	assert.equal(hostOverridden.apiKey, undefined);
+	assert.equal(hostOverridden.usePersonalAI, undefined);
+	// Initial parsedCapture remains intact as well.
+	assert.equal(parsedCapture.provider, 'anthropic');
+
+	const validatedHostCapture = validateAIRequest(hostOverridden, {
+		requireRouteConnectionId: true
+	});
+	assert.notEqual(validatedHostCapture, hostOverridden);
+	assert.equal(Object.isFrozen(validatedHostCapture), true);
+	assert.equal(validatedHostCapture.parsedImage?.dataUrl, 'data:image/webp;base64,AAE=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Mutate originalCapture after parse/override/validation and verify execution still uses validatedHostCapture.
+	originalCapture.prompt = 'Mutated capture prompt after validation';
+	originalCapture.image = 'data:image/png;base64,bad!';
+
+	let observedCapturePayload: Record<string, any> | undefined;
+	await runAIRequest(
+		validatedHostCapture,
+		async (_input, init) => {
+			observedCapturePayload = JSON.parse(String(init?.body));
+			const sse =
+				`data: ${JSON.stringify({
+					type: 'response.output_text.delta',
+					delta: JSON.stringify({ ...capturedRecipe, assumptions: [] })
+				})}\r\n\r\n` +
+				`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+				'data: [DONE]\r\n\r\n';
+			return new Response(sse, {
+				status: 200,
+				headers: { 'content-type': 'text/event-stream' }
+			});
+		},
+		undefined,
+		{ accessToken: 'tok-host', codex: true }
+	);
+	const serializedInput = JSON.stringify(observedCapturePayload?.input);
+	assert.match(serializedInput, /Original braised fennel notes/);
+	assert.doesNotMatch(serializedInput, /Mutated capture prompt/);
+	assert.ok(serializedInput.includes('data:image/webp;base64,AAE='));
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Forged frozen objects with a fake parsedImage are never trusted without going through validateAIRequest.
+	const forgedFrozen = Object.freeze({
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-4.1-mini',
+		apiKey: 'key-4',
+		image: 'data:image/png;base64,not-valid-base64',
+		parsedImage: Object.freeze({
+			mediaType: 'image/png',
+			base64: 'aGVsbG8=',
+			dataUrl: 'data:image/png;base64,aGVsbG8=',
+			byteLength: 5
+		})
+	});
+	await assert.rejects(
+		runAIRequest(forgedFrozen, async () => {
+			throw new Error('forged request must fail validation before provider call');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.'
+	);
 });
 
 test('search fails with a clear configuration error when Brave is not configured', async () => {
