@@ -5,6 +5,7 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	appendImportTranscript,
 	applyImportedRecipeSave,
+	applyPreparedImportDraft,
 	canAppendImportTranscript,
 	clearImportSourceInPlace,
 	cloneImportSession,
@@ -13,6 +14,8 @@ import {
 	isReviewingImportDraft,
 	MAX_IMPORT_TEXT_LENGTH,
 	replaceImportSessionWithUrl,
+	snapshotImportDraftForUndo,
+	snapshotImportForCaptureUndo,
 	type ImportSession
 } from '#lib/import-session.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
@@ -323,4 +326,238 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 		recipes: Array.from({ length: MAX_RECIPES }, (_, i) => makeRecipe(`r-${i}`))
 	};
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
+});
+
+test('save undo restores attached session photo, promoted cover path, and cover removal opt-out state', () => {
+	const kitchen = createNewUserState();
+	const coverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
+	const baseDraft = makeRecipe('photo-import-1', {
+		title: 'Charred Broccoli Pasta',
+		image: '',
+		saved: false
+	});
+	const baseline = createDraftBaseline(baseDraft);
+	const photoDataUrl =
+		'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA=';
+
+	// Case 1: Attached photo was promoted to /api/recipe-covers/<sha256> at save time.
+	const promotedSession: ImportSession = {
+		url: '',
+		text: 'broccoli, orecchiette, chili flakes',
+		photo: photoDataUrl,
+		photoName: 'dinner-plate.jpg',
+		draft: structuredClone(baseDraft),
+		baseline,
+		assumptions: ['Estimated 2 tbsp olive oil'],
+		reviewingDraft: true
+	};
+	const savedWithPromotedCover = {
+		...structuredClone(baseDraft),
+		image: coverPath,
+		importNotes: ['Estimated 2 tbsp olive oil']
+	};
+	const appliedPromoted = applyImportedRecipeSave(kitchen, promotedSession, savedWithPromotedCover);
+	assert.equal(appliedPromoted.saved.image, coverPath);
+	assert.deepEqual(appliedPromoted.nextSession, emptyImportSession());
+
+	const syncedPromoted = sanitizeKitchenState(
+		validateAppState(sanitizeKitchenState({ ...kitchen, recipes: appliedPromoted.nextRecipes }))
+	);
+	assert.ok(syncedPromoted);
+	// Background sync / getState populates preferences.ratings = {} when no ratings exist yet.
+	const syncedWithEmptyRatings = {
+		...syncedPromoted,
+		preferences: { ...syncedPromoted.preferences, ratings: {} }
+	};
+	const rolledBackPromoted = appliedPromoted.rollback(syncedWithEmptyRatings);
+	assert.equal(rolledBackPromoted.ok, true);
+	if (rolledBackPromoted.ok) {
+		assert.equal(rolledBackPromoted.session.photo, photoDataUrl);
+		assert.equal(rolledBackPromoted.session.photoName, 'dinner-plate.jpg');
+		assert.equal(rolledBackPromoted.session.draft?.image, coverPath);
+		assert.equal(rolledBackPromoted.session.skipPhotoCover, undefined);
+		assert.equal(isReviewingImportDraft(rolledBackPromoted.session), true);
+	}
+
+	// Case 2: User removed the promoted photo cover before saving; Undo keeps skipPhotoCover: true.
+	const optedOutSession: ImportSession = {
+		...promotedSession,
+		draft: structuredClone(baseDraft),
+		skipPhotoCover: true
+	};
+	const appliedOptedOut = applyImportedRecipeSave(kitchen, optedOutSession, {
+		...structuredClone(baseDraft),
+		image: ''
+	});
+	const rolledBackOptedOut = appliedOptedOut.rollback({
+		...kitchen,
+		recipes: appliedOptedOut.nextRecipes
+	});
+	assert.equal(rolledBackOptedOut.ok, true);
+	if (rolledBackOptedOut.ok) {
+		assert.equal(rolledBackOptedOut.session.photo, photoDataUrl);
+		assert.equal(rolledBackOptedOut.session.draft?.image, '');
+		assert.equal(rolledBackOptedOut.session.skipPhotoCover, true);
+
+		clearImportSourceInPlace(rolledBackOptedOut.session);
+		assert.equal(rolledBackOptedOut.session.photo, '');
+		assert.equal(rolledBackOptedOut.session.skipPhotoCover, undefined);
+	}
+});
+
+test('applyPreparedImportDraft snapshots replaced drafts and scopes rollback against later imports, input edits, and household switches', () => {
+	// 1. Empty session does not offer replacement undo.
+	const initial = emptyImportSession();
+	initial.text = 'chickpeas, lemon, spinach';
+	assert.equal(snapshotImportDraftForUndo(initial), null);
+
+	const firstDraft = makeRecipe('draft-a', {
+		title: 'Lemon Chickpea Skillet',
+		servings: 2,
+		tags: ['weeknight', 'vegetarian']
+	});
+	const firstApplied = applyPreparedImportDraft(
+		initial,
+		{ recipe: firstDraft, assumptions: ['Assumed drained chickpeas'] },
+		{ owner: 'user-1:hh-1' }
+	);
+	assert.equal(firstApplied.canUndo, false);
+	assert.deepEqual(firstApplied.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
+	assert.equal(initial.draft?.title, 'Lemon Chickpea Skillet');
+	assert.equal(isReviewingImportDraft(initial), true);
+
+	// 2. User edits Draft A, navigates Back, updates prompt, and prepares Draft B -> undo restores Draft A.
+	initial.draft!.servings = 4;
+	initial.draft!.tags = ['weeknight', 'meal-prep'];
+	initial.reviewingDraft = false;
+	initial.text = 'creamy mushroom pasta';
+	const previousSnapshot = snapshotImportDraftForUndo(initial);
+	assert.ok(previousSnapshot);
+
+	const secondDraft = makeRecipe('draft-b', {
+		title: 'Creamy Mushroom Pasta',
+		servings: 3,
+		tags: ['comfort']
+	});
+	const secondApplied = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: ['Estimated 2 tbsp parmesan'] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	assert.equal(secondApplied.canUndo, true);
+	assert.equal(initial.draft?.title, 'Creamy Mushroom Pasta');
+
+	// Navigating Back without changing inputs still allows rolling back Draft B -> Draft A once.
+	const backView = { ...cloneImportSession(initial), reviewingDraft: false };
+	const restored = secondApplied.rollback(backView, { currentOwner: 'user-1:hh-1' });
+	assert.equal(restored.ok, true);
+	if (restored.ok) {
+		assert.equal(restored.session.draft?.title, 'Lemon Chickpea Skillet');
+		assert.equal(restored.session.draft?.servings, 4);
+		assert.deepEqual(restored.session.draft?.tags, ['weeknight', 'meal-prep']);
+		assert.equal(restored.session.baseline?.servings, 2);
+		assert.deepEqual(restored.session.assumptions, ['Assumed drained chickpeas']);
+		assert.equal(restored.session.reviewingDraft, true);
+	}
+	// Repeat rollback is rejected once consumed.
+	assert.deepEqual(secondApplied.rollback(initial, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	// 3. Household or account switch blocks rollback even if session snapshot matches.
+	const ownerScoped = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'user-1:hh-2' }), { ok: false });
+	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'guest:' }), { ok: false });
+
+	// 4. Editing the replacement draft, editing source inputs, discarding, or running a later import blocks rollback.
+	const editedDraftSession = cloneImportSession(initial);
+	editedDraftSession.draft!.title = 'Edited Mushroom Pasta';
+	assert.deepEqual(ownerScoped.rollback(editedDraftSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	const editedSourceSession = cloneImportSession(initial);
+	editedSourceSession.reviewingDraft = false;
+	editedSourceSession.text = 'fresh current input';
+	assert.deepEqual(ownerScoped.rollback(editedSourceSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	assert.deepEqual(ownerScoped.rollback(emptyImportSession(), { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	// Invalidating (e.g. when a later import runs, even with identical recipe payload) blocks rollback.
+	const repeatedFirst = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	const repeatedSecond = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ owner: 'user-1:hh-1' }
+	);
+	assert.deepEqual(
+		repeatedFirst.rollback(initial, { currentOwner: 'user-1:hh-1' }),
+		{ ok: false },
+		'later import on same session must invalidate earlier undo even with identical recipe payload'
+	);
+	assert.equal(repeatedSecond.rollback(initial, { currentOwner: 'user-1:hh-1' }).ok, true);
+
+	// Clearing source in place invalidates active undo even if source fields are restored.
+	const beforeClear = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	const savedText = initial.text;
+	clearImportSourceInPlace(initial);
+	initial.text = savedText;
+	assert.deepEqual(beforeClear.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
+
+	// replaceImportSessionWithUrl rollback is also scoped to owner, untouched session, and single use.
+	const replacedUrl = replaceImportSessionWithUrl(initial, 'https://example.com/fresh-pasta', {
+		owner: 'user-1:hh-1'
+	});
+	assert.ok(replacedUrl.previous);
+	assert.deepEqual(replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-2' }), {
+		ok: false
+	});
+	const editedUrlSession = { ...cloneImportSession(replacedUrl.session), text: 'added notes' };
+	assert.deepEqual(replacedUrl.rollback(editedUrlSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+	const urlRolledBack = replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-1' });
+	assert.equal(urlRolledBack.ok, true);
+	if (urlRolledBack.ok) {
+		assert.equal(urlRolledBack.session.draft?.title, 'Creamy Mushroom Pasta');
+	}
+	assert.deepEqual(replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+});
+
+test('automatic search capture carries the replaced import through to draft undo', () => {
+	const owner = 'cook:household';
+	const handwritten = { ...emptyImportSession(), text: 'Grandma’s recipe notes' };
+	const replaced = replaceImportSessionWithUrl(handwritten, 'https://example.com/soup', { owner });
+	assert.equal(snapshotImportForCaptureUndo(replaced.session, 'other:household'), null);
+
+	const previousSnapshot = snapshotImportForCaptureUndo(replaced.session, owner);
+	const applied = applyPreparedImportDraft(
+		replaced.session,
+		{ recipe: makeRecipe('soup'), assumptions: [] },
+		{ owner, previousSnapshot }
+	);
+	assert.equal(applied.canUndo, true);
+	assert.deepEqual(replaced.rollback(replaced.session, { currentOwner: owner }), { ok: false });
+	assert.deepEqual(applied.rollback(replaced.session, { currentOwner: owner }), {
+		ok: true,
+		session: handwritten
+	});
 });

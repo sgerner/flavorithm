@@ -7,7 +7,6 @@
 		ChevronDown,
 		Mic,
 		Plus,
-		RefreshCw,
 		Search,
 		ShoppingBasket,
 		Sparkles,
@@ -76,7 +75,6 @@
 		onFreshKitchen,
 		onScanClick,
 		onDictate,
-		onCancelScan,
 		onUseFirst,
 		onCookFromPantry,
 		onStartEdit,
@@ -107,7 +105,7 @@
 		onFreshKitchen: () => void;
 		onScanClick: () => void;
 		onDictate: () => void;
-		onCancelScan: () => void;
+		onCancelScan?: () => void;
 		onUseFirst: (items: AppState['pantry']) => void;
 		onCookFromPantry: () => void;
 		onStartEdit?: (item: AppState['pantry'][number]) => void | Promise<void>;
@@ -671,25 +669,13 @@
 		><button
 			class="secondary"
 			type="button"
-			use:busyAction={busy || voiceBusy}
+			use:busyAction={scanBusy || busy || voiceBusy}
 			onclick={() => {
-				if (!busy && !voiceBusy) onDictate();
+				if (!scanBusy && !busy && !voiceBusy) onDictate();
 			}}><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 		>
 	</div>
 </div>
-{#if scanBusy}<div class="scan-status" in:revealMotion>
-		<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-		<button
-			class="secondary"
-			type="button"
-			use:focusHandoff={{
-				target: '.pantry-summary div button',
-				fallback: '#kitchen-content'
-			}}
-			onclick={onCancelScan}>Cancel</button
-		>
-	</div>{/if}
 <div class="pantry-controls">
 	<div class="pantry-filter-bar">
 		<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
@@ -895,40 +881,6 @@
 </div>
 
 <style>
-	.scan-status {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		flex-wrap: wrap;
-		padding: 12px 14px;
-		margin: 14px 0 16px;
-		background: var(--wash);
-		border: 1px solid var(--line);
-		border-left: 3px solid var(--green);
-		font-size: 14px;
-	}
-	.scan-status > span {
-		display: inline-flex;
-		align-items: center;
-		gap: 9px;
-		min-width: 0;
-		font-weight: 500;
-	}
-	.scan-status button {
-		min-width: 46px;
-		min-height: 46px;
-		padding: 10px 16px;
-		background: var(--surface);
-	}
-	.scan-status :global(.scan-spin) {
-		animation: gentle-turn 1.4s linear infinite;
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.scan-status :global(.scan-spin) {
-			animation: none;
-		}
-	}
 	.pantry-controls {
 		display: flex;
 		flex-direction: column;

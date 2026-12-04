@@ -119,9 +119,25 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 	assert.equal(pickerInput.get('font-size'), '16px');
 	assert.ok(parsePx(pickerInput.get('min-height')) >= 44);
 
+	const compactPickerInput = mergedMediaDeclarations(
+		pickerRules,
+		null,
+		'.search-picker.compact .search-control input'
+	);
+	assert.ok(parsePx(compactPickerInput.get('min-height')) >= 44);
+
+	const coarseCompactPickerInput = mergedMediaDeclarations(
+		pickerRules,
+		'@media (pointer: coarse)',
+		'.search-picker.compact .search-control input'
+	);
+	assert.equal(coarseCompactPickerInput.get('font-size'), '16px');
+	assert.ok(parsePx(coarseCompactPickerInput.get('min-height')) >= 44);
+
 	const coarseAppInputs = [
 		'.search-box input',
 		'.inline-add input',
+		'.recipe-sort-control select',
 		'.field input',
 		'.field select',
 		'.field textarea',
@@ -288,6 +304,16 @@ test('short-height landscape collapses sidebar, hides inspiration banner, stacks
 	assert.ok(minWidth901Index !== -1 && shortLandscapeCalendarIndex > minWidth901Index);
 
 	const shortMedia = '@media (max-height: 500px)';
+	const pickerShortRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/SearchPicker.svelte', 'utf8'))
+	);
+	const shortPickerOptions = mergedMediaDeclarations(
+		pickerShortRules,
+		shortMedia,
+		'.search-picker.compact .picker-options'
+	);
+	assert.equal(shortPickerOptions.get('max-height'), 'min(220px, 45dvh)');
+
 	const shortDialog = mergedMediaDeclarations(appRules, shortMedia, '.flavor-dialog');
 	const shortFooter = mergedMediaDeclarations(appRules, shortMedia, '.draft-footer');
 	const shortPhoto = mergedMediaDeclarations(appRules, shortMedia, '.detail-photo');
@@ -322,7 +348,17 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 		extractSvelteStyle(readFileSync('src/lib/components/AIConnection.svelte', 'utf8'))
 	);
 
-	for (const selector of ['.brand', '.web-result .secondary', '.starter-note button']) {
+	for (const selector of [
+		'.brand',
+		'.web-result .secondary',
+		'.starter-note button',
+		'.recipe-sort-control select',
+		'.active-filter-chip',
+		'.clear-facet-filters',
+		'button.recipe-badge',
+		'.recipe-card button.recipe-badge',
+		'.cuisine-badge'
+	]) {
 		const base = mergedMediaDeclarations(appRules, null, selector);
 		assert.ok(parsePx(base.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
 		assert.ok(

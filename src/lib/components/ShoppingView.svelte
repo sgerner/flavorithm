@@ -3,6 +3,7 @@
 	import { flip } from 'svelte/animate';
 	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
 	import {
+		busyAction,
 		escapeSelectorValue,
 		focusFirstMatching,
 		focusHandoff,
@@ -43,6 +44,7 @@
 		editingShoppingId = $bindable(''),
 		editingShoppingDraft = $bindable<ShoppingDraftWithId | null>(null),
 		editingShoppingSnapshot = $bindable<ShoppingItemSnapshot | null>(null),
+		scanBusy = false,
 		voiceBusy,
 		showVoiceBanner = false,
 		voiceSession,
@@ -66,6 +68,7 @@
 		editingShoppingId?: string;
 		editingShoppingDraft?: ShoppingDraftWithId | null;
 		editingShoppingSnapshot?: ShoppingItemSnapshot | null;
+		scanBusy?: boolean;
 		voiceBusy: boolean;
 		showVoiceBanner?: boolean;
 		voiceSession?: Snippet;
@@ -276,8 +279,11 @@
 				type="button"
 				class="icon-button"
 				aria-label="Dictate shopping items"
-				aria-disabled={voiceBusy || undefined}
-				onclick={onDictateShopping}><Mic size={18} /></button
+				aria-disabled={scanBusy || voiceBusy || undefined}
+				use:busyAction={scanBusy || voiceBusy}
+				onclick={() => {
+					if (!scanBusy && !voiceBusy) onDictateShopping();
+				}}><Mic size={18} /></button
 			><button type="submit" class="text-button">Add</button>
 		</form>
 		{#each visibleShopping as item (item.id)}<div
