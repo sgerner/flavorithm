@@ -256,7 +256,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 		...initial,
 		preferences: { ...initial.preferences, diet: 'Vegetarian', allergies: longGuestAllergies }
 	});
-	assert.equal(legacyPrefs.preferences.diet, 'vegetarian');
+	assert.equal(legacyPrefs.preferences.diet, 'Vegetarian');
 	assert.equal(legacyPrefs.preferences.allergies, longGuestAllergies);
 
 	const validated = validateAppState(sanitized);
@@ -353,30 +353,6 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	const manualAfterCleanup = cleaned.recipes.find((item) => item.id === 'manual-pasta');
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
-});
-
-test('sanitizeKitchenState canonicalizes legacy diet strings and preserves custom Basil values', () => {
-	const cases: Array<[string, string]> = [
-		['Vegetarian', 'vegetarian'],
-		['Vegan', 'vegan'],
-		['Pescatarian', 'pescatarian'],
-		['Gluten-free', 'gluten-free'],
-		['Dairy-free', 'dairy-free'],
-		['Low-carb', 'low-carb'],
-		['No dietary restriction', 'none'],
-		['A bit of everything', 'none'],
-		['', 'none'],
-		['   ', 'none'],
-		['Mediterranean', 'Mediterranean']
-	];
-
-	for (const [rawDiet, expected] of cases) {
-		const state = createInitialState();
-		state.preferences.diet = rawDiet;
-		const sanitized = sanitizeKitchenState(state);
-		assert.equal(sanitized.preferences.diet, expected);
-		assert.ok(validateAppState(sanitized));
-	}
 });
 
 test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {

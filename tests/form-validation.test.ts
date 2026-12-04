@@ -20,7 +20,6 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import { COVER_PATH } from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import { createInitialState } from '../src/lib/data.ts';
-import * as dietaryMod from '../src/lib/dietary.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
@@ -49,6 +48,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -59,6 +59,7 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	proxy: <T extends object>(value: T) => T;
 	user_effect: (fn: () => void | (() => void)) => void;
 	tick: () => Promise<void>;
 	untrack: <T>(fn: () => T) => T;
@@ -354,6 +355,7 @@ function compileServerModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -369,7 +371,6 @@ function compileServerModule(
 		},
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
-		'#lib/dietary.ts': dietaryMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -378,6 +379,7 @@ function compileServerModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
@@ -683,11 +685,6 @@ const formFieldMod = compileServerModule(
 	readFileSync('src/lib/components/FormField.svelte', 'utf8')
 ).exports;
 
-const dietaryStyleSelectSsrMod = compileServerModule(
-	'src/lib/components/DietaryStyleSelect.svelte',
-	readFileSync('src/lib/components/DietaryStyleSelect.svelte', 'utf8')
-).exports;
-
 const dialogCloseButtonSsrMod = compileServerModule(
 	'src/lib/components/DialogCloseButton.svelte',
 	readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8')
@@ -708,6 +705,7 @@ const dialogPrimitivesMap = {
 	'#lib/components/ModalDialog.svelte': modalDialogSsrMod,
 	'#lib/components/MobileDrawer.svelte': mobileDrawerSsrMod
 };
+
 const searchPickerSsrMod = compileServerModule(
 	'src/lib/components/SearchPicker.svelte',
 	readFileSync('src/lib/components/SearchPicker.svelte', 'utf8')
@@ -1629,10 +1627,10 @@ const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	...dialogPrimitivesMap,
 	'#lib/components/FormField.svelte': formFieldMod,
-	'#lib/components/DietaryStyleSelect.svelte': dietaryStyleSelectSsrMod,
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
 	'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/SearchPicker.svelte': searchPickerSsrMod,
 	'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/SyncStatus.svelte': syncStatusSsrMod,
@@ -1952,17 +1950,9 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		api.openOnboarding();
 	});
 	const onboardingTags = assertValidRenderedAccessibility(onboardingHtml, '+page onboarding');
-	assert.equal(getTagById(onboardingTags, 'onboarding-diet')?.tag, 'select');
 	const onboardingAllergies = getTagById(onboardingTags, 'onboarding-allergies');
 	assert.equal(onboardingAllergies?.attrs.maxlength, '2000');
 	assert.equal(onboardingAllergies?.attrs['aria-invalid'], 'false');
-
-	const generateHtml = renderPageModal((api) => {
-		api.kitchen.preferences.diet = 'Dairy-free';
-		api.openGenerate();
-	});
-	const generateTags = assertValidRenderedAccessibility(generateHtml, '+page generate');
-	assert.equal(getTagById(generateTags, 'generate-diet')?.tag, 'select');
 
 	const searchHtml = renderPageModal((api) => {
 		api.capabilities = { emailDelivery: false, recipeSearch: false };
@@ -2070,14 +2060,13 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/components/DietaryStyleSelect.svelte': { default: noopComponent },
-		'#lib/dietary.ts': dietaryMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -2095,6 +2084,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -2108,11 +2098,13 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
@@ -2504,13 +2496,13 @@ function compileClientScriptModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/components/DietaryStyleSelect.svelte': { default: noopComponent },
 		'./FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -2522,7 +2514,6 @@ function compileClientScriptModule(
 		},
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
-		'#lib/dietary.ts': dietaryMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -2530,6 +2521,7 @@ function compileClientScriptModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -3353,15 +3345,14 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/dietary.ts': dietaryMod,
 		'#lib/status.ts': statusMod,
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
-		'#lib/components/DietaryStyleSelect.svelte': { default: noopComponent },
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3385,6 +3376,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -3714,5 +3706,247 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
 			);
 		}
+	}
+});
+
+test('RecipeImport promotes attached capture photos to covers on save, preserves draft photos without saving invalid URLs when promotion fails, and retains review/undo state', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const attachedPhotoDataUrl =
+		'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA=';
+	const promotedCoverPath = `/api/recipe-covers/${'c'.repeat(64)}`;
+
+	// 1. SSR review preview with attached capture photo auto-opens More recipe details and stays accessible.
+	const importSsrCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		{ './FormField.svelte': formFieldMod }
+	);
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.image = '';
+	baseDraft.saved = false;
+	const ssrHtml = render(importSsrCompiled.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: attachedPhotoDataUrl,
+				photoName: 'skillet-chickpeas.jpg',
+				draft: structuredClone(baseDraft),
+				baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(ssrHtml, 'RecipeImport promoted capture photo review');
+	assert.match(
+		ssrHtml,
+		/<details[^>]*class="[^"]*import-notes[^"]*"[^>]*\bopen\b[^>]*><summary>More recipe details<\/summary>/
+	);
+	assert.equal(ssrHtml.includes(`src="${attachedPhotoDataUrl}"`), true);
+	assert.match(ssrHtml, /Using your attached recipe photo as the cover\./);
+	assert.match(ssrHtml, />Remove cover<\/button>/);
+
+	// 2. Client promotion, failure preservation, retry recovery, opt-out, and Save Undo.
+	let prepareShouldFail = true;
+	let fetchShouldReject = false;
+	let nextUploadResponse: { status: number; body: Record<string, unknown> } = {
+		status: 500,
+		body: { error: 'Cover storage unavailable.' }
+	};
+	let coverUploadCalls = 0;
+
+	type ImportPromotionApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly promotingPhotoCover: boolean;
+		readonly moreDetailsOpen: boolean;
+		readonly error: string;
+		removeCover: () => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const importClientCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onImportPromotionMount?.({
+			get session() { return session; },
+			get promotingPhotoCover() { return promotingPhotoCover; },
+			get moreDetailsOpen() { return moreDetailsOpen; },
+			get error() { return error; },
+			removeCover,
+			saveDraft
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCoverFromDataUrl: async (dataUrl: string) => {
+					assert.equal(dataUrl, attachedPhotoDataUrl);
+					if (prepareShouldFail) {
+						throw new Error('This photo is too detailed. Try a smaller photo.');
+					}
+					return new Blob(['promoted-cover'], { type: 'image/jpeg' });
+				}
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					coverUploadCalls += 1;
+					if (fetchShouldReject) {
+						throw new TypeError('NetworkError when attempting to fetch resource.');
+					}
+					return new Response(JSON.stringify(nextUploadResponse.body), {
+						status: nextUploadResponse.status,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({}), { status: 200 });
+			}
+		}
+	);
+
+	const session = svelteClient.proxy<importSessionMod.ImportSession>({
+		...importSessionMod.emptyImportSession(),
+		photo: attachedPhotoDataUrl,
+		photoName: 'skillet-chickpeas.jpg',
+		draft: structuredClone(baseDraft),
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	});
+	const savedRecipes: Recipe[] = [];
+	let importApi!: ImportPromotionApi;
+	importClientCompiled.sandbox.__onImportPromotionMount = (captured: ImportPromotionApi) => {
+		importApi = captured;
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importClientCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: true,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.moreDetailsOpen, true);
+
+		// Failure A: image re-encode fails -> preserves session.photo, keeps draft.image empty, never saves.
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 0);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.photoName, 'skillet-chickpeas.jpg');
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'This photo is too detailed. Try a smaller photo.');
+
+		// Failure B: POST /api/recipe-covers HTTP 500 -> preserves session.photo, keeps draft.image empty, never saves.
+		prepareShouldFail = false;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 1);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'Cover storage unavailable.');
+
+		// Failure C: network error during POST /api/recipe-covers -> preserves session.photo, keeps draft.image empty, never saves.
+		fetchShouldReject = true;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 2);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'NetworkError when attempting to fetch resource.');
+		fetchShouldReject = false;
+
+		// Failure D: malformed response returning data: or non-COVER_PATH URL -> rejected without saving invalid URL.
+		for (const invalidImage of [attachedPhotoDataUrl, 'http://127.0.0.1/bad-cover.jpg']) {
+			nextUploadResponse = { status: 200, body: { image: invalidImage } };
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedRecipes.length, 0, `must not save invalid promoted URL ${invalidImage}`);
+			assert.equal(session.photo, attachedPhotoDataUrl);
+			assert.equal(session.draft?.image, '');
+			assert.equal(importApi.promotingPhotoCover, true);
+			assert.equal(importApi.error, 'Could not upload the cover photo.');
+		}
+		assert.equal(coverUploadCalls, 4);
+
+		// If input changes during promotion, keep both the new input and the uploaded cover.
+		nextUploadResponse = { status: 200, body: { image: promotedCoverPath } };
+		const pendingSave = importApi.saveDraft(submitEvent);
+		session.draft!.title = 'Updated while uploading';
+		await pendingSave;
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.match(importApi.error, /draft changed while uploading/i);
+
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].title, 'Updated while uploading');
+		assert.equal(savedRecipes[0].image, promotedCoverPath);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.equal(importApi.promotingPhotoCover, false);
+
+		// Save + Undo restores session.photo and promoted cover path; Remove cover opts out cleanly.
+		let pageUndoApi!: PageFormApi;
+		const pageForImport = compileClientScriptModule(
+			'src/routes/+page.svelte',
+			rawPageSource,
+			pageHookCode
+		);
+		pageForImport.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+			pageUndoApi = captured;
+		};
+		const disposePageUndo = svelteClient.effect_root(() => {
+			pageForImport.exports.default(
+				{},
+				{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			);
+		});
+		try {
+			pageUndoApi.modal = 'import';
+			pageUndoApi.importSession = importSessionMod.cloneImportSession(session);
+			pageUndoApi.saveImportedRecipe(savedRecipes[0]);
+			assert.equal(pageUndoApi.modal, '');
+			assert.ok(pageUndoApi.toastUndo);
+
+			pageUndoApi.toastUndo();
+			assert.equal(pageUndoApi.modal, 'import');
+			assert.equal(pageUndoApi.importSession.reviewingDraft, true);
+			assert.equal(pageUndoApi.importSession.photo, attachedPhotoDataUrl);
+			assert.equal(pageUndoApi.importSession.photoName, 'skillet-chickpeas.jpg');
+			assert.equal(pageUndoApi.importSession.draft?.image, promotedCoverPath);
+		} finally {
+			disposePageUndo();
+			pageForImport.clearTimers();
+		}
+
+		// Opt-out via Remove cover clears draft.image, sets skipPhotoCover, and saves without re-uploading.
+		importApi.removeCover();
+		assert.equal(session.draft?.image, '');
+		assert.equal(session.skipPhotoCover, true);
+		assert.equal(importApi.promotingPhotoCover, false);
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 2);
+		assert.equal(savedRecipes[1].image, '');
+	} finally {
+		dispose();
+		importClientCompiled.clearTimers();
 	}
 });

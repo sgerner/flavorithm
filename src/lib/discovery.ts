@@ -1,6 +1,5 @@
 import type { Ingredient, Preferences, Recipe } from './types';
 import { seedRecipes } from './data.ts';
-import { normalizeDietaryStyle } from './dietary.ts';
 import { normalizeName } from './domain.ts';
 import {
 	convertCompatibleQuantity,
@@ -191,7 +190,7 @@ export function hasActiveDietaryRestrictions(
 }
 export type GenerateDraft = {
 	maxTime: CookingTimeOption;
-	diet: string;
+	diet: DietValue;
 	allergies: string;
 };
 
@@ -200,7 +199,7 @@ export function createGenerateDraft(
 ): GenerateDraft {
 	return {
 		maxTime: normalizeCookingTimeOption(preferences.maxTime),
-		diet: normalizeDietaryStyle(preferences.diet),
+		diet: normalizeDietOption(preferences.diet),
 		allergies: normalizeAllergies(preferences.allergies)
 	};
 }
@@ -209,7 +208,12 @@ export function mergeGeneratePreferences(
 	preferences: Preferences,
 	draft: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
 ): Preferences {
-	const diet = normalizeDiet(draft.diet);
+	const canonicalSavedDiet = normalizeDiet(preferences.diet);
+	const savedIsCustomDiet =
+		canonicalSavedDiet !== 'none' &&
+		!DIET_OPTIONS.some((option) => option.value === canonicalSavedDiet);
+	const diet =
+		savedIsCustomDiet && draft.diet === 'none' ? canonicalSavedDiet : normalizeDiet(draft.diet);
 	const rawAllergies = normalizeAllergies(draft.allergies);
 	const allergies =
 		rawAllergies === preferences.allergies ? preferences.allergies : rawAllergies.trim();

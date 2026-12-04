@@ -2,82 +2,9 @@ import type { Preferences, User } from './types.ts';
 
 export const SCAN_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 export const SCAN_PHOTO_ACCEPT = SCAN_PHOTO_MIME_TYPES.join(',');
-export const MAX_SCAN_PHOTO_BYTES = 5 * 1024 * 1024;
 
 export function isSupportedScanPhotoType(mimeType: string): boolean {
 	return (SCAN_PHOTO_MIME_TYPES as readonly string[]).includes(mimeType.toLowerCase());
-}
-
-export function readScanPhotoDataUrl(file: File, signal?: AbortSignal): Promise<string> {
-	if (signal?.aborted) {
-		return Promise.reject(new DOMException('Photo staging aborted.', 'AbortError'));
-	}
-	if (typeof FileReader !== 'undefined') {
-		return new Promise((resolve, reject) => {
-			let reader: FileReader | undefined;
-			const cleanup = () => signal?.removeEventListener('abort', onAbort);
-			const fail = () => {
-				cleanup();
-				reject(new Error('Could not read that photo. Try another file.'));
-			};
-			const onAbort = () => {
-				cleanup();
-				try {
-					reader?.abort();
-				} catch {
-					// Ignore abort errors on inactive readers.
-				}
-				reject(new DOMException('Photo staging aborted.', 'AbortError'));
-			};
-			try {
-				reader = new FileReader();
-			} catch {
-				fail();
-				return;
-			}
-			signal?.addEventListener('abort', onAbort, { once: true });
-			reader.onload = () => {
-				if (
-					typeof reader?.result === 'string' &&
-					/^data:image\/(?:jpeg|png|webp);base64,/i.test(reader.result)
-				) {
-					cleanup();
-					resolve(reader.result);
-				} else {
-					fail();
-				}
-			};
-			reader.onerror = fail;
-			reader.onabort = () => {
-				if (signal?.aborted) {
-					cleanup();
-					reject(new DOMException('Photo staging aborted.', 'AbortError'));
-				} else {
-					fail();
-				}
-			};
-			try {
-				reader.readAsDataURL(file);
-			} catch {
-				fail();
-			}
-		});
-	}
-	return file.arrayBuffer().then(
-		(buffer) => {
-			if (signal?.aborted) {
-				throw new DOMException('Photo staging aborted.', 'AbortError');
-			}
-			const mime = isSupportedScanPhotoType(file.type) ? file.type.toLowerCase() : 'image/jpeg';
-			return `data:${mime};base64,${Buffer.from(buffer).toString('base64')}`;
-		},
-		() => {
-			if (signal?.aborted) {
-				throw new DOMException('Photo staging aborted.', 'AbortError');
-			}
-			throw new Error('Could not read that photo. Try another file.');
-		}
-	);
 }
 
 export type GenerateGuestFilters = Partial<Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>>;
@@ -165,6 +92,17 @@ export function shouldOpenPantryOnScanError(args: {
 	if (args.modal === 'pantry') return true;
 	if (args.modal || args.hasOverlay) return false;
 	return args.page === 'pantry' || args.fromContinuation;
+}
+
+export function shouldOpenPantryOnScanSuccess(args: {
+	modal: string;
+	hasOverlay: boolean;
+	hasUndoToast: boolean;
+}): boolean {
+	if (args.hasUndoToast) return false;
+	if (args.modal === 'pantry') return true;
+	if (args.modal || args.hasOverlay) return false;
+	return true;
 }
 
 export type ButlerOwnerSnapshot<TMessage = unknown, TDraftRecipe = unknown> = {

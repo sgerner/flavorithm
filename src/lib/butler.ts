@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { normalizeDietaryStyle } from './dietary.ts';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
@@ -650,10 +649,7 @@ export function applyButlerCommands(
 				const { ratings: incomingRatings, ...otherPreferences } = command.preferences;
 				let nextPreferences: AppState['preferences'] = {
 					...state.preferences,
-					...otherPreferences,
-					...(otherPreferences.diet !== undefined
-						? { diet: normalizeDietaryStyle(otherPreferences.diet) }
-						: {})
+					...otherPreferences
 				};
 				if (incomingRatings !== undefined) {
 					let nextRatings = nextPreferences.ratings ? { ...nextPreferences.ratings } : undefined;

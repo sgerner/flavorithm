@@ -1634,28 +1634,6 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
-test('preferences.update canonicalizes legacy dietary style labels while preserving custom Basil diets', () => {
-	const now = new Date('2026-10-23T18:00:00Z');
-	const base = createInitialState();
-
-	const legacyCases: Array<[string, string]> = [
-		['Vegetarian', 'vegetarian'],
-		['Dairy-free', 'dairy-free'],
-		['Low-carb', 'low-carb'],
-		['', 'none'],
-		['Mediterranean', 'Mediterranean']
-	];
-
-	for (const [inputDiet, expectedDiet] of legacyCases) {
-		const updated = applyButlerCommands(
-			base,
-			[{ type: 'preferences.update', preferences: { diet: inputDiet } }],
-			now
-		).state;
-		assert.equal(updated.preferences.diet, expectedDiet);
-	}
-});
-
 test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
 	const now = new Date('2026-10-23T18:00:00Z');
 	const current = createInitialState();
@@ -2300,7 +2278,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get apiKey() { return apiKey; },
 		set apiKey(v: string) { apiKey = v; },
 		get selected() { return selected; },
-		set selected(v: typeof selected) { selected = v; },
+		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -2314,7 +2292,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get activeButlerRecipe() { return activeButlerRecipe; },
 		get cookingSteps() { return cookingSteps; },
 		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
-		set recipeToDelete(v: typeof recipeToDelete) { recipeToDelete = v; },
+		set recipeToDelete(v: typeof recipeToDelete) { recipeToDeleteId = v?.id ?? null; },
 		set deletePassword(v: string) { deletePassword = v; },
 		setButlerChat(v: any) { butlerChat = v; },
 		askBasilFromRecipe,
@@ -2382,6 +2360,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 			if (id === '@lucide/svelte') return iconProxy;
 			if (id === '#lib/focus.ts') {
 				return {
+					activeFocusedElement: () => null,
 					focusTrap: () => ({}),
 					busyAction: () => ({}),
 					focusHandoff: () => ({})

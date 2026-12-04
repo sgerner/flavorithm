@@ -17,7 +17,6 @@ import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as dietaryMod from '../src/lib/dietary.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
@@ -30,6 +29,8 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -398,6 +399,7 @@ const coreModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
@@ -448,14 +450,6 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
 };
-
-const DietaryStyleSelectServer = loadServerComponent(
-	compileServerComponent(
-		readRepoFile('src/lib/components/DietaryStyleSelect.svelte'),
-		'DietaryStyleSelect.svelte'
-	),
-	{ ...baseModMap, '#lib/dietary.ts': dietaryMod }
-);
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -659,6 +653,61 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		pressedButtons.map((btn) => accessibleName(btn, pressedIds)),
 		expectedNames
 	);
+
+	// Cuisine and tag badges render accessible buttons with aria-pressed and active state while Hidden stays static
+	const inactiveCuisineBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(inactiveCuisineBtn, 'expected .cuisine-badge button in RecipeDetail');
+	assert.equal(inactiveCuisineBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveCuisineBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveCuisineBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveCuisineBtn, unpressedIds), 'Italian');
+
+	const inactiveTagBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(inactiveTagBtn, 'expected .recipe-badge tag button in RecipeDetail');
+	assert.equal(inactiveTagBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveTagBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveTagBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveTagBtn, unpressedIds), 'Bread');
+
+	const activeBadgesDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				...baseProps,
+				recipe: { ...recipe, hidden: true },
+				activeCuisine: '  italian ',
+				activeTags: ['BREAD']
+			}
+		}).body
+	);
+	const activeBadgesIds = assertUniqueIds(activeBadgesDoc);
+	const activeCuisineBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0]!;
+	assert.equal(activeCuisineBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeCuisineBtn, 'active'), true);
+	assert.equal(accessibleName(activeCuisineBtn, activeBadgesIds), 'Italian');
+
+	const activeTagBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0]!;
+	assert.equal(activeTagBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeTagBtn, 'active'), true);
+	assert.equal(accessibleName(activeTagBtn, activeBadgesIds), 'Bread');
+
+	const staticHiddenBadge = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'li' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(staticHiddenBadge, 'expected static <li class="recipe-badge">Hidden</li>');
+	assert.equal(visibleText(staticHiddenBadge), 'Hidden');
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
@@ -771,9 +820,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
-		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; },
-		openOnboarding,
-		openGenerate
+		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -794,8 +841,6 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			category: string;
 			expires: string;
 		} | null;
-		openOnboarding: () => void;
-		openGenerate: () => void;
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
@@ -808,7 +853,6 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
 				'#lib/data.ts': dataMod,
-				'#lib/dietary.ts': dietaryMod,
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/kitchen-workflows.ts': workflowsMod,
@@ -817,6 +861,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
+				'#lib/search-picker.ts': searchPickerMod,
+				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/butler.ts': butlerMod,
 				'#lib/butler-chat.ts': butlerChatMod,
 				'#lib/status.ts': statusMod,
@@ -827,13 +873,19 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,
 				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+				'#lib/components/SearchPicker.svelte': {
+					__esModule: true,
+					default: loadServerComponent(
+						compileServerComponent(
+							readRepoFile('src/lib/components/SearchPicker.svelte'),
+							'SearchPicker.svelte'
+						),
+						{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
+					)
+				},
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
-				},
-				'#lib/components/DietaryStyleSelect.svelte': {
-					__esModule: true,
-					default: DietaryStyleSelectServer
 				},
 				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -882,6 +934,14 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		assert.ok(hiddenBtn, 'expected Hidden recipes ToggleButton');
 		assert.equal(accessibleName(hiddenBtn, settingsIds), 'Hidden recipes');
 		assert.equal(hiddenBtn.attrs.get('aria-pressed'), String(dark));
+
+		const sortSelect = settingsIds.get('recipe-sort-select');
+		assert.ok(sortSelect, 'expected #recipe-sort-select in recipe toolbar');
+		const toolbarCombobox = queryAll(
+			settingsDoc,
+			(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+		)[0];
+		assert.ok(toolbarCombobox, 'expected SearchPicker combobox in recipe toolbar');
 
 		const themeGroup = queryAll(
 			settingsDoc,
@@ -1087,40 +1147,4 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
-
-	// 3. Onboarding and Generate modals: ModalDialog + FormField + DietaryStyleSelect render labeled native <select> with all 7 standard options
-	for (const [modalKind, legacyDiet, expectedValue, selectId] of [
-		['onboarding', 'Dairy-free', 'dairy-free', 'onboarding-diet'],
-		['generate', 'Low-carb', 'low-carb', 'generate-diet']
-	] as const) {
-		const modalDoc = renderPage((api) => {
-			api.kitchen.preferences.diet = legacyDiet;
-			if (modalKind === 'onboarding') api.openOnboarding();
-			else api.openGenerate();
-		});
-		const modalIds = assertUniqueIds(modalDoc);
-		const dialogEl = queryAll(modalDoc, (el) => el.attrs.get('role') === 'dialog')[0];
-		assert.ok(dialogEl, `expected role="dialog" from ModalDialog in ${modalKind}`);
-		assert.equal(dialogEl.attrs.get('aria-modal'), 'true');
-		assert.notEqual(accessibleName(dialogEl, modalIds), '');
-
-		const selectEl = modalIds.get(selectId);
-		assert.ok(selectEl, `expected #${selectId} in ${modalKind}`);
-		assert.equal(selectEl.tag, 'select');
-		const selectLabels = queryAll(
-			modalDoc,
-			(el) => el.tag === 'label' && el.attrs.get('for') === selectId
-		);
-		assert.equal(selectLabels.length, 1);
-		assert.equal(accessibleText(selectLabels[0]!), 'Dietary style');
-
-		const options = queryAll(selectEl, (el) => el.tag === 'option');
-		assert.deepEqual(
-			options.map((opt) => opt.attrs.get('value')),
-			dietaryMod.DIETARY_STYLE_OPTIONS.map((opt) => opt.value)
-		);
-		const selectedOptions = options.filter((opt) => opt.attrs.has('selected'));
-		assert.equal(selectedOptions.length, 1);
-		assert.equal(selectedOptions[0]!.attrs.get('value'), expectedValue);
-	}
 });
