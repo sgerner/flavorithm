@@ -3,11 +3,20 @@ import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
+const validPublicHttpsUrls = new Set<string>();
+
 function isPublicHttpsUrl(value: string): boolean {
-	if (!value) return true;
+	if (!value || validPublicHttpsUrls.has(value)) return true;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		const valid = url.protocol === 'https:' && !url.username && !url.password;
+		if (valid) {
+			if (validPublicHttpsUrls.size >= 1_024) {
+				validPublicHttpsUrls.clear();
+			}
+			validPublicHttpsUrls.add(value);
+		}
+		return valid;
 	} catch {
 		return false;
 	}

@@ -1868,6 +1868,8 @@ test(
 		};
 
 		let hiddenToggled = false;
+		const filteredCuisines: string[] = [];
+		const filteredTags: string[] = [];
 		const detailProps = svelteInternalClient.proxy({
 			recipe: sampleRecipe,
 			close: () => {},
@@ -1882,6 +1884,16 @@ test(
 				hiddenToggled = true;
 				cardTrigger.remove();
 			},
+			filterByCuisine: (cuisine: string) => {
+				filteredCuisines.push(cuisine);
+				detailProps.activeCuisine = cuisine;
+			},
+			filterByTag: (tag: string) => {
+				filteredTags.push(tag);
+				detailProps.activeTags = [tag];
+			},
+			activeCuisine: '',
+			activeTags: [] as string[],
 			busy: false,
 			completedSteps: [] as number[]
 		});
@@ -1899,6 +1911,28 @@ test(
 		assert.equal(dialog.getAttribute('aria-modal'), 'true');
 		assert.equal(dialog.getAttribute('aria-label'), 'Rosemary Focaccia');
 		assert.equal(doc.activeElement, dialog.querySelector('.close-detail'));
+
+		const cuisineButton = dialog.querySelector('.cuisine-badge')!;
+		assert.ok(cuisineButton);
+		assert.equal(cuisineButton.getAttribute('aria-pressed'), 'false');
+		assert.equal(cuisineButton.classList.contains('active'), false);
+		cuisineButton.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		assert.deepEqual(filteredCuisines, ['Italian']);
+		assert.equal(cuisineButton.getAttribute('aria-pressed'), 'true');
+		assert.equal(cuisineButton.classList.contains('active'), true);
+
+		const recipeTagsList = dialog.querySelector('.recipe-tags')!;
+		assert.ok(recipeTagsList);
+		const tagButton = recipeTagsList.querySelector('button')!;
+		assert.ok(tagButton);
+		assert.equal(tagButton.getAttribute('aria-pressed'), 'false');
+		assert.equal(tagButton.classList.contains('active'), false);
+		tagButton.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		assert.deepEqual(filteredTags, ['Bread']);
+		assert.equal(tagButton.getAttribute('aria-pressed'), 'true');
+		assert.equal(tagButton.classList.contains('active'), true);
 
 		const stepsList = dialog.querySelector('.steps-list')!;
 		const stepButtons = stepsList.querySelectorAll('button');
@@ -2430,6 +2464,40 @@ test(
 		stopHandoff.destroy();
 		await flushMicrotasks();
 		assert.equal(doc.activeElement, messageBox);
+
+		// 5. Removing .active-filter-chip hands focus to neighbor chip, then falls back to .recipe-facet-picker input
+		const recipeSection = doc.el('section', { class: 'recipe-section' });
+		const facetPicker = doc.el('div', { class: 'recipe-facet-picker' });
+		const facetInput = doc.el('input');
+		facetPicker.append(facetInput);
+		const activeFilters = doc.el('div', { class: 'active-recipe-filters' });
+		const chip1 = doc.el('button', { class: 'active-filter-chip' });
+		const chip2 = doc.el('button', { class: 'active-filter-chip' });
+		const resetBtn = doc.el('button', { class: 'text-button clear-facet-filters' });
+		activeFilters.append(chip1, chip2, resetBtn);
+		recipeSection.append(facetPicker, activeFilters);
+		doc.body.append(recipeSection);
+
+		const chipOpts = {
+			row: '.active-filter-chip',
+			target: '.active-filter-chip',
+			fallback: '.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+		};
+		const chip1Handoff = focusHandoff(chip1 as unknown as HTMLElement, chipOpts);
+		chip1.focus();
+		chip1.dispatch({ type: 'click', bubbles: true });
+		chip1.remove();
+		chip1Handoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, chip2);
+
+		const chip2Handoff = focusHandoff(chip2 as unknown as HTMLElement, chipOpts);
+		chip2.focus();
+		chip2.dispatch({ type: 'click', bubbles: true });
+		activeFilters.remove();
+		chip2Handoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, facetInput);
 	})
 );
 
@@ -2686,6 +2754,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/MobileDrawer.svelte': { default: noop },
 		'#lib/components/FormField.svelte': { default: noop },
 		'#lib/components/RecipeDetail.svelte': { default: noop },
+		'#lib/components/SearchPicker.svelte': { default: noop },
 		'#lib/components/ButlerChat.svelte': { default: noop },
 		'#lib/components/RecipeEditor.svelte': { default: noop },
 		'#lib/components/StatusRegion.svelte': { default: noop },
