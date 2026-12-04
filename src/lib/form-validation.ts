@@ -6,9 +6,12 @@ import {
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
+	MAX_RECIPE_SOURCE_NAME_LENGTH,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
 	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
+	isPublicHttpsSourceUrl,
 	isPublicHttpsUrl,
 	isValidServings,
 	parseDraftTags
@@ -270,6 +273,7 @@ export type RecipeDraftValidation = {
 	cuisine: string;
 	difficulty: string;
 	description: string;
+	sourceName: string;
 	image: string;
 	source: string;
 	tags: string;
@@ -293,6 +297,7 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		cuisine: '',
 		difficulty: '',
 		description: '',
+		sourceName: '',
 		image: '',
 		source: '',
 		tags: '',
@@ -366,6 +371,13 @@ export function validateRecipeDraftFields(
 		record('Description');
 	}
 
+	const sourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
+	if (sourceName.length > MAX_RECIPE_SOURCE_NAME_LENGTH) {
+		result.sourceName = 'Keep source under 200 characters.';
+		result.hasDetailErrors = true;
+		record('Source');
+	}
+
 	if (options.checkImage) {
 		const image = draft.image.trim();
 		if (image && !(options.coverPathPattern && options.coverPathPattern.test(image))) {
@@ -377,9 +389,12 @@ export function validateRecipeDraftFields(
 		}
 	}
 
-	const source = (draft.source ?? '').trim();
-	if (source && !isPublicHttpsUrl(source)) {
-		result.source = 'Use a public HTTPS source link, or leave it blank.';
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	if (source && !isPublicHttpsSourceUrl(source)) {
+		result.source =
+			source.length > MAX_RECIPE_SOURCE_URL_LENGTH
+				? 'Use a public HTTPS source link under 4,000 characters, or leave it blank.'
+				: 'Use a public HTTPS source link without credentials, or leave it blank.';
 		result.hasDetailErrors = true;
 		record('Source link');
 	}
