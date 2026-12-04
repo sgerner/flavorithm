@@ -50,6 +50,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -292,7 +293,10 @@ test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the
 
 // --- SSR compilation & DOM/ARIA resolution helpers ---
 
-const noopComponent = () => {};
+const noopComponent = Object.assign(() => {}, {
+	__esModule: true,
+	default: () => {}
+});
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 function injectScriptHook(svelteSource: string, hookCode: string): string {
@@ -321,8 +325,10 @@ function compileServerModule(
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'./ToggleButton.svelte': noopComponent,
+		'./StatusRegion.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/StatusRegion.svelte': noopComponent,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
@@ -353,6 +359,7 @@ function compileServerModule(
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/status.ts': statusMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -1475,7 +1482,7 @@ const pageHookCode = `
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
 		get pantryFieldError() { return pantryFieldError; },
-		get toast() { return toast; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
 		addIngredients,
 		dateKey,
 		planRecipe,
@@ -1486,7 +1493,7 @@ const pageHookCode = `
 		set recipeEditor(value: unknown) { recipeEditor = value as never; },
 		get importSession() { return importSession; },
 		set importSession(value: ImportSession) { importSession = value; },
-		get toastUndo() { return toastUndo; },
+		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
@@ -1495,8 +1502,15 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
+		openGenerate,
 		finishOnboarding,
-		openRecipeCookDialog
+		openRecipeCookDialog,
+		get generateMaxTime() { return generateMaxTime; },
+		set generateMaxTime(value: number) { generateMaxTime = value as any; },
+		get generateDiet() { return generateDiet; },
+		set generateDiet(value: string) { generateDiet = value as any; },
+		get generateAllergies() { return generateAllergies; },
+		set generateAllergies(value: string) { generateAllergies = value; }
 	});
 `;
 
@@ -1574,8 +1588,12 @@ type PageFormApi = {
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
+	openGenerate: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+	generateMaxTime: number;
+	generateDiet: string;
+	generateAllergies: string;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1944,6 +1962,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -1961,6 +1980,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -2174,7 +2194,134 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		);
 	} finally {
 		dispose();
+		statusMod.resetStatus();
 	}
+});
+
+test('Recipe preferences, Generate recipes, and Settings share unified preference options, normalize legacy diets, and surface active restrictions', () => {
+	const defaultOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = '';
+		api.openOnboarding();
+	});
+	const defaultOnboardingTags = assertValidRenderedAccessibility(
+		defaultOnboardingHtml,
+		'+page onboarding default'
+	);
+	const closedDetails = defaultOnboardingTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(closedDetails);
+	assert.equal('open' in closedDetails.attrs, false);
+	assert.match(defaultOnboardingHtml, /Check package labels before cooking\./);
+
+	const activeDietOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Dairy-free';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.preferences.maxTime = 120;
+		api.openOnboarding();
+	});
+	const activeDietTags = assertValidRenderedAccessibility(
+		activeDietOnboardingHtml,
+		'+page onboarding dairy-free'
+	);
+	const openDietDetails = activeDietTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openDietDetails);
+	assert.equal('open' in openDietDetails.attrs, true);
+
+	const activeAllergyOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.openOnboarding();
+	});
+	const activeAllergyTags = assertValidRenderedAccessibility(
+		activeAllergyOnboardingHtml,
+		'+page onboarding allergies'
+	);
+	const openAllergyDetails = activeAllergyTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openAllergyDetails);
+	assert.equal('open' in openAllergyDetails.attrs, true);
+
+	const generateHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Low-carb';
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.allergies = 'peanuts, '.repeat(90);
+		api.openGenerate();
+	});
+	const generateTags = assertValidRenderedAccessibility(generateHtml, '+page generate');
+	assert.equal(getTagById(generateTags, 'generate-allergies')?.attrs.maxlength, '2000');
+	assert.match(
+		generateHtml,
+		/Verify all ingredients, substitutions, and package labels before cooking\./
+	);
+
+	const quizTimeStart = activeDietOnboardingHtml.indexOf('quiz-options quiz-time');
+	const quizTimeEnd = activeDietOnboardingHtml.indexOf('</fieldset>', quizTimeStart);
+	const onboardingTimeValues = [
+		...activeDietOnboardingHtml.slice(quizTimeStart, quizTimeEnd).matchAll(/>(\d+)\s*min<\/span>/g)
+	].map((match) => Number(match[1]));
+	const onboardingDietStart = activeDietOnboardingHtml.indexOf('id="onboarding-diet"');
+	const onboardingDietEnd = activeDietOnboardingHtml.indexOf('</select>', onboardingDietStart);
+	const onboardingDietValues = [
+		...activeDietOnboardingHtml
+			.slice(onboardingDietStart, onboardingDietEnd)
+			.matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+	assert.match(
+		activeDietOnboardingHtml.slice(onboardingDietStart, onboardingDietEnd),
+		/<option value="dairy-free"[^>]*selected/
+	);
+
+	const timeSelectStart = generateHtml.indexOf('id="generate-time"');
+	const timeSelectEnd = generateHtml.indexOf('</select>', timeSelectStart);
+	const generateTimeValues = [
+		...generateHtml.slice(timeSelectStart, timeSelectEnd).matchAll(/>(\d+)\s*minutes<\/option>/g)
+	].map((match) => Number(match[1]));
+
+	const dietSelectStart = generateHtml.indexOf('id="generate-diet"');
+	const dietSelectEnd = generateHtml.indexOf('</select>', dietSelectStart);
+	const generateDietValues = [
+		...generateHtml.slice(dietSelectStart, dietSelectEnd).matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+
+	assert.deepEqual(onboardingTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(generateTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(onboardingDietValues, [
+		'none',
+		'vegetarian',
+		'vegan',
+		'pescatarian',
+		'gluten-free',
+		'dairy-free',
+		'low-carb'
+	]);
+	assert.deepEqual(generateDietValues, onboardingDietValues);
+	assert.match(
+		generateHtml.slice(dietSelectStart, dietSelectEnd),
+		/<option value="low-carb"[^>]*selected/
+	);
+	assert.match(
+		generateHtml.slice(timeSelectStart, timeSelectEnd),
+		/<option value="120"[^>]*selected/
+	);
+
+	const settingsHtml = renderPageModal((api) => {
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.complexity = 'Adventurous';
+		api.kitchen.preferences.diet = 'dairy-free';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.modal = 'settings';
+	});
+	assertValidRenderedAccessibility(settingsHtml, '+page settings with restrictions');
+	assert.match(settingsHtml, /120 minutes · Adventurous/);
+	assert.match(
+		settingsHtml,
+		/Dietary style:\s+Dairy-free[\s\S]*?·[\s\S]*?Allergies:\s+salmon, sesame, soy, chicken/
+	);
 });
 
 function compileClientScriptModule(
@@ -2257,6 +2404,7 @@ function compileClientScriptModule(
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/status.ts': statusMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
@@ -2264,6 +2412,7 @@ function compileClientScriptModule(
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },

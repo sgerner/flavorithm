@@ -787,9 +787,15 @@ export async function resolveChatGPTModelCatalog(
 	accessToken: string,
 	accountFetcher: Fetcher,
 	loadPublicCatalog: () => Promise<SupportedModelResponse | null>,
-	targetModelId?: string
+	targetModelId?: string,
+	requestSignal?: AbortSignal
 ): Promise<Awaited<ReturnType<typeof listChatGPTModels>>> {
-	const accountCatalog = await listChatGPTModels(accessToken, accountFetcher);
+	assertRequestActive(requestSignal);
+	const accountCatalog = await awaitWithRequestSignal(
+		listChatGPTModels(accessToken, withRequestSignal(accountFetcher, requestSignal)),
+		requestSignal
+	);
+	assertRequestActive(requestSignal);
 	const models = accountCatalog.providers[0]?.models ?? [];
 	const needsEnrichment =
 		targetModelId !== undefined
@@ -799,7 +805,8 @@ export async function resolveChatGPTModelCatalog(
 				})()
 			: models.some((candidate) => !hasReasoningControls(candidate.reasoning));
 	if (!needsEnrichment) return accountCatalog;
-	const publicCatalog = await loadPublicCatalog();
+	const publicCatalog = await awaitWithRequestSignal(loadPublicCatalog(), requestSignal);
+	assertRequestActive(requestSignal);
 	return enrichChatGPTModelCatalog(accountCatalog, publicCatalog);
 }
 
@@ -841,17 +848,24 @@ async function validateProviderAndReasoning(
 		throw new AIRequestError('Turn thinking on before choosing a reasoning level or budget.');
 	}
 	if (reasoning && Object.keys(reasoning).length) {
+		assertRequestActive(requestSignal);
 		onBeforeCatalogFetch?.();
-		const baseCatalogFetcher = connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher);
+		const baseCatalogFetcher = unwrapBaseFetcher(connection?.catalogFetcher ?? requestFetcher);
 		const catalog = await awaitWithRequestSignal(
 			provider === 'chatgpt'
 				? resolveChatGPTModelCatalog(
 						selectedApiKey,
 						requestFetcher,
-						() => getPublicModelCatalog(baseCatalogFetcher).catch(() => null),
-						selectedModel
+						() =>
+							getPublicModelCatalog(baseCatalogFetcher, requestSignal).catch((error) =>
+								error instanceof AIRequestError && error.status === 499
+									? Promise.reject(error)
+									: null
+							),
+						selectedModel,
+						requestSignal
 					)
-				: getPublicModelCatalog(baseCatalogFetcher),
+				: getPublicModelCatalog(baseCatalogFetcher, requestSignal),
 			requestSignal
 		);
 		assertRequestActive(requestSignal);
@@ -1050,7 +1064,10 @@ async function awaitWithRequestSignal<T>(
 	requestSignal?: AbortSignal
 ): Promise<T> {
 	if (!requestSignal) return pending;
-	assertRequestActive(requestSignal);
+	if (requestSignal.aborted) {
+		pending.catch(() => undefined);
+		assertRequestActive(requestSignal);
+	}
 	let onAbort: (() => void) | undefined;
 	const aborted = new Promise<never>((_, reject) => {
 		onAbort = () =>
@@ -1182,7 +1199,7 @@ async function callGoogle(
 	requestSignal?: AbortSignal
 ) {
 	const hasThinkingOverrides = Boolean(reasoning?.effort || reasoning?.budgetTokens !== undefined);
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		`${PROVIDER_ENDPOINTS.google}/models/${encodeURIComponent(model)}:generateContent`,
 		{
@@ -1220,11 +1237,6 @@ async function callGoogle(
 		'Google',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(response.status, 'Google', errorBody, response.headers.get('retry-after'));
-	}
-	const body = await readJsonResponse(response, 'Google', requestSignal);
 	const candidate = body?.candidates?.[0];
 	const finishReason =
 		typeof candidate?.finishReason === 'string' ? candidate.finishReason.toLowerCase() : '';
@@ -1288,7 +1300,7 @@ async function callOpenAICompatible(
 				{ type: 'image_url', image_url: { url: image.dataUrl, detail: 'low' } }
 			]
 		: prompt;
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		endpoint,
 		{
@@ -1319,16 +1331,6 @@ async function callOpenAICompatible(
 		'AI provider',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'AI provider',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'AI provider', requestSignal);
 	const choice = body?.choices?.[0];
 	const finishReason =
 		typeof choice?.finish_reason === 'string' ? choice.finish_reason.toLowerCase() : '';
@@ -1375,7 +1377,7 @@ async function callAnthropic(
 				{ type: 'text', text: prompt }
 			]
 		: prompt;
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		'https://api.anthropic.com/v1/messages',
 		{
@@ -1411,16 +1413,6 @@ async function callAnthropic(
 		'Anthropic',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Anthropic',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'Anthropic', requestSignal);
 	const stopReason = typeof body?.stop_reason === 'string' ? body.stop_reason.toLowerCase() : '';
 	if (
 		stopReason === 'max_tokens' ||
@@ -1820,7 +1812,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		url,
 		{
@@ -1833,18 +1825,9 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 			signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS)
 		},
 		'recipe search',
-		requestSignal
+		requestSignal,
+		'Recipe search'
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Recipe search',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'recipe search', requestSignal);
 	const results = Array.isArray(body?.web?.results)
 		? body.web.results
 				.flatMap((result: any) => {
@@ -3933,15 +3916,25 @@ function upstreamError(
 	);
 }
 
-async function fetchWithTimeout(
+async function fetchJsonUpstream(
 	fetcher: Fetcher,
 	input: RequestInfo | URL,
 	init: RequestInit,
 	service: string,
-	requestSignal?: AbortSignal
-) {
+	requestSignal?: AbortSignal,
+	upstreamService = service
+): Promise<any> {
+	assertRequestActive(requestSignal);
+	const requestInit =
+		requestSignal && !underlyingFetchers.has(fetcher)
+			? {
+					...init,
+					signal: init.signal ? AbortSignal.any([init.signal, requestSignal]) : requestSignal
+				}
+			: init;
+	let response: Response;
 	try {
-		return await fetcher(input, init);
+		response = await fetcher(input, requestInit);
 	} catch (error) {
 		assertRequestActive(requestSignal);
 		if (error instanceof AIRequestError) throw error;
@@ -3952,22 +3945,20 @@ async function fetchWithTimeout(
 			code: 'upstream_error'
 		});
 	}
-}
-
-async function readErrorPayload(response: Response, requestSignal?: AbortSignal): Promise<unknown> {
-	try {
-		return await response.json();
-	} catch {
-		assertRequestActive(requestSignal);
-		return undefined;
+	if (!response.ok) {
+		let errorBody: unknown;
+		try {
+			errorBody = await response.json();
+		} catch {
+			assertRequestActive(requestSignal);
+		}
+		throw upstreamError(
+			response.status,
+			upstreamService,
+			errorBody,
+			response.headers.get('retry-after')
+		);
 	}
-}
-
-async function readJsonResponse(
-	response: Response,
-	service: string,
-	requestSignal?: AbortSignal
-): Promise<any> {
 	try {
 		return await response.json();
 	} catch {
@@ -4059,8 +4050,9 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 }
 
 const PUBLIC_MODEL_CATALOG_TTL_MS = 60 * 60 * 1000;
-type PublicCatalogCacheEntry = {
+export type PublicCatalogCacheEntry = {
 	pending: Promise<SupportedModelResponse>;
+	compactJson?: Promise<string>;
 	expiresAt: number;
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
@@ -4081,7 +4073,7 @@ export async function getSupportedModels(
 	fetcher: Fetcher = fetch,
 	requestSignal?: AbortSignal
 ): Promise<SupportedModelResponse> {
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		'https://models.dev/api.json',
 		{
@@ -4093,36 +4085,51 @@ export async function getSupportedModels(
 		'Model catalog',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Model catalog',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'Model catalog', requestSignal);
 	return transformModelCatalog(body);
 }
 
-export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
+function getPublicModelCatalogEntry(fetcher: Fetcher = fetch): PublicCatalogCacheEntry {
 	const cache = publicCatalogCache;
 	const baseFetcher = unwrapBaseFetcher(fetcher);
 	const key = publicCatalogKey(baseFetcher);
 	const cached = cache.get(key);
 	const now = Date.now();
-	if (cached && now < cached.expiresAt) return cached.pending;
+	if (cached && now < cached.expiresAt) return cached;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
-	const pending = getSupportedModels(baseFetcher).catch((error) => {
-		if (cache.get(key)?.pending === pending) {
+	const pending = getSupportedModels(key).catch((error) => {
+		if (publicCatalogCache === cache && cache.get(key)?.pending === pending) {
 			cache.delete(key);
 		}
 		throw error;
 	});
-	cache.set(key, { pending, expiresAt });
-	return pending;
+	pending.catch(() => undefined);
+	const entry: PublicCatalogCacheEntry = { pending, expiresAt };
+	cache.set(key, entry);
+	return entry;
+}
+
+export function readPublicModelCatalogVariant<T>(
+	fetcher: Fetcher = fetch,
+	selectVariant: (entry: PublicCatalogCacheEntry) => Promise<T>,
+	requestSignal?: AbortSignal
+): Promise<T> {
+	try {
+		assertRequestActive(requestSignal);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	const entry = getPublicModelCatalogEntry(fetcher);
+	const variant = selectVariant(entry);
+	variant.catch(() => undefined);
+	return requestSignal ? awaitWithRequestSignal(variant, requestSignal) : variant;
+}
+
+export function getPublicModelCatalog(
+	fetcher: Fetcher = fetch,
+	requestSignal?: AbortSignal
+): Promise<SupportedModelResponse> {
+	return readPublicModelCatalogVariant(fetcher, (entry) => entry.pending, requestSignal);
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */
