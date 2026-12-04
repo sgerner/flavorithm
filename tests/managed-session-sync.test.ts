@@ -14,6 +14,7 @@ process.env.FLAVORITHM_DB_PATH = ':memory:';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -81,7 +82,13 @@ function renderSyncStatusHtml(props: {
 		svelte,
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
@@ -456,13 +463,18 @@ async function mountManagedHarness(options: {
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'./BasilAvatar.svelte': noopComponent,
 		'./ChatMarkdown.svelte': noopComponent,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -473,6 +485,7 @@ async function mountManagedHarness(options: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
