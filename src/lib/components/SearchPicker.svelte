@@ -24,6 +24,8 @@
 		value = '',
 		fallback = '',
 		disabled = false,
+		compact = false,
+		emptyMessage = 'No matches. Try another provider or model name.',
 		describedBy,
 		error = '',
 		errorId: externalErrorId,
@@ -38,6 +40,8 @@
 		value?: string;
 		fallback?: string;
 		disabled?: boolean;
+		compact?: boolean;
+		emptyMessage?: string;
 		describedBy?: string;
 		error?: string;
 		errorId?: string;
@@ -99,8 +103,8 @@
 	}
 </script>
 
-<div class="search-picker">
-	<label id={aria.labelId} for={aria.id}>{label}</label>
+<div class="search-picker" class:compact>
+	<label id={aria.labelId} for={aria.id} class:visually-hidden={compact}>{label}</label>
 	<div class="search-control" class:open class:invalid={aria.invalid}>
 		<Search size={18} aria-hidden="true" />
 		<input
@@ -154,11 +158,12 @@
 				class="picker-options"
 			>
 				{#each visible as option, index (option.id)}
+					{@const isSelected = option.selected ?? value === option.id}
 					<button
 						type="button"
 						id={`${id}-option-${index}`}
 						role="option"
-						aria-selected={value === option.id}
+						aria-selected={isSelected}
 						aria-disabled={option.disabled || undefined}
 						tabindex="-1"
 						class:highlighted={active === index}
@@ -169,11 +174,11 @@
 						<span
 							><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
 						>
-						{#if value === option.id}<Check size={17} aria-hidden="true" />{/if}
+						{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
 					</button>
 				{/each}
 			</div>
-			{#if !matches.length}<p role="status">No matches. Try another provider or model name.</p>
+			{#if !matches.length}<p role="status">{emptyMessage}</p>
 			{:else if matches.length > visible.length}<p role="status">
 					{matches.length} matches. Keep typing to narrow your search.
 				</p>{/if}
@@ -189,11 +194,25 @@
 		margin: 18px 0;
 		min-width: 0;
 	}
+	.search-picker.compact {
+		position: relative;
+		margin: 0;
+	}
 	label {
 		display: block;
 		font-size: 15px;
 		font-weight: 600;
 		margin-bottom: 8px;
+	}
+	label.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
 	}
 	.search-control {
 		display: flex;
@@ -203,6 +222,12 @@
 		background: var(--wash);
 		padding: 0 12px;
 		color: var(--icon-subtle);
+	}
+	.search-picker.compact .search-control {
+		gap: 8px;
+		background: var(--surface);
+		padding: 0 10px;
+		min-height: 44px;
 	}
 	.search-control.invalid {
 		border-color: #b55439;
@@ -228,12 +253,48 @@
 		outline: none;
 		box-shadow: none;
 	}
+	.search-picker.compact .search-control input,
+	.search-picker.compact .search-control input:focus,
+	.search-picker.compact .search-control input:focus-visible {
+		min-height: 44px;
+		font-size: 14px;
+	}
+	@media (max-width: 650px) {
+		.search-picker.compact .search-control input,
+		.search-picker.compact .search-control input:focus,
+		.search-picker.compact .search-control input:focus-visible {
+			min-height: 44px;
+			font-size: 16px;
+		}
+	}
+	@media (pointer: coarse) {
+		.search-picker.compact .search-control input,
+		.search-picker.compact .search-control input:focus,
+		.search-picker.compact .search-control input:focus-visible {
+			min-height: 44px;
+			font-size: 16px;
+		}
+	}
 	input:disabled {
 		opacity: 0.6;
 	}
 	.picker-menu {
 		border: 1px solid var(--control-border);
 		border-top: 0;
+	}
+	.search-picker.compact .picker-menu {
+		position: absolute;
+		top: 100%;
+		left: 0;
+		right: 0;
+		z-index: 30;
+		background: var(--paper);
+		box-shadow: 0 12px 32px #0002;
+	}
+	@media (max-height: 500px) {
+		.search-picker.compact .picker-options {
+			max-height: min(220px, 45dvh);
+		}
 	}
 	@media (forced-colors: active) {
 		.search-control:focus-within {
