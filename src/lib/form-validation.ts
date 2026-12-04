@@ -1,4 +1,5 @@
-import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { formatRecipeQuantity, parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -8,9 +9,12 @@ import {
 	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
+	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
 	isPublicHttpsSourceUrl,
-	isValidServings
+	isPublicHttpsUrl,
+	isValidServings,
+	parseDraftTags
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
@@ -141,15 +145,17 @@ export function validateRecipeLink(value: string): string {
 	if (trimmed.length > 2_048) {
 		return 'Keep the recipe link under 2,048 characters.';
 	}
-	try {
-		const parsed = new URL(trimmed);
-		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-			return '';
-		}
-	} catch {
-		// Fall through to validation error.
+	const extracted = extractRecipeUrlFromText(trimmed);
+	if (extracted.hasUnsupportedScheme || extracted.urlCount === 0) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
 	}
-	return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	if (extracted.urlCount > 1) {
+		return 'Enter a single http:// or https:// recipe link.';
+	}
+	if (!extracted.url) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	}
+	return '';
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -226,8 +232,8 @@ export type RecipeDraftValidation = {
 	difficulty: string;
 	description: string;
 	sourceName: string;
-	source: string;
 	image: string;
+	source: string;
 	tags: string;
 	ingredientsList: string;
 	ingredients: IngredientFieldErrors[];
@@ -250,8 +256,8 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		difficulty: '',
 		description: '',
 		sourceName: '',
-		source: '',
 		image: '',
+		source: '',
 		tags: '',
 		ingredientsList: '',
 		ingredients: [],
@@ -330,47 +336,36 @@ export function validateRecipeDraftFields(
 		record('Source');
 	}
 
-	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
-	if (source && !isPublicHttpsSourceUrl(source)) {
-		result.source =
-			source.length > MAX_RECIPE_SOURCE_URL_LENGTH
-				? 'Keep source URL under 4,000 characters.'
-				: 'Use a public HTTPS recipe URL without credentials, or leave it blank.';
-		result.hasDetailErrors = true;
-		record('Source URL');
-	}
-
 	if (options.checkImage) {
 		const image = draft.image.trim();
 		if (image && !(options.coverPathPattern && options.coverPathPattern.test(image))) {
-			let validUrl = false;
-			try {
-				const parsed = new URL(image);
-				validUrl = parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-			} catch {
-				validUrl = false;
-			}
-			if (!validUrl || image.length > 4_000) {
+			if (!isPublicHttpsUrl(image)) {
 				result.image = 'Use a public HTTPS image URL, or leave it blank.';
+				result.hasDetailErrors = true;
 				record('Image URL');
 			}
 		}
 	}
 
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	if (source && !isPublicHttpsSourceUrl(source)) {
+		result.source =
+			source.length > MAX_RECIPE_SOURCE_URL_LENGTH
+				? 'Use a public HTTPS source link under 4,000 characters, or leave it blank.'
+				: 'Use a public HTTPS source link without credentials, or leave it blank.';
+		result.hasDetailErrors = true;
+		record('Source link');
+	}
+
 	if (options.tagsText !== undefined) {
-		const tags = [
-			...new Set(
-				options.tagsText
-					.split(',')
-					.map((tag) => tag.trim())
-					.filter(Boolean)
-			)
-		];
+		const tags = parseDraftTags(options.tagsText);
 		if (tags.length > 30) {
 			result.tags = 'Use 30 tags or fewer.';
+			result.hasDetailErrors = true;
 			record('Tags');
 		} else if (tags.some((tag) => tag.length > 100)) {
 			result.tags = 'Keep each tag under 100 characters.';
+			result.hasDetailErrors = true;
 			record('Tags');
 		}
 	}
@@ -397,10 +392,19 @@ export function validateRecipeDraftFields(
 		if (
 			typeof item.quantity !== 'number' ||
 			!Number.isFinite(item.quantity) ||
-			item.quantity <= 0 ||
-			item.quantity > MAX_INGREDIENT_QUANTITY
+			item.quantity <= 0
 		) {
-			row.quantity = `Enter a quantity above 0 (up to 1,000,000) for ingredient ${index + 1}.`;
+			row.quantity = `Enter a quantity from 0.000001 to 1,000,000 for ingredient ${index + 1}.`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity < MIN_INGREDIENT_QUANTITY) {
+			const formattedQty = formatRecipeQuantity(item.quantity);
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) is below the 0.000001 minimum. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a smaller unit).`;
+			record(`Quantity for ingredient ${index + 1}`);
+		} else if (item.quantity > MAX_INGREDIENT_QUANTITY) {
+			const formattedQty = item.quantity.toLocaleString('en-US', { maximumFractionDigits: 2 });
+			const unitLabel = unit ? ` ${unit}` : '';
+			row.quantity = `Ingredient ${index + 1} (${formattedQty}${unitLabel}) exceeds the 1,000,000 limit. Enter a quantity from 0.000001 to 1,000,000 (for example, convert to a larger unit).`;
 			record(`Quantity for ingredient ${index + 1}`);
 		}
 		if (!unit) {
