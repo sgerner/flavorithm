@@ -811,6 +811,8 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		set scanBusy(v: boolean) { scanBusy = v; },
 		set busy(v: boolean) { busy = v; },
 		set stagedScanFile(v: File | null) { stagedScanFile = v; },
+		set selectedCuisine(v: string) { selectedCuisine = v; },
+		set selectedTags(v: string[]) { selectedTags = v; },
 		openSettings,
 		household
 	});
@@ -827,6 +829,8 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		scanBusy: boolean;
 		busy: boolean;
 		stagedScanFile: File | null;
+		selectedCuisine: string;
+		selectedTags: string[];
 		openSettings: () => void;
 		household: () => Promise<void>;
 	};
@@ -932,6 +936,16 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 			assert.equal(btnNames.includes(EDIT_RECIPE_PREFERENCES_LABEL), true);
 			const saveRecipeBtns = queryAll(doc, (el) => hasClass(el, 'save-recipe'));
 			assert.ok(saveRecipeBtns.length > 0, 'expected .save-recipe buttons preserved on Discover');
+
+			const filteredView = renderPage((api) => {
+				api.page = 'discover';
+				api.selectedCuisine = 'Italian';
+				api.selectedTags = ['Quick'];
+			});
+			assertLabelInName(filteredView.doc, filteredView.idMap);
+			const chipBtns = queryAll(filteredView.doc, (el) => hasClass(el, 'active-filter-chip'));
+			assert.equal(chipBtns.length, 2, 'expected active cuisine and tag filter chips');
+			for (const chip of chipBtns) assertStartsWithVisible(chip, filteredView.idMap);
 		}
 		if (view === 'saved') {
 			const btnNames = queryAll(doc, (el) => el.tag === 'button').map((btn) =>
