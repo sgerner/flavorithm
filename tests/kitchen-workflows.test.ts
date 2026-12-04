@@ -95,6 +95,7 @@ import {
 	weekStartForDate,
 	type ShoppingFilter
 } from '../src/lib/kitchen-workflows.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -4204,6 +4205,7 @@ function createShoppingPageHarness() {
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
