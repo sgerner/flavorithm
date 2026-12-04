@@ -1,3 +1,4 @@
+import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import { hasZeroNutrition } from '#lib/recipe-collection.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
@@ -36,6 +37,11 @@ export function normalizeImportNotes(notes: readonly string[] | null | undefined
 		.filter(Boolean)
 		.slice(0, MAX_IMPORT_NOTES);
 }
+
+export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');
+export const DRAFT_ADD_STEP_LABEL = prefixSafeLabel('Add', 'step');
+export const DRAFT_ADD_INGREDIENT_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_INGREDIENT_LABEL, 'row');
+export const DRAFT_ADD_STEP_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_STEP_LABEL, 'row');
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
