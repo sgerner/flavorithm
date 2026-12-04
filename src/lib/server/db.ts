@@ -1224,16 +1224,41 @@ export function sendEmailVerificationEmail(
 	);
 }
 
+const RATE_LIMIT_SWEEP_THRESHOLD = 2_000;
+const RATE_LIMIT_CLEANUP_INTERVAL_MS = 60_000;
+const RATE_LIMIT_MAX_BUCKETS = 10_000;
 type RateBucket = { count: number; resetAt: number };
 const rateBuckets = new Map<string, RateBucket>();
+let lastRateLimitCleanupAt: number | null = null;
+
 export function consumeRateLimit(key: string, limit: number, windowMs: number): void {
 	const now = Date.now();
-	if (rateBuckets.size > 2_000) {
-		for (const [bucketKey, bucket] of rateBuckets)
+	if (lastRateLimitCleanupAt !== null && now < lastRateLimitCleanupAt) {
+		lastRateLimitCleanupAt = null;
+	}
+	if (
+		rateBuckets.size > RATE_LIMIT_SWEEP_THRESHOLD &&
+		(lastRateLimitCleanupAt === null ||
+			now - lastRateLimitCleanupAt >= RATE_LIMIT_CLEANUP_INTERVAL_MS)
+	) {
+		for (const [bucketKey, bucket] of rateBuckets) {
 			if (bucket.resetAt <= now) rateBuckets.delete(bucketKey);
+		}
+		lastRateLimitCleanupAt = now;
 	}
 	const current = rateBuckets.get(key);
 	if (!current || current.resetAt <= now) {
+		if (!current && rateBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+			const retryAfter = Math.max(
+				1,
+				Math.ceil((RATE_LIMIT_CLEANUP_INTERVAL_MS - (now - (lastRateLimitCleanupAt ?? now))) / 1000)
+			);
+			throw new ApiError(
+				429,
+				`Too many attempts. Try again in ${formatRetryWait(retryAfter)}.`,
+				retryAfter
+			);
+		}
 		rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
 		return;
 	}
