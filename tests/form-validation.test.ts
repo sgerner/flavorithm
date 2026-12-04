@@ -1402,8 +1402,15 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
+		openGenerate,
 		finishOnboarding,
-		openRecipeCookDialog
+		openRecipeCookDialog,
+		get generateMaxTime() { return generateMaxTime; },
+		set generateMaxTime(value: number) { generateMaxTime = value as any; },
+		get generateDiet() { return generateDiet; },
+		set generateDiet(value: string) { generateDiet = value as any; },
+		get generateAllergies() { return generateAllergies; },
+		set generateAllergies(value: string) { generateAllergies = value; }
 	});
 `;
 
@@ -1471,8 +1478,12 @@ type PageFormApi = {
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
+	openGenerate: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+	generateMaxTime: number;
+	generateDiet: string;
+	generateAllergies: string;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -2070,4 +2081,130 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	} finally {
 		dispose();
 	}
+});
+
+test('Recipe preferences, Generate recipes, and Settings share unified preference options, normalize legacy diets, and surface active restrictions', () => {
+	const defaultOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = '';
+		api.openOnboarding();
+	});
+	const defaultOnboardingTags = assertValidRenderedAccessibility(
+		defaultOnboardingHtml,
+		'+page onboarding default'
+	);
+	const closedDetails = defaultOnboardingTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(closedDetails);
+	assert.equal('open' in closedDetails.attrs, false);
+	assert.match(defaultOnboardingHtml, /Check package labels before cooking\./);
+
+	const activeDietOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Dairy-free';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.preferences.maxTime = 120;
+		api.openOnboarding();
+	});
+	const activeDietTags = assertValidRenderedAccessibility(
+		activeDietOnboardingHtml,
+		'+page onboarding dairy-free'
+	);
+	const openDietDetails = activeDietTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openDietDetails);
+	assert.equal('open' in openDietDetails.attrs, true);
+
+	const activeAllergyOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.openOnboarding();
+	});
+	const activeAllergyTags = assertValidRenderedAccessibility(
+		activeAllergyOnboardingHtml,
+		'+page onboarding allergies'
+	);
+	const openAllergyDetails = activeAllergyTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openAllergyDetails);
+	assert.equal('open' in openAllergyDetails.attrs, true);
+
+	const generateHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Low-carb';
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.allergies = 'peanuts, '.repeat(90);
+		api.openGenerate();
+	});
+	const generateTags = assertValidRenderedAccessibility(generateHtml, '+page generate');
+	assert.equal(getTagById(generateTags, 'generate-allergies')?.attrs.maxlength, '2000');
+	assert.match(
+		generateHtml,
+		/Verify all ingredients, substitutions, and package labels before cooking\./
+	);
+
+	const quizTimeStart = activeDietOnboardingHtml.indexOf('quiz-options quiz-time');
+	const quizTimeEnd = activeDietOnboardingHtml.indexOf('</fieldset>', quizTimeStart);
+	const onboardingTimeValues = [
+		...activeDietOnboardingHtml.slice(quizTimeStart, quizTimeEnd).matchAll(/>(\d+)\s*min<\/span>/g)
+	].map((match) => Number(match[1]));
+	const onboardingDietStart = activeDietOnboardingHtml.indexOf('id="onboarding-diet"');
+	const onboardingDietEnd = activeDietOnboardingHtml.indexOf('</select>', onboardingDietStart);
+	const onboardingDietValues = [
+		...activeDietOnboardingHtml
+			.slice(onboardingDietStart, onboardingDietEnd)
+			.matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+	assert.match(
+		activeDietOnboardingHtml.slice(onboardingDietStart, onboardingDietEnd),
+		/<option value="dairy-free"[^>]*selected/
+	);
+
+	const timeSelectStart = generateHtml.indexOf('id="generate-time"');
+	const timeSelectEnd = generateHtml.indexOf('</select>', timeSelectStart);
+	const generateTimeValues = [
+		...generateHtml.slice(timeSelectStart, timeSelectEnd).matchAll(/>(\d+)\s*minutes<\/option>/g)
+	].map((match) => Number(match[1]));
+
+	const dietSelectStart = generateHtml.indexOf('id="generate-diet"');
+	const dietSelectEnd = generateHtml.indexOf('</select>', dietSelectStart);
+	const generateDietValues = [
+		...generateHtml.slice(dietSelectStart, dietSelectEnd).matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+
+	assert.deepEqual(onboardingTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(generateTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(onboardingDietValues, [
+		'none',
+		'vegetarian',
+		'vegan',
+		'pescatarian',
+		'gluten-free',
+		'dairy-free',
+		'low-carb'
+	]);
+	assert.deepEqual(generateDietValues, onboardingDietValues);
+	assert.match(
+		generateHtml.slice(dietSelectStart, dietSelectEnd),
+		/<option value="low-carb"[^>]*selected/
+	);
+	assert.match(
+		generateHtml.slice(timeSelectStart, timeSelectEnd),
+		/<option value="120"[^>]*selected/
+	);
+
+	const settingsHtml = renderPageModal((api) => {
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.complexity = 'Adventurous';
+		api.kitchen.preferences.diet = 'dairy-free';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.modal = 'settings';
+	});
+	assertValidRenderedAccessibility(settingsHtml, '+page settings with restrictions');
+	assert.match(settingsHtml, /120 minutes · Adventurous/);
+	assert.match(
+		settingsHtml,
+		/Dietary style:\s+Dairy-free[\s\S]*?·[\s\S]*?Allergies:\s+salmon, sesame, soy, chicken/
+	);
 });

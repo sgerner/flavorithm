@@ -103,8 +103,8 @@
 		Menu,
 		RefreshCw
 	} from '@lucide/svelte';
-	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
-	import { createInitialState, createNewUserState, defaultPreferences } from '#lib/data.ts';
+	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
+	import { createInitialState, createNewUserState } from '#lib/data.ts';
 	import {
 		SCAN_PHOTO_ACCEPT,
 		applyGenerateGuestFilters,
@@ -113,6 +113,7 @@
 		isSupportedScanPhotoType,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
+		type GenerateGuestFilters,
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
 	import {
@@ -161,11 +162,26 @@
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		COMPLEXITY_VALUES,
+		COOKING_TIME_OPTIONS,
+		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
+		MAX_ALLERGIES_LENGTH,
+		createGenerateDraft,
+		dietLabel,
 		evaluateRecipeConflicts,
+		hasActiveDiet,
+		hasActiveDietaryRestrictions,
+		mergeGeneratePreferences,
+		normalizeAllergies,
+		normalizeComplexityOption,
+		normalizeCookingTimeOption,
 		normalizeDiet,
+		normalizeDietOption,
 		rankPantryRecipes,
-		rankRecipes
+		rankRecipes,
+		type CookingTimeOption,
+		type DietValue
 	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
@@ -427,16 +443,49 @@
 		taste: 'Recipe preferences',
 		search: 'Find recipes online'
 	};
-	let quizTime = $state(45);
+	let quizTime = $state<CookingTimeOption>(45);
 	let quizComplexity = $state('Easy');
 	let quizCuisines = $state<string[]>([]);
-	let quizDiet = $state('none');
+	let quizDiet = $state<DietValue>('none');
 	let quizAllergies = $state('');
+	let quizDietaryOpen = $state(false);
+	let generateMaxTime = $state<CookingTimeOption>(45);
+	let generateDiet = $state<DietValue>('none');
+	let generateAllergies = $state('');
+	let generateDraftReady = false;
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
 	let lastModal = '';
+	function syncGenerateDraft(overrides?: GenerateGuestFilters) {
+		const nextDraft = createGenerateDraft(kitchen.preferences);
+		if (overrides) {
+			const merged = applyGenerateGuestFilters({ ...nextDraft }, overrides);
+			nextDraft.maxTime = normalizeCookingTimeOption(merged.maxTime);
+			nextDraft.diet = normalizeDietOption(merged.diet);
+			nextDraft.allergies = normalizeAllergies(merged.allergies);
+		}
+		generateMaxTime = nextDraft.maxTime;
+		generateDiet = nextDraft.diet;
+		generateAllergies = nextDraft.allergies;
+		generateDraftReady = true;
+	}
+	function resetGenerateDraft() {
+		generateDraftReady = false;
+		const nextDraft = createGenerateDraft(kitchen.preferences);
+		generateMaxTime = nextDraft.maxTime;
+		generateDiet = nextDraft.diet;
+		generateAllergies = nextDraft.allergies;
+	}
 	$effect(() => {
 		if (modal !== lastModal) {
+			if (modal === 'generate' && !generateDraftReady) {
+				syncGenerateDraft();
+			} else if (lastModal === 'generate' && modal !== 'generate') {
+				generateDraftReady = false;
+			}
+			if (modal === 'onboarding') {
+				quizDietaryOpen = quizDiet !== 'none' || Boolean(quizAllergies.trim());
+			}
 			lastModal = modal;
 			formSubmitted = false;
 		}
@@ -452,13 +501,21 @@
 		'American'
 	];
 	function openOnboarding() {
-		quizTime = kitchen.preferences.maxTime;
-		quizComplexity = kitchen.preferences.complexity;
+		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
+		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = normalizeDiet(kitchen.preferences.diet);
-		quizAllergies = kitchen.preferences.allergies;
+		quizDiet = normalizeDietOption(kitchen.preferences.diet);
+		quizAllergies = normalizeAllergies(kitchen.preferences.allergies);
+		quizDietaryOpen = hasActiveDietaryRestrictions(kitchen.preferences);
 		formSubmitted = false;
 		modal = 'onboarding';
+	}
+	function openGenerate(overrides?: GenerateGuestFilters) {
+		syncGenerateDraft(overrides);
+		formSubmitted = false;
+		error = '';
+		mobileNav = false;
+		modal = 'generate';
 	}
 	function openAuthentication() {
 		if (installationAuthMode === 'oidc') {
@@ -561,7 +618,7 @@
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
 			diet: normalizeDiet(quizDiet),
-			allergies: quizAllergies.trim(),
+			allergies: normalizeAllergies(quizAllergies).trim(),
 			onboardingStatus: 'completed'
 		});
 		completePostSetupSurface();
@@ -2338,9 +2395,6 @@
 					kitchenSync?.failLoad(message);
 				}
 			});
-			if (!isRegister && pendingAIContinuation?.kind === 'generate') {
-				applyGenerateGuestFilters(kitchen.preferences, pendingAIContinuation.guestFilters);
-			}
 			syncing = false;
 			if (stateLoaded) {
 				await refreshConnections().catch(() =>
@@ -2430,6 +2484,7 @@
 
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
+		generateDraftReady = false;
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
@@ -2954,7 +3009,7 @@
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
-				modal = 'generate';
+				openGenerate(continuation.guestFilters);
 				break;
 			case 'butler': {
 				const recipe = continuation.recipeId
@@ -3005,6 +3060,7 @@
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
+				resetGenerateDraft();
 				modal = '';
 				break;
 			case 'butler': {
@@ -3099,17 +3155,23 @@
 		if (modal === 'generate' || modal === 'search') error = message;
 		notify(message);
 	}
-	async function ai(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) {
+	async function ai(
+		action: string,
+		extra: Record<string, unknown> = {},
+		signal?: AbortSignal,
+		preferencesOverride?: Preferences
+	) {
 		const isSearch = action === 'search';
-		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
+		const activePreferences = preferencesOverride ?? kitchen.preferences;
+		const useHost = !isSearch && Boolean(chatGPT.host && !activePreferences.usePersonalAI);
 		const activePantry = kitchen.pantry.filter(
 			(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
 		);
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
 				preferences: {
-					...kitchen.preferences,
-					diet: normalizeDiet(kitchen.preferences.diet)
+					...activePreferences,
+					diet: normalizeDiet(activePreferences.diet)
 				},
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
@@ -3444,7 +3506,7 @@
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				openGenerate();
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
@@ -3464,21 +3526,38 @@
 		event?.preventDefault();
 		if (busy) return;
 		const currentPrompt = prompt;
-		const guestFilters = !user
-			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
-			: undefined;
+		const baselineDraft = createGenerateDraft(kitchen.preferences);
+		const activeDraft = generateDraftReady
+			? {
+					maxTime: generateMaxTime,
+					diet: generateDiet,
+					allergies: generateAllergies
+				}
+			: baselineDraft;
+		const guestFilters = captureGenerateGuestFilters(activeDraft, baselineDraft);
 		if (!(await needAI())) {
-			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
+			recordAIContinuation({
+				kind: 'generate',
+				prompt: currentPrompt,
+				...(guestFilters ? { guestFilters } : {})
+			});
 			return;
 		}
+		const generationPreferences = generateDraftReady
+			? mergeGeneratePreferences(kitchen.preferences, activeDraft)
+			: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				};
 		const current = startAIRequest();
 		busy = true;
 		error = '';
 		try {
-			const result = await ai('generate', {}, current.signal);
+			const result = await ai('generate', {}, current.signal, generationPreferences);
 			if (current.signal.aborted) return;
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
 			prompt = '';
+			resetGenerateDraft();
 			modal = '';
 			page = 'discover';
 			priorityPantryIds = [];
@@ -4992,6 +5071,7 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
+		if (modal === 'generate') resetGenerateDraft();
 		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
@@ -5935,12 +6015,8 @@
 							<button class="secondary" onclick={() => openImport()}
 								><Plus size={17} />Import</button
 							>
-							<button
-								class="primary"
-								onclick={() => {
-									modal = 'generate';
-									error = '';
-								}}><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
+							<button class="primary" onclick={() => openGenerate()}
+								><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
 					</div>
@@ -6017,12 +6093,7 @@
 										use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
 										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
 									>{/if}
-								<button
-									class="secondary"
-									onclick={() => {
-										modal = 'generate';
-										error = '';
-									}}
+								<button class="secondary" onclick={() => openGenerate()}
 									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 								>
 							</div>
@@ -7084,7 +7155,7 @@
 				<fieldset class="quiz-group">
 					<legend>Preferred cooking time</legend>
 					<div class="quiz-options quiz-time">
-						{#each [15, 30, 45, 60] as minutes}<label class="quiz-option"
+						{#each COOKING_TIME_VALUES as minutes}<label class="quiz-option"
 								><input
 									type="radio"
 									name="cooking-time"
@@ -7113,7 +7184,7 @@
 				<fieldset class="quiz-group">
 					<legend>Cooking complexity</legend>
 					<div class="quiz-options quiz-complexity">
-						{#each ['Easy', 'Moderate', 'Adventurous'] as complexity}<label class="quiz-option"
+						{#each COMPLEXITY_VALUES as complexity}<label class="quiz-option"
 								><input
 									type="radio"
 									name="cooking-complexity"
@@ -7123,7 +7194,7 @@
 							>{/each}
 					</div>
 				</fieldset>
-				<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
+				<details class="quiz-dietary" bind:open={quizDietaryOpen}>
 					<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 					<FormField id="onboarding-diet" label="Dietary style">
 						{#snippet children(field)}
@@ -7141,7 +7212,7 @@
 						{#snippet children(field)}
 							<input
 								bind:value={quizAllergies}
-								maxlength="2000"
+								maxlength={MAX_ALLERGIES_LENGTH}
 								placeholder="e.g. peanuts, shellfish"
 								{...field}
 							/>
@@ -7360,22 +7431,16 @@
 				<div class="two-fields">
 					<FormField id="generate-time" label="Time to cook">
 						{#snippet children(field)}
-							<select bind:value={kitchen.preferences.maxTime} {...field}
-								><option value={15}>15 minutes</option><option value={30}>30 minutes</option><option
-									value={45}>45 minutes</option
-								><option value={60}>An hour</option><option value={120}>A slow afternoon</option
-								></select
+							<select bind:value={generateMaxTime} {...field}
+								>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
+										>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select
-								bind:value={
-									() => normalizeDiet(kitchen.preferences.diet),
-									(value) => (kitchen.preferences.diet = normalizeDiet(value))
-								}
-								{...field}
+							<select bind:value={generateDiet} {...field}
 								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
 									>{/each}</select
 							>
@@ -7389,8 +7454,8 @@
 				>
 					{#snippet children(field)}
 						<input
-							bind:value={kitchen.preferences.allergies}
-							maxlength="2000"
+							bind:value={generateAllergies}
+							maxlength={MAX_ALLERGIES_LENGTH}
 							placeholder="e.g. peanuts, shellfish"
 							{...field}
 						/>
@@ -7453,6 +7518,12 @@
 						', '
 					) || 'Open to every cuisine'}
 				</p>
+				{#if hasActiveDietaryRestrictions(kitchen.preferences)}<p class="muted">
+						{#if hasActiveDiet(kitchen.preferences.diet)}Dietary style: {dietLabel(
+								kitchen.preferences.diet
+							)}{/if}{#if hasActiveDiet(kitchen.preferences.diet) && kitchen.preferences.allergies.trim()}{' · '}{/if}{#if kitchen.preferences.allergies.trim()}Allergies:
+							{kitchen.preferences.allergies.trim()}{/if}
+					</p>{/if}
 				<button class="secondary" type="button" onclick={openOnboarding}
 					>{ACTION_LABELS.editRecipePreferences}
 					<SlidersHorizontal size={16} aria-hidden="true" /></button
