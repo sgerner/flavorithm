@@ -27,7 +27,7 @@ const text = z.string().max(10000);
 const quantity = z.number().nonnegative().max(1000000);
 const cookingTime = z.number().nonnegative().max(100000);
 const servings = z.number().int().min(1).max(24);
-const leftoverServings = z.number().finite().nonnegative().max(10000);
+const leftoverServings = z.number().nonnegative().max(10000);
 const publicUrl = z
 	.string()
 	.max(4000)
