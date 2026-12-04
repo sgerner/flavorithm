@@ -66,6 +66,7 @@ import {
 	normalizePantryDraft,
 	normalizeShoppingItem,
 	normalizeStagedScanDraft,
+	parseIngredientLines,
 	parseManualPantryInput,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
@@ -75,12 +76,14 @@ import {
 	reconcileShoppingList,
 	refreshWeekShopping,
 	refreshWeeks,
+	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
 	restockDepletedPantryItems,
 	restoreShoppingItem,
 	retireCheckedShoppingItems,
 	revertShoppingItem,
 	saveEditedRecipe,
+	setShoppingItemChecked,
 	shopForScope,
 	snapshotShoppingItem,
 	stageScannedIngredients,
@@ -99,6 +102,7 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -2924,6 +2928,28 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.quantity, 1.5);
 	assert.equal(longUnit.unit.length, 40);
 	assert.equal(longUnit.category.length, 100);
+	assert.equal('name' in longUnit, false);
+	assert.equal(
+		normalizePantryDraft({
+			name: '   ',
+			quantity: 1,
+			unit: 'each',
+			category: 'Pantry',
+			expires: ''
+		}).name,
+		'Ingredient'
+	);
+	const clampedTrailingSpace = normalizePantryDraft(
+		{
+			name: `${'n'.repeat(199)}   extra`,
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: ''
+		},
+		{ name: 'Marinara', quantity: 1 }
+	);
+	assert.equal(clampedTrailingSpace.name, 'n'.repeat(199));
 });
 
 test('normalizePantryDraft preserves fallbackQuantity on blank inputs, keeps explicit 0, and normalizes editable names', () => {
@@ -3467,13 +3493,20 @@ test('restockDepletedPantryItems moves selected or all zero-quantity rows while 
 			name: 'chickpeas',
 			quantity: 1,
 			unit: 'can (15 oz)',
-			checked: false
+			checked: false,
+			category: 'Test'
 		}
 	]);
 	assert.equal('sourceKey' in single.shopping[0], false);
 	assert.equal(initialPantry.length, 3);
 
-	const bulk = restockDepletedPantryItems(initialPantry, [], undefined, createId);
+	const bulk = restockDepletedPantryItems(
+		initialPantry,
+		[],
+		undefined,
+		createId,
+		new Date(2026, 9, 22)
+	);
 	assert.equal(bulk.restockedCount, 2);
 	assert.equal(bulk.addedCount, 2);
 	assert.deepEqual(
@@ -3481,15 +3514,21 @@ test('restockDepletedPantryItems moves selected or all zero-quantity rows while 
 		['olive oil']
 	);
 	assert.deepEqual(
-		bulk.shopping.map(({ name, quantity, unit, checked }) => ({ name, quantity, unit, checked })),
+		bulk.shopping.map(({ name, quantity, unit, checked, category }) => ({
+			name,
+			quantity,
+			unit,
+			checked,
+			category
+		})),
 		[
-			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', checked: false },
-			{ name: 'baby spinach', quantity: 1, unit: 'cups', checked: false }
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', checked: false, category: 'Test' },
+			{ name: 'baby spinach', quantity: 1, unit: 'cups', checked: false, category: 'Test' }
 		]
 	);
 });
 
-test('restockDepletedPantryItems deduplicates compatible unchecked entries and survives scoped refreshes', () => {
+test('restockDepletedPantryItems deduplicates compatible unchecked entries, attaches scoped floors, skips covered checked buckets on bulk restock, and survives scoped refreshes', () => {
 	const existingShopping: ShoppingItem[] = [
 		shopping('week-beans', 'garbanzo beans', 2, 'can (15 oz)', false, 'week:2026-10-19'),
 		shopping('bought-oil', 'extra virgin olive oil', 1, 'tbsp', true, 'recipe:pasta'),
@@ -3506,30 +3545,29 @@ test('restockDepletedPantryItems deduplicates compatible unchecked entries and s
 		depletedPantry,
 		existingShopping,
 		undefined,
-		() => `restock-${++nextId}`
+		() => `restock-${++nextId}`,
+		new Date(2026, 9, 22)
 	);
 
 	assert.equal(result.pantry.length, 0);
 	assert.equal(result.restockedCount, 4);
-	assert.equal(result.addedCount, 2);
-	assert.equal(result.shopping.length, 5);
-	assert.deepEqual(result.shopping[0], existingShopping[0]);
-	assert.equal(result.shopping.at(-1)?.id, 'bought-oil');
-	const addedOil = result.shopping.find((item) => item.id === 'restock-1');
-	assert.deepEqual(addedOil, {
-		id: 'restock-1',
-		name: 'olive oil',
-		quantity: 1,
-		unit: 'cup',
-		checked: false
+	assert.equal(result.addedCount, 1);
+	assert.equal(result.shopping.length, 4);
+	assert.deepEqual(result.shopping[0], {
+		...existingShopping[0],
+		category: 'Test',
+		restockQuantity: 1,
+		restockUnit: 'can (15 oz)'
 	});
-	const addedTomato = result.shopping.find((item) => item.id === 'restock-2');
+	assert.equal(result.shopping.at(-1)?.id, 'bought-oil');
+	const addedTomato = result.shopping.find((item) => item.id === 'restock-1');
 	assert.deepEqual(addedTomato, {
-		id: 'restock-2',
+		id: 'restock-1',
 		name: 'tomato',
-		quantity: 1,
+		quantity: 500,
 		unit: 'g',
-		checked: false
+		checked: false,
+		category: 'Test'
 	});
 
 	const refreshedWeek = reconcileShoppingList(
@@ -3537,8 +3575,17 @@ test('restockDepletedPantryItems deduplicates compatible unchecked entries and s
 		[shopping('next-rice', 'jasmine rice', 1, 'cup', false)],
 		'week:2026-10-19'
 	);
+	assert.ok(
+		refreshedWeek.some(
+			(item) =>
+				item.id === 'week-beans' &&
+				item.sourceKey === undefined &&
+				item.quantity === 1 &&
+				item.unit === 'can (15 oz)' &&
+				item.category === 'Test'
+		)
+	);
 	assert.ok(refreshedWeek.some((item) => item.id === 'restock-1' && item.sourceKey === undefined));
-	assert.ok(refreshedWeek.some((item) => item.id === 'restock-2' && item.sourceKey === undefined));
 });
 
 test('rankPantryRecipes filters to positive pantry matches and supports targeted expiring ingredients', () => {
@@ -3619,7 +3666,7 @@ test('rankPantryRecipes filters to positive pantry matches and supports targeted
 	);
 });
 
-test('filterPantryItems excludes zero-quantity rows from Expiring soon while keeping them in All ingredients', () => {
+test('filterPantryItems excludes zero-quantity rows from Expiring soon and Expired while keeping them in All ingredients', () => {
 	const now = new Date(2026, 10, 21, 12, 0);
 	const items: Ingredient[] = [
 		{
@@ -3629,6 +3676,22 @@ test('filterPantryItems excludes zero-quantity rows from Expiring soon while kee
 			unit: 'cups',
 			category: 'Produce',
 			expires: '2026-11-22'
+		},
+		{
+			id: 'milk-depleted-expired',
+			name: 'milk',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
+		},
+		{
+			id: 'yogurt-stocked-expired',
+			name: 'greek yogurt',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
 		},
 		{
 			id: 'rice-stocked',
@@ -3647,10 +3710,16 @@ test('filterPantryItems excludes zero-quantity rows from Expiring soon while kee
 		['rice-stocked']
 	);
 	assert.deepEqual(
+		filterPantryItems(items, { query: '', category: 'all', expiry: 'expired' }, now).map(
+			(item) => item.id
+		),
+		['yogurt-stocked-expired']
+	);
+	assert.deepEqual(
 		filterPantryItems(items, { query: '', category: 'all', expiry: 'all' }, now).map(
 			(item) => item.id
 		),
-		['spinach-depleted', 'rice-stocked']
+		['spinach-depleted', 'milk-depleted-expired', 'yogurt-stocked-expired', 'rice-stocked']
 	);
 });
 
@@ -4119,6 +4188,99 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	);
 });
 
+test('parsed pantry lines with thousands commas, prep clauses, multipliers, and container units match explicit deductPantry', () => {
+	const now = new Date('2026-10-20T18:00:00Z');
+	const parsed = parseIngredientLines(
+		[
+			'1,500 g boneless chicken thighs, trimmed [Meat]',
+			'2 cans chickpeas, drained and rinsed [Pantry]',
+			'2x jars marinara sauce [Pantry]',
+			'2 large heads of broccoli, cut into florets [Produce]',
+			'3-4 medium stalks of celery, finely diced [Produce]'
+		].join('\n')
+	);
+	let counter = 0;
+	const stocked = addPantryItems(
+		state({ pantry: [] }),
+		parsed.map((entry, idx) => ({
+			id: `add-${idx + 1}`,
+			name: entry.name,
+			quantity: entry.quantity,
+			unit: entry.unit,
+			category: entry.category,
+			checked: true
+		})),
+		now,
+		() => `lot-${++counter}`
+	).pantry;
+
+	const supper = recipe({
+		id: 'traybake',
+		title: 'Chicken & Chickpea Traybake',
+		servings: 4,
+		ingredients: [
+			{ name: 'chicken thighs', quantity: 0.5, unit: 'kg' },
+			{ name: 'chickpeas', quantity: 1, unit: 'can' },
+			{ name: 'marinara sauce', quantity: 1, unit: 'jars' },
+			{ name: 'broccoli', quantity: 1, unit: 'head' },
+			{ name: 'celery', quantity: 2, unit: 'stalks' }
+		]
+	});
+
+	const base = state({
+		pantry: stocked,
+		recipes: [supper],
+		meals: [
+			{ id: 'dinner-1', date: '2026-10-20', slot: 'Dinner', recipeId: 'traybake', servings: 4 }
+		]
+	});
+
+	// Explicit deductPantry: false leaves every parsed pantry lot untouched
+	const withoutDeduction = completeMeal(
+		base,
+		'dinner-1',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.deepEqual(withoutDeduction.pantry, stocked);
+
+	// Explicit deductPantry: true matches cleaned names and compatible units across mass and count dimensions
+	const withDeduction = completeMeal(
+		base,
+		'dinner-1',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	const byId = new Map(withDeduction.pantry.map((item) => [item.id, item]));
+	assert.equal(byId.get('lot-1')?.quantity, 1000);
+	assert.equal(byId.get('lot-1')?.unit, 'g');
+	assert.equal(byId.get('lot-2')?.quantity, 1);
+	assert.equal(byId.get('lot-2')?.unit, 'can');
+	assert.equal(byId.get('lot-3')?.quantity, 1);
+	assert.equal(byId.get('lot-3')?.unit, 'jar');
+	assert.equal(byId.get('lot-4')?.quantity, 1);
+	assert.equal(byId.get('lot-4')?.unit, 'head');
+	assert.equal(byId.get('lot-5')?.quantity, 1);
+	assert.equal(byId.get('lot-5')?.unit, 'stalk');
+
+	// Direct unscheduled recipe completion (#84) respects explicit deductPantry on parsed lots too
+	const directWithoutDeduction = completeRecipe(
+		state({ pantry: stocked, recipes: [supper], meals: [] }),
+		'traybake',
+		{ servings: 4, deductPantry: false, leftoverServings: 0, createId: () => 'direct-1' },
+		now
+	);
+	assert.deepEqual(directWithoutDeduction.pantry, stocked);
+
+	const directWithDeduction = completeRecipe(
+		state({ pantry: stocked, recipes: [supper], meals: [] }),
+		'traybake',
+		{ servings: 4, deductPantry: true, leftoverServings: 0, createId: () => 'direct-2' },
+		now
+	);
+	assert.deepEqual(directWithDeduction.pantry, withDeduction.pantry);
+});
+
 test('pure shopping helpers compute remaining counts, filter rows, format exports, and reset empty filters', () => {
 	const items = [
 		shopping('milk', 'milk', 2, 'cups', false),
@@ -4287,6 +4449,7 @@ function createShoppingPageHarness() {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -4865,6 +5028,648 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('cooking 500 g pasta, 500 ml broth, and 12 oz chicken across single or multiple meals, restocking, and transferring purchases restores exact amounts and categories', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const starterSoup = recipe({
+		id: 'starter-soup',
+		title: 'Starter soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'pasta', quantity: 350, unit: 'g' },
+			{ name: 'broth', quantity: 500, unit: 'ml' }
+		]
+	});
+	const finishBowl = recipe({
+		id: 'finish-bowl',
+		title: 'Finish bowl',
+		servings: 2,
+		ingredients: [
+			{ name: 'pasta', quantity: 150, unit: 'g' },
+			{ name: 'chicken', quantity: 12, unit: 'oz' }
+		]
+	});
+	let kitchen = state({
+		recipes: [starterSoup, finishBowl],
+		pantry: [
+			{ id: 'p-pasta', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' },
+			{ id: 'p-broth', name: 'broth', quantity: 500, unit: 'ml', category: 'Canned goods' },
+			{ id: 'p-chicken', name: 'chicken', quantity: 12, unit: 'oz', category: 'Protein' }
+		],
+		meals: [
+			{ id: 'm1', date: '2026-10-22', slot: 'Dinner', recipeId: 'starter-soup', servings: 2 },
+			{ id: 'm2', date: '2026-10-23', slot: 'Dinner', recipeId: 'finish-bowl', servings: 2 }
+		]
+	});
+
+	// Meal 1 deducts pasta to a 150 g remainder and broth to 0 ml while preserving 500 baselines
+	kitchen = completeMeal(kitchen, 'm1', { deductPantry: true, leftoverServings: 0 }, now);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'p-pasta')?.quantity, 150);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'p-pasta')?.restockQuantity, 500);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'p-broth')?.quantity, 0);
+	assert.equal(kitchen.pantry.find((item) => item.id === 'p-broth')?.restockQuantity, 500);
+
+	// Meal 2 finishes the remaining 150 g pasta and 12 oz chicken without shrinking pasta's 500 g baseline
+	kitchen = completeMeal(kitchen, 'm2', { deductPantry: true, leftoverServings: 0 }, now);
+	assert.deepEqual(
+		kitchen.pantry.map(({ id, quantity, unit, category, restockQuantity }) => ({
+			id,
+			quantity,
+			unit,
+			category,
+			restockQuantity
+		})),
+		[
+			{ id: 'p-pasta', quantity: 0, unit: 'g', category: 'Grains', restockQuantity: 500 },
+			{ id: 'p-broth', quantity: 0, unit: 'ml', category: 'Canned goods', restockQuantity: 500 },
+			{ id: 'p-chicken', quantity: 0, unit: 'oz', category: 'Protein', restockQuantity: 12 }
+		]
+	);
+
+	let seq = 0;
+	const restocked = restockDepletedPantryItems(
+		kitchen.pantry,
+		kitchen.shopping,
+		undefined,
+		() => `restock-${++seq}`,
+		now
+	);
+	assert.equal(restocked.pantry.length, 0);
+	assert.deepEqual(restocked.shopping, [
+		{
+			id: 'restock-1',
+			name: 'pasta',
+			quantity: 500,
+			unit: 'g',
+			checked: false,
+			category: 'Grains'
+		},
+		{
+			id: 'restock-2',
+			name: 'broth',
+			quantity: 500,
+			unit: 'ml',
+			checked: false,
+			category: 'Canned goods'
+		},
+		{
+			id: 'restock-3',
+			name: 'chicken',
+			quantity: 12,
+			unit: 'oz',
+			checked: false,
+			category: 'Protein'
+		}
+	]);
+
+	// Round-trip through guest sanitization and server validation before transferring purchases
+	const checkedShopping = restocked.shopping.map((item) => ({ ...item, checked: true }));
+	const sanitized = guestMod.sanitizeKitchenState({
+		...kitchen,
+		pantry: restocked.pantry,
+		shopping: checkedShopping
+	});
+	const validated = validateAppState(sanitized);
+	assert.ok(validated);
+	const restored = movePurchasesToPantry(validated, now, () => `lot-${++seq}`);
+	assert.equal(restored.shopping.length, 0);
+	assert.deepEqual(restored.pantry, [
+		{
+			id: 'lot-4',
+			name: 'pasta',
+			quantity: 500,
+			unit: 'g',
+			category: 'Grains',
+			restockQuantity: 500
+		},
+		{
+			id: 'lot-5',
+			name: 'broth',
+			quantity: 500,
+			unit: 'ml',
+			category: 'Canned goods',
+			restockQuantity: 500
+		},
+		{
+			id: 'lot-6',
+			name: 'chicken',
+			quantity: 12,
+			unit: 'oz',
+			category: 'Protein',
+			restockQuantity: 12
+		}
+	]);
+	for (const entry of restored.pantry) {
+		assert.equal(Object.values(entry as Record<string, unknown>).includes(undefined), false);
+	}
+});
+
+test('legacy zero-quantity lots use readable culinary defaults without inventing container weights and preserve Canned goods across sanitization', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+	const legacyPantry: Ingredient[] = [
+		{
+			id: 'c1',
+			name: 'chickpeas',
+			quantity: 0,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		},
+		{ id: 'c2', name: 'marinara', quantity: 0, unit: 'jar', category: 'Canned goods' },
+		{ id: 'c3', name: 'flour', quantity: 0, unit: 'g', category: 'Pantry' },
+		{ id: 'c4', name: 'broth', quantity: 0, unit: 'ml', category: 'Pantry' },
+		{ id: 'c5', name: 'cheddar', quantity: 0, unit: 'oz', category: 'Dairy & eggs' },
+		{ id: 'c6', name: 'vanilla', quantity: 0, unit: 'tsp', category: 'Spices' }
+	];
+	let seq = 0;
+	const restocked = restockDepletedPantryItems(
+		legacyPantry,
+		[],
+		undefined,
+		() => `r-${++seq}`,
+		now
+	);
+	assert.deepEqual(restocked.shopping, [
+		{
+			id: 'r-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Canned goods'
+		},
+		{
+			id: 'r-2',
+			name: 'marinara',
+			quantity: 1,
+			unit: 'jar',
+			checked: false,
+			category: 'Canned goods'
+		},
+		{ id: 'r-3', name: 'flour', quantity: 500, unit: 'g', checked: false },
+		{ id: 'r-4', name: 'broth', quantity: 500, unit: 'ml', checked: false },
+		{
+			id: 'r-5',
+			name: 'cheddar',
+			quantity: 16,
+			unit: 'oz',
+			checked: false,
+			category: 'Dairy & eggs'
+		},
+		{ id: 'r-6', name: 'vanilla', quantity: 12, unit: 'tsp', checked: false, category: 'Spices' }
+	]);
+
+	const sanitized = guestMod.sanitizeKitchenState(state({ shopping: restocked.shopping }));
+	const validated = stateSchemaMod.validateKitchenState(sanitized);
+	assert.ok(validated);
+	assert.deepEqual(validated.shopping[0], {
+		id: 'r-1',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods'
+	});
+});
+
+test('refilling depleted expiring or sample lots retires zero-quantity lots, inherits specific categories, and keeps positive expiring/sample lots separate', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+
+	// 1. Depleted expiring lot refilled via addPantryItems
+	const viaAdd = addPantryItems(
+		state({
+			pantry: [
+				{
+					id: 'exp-spinach',
+					name: 'baby spinach',
+					quantity: 0,
+					unit: 'cups',
+					category: 'Produce',
+					expires: '2026-10-24',
+					restockQuantity: 4
+				}
+			]
+		}),
+		[{ id: 'add-1', name: 'baby spinach', quantity: 4, unit: 'cups', checked: true }],
+		now,
+		() => 'fresh-spinach'
+	);
+	assert.deepEqual(viaAdd.pantry, [
+		{
+			id: 'fresh-spinach',
+			name: 'baby spinach',
+			quantity: 4,
+			unit: 'cup',
+			category: 'Produce',
+			restockQuantity: 4
+		}
+	]);
+	assert.equal(
+		viaAdd.pantry.some((item) => item.quantity <= 0),
+		false
+	);
+
+	// 2. Depleted sample lot refilled via movePurchasesToPantry
+	const viaMove = movePurchasesToPantry(
+		state({
+			pantry: [
+				{
+					id: 'seed-oil',
+					name: 'olive oil',
+					quantity: 0,
+					unit: 'tbsp',
+					category: 'Oils & condiments',
+					sample: true,
+					restockQuantity: 4
+				}
+			],
+			shopping: [{ id: 'buy-oil', name: 'olive oil', quantity: 1, unit: 'cup', checked: true }]
+		}),
+		now,
+		() => 'fresh-oil'
+	);
+	assert.deepEqual(viaMove.pantry, [
+		{
+			id: 'fresh-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Oils & condiments',
+			restockQuantity: 1
+		}
+	]);
+	assert.equal(hasSampleData(viaMove), false);
+
+	// 3. Positive expiring and positive sample lots remain separate on transfer
+	const keepPositiveSeparate = transferPurchasedItemsToPantry(
+		[
+			{
+				id: 'milk-dated',
+				name: 'milk',
+				quantity: 2,
+				unit: 'cup',
+				category: 'Dairy & eggs',
+				expires: '2026-10-29'
+			},
+			{
+				id: 'oil-sample',
+				name: 'olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils & condiments',
+				sample: true
+			}
+		],
+		[
+			{ id: 'b1', name: 'milk', quantity: 4, unit: 'cup', checked: true },
+			{ id: 'b2', name: 'olive oil', quantity: 1, unit: 'cup', checked: true }
+		],
+		(() => {
+			let n = 0;
+			return () => `new-${++n}`;
+		})()
+	);
+	assert.equal(keepPositiveSeparate.length, 4);
+	assert.equal(keepPositiveSeparate[0]?.expires, '2026-10-29');
+	assert.equal(keepPositiveSeparate[0]?.quantity, 2);
+	assert.equal(keepPositiveSeparate[1]?.sample, true);
+	assert.equal(keepPositiveSeparate[1]?.quantity, 2);
+	assert.equal(keepPositiveSeparate[2]?.category, 'Dairy & eggs');
+	assert.equal(keepPositiveSeparate[3]?.category, 'Oils & condiments');
+});
+
+test('bulk restock skips buckets covered by unexpired stock or checked purchases while still restocking when positive stock is expired', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+	const pantryItems: Ingredient[] = [
+		{
+			id: 'pasta-zero',
+			name: 'pasta',
+			quantity: 0,
+			unit: 'g',
+			category: 'Grains',
+			restockQuantity: 500
+		},
+		{ id: 'pasta-fresh', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' },
+		{
+			id: 'milk-zero',
+			name: 'milk',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			restockQuantity: 4
+		},
+		{
+			id: 'berries-zero',
+			name: 'berries',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Produce',
+			restockQuantity: 2
+		},
+		{
+			id: 'berries-expired',
+			name: 'berries',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Produce',
+			expires: '2026-10-18'
+		}
+	];
+	const shoppingItems: ShoppingItem[] = [
+		{ id: 'milk-bought', name: 'milk', quantity: 4, unit: 'cup', checked: true }
+	];
+
+	let seq = 0;
+	const bulk = restockDepletedPantryItems(
+		pantryItems,
+		shoppingItems,
+		undefined,
+		() => `bulk-${++seq}`,
+		now
+	);
+	assert.equal(bulk.restockedCount, 3);
+	assert.equal(bulk.addedCount, 1);
+	assert.deepEqual(
+		bulk.pantry.map((item) => item.id),
+		['pasta-fresh', 'berries-expired']
+	);
+	assert.deepEqual(bulk.shopping, [
+		{
+			id: 'bulk-1',
+			name: 'berries',
+			quantity: 2,
+			unit: 'cup',
+			checked: false,
+			category: 'Produce'
+		},
+		{ id: 'milk-bought', name: 'milk', quantity: 4, unit: 'cup', checked: true }
+	]);
+});
+
+test('scoped restock floors survive meal deletion, rescheduling, recipe replacement, and recipe deletion as unscoped shopping items', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const pastaRecipe = recipe({
+		id: 'pasta-night',
+		title: 'Pasta Night',
+		servings: 2,
+		ingredients: [{ name: 'pasta', quantity: 250, unit: 'g' }]
+	});
+	const tacoRecipe = recipe({
+		id: 'taco-night',
+		title: 'Taco Night',
+		servings: 2,
+		ingredients: [{ name: 'tortillas', quantity: 6, unit: 'each' }]
+	});
+
+	const baseMealState = state({
+		recipes: [pastaRecipe, tacoRecipe],
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			}
+		],
+		meals: [
+			{ id: 'm-tue', date: '2026-10-20', slot: 'Dinner', recipeId: 'pasta-night', servings: 2 }
+		]
+	});
+	const withWeeklyList = refreshWeekShopping(baseMealState, '2026-10-19', now);
+	assert.equal(withWeeklyList.shopping.length, 1);
+	assert.equal(withWeeklyList.shopping[0]?.quantity, 250);
+	assert.equal(withWeeklyList.shopping[0]?.sourceKey, 'week:2026-10-19');
+
+	// Attach 500 g restock floor to the active week:2026-10-19 row without duplicating
+	const restocked = restockDepletedPantryItems(
+		withWeeklyList.pantry,
+		withWeeklyList.shopping,
+		['p-pasta'],
+		() => 'unused-id',
+		now
+	);
+	assert.equal(restocked.addedCount, 0);
+	assert.equal(restocked.shopping.length, 1);
+	assert.equal(restocked.shopping[0]?.sourceKey, 'week:2026-10-19');
+	assert.equal(restocked.shopping[0]?.quantity, 500);
+	assert.equal(restocked.shopping[0]?.restockQuantity, 500);
+	assert.equal(restocked.shopping[0]?.restockUnit, 'g');
+	assert.equal(restocked.shopping[0]?.category, 'Grains');
+
+	const activeCombinedState: AppState = {
+		...withWeeklyList,
+		pantry: restocked.pantry,
+		shopping: restocked.shopping
+	};
+
+	// 1. Deleting the planned meal keeps an unscoped 500 g pasta shopping item
+	const afterMealDelete = deleteMeal(activeCombinedState, 'm-tue', now);
+	assert.equal(afterMealDelete.shopping.length, 1);
+	assert.equal(afterMealDelete.shopping[0]?.sourceKey, undefined);
+	assert.equal(afterMealDelete.shopping[0]?.quantity, 500);
+	assert.equal(afterMealDelete.shopping[0]?.unit, 'g');
+	assert.equal(afterMealDelete.shopping[0]?.category, 'Grains');
+	assert.equal('restockQuantity' in afterMealDelete.shopping[0]!, false);
+
+	// 2. Rescheduling the planned meal to next week converts the week:2026-10-19 floor to an unscoped item
+	const afterReschedule = upsertMeal(
+		activeCombinedState,
+		{ id: 'm-tue', date: '2026-10-28', slot: 'Dinner', recipeId: 'pasta-night', servings: 2 },
+		now
+	);
+	assert.ok(
+		afterReschedule.shopping.some(
+			(item) =>
+				item.sourceKey === undefined &&
+				item.name === 'pasta' &&
+				item.quantity === 500 &&
+				item.unit === 'g' &&
+				item.category === 'Grains'
+		)
+	);
+
+	// 3. Replacing the planned meal with another recipe keeps the unscoped 500 g pasta item alongside the new meal's tortillas
+	const afterReplace = upsertMeal(
+		activeCombinedState,
+		{ id: 'm-tue', date: '2026-10-20', slot: 'Dinner', recipeId: 'taco-night', servings: 2 },
+		now
+	);
+	assert.ok(
+		afterReplace.shopping.some(
+			(item) =>
+				item.sourceKey === undefined &&
+				item.name === 'pasta' &&
+				item.quantity === 500 &&
+				item.category === 'Grains'
+		)
+	);
+	assert.ok(
+		afterReplace.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'tortillas'
+		)
+	);
+
+	// 4. Deleting a recipe converts recipe:<id> restock floor to an unscoped shopping item while keeping scopes independent
+	const recipeAdditions = buildShoppingList([pastaRecipe], [], undefined, now);
+	const recipeScoped = shopForScope([], recipeAdditions, 'recipe:pasta-night').shopping;
+	const recipeRestocked = restockDepletedPantryItems(
+		[
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			}
+		],
+		recipeScoped,
+		['p-pasta'],
+		() => 'unused',
+		now
+	);
+	assert.equal(recipeRestocked.shopping.length, 1);
+	assert.equal(recipeRestocked.shopping[0]?.sourceKey, 'recipe:pasta-night');
+	assert.equal(recipeRestocked.shopping[0]?.quantity, 500);
+	const afterRecipeDelete = deleteRecipe(
+		state({
+			recipes: [pastaRecipe, tacoRecipe],
+			shopping: recipeRestocked.shopping
+		}),
+		'pasta-night',
+		now
+	);
+	assert.deepEqual(afterRecipeDelete.shopping, [
+		{
+			id: recipeRestocked.shopping[0]!.id,
+			name: 'pasta',
+			quantity: 500,
+			unit: 'g',
+			checked: false,
+			category: 'Grains'
+		}
+	]);
+});
+
+test('sample restocks keep sample status until edited or checked and clearSampleData removes only untouched samples', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+	const samplePantry: Ingredient[] = [
+		{
+			id: 's-oil',
+			name: 'olive oil',
+			quantity: 0,
+			unit: 'tbsp',
+			category: 'Oils & condiments',
+			sample: true,
+			restockQuantity: 4
+		},
+		{
+			id: 's-rice',
+			name: 'jasmine rice',
+			quantity: 0,
+			unit: 'cups',
+			category: 'Grains',
+			sample: true,
+			restockQuantity: 2
+		},
+		{
+			id: 's-beans',
+			name: 'chickpeas',
+			quantity: 0,
+			unit: 'can (15 oz)',
+			category: 'Canned goods',
+			sample: true,
+			restockQuantity: 2
+		},
+		{
+			id: 'u-garlic',
+			name: 'garlic',
+			quantity: 0,
+			unit: 'cloves',
+			category: 'Produce',
+			restockQuantity: 6
+		}
+	];
+	let seq = 0;
+	const restocked = restockDepletedPantryItems(
+		samplePantry,
+		[],
+		undefined,
+		() => `item-${++seq}`,
+		now
+	);
+	assert.equal(restocked.shopping[0]?.sample, true);
+	assert.equal(restocked.shopping[1]?.sample, true);
+	assert.equal(restocked.shopping[2]?.sample, true);
+	assert.equal(restocked.shopping[3]?.sample, undefined);
+
+	// Even with empty pantry/meals/recipes, untouched sample restocks keep hasSampleData true
+	const onlySampleShopping = state({ shopping: restocked.shopping });
+	assert.equal(hasSampleData(onlySampleShopping), true);
+
+	// Cancel/revert after inline edit restores sample: true, while committed edit and check promote out of sample
+	const oilItem = restocked.shopping[0]!;
+	const oilSnap = snapshotShoppingItem(oilItem);
+	normalizeShoppingItem(oilItem, { name: 'olive oil', quantity: 8, unit: 'tbsp' });
+	assert.equal(oilItem.sample, undefined);
+	revertShoppingItem(oilItem, oilSnap);
+	assert.equal(oilItem.sample, true);
+
+	// Commit inline edit on rice (promotes sample) and check beans (promotes sample), leave oil untouched
+	const riceItem = restocked.shopping[1]!;
+	normalizeShoppingItem(riceItem, { name: 'jasmine rice', quantity: 4, unit: 'cups' });
+	assert.equal(riceItem.sample, undefined);
+
+	const beansItem = restocked.shopping[2]!;
+	setShoppingItemChecked(beansItem, true);
+	assert.equal(beansItem.sample, undefined);
+	assert.equal(beansItem.checked, true);
+
+	const cleared = clearSampleData(onlySampleShopping, now);
+	assert.deepEqual(
+		cleared.shopping.map((item) => item.name),
+		['jasmine rice', 'chickpeas', 'garlic']
+	);
+	assert.equal(hasSampleData(cleared), false);
+});
+
+test('resolvePantryRestockBaseline updates positive stock and converts compatible units when marking depleted', () => {
+	const initial: Ingredient = {
+		id: 'pasta',
+		name: 'pasta',
+		quantity: 500,
+		unit: 'g',
+		category: 'Grains'
+	};
+	assert.equal(
+		resolvePantryRestockBaseline({ name: 'pasta', quantity: 750, unit: 'g' }, initial),
+		750
+	);
+	assert.equal(
+		resolvePantryRestockBaseline({ name: 'pasta', quantity: 0, unit: 'g' }, initial),
+		500
+	);
+	assert.equal(
+		resolvePantryRestockBaseline({ name: 'pasta', quantity: 0, unit: 'kg' }, initial),
+		0.5
+	);
+	assert.equal(
+		resolvePantryRestockBaseline({ name: 'pasta', quantity: 0, unit: 'can' }, initial),
+		undefined
+	);
+	assert.equal(
+		resolvePantryRestockBaseline({ name: 'saffron', quantity: 0, unit: 'g' }, initial),
+		undefined
+	);
+	assert.equal(
+		resolvePantryRestockBaseline(
+			{ name: 'pasta', quantity: 0, unit: 'g', restockQuantity: 750 },
+			initial
+		),
+		750
+	);
 });
 
 test('upsertRecipe preserves omitted metadata on existing recipes without inventing defaults and clears zero ratings', () => {
