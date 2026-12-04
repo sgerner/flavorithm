@@ -255,6 +255,7 @@
 		HOST_CONNECTION_ID,
 		buildAIPayload,
 		formatRetryWait,
+		hasReasoningControls,
 		parseRetryAfter,
 		reconcileModelPreferences,
 		resolveConnectionModel,
@@ -288,7 +289,7 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
+	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -5154,22 +5155,43 @@
 			});
 		}
 	}
+	function openImportAISettings() {
+		void openSettings('ai');
+		recordAIContinuation({ kind: 'import' });
+	}
 	async function captureImport(
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) {
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
-		const standaloneUrl = !input.image
+		const extractedExplicit =
+			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
+		const extractedPrompt =
+			!input.image && !explicitUrl ? extractRecipeUrlFromText(trimmedPrompt) : null;
+		const targetUrl = !input.image
 			? explicitUrl
-				? !trimmedPrompt
-					? explicitUrl
-					: undefined
-				: isStandaloneRecipeUrl(trimmedPrompt)
-					? trimmedPrompt
+				? extractedExplicit &&
+					!extractedExplicit.hasUnsupportedScheme &&
+					extractedExplicit.urlCount === 1 &&
+					extractedExplicit.url
+					? extractedExplicit.url
+					: explicitUrl
+				: extractedPrompt &&
+					  !extractedPrompt.hasUnsupportedScheme &&
+					  extractedPrompt.urlCount === 1 &&
+					  extractedPrompt.url
+					? extractedPrompt.url
 					: undefined
 			: undefined;
-		if (standaloneUrl) {
+		const importNotes = targetUrl
+			? explicitUrl
+				? [extractedExplicit?.url ? extractedExplicit.notes : '', trimmedPrompt]
+						.filter(Boolean)
+						.join('\n')
+				: (extractedPrompt?.notes ?? '')
+			: '';
+		if (targetUrl) {
 			if (!user) {
 				openAuthentication();
 				notify(
@@ -5181,12 +5203,15 @@
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-			const connected = !useHost && hasPersonalAIReady();
-			return request(
-				'/api/recipe-import',
-				{
-					url: standaloneUrl,
-					...(useHost && chatGPT.host
+			const buildImportPayload = (hostMode: boolean) => {
+				const connected = !hostMode && hasPersonalAIReady();
+				const reasoning =
+					kitchen.preferences.reasoning ??
+					(hasReasoningControls(connectionModel.selectedModel?.reasoning) ? {} : undefined);
+				return {
+					url: targetUrl,
+					...(importNotes ? { notes: importNotes } : {}),
+					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
 								provider: 'chatgpt',
@@ -5201,13 +5226,24 @@
 										: { apiKey }),
 									provider: kitchen.preferences.provider,
 									model: kitchen.preferences.model,
-									reasoning: kitchen.preferences.reasoning
+									...(reasoning !== undefined ? { reasoning } : {})
 								}
 							: { usePersonalAI: true })
-				},
-				'POST',
-				signal
-			);
+				};
+			};
+			try {
+				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+			} catch (err) {
+				const status = (err as { status?: number })?.status;
+				const code = (err as { code?: string })?.code;
+				if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
+					await refreshConnections().catch(() => {});
+					if (!chatGPT.host && hasPersonalAIReady()) {
+						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+					}
+				}
+				throw err;
+			}
 		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });
@@ -7146,13 +7182,10 @@
 		{#if modal === 'import'}<RecipeImport
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-				opensettings={() => {
-					resumeDialog = 'import';
-					void openSettings(true);
-				}}
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
+				openSettings={openImportAISettings}
 				{voiceBusy}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
