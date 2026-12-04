@@ -7,18 +7,23 @@ import { normalizeDiet } from '../src/lib/discovery.ts';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
+	AIRequestSchema,
+	aiValidation,
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
 	normalizeRecipeSearchQuery,
+	parseAIRequest,
+	parseDataImage,
 	parseModelJson,
 	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
 	validateAIRequest,
-	validateCaptureRecipeUrl
+	validateCaptureRecipeUrl,
+	withHostAIOverride
 } from '../src/lib/server/ai.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
@@ -1973,6 +1978,447 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 				})
 		),
 		(error: unknown) => error instanceof AIRequestError && error.status === 502
+	);
+});
+
+test('parseDataImage, validateAIRequest, and runAIRequest enforce base64 remainders/trailing bits, 5 MB boundaries, AbortSignal 499, and onValidated order in a single pass', async (t) => {
+	assert.throws(
+		() => parseDataImage(undefined),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'An image is required for ingredient recognition.'
+	);
+	assert.throws(
+		() => parseDataImage(`data:image/png;base64,${'A'.repeat(7_000_000)}`),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image is too large.'
+	);
+
+	for (const badFormat of [
+		'data:image/svg+xml;base64,aGVsbG8=',
+		'data:image/png,aGVsbG8=',
+		'data:image/png;base64,',
+		'data:image/png;base64,=',
+		'data:image/png;base64,==',
+		'data:image/png;base64,a===',
+		'data:image/png;base64,aG=sbG8=',
+		'data:image/png;base64,ab-_',
+		'data:image/png;base64,aGVs bG8='
+	]) {
+		assert.throws(
+			() => parseDataImage(badFormat),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.',
+			`expected format error for ${badFormat}`
+		);
+	}
+
+	for (const badBase64 of [
+		'data:image/png;base64,A',
+		'data:image/png;base64,AAAAA',
+		'data:image/png;base64,A=',
+		'data:image/png;base64,A==',
+		'data:image/png;base64,AQ=',
+		'data:image/png;base64,AAE==',
+		'data:image/png;base64,AAAA=',
+		'data:image/png;base64,AAAA==',
+		'data:image/png;base64,AB',
+		'data:image/png;base64,AB==',
+		'data:image/png;base64,AAB',
+		'data:image/png;base64,AAB='
+	]) {
+		assert.throws(
+			() => parseDataImage(badBase64),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image data is not valid base64.',
+			`expected invalid base64 error for ${badBase64}`
+		);
+	}
+
+	assert.deepEqual(parseDataImage('DATA:IMAGE/JPG;BASE64,AQ=='), {
+		mediaType: 'image/jpeg',
+		base64: 'AQ==',
+		dataUrl: 'DATA:IMAGE/JPG;BASE64,AQ==',
+		byteLength: 1
+	});
+	assert.deepEqual(parseDataImage('data:image/webp;base64,AAE='), {
+		mediaType: 'image/webp',
+		base64: 'AAE=',
+		dataUrl: 'data:image/webp;base64,AAE=',
+		byteLength: 2
+	});
+	assert.deepEqual(parseDataImage('data:image/gif;base64,aGVsbG8'), {
+		mediaType: 'image/gif',
+		base64: 'aGVsbG8',
+		dataUrl: 'data:image/gif;base64,aGVsbG8',
+		byteLength: 5
+	});
+
+	// Exact 5 MB decoded boundary (and 5 MB base64 boundary for Anthropic) passes, +1 byte returns 413 without calling onValidated.
+	const exactFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024).toString('base64')}`;
+	const overFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024 + 1).toString('base64')}`;
+	const exactAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_160).toString('base64')}`;
+	const overAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_161).toString('base64')}`;
+
+	assert.ok(
+		validateAIRequest({
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: exactFiveMbImage
+		})
+	);
+	assert.ok(
+		validateAIRequest({
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: exactAnthropicImage
+		})
+	);
+
+	let invalidValidatedCalls = 0;
+	for (const invalidPayload of [
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: 'data:image/png;base64,AB=='
+		},
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: overFiveMbImage
+		},
+		{
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: overAnthropicImage
+		}
+	]) {
+		await assert.rejects(
+			runAIRequest(
+				invalidPayload,
+				async () => {
+					throw new Error('provider must not run');
+				},
+				undefined,
+				undefined,
+				undefined,
+				() => {
+					invalidValidatedCalls += 1;
+				}
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError && (error.status === 400 || error.status === 413)
+		);
+	}
+	assert.equal(invalidValidatedCalls, 0);
+
+	// Single-pass reuse across parseAIRequest -> validateAIRequest -> runAIRequest preserves onValidated order and never mutates request.reasoning.
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+	const events: string[] = [];
+	const parsedCapture = parseAIRequest({
+		action: 'capture',
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'anthropic-key',
+		reasoning: { enabled: true },
+		image: 'data:image/png;base64,aGVsbG8='
+	});
+	const validatedCapture = validateAIRequest(parsedCapture, { requireRouteConnectionId: true });
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	let observedAnthropicThinking: unknown;
+	await runAIRequest(
+		validatedCapture,
+		async (input, init) => {
+			const url = String(input);
+			if (url === 'https://models.dev/api.json') {
+				events.push('catalog');
+				return jsonResponse({
+					anthropic: {
+						name: 'Anthropic',
+						models: {
+							'claude-sonnet-4-6': {
+								name: 'Claude Sonnet 4.6',
+								reasoning: true,
+								reasoning_options: [
+									{ type: 'toggle' },
+									{ type: 'budget_tokens', min: 1024, max: 16384 }
+								],
+								modalities: { input: ['text', 'image'], output: ['text'] }
+							}
+						}
+					}
+				});
+			}
+			events.push('provider');
+			const body = JSON.parse(String(init?.body));
+			observedAnthropicThinking = body.thinking;
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(capturedRecipe) }]
+			});
+		},
+		undefined,
+		undefined,
+		undefined,
+		() => {
+			events.push('onValidated');
+		}
+	);
+
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+	assert.deepEqual(events, ['onValidated', 'catalog', 'provider']);
+	assert.deepEqual(observedAnthropicThinking, { type: 'enabled', budget_tokens: 2048 });
+	assert.deepEqual(
+		validatedCapture.reasoning,
+		{ enabled: true },
+		'runAIRequest must not mutate validated request.reasoning'
+	);
+
+	// Pre-aborted signal on runAIRequest entry with a pre-validated request rejects with 499 before onValidated or fetcher.
+	const abortedController = new AbortController();
+	abortedController.abort();
+	let abortedValidatedCalls = 0;
+	await assert.rejects(
+		runAIRequest(
+			validatedCapture,
+			async () => {
+				throw new Error('fetcher must not run when signal is already aborted');
+			},
+			undefined,
+			undefined,
+			abortedController.signal,
+			() => {
+				abortedValidatedCalls += 1;
+			}
+		),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(abortedValidatedCalls, 0);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+});
+
+test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed image and isolates execution from post-validation request mutations', async (t) => {
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+
+	const originalVision = {
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-5',
+		apiKey: 'key-1',
+		reasoning: { effort: 'low' },
+		pantry: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }],
+		image: 'data:image/png;base64,aGVsbG8='
+	};
+
+	const validatedVision = validateAIRequest(originalVision);
+	assert.notEqual(validatedVision, originalVision);
+	assert.equal(Object.isFrozen(validatedVision), true);
+	assert.equal(Object.isFrozen(validatedVision.reasoning), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry[0]), true);
+	assert.ok(validatedVision.parsedImage);
+	assert.equal(Object.isFrozen(validatedVision.parsedImage), true);
+	assert.deepEqual(validatedVision.parsedImage, {
+		mediaType: 'image/png',
+		base64: 'aGVsbG8=',
+		dataUrl: 'data:image/png;base64,aGVsbG8=',
+		byteLength: 5
+	});
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Direct mutation attempts on the validated snapshot, its nested fields, or its parsedImage fail.
+	assert.throws(() => {
+		(validatedVision as { image?: string }).image = 'data:image/jpeg;base64,AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.parsedImage as { base64: string }).base64 = 'AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.reasoning as { effort?: string }).effort = 'high';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.pantry[0] as { name: string }).name = 'Arsenic';
+	}, TypeError);
+
+	// Mutate the caller's original request after validation (including changing the image to an invalid/different payload,
+	// changing provider/model/apiKey, and mutating nested objects/arrays).
+	originalVision.provider = 'anthropic';
+	originalVision.model = 'claude-sonnet-4-6';
+	originalVision.apiKey = 'key-2';
+	originalVision.reasoning.effort = 'high';
+	originalVision.pantry[0].name = 'Mutated Ingredient';
+	originalVision.image = 'data:image/jpeg;base64,not-valid-base64';
+
+	let observedVisionUrl = '';
+	let observedVisionAuth = '';
+	let observedVisionBody: Record<string, any> | undefined;
+	await runAIRequest(validatedVision, async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			return jsonResponse({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-5': {
+							name: 'GPT-5',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		observedVisionUrl = url;
+		observedVisionAuth = new Headers(init?.headers).get('authorization') ?? '';
+		observedVisionBody = JSON.parse(String(init?.body));
+		return jsonResponse({
+			choices: [
+				{
+					finish_reason: 'stop',
+					message: {
+						content: JSON.stringify({
+							ingredients: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }]
+						})
+					}
+				}
+			]
+		});
+	});
+
+	assert.equal(observedVisionUrl, 'https://api.openai.com/v1/chat/completions');
+	assert.equal(observedVisionAuth, 'Bearer key-1');
+	assert.equal(observedVisionBody?.model, 'gpt-5');
+	assert.equal(observedVisionBody?.reasoning_effort, 'low');
+	const sentImageUrl = observedVisionBody?.messages?.[1]?.content?.find(
+		(part: { type?: string }) => part.type === 'image_url'
+	)?.image_url?.url;
+	assert.equal(sentImageUrl, 'data:image/png;base64,aGVsbG8=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Also verify capture + chat + Host AI override snapshots isolate nested prompt/messages/image mutations.
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const originalCapture = {
+		action: 'capture' as const,
+		usePersonalAI: false,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'key-3',
+		reasoning: { enabled: false, effort: 'high' },
+		prompt: 'Original braised fennel notes',
+		image: 'data:image/webp;base64,AAE='
+	};
+	const parsedCapture = parseAIRequest(originalCapture);
+	assert.equal(Object.isFrozen(parsedCapture), true);
+	assert.throws(() => {
+		(parsedCapture as { prompt?: string }).prompt = 'Tampered parsed prompt';
+	}, TypeError);
+
+	const hostOverridden = withHostAIOverride(parsedCapture, {
+		model: '  gpt-5-codex  ',
+		accountId: 'host-acct-1'
+	});
+	assert.notEqual(hostOverridden, parsedCapture);
+	assert.equal(Object.isFrozen(hostOverridden), true);
+	assert.equal(hostOverridden.provider, 'chatgpt');
+	assert.equal(hostOverridden.model, 'gpt-5-codex');
+	assert.equal(hostOverridden.connectionId, 'host-acct-1');
+	assert.equal(hostOverridden.reasoning, undefined);
+	assert.equal(hostOverridden.apiKey, undefined);
+	assert.equal(hostOverridden.usePersonalAI, undefined);
+	// Initial parsedCapture remains intact as well.
+	assert.equal(parsedCapture.provider, 'anthropic');
+
+	const validatedHostCapture = validateAIRequest(hostOverridden, {
+		requireRouteConnectionId: true
+	});
+	assert.notEqual(validatedHostCapture, hostOverridden);
+	assert.equal(Object.isFrozen(validatedHostCapture), true);
+	assert.equal(validatedHostCapture.parsedImage?.dataUrl, 'data:image/webp;base64,AAE=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Mutate originalCapture after parse/override/validation and verify execution still uses validatedHostCapture.
+	originalCapture.prompt = 'Mutated capture prompt after validation';
+	originalCapture.image = 'data:image/png;base64,bad!';
+
+	let observedCapturePayload: Record<string, any> | undefined;
+	await runAIRequest(
+		validatedHostCapture,
+		async (_input, init) => {
+			observedCapturePayload = JSON.parse(String(init?.body));
+			const sse =
+				`data: ${JSON.stringify({
+					type: 'response.output_text.delta',
+					delta: JSON.stringify({ ...capturedRecipe, assumptions: [] })
+				})}\r\n\r\n` +
+				`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+				'data: [DONE]\r\n\r\n';
+			return new Response(sse, {
+				status: 200,
+				headers: { 'content-type': 'text/event-stream' }
+			});
+		},
+		undefined,
+		{ accessToken: 'tok-host', codex: true }
+	);
+	const serializedInput = JSON.stringify(observedCapturePayload?.input);
+	assert.match(serializedInput, /Original braised fennel notes/);
+	assert.doesNotMatch(serializedInput, /Mutated capture prompt/);
+	assert.ok(serializedInput.includes('data:image/webp;base64,AAE='));
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Forged frozen objects with a fake parsedImage are never trusted without going through validateAIRequest.
+	const forgedFrozen = Object.freeze({
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-4.1-mini',
+		apiKey: 'key-4',
+		image: 'data:image/png;base64,not-valid-base64',
+		parsedImage: Object.freeze({
+			mediaType: 'image/png',
+			base64: 'aGVsbG8=',
+			dataUrl: 'data:image/png;base64,aGVsbG8=',
+			byteLength: 5
+		})
+	});
+	await assert.rejects(
+		runAIRequest(forgedFrozen, async () => {
+			throw new Error('forged request must fail validation before provider call');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.'
 	);
 });
 
