@@ -119,6 +119,7 @@
 		isSupportedScanPhotoType,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
+		shouldOpenPantryOnScanSuccess,
 		type GenerateGuestFilters,
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
@@ -204,9 +205,12 @@
 		type DietValue
 	} from '#lib/discovery.ts';
 	import {
+		buildRecipeFacetPickerOptions,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
+		createRecipeSortState,
 		DEFAULT_RECIPE_FILTER,
+		filterRecipes,
 		finalizeManualRecipe,
 		formatRecipeShareText,
 		hasActiveRecipeFilters,
@@ -214,11 +218,20 @@
 		insertRecipes,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
+		normalizeRecipeFacetKey,
 		observeFilterTabsOverflow,
+		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
 		resetRecipeFilterState,
 		scrollActiveFilterTab,
-		sharePlainText
+		sharePlainText,
+		sortRecipes,
+		toggleRecipeCuisineFilter,
+		toggleRecipeTagFilter,
+		visibleRecipesForView,
+		type RecipeSortMode,
+		type RecipeView,
+		type RecipeViewSortState
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -229,6 +242,7 @@
 	} from '#lib/aria-labels.ts';
 	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
+	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
 	import {
@@ -366,6 +380,9 @@
 	let showHiddenRecipes = $state(false);
 	let hasSearchedOnline = $state(false);
 	let hideConflictingRecipes = $state(false);
+	let selectedTags = $state<string[]>([]);
+	let selectedCuisine = $state('');
+	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
 	let lastActivePill = $state<'filter' | 'hidden' | 'hide-conflicts'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
@@ -375,6 +392,8 @@
 			filter,
 			query,
 			showHiddenRecipes,
+			tags: selectedTags,
+			cuisine: selectedCuisine,
 			hideConflictingRecipes:
 				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
 		})
@@ -430,8 +449,76 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		selectedTags = next.tags;
+		selectedCuisine = next.cuisine;
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		announceRecipeFilter(false);
+	}
+	function ensureRecipeBrowseView(fallbackView: RecipeView = 'discover') {
+		if (page !== 'discover' && page !== 'saved') {
+			page = fallbackView;
+		}
+	}
+	function selectFacetOption(optionId: string) {
+		if (optionId === 'all') {
+			selectedTags = [];
+			selectedCuisine = '';
+			announceRecipeFilter(false);
+			return;
+		}
+		const match = facetPickerOptions.find((item) => item.id === optionId);
+		if (!match) return;
+		if (optionId.startsWith('cuisine:')) {
+			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, match.label, true);
+		} else if (optionId.startsWith('tag:')) {
+			selectedTags = toggleRecipeTagFilter(selectedTags, match.label, true);
+		}
+		announceRecipeFilter(false);
+	}
+	function applyTagBadge(tag: string, fromDetail = false) {
+		const closingDetail = fromDetail || selected !== null;
+		const wasHidden = Boolean(selected?.hidden);
+		if (closingDetail) {
+			closeRecipeDetail();
+			ensureRecipeBrowseView('discover');
+			if (wasHidden) showHiddenRecipes = true;
+			selectedTags = toggleRecipeTagFilter(selectedTags, tag, false);
+			announceRecipeFilter(false);
+			return;
+		}
+		ensureRecipeBrowseView('discover');
+		selectedTags = toggleRecipeTagFilter(selectedTags, tag, true);
+		announceRecipeFilter(false);
+	}
+	function applyCuisineBadge(cuisine: string, fromDetail = false) {
+		const closingDetail = fromDetail || selected !== null;
+		const wasHidden = Boolean(selected?.hidden);
+		if (closingDetail) {
+			closeRecipeDetail();
+			ensureRecipeBrowseView('discover');
+			if (wasHidden) showHiddenRecipes = true;
+			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, false);
+			announceRecipeFilter(false);
+			return;
+		}
+		ensureRecipeBrowseView('discover');
+		selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, true);
+		announceRecipeFilter(false);
+	}
+	function removeTagFilter(tag: string) {
+		const targetKey = normalizeRecipeFacetKey(tag);
+		selectedTags = selectedTags.filter((entry) => normalizeRecipeFacetKey(entry) !== targetKey);
+		announceRecipeFilter(false);
+	}
+	function isTagActive(tag: string): boolean {
+		const targetKey = normalizeRecipeFacetKey(tag);
+		return Boolean(
+			targetKey && selectedTags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey)
+		);
+	}
+	function isCuisineActive(cuisine: string): boolean {
+		const targetKey = normalizeRecipeFacetKey(cuisine);
+		return Boolean(targetKey && normalizeRecipeFacetKey(selectedCuisine) === targetKey);
 	}
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
@@ -475,6 +562,7 @@
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
+	let scanReviewOwner = $state('');
 	let scanController: AbortController | undefined;
 	let scanGeneration = 0;
 	function cancelScan(silent = false) {
@@ -485,6 +573,7 @@
 		scanController = undefined;
 		scanBusy = false;
 		stagedScanFile = null;
+		scanReviewOwner = '';
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
 	}
@@ -1311,6 +1400,28 @@
 				)
 			: []
 	);
+	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
+	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
+	let visibleViewRecipes = $derived(
+		visibleRecipesForView(kitchen.recipes, activeView, showHiddenRecipes)
+	);
+	let facetPickerOptions = $derived(
+		buildRecipeFacetPickerOptions(visibleViewRecipes, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
+	);
+	let activeFacetCount = $derived((selectedCuisine.trim() ? 1 : 0) + selectedTags.length);
+	let facetPickerValue = $derived(
+		activeFacetCount === 1
+			? selectedCuisine.trim()
+				? `cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`
+				: `tag:${normalizeRecipeFacetKey(selectedTags[0] ?? '')}`
+			: ''
+	);
+	let facetPickerFallback = $derived(
+		activeFacetCount > 1 ? `${activeFacetCount} filters active` : ''
+	);
 	let rankedPickerRecipes = $derived(
 		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences, new Date(), {
 			includeConflicts: true
@@ -1319,44 +1430,75 @@
 	let recipes = $derived.by(() => {
 		const shouldHideConflicts =
 			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
-		const matches = kitchen.recipes.filter(
-			(r) =>
-				(page !== 'saved' || r.saved) &&
-				(showHiddenRecipes || !r.hidden) &&
-				(!shouldHideConflicts || !evaluateRecipeConflicts(r, kitchen.preferences).hasConflict) &&
-				(!query ||
-					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
-						.toLowerCase()
-						.includes(query.toLowerCase())) &&
-				(filter !== 'Quick & easy' || r.time <= 30) &&
-				(filter !== 'Plant-powered' || r.tags.some((t) => /vegetarian|vegan|plant/i.test(t))) &&
-				(filter !== 'Comfort food' || r.tags.some((t) => /comfort/i.test(t))) &&
-				(filter !== 'High protein' || (!r.nutritionStale && r.nutrition.protein >= 25))
-		);
+		const baseMatches = filterRecipes(kitchen.recipes, activeView, {
+			filter,
+			query,
+			showHiddenRecipes,
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		});
+		const matches = shouldHideConflicts
+			? baseMatches.filter(
+					(recipe) => !evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
+				)
+			: baseMatches;
 		if (filter === PANTRY_FILTER) {
-			return rankPantryRecipes(
+			const rankedPantry = rankPantryRecipes(
 				matches,
 				kitchen.pantry,
 				kitchen.preferences,
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
+			if (activeSort === 'recommended') return rankedPantry;
+			const pantryIds = new Set(rankedPantry.map((item) => item.id));
+			return sortRecipes(
+				matches.filter((item) => pantryIds.has(item.id)),
+				activeSort,
+				{ preferences: kitchen.preferences }
+			);
 		}
-		return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
-			includeConflicts: true
+		if (activeSort === 'recommended') {
+			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+				includeConflicts: true
+			});
+		}
+		return sortRecipes(matches, activeSort, {
+			preferences: kitchen.preferences
 		});
 	});
 	let recipeCardLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateSave = createLabelDisambiguator();
 		const disambiguateTitle = createLabelDisambiguator();
-		const map = new Map<string, { open: string; save: string; titleAria?: string }>();
+		const disambiguateCuisine = createLabelDisambiguator();
+		const disambiguateTag = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				open: string;
+				save: string;
+				titleAria?: string;
+				cuisine?: string;
+				tags: string[];
+			}
+		>();
 		for (const recipe of recipes) {
 			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
 			const titleLabel = disambiguateTitle(cleanTitle);
+			const cleanCuisine = normalizeLabelPart(recipe.cuisine);
 			map.set(recipe.id, {
 				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
 				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
-				titleAria: titleLabel === cleanTitle ? undefined : titleLabel
+				titleAria: titleLabel === cleanTitle ? undefined : titleLabel,
+				cuisine: cleanCuisine
+					? disambiguateCuisine(prefixSafeLabel(cleanCuisine, 'cuisine filter', cleanTitle))
+					: undefined,
+				tags: recipe.tags.map((tag) => {
+					const cleanTag = normalizeLabelPart(tag);
+					return cleanTag
+						? disambiguateTag(prefixSafeLabel(cleanTag, 'tag filter', cleanTitle))
+						: '';
+				})
 			});
 		}
 		return map;
@@ -1764,12 +1906,22 @@
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
 	let statusOwner = $derived(`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`);
+	let lastPantryOwner = '';
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
 	}
 	$effect.pre(() => {
 		statusStore.setOwner(statusOwner);
+		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
+			if (lastPantryOwner !== 'guest:') {
+				if (scanBusy) cancelScan(true);
+				pantryInput = '';
+				if (modal === 'pantry') modal = '';
+			}
+			scanReviewOwner = '';
+		}
+		lastPantryOwner = statusOwner;
 	});
 	function notify(
 		message: string,
@@ -1794,6 +1946,80 @@
 				: undefined,
 			{ owner, actionLabel }
 		);
+	}
+	let scanReviewReady = $derived(
+		Boolean(scanReviewOwner && scanReviewOwner === statusOwner && pantryInput.trim())
+	);
+	$effect.pre(() => {
+		if (!scanReviewOwner) return;
+		if (scanReviewOwner !== statusOwner) {
+			scanReviewOwner = '';
+			pantryInput = '';
+			return;
+		}
+		if (modal === 'pantry' || !pantryInput.trim()) {
+			scanReviewOwner = '';
+			if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
+				dismissToast();
+			}
+		}
+	});
+	function openScanReview(expectedOwner = statusOwner) {
+		if (expectedOwner !== statusOwner) return;
+		if (scanReviewOwner && scanReviewOwner !== statusOwner) return;
+		if (!pantryInput.trim()) {
+			scanReviewOwner = '';
+			return;
+		}
+		scanReviewOwner = '';
+		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
+			dismissToast();
+		}
+		if (modal && modal !== 'pantry') {
+			if (modal === 'generate' || modal === 'search') {
+				if (aiController) cancelAIRequest();
+				prompt = '';
+			}
+			if (
+				modal === 'settings' &&
+				(connectionActive ||
+					connectionPoll?.active ||
+					connectionPopup ||
+					chatGPTDevice ||
+					chatGPTAuthorizationUrl)
+			) {
+				void cancelChatGPTDevice();
+			}
+			if (
+				modal === 'plan' ||
+				modal === 'pickRecipe' ||
+				modal === 'editMeal' ||
+				modal === 'cookMeal'
+			) {
+				resetMealDialogState();
+			}
+			if (modal === 'deleteRecipe') recipeToDelete = null;
+			if (modal === 'removeMember') memberToRemove = null;
+			if (modal === 'generate') resetGenerateDraft();
+			if (modal === 'household') clearActiveInvite();
+			if (modal === 'settings') resetAccountForms(user);
+			if (isVoiceDialog(modal) && voiceTarget === modal) {
+				clearVoiceSession(false);
+			}
+			if (modal === 'onboarding') dismissOnboarding();
+		}
+		pendingUnsyncedExit = null;
+		joinDiscardConfirmed = false;
+		formSubmitted = false;
+		error = '';
+		mobileNav = false;
+		modal = 'pantry';
+	}
+	function dismissScanReview() {
+		scanReviewOwner = '';
+		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
+			dismissToast();
+		}
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
 		normalizeShoppingItem(item, editingShoppingDraft?.id === item.id ? editingShoppingDraft : null);
@@ -2325,11 +2551,15 @@
 			kitchenSync?.refreshLease();
 		};
 		const leaseRefreshTimer = window.setInterval(() => {
-			kitchenSync?.refreshLease();
+			kitchenSync?.refreshLease({ reconcileDurable: document.visibilityState === 'visible' });
 		}, 30_000);
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
 		window.addEventListener('beforeinstallprompt', install);
+		const syncStorageChanged = (event: StorageEvent) => {
+			kitchenSync?.invalidateStorageSnapshot(event.key);
+		};
+		window.addEventListener('storage', syncStorageChanged);
 		window.addEventListener('pagehide', releaseSyncLease);
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
@@ -2339,6 +2569,7 @@
 			window.removeEventListener('beforeinstallprompt', install);
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
+			window.removeEventListener('storage', syncStorageChanged);
 			window.removeEventListener('pagehide', releaseSyncLease);
 			window.removeEventListener('pageshow', restoreSyncLease);
 			document.removeEventListener('visibilitychange', refreshSyncLease);
@@ -2505,7 +2736,7 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (voiceBusy || busy) return;
+		if (scanBusy || voiceBusy || busy) return;
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
 		if (!parsed.length) {
@@ -2543,6 +2774,7 @@
 		const appliedPantryState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		pantryInput = '';
 		stagedScanFile = null;
+		scanReviewOwner = '';
 		modal = '';
 		const acceptedCount = additions.length;
 		const suffix =
@@ -2558,6 +2790,7 @@
 				if (reverted) {
 					kitchen.pantry = reverted.pantry;
 					kitchen.shopping = reverted.shopping;
+					if (!pantryInput.trim()) pantryInput = boundedInput;
 					pruneEditingShoppingState();
 				} else notify('Your pantry changed again. Review the current quantities before editing.');
 			}
@@ -2588,6 +2821,8 @@
 			commitInlineEdits();
 			clearTimeout(saveTimer);
 			const isRegister = authMode === 'register';
+			const previousUser = user ? ($state.snapshot(user) as User) : null;
+			const previousOwner = statusOwner;
 			const {
 				user: authenticatedUser,
 				guestKitchen,
@@ -2598,6 +2833,17 @@
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
 				onAuthenticated: (nextUser, initialKitchen) => {
+					const nextOwner = `${nextUser.id}:${nextUser.householdId}`;
+					if (previousOwner !== nextOwner && pendingAIContinuation?.kind !== 'scan' && scanBusy) {
+						cancelScan(true);
+					}
+					if (
+						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
+						(previousUser && previousOwner !== nextOwner)
+					) {
+						scanReviewOwner = '';
+						pantryInput = '';
+					}
 					password = '';
 					showStarter = false;
 					clearHouseholdViewState();
@@ -2780,6 +3026,7 @@
 		pendingAIContinuation = null;
 		generateDraftReady = false;
 		stagedScanFile = null;
+		scanReviewOwner = '';
 		if (imageInput) imageInput.value = '';
 	}
 	type ResetChatGPTConnectionOptions = {
@@ -3916,6 +4163,8 @@
 			page = 'discover';
 			priorityPantryIds = [];
 			filter = 'For you';
+			selectedTags = [];
+			selectedCuisine = '';
 			notify('Recipes generated.');
 		} catch (e) {
 			if (current.signal.aborted) {
@@ -3968,8 +4217,10 @@
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
 		const startedInPantryModal = modal === 'pantry';
+		const owner = statusOwner;
 		stagedScanFile = file;
 		if (!(await needAI())) {
+			if (owner !== statusOwner) return;
 			if (
 				!recordAIContinuation({
 					kind: 'scan',
@@ -3980,9 +4231,10 @@
 			}
 			return;
 		}
+		if (owner !== statusOwner) return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy) return;
+			if (scanBusy || busy || voiceBusy || owner !== statusOwner) return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				await openSettings(true);
 				recordAIContinuation({
@@ -3990,7 +4242,9 @@
 					returnToPantryModal: startedInPantryModal || fromContinuation
 				});
 				notify(
-					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
+					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.',
+					undefined,
+					{ owner }
 				);
 				return;
 			}
@@ -3998,7 +4252,7 @@
 		const generation = ++scanGeneration;
 		const currentController = new AbortController();
 		scanController = currentController;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+		scanReviewOwner = '';
 		scanBusy = true;
 		announce('Scanning photo for ingredients…');
 		try {
@@ -4007,13 +4261,23 @@
 			if (
 				generation !== scanGeneration ||
 				currentController.signal.aborted ||
-				owner !== `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`
-			)
+				owner !== statusOwner
+			) {
+				if (owner !== statusOwner && stagedScanFile === file) stagedScanFile = null;
 				return;
+			}
+			const activeToast = statusStore.state.toast;
+			const hasBlockingUndoToast = Boolean(
+				activeToast?.undo && activeToast.actionLabel !== 'Review ingredients'
+			);
 			const items = Array.isArray(result?.ingredients) ? result.ingredients : [];
 			if (!items.length) {
 				if (stagedScanFile === file) stagedScanFile = null;
-				notify('No ingredients detected in that photo.');
+				if (hasBlockingUndoToast) {
+					announce('No ingredients detected in that photo.');
+				} else {
+					notify('No ingredients detected in that photo.', undefined, { owner });
+				}
 				return;
 			}
 			const recognized = items
@@ -4044,11 +4308,36 @@
 				.join('\n');
 			pantryInput = [pantryInput.trim(), recognized].filter(Boolean).join('\n').slice(0, 20000);
 			if (stagedScanFile === file) stagedScanFile = null;
-			modal = 'pantry';
-			notify('Review what we spotted before adding it.');
+			if (
+				shouldOpenPantryOnScanSuccess({
+					modal,
+					hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
+					hasUndoToast: hasBlockingUndoToast
+				})
+			) {
+				scanReviewOwner = '';
+				modal = 'pantry';
+				notify('Review what we spotted before adding it.', undefined, { owner });
+			} else {
+				scanReviewOwner = owner;
+				if (!hasBlockingUndoToast) {
+					notify(
+						'Ingredients spotted. Review them when you’re ready.',
+						() => openScanReview(owner),
+						{ owner, actionLabel: 'Review ingredients' }
+					);
+				} else {
+					announce('Ingredients spotted. Review them when you’re ready.');
+				}
+			}
 		} catch (e) {
-			if (generation === scanGeneration) {
+			if (generation === scanGeneration && owner === statusOwner) {
+				const activeToast = statusStore.state.toast;
+				const hasBlockingUndoToast = Boolean(
+					activeToast?.undo && activeToast.actionLabel !== 'Review ingredients'
+				);
 				if (
+					!hasBlockingUndoToast &&
 					shouldOpenPantryOnScanError({
 						aborted: currentController.signal.aborted,
 						modal,
@@ -4059,13 +4348,16 @@
 				) {
 					modal = 'pantry';
 				}
-				notify(
-					currentController.signal.aborted
-						? 'Photo scan cancelled.'
-						: e instanceof Error && e.message
-							? e.message
-							: 'Could not recognize ingredients from that photo.'
-				);
+				const message = currentController.signal.aborted
+					? 'Photo scan cancelled.'
+					: e instanceof Error && e.message
+						? e.message
+						: 'Could not recognize ingredients from that photo.';
+				if (hasBlockingUndoToast) {
+					announce(message);
+				} else {
+					notify(message, undefined, { owner });
+				}
 			}
 		} finally {
 			if (generation === scanGeneration) {
@@ -4186,7 +4478,7 @@
 		return true;
 	}
 	async function retryVoiceTranscription() {
-		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		if (scanBusy || voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
 		const plan = planVoiceRetry({
 			...voicePlanInput(),
 			voiceTarget
@@ -4209,19 +4501,19 @@
 		});
 	}
 	function dictate() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('pantry');
 	}
 	function dictateRecipe() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('import');
 	}
 	function dictateShopping() {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		void startDictation('shopping');
 	}
 	async function startDictation(target: VoiceTarget) {
-		if (voiceBusy) return;
+		if (scanBusy || voiceBusy) return;
 		const plan = planVoiceStart({
 			...voicePlanInput(),
 			target
@@ -4450,6 +4742,8 @@
 			priorityPantryIds = [];
 			query = '';
 			filter = 'For you';
+			selectedTags = [];
+			selectedCuisine = '';
 			notify(
 				saved.nutritionStale && !hasZeroNutrition(saved.nutrition)
 					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
@@ -5243,6 +5537,8 @@
 		prompt = `${prefix}${names.join(', ').slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
+		selectedTags = [];
+		selectedCuisine = '';
 		lastActivePill = 'filter';
 		filter = PANTRY_FILTER;
 		navigate('discover');
@@ -5271,6 +5567,8 @@
 		}
 		priorityPantryIds = [];
 		query = '';
+		selectedTags = [];
+		selectedCuisine = '';
 		lastActivePill = 'filter';
 		filter = PANTRY_FILTER;
 		navigate('discover');
@@ -5443,12 +5741,15 @@
 				mutateHousehold,
 				onMutated: () => {
 					mutated = true;
+					cancelScan(true);
+					pantryInput = '';
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
+					resetPantryFilters();
 					stateEtag = null;
 					kitchen = createNewUserState();
 					joinCode = '';
@@ -5835,6 +6136,8 @@
 		const previousPage = page;
 		const previousQuery = query;
 		const previousFilter = filter;
+		const previousTags = [...selectedTags];
+		const previousCuisine = selectedCuisine;
 		const applied = applyImportedRecipeSave(
 			$state.snapshot(kitchen),
 			$state.snapshot(importSession),
@@ -5851,6 +6154,8 @@
 		page = 'saved';
 		query = '';
 		filter = 'For you';
+		selectedTags = [];
+		selectedCuisine = '';
 		notify(
 			applied.saved.nutritionStale
 				? 'Recipe saved to your collection. Refresh its nutrition estimate.'
@@ -5878,6 +6183,8 @@
 				page = previousPage;
 				query = previousQuery;
 				filter = previousFilter;
+				selectedTags = previousTags;
+				selectedCuisine = previousCuisine;
 				modal = 'import';
 			}
 		);
@@ -6324,7 +6631,7 @@
 					bind:this={voiceRetryButton}
 					class="primary"
 					type="button"
-					use:busyAction={voiceBusy}
+					use:busyAction={scanBusy || voiceBusy}
 					use:focusHandoff={{
 						target: '.voice-session button',
 						fallback: '.dialog-close, #kitchen-content'
@@ -6553,6 +6860,39 @@
 						}}><X size={13} /></button
 					>
 				</div>{/if}
+			{#if scanBusy && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
+					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{
+							target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+							fallback: '#kitchen-content'
+						}}
+						onclick={() => cancelScan()}>Cancel</button
+					>
+				</div>{:else if scanReviewReady && modal !== 'pantry'}<div
+					class="scan-status"
+					in:revealMotion
+				>
+					<span
+						><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
+					>
+					<div class="scan-status-actions">
+						<button class="secondary" type="button" onclick={() => openScanReview()}
+							>Review ingredients</button
+						><button
+							class="text-button"
+							type="button"
+							aria-label={prefixSafeLabel('Dismiss', 'scanned ingredients notice')}
+							use:focusHandoff={{
+								target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+								fallback: '#kitchen-content'
+							}}
+							onclick={dismissScanReview}>Dismiss</button
+						>
+					</div>
+				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
 				{#if page === 'discover' && showPreferenceSetupPrompt}<div
 						class="preference-setup-prompt"
@@ -6607,7 +6947,7 @@
 							class="secondary"
 							type="button"
 							aria-label={ACTION_LABELS.dictateIngredients}
-							use:busyAction={busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBusy}
 							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
@@ -6634,7 +6974,7 @@
 									class="banner-icon"
 									type="button"
 									aria-label={ACTION_LABELS.dictateIngredients}
-									use:busyAction={busy || voiceBusy}
+									use:busyAction={scanBusy || busy || voiceBusy}
 									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
@@ -6645,19 +6985,7 @@
 								alt="A colorful bowl of fresh vegetables and greens"
 							/><span class="visual-spark">✳</span>
 						</div>
-					</section>
-					{#if scanBusy}<div class="scan-status" in:revealMotion>
-							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button
-								class="secondary"
-								type="button"
-								use:focusHandoff={{
-									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"]`,
-									fallback: '#kitchen-content'
-								}}
-								onclick={() => cancelScan()}>Cancel</button
-							>
-						</div>{/if}{/if}
+					</section>{/if}
 				<section class="recipe-section">
 					<div class="section-heading">
 						<div>
@@ -6731,25 +7059,97 @@
 								>
 							</div>
 						</div>
-						<div class="search-box" class:has-clear={query.length > 0}>
-							<Search size={17} aria-hidden="true" /><input
-								type="search"
-								aria-label="Search recipes"
-								placeholder="Search recipes"
-								bind:value={query}
-								oninput={() => announceRecipeFilter(true)}
-							/>{#if query}<button
-									type="button"
-									class="search-clear"
-									aria-label="Clear search"
-									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => {
-										query = '';
+						<div class="recipe-toolbar-controls">
+							<div class="search-box" class:has-clear={query.length > 0}>
+								<Search size={17} aria-hidden="true" /><input
+									type="search"
+									aria-label="Search recipes"
+									placeholder="Search recipes"
+									bind:value={query}
+									oninput={() => announceRecipeFilter(true)}
+								/>{#if query}<button
+										type="button"
+										class="search-clear"
+										aria-label="Clear search"
+										use:focusHandoff={{ within: '.search-box', target: 'input' }}
+										onclick={() => {
+											query = '';
+											announceRecipeFilter(false);
+										}}><X size={16} aria-hidden="true" /></button
+									>{/if}
+							</div>
+							<div class="recipe-facet-picker">
+								<SearchPicker
+									compact
+									label="Filter by tag or cuisine"
+									placeholder="Tag or cuisine…"
+									emptyMessage="No matching tags or cuisines."
+									options={facetPickerOptions}
+									value={facetPickerValue}
+									fallback={facetPickerFallback}
+									onselect={selectFacetOption}
+								/>
+							</div>
+							<div class="recipe-sort-control">
+								<label for="recipe-sort-select">Sort</label><select
+									id="recipe-sort-select"
+									aria-invalid="false"
+									value={activeSort}
+									onchange={(event) => {
+										sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
 										announceRecipeFilter(false);
-									}}><X size={16} aria-hidden="true" /></button
-								>{/if}
+									}}
+								>
+									{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
+											>{option.label}</option
+										>{/each}
+								</select>
+							</div>
 						</div>
 					</div>
+					{#if selectedCuisine.trim() || selectedTags.length}<div
+							class="active-recipe-filters"
+							role="group"
+							aria-label="Active tag and cuisine filters"
+						>
+							{#if selectedCuisine.trim()}<button
+									type="button"
+									class="active-filter-chip"
+									aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
+									use:focusHandoff={{
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
+											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+									}}
+									onclick={() => (selectedCuisine = '')}
+									><span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" /></button
+								>{/if}
+							{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
+									type="button"
+									class="active-filter-chip"
+									aria-label={`Tag: ${activeTag}, remove filter`}
+									use:focusHandoff={{
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
+											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+									}}
+									onclick={() => removeTagFilter(activeTag)}
+									><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
+								>{/each}
+							<button
+								type="button"
+								class="text-button clear-facet-filters"
+								aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
+								use:focusHandoff={{
+									within: '.recipe-section',
+									target:
+										'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+								}}
+								onclick={resetRecipeFilters}>Reset filters</button
+							>
+						</div>{/if}
 					{#if filter === PANTRY_FILTER}
 						<div class="discover-pantry-bar">
 							<span>
@@ -6818,9 +7218,15 @@
 								</div>
 								<div class="recipe-info">
 									<div class="recipe-kicker">
-										{recipe.cuisine}<span>
-											{recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span
-										>
+										{#if recipe.cuisine.trim()}<button
+												type="button"
+												class="cuisine-badge"
+												class:active={isCuisineActive(recipe.cuisine)}
+												aria-pressed={isCuisineActive(recipe.cuisine)}
+												aria-label={cardLabels?.cuisine ??
+													prefixSafeLabel(recipe.cuisine, 'cuisine filter', recipe.title)}
+												onclick={() => applyCuisineBadge(recipe.cuisine)}>{recipe.cuisine}</button
+											>{/if}<span> {recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span>
 									</div>
 									<button
 										class="recipe-title"
@@ -6841,7 +7247,17 @@
 									<p>{recipe.description}</p>
 									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-											{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+											{#each recipe.tags as tag, tagIndex}<li>
+													<button
+														type="button"
+														class="recipe-badge"
+														class:active={isTagActive(tag)}
+														aria-pressed={isTagActive(tag)}
+														aria-label={cardLabels?.tags[tagIndex] ||
+															prefixSafeLabel(tag, 'tag filter', recipe.title)}
+														onclick={() => applyTagBadge(tag)}>{tag}</button
+													>
+												</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
 										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
@@ -7199,24 +7615,12 @@
 						><button
 							class="secondary"
 							type="button"
-							use:busyAction={busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBusy}
 							onclick={dictate}
 							><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 						>
 					</div>
 				</div>
-				{#if scanBusy}<div class="scan-status" in:revealMotion>
-						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-						<button
-							class="secondary"
-							type="button"
-							use:focusHandoff={{
-								target: '.pantry-summary div button',
-								fallback: '#kitchen-content'
-							}}
-							onclick={() => cancelScan()}>Cancel</button
-						>
-					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
 						<div class="search-box pantry-search" class:has-clear={pantryQuery.length > 0}>
@@ -7777,7 +8181,8 @@
 								type="button"
 								class="icon-button"
 								aria-label="Dictate shopping items"
-								aria-disabled={voiceBusy || undefined}
+								aria-disabled={scanBusy || voiceBusy || undefined}
+								use:busyAction={scanBusy || voiceBusy}
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button type="submit" class="text-button">Add</button>
 						</form>
@@ -7967,6 +8372,10 @@
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
+		filterByTag={(tag) => applyTagBadge(tag, true)}
+		filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
+		activeTags={selectedTags}
+		activeCuisine={selectedCuisine}
 		{busy}
 		rate={(n) => {
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
@@ -7980,14 +8389,16 @@
 			);
 		}}
 	/>{/if}
-{#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
-			bind:this={recipeEditor}
-			recipe={editingRecipe}
-			mode={editingRecipeMode}
-			canUploadCover={Boolean(user) && online}
-			cancel={closeRecipeEditor}
-			save={saveEditedRecipe}
-		/>{/key}{/if}
+{#if editingRecipe}<div inert={Boolean(modal)}>
+		{#key editingRecipe.id}<RecipeEditor
+				bind:this={recipeEditor}
+				recipe={editingRecipe}
+				mode={editingRecipeMode}
+				canUploadCover={Boolean(user) && online}
+				cancel={closeRecipeEditor}
+				save={saveEditedRecipe}
+			/>{/key}
+	</div>{/if}
 {#if modal}<ModalDialog
 		viewKey={modal}
 		dialogClass={[
@@ -8018,6 +8429,7 @@
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
 				{voiceBusy}
+				{scanBusy}
 				canUploadCover={Boolean(user) && online}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
@@ -8166,7 +8578,7 @@
 						bind:this={pantryVoiceButton}
 						type="button"
 						class="secondary"
-						use:busyAction={voiceBusy || busy}
+						use:busyAction={scanBusy || voiceBusy || busy}
 						onclick={dictate}
 						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
@@ -8176,7 +8588,7 @@
 						use:busyAction={scanBusy || busy || voiceBusy}
 						onclick={openPantryPhotoScan}
 						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-					><button type="submit" class="primary" use:busyAction={voiceBusy || busy}
+					><button type="submit" class="primary" use:busyAction={scanBusy || voiceBusy || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
@@ -9451,6 +9863,12 @@
 		gap: 9px;
 		min-width: 0;
 		font-weight: 500;
+	}
+	.scan-status-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
 	}
 	.scan-status button {
 		min-width: 46px;

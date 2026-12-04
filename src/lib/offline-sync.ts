@@ -477,6 +477,10 @@ export function primeParsedPendingCache(raw: string, pending: PendingKitchen): v
 	bucket.set(raw, clonePendingSnapshot(pending));
 }
 
+export function clearParsedPendingCache(): void {
+	parsedPendingCache.clear();
+}
+
 function peekRawPending(raw: string, user: User): PendingKitchen | null {
 	const userKey = `${user.id}\u0000${user.householdId}`;
 	const bucket = parsedPendingCache.get(userKey);
