@@ -324,3 +324,80 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 	};
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
 });
+
+test('save undo restores attached session photo, promoted cover path, and cover removal opt-out state', () => {
+	const kitchen = createNewUserState();
+	const coverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
+	const baseDraft = makeRecipe('photo-import-1', {
+		title: 'Charred Broccoli Pasta',
+		image: '',
+		saved: false
+	});
+	const baseline = createDraftBaseline(baseDraft);
+	const photoDataUrl =
+		'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA=';
+
+	// Case 1: Attached photo was promoted to /api/recipe-covers/<sha256> at save time.
+	const promotedSession: ImportSession = {
+		url: '',
+		text: 'broccoli, orecchiette, chili flakes',
+		photo: photoDataUrl,
+		photoName: 'dinner-plate.jpg',
+		draft: structuredClone(baseDraft),
+		baseline,
+		assumptions: ['Estimated 2 tbsp olive oil'],
+		reviewingDraft: true
+	};
+	const savedWithPromotedCover = {
+		...structuredClone(baseDraft),
+		image: coverPath,
+		importNotes: ['Estimated 2 tbsp olive oil']
+	};
+	const appliedPromoted = applyImportedRecipeSave(kitchen, promotedSession, savedWithPromotedCover);
+	assert.equal(appliedPromoted.saved.image, coverPath);
+	assert.deepEqual(appliedPromoted.nextSession, emptyImportSession());
+
+	const syncedPromoted = sanitizeKitchenState(
+		validateAppState(sanitizeKitchenState({ ...kitchen, recipes: appliedPromoted.nextRecipes }))
+	);
+	assert.ok(syncedPromoted);
+	// Background sync / getState populates preferences.ratings = {} when no ratings exist yet.
+	const syncedWithEmptyRatings = {
+		...syncedPromoted,
+		preferences: { ...syncedPromoted.preferences, ratings: {} }
+	};
+	const rolledBackPromoted = appliedPromoted.rollback(syncedWithEmptyRatings);
+	assert.equal(rolledBackPromoted.ok, true);
+	if (rolledBackPromoted.ok) {
+		assert.equal(rolledBackPromoted.session.photo, photoDataUrl);
+		assert.equal(rolledBackPromoted.session.photoName, 'dinner-plate.jpg');
+		assert.equal(rolledBackPromoted.session.draft?.image, coverPath);
+		assert.equal(rolledBackPromoted.session.skipPhotoCover, undefined);
+		assert.equal(isReviewingImportDraft(rolledBackPromoted.session), true);
+	}
+
+	// Case 2: User removed the promoted photo cover before saving; Undo keeps skipPhotoCover: true.
+	const optedOutSession: ImportSession = {
+		...promotedSession,
+		draft: structuredClone(baseDraft),
+		skipPhotoCover: true
+	};
+	const appliedOptedOut = applyImportedRecipeSave(kitchen, optedOutSession, {
+		...structuredClone(baseDraft),
+		image: ''
+	});
+	const rolledBackOptedOut = appliedOptedOut.rollback({
+		...kitchen,
+		recipes: appliedOptedOut.nextRecipes
+	});
+	assert.equal(rolledBackOptedOut.ok, true);
+	if (rolledBackOptedOut.ok) {
+		assert.equal(rolledBackOptedOut.session.photo, photoDataUrl);
+		assert.equal(rolledBackOptedOut.session.draft?.image, '');
+		assert.equal(rolledBackOptedOut.session.skipPhotoCover, true);
+
+		clearImportSourceInPlace(rolledBackOptedOut.session);
+		assert.equal(rolledBackOptedOut.session.photo, '');
+		assert.equal(rolledBackOptedOut.session.skipPhotoCover, undefined);
+	}
+});
