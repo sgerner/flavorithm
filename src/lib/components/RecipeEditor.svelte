@@ -54,6 +54,7 @@
 	const initialDraft = untrack(() => ({
 		...recipe,
 		source: recipe.source ?? '',
+		sourceName: recipe.sourceName ?? '',
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
@@ -63,6 +64,7 @@
 	let draft = $state<Recipe>({
 		...initialDraft,
 		source: initialDraft.source ?? '',
+		sourceName: initialDraft.sourceName ?? '',
 		tags: [...initialDraft.tags],
 		ingredients: initialDraft.ingredients.map((item) => ({ ...item })),
 		steps: [...initialDraft.steps],
@@ -376,17 +378,19 @@
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
-		const { source: rawSource, ...restDraft } = draft;
-		const source = (rawSource ?? '').trim();
+		const { source: rawSource, sourceName: rawSourceName, ...restDraft } = draft;
+		const source = typeof rawSource === 'string' ? rawSource.trim() : '';
+		const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 		try {
 			save({
 				...restDraft,
-				...(source ? { source } : {}),
 				title,
 				description: draft.description.trim().slice(0, 10000),
 				image,
 				cuisine: draft.cuisine.trim().slice(0, 100),
 				difficulty: draft.difficulty.trim().slice(0, 80),
+				...(source ? { source } : {}),
+				...(sourceName ? { sourceName } : {}),
 				tags,
 				ingredients,
 				steps
@@ -528,6 +532,21 @@
 						/>
 					{/snippet}
 				</FormField>{/if}
+			<FormField
+				id="editor-source-name"
+				class="full-field"
+				label="Source"
+				error={validation.sourceName}
+			>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.sourceName}
+						maxlength="200"
+						placeholder="Cookbook, author, or family member (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 			<FormField
 				id="editor-source"
 				class="full-field"
