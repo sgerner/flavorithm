@@ -1586,39 +1586,92 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 	assert.ok(validateAppState(createNewUserState()));
 
 	// Non-finite meal servings and leftoverServings are rejected by both server and Butler schemas.
-	const infiniteServingsState = createInitialState();
-	infiniteServingsState.meals[0].servings = Number.POSITIVE_INFINITY;
-	assert.equal(validateAppState(infiniteServingsState), null);
-	const infiniteLeftoversState = createInitialState();
-	infiniteLeftoversState.meals[0].leftoverServings = Number.POSITIVE_INFINITY;
-	assert.equal(validateAppState(infiniteLeftoversState), null);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
+	for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+		const badServingsState = createInitialState();
+		badServingsState.meals[0].servings = nonFinite;
+		const parsedStateServings = stateSchemaMod.appStateSchema.safeParse(badServingsState);
+		assert.equal(parsedStateServings.success, false);
+		assert.equal(parsedStateServings.error.issues[0]?.code, 'invalid_type');
+		assert.equal(stateSchemaMod.isKitchenState(badServingsState), false);
+		assert.equal(validateAppState(badServingsState), null);
+
+		const badLeftoversState = createInitialState();
+		badLeftoversState.meals[0].leftoverServings = nonFinite;
+		const parsedStateLeftovers = stateSchemaMod.appStateSchema.safeParse(badLeftoversState);
+		assert.equal(parsedStateLeftovers.success, false);
+		assert.equal(parsedStateLeftovers.error.issues[0]?.code, 'invalid_type');
+		assert.equal(stateSchemaMod.isKitchenState(badLeftoversState), false);
+		assert.equal(validateAppState(badLeftoversState), null);
+
+		const parsedButlerServings = ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
 			meal: {
-				id: 'meal-inf',
+				id: 'meal-non-finite-servings',
 				date: '2026-11-18',
 				slot: 'Dinner',
 				recipeId: 'lemon-herb-chicken',
-				servings: Number.POSITIVE_INFINITY
+				servings: nonFinite
 			}
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
+		});
+		assert.equal(parsedButlerServings.success, false);
+		assert.equal(parsedButlerServings.error.issues[0]?.code, 'invalid_type');
+
+		const parsedButlerLeftovers = ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
 			meal: {
-				id: 'meal-inf-leftovers',
+				id: 'meal-non-finite-leftovers',
 				date: '2026-11-18',
 				slot: 'Dinner',
 				recipeId: 'lemon-herb-chicken',
 				servings: 2,
-				leftoverServings: Number.POSITIVE_INFINITY
+				leftoverServings: nonFinite
+			}
+		});
+		assert.equal(parsedButlerLeftovers.success, false);
+		assert.equal(parsedButlerLeftovers.error.issues[0]?.code, 'invalid_type');
+	}
+
+	const fractionalMealState = createInitialState();
+	fractionalMealState.meals[0].servings = 1.5;
+	fractionalMealState.meals[0].leftoverServings = 0;
+	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), false);
+	assert.equal(validateAppState(fractionalMealState), null);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'meal-fractional',
+				date: '2026-11-18',
+				slot: 'Dinner',
+				recipeId: 'lemon-herb-chicken',
+				servings: 1.5,
+				leftoverServings: 0
 			}
 		}).success,
 		false
 	);
+
+	for (const leftoverServings of [0, 1.5]) {
+		const validLeftoversState = createInitialState();
+		validLeftoversState.meals[0].servings = 2;
+		validLeftoversState.meals[0].leftoverServings = leftoverServings;
+		assert.equal(stateSchemaMod.isKitchenState(validLeftoversState), true);
+		assert.ok(validateAppState(validLeftoversState));
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'meal.upsert',
+				meal: {
+					id: `meal-leftovers-${leftoverServings}`,
+					date: '2026-11-18',
+					slot: 'Dinner',
+					recipeId: 'lemon-herb-chicken',
+					servings: 2,
+					leftoverServings
+				}
+			}).success,
+			true
+		);
+	}
 
 	// Guest schedules a real meal in the starter week and generates that week's shopping list.
 	const now = new Date(2026, 10, 18, 12);
