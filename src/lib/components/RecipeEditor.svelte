@@ -11,6 +11,7 @@
 		focusFirstInvalid,
 		validateRecipeDraftFields
 	} from '#lib/form-validation.ts';
+	import StatusRegion from './StatusRegion.svelte';
 	import {
 		applyPastedSteps,
 		displayDraftQuantityInput,
@@ -771,6 +772,7 @@
 			{/if}
 		</div>
 	</form>
+	<StatusRegion modal />
 </ModalDialog>
 
 <style>

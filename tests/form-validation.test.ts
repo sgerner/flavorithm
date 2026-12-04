@@ -50,6 +50,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -116,6 +117,9 @@ test('fieldIds and fieldAria generate deterministic IDs and preserve helper IDs 
 
 test('meal, leftover, pantry, invite, and auth validators enforce exact bounds', () => {
 	assert.equal(validateMealDate('2026-11-22'), '');
+	assert.equal(validateMealDate('2026-11-28', '2026-11-28'), '');
+	assert.equal(validateMealDate('2026-12-01', '2026-11-28'), '');
+	assert.match(validateMealDate('2026-11-10', '2026-11-28'), /today or a later date/i);
 	assert.match(validateMealDate(''), /Choose a date/);
 	assert.match(validateMealDate('not-a-date'), /Choose a date/);
 
@@ -273,7 +277,10 @@ test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the
 
 // --- SSR compilation & DOM/ARIA resolution helpers ---
 
-const noopComponent = () => {};
+const noopComponent = Object.assign(() => {}, {
+	__esModule: true,
+	default: () => {}
+});
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 function injectScriptHook(svelteSource: string, hookCode: string): string {
@@ -302,8 +309,10 @@ function compileServerModule(
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'./ToggleButton.svelte': noopComponent,
+		'./StatusRegion.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/StatusRegion.svelte': noopComponent,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
@@ -334,6 +343,7 @@ function compileServerModule(
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/status.ts': statusMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -1424,6 +1434,8 @@ const pageHookCode = `
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealId() { return editingMealId; },
 		set editingMealId(value: string) { editingMealId = value; },
+		get editingMealRecipeId() { return editingMealRecipeId; },
+		set editingMealRecipeId(value: string) { editingMealRecipeId = value; },
 		get cookingMealId() { return cookingMealId; },
 		set cookingMealId(value: string) { cookingMealId = value; },
 		get cookingRecipeId() { return cookingRecipeId; },
@@ -1447,13 +1459,23 @@ const pageHookCode = `
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
 		get pantryFieldError() { return pantryFieldError; },
-		get toast() { return toast; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
 		addIngredients,
+		dateKey,
+		planRecipe,
+		editPlannedMeal,
 		authenticate,
 		recover,
 		openOnboarding,
+		openGenerate,
 		finishOnboarding,
-		openRecipeCookDialog
+		openRecipeCookDialog,
+		get generateMaxTime() { return generateMaxTime; },
+		set generateMaxTime(value: number) { generateMaxTime = value as any; },
+		get generateDiet() { return generateDiet; },
+		set generateDiet(value: string) { generateDiet = value as any; },
+		get generateAllergies() { return generateAllergies; },
+		set generateAllergies(value: string) { generateAllergies = value; }
 	});
 `;
 
@@ -1495,6 +1517,7 @@ type PageFormApi = {
 	mealSlot: string;
 	plannedServings: number | null;
 	editingMealId: string;
+	editingMealRecipeId: string;
 	cookingMealId: string;
 	cookingRecipeId: string;
 	cookingServings: number | null;
@@ -1514,11 +1537,18 @@ type PageFormApi = {
 	readonly pantryFieldError: string;
 	readonly toast: string;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	dateKey: (date: Date) => string;
+	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
+	editPlannedMeal: (meal: AppState['meals'][number]) => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
+	openGenerate: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+	generateMaxTime: number;
+	generateDiet: string;
+	generateAllergies: string;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1587,14 +1617,17 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'pantry-ingredients-help pantry-ingredients-error'
 	);
 
+	let renderedTodayKey = '';
 	const planInvalidHtml = renderPageModal((api) => {
+		renderedTodayKey = api.dateKey(new Date());
 		api.modal = 'plan';
-		api.mealDate = '';
+		api.mealDate = '2026-11-10';
 		api.plannedServings = 0;
 		api.formSubmitted = true;
 	});
 	const planTags = assertValidRenderedAccessibility(planInvalidHtml, '+page plan invalid');
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(planTags, 'plan-date')?.attrs['min'], renderedTodayKey);
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-describedby'], 'plan-date-error');
 	assert.equal(getTagById(planTags, 'plan-date-error')?.attrs.role, 'alert');
 	assert.equal(getTagById(planTags, 'plan-slot')?.attrs['aria-invalid'], 'false');
@@ -1635,7 +1668,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		const meal = api.kitchen.meals[0];
 		api.editingMealId = meal.id;
 		api.modal = 'editMeal';
-		api.mealDate = '2026-11-30';
+		api.mealDate = meal.date;
 		api.mealSlot = 'Breakfast';
 		api.plannedServings = 0;
 		api.formSubmitted = true;
@@ -1654,6 +1687,22 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'true'
 	);
 	assert.equal(getTagById(editMealServingsTags, 'edit-meal-servings-error')?.attrs.role, 'alert');
+
+	const historicalDate = '2026-11-15';
+	const editMealHtml = renderPageModal((api) => {
+		const meal = { ...api.kitchen.meals[0], date: historicalDate };
+		api.kitchen = { ...api.kitchen, meals: [meal] };
+		api.editPlannedMeal(meal);
+		api.mealDate = '2026-11-10';
+		api.formSubmitted = true;
+	});
+	const editMealHistoricalTags = assertValidRenderedAccessibility(
+		editMealHtml,
+		'+page editMeal historical min invalid'
+	);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-recipe')?.tag, 'select');
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['min'], historicalDate);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
 
 	const cookInvalidHtml = renderPageModal((api) => {
 		const meal = api.kitchen.meals[0];
@@ -1868,6 +1917,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -1883,6 +1933,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -2096,7 +2147,134 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		);
 	} finally {
 		dispose();
+		statusMod.resetStatus();
 	}
+});
+
+test('Recipe preferences, Generate recipes, and Settings share unified preference options, normalize legacy diets, and surface active restrictions', () => {
+	const defaultOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = '';
+		api.openOnboarding();
+	});
+	const defaultOnboardingTags = assertValidRenderedAccessibility(
+		defaultOnboardingHtml,
+		'+page onboarding default'
+	);
+	const closedDetails = defaultOnboardingTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(closedDetails);
+	assert.equal('open' in closedDetails.attrs, false);
+	assert.match(defaultOnboardingHtml, /Check package labels before cooking\./);
+
+	const activeDietOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Dairy-free';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.preferences.maxTime = 120;
+		api.openOnboarding();
+	});
+	const activeDietTags = assertValidRenderedAccessibility(
+		activeDietOnboardingHtml,
+		'+page onboarding dairy-free'
+	);
+	const openDietDetails = activeDietTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openDietDetails);
+	assert.equal('open' in openDietDetails.attrs, true);
+
+	const activeAllergyOnboardingHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.openOnboarding();
+	});
+	const activeAllergyTags = assertValidRenderedAccessibility(
+		activeAllergyOnboardingHtml,
+		'+page onboarding allergies'
+	);
+	const openAllergyDetails = activeAllergyTags.find(
+		(tag) => tag.tag === 'details' && tag.attrs.class?.includes('quiz-dietary')
+	);
+	assert.ok(openAllergyDetails);
+	assert.equal('open' in openAllergyDetails.attrs, true);
+
+	const generateHtml = renderPageModal((api) => {
+		api.kitchen.preferences.diet = 'Low-carb';
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.allergies = 'peanuts, '.repeat(90);
+		api.openGenerate();
+	});
+	const generateTags = assertValidRenderedAccessibility(generateHtml, '+page generate');
+	assert.equal(getTagById(generateTags, 'generate-allergies')?.attrs.maxlength, '2000');
+	assert.match(
+		generateHtml,
+		/Verify all ingredients, substitutions, and package labels before cooking\./
+	);
+
+	const quizTimeStart = activeDietOnboardingHtml.indexOf('quiz-options quiz-time');
+	const quizTimeEnd = activeDietOnboardingHtml.indexOf('</fieldset>', quizTimeStart);
+	const onboardingTimeValues = [
+		...activeDietOnboardingHtml.slice(quizTimeStart, quizTimeEnd).matchAll(/>(\d+)\s*min<\/span>/g)
+	].map((match) => Number(match[1]));
+	const onboardingDietStart = activeDietOnboardingHtml.indexOf('id="onboarding-diet"');
+	const onboardingDietEnd = activeDietOnboardingHtml.indexOf('</select>', onboardingDietStart);
+	const onboardingDietValues = [
+		...activeDietOnboardingHtml
+			.slice(onboardingDietStart, onboardingDietEnd)
+			.matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+	assert.match(
+		activeDietOnboardingHtml.slice(onboardingDietStart, onboardingDietEnd),
+		/<option value="dairy-free"[^>]*selected/
+	);
+
+	const timeSelectStart = generateHtml.indexOf('id="generate-time"');
+	const timeSelectEnd = generateHtml.indexOf('</select>', timeSelectStart);
+	const generateTimeValues = [
+		...generateHtml.slice(timeSelectStart, timeSelectEnd).matchAll(/>(\d+)\s*minutes<\/option>/g)
+	].map((match) => Number(match[1]));
+
+	const dietSelectStart = generateHtml.indexOf('id="generate-diet"');
+	const dietSelectEnd = generateHtml.indexOf('</select>', dietSelectStart);
+	const generateDietValues = [
+		...generateHtml.slice(dietSelectStart, dietSelectEnd).matchAll(/<option value="([^"]+)"/g)
+	].map((match) => match[1]);
+
+	assert.deepEqual(onboardingTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(generateTimeValues, [15, 30, 45, 60, 120]);
+	assert.deepEqual(onboardingDietValues, [
+		'none',
+		'vegetarian',
+		'vegan',
+		'pescatarian',
+		'gluten-free',
+		'dairy-free',
+		'low-carb'
+	]);
+	assert.deepEqual(generateDietValues, onboardingDietValues);
+	assert.match(
+		generateHtml.slice(dietSelectStart, dietSelectEnd),
+		/<option value="low-carb"[^>]*selected/
+	);
+	assert.match(
+		generateHtml.slice(timeSelectStart, timeSelectEnd),
+		/<option value="120"[^>]*selected/
+	);
+
+	const settingsHtml = renderPageModal((api) => {
+		api.kitchen.preferences.maxTime = 120;
+		api.kitchen.preferences.complexity = 'Adventurous';
+		api.kitchen.preferences.diet = 'dairy-free';
+		api.kitchen.preferences.allergies = 'salmon, sesame, soy, chicken';
+		api.modal = 'settings';
+	});
+	assertValidRenderedAccessibility(settingsHtml, '+page settings with restrictions');
+	assert.match(settingsHtml, /120 minutes · Adventurous/);
+	assert.match(
+		settingsHtml,
+		/Dietary style:\s+Dairy-free[\s\S]*?·[\s\S]*?Allergies:\s+salmon, sesame, soy, chicken/
+	);
 });
 
 test('RecipeEditor and RecipeImport interactively save fractions and 6-decimal quantities, focus invalid quantities, paste steps, and ignore equivalent fraction edits on cancel', async () => {
@@ -2180,7 +2358,8 @@ test('RecipeEditor and RecipeImport interactively save fractions and 6-decimal q
 		},
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: () => {} },
-		'./FormField.svelte': { __esModule: true, default: () => {} }
+		'./FormField.svelte': { __esModule: true, default: () => {} },
+		'./StatusRegion.svelte': { __esModule: true, default: () => {} }
 	};
 
 	const fractionSamples: readonly [string, number][] = [
