@@ -20,11 +20,13 @@ import {
 	insertRecipes,
 	listRecipeCuisines,
 	listRecipeTags,
+	matchesRecipeSearch,
 	MAX_RECIPES,
 	measureFilterTabsOverflow,
 	observeFilterTabsOverflow,
 	RECIPE_SORT_OPTIONS,
 	recipeShareFilename,
+	recipeSourceSearchText,
 	resetRecipeFilterState,
 	scrollActiveFilterTab,
 	sharePlainText,
@@ -585,6 +587,44 @@ test('filterRecipes and sortRecipes support custom tags, cuisines, and all five 
 		frenchVeg.map((r) => r.id),
 		['middle']
 	);
+});
+
+test('finalizeManualRecipe normalizes cleared source fields to undefined and matchesRecipeSearch indexes sourceName and URL domain/path tokens without matching https', () => {
+	const blanked = finalizeManualRecipe({
+		...recipe('manual-cleared'),
+		source: '   ',
+		sourceName: '   '
+	});
+	assert.equal(blanked.source, undefined);
+	assert.equal(blanked.sourceName, undefined);
+	assert.equal('source' in blanked, false);
+	assert.equal('sourceName' in blanked, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [blanked] }));
+
+	const attributed = finalizeManualRecipe({
+		...recipe('manual-attributed'),
+		title: 'Weeknight Braised Beans',
+		cuisine: 'Mediterranean',
+		tags: ['beans'],
+		source: '  https://www.seriouseats.com/braised-white-beans-kale-recipe  ',
+		sourceName: '  Salt, Fat, Acid, Heat  '
+	});
+	assert.equal(attributed.source, 'https://www.seriouseats.com/braised-white-beans-kale-recipe');
+	assert.equal(attributed.sourceName, 'Salt, Fat, Acid, Heat');
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [attributed] }));
+
+	assert.equal(matchesRecipeSearch(attributed, 'Salt, Fat'), true);
+	assert.equal(matchesRecipeSearch(attributed, 'seriouseats.com'), true);
+	assert.equal(matchesRecipeSearch(attributed, 'seriouseats'), true);
+	assert.equal(matchesRecipeSearch(attributed, 'braised-white-beans'), true);
+	assert.equal(matchesRecipeSearch(attributed, 'white beans kale'), true);
+	assert.equal(
+		matchesRecipeSearch(attributed, 'https'),
+		false,
+		'searching "https" must not match all web-imported recipes'
+	);
+	assert.equal(recipeSourceSearchText('http://insecure.example/recipe'), '');
+	assert.equal(recipeSourceSearchText('https://user:pass@recipes.example/secret'), '');
 });
 
 test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingredients, clears personal flags, and clamps editor limits', () => {
