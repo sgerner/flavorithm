@@ -3,11 +3,23 @@ import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
+const MAX_VALID_HTTPS_URL_CACHE = 1_024;
+const validHttpsUrlCache = new Set<string>();
+
 function isPublicHttpsUrl(value: string): boolean {
 	if (!value) return true;
+	if (value.charCodeAt(0) === 47) return false;
+	if (validHttpsUrlCache.has(value)) return true;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		const valid = url.protocol === 'https:' && !url.username && !url.password;
+		if (valid) {
+			if (validHttpsUrlCache.size >= MAX_VALID_HTTPS_URL_CACHE) {
+				validHttpsUrlCache.clear();
+			}
+			validHttpsUrlCache.add(value);
+		}
+		return valid;
 	} catch {
 		return false;
 	}
@@ -49,6 +61,7 @@ export const recipeSchema = z.object({
 	steps: z.array(z.string().max(10_000)).max(200),
 	nutrition: nutritionSchema,
 	source: publicUrlSchema.optional(),
+	sourceName: z.string().trim().min(1).max(200).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
