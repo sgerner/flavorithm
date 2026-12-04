@@ -174,7 +174,12 @@
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
-	import { applyRecipeRating } from '#lib/recipe-detail.ts';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
+	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
@@ -468,6 +473,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipe = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
@@ -769,11 +775,48 @@
 	let stagedScanFile = $state<File | null>(null);
 	let resumeDialog = $state<ResumeDialog>('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
+	let searchResultLabels = $derived.by(() => {
+		const disambiguate = createLabelDisambiguator();
+		return searchResults.map((result) =>
+			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
+		);
+	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
 	let members = $state<HouseholdMember[]>([]);
 	let householdInvites = $state<HouseholdInvite[]>([]);
 	let canManageHousehold = $state(false);
+	let householdMemberLabels = $derived.by(() => {
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<string, string>();
+		if (!canManageHousehold) return map;
+		for (const member of members) {
+			if (member.role === 'owner' || member.id === user?.id) continue;
+			const name = normalizeLabelPart(member.name);
+			const email = normalizeLabelPart(member.email);
+			const qualifier =
+				name && email && name.toLowerCase() !== email.toLowerCase() ? email : undefined;
+			map.set(
+				member.id,
+				disambiguateRemove(prefixSafeLabel('Remove', name || email || 'member', qualifier))
+			);
+		}
+		return map;
+	});
+	let householdInviteLabels = $derived.by(() => {
+		const disambiguateRevoke = createLabelDisambiguator();
+		const map = new Map<string, { expiryText: string; revoke: string }>();
+		for (const invite of householdInvites) {
+			const expiryText = Number.isFinite(invite.expiresAt)
+				? cookedBadgeFormatter.format(invite.expiresAt)
+				: 'Unknown date';
+			map.set(invite.inviteId, {
+				expiryText,
+				revoke: disambiguateRevoke(prefixSafeLabel('Revoke', 'invitation', `expires ${expiryText}`))
+			});
+		}
+		return map;
+	});
 	let householdBusy = $state(false);
 	let memberToRemove = $state<HouseholdMember | null>(null);
 	let inviteCode = $state('');
@@ -1059,6 +1102,22 @@
 		}
 		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
 	});
+	let recipeCardLabels = $derived.by(() => {
+		const disambiguateOpen = createLabelDisambiguator();
+		const disambiguateSave = createLabelDisambiguator();
+		const disambiguateTitle = createLabelDisambiguator();
+		const map = new Map<string, { open: string; save: string; titleAria?: string }>();
+		for (const recipe of recipes) {
+			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const titleLabel = disambiguateTitle(cleanTitle);
+			map.set(recipe.id, {
+				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
+				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
+				titleAria: titleLabel === cleanTitle ? undefined : titleLabel
+			});
+		}
+		return map;
+	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
 			query: pantryQuery,
@@ -1066,6 +1125,36 @@
 			expiry: pantryFilter
 		})
 	);
+	let pantryRowLabels = $derived.by(() => {
+		const disambiguateUseFirst = createLabelDisambiguator();
+		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateEdit = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+		>();
+		for (const item of visiblePantry) {
+			const name = normalizeLabelPart(item.name) || 'ingredient';
+			const editing = pantryDraft?.id === item.id;
+			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+			const expiry = expiryStatus(item.expires);
+			const expiresText = item.expires?.trim();
+			const amountText = `${item.quantity}${item.unit ? ` ${item.unit}` : ''}`.trim();
+			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			map.set(item.id, {
+				useFirst:
+					!editing && !depleted && expiry === 'soon' && item.quantity > 0
+						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
+						: undefined,
+				restock:
+					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
+			});
+		}
+		return map;
+	});
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(
 		[
@@ -1259,6 +1348,39 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let cookedHistoryLabels = $derived.by(() => {
+		const disambiguateUse = createLabelDisambiguator();
+		const disambiguateClear = createLabelDisambiguator();
+		const disambiguateRating = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				completedDate: string;
+				useLeftover?: string;
+				clearLeftovers?: string;
+				rating: string;
+			}
+		>();
+		for (const meal of visibleCompletedMeals) {
+			const recipe = recipesById.get(meal.recipeId);
+			if (!recipe) continue;
+			const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const completedDate = formatCompletedDate(meal.completedAt, historyDateFormatter);
+			const hasLeftovers = Boolean(meal.leftoverServings);
+			const ratingPrefix = recipe.rating ? 'View rating' : 'Rate recipe';
+			map.set(meal.id, {
+				completedDate,
+				useLeftover: hasLeftovers
+					? disambiguateUse(prefixSafeLabel('Use 1 leftover', title, completedDate))
+					: undefined,
+				clearLeftovers: hasLeftovers
+					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
+					: undefined,
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+			});
+		}
+		return map;
+	});
 	function ingredientEmoji(name: string) {
 		return /tomato/i.test(name)
 			? '🍅'
@@ -2235,6 +2357,7 @@
 			await flushKitchen();
 			await request('/api/auth', { action: 'logout' });
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
@@ -2793,10 +2916,26 @@
 				prompt = continuation.prompt;
 				modal = 'generate';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				if (recipe) {
+					pinnedButlerRecipeId = recipe.id;
+					resumeSelectedServings = continuation.servings;
+					pinnedButlerBaseServings = continuation.baseServings ?? recipe.servings;
+					pinnedButlerFromMeal = Boolean(continuation.fromMeal);
+					resumeSelectedDetailTab = continuation.tab ?? 'recipe';
+				} else {
+					clearPinnedButlerRecipe();
+				}
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
 				modal = '';
 				void butlerChat?.reopen(continuation.prompt);
 				break;
+			}
 			case 'scan':
 				modal = 'pantry';
 				if (stagedScanFile && isAIReady()) {
@@ -2828,9 +2967,24 @@
 				prompt = continuation.prompt;
 				modal = '';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				clearPinnedButlerRecipe();
+				selectedMealServings = recipe
+					? resolveRestoredButlerServings(
+							recipe,
+							continuation.servings,
+							continuation.baseServings,
+							Boolean(continuation.fromMeal)
+						)
+					: undefined;
+				selectedDetailTab = recipe ? (continuation.tab ?? 'recipe') : 'recipe';
+				selected = recipe;
 				modal = '';
 				break;
+			}
 			case 'scan':
 				if (continuation.returnToPantryModal) {
 					modal = 'pantry';
@@ -2972,6 +3126,69 @@
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
 	let selectedMealServings = $state<number | undefined>();
+	let pinnedButlerRecipeId = $state<string | undefined>();
+	let resumeSelectedServings = $state<number | undefined>();
+	let pinnedButlerBaseServings = $state<number | undefined>();
+	let pinnedButlerFromMeal = $state(false);
+	let resumeSelectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let activeButlerRecipe = $derived(
+		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
+	);
+	function clearPinnedButlerRecipe() {
+		pinnedButlerRecipeId = undefined;
+		resumeSelectedServings = undefined;
+		pinnedButlerBaseServings = undefined;
+		pinnedButlerFromMeal = false;
+		resumeSelectedDetailTab = 'recipe';
+	}
+	function resolveRestoredButlerServings(
+		recipe: Recipe,
+		targetServings: number | undefined,
+		baseServings: number | undefined,
+		fromMeal: boolean
+	) {
+		if (
+			!fromMeal &&
+			baseServings !== undefined &&
+			targetServings === baseServings &&
+			recipe.servings !== baseServings
+		) {
+			return undefined;
+		}
+		return targetServings;
+	}
+	function askBasilFromRecipe(recipe: Recipe, servings: number) {
+		if (busy) cancelAIRequest();
+		pinnedButlerRecipeId = recipe.id;
+		resumeSelectedServings = servings;
+		pinnedButlerBaseServings = recipe.servings;
+		pinnedButlerFromMeal = selectedMealServings !== undefined;
+		resumeSelectedDetailTab = selectedDetailTab;
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		void butlerChat?.reopen();
+	}
+	function restorePinnedButlerRecipe() {
+		if (!pinnedButlerRecipeId) return;
+		const targetId = pinnedButlerRecipeId;
+		const targetServings = resumeSelectedServings;
+		const baseServings = pinnedButlerBaseServings;
+		const fromMeal = pinnedButlerFromMeal;
+		const targetTab = resumeSelectedDetailTab;
+		clearPinnedButlerRecipe();
+		if (modal || editingRecipe) return;
+		const recipe = recipesById.get(targetId) ?? null;
+		if (!recipe) return;
+		selectedMealServings = resolveRestoredButlerServings(
+			recipe,
+			targetServings,
+			baseServings,
+			fromMeal
+		);
+		selectedDetailTab = targetTab;
+		selected = recipe;
+	}
 	function sessionKeyForRecipe(recipeId: string) {
 		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
 	}
@@ -2986,11 +3203,37 @@
 		recipeDrafts: Recipe[] = []
 	) {
 		if (!(await needAI())) {
-			if (recordAIContinuation({ kind: 'butler', prompt: message })) {
-				void butlerChat?.close();
+			const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
+			const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
+			const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
+			const continuationFromMeal = selected
+				? selectedMealServings !== undefined
+				: pinnedButlerFromMeal;
+			const continuationTab = selected ? selectedDetailTab : resumeSelectedDetailTab;
+			if (
+				recordAIContinuation({
+					kind: 'butler',
+					prompt: message,
+					...(continuationRecipeId
+						? {
+								recipeId: continuationRecipeId,
+								servings: continuationServings,
+								baseServings: continuationBaseServings,
+								fromMeal: continuationFromMeal,
+								tab: continuationTab
+							}
+						: {})
+				})
+			) {
+				clearPinnedButlerRecipe();
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+				void butlerChat?.close({ restoreRecipe: false });
 				return null;
 			}
-			butlerChat?.close();
+			await butlerChat?.close();
+			restorePinnedButlerRecipe();
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
@@ -3011,7 +3254,9 @@
 			availableThemes: themes,
 			recipeDrafts,
 			selectedRecipeId:
-				selected?.id ?? (editingRecipeMode === 'edit' ? editingRecipe?.id : undefined),
+				selected?.id ??
+				(editingRecipeMode === 'edit' ? editingRecipe?.id : undefined) ??
+				activeButlerRecipe?.id,
 			userName: user?.name?.trim().slice(0, 80),
 			page
 		});
@@ -3044,10 +3289,21 @@
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
 		kitchen = result.state;
 		pruneEditingShoppingState();
+		if (
+			pinnedButlerRecipeId &&
+			!kitchen.recipes.some((recipe) => recipe.id === pinnedButlerRecipeId)
+		) {
+			clearPinnedButlerRecipe();
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
-				butlerChat?.close();
+				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
+				const savedServings = resumeSelectedServings;
+				const savedBaseServings = pinnedButlerBaseServings;
+				const savedFromMeal = pinnedButlerFromMeal;
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
@@ -3062,12 +3318,21 @@
 					else if (meal) openCookDialog(meal);
 					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
-					selectedMealServings = undefined;
+					selectedMealServings =
+						recipe && wasPinnedSameRecipe
+							? resolveRestoredButlerServings(
+									recipe,
+									savedServings,
+									savedBaseServings,
+									savedFromMeal
+								)
+							: undefined;
 					selectedDetailTab = 'recipe';
 					selected = recipe ?? null;
 				}
 			} else if (effect.type === 'ui') {
-				butlerChat?.close();
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				openButlerControl(effect.action);
 			}
 		}
@@ -3660,6 +3925,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'create';
 		editingRecipe = createBlankRecipe();
 	}
@@ -3668,6 +3934,7 @@
 		if (!draft) return;
 		selected = null;
 		selectedMealServings = undefined;
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'edit';
 		editingRecipe = draft;
 	}
@@ -3847,6 +4114,7 @@
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
+		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
@@ -4582,7 +4850,10 @@
 		} else if (butlerOpen) {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
-			else butlerOpen = false;
+			else {
+				butlerOpen = false;
+				restorePinnedButlerRecipe();
+			}
 		} else if (mobileNav) {
 			e.preventDefault?.();
 			mobileNav = false;
@@ -4831,6 +5102,7 @@
 				}
 			}
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			try {
 				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
@@ -5208,6 +5480,16 @@
 			bind:this={butlerChat}
 			bind:open={butlerOpen}
 			{kitchen}
+			activeRecipe={activeButlerRecipe}
+			onreturn={() => {
+				if (butlerChat?.close) void butlerChat.close();
+				else {
+					butlerOpen = false;
+					restorePinnedButlerRecipe();
+				}
+			}}
+			onclearcontext={clearPinnedButlerRecipe}
+			onclose={restorePinnedButlerRecipe}
 			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 			request={askButler}
 			apply={applyButler}
@@ -5569,7 +5851,7 @@
 						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 								recipe,
 								kitchen.preferences
-							)}
+							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
 							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
@@ -5584,7 +5866,7 @@
 											selectedDetailTab = 'recipe';
 											selected = recipe;
 										}}
-										aria-label={`Open ${recipe.title}`}
+										aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt={recipe.title}
@@ -5594,7 +5876,8 @@
 										class:saved={recipe.saved}
 										class="save-recipe"
 										onclick={() => saveRecipe(recipe)}
-										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
+										aria-label={cardLabels?.save ??
+											prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
 										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 									>
 								</div>
@@ -5606,6 +5889,7 @@
 									</div>
 									<button
 										class="recipe-title"
+										aria-label={cardLabels?.titleAria}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -5713,6 +5997,7 @@
 								></span
 							>{/if}{#if hasSampleRecords}<button
 								class="text-button"
+								aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 								use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
@@ -5822,7 +6107,8 @@
 							{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
 									item.expires
 								)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-									Number.isFinite(item.quantity) && item.quantity <= 0}
+									Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
+									pantryRowLabels.get(item.id)}
 								<div
 									class="pantry-row"
 									class:editing={pantryDraft?.id === item.id}
@@ -5881,7 +6167,7 @@
 													><button
 														type="button"
 														class="icon-button pantry-remove-button"
-														aria-label={`Remove ${item.name}`}
+														aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 														use:focusHandoff={{
 															row: '.pantry-row',
 															target: '.pantry-remove-button',
@@ -5989,7 +6275,8 @@
 													>{#if depleted}<button
 															type="button"
 															class="text-button restock-item"
-															aria-label={`Restock ${item.name}`}
+															aria-label={rowLabels?.restock ??
+																prefixSafeLabel('Restock', item.name)}
 															use:focusHandoff={{
 																row: '.pantry-row',
 																target: '.restock-item, .pantry-edit-button',
@@ -6001,6 +6288,8 @@
 														>{:else if expiry === 'soon' && item.quantity > 0}<button
 															type="button"
 															class="text-button use-first"
+															aria-label={rowLabels?.useFirst ??
+																prefixSafeLabel('Use first', item.name)}
 															use:focusHandoff={{
 																target: '.discover-pantry-bar button, .filter-tabs button.active',
 																fallback: '#kitchen-content'
@@ -6031,7 +6320,7 @@
 												type="button"
 												class="text-button pantry-edit-button"
 												data-pantry-edit={item.id}
-												aria-label={`Edit ${item.name}`}
+												aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
 												use:focusHandoff={{
 													within: '.pantry-row',
 													target: 'input[type="number"]'
@@ -6040,7 +6329,7 @@
 											><button
 												type="button"
 												class="icon-button pantry-remove-button"
-												aria-label={`Remove ${item.name}`}
+												aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 												use:focusHandoff={{
 													row: '.pantry-row',
 													target: '.pantry-remove-button',
@@ -6204,7 +6493,10 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+								)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
+										class="cooked-history-row"
+										use:recipeCover={recipe}
+									>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt=""
@@ -6215,7 +6507,8 @@
 										/>
 										<div>
 											<b>{recipe.title}</b><span
-												>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+												>{historyLabels?.completedDate ??
+													formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
 												servings{meal.leftoverServings
 													? ` · ${meal.leftoverServings} leftover`
 													: ''}</span
@@ -6224,7 +6517,7 @@
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
-													aria-label={`Use 1 leftover of ${recipe.title}`}
+													aria-label={historyLabels?.useLeftover}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6232,7 +6525,7 @@
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
-													aria-label={`Clear leftovers for ${recipe.title}`}
+													aria-label={historyLabels?.clearLeftovers}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6241,6 +6534,7 @@
 													>Clear leftovers <Check size={15} /></button
 												>{/if}<button
 												class="text-button"
+												aria-label={historyLabels?.rating}
 												onclick={() => {
 													selectedMealServings = undefined;
 													selectedDetailTab = 'recipe';
@@ -6529,6 +6823,7 @@
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
 		cook={(servings) => openRecipeCookDialog(selected!, servings)}
+		onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
 		oncancel={() => cancelAIRequest()}
 		edit={() => openRecipeEditor(selected!)}
@@ -7257,6 +7552,7 @@
 						>
 						{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 								class="text-button danger member-remove"
+								aria-label={householdMemberLabels.get(member.id)}
 								use:busyAction={householdBusy}
 								onclick={() => askRemoveMember(member)}>Remove</button
 							>{/if}
@@ -7265,14 +7561,15 @@
 			{#if canManageHousehold}<section class="household-invites">
 					<h3>Invitations</h3>
 					{#if householdInvites.length}<div class="invite-list">
-							{#each householdInvites as invite (invite.inviteId)}<div class="invite-row">
+							{#each householdInvites as invite (invite.inviteId)}{@const inviteLabel =
+									householdInviteLabels.get(invite.inviteId)}
+								<div class="invite-row">
 									<span
-										>Expires {new Date(invite.expiresAt).toLocaleDateString('en', {
-											month: 'short',
-											day: 'numeric'
-										})}</span
+										>Expires {inviteLabel?.expiryText ??
+											cookedBadgeFormatter.format(invite.expiresAt)}</span
 									><button
 										class="text-button danger"
+										aria-label={inviteLabel?.revoke}
 										use:busyAction={householdBusy}
 										use:focusHandoff={{
 											row: '.invite-row',
@@ -7796,12 +8093,13 @@
 				><Plus size={17} />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
-				{#each searchResults as result}<div class="web-result">
+				{#each searchResults as result, i}<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} /></b>
 							<p>{result.description}</p></a
 						><button
 							class="secondary"
+							aria-label={searchResultLabels[i]}
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) importRecipe(result.url);
