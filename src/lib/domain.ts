@@ -65,12 +65,35 @@ addUnits('count:head', 'count', 1, 'head', [
 	'heads',
 	'small head',
 	'medium head',
-	'large head'
+	'large head',
+	'small heads',
+	'medium heads',
+	'large heads'
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
 addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
 addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
 addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
+addUnits('count:stalk', 'count', 1, 'stalk', ['stalk', 'stalks']);
+addUnits('count:jar', 'count', 1, 'jar', ['jar', 'jars']);
+addUnits('count:loaf', 'count', 1, 'loaf', ['loaf', 'loaves']);
+addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
+addUnits('count:bottle', 'count', 1, 'bottle', ['bottle', 'bottles']);
+addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
+addUnits('count:package', 'count', 1, 'package', [
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets'
+]);
+addUnits('count:sprig', 'count', 1, 'sprig', ['sprig', 'sprigs']);
+addUnits('count:stick', 'count', 1, 'stick', ['stick', 'sticks']);
+addUnits('count:carton', 'count', 1, 'carton', ['carton', 'cartons']);
+addUnits('count:tub', 'count', 1, 'tub', ['tub', 'tubs']);
+addUnits('count:ear', 'count', 1, 'ear', ['ear', 'ears']);
+addUnits('count:fillet', 'count', 1, 'fillet', ['fillet', 'fillets', 'filet', 'filets']);
 
 const sortedUnitAliases = Object.keys(unitAliases).sort((a, b) => b.length - a.length);
 
@@ -195,59 +218,591 @@ function minReadableShoppingQuantity(unit: UnitInfo): number {
 	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
 }
 
+const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
+const COMPOUND_EGG_SECOND_WORDS = new Set([
+	'white',
+	'whites',
+	'yolk',
+	'yolks',
+	'noodle',
+	'noodles',
+	'roll',
+	'rolls',
+	'wrapper',
+	'wrappers',
+	'pasta',
+	'substitute',
+	'replacer',
+	'wash',
+	'salad',
+	'drop',
+	'tart',
+	'tarts',
+	'custard',
+	'crepe',
+	'crepes',
+	'fu',
+	'foo',
+	'benedict',
+	'beater',
+	'beaters',
+	'carton',
+	'cartons'
+]);
+const COMPOUND_WHOLE_SECOND_WORDS = new Set([
+	'wheat',
+	'grain',
+	'grains',
+	'milk',
+	'meal',
+	'oat',
+	'oats',
+	'rolled',
+	'berry',
+	'kernel',
+	'bean',
+	'beans',
+	'rye',
+	'spelt',
+	'barley',
+	'buckwheat',
+	'leaf',
+	'leaves',
+	'seed',
+	'seeds'
+]);
+
+const PREP_STANDALONE_PHRASES = new Set([
+	'to taste',
+	'as needed',
+	'if needed',
+	'if desired',
+	'if using',
+	'room temperature',
+	'at room temperature',
+	'for serving',
+	'for garnish',
+	'for garnishing',
+	'for drizzling',
+	'for dusting',
+	'for greasing',
+	'for frying',
+	'for brushing',
+	'for topping',
+	'for dipping',
+	'for the pan',
+	'stems removed',
+	'stem removed',
+	'seeds removed',
+	'seed removed',
+	'skin removed',
+	'skins removed',
+	'core removed',
+	'cores removed',
+	'husks removed',
+	'ribs removed',
+	'fat trimmed',
+	'ends trimmed',
+	'rind removed',
+	'shells removed',
+	'pits removed',
+	'bones removed',
+	'patted dry',
+	'squeezed dry',
+	'drained well',
+	'rinsed well',
+	'cut in half',
+	'in half',
+	'in halves',
+	'in quarters',
+	'into wedges',
+	'into cubes',
+	'into pieces',
+	'into strips',
+	'into rounds',
+	'on the bias'
+]);
+
+const PREP_CUT_VERBS = new Set([
+	'cut',
+	'sliced',
+	'chopped',
+	'diced',
+	'torn',
+	'broken',
+	'split',
+	'divided',
+	'halved',
+	'quartered'
+]);
+
+const PREP_VERBS = new Set([
+	'chopped',
+	'diced',
+	'minced',
+	'sliced',
+	'grated',
+	'shredded',
+	'crushed',
+	'peeled',
+	'unpeeled',
+	'seeded',
+	'deseeded',
+	'cored',
+	'halved',
+	'quartered',
+	'cubed',
+	'julienned',
+	'torn',
+	'trimmed',
+	'rinsed',
+	'drained',
+	'melted',
+	'softened',
+	'beaten',
+	'whisked',
+	'sifted',
+	'toasted',
+	'roasted',
+	'warmed',
+	'cooled',
+	'chilled',
+	'thawed',
+	'defrosted',
+	'divided',
+	'optional',
+	'juiced',
+	'zested',
+	'mashed',
+	'crumbled',
+	'pitted',
+	'deveined',
+	'shelled',
+	'shucked',
+	'scrubbed',
+	'washed',
+	'soaked',
+	'blanched',
+	'steamed',
+	'cooked',
+	'boiled',
+	'hard-boiled',
+	'soft-boiled',
+	'poached',
+	'charred',
+	'bruised',
+	'smashed',
+	'flattened',
+	'pounded',
+	'scored',
+	'packed',
+	'boneless',
+	'skinless',
+	'unsalted',
+	'warm',
+	'lukewarm',
+	'cold',
+	'hot'
+]);
+
+const PREP_MODIFIERS = new Set([
+	'and',
+	'or',
+	'&',
+	'finely',
+	'roughly',
+	'coarsely',
+	'thinly',
+	'thickly',
+	'freshly',
+	'lightly',
+	'well',
+	'very',
+	'extra',
+	'firmly',
+	'loosely',
+	'gently',
+	'lengthwise',
+	'crosswise',
+	'diagonally',
+	'horizontally',
+	'vertically',
+	'small',
+	'medium',
+	'large',
+	'fine',
+	'coarse',
+	'thin',
+	'thick',
+	'dry'
+]);
+
+function isAsciiDigit(ch: string | undefined): boolean {
+	return Boolean(ch && ch >= '0' && ch <= '9');
+}
+
+function isAsciiAlpha(ch: string | undefined): boolean {
+	return Boolean(ch && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')));
+}
+
+function isAsciiDigitCode(code: number): boolean {
+	return code >= 48 && code <= 57;
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function computeThousandsMask(text: string): Uint8Array {
+	const length = text.length;
+	const mask = new Uint8Array(length);
+	let i = 0;
+	while (i < length) {
+		if (!isAsciiDigitCode(text.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		const prevCode = i > 0 ? text.charCodeAt(i - 1) : 0;
+		let runEnd = i + 1;
+		while (runEnd < length && isAsciiDigitCode(text.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		const firstDigits = runEnd - i;
+		if (firstDigits >= 1 && firstDigits <= 3 && !isAsciiAlphaCode(prevCode) && prevCode !== 46) {
+			let cursor = runEnd;
+			while (
+				cursor + 3 < length &&
+				text.charCodeAt(cursor) === 44 &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 1)) &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 2)) &&
+				isAsciiDigitCode(text.charCodeAt(cursor + 3)) &&
+				(cursor + 4 >= length || !isAsciiDigitCode(text.charCodeAt(cursor + 4)))
+			) {
+				mask[cursor] = 1;
+				cursor += 4;
+			}
+			i = cursor;
+			continue;
+		}
+		i = runEnd;
+	}
+	return mask;
+}
+
+function normalizeGroupedDigits(text: string): string {
+	if (!text.includes(',')) return text;
+	const mask = computeThousandsMask(text);
+	let out = '';
+	for (let i = 0; i < text.length; i += 1) {
+		if (mask[i] === 1) continue;
+		out += text[i];
+	}
+	return out;
+}
+
+function computeBalancedParenMask(text: string): Uint8Array {
+	const length = text.length;
+	const mask = new Uint8Array(length);
+	let lineStart = 0;
+	for (let i = 0; i <= length; i += 1) {
+		const code = i < length ? text.charCodeAt(i) : 10;
+		if (code !== 10 && code !== 13) continue;
+		let hasOpen = false;
+		for (let j = lineStart; j < i; j += 1) {
+			if (text.charCodeAt(j) === 40) {
+				hasOpen = true;
+				break;
+			}
+		}
+		if (hasOpen) {
+			const stack: number[] = [];
+			for (let j = lineStart; j < i; j += 1) {
+				const c = text.charCodeAt(j);
+				if (c === 40) {
+					stack.push(j);
+				} else if (c === 41 && stack.length > 0) {
+					const openIdx = stack.pop()!;
+					if (stack.length === 0) {
+						for (let k = openIdx + 1; k < j; k += 1) {
+							mask[k] = 1;
+						}
+					}
+				}
+			}
+		}
+		lineStart = i + 1;
+	}
+	return mask;
+}
+
+function extractTrailingCategoryBracket(text: string): { body: string; category?: string } {
+	if (!text.endsWith(']')) return { body: text };
+	let openBracket = -1;
+	for (let i = text.length - 2; i >= 0; i -= 1) {
+		const ch = text[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return { body: text };
+	const itemText = text.slice(0, openBracket).trim();
+	if (!itemText) return { body: text };
+	const parsedCategory = text
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 60);
+	return {
+		body: itemText.replace(/[.,;:]$/, '').trim(),
+		category: parsedCategory || undefined
+	};
+}
+
+function isPreparationClause(rawClause: string): boolean {
+	let cleaned = rawClause.toLowerCase().trim();
+	while (cleaned.length > 0 && '.,;:'.includes(cleaned[cleaned.length - 1])) {
+		cleaned = cleaned.slice(0, -1).trim();
+	}
+	cleaned = cleaned.replace(/\s+/g, ' ');
+	if (!cleaned) return false;
+	const first = cleaned[0];
+	if (first === '[' || isAsciiDigit(first) || first in unicodeFractions) return false;
+
+	if (cleaned.startsWith('and ')) cleaned = cleaned.slice(4).trim();
+	else if (cleaned.startsWith('or ')) cleaned = cleaned.slice(3).trim();
+	else if (cleaned.startsWith('& ')) cleaned = cleaned.slice(2).trim();
+	if (!cleaned) return false;
+
+	if (PREP_STANDALONE_PHRASES.has(cleaned)) return true;
+	if (cleaned === 'plus more' || cleaned.startsWith('plus more ')) return true;
+
+	const words = cleaned.split(' ');
+	let wordIdx = 0;
+	while (wordIdx < words.length && PREP_MODIFIERS.has(words[wordIdx])) {
+		wordIdx += 1;
+	}
+	if (
+		wordIdx + 2 <= words.length &&
+		PREP_CUT_VERBS.has(words[wordIdx]) &&
+		(words[wordIdx + 1] === 'into' || words[wordIdx + 1] === 'in') &&
+		words.length > wordIdx + 2
+	) {
+		return true;
+	}
+
+	let hasPrepVerb = false;
+	for (const word of words) {
+		if (PREP_VERBS.has(word)) {
+			hasPrepVerb = true;
+		} else if (!PREP_MODIFIERS.has(word)) {
+			return false;
+		}
+	}
+	return hasPrepVerb;
+}
+
+function splitUnprotectedLineCommas(text: string): string[] {
+	if (!text.includes(',')) return [text];
+	const length = text.length;
+	const thousandsMask = computeThousandsMask(text);
+	const parenMask = text.includes('(') ? computeBalancedParenMask(text) : undefined;
+	const parts: string[] = [];
+	let start = 0;
+	let bracketCursor = 0;
+	for (let i = 0; i < length; i += 1) {
+		if (text.charCodeAt(i) !== 44) continue;
+		if (bracketCursor < i + 1) bracketCursor = i + 1;
+		while (bracketCursor < length) {
+			const code = text.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && text.charCodeAt(bracketCursor) === 93) continue;
+		if (parenMask && parenMask[i] === 1) continue;
+		if (thousandsMask[i] === 1) continue;
+		parts.push(text.slice(start, i));
+		start = i + 1;
+	}
+	parts.push(text.slice(start));
+	return parts;
+}
+
 function roundParsedQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
-	const mixedAscii = /^(\d+)(?:\s+|-)(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+function isQuantityBoundaryChar(ch: string | undefined): boolean {
+	if (!ch) return true;
+	return ch === ' ' || ch === '\t' || isAsciiAlpha(ch) || ch === '(' || ch === '\u00d7';
+}
+
+function consumeSingleNumber(text: string): { value: number; length: number } | undefined {
+	const mixedAscii = /^(\d+)(\s+|-)(\d+)\s*[\/⁄]\s*(\d+)/.exec(text);
 	if (mixedAscii) {
 		const whole = Number(mixedAscii[1]);
-		const num = Number(mixedAscii[2]);
-		const den = Number(mixedAscii[3]);
-		const rest = mixedAscii[4].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(whole + num / den), rest };
+		const sep = mixedAscii[2];
+		const num = Number(mixedAscii[3]);
+		const den = Number(mixedAscii[4]);
+		if (sep !== '-' || (den > 0 && num < den)) {
+			const value = den > 0 ? whole + num / den : 0;
+			return { value, length: mixedAscii[0].length };
+		}
 	}
 
-	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (mixedUnicode) {
 		const whole = Number(mixedUnicode[1]);
 		const frac = unicodeFractions[mixedUnicode[2]] ?? 0;
-		const rest = mixedUnicode[3].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(whole + frac), rest };
+		return { value: whole + frac, length: mixedUnicode[0].length };
 	}
 
-	const asciiFraction = /^(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const asciiFraction = /^(\d+)\s*[\/⁄]\s*(\d+)/.exec(text);
 	if (asciiFraction) {
 		const num = Number(asciiFraction[1]);
 		const den = Number(asciiFraction[2]);
-		const rest = asciiFraction[3].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(num / den), rest };
+		return { value: den > 0 ? num / den : 0, length: asciiFraction[0].length };
 	}
 
-	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (singleUnicode) {
 		const frac = unicodeFractions[singleUnicode[1]] ?? 0;
-		const rest = singleUnicode[2].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(frac), rest };
+		return { value: frac, length: singleUnicode[0].length };
 	}
 
-	const decimal = /^(\d+(?:\.\d+)?|\.\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
+	const decimal = /^(\d+(?:\.\d+)?|\.\d+)/.exec(text);
 	if (decimal) {
-		const quantity = Number(decimal[1]);
-		const rest = decimal[2].trim();
-		if (!rest || !Number.isFinite(quantity)) return undefined;
-		return { quantity: roundParsedQuantity(quantity), rest };
+		const value = Number(decimal[1]);
+		if (Number.isFinite(value)) {
+			return { value, length: decimal[0].length };
+		}
 	}
 
 	return undefined;
+}
+
+function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
+	const normalized = normalizeGroupedDigits(text);
+	const first = consumeSingleNumber(normalized);
+	if (!first || !Number.isFinite(first.value)) return undefined;
+
+	const afterFirst = normalized.slice(first.length);
+	const rangeOp = /^\s*[-\u2013\u2014]\s*/.exec(afterFirst) ?? /^\s+to\s+/i.exec(afterFirst);
+	if (rangeOp) {
+		const afterOp = afterFirst.slice(rangeOp[0].length);
+		const second = consumeSingleNumber(afterOp);
+		if (second && isQuantityBoundaryChar(afterOp[second.length])) {
+			const rest = afterOp.slice(second.length).trim();
+			if (!rest) return { quantity: 0, rest: '' };
+			return { quantity: roundParsedQuantity(first.value), rest };
+		}
+	}
+
+	if (!isQuantityBoundaryChar(afterFirst[0])) return undefined;
+	const rest = afterFirst.trim();
+	if (!rest) return undefined;
+	return { quantity: roundParsedQuantity(first.value), rest };
+}
+
+function cleanCandidateName(raw: string): string {
+	let candidate = raw.replace(/^\.?\s+/, '').trim();
+	if (/^of$/i.test(candidate)) candidate = '';
+	else candidate = candidate.replace(/^of\s+/i, '').trim();
+	return candidate
+		.replace(/[.,;:]$/, '')
+		.trim()
+		.slice(0, 100)
+		.trim();
+}
+
+function secondAlphaWordAfterPrefix(lower: string, prefixLen: number): string {
+	const sep = lower[prefixLen];
+	if (sep !== ' ' && sep !== '-') return '';
+	const remainder = lower.slice(prefixLen + 1).trimStart();
+	let end = 0;
+	while (end < remainder.length && isAsciiAlpha(remainder[end])) {
+		end += 1;
+	}
+	return remainder.slice(0, end);
+}
+
+function isCompoundEggName(text: string): boolean {
+	const lower = text.toLowerCase().trim();
+	if (lower.startsWith('eggs')) {
+		return COMPOUND_EGG_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 4));
+	}
+	if (lower.startsWith('egg')) {
+		return COMPOUND_EGG_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 3));
+	}
+	return false;
+}
+
+function isCompoundWholeName(text: string): boolean {
+	const lower = text.toLowerCase().trim();
+	if (lower.startsWith('wholemeal') && !isAsciiAlpha(lower[9])) return true;
+	if (!lower.startsWith('whole')) return false;
+	return COMPOUND_WHOLE_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 5));
+}
+
+function matchParenthesizedUnit(text: string): { unit: string; name: string } | undefined {
+	if (!text.startsWith('(')) return undefined;
+	const closeIdx = text.indexOf(')');
+	if (closeIdx <= 1) return undefined;
+	const inner = text.slice(1, closeIdx);
+	if (inner.includes('(')) return undefined;
+	const afterParen = text.slice(closeIdx + 1);
+	if (!afterParen.startsWith(' ') && !afterParen.startsWith('\t')) return undefined;
+	const rawUnit = cleanText(inner).slice(0, 40).trim();
+	const candidateName = cleanCandidateName(afterParen);
+	if (!rawUnit || !candidateName) return undefined;
+	const resolved = unitInfo(rawUnit);
+	return { unit: resolved.display.slice(0, 40), name: candidateName };
+}
+
+function matchUnitAlias(
+	text: string,
+	excludeModifiers: boolean
+): { unit: string; name: string } | undefined {
+	const parenMatch = matchParenthesizedUnit(text);
+	if (parenMatch) return parenMatch;
+
+	const lowerText = text.toLowerCase();
+	for (const alias of sortedUnitAliases) {
+		if (excludeModifiers && MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		if (alias === 'whole' && isCompoundWholeName(text)) continue;
+		if ((alias === 'egg' || alias === 'eggs') && isCompoundEggName(text)) continue;
+		if (!lowerText.startsWith(alias)) continue;
+		const afterAlias = text.slice(alias.length);
+		if (!/^\.?\s+/.test(afterAlias)) continue;
+		const candidateName = cleanCandidateName(afterAlias);
+		if (candidateName) {
+			return {
+				unit: unitAliases[alias].display,
+				name: candidateName
+			};
+		}
+	}
+	return undefined;
+}
+
+function stripTrailingPreparationClauses(text: string): string {
+	if (!text.includes(',')) return text;
+	const chunks = splitUnprotectedLineCommas(text);
+	if (chunks.length <= 1) return text;
+	let keepCount = chunks.length;
+	while (keepCount > 1) {
+		const tail = chunks[keepCount - 1].trim();
+		if (tail && isPreparationClause(tail)) {
+			keepCount -= 1;
+		} else {
+			break;
+		}
+	}
+	if (keepCount === chunks.length) return text;
+	const head = chunks.slice(0, keepCount).join(',').trim();
+	return head || text;
 }
 
 function isBracketOnlySegment(value: string): boolean {
@@ -270,30 +825,23 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	if (!working || isBracketOnlySegment(working)) return undefined;
 
 	let category = 'Pantry';
-	if (working.endsWith(']')) {
-		let openBracket = -1;
-		for (let i = working.length - 2; i >= 0; i -= 1) {
-			const ch = working[i];
-			if (ch === ']') break;
-			if (ch === '[') {
-				openBracket = i;
-				break;
-			}
-		}
-		if (openBracket > 0) {
-			const itemText = working.slice(0, openBracket).trim();
-			if (itemText) {
-				const parsedCategory = working
-					.slice(openBracket + 1, -1)
-					.trim()
-					.replace(/\s+/g, ' ')
-					.slice(0, 60);
-				working = itemText.replace(/[.,;:]$/, '').trim();
-				if (parsedCategory) category = parsedCategory;
-			}
+	const outerBracket = extractTrailingCategoryBracket(working);
+	const hadOuterCategory = outerBracket.body !== working;
+	working = outerBracket.body;
+	if (outerBracket.category) category = outerBracket.category;
+
+	const strippedPrep = stripTrailingPreparationClauses(working);
+	if (strippedPrep !== working) {
+		working = strippedPrep.replace(/[.,;:]$/, '').trim();
+		if (!hadOuterCategory) {
+			const innerBracket = extractTrailingCategoryBracket(working);
+			working = innerBracket.body;
+			if (innerBracket.category) category = innerBracket.category;
 		}
 	}
-	if (!working || /^[\d\s\/⁄.\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) return undefined;
+	if (!working || /^[\d\s\/⁄.,\-\u2013\u2014¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) {
+		return undefined;
+	}
 
 	const leading = parseLeadingQuantity(working);
 	if (!leading) {
@@ -302,28 +850,31 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	}
 	if (!(leading.quantity > 0)) return undefined;
 
-	const { quantity, rest } = leading;
-	const lowerRest = rest.toLowerCase();
-	for (const alias of sortedUnitAliases) {
-		if (!lowerRest.startsWith(alias)) continue;
-		const afterAlias = rest.slice(alias.length);
-		if (!/^\.?\s+/.test(afterAlias)) continue;
-		let candidateName = afterAlias.replace(/^\.?\s+/, '').trim();
-		if (/^of$/i.test(candidateName)) candidateName = '';
-		else candidateName = candidateName.replace(/^of\s+/i, '').trim();
-		candidateName = candidateName
-			.replace(/[.,;:]$/, '')
-			.trim()
-			.slice(0, 100)
-			.trim();
-		if (candidateName) {
+	const { quantity } = leading;
+	const rest = leading.rest.replace(/^(?:[xX](?:\s+|$)|\u00d7\s*)/, '').trim();
+	if (!rest) return undefined;
+
+	const sizePrefix = /^(?:extra[- ]large|small|medium|large|whole)\s+(.+)$/i.exec(rest);
+	if (sizePrefix) {
+		const realUnitAfterSize = matchUnitAlias(sizePrefix[1].trim(), true);
+		if (realUnitAfterSize) {
 			return {
-				name: candidateName,
+				name: realUnitAfterSize.name,
 				quantity,
-				unit: unitAliases[alias].display,
+				unit: realUnitAfterSize.unit,
 				category
 			};
 		}
+	}
+
+	const matchedUnit = matchUnitAlias(rest, false);
+	if (matchedUnit) {
+		return {
+			name: matchedUnit.name,
+			quantity,
+			unit: matchedUnit.unit,
+			category
+		};
 	}
 
 	const fallbackName = rest
@@ -336,9 +887,48 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 }
 
 export function splitIngredientSegments(input: string): string[] {
-	const segments: string[] = [];
 	const length = input.length;
+	if (length === 0) return [''];
+
+	const thousandsMask = input.includes(',') ? computeThousandsMask(input) : undefined;
+	const parenMask = input.includes('(') ? computeBalancedParenMask(input) : undefined;
+
+	const advanceBracketCursor = (cursor: number, minPos: number): number => {
+		let pos = cursor < minPos ? minPos : cursor;
+		while (pos < length) {
+			const code = input.charCodeAt(pos);
+			if (code === 91 || code === 93) break;
+			pos += 1;
+		}
+		return pos;
+	};
+
+	const isProtectedDelimiterRun = (
+		start: number,
+		end: number,
+		bCursor: number
+	): { protected: boolean; nextBracketCursor: number } => {
+		const nextBC = advanceBracketCursor(bCursor, end);
+		if (nextBC < length && input.charCodeAt(nextBC) === 93) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		if (parenMask && parenMask[start] === 1) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		if (
+			thousandsMask &&
+			end === start + 1 &&
+			input.charCodeAt(start) === 44 &&
+			thousandsMask[start] === 1
+		) {
+			return { protected: true, nextBracketCursor: nextBC };
+		}
+		return { protected: false, nextBracketCursor: nextBC };
+	};
+
+	const segments: string[] = [];
 	let segmentStart = 0;
+	let hasIngredientHead = false;
 	let bracketCursor = 0;
 	let i = 0;
 
@@ -351,18 +941,59 @@ export function splitIngredientSegments(input: string): string[] {
 		while (runEnd < length && isIngredientDelimiter(input.charCodeAt(runEnd))) {
 			runEnd += 1;
 		}
-		if (bracketCursor < runEnd) bracketCursor = runEnd;
-		while (bracketCursor < length) {
-			const code = input.charCodeAt(bracketCursor);
-			if (code === 91 || code === 93) break;
-			bracketCursor += 1;
-		}
-		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
+		const runCheck = isProtectedDelimiterRun(i, runEnd, bracketCursor);
+		bracketCursor = runCheck.nextBracketCursor;
+		if (runCheck.protected) {
 			i = runEnd;
 			continue;
 		}
+
+		if (runEnd === i + 1 && input.charCodeAt(i) === 44) {
+			if (!hasIngredientHead) {
+				const headTrimmed = input.slice(segmentStart, i).trim();
+				if (headTrimmed && !isBracketOnlySegment(headTrimmed)) {
+					hasIngredientHead = true;
+				}
+			}
+			if (hasIngredientHead) {
+				let cursor = runEnd;
+				let peekBC = bracketCursor;
+				while (cursor < length) {
+					if (!isIngredientDelimiter(input.charCodeAt(cursor))) {
+						cursor += 1;
+						continue;
+					}
+					let nextRunEnd = cursor + 1;
+					while (nextRunEnd < length && isIngredientDelimiter(input.charCodeAt(nextRunEnd))) {
+						nextRunEnd += 1;
+					}
+					const peek = isProtectedDelimiterRun(cursor, nextRunEnd, peekBC);
+					peekBC = peek.nextBracketCursor;
+					if (peek.protected) {
+						cursor = nextRunEnd;
+						continue;
+					}
+					break;
+				}
+				const nextClause = input.slice(runEnd, cursor).trim();
+				const { body } = extractTrailingCategoryBracket(nextClause);
+				if (isPreparationClause(body)) {
+					bracketCursor = peekBC;
+					i = cursor;
+					continue;
+				}
+				segments.push(input.slice(segmentStart, i));
+				segmentStart = runEnd;
+				hasIngredientHead = false;
+				bracketCursor = peekBC;
+				i = cursor;
+				continue;
+			}
+		}
+
 		segments.push(input.slice(segmentStart, i));
 		segmentStart = runEnd;
+		hasIngredientHead = false;
 		i = runEnd;
 	}
 
