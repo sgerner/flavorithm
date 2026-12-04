@@ -2144,6 +2144,10 @@
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
 		window.addEventListener('beforeinstallprompt', install);
+		const syncStorageChanged = (event: StorageEvent) => {
+			kitchenSync?.invalidateStorageSnapshot(event.key);
+		};
+		window.addEventListener('storage', syncStorageChanged);
 		window.addEventListener('pagehide', releaseSyncLease);
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
@@ -2153,6 +2157,7 @@
 			window.removeEventListener('beforeinstallprompt', install);
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
+			window.removeEventListener('storage', syncStorageChanged);
 			window.removeEventListener('pagehide', releaseSyncLease);
 			window.removeEventListener('pageshow', restoreSyncLease);
 			document.removeEventListener('visibilitychange', refreshSyncLease);

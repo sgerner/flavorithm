@@ -2040,6 +2040,12 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	);
 	assert.equal(singleLease?.expiresAt, clock + 120_000);
 
+	tabA.controller.invalidateStorageSnapshot('unrelated-preference');
+	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
+	tabA.controller.invalidateStorageSnapshot(null);
+	assert.ok(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses > 0);
+	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
+
 	// If confirmedKey raw JSON changes without acknowledging tabA (same etag, disjoint baseline rewrite),
 	// refreshLease revalidates once via unfolded and refreshes confirmedRaw/verifiedKeys for subsequent idle ticks.
 	const confirmedStorageKey = `flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`;

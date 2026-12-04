@@ -2058,6 +2058,20 @@ export function createKitchenSync(options: {
 		emitStatus(context);
 	}
 
+	function invalidateStorageSnapshot(key: string | null): void {
+		if (!active?.verifiedStorageSnapshot) return;
+		const { identity } = active;
+		if (
+			key === null ||
+			key === confirmedKey(identity) ||
+			key === legacyPendingKey(identity) ||
+			key === syncLineageKey(identity) ||
+			key.startsWith(pendingJournalPrefix(identity))
+		) {
+			active.verifiedStorageSnapshot = null;
+		}
+	}
+
 	function refreshLease(refreshOptions?: RefreshLeaseOptions): void {
 		if (!options.getUser()) {
 			if (leaseHeld) releaseLease();
@@ -2587,6 +2601,7 @@ export function createKitchenSync(options: {
 		exportBackup,
 		clearContext,
 		refreshLease,
+		invalidateStorageSnapshot,
 		releaseLease
 	};
 }
