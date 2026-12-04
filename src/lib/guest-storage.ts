@@ -290,29 +290,59 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const checked = Boolean(raw.checked);
+		const category =
+			typeof raw.category === 'string' && raw.category.trim()
+				? raw.category.trim().slice(0, 100)
+				: undefined;
 		const sourceKey =
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
 				? raw.sourceKey.trim().slice(0, 200)
 				: undefined;
-		const edited = typeof raw.edited === 'boolean' ? raw.edited : undefined;
-		const cleanedOriginKey =
-			typeof raw.originKey === 'string'
-				? raw.originKey
-						.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
+		const restockUnit =
+			restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
+				? raw.restockUnit.trim().slice(0, 40)
+				: undefined;
+		const restockSample =
+			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
+				? raw.restockSample
+				: undefined;
+		const cleanedRequirementKey =
+			typeof raw.requirementKey === 'string'
+				? raw.requirementKey
+						.replace(/\u0000/g, '::')
+						.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
 						.trim()
 						.slice(0, 260)
 						.trim()
 				: '';
-		const originKey = cleanedOriginKey || undefined;
+		const requirementKey = cleanedRequirementKey || undefined;
+		const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
+		const requirementQuantity =
+			parsedRequirementQuantity !== undefined
+				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
+				: undefined;
+		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
 		result.push({
 			id,
 			name,
 			quantity,
 			unit,
 			checked,
+			...(category !== undefined ? { category } : {}),
 			...(sourceKey !== undefined ? { sourceKey } : {}),
-			...(edited !== undefined ? { edited } : {}),
-			...(originKey !== undefined ? { originKey } : {})
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {}),
+			...(restockUnit !== undefined ? { restockUnit } : {}),
+			...(restockSample !== undefined ? { restockSample } : {}),
+			...(requirementKey !== undefined ? { requirementKey } : {}),
+			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
+			...(customized !== undefined ? { customized } : {})
 		});
 	}
 	return result;

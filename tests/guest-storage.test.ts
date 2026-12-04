@@ -242,14 +242,26 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.shopping[0].quantity, 0);
 	assert.equal(sanitized.shopping[0].unit, 'piece');
 	assert.equal(sanitized.shopping[1].quantity, 1_000_000);
+	assert.equal(sanitized.preferences.diet.length, 200);
+	assert.equal(sanitized.preferences.allergies.length, 2_000);
 	assert.equal(sanitized.preferences.maxTime, 45);
 	assert.equal(sanitized.preferences.cuisines?.length, 8);
 	assert.equal(sanitized.preferences.reasoning?.effort, undefined);
 	assert.equal(sanitized.preferences.reasoning?.budgetTokens, 32_768);
 	assert.deepEqual(sanitized.preferences.ratings, { 'recipe-0': 5, 'recipe-1': 0 });
 
+	const longGuestAllergies = `${'peanuts, sesame, '.repeat(70)}tail-marker`;
+	assert.ok(longGuestAllergies.length > 500 && longGuestAllergies.length <= 2_000);
+	const legacyPrefs = sanitizeKitchenState({
+		...initial,
+		preferences: { ...initial.preferences, diet: 'Vegetarian', allergies: longGuestAllergies }
+	});
+	assert.equal(legacyPrefs.preferences.diet, 'Vegetarian');
+	assert.equal(legacyPrefs.preferences.allergies, longGuestAllergies);
+
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
+	assert.ok(validateAppState(legacyPrefs));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -343,7 +355,7 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
 
-test('sanitizeKitchenState and validateAppState preserve edited shopping rows in identical key order and clamp originKey', () => {
+test('sanitizeKitchenState and validateAppState preserve shopping provenance and restock floor metadata in identical key order', () => {
 	const base = createNewUserState();
 	base.shopping = [
 		{
@@ -352,17 +364,24 @@ test('sanitizeKitchenState and validateAppState preserve edited shopping rows in
 			quantity: 2,
 			unit: 'each',
 			checked: false,
-			sourceKey: 'week:2026-10-19'
+			sourceKey: 'week:2026-10-19',
+			requirementKey: 'lime::count',
+			requirementQuantity: 2
 		},
 		{
 			id: 'edited-1',
 			name: 'organic avocado',
-			quantity: 3,
+			quantity: 0.123456,
 			unit: 'bag',
 			checked: false,
+			category: 'Produce',
 			sourceKey: 'week:2026-10-19',
-			edited: true,
-			originKey: '5:count:avocado'
+			restockQuantity: 4,
+			restockUnit: 'each',
+			restockSample: false,
+			requirementKey: 'avocado::count',
+			requirementQuantity: 2,
+			customized: true
 		}
 	];
 
@@ -371,21 +390,27 @@ test('sanitizeKitchenState and validateAppState preserve edited shopping rows in
 	const sanitized = sanitizeKitchenState(base);
 	assert.equal(JSON.stringify(sanitized), JSON.stringify(base));
 	assert.equal(JSON.stringify(validated), JSON.stringify(base));
-	assert.equal('edited' in validated.shopping[0], false);
-	assert.equal('originKey' in validated.shopping[0], false);
+	assert.equal('customized' in validated.shopping[0], false);
 
-	// Reject control characters or >260 length at server boundary while clamping in guest storage
+	// Reject legacy \u0000 separator or control characters at server boundary while upgrading/sanitizing in guest storage
+	const legacySeparator = structuredClone(base);
+	legacySeparator.shopping[1].requirementKey = 'avocado\u0000count';
+	assert.equal(validateAppState(legacySeparator), null);
+	const sanitizedLegacy = sanitizeKitchenState(legacySeparator);
+	assert.ok(validateAppState(sanitizedLegacy));
+	assert.equal(sanitizedLegacy.shopping[1].requirementKey, 'avocado::count');
+
 	const nonPrintable = structuredClone(base);
-	nonPrintable.shopping[1].originKey = 'avocado\u0000count';
+	nonPrintable.shopping[1].requirementKey = 'avocado\u0007::count';
 	assert.equal(validateAppState(nonPrintable), null);
 	const sanitizedControl = sanitizeKitchenState(nonPrintable);
 	assert.ok(validateAppState(sanitizedControl));
-	assert.equal(sanitizedControl.shopping[1].originKey, 'avocado count');
+	assert.equal(sanitizedControl.shopping[1].requirementKey, 'avocado ::count');
 
 	const oversized = structuredClone(base);
-	oversized.shopping[1].originKey = 'o'.repeat(300);
+	oversized.shopping[1].requirementKey = 'o'.repeat(300);
 	assert.equal(validateAppState(oversized), null);
 	const sanitizedOversized = sanitizeKitchenState(oversized);
 	assert.ok(validateAppState(sanitizedOversized));
-	assert.equal(sanitizedOversized.shopping[1].originKey?.length, 260);
+	assert.equal(sanitizedOversized.shopping[1].requirementKey?.length, 260);
 });
