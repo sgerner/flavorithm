@@ -2077,3 +2077,231 @@ test('parseIngredientBatch preserves #97 meal-deduction quantities and #160 culi
 		]
 	);
 });
+
+test('count-scoped container and herb aliases match singular and plural forms without inventing package weights or stripping quick-add commas', () => {
+	const pairs: Array<[string, string, string]> = [
+		['jar', 'jars', 'count:jar'],
+		['bottle', 'bottles', 'count:bottle'],
+		['package', 'packages', 'count:package'],
+		['pkg', 'pkgs', 'count:package'],
+		['packet', 'packets', 'count:package'],
+		['pouch', 'pouches', 'count:pouch'],
+		['bag', 'bags', 'count:bag'],
+		['box', 'boxes', 'count:box'],
+		['carton', 'cartons', 'count:carton'],
+		['tub', 'tubs', 'count:tub'],
+		['container', 'containers', 'count:container'],
+		['stick', 'sticks', 'count:stick'],
+		['can', 'tins', 'count:can'],
+		['sprig', 'sprigs', 'count:sprig'],
+		['stalk', 'stalks', 'count:stalk'],
+		['leaf', 'leaves', 'count:leaf'],
+		['fillet', 'fillets', 'count:fillet'],
+		['sheet', 'sheets', 'count:sheet'],
+		['handful', 'handfuls', 'count:handful']
+	];
+
+	for (const [singular, plural, expectedDimension] of pairs) {
+		const left = unitInfo(singular);
+		const right = unitInfo(plural);
+		assert.equal(left.dimension, expectedDimension, `dimension mismatch for ${singular}`);
+		assert.deepEqual(right, left, `singular/plural mismatch for ${singular} vs ${plural}`);
+	}
+
+	const marinaraDinner = recipe({
+		servings: 4,
+		ingredients: [
+			{ name: 'marinara', quantity: 2, unit: 'jar' },
+			{ name: 'fresh thyme', quantity: 4, unit: 'sprig' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package' }
+		]
+	});
+
+	// Plural jar/sprig pantry lots cover singular recipe counts, while unweighted package never invents gram/oz weights.
+	const shopping = buildShoppingList(
+		[marinaraDinner],
+		[pantry('marinara', 2, 'jars'), pantry('thyme', 4, 'sprigs'), pantry('firm tofu', 400, 'g')],
+		[{ id: 'm1', date: '2026-11-20', slot: 'Dinner', recipeId: marinaraDinner.id, servings: 4 }],
+		new Date('2026-11-20T12:00:00Z')
+	);
+	assert.deepEqual(
+		shopping.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'firm tofu', quantity: 1, unit: 'package' }]
+	);
+
+	// Pantry quick-add keeps comma splitting and [Category] tags separate from recipe prep-note stripping.
+	assert.deepEqual(
+		parseIngredientLines('2 jars marinara [Pantry, sauces], 4 sprigs fresh basil [Produce]'),
+		[
+			{ name: 'marinara', quantity: 2, unit: 'jar', category: 'Pantry, sauces' },
+			{ name: 'fresh basil', quantity: 4, unit: 'sprig', category: 'Produce' }
+		]
+	);
+});
+
+test('explicitly sized packages canonicalize equivalent spellings, strip non-quantity modifiers, and never match a different package size by accident', () => {
+	// Equivalent package size spellings share one canonical package identity.
+	const can14 = unitInfo('can (14 oz)');
+	assert.deepEqual(can14, {
+		dimension: 'unit:can (14 oz)',
+		factor: 1,
+		display: 'can (14 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('cans (14 ounces)'), can14);
+	assert.deepEqual(unitInfo('can (14-ounce)'), can14);
+	assert.deepEqual(unitInfo('can (14 oz, drained and rinsed)'), can14);
+	assert.deepEqual(unitInfo('tins (net wt 14 oz)'), can14);
+
+	const pkg14 = unitInfo('package (14 oz)');
+	assert.deepEqual(unitInfo('packages (14-oz)'), pkg14);
+	assert.deepEqual(unitInfo('pkgs (14 ounces)'), pkg14);
+
+	// Non-quantity parenthetical modifiers collapse to the base unit rather than inventing a custom size.
+	assert.deepEqual(unitInfo('can (drained)'), unitInfo('can'));
+	assert.deepEqual(unitInfo('cans (drained and rinsed)'), unitInfo('can'));
+	assert.deepEqual(unitInfo('cups (packed)'), unitInfo('cup'));
+	assert.equal(normalizeName('chickpeas (15 oz)'), 'chickpea');
+	assert.equal(normalizeName('garbanzo beans (15 oz)'), 'chickpea');
+
+	// Different sizes, unsized containers, and raw mass/volume remain distinct dimensions.
+	assert.notEqual(unitInfo('can (14 oz)').dimension, unitInfo('can (28 oz)').dimension);
+	assert.notEqual(unitInfo('can (14 oz)').dimension, unitInfo('can').dimension);
+	assert.notEqual(unitInfo('can (14 oz)').dimension, unitInfo('oz').dimension);
+	assert.notEqual(unitInfo('package (14 oz)').dimension, unitInfo('package (16 oz)').dimension);
+	assert.notEqual(unitInfo('package (14 oz)').dimension, unitInfo('package').dimension);
+
+	// Quick-add ingredient parser preserves package sizes across post-unit, pre-unit, and adjacent forms.
+	assert.deepEqual(parseIngredientLine('2 cans (14 oz) crushed tomatoes [Canned]'), {
+		name: 'crushed tomatoes',
+		quantity: 2,
+		unit: 'can (14 oz)',
+		category: 'Canned'
+	});
+	assert.deepEqual(parseIngredientLine('2 (14-ounce) cans crushed tomatoes'), {
+		name: 'crushed tomatoes',
+		quantity: 2,
+		unit: 'can (14 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 (15 oz, drained) can chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 (drained) can chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 14-oz cans crushed tomatoes'), {
+		name: 'crushed tomatoes',
+		quantity: 2,
+		unit: 'can (14 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 can (drained) chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Pantry'
+	});
+
+	const chili14Oz = recipe({
+		id: 'chili-14',
+		title: 'Weeknight 14-oz Tomato Chili',
+		servings: 4,
+		ingredients: [
+			{ name: 'crushed tomatoes', quantity: 2, unit: 'can (14 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	});
+	const chili28Oz = recipe({
+		id: 'chili-28',
+		title: 'Sunday 28-oz Tomato Chili',
+		servings: 4,
+		ingredients: [
+			{ name: 'crushed tomatoes', quantity: 2, unit: 'can (28 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (16 oz)' }
+		]
+	});
+
+	const now = new Date('2026-11-21T12:00:00Z');
+	const initial = createInitialState();
+
+	// Ranking: 28-oz cans + 16-oz package in pantry must NOT satisfy the 14-oz recipe.
+	const rankedWithWrongSizes = rankRecipes(
+		[chili14Oz, chili28Oz],
+		[pantry('crushed tomatoes', 2, 'can (28 oz)'), pantry('firm tofu', 1, 'package (16 oz)')],
+		initial.preferences,
+		now
+	);
+	assert.equal(rankedWithWrongSizes[0].id, 'chili-28');
+
+	// Shopping list: 28-oz cans, unsized cans, and raw oz/g lots never cover 14-oz package demand,
+	// while an equivalent 'cans (14 ounces)' pantry lot reduces the 14-oz demand by 1.
+	const wrongSizeShopping = buildShoppingList(
+		[chili14Oz],
+		[
+			pantry('crushed tomatoes', 3, 'can (28 oz)'),
+			pantry('crushed tomatoes', 2, 'can'),
+			pantry('crushed tomatoes', 28, 'oz'),
+			pantry('firm tofu', 2, 'package (16 oz)'),
+			pantry('firm tofu', 500, 'g')
+		],
+		[{ id: 'm-14', date: '2026-11-21', slot: 'Dinner', recipeId: 'chili-14', servings: 4 }],
+		now
+	);
+	assert.deepEqual(
+		wrongSizeShopping
+			.map(({ name, quantity, unit }) => ({ name, quantity, unit }))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: 'crushed tomatoes', quantity: 2, unit: 'can (14 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
+
+	const matchingVariantShopping = buildShoppingList(
+		[chili14Oz],
+		[
+			pantry('crushed tomatoes', 1, 'cans (14 ounces)'),
+			pantry('crushed tomatoes', 2, 'can (28 oz)'),
+			pantry('firm tofu', 1, 'packages (14-oz)')
+		],
+		[{ id: 'm-14', date: '2026-11-21', slot: 'Dinner', recipeId: 'chili-14', servings: 4 }],
+		now
+	);
+	assert.deepEqual(
+		matchingVariantShopping.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'crushed tomatoes', quantity: 1, unit: 'can (14 oz)' }]
+	);
+
+	// Cooking deduction: completing chili-14 deducts only from the 14-oz lots and leaves 28-oz / 16-oz / unsized lots intact.
+	const mixedPantry = [
+		{ ...pantry('crushed tomatoes', 2, 'can (28 oz)'), id: 'tom-28' },
+		{ ...pantry('crushed tomatoes', 1, 'can'), id: 'tom-unsized' },
+		{ ...pantry('crushed tomatoes', 2, 'cans (14 ounces)'), id: 'tom-14' },
+		{ ...pantry('firm tofu', 1, 'package (16 oz)'), id: 'tofu-16' },
+		{ ...pantry('firm tofu', 1, 'packages (14-oz)'), id: 'tofu-14' }
+	];
+	const completed = completeMeal(
+		{
+			...initial,
+			pantry: mixedPantry,
+			recipes: [chili14Oz],
+			meals: [{ id: 'm-14', date: '2026-11-21', slot: 'Dinner', recipeId: 'chili-14', servings: 4 }]
+		},
+		'm-14',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-21T18:00:00Z')
+	);
+	const byId = new Map(completed.pantry.map((item) => [item.id, item]));
+	assert.equal(byId.get('tom-28')?.quantity, 2);
+	assert.equal(byId.get('tom-unsized')?.quantity, 1);
+	assert.equal(byId.get('tom-14')?.quantity, 0);
+	assert.equal(byId.get('tofu-16')?.quantity, 1);
+	assert.equal(byId.get('tofu-14')?.quantity, 0);
+});

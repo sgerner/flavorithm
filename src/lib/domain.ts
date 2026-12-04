@@ -18,8 +18,8 @@ function addUnits(
 	for (const alias of aliases) unitAliases[alias] = info;
 }
 
-addUnits('mass', 'metric', 1, 'g', ['g', 'gram', 'grams']);
-addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilogram', 'kilograms']);
+addUnits('mass', 'metric', 1, 'g', ['g', 'gr', 'gram', 'grams']);
+addUnits('mass', 'metric', 1000, 'kg', ['kg', 'kilo', 'kilos', 'kilogram', 'kilograms']);
 addUnits('mass', 'metric', 0.001, 'mg', ['mg', 'milligram', 'milligrams']);
 addUnits('mass', 'customary', 28.349523125, 'oz', ['oz', 'ounce', 'ounces']);
 addUnits('mass', 'customary', 453.59237, 'lb', ['lb', 'lbs', 'pound', 'pounds']);
@@ -31,8 +31,14 @@ addUnits('volume', 'metric', 1, 'ml', [
 	'millilitres'
 ]);
 addUnits('volume', 'metric', 1000, 'l', ['l', 'liter', 'liters', 'litre', 'litres']);
-addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'teaspoon', 'teaspoons']);
-addUnits('volume', 'customary', 14.78676478, 'tbsp', ['tbsp', 'tablespoon', 'tablespoons']);
+addUnits('volume', 'customary', 4.928921594, 'tsp', ['tsp', 'tsps', 'teaspoon', 'teaspoons']);
+addUnits('volume', 'customary', 14.78676478, 'tbsp', [
+	'tbsp',
+	'tbs',
+	'tbsps',
+	'tablespoon',
+	'tablespoons'
+]);
 addUnits('volume', 'customary', 236.5882365, 'cup', ['cup', 'cups']);
 addUnits('volume', 'customary', 29.5735295625, 'fl oz', [
 	'fl oz',
@@ -59,6 +65,9 @@ addUnits('count', 'count', 1, 'each', [
 	'large'
 ]);
 addUnits('count:bunch', 'count', 1, 'bunch', ['bunch', 'bunches']);
+addUnits('count:sprig', 'count', 1, 'sprig', ['sprig', 'sprigs']);
+addUnits('count:stalk', 'count', 1, 'stalk', ['stalk', 'stalks']);
+addUnits('count:leaf', 'count', 1, 'leaf', ['leaf', 'leaves']);
 addUnits('count:clove', 'count', 1, 'clove', ['clove', 'cloves']);
 addUnits('count:head', 'count', 1, 'head', [
 	'head',
@@ -71,15 +80,13 @@ addUnits('count:head', 'count', 1, 'head', [
 	'large heads'
 ]);
 addUnits('count:slice', 'count', 1, 'slice', ['slice', 'slices']);
-addUnits('count:can', 'count', 1, 'can', ['can', 'cans']);
-addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
-addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
-addUnits('count:stalk', 'count', 1, 'stalk', ['stalk', 'stalks']);
+addUnits('count:fillet', 'count', 1, 'fillet', ['fillet', 'fillets', 'filet', 'filets']);
+addUnits('count:sheet', 'count', 1, 'sheet', ['sheet', 'sheets']);
+addUnits('count:handful', 'count', 1, 'handful', ['handful', 'handfuls']);
+addUnits('count:can', 'count', 1, 'can', ['can', 'cans', 'tin', 'tins']);
 addUnits('count:jar', 'count', 1, 'jar', ['jar', 'jars']);
 addUnits('count:loaf', 'count', 1, 'loaf', ['loaf', 'loaves']);
-addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
 addUnits('count:bottle', 'count', 1, 'bottle', ['bottle', 'bottles']);
-addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
 addUnits('count:package', 'count', 1, 'package', [
 	'package',
 	'packages',
@@ -88,14 +95,26 @@ addUnits('count:package', 'count', 1, 'package', [
 	'packet',
 	'packets'
 ]);
-addUnits('count:sprig', 'count', 1, 'sprig', ['sprig', 'sprigs']);
-addUnits('count:stick', 'count', 1, 'stick', ['stick', 'sticks']);
+addUnits('count:pouch', 'count', 1, 'pouch', ['pouch', 'pouches']);
+addUnits('count:bag', 'count', 1, 'bag', ['bag', 'bags']);
+addUnits('count:box', 'count', 1, 'box', ['box', 'boxes']);
 addUnits('count:carton', 'count', 1, 'carton', ['carton', 'cartons']);
 addUnits('count:tub', 'count', 1, 'tub', ['tub', 'tubs']);
+addUnits('count:container', 'count', 1, 'container', ['container', 'containers']);
+addUnits('count:stick', 'count', 1, 'stick', ['stick', 'sticks']);
 addUnits('count:ear', 'count', 1, 'ear', ['ear', 'ears']);
-addUnits('count:fillet', 'count', 1, 'fillet', ['fillet', 'fillets', 'filet', 'filets']);
+addUnits('count:pinch', 'count', 1, 'pinch', ['pinch', 'pinches']);
+addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
 
 const sortedUnitAliases = Object.keys(unitAliases).sort((a, b) => b.length - a.length);
+const unitAliasesByFirstChar = new Map<string, string[]>();
+for (const alias of sortedUnitAliases) {
+	const first = alias[0];
+	if (!first) continue;
+	const bucket = unitAliasesByFirstChar.get(first);
+	if (bucket) bucket.push(alias);
+	else unitAliasesByFirstChar.set(first, [alias]);
+}
 
 const unicodeFractions: Record<string, number> = {
 	'¼': 1 / 4,
@@ -143,11 +162,17 @@ const ingredientAliases: Record<string, string> = {
 	potatoes: 'potato',
 	'boneless chicken thighs': 'chicken thigh',
 	'chicken thighs': 'chicken thigh',
+	'fresh basil': 'basil',
+	'fresh chives': 'chives',
+	'fresh cilantro': 'cilantro',
+	'fresh dill': 'dill',
+	'fresh mint': 'mint',
+	'fresh oregano': 'oregano',
 	'fresh parsley': 'parsley',
 	'fresh rosemary': 'rosemary',
+	'fresh sage': 'sage',
+	'fresh tarragon': 'tarragon',
 	'fresh thyme': 'thyme',
-	'fresh mint': 'mint',
-	'fresh dill': 'dill',
 	'extra virgin olive oil': 'olive oil',
 	'extra-virgin olive oil': 'olive oil',
 	'plain greek yogurt': 'greek yogurt',
@@ -252,24 +277,32 @@ function cleanText(value: string): string {
 
 function stripParentheticals(cleaned: string): string {
 	if (!cleaned.includes('(') && !cleaned.includes(')')) return cleaned;
-	let withoutParens = '';
-	let cursor = 0;
-	while (cursor < cleaned.length) {
-		const open = cleaned.indexOf('(', cursor);
-		if (open === -1) {
-			withoutParens += cleaned.slice(cursor);
-			break;
+	let out = '';
+	let depth = 0;
+	let unclosedSegment = '';
+	for (let i = 0; i < cleaned.length; i += 1) {
+		const ch = cleaned[i];
+		if (ch === '(') {
+			if (depth === 0) unclosedSegment = '(';
+			else unclosedSegment += ch;
+			depth += 1;
+		} else if (ch === ')' && depth > 0) {
+			depth -= 1;
+			if (depth === 0) {
+				unclosedSegment = '';
+				out += ' ';
+			} else {
+				unclosedSegment += ch;
+			}
+		} else if (depth > 0) {
+			unclosedSegment += ch;
+		} else {
+			out += ch;
 		}
-		const close = cleaned.indexOf(')', open + 1);
-		if (close === -1) {
-			withoutParens += cleaned.slice(cursor);
-			break;
-		}
-		withoutParens += `${cleaned.slice(cursor, open)} `;
-		cursor = close + 1;
 	}
-	const trimmedWithoutParens = cleanText(withoutParens);
-	if (trimmedWithoutParens) return trimmedWithoutParens;
+	if (depth > 0) out += unclosedSegment;
+	const stripped = cleanText(out);
+	if (stripped) return stripped;
 	return cleanText(cleaned.replaceAll('(', ' ').replaceAll(')', ' '));
 }
 
@@ -363,90 +396,182 @@ export function normalizeName(name: string): string {
 	return ingredientAliases[singular] ?? singular;
 }
 
-const sizeAdjectiveUnits = new Set(['small', 'medium', 'large']);
-
-const nonQuantityUnitModifiers = new Set([
+const UNIT_ANNOTATION_MODIFIER_WORDS = new Set([
 	...nonIdentityModifiers,
-	'and',
-	'or',
-	'&',
+	'washed',
 	'packed',
-	'lightly',
 	'firmly',
+	'lightly',
 	'loosely',
+	'tightly',
 	'heaping',
 	'heaped',
 	'level',
 	'scant',
 	'rounded',
+	'generous',
 	'melted',
 	'softened',
 	'sifted',
 	'crushed',
 	'mashed',
+	'pressed',
+	'cubed',
+	'seeded',
+	'pitted',
+	'thawed',
+	'defrosted',
 	'unopened',
 	'opened',
 	'chilled',
-	'warmed'
+	'warmed',
+	'cooled',
+	'optional',
+	'well',
+	'and',
+	'or',
+	'&'
 ]);
-nonQuantityUnitModifiers.delete('baby');
+UNIT_ANNOTATION_MODIFIER_WORDS.delete('baby');
 
-function splitUnitParentheticals(cleaned: string): { base: string; parens: string[] } | undefined {
-	if (!cleaned.includes('(') && !cleaned.includes(')')) return undefined;
-	const baseParts: string[] = [];
-	const parens: string[] = [];
-	let cursor = 0;
-	while (cursor < cleaned.length) {
-		const open = cleaned.indexOf('(', cursor);
-		if (open === -1) {
-			const tail = cleaned.slice(cursor);
-			if (tail.includes(')')) return undefined;
-			baseParts.push(tail);
-			break;
-		}
-		const prefix = cleaned.slice(cursor, open);
-		if (prefix.includes(')')) return undefined;
-		const close = cleaned.indexOf(')', open + 1);
-		if (close === -1) return undefined;
-		const rawInner = cleaned.slice(open + 1, close);
-		if (rawInner.includes('(')) return undefined;
-		baseParts.push(prefix);
-		const inner = cleanText(rawInner);
-		if (inner) parens.push(inner);
-		cursor = close + 1;
-	}
-	return {
-		base: cleanText(baseParts.join(' ')),
-		parens
-	};
+const SIZED_CONTAINER_BASES = new Set([
+	'can',
+	'cans',
+	'tin',
+	'tins',
+	'jar',
+	'jars',
+	'bottle',
+	'bottles',
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets',
+	'pack',
+	'packs',
+	'pouch',
+	'pouches',
+	'bag',
+	'bags',
+	'box',
+	'boxes',
+	'carton',
+	'cartons',
+	'tub',
+	'tubs',
+	'container',
+	'containers'
+]);
+
+const sortedSizedContainerBases = [...SIZED_CONTAINER_BASES].sort((a, b) => b.length - a.length);
+
+const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
+
+function singularizeCustomUnitBase(base: string): string {
+	const known = unitAliases[base];
+	if (known && !MODIFIER_UNIT_ALIASES.has(base)) return known.display;
+	if (!/^[a-z][a-z\s-]*$/.test(base)) return base;
+	if (base.endsWith('ies') && base.length > 4) return `${base.slice(0, -3)}y`;
+	if (/(?:ches|shes|xes|zes|ses)$/.test(base) && base.length > 4) return base.slice(0, -2);
+	if (base.endsWith('s') && !base.endsWith('ss') && base.length > 3) return base.slice(0, -1);
+	return base;
 }
 
-function normalizeUnitAnnotation(inner: string): string | undefined {
-	const keptClauses: string[] = [];
-	for (const rawClause of inner.split(',')) {
-		const clause = cleanText(rawClause);
-		if (!clause) continue;
-		const tokens = clause.split(' ').filter(Boolean);
-		if (tokens.length > 0 && tokens.every((token) => nonQuantityUnitModifiers.has(token))) {
-			continue;
-		}
-		keptClauses.push(clause);
+function splitUnitParentheticals(value: string): { base: string; groups: string[] } | undefined {
+	const firstOpen = value.indexOf('(');
+	if (firstOpen <= 0) return undefined;
+	const base = cleanText(value.slice(0, firstOpen));
+	if (!base) return undefined;
+	const groups: string[] = [];
+	let cursor = firstOpen;
+	while (cursor < value.length) {
+		while (cursor < value.length && value[cursor] === ' ') cursor += 1;
+		if (cursor >= value.length) break;
+		if (value[cursor] !== '(') return undefined;
+		const closeIdx = value.indexOf(')', cursor + 1);
+		if (closeIdx < 0) return undefined;
+		const inner = value.slice(cursor + 1, closeIdx);
+		if (inner.includes('(')) return undefined;
+		const cleanedInner = cleanText(inner);
+		if (cleanedInner) groups.push(cleanedInner);
+		cursor = closeIdx + 1;
 	}
-	if (keptClauses.length === 0) return undefined;
-	if (keptClauses.length === 1) {
-		const single = keptClauses[0].replace(/([\d¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])-(?=[a-z])/g, '$1 ');
-		const parsed = parseLeadingQuantity(single);
-		if (parsed && parsed.quantity > 0) {
-			const restUnit = cleanText(parsed.rest);
-			if (restUnit && /^[a-z][a-z.\s]*$/.test(restUnit)) {
-				const aliasInfo = unitAliases[restUnit];
-				const canonicalInnerUnit =
-					aliasInfo && !sizeAdjectiveUnits.has(restUnit) ? aliasInfo.display : restUnit;
-				return `${parsed.quantity} ${canonicalInnerUnit}`;
+	return groups.length > 0 ? { base, groups } : undefined;
+}
+
+function isPureUnitAnnotationModifier(clause: string): boolean {
+	const tokens = clause.replace(/[-_]+/g, ' ').split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return true;
+	let sawMeaningfulModifier = false;
+	for (const token of tokens) {
+		if (!UNIT_ANNOTATION_MODIFIER_WORDS.has(token)) return false;
+		if (token !== 'and' && token !== 'or' && token !== '&' && token !== 'well') {
+			sawMeaningfulModifier = true;
+		}
+	}
+	return sawMeaningfulModifier;
+}
+
+function normalizeQuantityUnitClause(rawClause: string): string | undefined {
+	let working = rawClause
+		.trim()
+		.replace(/^(?:net\s+wt\.?|net\s+weight|about|approx\.?|approximately)\s+/i, '')
+		.trim();
+	if (!working) return undefined;
+
+	const normalized = normalizeGroupedDigits(working);
+	const commaDecimalMatch = /^(\d+),(\d{1,2})(?=\s|-|[a-zA-Z]|$)/.exec(normalized);
+	const parsedQty = commaDecimalMatch
+		? {
+				value: Number(`${commaDecimalMatch[1]}.${commaDecimalMatch[2]}`),
+				length: commaDecimalMatch[0].length
 			}
+		: consumeSingleNumber(normalized);
+	if (!parsedQty || !(parsedQty.value > 0)) return undefined;
+
+	let rest = normalized
+		.slice(parsedQty.length)
+		.replace(/^[\s\-–—]+/, '')
+		.trim();
+	if (!rest) return undefined;
+
+	const slashIdx = rest.indexOf('/');
+	if (slashIdx > 0) {
+		const afterSlash = rest.slice(slashIdx + 1).trim();
+		if (consumeSingleNumber(afterSlash)) {
+			rest = rest.slice(0, slashIdx).trim();
 		}
 	}
-	return keptClauses.join(', ');
+
+	const normalizedUnitRest = rest.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+	const candidateAliases = normalizedUnitRest
+		? (unitAliasesByFirstChar.get(normalizedUnitRest[0]) ?? [])
+		: [];
+
+	for (const alias of candidateAliases) {
+		if (MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		const info = unitAliases[alias];
+		if (info.dimension !== 'mass' && info.dimension !== 'volume') continue;
+		if (!normalizedUnitRest.startsWith(alias)) continue;
+		const tail = normalizedUnitRest.slice(alias.length).replace(/^\.+/, '').trim();
+		if (!tail || isPureUnitAnnotationModifier(tail)) {
+			return `${roundParsedQuantity(parsedQty.value)} ${info.display}`;
+		}
+	}
+	return undefined;
+}
+
+function normalizeUnitAnnotation(inner: string): string[] {
+	const normalizedClauses: string[] = [];
+	for (const rawPart of inner.split(/[,;]+/)) {
+		const clause = cleanText(rawPart);
+		if (!clause || isPureUnitAnnotationModifier(clause)) continue;
+		const quantityClause = normalizeQuantityUnitClause(clause);
+		normalizedClauses.push(quantityClause ?? clause);
+	}
+	return normalizedClauses;
 }
 
 export const CANONICAL_PANTRY_CATEGORIES = [
@@ -578,12 +703,14 @@ const exactCategoryByNormalizedName: Record<string, string> = {
 	raspberry: 'Produce',
 	raspberries: 'Produce',
 	rosemary: 'Produce',
+	sage: 'Produce',
 	scallion: 'Produce',
 	shallot: 'Produce',
 	shallots: 'Produce',
 	spinach: 'Produce',
 	strawberry: 'Produce',
 	strawberries: 'Produce',
+	tarragon: 'Produce',
 	thyme: 'Produce',
 	tomato: 'Produce',
 	zucchini: 'Produce',
@@ -773,7 +900,14 @@ export function inferIngredientCategory(rawName: string, unit?: string): string 
 	const normalized = normalizeName(extracted.name);
 	const cleanedUnit = unit ? cleanText(unit) : '';
 	const isCanUnit =
-		cleanedUnit === 'can' || cleanedUnit === 'cans' || cleanedUnit.startsWith('can ');
+		cleanedUnit === 'can' ||
+		cleanedUnit === 'cans' ||
+		cleanedUnit === 'tin' ||
+		cleanedUnit === 'tins' ||
+		cleanedUnit.startsWith('can ') ||
+		cleanedUnit.startsWith('cans ') ||
+		cleanedUnit.startsWith('tin ') ||
+		cleanedUnit.startsWith('tins ');
 
 	// Keep shelf-stable baking/dry staples in Pantry
 	if (
@@ -795,11 +929,18 @@ export function inferIngredientCategory(rawName: string, unit?: string): string 
 		return 'Canned goods';
 	}
 	if (
-		/\b(?:dried|ground)\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|ginger)\b/.test(
+		/\b(?:dried|ground)\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|tarragon|ginger)\b/.test(
 			cleanedRaw
 		)
 	) {
 		return 'Spices';
+	}
+	if (
+		/\bfresh\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|tarragon|chives|cilantro|ginger)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Produce';
 	}
 
 	const direct =
@@ -862,46 +1003,41 @@ export function inferIngredientCategory(rawName: string, unit?: string): string 
 	return 'Pantry';
 }
 
+export function lookupUnitInfo(unit: string): UnitInfo | undefined {
+	const cleaned = cleanText(unit);
+	return cleaned ? unitAliases[cleaned] : undefined;
+}
+
 export function unitInfo(unit: string): UnitInfo {
 	const cleaned = cleanText(unit);
-	if (unitAliases[cleaned]) return unitAliases[cleaned];
-	const segmented = splitUnitParentheticals(cleaned);
+	const direct = unitAliases[cleaned];
+	if (direct) return direct;
+
+	const segmented = cleaned.includes('(') ? splitUnitParentheticals(cleaned) : undefined;
 	if (segmented) {
-		const keptAnnotations = segmented.parens
-			.map((inner) => normalizeUnitAnnotation(inner))
-			.filter((item): item is string => item !== undefined);
-		if (keptAnnotations.length === 0) {
-			if (segmented.base && /^[a-z][a-z.\s-]*$/.test(segmented.base)) {
-				return (
-					unitAliases[segmented.base] ?? {
-						dimension: `unit:${segmented.base}`,
-						factor: 1,
-						display: segmented.base,
-						system: 'custom'
-					}
-				);
-			}
-		} else {
-			let canonicalBase = segmented.base;
-			if (canonicalBase) {
-				const baseAlias = unitAliases[canonicalBase];
-				if (baseAlias && !sizeAdjectiveUnits.has(canonicalBase)) {
-					canonicalBase = baseAlias.display;
-				} else if (/^[a-z][a-z.\s-]*$/.test(canonicalBase)) {
-					canonicalBase = singularizePhrase(canonicalBase);
-				}
-			}
-			const annotationSuffix = keptAnnotations.map((item) => `(${item})`).join(' ');
-			const canonicalDisplay = canonicalBase
-				? `${canonicalBase} ${annotationSuffix}`
-				: annotationSuffix;
+		const annotations: string[] = [];
+		for (const group of segmented.groups) {
+			annotations.push(...normalizeUnitAnnotation(group));
+		}
+		if (annotations.length === 0) {
+			const baseInfo = unitAliases[segmented.base];
+			if (baseInfo) return baseInfo;
+			const canonicalBase = singularizeCustomUnitBase(segmented.base);
 			return {
-				dimension: `unit:${canonicalDisplay}`,
+				dimension: `unit:${canonicalBase}`,
 				factor: 1,
-				display: canonicalDisplay,
+				display: canonicalBase || 'each',
 				system: 'custom'
 			};
 		}
+		const canonicalBase = singularizeCustomUnitBase(segmented.base);
+		const canonicalDisplay = `${canonicalBase} (${annotations.join(', ')})`;
+		return {
+			dimension: `unit:${canonicalDisplay}`,
+			factor: 1,
+			display: canonicalDisplay,
+			system: 'custom'
+		};
 	}
 	return {
 		dimension: `unit:${cleaned}`,
@@ -929,7 +1065,6 @@ function minReadableShoppingQuantity(unit: UnitInfo): number {
 	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
 }
 
-const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
 const COMPOUND_EGG_SECOND_WORDS = new Set([
 	'white',
 	'whites',
@@ -1203,8 +1338,16 @@ function computeThousandsMask(text: string): Uint8Array {
 function normalizeGroupedDigits(text: string): string {
 	if (!text.includes(',')) return text;
 	const mask = computeThousandsMask(text);
-	let out = '';
-	for (let i = 0; i < text.length; i += 1) {
+	let firstMasked = -1;
+	for (let i = 0; i < mask.length; i += 1) {
+		if (mask[i] === 1) {
+			firstMasked = i;
+			break;
+		}
+	}
+	if (firstMasked === -1) return text;
+	let out = text.slice(0, firstMasked);
+	for (let i = firstMasked + 1; i < text.length; i += 1) {
 		if (mask[i] === 1) continue;
 		out += text[i];
 	}
@@ -1394,7 +1537,14 @@ function consumeSingleNumber(text: string): { value: number; length: number } | 
 	return undefined;
 }
 
+function canStartQuantity(text: string): boolean {
+	if (!text) return false;
+	const first = text[0];
+	return isAsciiDigit(first) || first === '.' || first in unicodeFractions;
+}
+
 function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
+	if (!canStartQuantity(text)) return undefined;
 	const normalized = normalizeGroupedDigits(text);
 	const first = consumeSingleNumber(normalized);
 	if (!first || !Number.isFinite(first.value)) return undefined;
@@ -1457,6 +1607,20 @@ function isCompoundWholeName(text: string): boolean {
 	return COMPOUND_WHOLE_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 5));
 }
 
+function matchLeadingContainerBase(text: string): { base: string; rest: string } | undefined {
+	const trimmed = text.trim();
+	if (!trimmed) return undefined;
+	const lower = trimmed.toLowerCase();
+	for (const candidate of sortedSizedContainerBases) {
+		if (!lower.startsWith(candidate)) continue;
+		const after = trimmed.slice(candidate.length);
+		if (!/^\.?\s+/.test(after)) continue;
+		const name = cleanCandidateName(after);
+		if (name) return { base: candidate, rest: name };
+	}
+	return undefined;
+}
+
 function matchParenthesizedUnit(text: string): { unit: string; name: string } | undefined {
 	if (!text.startsWith('(')) return undefined;
 	const closeIdx = text.indexOf(')');
@@ -1466,10 +1630,54 @@ function matchParenthesizedUnit(text: string): { unit: string; name: string } | 
 	const afterParen = text.slice(closeIdx + 1);
 	if (!afterParen.startsWith(' ') && !afterParen.startsWith('\t')) return undefined;
 	const rawUnit = cleanText(inner).slice(0, 40).trim();
+	if (!rawUnit) return undefined;
+
+	const annotations = normalizeUnitAnnotation(rawUnit);
+	const hasSizeAnnotation = annotations.some((entry) =>
+		Boolean(normalizeQuantityUnitClause(entry))
+	);
+	if (annotations.length === 0 || hasSizeAnnotation) {
+		const containerAfterParen = matchLeadingContainerBase(afterParen);
+		if (containerAfterParen) {
+			const resolvedContainer = unitInfo(`${containerAfterParen.base} (${rawUnit})`);
+			return {
+				unit: resolvedContainer.display.slice(0, 40),
+				name: containerAfterParen.rest
+			};
+		}
+	}
+
 	const candidateName = cleanCandidateName(afterParen);
-	if (!rawUnit || !candidateName) return undefined;
+	if (!candidateName) return undefined;
 	const resolved = unitInfo(rawUnit);
 	return { unit: resolved.display.slice(0, 40), name: candidateName };
+}
+
+function matchAdjacentSizedContainer(text: string): { unit: string; name: string } | undefined {
+	if (!canStartQuantity(text)) return undefined;
+	const normalized = normalizeGroupedDigits(text);
+	const qty = consumeSingleNumber(normalized);
+	if (!qty || !(qty.value > 0)) return undefined;
+	const afterQty = normalized.slice(qty.length).replace(/^[\s\-–—]+/, '');
+	if (!afterQty) return undefined;
+	const lowerAfterQty = afterQty.toLowerCase();
+	const candidateAliases = unitAliasesByFirstChar.get(lowerAfterQty[0]) ?? [];
+	for (const alias of candidateAliases) {
+		if (MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		const info = unitAliases[alias];
+		if (info.dimension !== 'mass' && info.dimension !== 'volume') continue;
+		if (!lowerAfterQty.startsWith(alias)) continue;
+		const afterSizeUnit = afterQty.slice(alias.length);
+		if (!/^\.?\s+/.test(afterSizeUnit)) continue;
+		const container = matchLeadingContainerBase(afterSizeUnit.replace(/^\.?\s+/, ''));
+		if (container) {
+			const resolved = unitInfo(
+				`${container.base} (${roundParsedQuantity(qty.value)} ${info.display})`
+			);
+			return { unit: resolved.display.slice(0, 40), name: container.rest };
+		}
+	}
+	return undefined;
 }
 
 function matchUnitAlias(
@@ -1478,34 +1686,50 @@ function matchUnitAlias(
 ): { unit: string; name: string } | undefined {
 	const parenMatch = matchParenthesizedUnit(text);
 	if (parenMatch) return parenMatch;
+	if (!text) return undefined;
 
 	const lowerText = text.toLowerCase();
-	for (const alias of sortedUnitAliases) {
+	const candidateAliases = unitAliasesByFirstChar.get(lowerText[0]) ?? [];
+	for (const alias of candidateAliases) {
 		if (excludeModifiers && MODIFIER_UNIT_ALIASES.has(alias)) continue;
+		if (!lowerText.startsWith(alias)) continue;
 		if (alias === 'whole' && isCompoundWholeName(text)) continue;
 		if ((alias === 'egg' || alias === 'eggs') && isCompoundEggName(text)) continue;
-		if (!lowerText.startsWith(alias)) continue;
 		const afterAlias = text.slice(alias.length);
 		if (!/^\.?\s+/.test(afterAlias)) continue;
-		let rawAfterAlias = afterAlias.replace(/^\.?\s+/, '').trim();
-		let unit = unitAliases[alias].display;
-		if (rawAfterAlias.startsWith('(')) {
-			const closeIndex = rawAfterAlias.indexOf(')');
-			if (closeIndex !== -1 && !rawAfterAlias.slice(1, closeIndex).includes('(')) {
-				const parenGroup = rawAfterAlias.slice(0, closeIndex + 1);
-				const afterParen = rawAfterAlias.slice(closeIndex + 1).trim();
-				if (afterParen) {
-					rawAfterAlias = afterParen;
-					if (unitAliases[alias].system === 'count') {
-						unit = unitInfo(`${unit} ${parenGroup}`).display.slice(0, 40) || unit;
+		const trimmedAfterAlias = afterAlias.replace(/^\.?\s+/, '');
+		if (
+			unitAliases[alias].system === 'count' &&
+			!MODIFIER_UNIT_ALIASES.has(alias) &&
+			trimmedAfterAlias.startsWith('(')
+		) {
+			const closeIdx = trimmedAfterAlias.indexOf(')');
+			if (closeIdx > 1 && !trimmedAfterAlias.slice(1, closeIdx).includes('(')) {
+				const parenPart = trimmedAfterAlias.slice(0, closeIdx + 1);
+				const afterParen = trimmedAfterAlias.slice(closeIdx + 1);
+				if (afterParen.startsWith(' ') || afterParen.startsWith('\t')) {
+					const nameAfterParen = cleanCandidateName(afterParen);
+					if (nameAfterParen) {
+						const inner = cleanText(parenPart.slice(1, -1));
+						const annotations = normalizeUnitAnnotation(inner);
+						const hasSizeAnnotation = annotations.some((entry) =>
+							Boolean(normalizeQuantityUnitClause(entry))
+						);
+						if (annotations.length === 0 || hasSizeAnnotation || SIZED_CONTAINER_BASES.has(alias)) {
+							const combined = unitInfo(`${unitAliases[alias].display} ${parenPart}`);
+							return {
+								unit: combined.display.slice(0, 40),
+								name: nameAfterParen
+							};
+						}
 					}
 				}
 			}
 		}
-		const candidateName = cleanCandidateName(rawAfterAlias);
+		const candidateName = cleanCandidateName(afterAlias);
 		if (candidateName) {
 			return {
-				unit,
+				unit: unitAliases[alias].display,
 				name: candidateName
 			};
 		}
@@ -1593,7 +1817,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 		}
 	}
 
-	const matchedUnit = matchUnitAlias(rest, false);
+	const matchedUnit = matchUnitAlias(rest, false) ?? matchAdjacentSizedContainer(rest);
 	if (matchedUnit) {
 		return {
 			name: matchedUnit.name,
