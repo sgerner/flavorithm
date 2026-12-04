@@ -14,31 +14,28 @@ import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 
 const MAX_IMPORT_REQUEST_BYTES = 64_000;
 
-const recipeImportRequestSchema = z
-	.object({
-		url: z.string().trim().min(1).max(2_048).optional(),
-		sourceUrl: z.string().trim().min(1).max(2_048).optional(),
-		notes: z.string().trim().max(20_000).optional(),
-		provider: z
-			.string()
-			.regex(/^[a-z0-9-]{1,100}$/)
-			.optional(),
-		model: z.string().trim().max(200).optional(),
-		reasoning: z
-			.object({
-				effort: z
-					.string()
-					.regex(/^[a-z_]{1,24}$/)
-					.optional(),
-				enabled: z.boolean().optional(),
-				budgetTokens: z.number().int().min(0).max(32_768).optional()
-			})
-			.optional(),
-		apiKey: z.string().max(1_000).optional(),
-		connectionId: z.string().max(100).optional(),
-		usePersonalAI: z.boolean().optional()
-	})
-	.refine((data) => Boolean(data.url || data.sourceUrl));
+const recipeImportRequestSchema = z.object({
+	url: z.string().trim().min(1).max(2_048),
+	notes: z.string().trim().max(20_000).optional(),
+	provider: z
+		.string()
+		.regex(/^[a-z0-9-]{1,100}$/)
+		.optional(),
+	model: z.string().trim().max(200).optional(),
+	reasoning: z
+		.object({
+			effort: z
+				.string()
+				.regex(/^[a-z_]{1,24}$/)
+				.optional(),
+			enabled: z.boolean().optional(),
+			budgetTokens: z.number().int().min(0).max(32_768).optional()
+		})
+		.optional(),
+	apiKey: z.string().max(1_000).optional(),
+	connectionId: z.string().max(100).optional(),
+	usePersonalAI: z.boolean().optional()
+});
 
 export type RecipeImportRouteOptions = {
 	pageFetcher?: SecureRecipePageFetcher;
@@ -105,8 +102,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 
 		const result = await importRecipeFromUrl(
 			{
-				...(payload.url ? { url: payload.url } : {}),
-				...(payload.sourceUrl ? { sourceUrl: payload.sourceUrl } : {}),
+				url: payload.url,
 				...(payload.notes ? { notes: payload.notes } : {}),
 				authenticated: true,
 				runFallback: async (execute) => {
@@ -195,9 +191,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 
 					if (provider === 'chatgpt') {
 						const accountId = payload.connectionId?.trim() ?? '';
-						if (!accountId || accountId === HOST_CONNECTION_ID) {
-							return { handled: false as const };
-						}
+						if (!accountId) return { handled: false as const };
 						isChatGPTProvider = true;
 						personalAccountId = accountId;
 						if (!getChatGPTAccount(currentUser.id, accountId)) {

@@ -208,110 +208,398 @@ const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
 const TRAILING_PREP_PATTERN =
 	/,\s*(?:(?:finely|roughly|coarsely|thinly|thickly|freshly|lightly|well)\s+)?(?:chopped|diced|minced|sliced|grated|shredded|crushed|peeled|seeded|cored|halved|quartered|cubed|julienned|torn|trimmed|rinsed|drained|drained and rinsed|rinsed and drained|melted|softened|beaten|whisked|sifted|toasted|roasted|warmed|cooled|chilled|thawed|divided|optional|to taste|as needed|for serving|for garnish|for drizzling|for dusting|for greasing|room temperature|at room temperature|plus more\b[^,]*).*$/i;
 
-export function isPublicHttpsRecipeUrl(value: string, maxLength = 2_048): boolean {
-	const trimmed = value.trim();
-	if (!trimmed || trimmed.length > maxLength || /\s/.test(trimmed)) return false;
-	let parsed: URL;
-	try {
-		parsed = new URL(trimmed);
-	} catch {
-		return false;
+export type ExtractedRecipeUrl = {
+	url: string | null;
+	notes: string;
+	urlCount: number;
+	hasUnsupportedScheme: boolean;
+};
+
+const NON_HTTP_COLON_SCHEMES = [
+	'javascript:',
+	'data:',
+	'vbscript:',
+	'mailto:',
+	'tel:',
+	'blob:',
+	'about:'
+];
+
+function isScannerWhitespace(code: number): boolean {
+	return (
+		code <= 32 ||
+		code === 0x00a0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
+		code === 0xfeff
+	);
+}
+
+function isAsciiSchemeAlpha(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiSchemeChar(code: number): boolean {
+	return (
+		isAsciiSchemeAlpha(code) ||
+		(code >= 48 && code <= 57) ||
+		code === 43 ||
+		code === 45 ||
+		code === 46
+	);
+}
+
+function isLeadingUrlWrapper(ch: string): boolean {
+	return ch === '(' || ch === '<' || ch === '"' || ch === "'" || ch === '[';
+}
+
+function isTrailingUrlPunctuation(ch: string): boolean {
+	return (
+		ch === '.' ||
+		ch === ',' ||
+		ch === '!' ||
+		ch === '?' ||
+		ch === ';' ||
+		ch === ':' ||
+		ch === '"' ||
+		ch === "'" ||
+		ch === '>'
+	);
+}
+
+function isMatchingWrapperPair(open: string, close: string): boolean {
+	return (
+		(open === '(' && close === ')') ||
+		(open === '[' && close === ']') ||
+		(open === '<' && close === '>') ||
+		(open === '"' && close === '"') ||
+		(open === "'" && close === "'")
+	);
+}
+
+function startsWithAsciiIgnoreCase(value: string, prefix: string): boolean {
+	if (value.length < prefix.length) return false;
+	for (let i = 0; i < prefix.length; i += 1) {
+		let code = value.charCodeAt(i);
+		if (code >= 65 && code <= 90) code += 32;
+		if (code !== prefix.charCodeAt(i)) return false;
 	}
-	if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
-		return false;
-	}
-	const rawHost = parsed.hostname.toLowerCase();
-	const hostname =
-		rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+	return true;
+}
+
+function detectTokenScheme(candidate: string): 'http' | 'other' | 'none' {
 	if (
-		!hostname ||
-		hostname.endsWith('.') ||
-		hostname === 'localhost' ||
-		hostname.endsWith('.localhost') ||
-		hostname.endsWith('.local')
+		startsWithAsciiIgnoreCase(candidate, 'https://') ||
+		startsWithAsciiIgnoreCase(candidate, 'http://')
 	) {
-		return false;
+		return 'http';
 	}
-	if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
-		return isPublicIpv6Literal(hostname);
+	for (const prefix of NON_HTTP_COLON_SCHEMES) {
+		if (startsWithAsciiIgnoreCase(candidate, prefix)) return 'other';
 	}
-	if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) {
-		return isPublicIpv4Literal(hostname);
-	}
-	return true;
-}
-
-function isPublicIpv4Literal(hostname: string): boolean {
-	const parts = hostname.split('.').map(Number);
-	if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255))
-		return false;
-	const [a, b, c] = parts;
-	if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-	if (a === 100 && b >= 64 && b <= 127) return false;
-	if (a === 169 && b === 254) return false;
-	if (a === 172 && b >= 16 && b <= 31) return false;
-	if (a === 192 && (b === 0 || b === 168)) return false;
-	if (a === 192 && b === 88 && c === 99) return false;
-	if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
-	if (a === 203 && b === 0 && c === 113) return false;
-	return true;
-}
-
-function isPublicIpv6Literal(hostname: string): boolean {
-	if (hostname.includes('%')) return false;
-	let normalized = hostname.toLowerCase();
-	if (normalized.includes('.')) {
-		const lastColon = normalized.lastIndexOf(':');
-		if (lastColon < 0) return false;
-		const ipv4Tail = normalized.slice(lastColon + 1);
-		const parts = ipv4Tail.split('.').map(Number);
-		if (
-			parts.length !== 4 ||
-			parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
-		) {
-			return false;
+	if (candidate.length > 3 && isAsciiSchemeAlpha(candidate.charCodeAt(0))) {
+		let idx = 1;
+		while (idx < candidate.length && idx < 32 && isAsciiSchemeChar(candidate.charCodeAt(idx))) {
+			idx += 1;
 		}
-		const high = ((parts[0] << 8) | parts[1]).toString(16);
-		const low = ((parts[2] << 8) | parts[3]).toString(16);
-		normalized = `${normalized.slice(0, lastColon)}:${high}:${low}`;
+		if (
+			idx < candidate.length - 2 &&
+			candidate.charCodeAt(idx) === 58 &&
+			candidate.charCodeAt(idx + 1) === 47 &&
+			candidate.charCodeAt(idx + 2) === 47
+		) {
+			return 'other';
+		}
 	}
-	const halves = normalized.split('::');
-	if (halves.length > 2) return false;
-	const left = halves[0] ? halves[0].split(':') : [];
-	const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-	const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
-	if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && fill < 1)) {
-		return false;
+	return 'none';
+}
+
+function unwrapUrlToken(raw: string): {
+	candidate: string;
+	removeStart: number;
+	removeEnd: number;
+} {
+	let start = 0;
+	let end = raw.length;
+	while (start < end && isLeadingUrlWrapper(raw[start])) start += 1;
+
+	let openParens = 0;
+	let closeParens = 0;
+	let openBrackets = 0;
+	let closeBrackets = 0;
+	for (let i = start; i < end; i += 1) {
+		const ch = raw[i];
+		if (ch === '(') openParens += 1;
+		else if (ch === ')') closeParens += 1;
+		else if (ch === '[') openBrackets += 1;
+		else if (ch === ']') closeBrackets += 1;
 	}
-	const groups = [...left, ...Array.from({ length: fill }, () => '0'), ...right];
-	if (groups.length !== 8 || groups.some((group) => !/^[a-f\d]{1,4}$/.test(group))) {
-		return false;
+
+	while (end > start) {
+		const ch = raw[end - 1];
+		if (ch === ')') {
+			if (closeParens > openParens) {
+				closeParens -= 1;
+				end -= 1;
+				continue;
+			}
+			break;
+		}
+		if (ch === ']') {
+			if (closeBrackets > openBrackets) {
+				closeBrackets -= 1;
+				end -= 1;
+				continue;
+			}
+			break;
+		}
+		if (isTrailingUrlPunctuation(ch)) {
+			end -= 1;
+			continue;
+		}
+		break;
 	}
-	const parsed = groups.reduce((result, group) => (result << 16n) | BigInt(`0x${group}`), 0n);
-	const globalUnicastStart = 0x20000000000000000000000000000000n;
-	const globalUnicastEnd = 0x40000000000000000000000000000000n;
-	if (parsed < globalUnicastStart || parsed >= globalUnicastEnd) return false;
-	const protocolAssignmentsStart = 0x20010000000000000000000000000000n;
-	const protocolAssignmentsEnd = 0x20010200000000000000000000000000n;
-	const documentationStart = 0x20010db8000000000000000000000000n;
-	const documentationEnd = 0x20010dc0000000000000000000000000n;
-	const sixToFourStart = 0x20020000000000000000000000000000n;
-	const sixToFourEnd = 0x20030000000000000000000000000000n;
-	const documentationV6Start = 0x3fff0000000000000000000000000000n;
-	const documentationV6End = 0x3fff0010000000000000000000000000n;
-	if (
-		(parsed >= protocolAssignmentsStart && parsed < protocolAssignmentsEnd) ||
-		(parsed >= documentationStart && parsed < documentationEnd) ||
-		(parsed >= sixToFourStart && parsed < sixToFourEnd) ||
-		(parsed >= documentationV6Start && parsed < documentationV6End)
+
+	let removeStart = start;
+	let removeEnd = end;
+	while (
+		removeStart > 0 &&
+		removeEnd < raw.length &&
+		isMatchingWrapperPair(raw[removeStart - 1], raw[removeEnd])
 	) {
-		return false;
+		removeStart -= 1;
+		removeEnd += 1;
 	}
-	return true;
+
+	return {
+		candidate: raw.slice(start, end),
+		removeStart,
+		removeEnd
+	};
+}
+
+function isSeparatorCharacter(ch: string): boolean {
+	return ch === '-' || ch === '–' || ch === '—' || ch === '|';
+}
+
+function cleanExtractedSegment(segment: string, side: 'before' | 'after'): string {
+	let start = 0;
+	let end = segment.length;
+	while (start < end && isScannerWhitespace(segment.charCodeAt(start))) start += 1;
+	while (end > start && isScannerWhitespace(segment.charCodeAt(end - 1))) end -= 1;
+
+	if (side === 'before') {
+		while (end > start) {
+			const tail = segment[end - 1];
+			if (
+				tail === ':' ||
+				(isSeparatorCharacter(tail) &&
+					(end - 1 === start || isScannerWhitespace(segment.charCodeAt(end - 2))))
+			) {
+				end -= 1;
+				while (end > start && isScannerWhitespace(segment.charCodeAt(end - 1))) end -= 1;
+				continue;
+			}
+			break;
+		}
+	} else {
+		while (start < end) {
+			const head = segment[start];
+			if (
+				head === ':' ||
+				head === ',' ||
+				head === '.' ||
+				(isSeparatorCharacter(head) &&
+					(start + 1 === end || isScannerWhitespace(segment.charCodeAt(start + 1))))
+			) {
+				start += 1;
+				while (start < end && isScannerWhitespace(segment.charCodeAt(start))) start += 1;
+				continue;
+			}
+			break;
+		}
+	}
+	return segment.slice(start, end);
+}
+
+export function extractRecipeUrlFromText(value: string): ExtractedRecipeUrl {
+	let urlCount = 0;
+	let hasUnsupportedScheme = false;
+	let firstUrl: string | null = null;
+	let firstRemoveStart = 0;
+	let firstRemoveEnd = 0;
+
+	let cursor = 0;
+	while (cursor < value.length) {
+		while (cursor < value.length && isScannerWhitespace(value.charCodeAt(cursor))) cursor += 1;
+		if (cursor >= value.length) break;
+		const tokenStart = cursor;
+		while (cursor < value.length && !isScannerWhitespace(value.charCodeAt(cursor))) cursor += 1;
+		const tokenEnd = cursor;
+		const rawToken = value.slice(tokenStart, tokenEnd);
+
+		let subOffset = 0;
+		const markdownSplit = rawToken.indexOf('](');
+		if (markdownSplit > 0 && detectTokenScheme(unwrapUrlToken(rawToken).candidate) === 'none') {
+			subOffset = markdownSplit + 1;
+		}
+
+		const targetSlice = subOffset > 0 ? rawToken.slice(subOffset) : rawToken;
+		const unwrapped = unwrapUrlToken(targetSlice);
+		if (!unwrapped.candidate) continue;
+
+		const scheme = detectTokenScheme(unwrapped.candidate);
+		if (scheme === 'other') {
+			hasUnsupportedScheme = true;
+			continue;
+		}
+		if (scheme === 'http') {
+			try {
+				const parsed = new URL(unwrapped.candidate);
+				if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname) {
+					urlCount += 1;
+					if (urlCount === 1) {
+						firstUrl = unwrapped.candidate;
+						firstRemoveStart = tokenStart + subOffset + unwrapped.removeStart;
+						firstRemoveEnd = tokenStart + subOffset + unwrapped.removeEnd;
+					}
+				} else {
+					hasUnsupportedScheme = true;
+				}
+			} catch {
+				hasUnsupportedScheme = true;
+			}
+		}
+	}
+
+	if (urlCount !== 1 || hasUnsupportedScheme || !firstUrl) {
+		return {
+			url: null,
+			notes: value.trim(),
+			urlCount,
+			hasUnsupportedScheme
+		};
+	}
+
+	let beforeRaw = value.slice(0, firstRemoveStart);
+	const afterRaw = value.slice(firstRemoveEnd);
+	if (beforeRaw.endsWith(']') && beforeRaw.includes('[')) {
+		const openBracket = beforeRaw.lastIndexOf('[');
+		beforeRaw = beforeRaw.slice(0, openBracket) + beforeRaw.slice(openBracket + 1, -1);
+	}
+	const before = cleanExtractedSegment(beforeRaw, 'before');
+	const after = cleanExtractedSegment(afterRaw, 'after');
+	const notes = before && after ? `${before}\n${after}` : before || after;
+
+	return {
+		url: firstUrl,
+		notes,
+		urlCount: 1,
+		hasUnsupportedScheme: false
+	};
 }
 
 export function isStandaloneRecipeUrl(value: string): boolean {
-	return isPublicHttpsRecipeUrl(value, 2_048);
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		if (isScannerWhitespace(trimmed.charCodeAt(i))) return false;
+	}
+	const extracted = extractRecipeUrlFromText(trimmed);
+	return (
+		!extracted.hasUnsupportedScheme &&
+		extracted.urlCount === 1 &&
+		extracted.url === trimmed &&
+		extracted.notes === ''
+	);
+}
+
+function isTitleDecorationChar(ch: string): boolean {
+	return (
+		ch === '-' ||
+		ch === '–' ||
+		ch === '—' ||
+		ch === '|' ||
+		ch === ':' ||
+		ch === '·' ||
+		ch === '•' ||
+		ch === '"' ||
+		ch === "'" ||
+		ch === '“' ||
+		ch === '”' ||
+		ch === '‘' ||
+		ch === '’'
+	);
+}
+
+function normalizeComparableTitle(value: string): string {
+	const decoded = decodeRecipeText(value);
+	const compact: string[] = [];
+	let pendingSpace = false;
+	for (let i = 0; i < decoded.length; i += 1) {
+		const code = decoded.charCodeAt(i);
+		if (isScannerWhitespace(code)) {
+			pendingSpace = compact.length > 0;
+			continue;
+		}
+		if (pendingSpace) {
+			compact.push(' ');
+			pendingSpace = false;
+		}
+		compact.push(decoded[i]);
+	}
+	const joined = compact.join('');
+	let start = 0;
+	let end = joined.length;
+	while (start < end && (joined[start] === ' ' || isTitleDecorationChar(joined[start]))) {
+		start += 1;
+	}
+	while (end > start && (joined[end - 1] === ' ' || isTitleDecorationChar(joined[end - 1]))) {
+		end -= 1;
+	}
+	return joined.slice(start, end).toLowerCase();
+}
+
+const TITLE_BRAND_SEPARATORS = [' | ', ' - ', ' – ', ' — ', ' • ', ' · ', ' :: '];
+
+function expandComparableTitleVariants(value: string): string[] {
+	const full = normalizeComparableTitle(value);
+	if (!full) return [];
+	const variants = [full];
+	for (const sep of TITLE_BRAND_SEPARATORS) {
+		const idx = full.indexOf(sep);
+		if (idx >= 3) {
+			const head = normalizeComparableTitle(full.slice(0, idx));
+			if (head.length >= 3 && !variants.includes(head)) {
+				variants.push(head);
+			}
+		}
+	}
+	return variants;
+}
+
+export function stripDuplicateRecipeTitles(rawNotes: string, titles: readonly string[]): string[] {
+	if (!rawNotes.trim()) return [];
+	const knownTitles = new Set<string>();
+	for (const title of titles) {
+		for (const variant of expandComparableTitleVariants(title)) {
+			knownTitles.add(variant);
+		}
+	}
+	const kept: string[] = [];
+	for (const rawLine of rawNotes.split(/\r?\n/)) {
+		const cleaned = cleanExtractedSegment(rawLine, 'after');
+		if (!cleaned) continue;
+		const variants = expandComparableTitleVariants(cleaned);
+		if (variants.length === 0 || variants.some((variant) => knownTitles.has(variant))) continue;
+		kept.push(cleaned);
+	}
+	return kept;
 }
 
 export function decodeRecipeText(value: string): string {
@@ -874,61 +1162,13 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 }
 
 function safeHttpsImage(value: string): string {
-	const trimmed = value.trim();
-	if (!isPublicHttpsRecipeUrl(trimmed, 4_000)) return '';
+	if (!value || value.length > 4_000) return '';
 	try {
-		return new URL(trimmed).toString();
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : '';
 	} catch {
 		return '';
 	}
-}
-
-const TITLE_BRAND_SEPARATORS = [' | ', ' - ', ' – ', ' — ', ' • ', ' · ', ' :: '];
-
-function normalizeComparableRecipeTitle(value: string): string {
-	return decodeRecipeText(value)
-		.replace(/\s+/g, ' ')
-		.trim()
-		.replace(/^[\s\-–—|:·•"'“”‘’]+|[\s\-–—|:·•"'“”‘’]+$/g, '')
-		.toLowerCase();
-}
-
-function expandComparableTitleVariants(value: string): string[] {
-	const full = normalizeComparableRecipeTitle(value);
-	if (!full) return [];
-	const variants = [full];
-	for (const sep of TITLE_BRAND_SEPARATORS) {
-		const idx = full.indexOf(sep);
-		if (idx >= 3) {
-			const head = normalizeComparableRecipeTitle(full.slice(0, idx));
-			if (head.length >= 3 && !variants.includes(head)) {
-				variants.push(head);
-			}
-		}
-	}
-	return variants;
-}
-
-export function stripDuplicateRecipeTitles(rawNotes: string, titles: readonly string[]): string[] {
-	if (!rawNotes.trim()) return [];
-	const knownTitles = new Set<string>();
-	for (const title of titles) {
-		for (const variant of expandComparableTitleVariants(title)) {
-			knownTitles.add(variant);
-		}
-	}
-	const kept: string[] = [];
-	for (const rawLine of rawNotes.split(/\r?\n/)) {
-		const cleaned = rawLine
-			.trim()
-			.replace(/^(?:[:,.]|[-–—|](?=\s|$))\s*/, '')
-			.trim();
-		if (!cleaned) continue;
-		const variants = expandComparableTitleVariants(cleaned);
-		if (variants.length === 0 || variants.some((variant) => knownTitles.has(variant))) continue;
-		kept.push(cleaned);
-	}
-	return kept;
 }
 
 const NUTRITION_KEYS: Array<keyof Recipe['nutrition']> = [

@@ -44,6 +44,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
@@ -358,9 +359,6 @@ const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
 };
-const svelteClientIndex = nodeRequire(
-	'../node_modules/svelte/src/index-client.js'
-) as typeof import('svelte');
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
@@ -386,6 +384,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set prompt(value: string) { prompt = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
@@ -418,9 +418,11 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
-		get toastMessage() { return toast; },
-		get toastUndo() { return toastUndo; },
-		get toastActionLabel() { return toastActionLabel; },
+		get toastMessage() { return statusStore.state.toast?.message ?? ''; },
+		get toastUndo() {
+			return statusStore.state.toast?.undo ? () => { runToastUndo(statusOwner); } : null;
+		},
+		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		get editingShoppingId() { return editingShoppingId; },
 		get error() { return error; },
 		set error(value: string) { error = value; },
@@ -447,6 +449,7 @@ function injectContinuationHook(svelteSource: string): string {
 		set currentInviteId(value: string) { currentInviteId = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
+		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
 		setDialogFormEl(value: any) { dialogFormEl = value; },
 		setKitchenSync(value: any) { kitchenSync = value; },
 		notify,
@@ -471,13 +474,16 @@ function injectContinuationHook(svelteSource: string): string {
 		generate,
 		internetSearch,
 		askButler,
+		openSettings,
+		openImportAISettings,
 		captureImport,
-		saveImportedRecipe,
 		refreshNutrition,
 		scan,
 		scanPantryPhoto,
 		cancelScan,
 		addIngredients,
+		startPantryEdit,
+		savePantryEdit,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -519,6 +525,14 @@ type PageContinuationApi = {
 	mobileNav: boolean;
 	prompt: string;
 	apiKey: string;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: unknown[];
+	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
 	pantryInput: string;
@@ -556,6 +570,10 @@ type PageContinuationApi = {
 	inviteCode: string;
 	currentInviteId: string;
 	joinCode: string;
+	readonly pendingUnsyncedExit: null | {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	};
 	setDialogFormEl: (value: unknown) => void;
 	setKitchenSync: (value: unknown) => void;
 	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
@@ -584,16 +602,19 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openImportAISettings: () => void;
 	captureImport: (
-		input: { url?: string; sourceUrl?: string; prompt: string; image?: string },
+		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
-	) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
-	saveImportedRecipe: (recipe: Recipe) => void;
+	) => Promise<unknown>;
 	refreshNutrition: () => Promise<void>;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -701,6 +722,8 @@ function createReactivePage(options?: {
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -722,6 +745,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -731,14 +755,16 @@ function createReactivePage(options?: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
@@ -748,6 +774,7 @@ function createReactivePage(options?: {
 	let api!: PageContinuationApi;
 	const assignedUrls: string[] = [];
 	const reopenedPrompts: string[] = [];
+	const focusedElementIds: string[] = [];
 	let butlerCloseCalls = 0;
 	const imageInputStub = { value: '', files: [] as File[] };
 	const storage = makeMemoryStorage();
@@ -827,7 +854,11 @@ function createReactivePage(options?: {
 		localStorage: storage,
 		navigator: { onLine: true },
 		document: options?.documentImpl ?? {
-			getElementById: () => null,
+			getElementById: (id: string) => ({
+				focus: () => {
+					focusedElementIds.push(id);
+				}
+			}),
 			querySelector: () => null
 		},
 		window: options?.windowImpl ?? {
@@ -846,10 +877,17 @@ function createReactivePage(options?: {
 	sandbox.__onPageContinuationInit = (instance: PageContinuationApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
+	statusMod.setStatusDomEnv(undefined);
 	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffectRoot = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
+	const dispose = () => {
+		disposeEffectRoot();
+		statusMod.resetStatus();
+		statusMod.setStatusDomEnv(undefined);
+	};
 	api.setImageInput(imageInputStub);
 	api.setButlerChat({
 		close: async () => {
@@ -865,6 +903,7 @@ function createReactivePage(options?: {
 		api,
 		assignedUrls,
 		reopenedPrompts,
+		focusedElementIds,
 		getButlerCloseCalls: () => butlerCloseCalls,
 		imageInputStub,
 		storage,
@@ -1508,6 +1547,441 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 	}
 });
 
+test('captureImport routes URLs with notes and share strings to /api/recipe-import, and RecipeImport HTTP 422 Open Settings recovers via { kind: "import" }', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const instanceStart = rawImportSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawImportSource.indexOf('</script>', instanceStart);
+	const hookedImportSource =
+		rawImportSource.slice(0, instanceEnd) +
+		`\n(globalThis as any).__onRecipeImportInit?.({
+			get error() { return error; },
+			get showSettingsRecovery() { return showSettingsRecovery; },
+			get retryAvailable() { return retryAvailable; },
+			prepare,
+			triggerOpenSettings() { openSettings?.(); }
+		});\n` +
+		rawImportSource.slice(instanceEnd);
+	const importModuleEnd = rawImportSource.indexOf('</script>') + '</script>'.length;
+	const importInstanceOnly = hookedImportSource.slice(
+		importModuleEnd,
+		hookedImportSource.indexOf('</script>', importModuleEnd) + '</script>'.length
+	);
+	const compiledImportJs = ts.transpileModule(
+		compile(importInstanceOnly, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const recipeImportBodies: Record<string, unknown>[] = [];
+	let importErrorResponse: { status: number; body: Record<string, unknown> } | null = null;
+	let hostReportedByConnections: { model: string } | null = null;
+	const structuredRecipe = makeRecipe('smashed-potatoes', 'Crispy Smashed Potatoes');
+	structuredRecipe.saved = false;
+	structuredRecipe.provenance = 'web-import';
+	structuredRecipe.source = 'https://recipes.example.test/smashed-potatoes';
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: Boolean(hostReportedByConnections),
+						mode: 'local',
+						host: hostReportedByConnections,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				recipeImportBodies.push(body);
+				if (importErrorResponse) {
+					const nextError = importErrorResponse;
+					importErrorResponse = null;
+					return new Response(JSON.stringify(nextError.body), {
+						status: nextError.status,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						recipe: structuredRecipe,
+						assumptions: body.notes ? [`User note: ${body.notes}`] : []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				throw new Error(
+					'/api/ai must not be called when photo-free URL import routes to /api/recipe-import'
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								models: [
+									{
+										id: 'gpt-4o-mini',
+										name: 'GPT-4o mini',
+										reasoning: { efforts: [], toggle: false }
+									},
+									{
+										id: 'o3-mini',
+										name: 'o3-mini',
+										reasoning: { efforts: ['low', 'medium', 'high'], toggle: false }
+									}
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	let importApi!: {
+		readonly error: string;
+		readonly showSettingsRecovery: boolean;
+		readonly retryAvailable: boolean;
+		prepare: (event: SubmitEvent) => Promise<void>;
+		triggerOpenSettings: () => void;
+	};
+	const importDestroyers: Array<() => void> = [];
+	const importExports: { default?: any } = {};
+	const importModMap: Record<string, unknown> = {
+		svelte: {
+			...svelte,
+			onDestroy: (fn: () => void) => {
+				importDestroyers.push(fn);
+			}
+		},
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'./FormField.svelte': { default: noopComponent }
+	};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in importModMap) return importModMap[id];
+			throw new Error(`Unexpected RecipeImport dependency ${id}`);
+		},
+		AbortController,
+		Boolean,
+		Error,
+		Number,
+		Object,
+		Promise,
+		RegExp,
+		String,
+		URL,
+		console
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onRecipeImportInit = (instance: typeof importApi) => {
+		importApi = instance;
+	};
+	runInNewContext(compiledImportJs, importSandbox);
+
+	let disposeImport = () => {};
+	try {
+		const { api, focusedElementIds } = harness;
+		api.user = { ...userA };
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+
+		// 1. Structured URL + user notes routes to /api/recipe-import without AI and records notes in assumptions.
+		api.modal = 'import';
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://recipes.example.test/smashed-potatoes',
+			text: 'Halve the salt'
+		};
+
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, 1);
+		assert.deepEqual(recipeImportBodies[0], {
+			url: 'https://recipes.example.test/smashed-potatoes',
+			notes: 'Halve the salt',
+			usePersonalAI: true
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Smashed Potatoes');
+		assert.deepEqual(api.importSession.assumptions, ['User note: Halve the salt']);
+
+		// 2. Mobile share string in Recipe text or notes routes to /api/recipe-import without AI.
+		disposeImport();
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: '',
+			text: 'Crispy Smashed Potatoes https://recipes.example.test/smashed-potatoes'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, 2);
+		assert.deepEqual(recipeImportBodies[1], {
+			url: 'https://recipes.example.test/smashed-potatoes',
+			notes: 'Crispy Smashed Potatoes',
+			usePersonalAI: true
+		});
+
+		// 3. HTTP 422 on unstructured page shows Open Settings, invokes openSettings('ai') + { kind: 'import' },
+		//    and closing Settings (both unready and ready) reopens Import a recipe with url and text intact.
+		disposeImport();
+		const unstructured422 = {
+			status: 422,
+			body: {
+				error:
+					'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
+			}
+		};
+		importErrorResponse = unstructured422;
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: 'Make it vegetarian'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, true);
+		assert.equal(importApi.retryAvailable, true);
+		assert.match(importApi.error, /Connect a model in Settings/i);
+
+		focusedElementIds.length = 0;
+		importApi.triggerOpenSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.ok(
+			focusedElementIds.includes('ai-connection-heading'),
+			`expected openSettings('ai') to focus #ai-connection-heading, got: ${JSON.stringify(focusedElementIds)}`
+		);
+
+		// Closing Settings via Close dialog without connecting AI still restores Import with inputs intact
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.importSession.text, 'Make it vegetarian');
+
+		// Clicking Open Settings again, connecting AI, and clicking Done restores Import with inputs intact
+		importApi.triggerOpenSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-connected-after-422';
+		assert.equal(api.isAIReady(), true);
+
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.importSession.text, 'Make it vegetarian');
+
+		// 4. Stale Host AI (host_ai_unavailable after host was disabled) refreshes connections and retries with personal AI.
+		disposeImport();
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		hostReportedByConnections = null;
+		importErrorResponse = {
+			status: 503,
+			body: {
+				error: 'Host AI is temporarily unavailable. Try again or use a personal model in Settings.',
+				code: 'host_ai_unavailable'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: 'Make it vegetarian'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		const beforeStaleRetryCount = recipeImportBodies.length;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, beforeStaleRetryCount + 2);
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: false,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: aiConnectionsMod.HOST_CONNECTION_ID
+		});
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount + 1], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'sk-connected-after-422'
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Smashed Potatoes');
+
+		// 5. 422 output_truncated does NOT falsely trigger Open Settings, whereas 409 provider_auth DOES offer Open Settings.
+		disposeImport();
+		importErrorResponse = {
+			status: 422,
+			body: {
+				error: 'The model stopped before finishing its response. Try again or shorten the request.',
+				code: 'output_truncated'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: ''
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, false);
+
+		importErrorResponse = {
+			status: 409,
+			body: {
+				error: 'OpenAI rejected the API key or model access.',
+				code: 'provider_auth'
+			}
+		};
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, true);
+
+		// 6. Reasoning-capable models under Model default attach reasoning: {}, whereas empty-controls models omit reasoning.
+		api.kitchen.preferences.model = 'o3-mini';
+		api.kitchen.preferences.reasoning = undefined;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.deepEqual(recipeImportBodies.at(-1), {
+			url: 'https://blog.example.test/unstructured-chili',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'o3-mini',
+			apiKey: 'sk-connected-after-422',
+			reasoning: {}
+		});
+	} finally {
+		disposeImport();
+		harness.dispose();
+	}
+});
+
 test('Escape toast dismissal preserves active focus, restores non-inert focus from inside .toast, and measures wrapped toast clearance', async () => {
 	type MockFocusable = {
 		id: string;
@@ -1914,7 +2388,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		assert.equal(invalidFocusCalls, 2);
 		assert.deepEqual(events, []);
 
-		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and focuses household input
+		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and opens inline unsynced-exit confirmation
 		const localRecipe = makeRecipe('local-soup', 'Local Soup');
 		api.kitchen.recipes = [localRecipe];
 		api.joinCode = '  INV-SHARED-CODE  ';
@@ -1922,15 +2396,14 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush']);
-		assert.equal(
-			api.error,
-			'Sync or back up your pending kitchen changes before switching accounts or households.'
-		);
+		assert.equal(api.pendingUnsyncedExit?.kind, 'join');
+		assert.equal(api.pendingUnsyncedExit?.confirmJoinReplace, false);
+		assert.equal(api.error, '');
 		assert.equal(api.modal, 'household');
 		assert.equal(api.householdBusy, false);
 		assert.equal(api.syncing, false);
 		assert.equal(api.kitchen.recipes[0]?.id, 'local-soup');
-		assert.equal(invalidFocusCalls, 3);
+		assert.equal(invalidFocusCalls, 2);
 		pendingSyncSnapshot = null;
 
 		// 3. First unconfirmed join hits 409 confirm_replace -> opens confirmJoin without setting error or clearing state
@@ -1943,6 +2416,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush', 'POST /api/household:join']);
+		assert.equal(api.pendingUnsyncedExit, null);
 		assert.equal(api.modal, 'confirmJoin');
 		assert.equal(api.error, '');
 		assert.equal(api.joinCode, '  INV-SHARED-CODE  ');
@@ -2556,202 +3030,19 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 	}
 });
 
-test('real RecipeImport.svelte + +page.svelte captureImport/saveImportedRecipe entry points integrate with POST /api/recipe-import and POST /api/ai across #177, #204, and #207', async () => {
-	process.env.FLAVORITHM_DB_PATH = ':memory:';
-	process.env.ORIGIN = 'https://kitchen.example.test';
-	process.env.FLAVORITHM_OAUTH_SECRET = 'import-entry-point-secret-0123456789abcdef';
-
-	const dbMod = await import('../src/lib/server/db.ts');
-	const { fetchCaptureRecipePage } = await import('../src/lib/server/ai.ts');
-	const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
-	const aiRoute = await import('../src/routes/api/ai/+server.ts');
-
-	const registered = await dbMod.registerUser(
-		'Entry Point Chef',
-		'entry-point-chef@example.test',
-		'a strong entry point chef password'
-	);
-
-	// Compile real RecipeImport.svelte script in client reactive mode.
-	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
-	const importInstStart = rawImportSource.indexOf('<script lang="ts">');
-	const importInstEnd = rawImportSource.indexOf('</script>', importInstStart);
-	assert.notEqual(importInstStart, -1);
-	assert.notEqual(importInstEnd, -1);
-	const hookedImportSource =
-		rawImportSource.slice(0, importInstEnd) +
-		`
-	(globalThis as any).__onRecipeImportInit?.({
-		get session() { return session; },
-		get busy() { return busy; },
-		get error() { return error; },
-		get nutritionOpen() { return nutritionOpen; },
-		get showLinkFallbackHelp() { return showLinkFallbackHelp; },
-		prepare,
-		cancelPrepare,
-		saveDraft
-	});
-` +
-		rawImportSource.slice(importInstEnd);
-	const importScriptEnd = importInstEnd + '</script>'.length + 400;
-	const importOnlyScripts = hookedImportSource.slice(
-		0,
-		hookedImportSource.indexOf('</script>', importInstStart) + '</script>'.length
-	);
-	void importScriptEnd;
-	const importClientJs = ts.transpileModule(
-		compile(importOnlyScripts, {
-			filename: 'src/lib/components/RecipeImport.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	let pageFetchCount = 0;
-	let aiProviderCalls = 0;
-	let slowPageGate: (() => void) | undefined;
-	const observedRoutes: string[] = [];
-
-	const structuredLoafHtml = `<!doctype html><html><head>
-		<title>Honey Oat Loaf | Example Bakery</title>
-		<meta name="twitter:image:src" content="https://images-cdn.example.com/honey-oat-loaf.jpg">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': 'Recipe',
-			name: 'Honey Oat Loaf',
-			recipeYield: '1 loaf',
-			totalTime: 'PT50M',
-			recipeIngredient: ['3 cups bread flour', '2 tbsp honey', '1 cup rolled oats'],
-			recipeInstructions: ['Knead dough with honey and oats.', 'Bake until golden brown.'],
-			nutrition: {
-				'@type': 'NutritionInformation',
-				calories: '460 kcal',
-				fatContent: '8 g',
-				saturatedFatContent: '1 g',
-				sodiumContent: '410 mg',
-				carbohydrateContent: '82 g',
-				fiberContent: '6 g',
-				sugarContent: '11 g',
-				proteinContent: '13 g'
-			}
-		})}</script>
-	</head><body><h1>Honey Oat Loaf</h1></body></html>`;
-
-	const mockProviderFetch: typeof fetch = async (input) => {
-		const reqUrl = new URL(String(input));
-		if (reqUrl.hostname === 'api.openai.com') {
-			aiProviderCalls += 1;
-			return Response.json({
-				choices: [
-					{
-						message: {
-							content: JSON.stringify({
-								title: 'Fallback Tomato Chickpea Stew',
-								description: 'Hearty chickpea stew from notes.',
-								image: '',
-								time: 30,
-								servings: 4,
-								difficulty: 'Easy',
-								cuisine: 'Mediterranean',
-								tags: ['Stew'],
-								ingredients: [
-									{ name: 'chickpeas', quantity: 2, unit: 'can' },
-									{ name: 'crushed tomatoes', quantity: 1, unit: 'can' }
-								],
-								steps: ['Simmer chickpeas and tomatoes for 25 minutes.'],
-								nutrition: {
-									calories: 0,
-									fat: 0,
-									saturatedFat: 0,
-									sodium: 0,
-									carbs: 0,
-									fiber: 0,
-									sugar: 0,
-									protein: 0
-								},
-								assumptions: ['Estimated 4 servings.']
-							})
-						}
-					}
-				]
-			});
-		}
-		throw new Error(`Unexpected external fetch to ${reqUrl.href}`);
-	};
-
-	const entryPageFetcher = async (url: string, signal?: AbortSignal) => {
-		pageFetchCount += 1;
-		const parsedTarget = new URL(url);
-		if (parsedTarget.hostname === 'rebind.example.test') {
-			return fetchCaptureRecipePage(url, {
-				signal,
-				resolveAddresses: async () => ['10.0.0.25'],
-				requestPinned: async () =>
-					new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
-			});
-		}
-		if (parsedTarget.hostname === 'slow.example.com') {
-			await new Promise<void>((resolve, reject) => {
-				slowPageGate = resolve;
-				signal?.addEventListener(
-					'abort',
-					() => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
-					{ once: true }
-				);
-			});
-			return new Response(structuredLoafHtml, {
-				status: 200,
-				headers: { 'content-type': 'text/html' }
-			});
-		}
-		if (parsedTarget.hostname === 'blocked.example.com') {
-			return new Response('Forbidden', { status: 403 });
-		}
-		return new Response(structuredLoafHtml, {
-			status: 200,
-			headers: { 'content-type': 'text/html' }
-		});
-	};
-
-	let requestIpSeq = 10;
+test('scanPantryPhoto wraps custom units, addIngredients counts rejected segments accurately, and savePantryEdit updates or falls back names', async () => {
 	const harness = createReactivePage({
-		fetchImpl: async (input, init) => {
-			const path = String(input);
-			if (path === '/api/recipe-import' || path === '/api/ai') {
-				observedRoutes.push(path);
-				const fullUrl = new URL(`https://kitchen.example.test${path}`);
-				const req = new Request(fullUrl, {
-					method: init?.method ?? 'POST',
-					headers: {
-						origin: 'https://kitchen.example.test',
-						'content-type': 'application/json',
-						...(init?.headers as Record<string, string> | undefined)
-					},
-					body: init?.body,
-					signal: init?.signal ?? undefined
-				});
-				const event = {
-					url: fullUrl,
-					request: req,
-					locals: { user: registered.user, authMode: 'local' as const },
-					getClientAddress: () => `198.51.104.${requestIpSeq++}`,
-					fetch: mockProviderFetch,
-					cookies: { get: () => undefined, set: () => undefined, delete: () => undefined }
-				};
-				return path === '/api/recipe-import'
-					? recipeImportRoute.POST(event as never, { pageFetcher: entryPageFetcher })
-					: aiRoute.POST(event as never, { pageFetcher: entryPageFetcher });
-			}
-			if (path.endsWith('/api/models')) {
-				return Response.json({
-					providers: [
-						{
-							id: 'openai',
-							name: 'OpenAI',
-							models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
-						}
-					]
-				});
+		fetchImpl: async (input) => {
+			if (String(input).endsWith('/api/ai')) {
+				return new Response(
+					JSON.stringify({
+						ingredients: [
+							{ name: 'strawberries', quantity: 2, unit: 'punnet', category: 'Produce' },
+							{ name: 'marinara sauce', quantity: 3, unit: 'jars', category: 'Pantry' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
 			}
 			return new Response(
 				JSON.stringify({
@@ -2766,221 +3057,72 @@ test('real RecipeImport.svelte + +page.svelte captureImport/saveImportedRecipe e
 		}
 	});
 
-	type RecipeImportVmApi = {
-		readonly session: importSessionMod.ImportSession;
-		readonly busy: boolean;
-		readonly error: string;
-		readonly nutritionOpen: boolean;
-		readonly showLinkFallbackHelp: boolean;
-		prepare: (event: SubmitEvent) => Promise<void>;
-		cancelPrepare: () => void;
-		saveDraft: (event: SubmitEvent) => Promise<void>;
-	};
-
-	const mountRecipeImport = () => {
-		const importExports: { default?: any } = {};
-		let importApi!: RecipeImportVmApi;
-		const importModMap: Record<string, unknown> = {
-			svelte: svelteClientIndex,
-			'svelte/internal/client': svelteClient,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
-			'svelte/internal/server': svelteServer,
-			'@lucide/svelte': iconProxy,
-			'#lib/action-labels.ts': actionLabelsMod,
-			'#lib/aria-labels.ts': ariaLabelsMod,
-			'#lib/cover-upload.ts': coverUploadMod,
-			'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
-			'#lib/form-validation.ts': formValidationMod,
-			'#lib/import-session.ts': importSessionMod,
-			'#lib/motion.ts': { revealMotion: () => ({}) },
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-scraper.ts': scraperMod,
-			'./FormField.svelte': { default: noopComponent }
-		};
-		const importSandbox: Record<string, unknown> = {
-			exports: importExports,
-			require: (id: string) => {
-				if (id in importModMap) return importModMap[id];
-				throw new Error(`Unexpected RecipeImport dependency ${id}`);
-			},
-			AbortController,
-			Error,
-			TypeError,
-			Object,
-			Boolean,
-			String,
-			Number,
-			Array,
-			Promise,
-			URL,
-			crypto,
-			console
-		};
-		importSandbox.globalThis = importSandbox;
-		importSandbox.__onRecipeImportInit = (instance: RecipeImportVmApi) => {
-			importApi = instance;
-		};
-		runInNewContext(importClientJs, importSandbox);
-		const disposeImport = svelteClient.effect_root(() => {
-			importExports.default(null, {
-				get session() {
-					return harness.api.importSession;
-				},
-				set session(value: importSessionMod.ImportSession) {
-					harness.api.importSession = value;
-				},
-				visionSupported: true,
-				capture: harness.api.captureImport,
-				save: harness.api.saveImportedRecipe,
-				dictate: () => {}
-			});
-		});
-		return { importApi, disposeImport };
-	};
-
-	const mounted = mountRecipeImport();
 	try {
 		const { api } = harness;
-		const { importApi } = mounted;
-		api.user = { ...registered.user };
+		api.user = { ...userA };
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
-		api.kitchen.preferences.usePersonalAI = true;
-		api.apiKey = 'sk-entry-point-key';
-		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		api.apiKey = 'sk-ready';
+		api.kitchen.pantry = [
+			{
+				id: 'sample-oil',
+				name: 'olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				sample: true
+			}
+		];
 
-		// 1. Link-and-notes structured import (#204 + #177 + #207):
-		//    routes through /api/recipe-import, skips AI, extracts twitter:image:src, marks "1 loaf" nutrition stale,
-		//    opens nutrition disclosure, strips duplicate page title, keeps user note, and saves cleanly.
-		api.modal = 'import';
-		api.importSession.url = 'https://bakery.example.com/honey-oat-loaf';
-		api.importSession.text = 'Honey Oat Loaf | Example Bakery\nTop with rolled oats before baking.';
-		await importApi.prepare(submitEvent);
-
-		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
-		assert.equal(aiProviderCalls, 0);
-		assert.equal(api.importSession.draft?.title, 'Honey Oat Loaf');
+		// 1. Vision scan wraps custom unit in parentheses while keeping registered units unwrapped
+		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.png', { type: 'image/png' });
+		await api.scanPantryPhoto(photo);
 		assert.equal(
-			api.importSession.draft?.image,
-			'https://images-cdn.example.com/honey-oat-loaf.jpg'
+			api.pantryInput,
+			'2 (punnet) strawberries [Produce]\n3 jar marinara sauce [Pantry]'
 		);
-		assert.equal(api.importSession.draft?.servings, 4);
-		assert.equal((api.importSession.draft as Recipe | null)?.nutritionStale, true);
-		assert.equal(importApi.nutritionOpen, true);
-		assert.ok(
-			api.importSession.assumptions.some((note) => /Top with rolled oats before baking/i.test(note))
-		);
-		assert.ok(api.importSession.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+		await api.addIngredients();
+		const berries = api.kitchen.pantry.find((item) => item.name === 'strawberries');
+		const marinara = api.kitchen.pantry.find((item) => item.name === 'marinara sauce');
+		assert.ok(berries);
+		assert.equal(berries.quantity, 2);
+		assert.equal(berries.unit, 'punnet');
+		assert.equal(berries.category, 'Produce');
+		assert.ok(marinara);
+		assert.equal(marinara.quantity, 3);
+		assert.equal(marinara.unit, 'jar');
 
-		await importApi.saveDraft(submitEvent);
-		assert.equal(api.kitchen.recipes[0]?.title, 'Honey Oat Loaf');
-		assert.equal(api.kitchen.recipes[0]?.nutritionStale, true);
-		assert.match(api.toastMessage, /Refresh its nutrition estimate/i);
+		// 2. addIngredients keeps thousands commas and prep clauses without counting them as invalid entries
+		api.pantryInput = '1,500 g chicken breast, finely diced\n1,000 ml whole milk\n0 g flour';
+		await api.addIngredients();
+		const chicken = api.kitchen.pantry.find((item) => item.name === 'chicken breast');
+		const milk = api.kitchen.pantry.find((item) => item.name === 'whole milk');
+		assert.ok(chicken);
+		assert.equal(chicken.quantity, 1500);
+		assert.equal(chicken.unit, 'g');
+		assert.ok(milk);
+		assert.equal(milk.quantity, 1000);
+		assert.equal(milk.unit, 'ml');
+		assert.match(api.toastMessage, /\(1 invalid entry skipped\)/);
 
-		// 2. Rejected URL (400 private DNS) with notes:
-		//    routes through /api/recipe-import, does NOT fall back to AI, does NOT record failedUrl, hides fallback help.
-		observedRoutes.length = 0;
-		api.modal = 'import';
-		api.importSession = importSessionMod.emptyImportSession();
-		svelteClientIndex.flushSync();
-		api.importSession.url = 'https://rebind.example.test/secret-stew';
-		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
-		await importApi.prepare(submitEvent);
+		// 3. Inline pantry name edit promotes sample items on rename and falls back when cleared
+		const sampleOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		await api.startPantryEdit(sampleOil);
+		assert.equal(api.pantryDraft?.name, 'olive oil');
+		api.pantryDraft = { ...api.pantryDraft!, name: '  Extra-virgin olive oil  ' };
+		await api.savePantryEdit(false);
+		const renamedOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		assert.equal(renamedOil.name, 'Extra-virgin olive oil');
+		assert.equal(renamedOil.sample, undefined);
 
-		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
-		assert.equal(aiProviderCalls, 0);
-		assert.equal((api.importSession as importSessionMod.ImportSession).failedUrl, undefined);
-		assert.equal(importApi.showLinkFallbackHelp, false);
-		assert.match(importApi.error, /public address/i);
-
-		// 3. Cancellation mid-flight (cancelPrepare -> AbortSignal):
-		//    aborts without calling AI, does NOT record failedUrl, hides fallback help, preserves input.
-		observedRoutes.length = 0;
-		api.importSession = importSessionMod.emptyImportSession();
-		svelteClientIndex.flushSync();
-		api.importSession.url = 'https://slow.example.com/stew';
-		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
-		const pendingCancel = importApi.prepare(submitEvent);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		importApi.cancelPrepare();
-		slowPageGate?.();
-		await pendingCancel;
-
-		assert.equal(aiProviderCalls, 0);
-		assert.equal((api.importSession as importSessionMod.ImportSession).failedUrl, undefined);
-		assert.equal(importApi.showLinkFallbackHelp, false);
-		assert.match(importApi.error, /Request cancelled/i);
-		assert.equal(api.importSession.url, 'https://slow.example.com/stew');
-
-		// 4. Standalone unavailable page (502) -> records failedUrl & shows fallback help -> retry with added notes
-		//    sends sourceUrl without re-fetching the dead URL and creates stale-nutrition AI fallback draft.
-		observedRoutes.length = 0;
-		const fetchesBeforeStandaloneFail = pageFetchCount;
-		api.importSession = importSessionMod.emptyImportSession();
-		svelteClientIndex.flushSync();
-		api.importSession.url = 'https://blocked.example.com/chickpea-stew';
-		await importApi.prepare(submitEvent);
-
-		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
-		assert.equal(pageFetchCount, fetchesBeforeStandaloneFail + 1);
-		assert.equal(aiProviderCalls, 0);
+		await api.startPantryEdit(renamedOil);
+		api.pantryDraft = { ...api.pantryDraft!, name: '   ' };
+		await api.savePantryEdit(false);
 		assert.equal(
-			(api.importSession as importSessionMod.ImportSession).failedUrl,
-			'https://blocked.example.com/chickpea-stew'
+			api.kitchen.pantry.find((item) => item.id === 'sample-oil')?.name,
+			'Extra-virgin olive oil'
 		);
-		assert.equal(importApi.showLinkFallbackHelp, true);
-
-		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes. Simmer 25 minutes.';
-		await importApi.prepare(submitEvent);
-		assert.deepEqual(observedRoutes, ['/api/recipe-import', '/api/ai']);
-		assert.equal(
-			pageFetchCount,
-			fetchesBeforeStandaloneFail + 1,
-			'expected retry with sourceUrl to skip re-fetching failed webpage'
-		);
-		assert.equal(aiProviderCalls, 1);
-		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/chickpea-stew');
-		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
-		assert.equal(api.importSession.draft?.nutritionStale, true);
-		assert.equal(importApi.nutritionOpen, true);
-		assert.ok(
-			api.importSession.assumptions.some((note) => /Could not read the linked webpage/i.test(note))
-		);
-
-		// 5. Fresh link-and-notes on an unavailable page (502) falls back directly inside /api/recipe-import,
-		//    and link-and-photo on an unavailable page (502) falls back identically inside /api/ai.
-		observedRoutes.length = 0;
-		api.importSession = importSessionMod.emptyImportSession();
-		svelteClientIndex.flushSync();
-		api.importSession.url = 'https://blocked.example.com/direct-notes-stew';
-		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
-		await importApi.prepare(submitEvent);
-
-		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
-		assert.equal(aiProviderCalls, 2);
-		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/direct-notes-stew');
-		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
-		assert.equal(api.importSession.draft?.nutritionStale, true);
-		assert.equal(importApi.nutritionOpen, true);
-
-		observedRoutes.length = 0;
-		api.importSession = importSessionMod.emptyImportSession();
-		svelteClientIndex.flushSync();
-		api.importSession.url = 'https://blocked.example.com/photo-stew';
-		api.importSession.photo =
-			'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==';
-		api.importSession.photoName = 'stew-card.png';
-		await importApi.prepare(submitEvent);
-
-		assert.deepEqual(observedRoutes, ['/api/ai']);
-		assert.equal(aiProviderCalls, 3);
-		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/photo-stew');
-		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
-		assert.equal(api.importSession.draft?.nutritionStale, true);
-		assert.equal(importApi.nutritionOpen, true);
 	} finally {
-		mounted.disposeImport();
 		harness.dispose();
 	}
 });

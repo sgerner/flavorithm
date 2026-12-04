@@ -5,7 +5,6 @@ import {
 	isDraftNutritionStale,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
-import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
 import type { AppState, Recipe } from '#lib/types.ts';
 
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
@@ -15,7 +14,6 @@ export type ImportSession = {
 	text: string;
 	photo: string;
 	photoName: string;
-	failedUrl?: string;
 	draft: Recipe | null;
 	baseline: RecipeDraftBaseline | null;
 	assumptions: string[];
@@ -51,7 +49,6 @@ export function cloneImportSession(session: ImportSession): ImportSession {
 		text: session.text,
 		photo: session.photo,
 		photoName: session.photoName,
-		...(session.failedUrl ? { failedUrl: session.failedUrl } : {}),
 		draft,
 		baseline,
 		assumptions: [...session.assumptions],
@@ -87,120 +84,12 @@ export function replaceImportSessionWithUrl(
 	};
 }
 
-export function clearImportLinkInPlace(session: ImportSession): void {
-	session.url = '';
-	delete session.failedUrl;
-}
-
-const NON_UNAVAILABLE_PAGE_ERROR_CODES = new Set([
-	'request_cancelled',
-	'invalid_input',
-	'session_expired',
-	'chatgpt_reauth_required',
-	'provider_auth',
-	'provider_permission_error',
-	'model_not_found',
-	'host_ai_unavailable',
-	'chatgpt_account_not_found',
-	'ai_connection_required',
-	'output_truncated',
-	'upstream_error',
-	'payload_too_large',
-	'rate_limited',
-	'timeout'
-]);
-
-export function isUnavailableImportPageError(error: unknown, aborted = false): boolean {
-	if (aborted || !error) return false;
-	if (error instanceof Error && error.name === 'AbortError') return false;
-	const record = typeof error === 'object' ? (error as Record<string, unknown>) : undefined;
-	const status = typeof record?.status === 'number' ? record.status : undefined;
-	const code = typeof record?.code === 'string' ? record.code : undefined;
-	const message =
-		error instanceof Error ? error.message : typeof record?.error === 'string' ? record.error : '';
-	if (status === 499 || status === 400 || (code && NON_UNAVAILABLE_PAGE_ERROR_CODES.has(code))) {
-		return false;
-	}
-	if (status !== undefined) {
-		if (status === 415 || status === 502 || status === 504) return true;
-		if (status === 413) return /^Recipe page\b/i.test(message);
-		if (status === 422) {
-			return (
-				code === 'page_unavailable_ai_required' ||
-				/readable recipe content|Could not read the linked webpage/i.test(message)
-			);
-		}
-		return false;
-	}
-	return !/\bcancel(?:led|ed)\b/i.test(message);
-}
-
-export function recordImportUrlFailure(session: ImportSession, attemptedUrl?: string): void {
-	const normalized = attemptedUrl?.trim() || '';
-	if (normalized) {
-		session.failedUrl = normalized;
-	}
-}
-
-export function buildImportCaptureRequest(
-	session: Pick<ImportSession, 'url' | 'text' | 'photo' | 'failedUrl'>
-): {
-	input: { url?: string; sourceUrl?: string; prompt: string; image?: string };
-	attemptedUrl?: string;
-} {
-	const url = session.url.trim();
-	const trimmedText = session.text.trim();
-	const image = session.photo || undefined;
-	const hasFallbackText = Boolean(trimmedText && !isStandaloneRecipeUrl(trimmedText));
-	if (url && session.failedUrl === url && (hasFallbackText || image)) {
-		return {
-			input: {
-				sourceUrl: url,
-				prompt: session.text,
-				...(image ? { image } : {})
-			}
-		};
-	}
-	if (!url && isStandaloneRecipeUrl(trimmedText) && session.failedUrl === trimmedText && image) {
-		return {
-			input: {
-				sourceUrl: trimmedText,
-				prompt: '',
-				image
-			}
-		};
-	}
-	if (!url && session.failedUrl && hasFallbackText && session.text.includes(session.failedUrl)) {
-		return {
-			input: {
-				sourceUrl: session.failedUrl,
-				prompt: session.text,
-				...(image ? { image } : {})
-			}
-		};
-	}
-	const attemptedUrl =
-		url || (!image && isStandaloneRecipeUrl(trimmedText) ? trimmedText : undefined);
-	return {
-		input: {
-			...(url ? { url } : {}),
-			prompt: session.text,
-			...(image ? { image } : {})
-		},
-		...(attemptedUrl ? { attemptedUrl } : {})
-	};
-}
-
-export function clearImportSourceInPlace(session: ImportSession): ImportSession | null {
-	const hadSourceInput = Boolean(session.url.trim() || session.text.trim() || session.photo);
-	const previous = hadSourceInput ? cloneImportSession(session) : null;
+export function clearImportSourceInPlace(session: ImportSession): void {
 	session.url = '';
 	session.text = '';
 	session.photo = '';
 	session.photoName = '';
-	delete session.failedUrl;
 	session.reviewingDraft = false;
-	return previous;
 }
 
 export function canAppendImportTranscript(options: {
