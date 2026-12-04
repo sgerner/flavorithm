@@ -394,14 +394,35 @@ export const defaultPreferences: Preferences = {
 	model: 'gpt-4o-mini'
 };
 
+function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
+	return {
+		...recipe,
+		tags: [...recipe.tags],
+		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		steps: [...recipe.steps],
+		nutrition: { ...recipe.nutrition },
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {}),
+		...overrides
+	};
+}
+
+function cloneDefaultPreferences(): Preferences {
+	return {
+		...defaultPreferences,
+		...(defaultPreferences.cuisines ? { cuisines: [...defaultPreferences.cuisines] } : {}),
+		...(defaultPreferences.reasoning ? { reasoning: { ...defaultPreferences.reasoning } } : {}),
+		...(defaultPreferences.ratings ? { ratings: { ...defaultPreferences.ratings } } : {})
+	};
+}
+
 /** A clean account starts with the curated recipe collection and an empty kitchen. */
 export function createNewUserState(): AppState {
 	return {
 		pantry: [],
-		recipes: structuredClone(seedRecipes).map((recipe) => ({ ...recipe, saved: false })),
+		recipes: seedRecipes.map((recipe) => cloneSeedRecipe(recipe, { saved: false })),
 		meals: [],
 		shopping: [],
-		preferences: structuredClone(defaultPreferences)
+		preferences: cloneDefaultPreferences()
 	};
 }
 
@@ -417,8 +438,8 @@ function dateAtWeekday(day: number): string {
 }
 
 export function createInitialState(): AppState {
-	const recipes = structuredClone(seedRecipes).map((recipe) =>
-		recipe.saved ? { ...recipe, sampleSaved: true } : recipe
+	const recipes = seedRecipes.map((recipe) =>
+		cloneSeedRecipe(recipe, recipe.saved ? { sampleSaved: true } : undefined)
 	);
 	const meals: Meal[] = [
 		{
@@ -447,10 +468,10 @@ export function createInitialState(): AppState {
 		}
 	];
 	return {
-		pantry: structuredClone(seedPantry).map((item) => ({ ...item, sample: true })),
+		pantry: seedPantry.map((item) => ({ ...item, sample: true })),
 		recipes,
 		meals,
 		shopping: [],
-		preferences: structuredClone(defaultPreferences)
+		preferences: cloneDefaultPreferences()
 	};
 }

@@ -44,24 +44,26 @@ function isValidRecipeImage(value: string): boolean {
 	return !trimmed || COVER_PATH.test(trimmed) || isPublicHttpsUrl(trimmed);
 }
 
-export const publicUrlSchema = z
+const rawPublicUrlSchema = z
 	.string()
 	.max(4_000)
-	.refine(isPublicHttpsUrl, 'Only public HTTPS URLs are allowed')
-	.transform((value) => value.trim());
+	.refine(isPublicHttpsUrl, 'Only public HTTPS URLs are allowed');
 
-export const nutritionSchema = z
-	.object({
-		calories: z.number().min(0).max(1_000_000),
-		fat: z.number().min(0).max(1_000_000),
-		saturatedFat: z.number().min(0).max(1_000_000),
-		sodium: z.number().min(0).max(1_000_000),
-		carbs: z.number().min(0).max(1_000_000),
-		fiber: z.number().min(0).max(1_000_000),
-		sugar: z.number().min(0).max(1_000_000),
-		protein: z.number().min(0).max(1_000_000)
-	})
-	.transform((nutrition): Recipe['nutrition'] => ({
+export const publicUrlSchema = rawPublicUrlSchema.transform((value) => value.trim());
+
+const rawNutritionSchema = z.object({
+	calories: z.number().min(0).max(1_000_000),
+	fat: z.number().min(0).max(1_000_000),
+	saturatedFat: z.number().min(0).max(1_000_000),
+	sodium: z.number().min(0).max(1_000_000),
+	carbs: z.number().min(0).max(1_000_000),
+	fiber: z.number().min(0).max(1_000_000),
+	sugar: z.number().min(0).max(1_000_000),
+	protein: z.number().min(0).max(1_000_000)
+});
+
+function normalizeNutrition(nutrition: z.output<typeof rawNutritionSchema>): Recipe['nutrition'] {
+	return {
 		calories: normalizeZero(nutrition.calories),
 		fat: normalizeZero(nutrition.fat),
 		saturatedFat: normalizeZero(nutrition.saturatedFat),
@@ -70,23 +72,40 @@ export const nutritionSchema = z
 		fiber: normalizeZero(nutrition.fiber),
 		sugar: normalizeZero(nutrition.sugar),
 		protein: normalizeZero(nutrition.protein)
-	}));
+	};
+}
 
-export const recipeIngredientSchema = z
-	.object({
-		name: z.string().trim().min(1).max(200),
-		quantity: z.number().min(0).max(1_000_000),
-		unit: z.string().max(40)
-	})
-	.transform((ingredient): RecipeIngredient => ({
-		name: ingredient.name,
+export const nutritionSchema = rawNutritionSchema.transform(normalizeNutrition);
+
+function trimmedNonEmptyString(maxLength: number) {
+	return z.string().refine((value) => {
+		const len = value.trim().length;
+		return len >= 1 && len <= maxLength;
+	});
+}
+
+const rawRecipeIngredientSchema = z.object({
+	name: trimmedNonEmptyString(200),
+	quantity: z.number().min(0).max(1_000_000),
+	unit: z.string().max(40)
+});
+
+function normalizeRecipeIngredient(
+	ingredient: z.output<typeof rawRecipeIngredientSchema>
+): RecipeIngredient {
+	return {
+		name: ingredient.name.trim(),
 		quantity: normalizeZero(ingredient.quantity),
 		unit: ingredient.unit
-	}));
+	};
+}
+
+export const recipeIngredientSchema =
+	rawRecipeIngredientSchema.transform(normalizeRecipeIngredient);
 
 const rawRecipeSchema = z.object({
 	id: z.string().min(1).max(100),
-	title: z.string().trim().min(1).max(200),
+	title: trimmedNonEmptyString(200),
 	description: z.string().max(10_000),
 	image: z
 		.string()
@@ -97,12 +116,12 @@ const rawRecipeSchema = z.object({
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),
 	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z.array(recipeIngredientSchema).max(250),
+	ingredients: z.array(rawRecipeIngredientSchema).max(250),
 	steps: z.array(z.string().max(10_000)).max(200),
-	nutrition: nutritionSchema,
-	source: publicUrlSchema.optional(),
+	nutrition: rawNutritionSchema,
+	source: rawPublicUrlSchema.optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
+	importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
 	rating: z.number().min(0).max(5).optional(),
 	saved: z.boolean().optional(),
@@ -111,10 +130,10 @@ const rawRecipeSchema = z.object({
 });
 
 function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
-	const source = raw.source || undefined;
+	const source = raw.source?.trim() || undefined;
 	return {
 		id: raw.id,
-		title: raw.title,
+		title: raw.title.trim(),
 		description: raw.description,
 		image: raw.image.trim(),
 		time: normalizeZero(raw.time),
@@ -122,12 +141,14 @@ function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 		difficulty: raw.difficulty,
 		cuisine: raw.cuisine,
 		tags: raw.tags,
-		ingredients: raw.ingredients,
+		ingredients: raw.ingredients.map(normalizeRecipeIngredient),
 		steps: raw.steps,
-		nutrition: raw.nutrition,
+		nutrition: normalizeNutrition(raw.nutrition),
 		...(source !== undefined ? { source } : {}),
 		...(raw.provenance !== undefined ? { provenance: raw.provenance } : {}),
-		...(raw.importNotes !== undefined ? { importNotes: raw.importNotes } : {}),
+		...(raw.importNotes !== undefined
+			? { importNotes: raw.importNotes.map((note) => note.trim()) }
+			: {}),
 		...(raw.nutritionStale !== undefined ? { nutritionStale: raw.nutritionStale } : {}),
 		...(raw.rating !== undefined ? { rating: normalizeZero(raw.rating) } : {}),
 		...(raw.saved !== undefined ? { saved: raw.saved } : {}),
@@ -362,10 +383,31 @@ export function isCanonicallyEqual(left: unknown, right: unknown): boolean {
 		const leftKeys = Object.keys(leftRecord);
 		const rightKeys = Object.keys(rightRecord);
 		if (leftKeys.length !== rightKeys.length) return false;
+		let deferredLargeArrays: string[] | null = null;
 		for (let index = 0; index < leftKeys.length; index += 1) {
 			const key = leftKeys[index];
 			if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
-			if (!isCanonicallyEqual(leftRecord[key], rightRecord[key])) return false;
+			const lv = leftRecord[key];
+			const rv = rightRecord[key];
+			if (Object.is(lv, rv)) continue;
+			if (lv === null || rv === null || typeof lv !== 'object' || typeof rv !== 'object') {
+				return false;
+			}
+			if (Array.isArray(lv) || Array.isArray(rv)) {
+				if (!Array.isArray(lv) || !Array.isArray(rv) || lv.length !== rv.length) return false;
+				if (lv.length > 8) {
+					deferredLargeArrays ??= [];
+					deferredLargeArrays.push(key);
+					continue;
+				}
+			}
+			if (!isCanonicallyEqual(lv, rv)) return false;
+		}
+		if (deferredLargeArrays) {
+			for (let index = 0; index < deferredLargeArrays.length; index += 1) {
+				const key = deferredLargeArrays[index];
+				if (!isCanonicallyEqual(leftRecord[key], rightRecord[key])) return false;
+			}
 		}
 		return true;
 	}

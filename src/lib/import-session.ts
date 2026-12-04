@@ -18,6 +18,7 @@ export type ImportSession = {
 	baseline: RecipeDraftBaseline | null;
 	assumptions: string[];
 	reviewingDraft: boolean;
+	skipPhotoCover?: boolean;
 };
 
 export const emptyImportSession = (): ImportSession => ({
@@ -52,7 +53,8 @@ export function cloneImportSession(session: ImportSession): ImportSession {
 		draft,
 		baseline,
 		assumptions: [...session.assumptions],
-		reviewingDraft: Boolean(session.reviewingDraft && draft !== null)
+		reviewingDraft: Boolean(session.reviewingDraft && draft !== null),
+		...(session.skipPhotoCover ? { skipPhotoCover: true } : {})
 	};
 }
 
@@ -89,6 +91,7 @@ export function clearImportSourceInPlace(session: ImportSession): void {
 	session.text = '';
 	session.photo = '';
 	session.photoName = '';
+	delete session.skipPhotoCover;
 	session.reviewingDraft = false;
 }
 
@@ -112,8 +115,9 @@ export function appendImportTranscript(existing: string, transcript: string): st
 }
 
 export function stableKitchenSnapshot(value: unknown): string {
-	return JSON.stringify(value, (_key, entry) => {
+	return JSON.stringify(value, (key, entry) => {
 		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+		if (key === 'ratings' && Object.keys(entry).length === 0) return undefined;
 		return Object.fromEntries(
 			Object.entries(entry)
 				.filter(([, item]) => item !== undefined)
@@ -140,7 +144,9 @@ export function applyImportedRecipeSave(
 	const nutritionStale =
 		clonedRecipe.nutritionStale ?? isDraftNutritionStale(clonedRecipe, session.baseline);
 	const saved: Recipe = { ...clonedRecipe, saved: true, nutritionStale };
-	const restoredDraft = deepClone(session.draft ?? saved);
+	const restoredDraft = session.draft
+		? { ...deepClone(session.draft), image: saved.image }
+		: deepClone(saved);
 	const restoredSession: ImportSession = {
 		...cloneImportSession(session),
 		draft: restoredDraft,
