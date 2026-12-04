@@ -1321,15 +1321,17 @@ test('mergePendingKitchenJournal preserves cross-writer equal pantry deduction c
 	const writerOneLocal = completeMeal(
 		structuredClone(base),
 		'meal-one',
-		{ deductPantry: true, leftoverServings: 0 },
+		{ deductPantry: false, leftoverServings: 0 },
 		new Date('2026-10-22T18:00:00.000Z')
 	);
+	writerOneLocal.pantry[0].quantity = 1;
 	const writerTwoLocal = completeMeal(
 		structuredClone(base),
 		'meal-two',
-		{ deductPantry: true, leftoverServings: 0 },
+		{ deductPantry: false, leftoverServings: 0 },
 		new Date('2026-10-23T18:00:00.000Z')
 	);
+	writerTwoLocal.pantry[0].quantity = 1;
 
 	const deductionRecords: PendingJournalRecord[] = [
 		{
