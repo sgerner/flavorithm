@@ -4278,3 +4278,422 @@ test('RecipeImport promotes attached capture photos to covers on save, preserves
 		importClientCompiled.clearTimers();
 	}
 });
+
+test('RecipeImport supports cancellable photo preparation and scopes draft replacement undo against later imports, current input, and household switches', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+
+	// 1. SSR check: reading photo renders "Reading photo…" and an accessible "Cancel" button.
+	const readingSsr = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		injectScriptHook(
+			rawImportSource,
+			`(globalThis as any).__onImportReadingSsr?.({ setReading() { reading = true; } });`
+		),
+		{ './FormField.svelte': formFieldMod }
+	);
+	readingSsr.sandbox.__onImportReadingSsr = (api: { setReading: () => void }) => api.setReading();
+	const readingHtml = render(readingSsr.exports.default, {
+		props: {
+			session: importSessionMod.emptyImportSession(),
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(readingHtml, 'RecipeImport reading photo');
+	assert.match(readingHtml, /Reading photo…/);
+	assert.match(readingHtml, />Cancel<\/button>/);
+
+	// 2. Client-reactive lifecycle check for photo cancellation, #177 unresolved serving-basis nutrition,
+	//    #211 form controls, and scoped draft replacement undo.
+	type PendingPhotoCall = {
+		signal: AbortSignal | undefined;
+		resolve: (dataUrl: string) => void;
+		reject: (err: Error) => void;
+	};
+	const photoCalls: PendingPhotoCall[] = [];
+	const mockCoverUpload = {
+		...coverUploadMod,
+		prepareAIPhoto: (_file: File, options?: { signal?: AbortSignal }) =>
+			new Promise<string>((resolve, reject) => {
+				const signal = options?.signal;
+				if (signal?.aborted) {
+					reject(new DOMException('Photo preparation aborted.', 'AbortError'));
+					return;
+				}
+				signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Photo preparation aborted.', 'AbortError')),
+					{ once: true }
+				);
+				photoCalls.push({ signal, resolve, reject });
+			})
+	};
+
+	type ScopedImportApi = {
+		session: importSessionMod.ImportSession;
+		readonly reading: boolean;
+		readonly busy: boolean;
+		readonly error: string;
+		readonly tagsText: string;
+		readonly nutritionOpen: boolean;
+		pasteIngredientsText: string;
+		updateTagsText: (raw: string) => void;
+		attachPhoto: (file?: File) => Promise<void>;
+		cancelPrepare: () => void;
+		prepare: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const clientStateFns = svelteClient as unknown as {
+		state: <T>(initial: T) => unknown;
+		get: <T>(signal: unknown) => T;
+		set: <T>(signal: unknown, value: T) => T;
+		flush?: () => void;
+	};
+
+	const importCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onScopedImportInit?.({
+			get session() { return session; },
+			set session(v: ImportSession) { session = v; },
+			get reading() { return reading; },
+			get busy() { return busy; },
+			get error() { return error; },
+			get tagsText() { return tagsText; },
+			get nutritionOpen() { return nutritionOpen; },
+			get pasteIngredientsText() { return pasteIngredientsText; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			updateTagsText,
+			attachPhoto,
+			cancelPrepare,
+			prepare
+		});`,
+		{ '#lib/cover-upload.ts': mockCoverUpload },
+		{ AbortController, DOMException }
+	);
+
+	const initialSession = importSessionMod.emptyImportSession();
+	initialSession.text = '2 cups chickpeas, lemon';
+	const sessionSignal = clientStateFns.state(initialSession);
+	const ownerSignal = clientStateFns.state('u-1:hh-1');
+	let nextCaptureResult: { recipe: Recipe; assumptions: string[] } | null = null;
+	const notifications: Array<{ message: string; undo?: () => boolean | void }> = [];
+	let api!: ScopedImportApi;
+	importCompiled.sandbox.__onScopedImportInit = (captured: ScopedImportApi) => {
+		api = captured;
+	};
+
+	const propsObj: Record<string, unknown> = {
+		capture: async () => nextCaptureResult,
+		save: () => {},
+		dictate: () => {},
+		notify: (message: string, undo?: () => boolean | void) => {
+			notifications.push({ message, undo });
+		}
+	};
+	Object.defineProperties(propsObj, {
+		session: {
+			enumerable: true,
+			get: () => clientStateFns.get<importSessionMod.ImportSession>(sessionSignal),
+			set: (next: importSessionMod.ImportSession) => {
+				clientStateFns.set(sessionSignal, next);
+			}
+		},
+		owner: {
+			enumerable: true,
+			get: () => clientStateFns.get<string>(ownerSignal)
+		}
+	});
+
+	const flushAll = async () => {
+		clientStateFns.flush?.();
+		await svelteClient.tick();
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importCompiled.exports.default({}, propsObj);
+	});
+
+	try {
+		await flushAll();
+		const baseRecipe = structuredClone(createInitialState().recipes[0]);
+
+		// Initial import on an empty session does not emit replacement undo and preserves #177's unresolved serving-basis disclosure.
+		const draft1 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-1',
+			title: 'Bright Chickpea Bowl',
+			tags: ['lunch'],
+			nutritionStale: true
+		};
+		nextCaptureResult = { recipe: draft1, assumptions: ['Serving yield estimated as 4'] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 0);
+		assert.equal(api.session.draft?.title, 'Bright Chickpea Bowl');
+		assert.equal(
+			api.nutritionOpen,
+			true,
+			'expected #177 unresolved serving-basis draft to open nutrition'
+		);
+
+		// Edit #211 tags control on Draft 1, navigate Back, and prepare Draft 2 (resolved nutrition).
+		api.updateTagsText('weeknight, plant-forward');
+		assert.deepEqual(api.session.draft?.tags, ['weeknight', 'plant-forward']);
+		api.session.reviewingDraft = false;
+		api.session.text = 'roasted tomato soup';
+
+		const draft2 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-2',
+			title: 'Roasted Tomato Soup',
+			tags: ['soup'],
+			nutritionStale: false
+		};
+		nextCaptureResult = { recipe: draft2, assumptions: ['Estimated 1 tbsp olive oil'] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 1);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		assert.equal(api.tagsText, 'soup');
+		assert.equal(api.nutritionOpen, false);
+
+		// Unapplied #211 pasteIngredientsText or unnormalized tagsText counts as current input and blocks stale undo.
+		api.pasteIngredientsText = '1/2 cup fresh basil';
+		assert.equal(notifications[0].undo?.(), false);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		api.pasteIngredientsText = '';
+
+		api.updateTagsText('soup, ');
+		assert.equal(notifications[0].undo?.(), false);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		api.updateTagsText('soup');
+
+		// Undo while Draft 2 is untouched restores Draft 1, its #211 tagsText, assumptions, and #177 nutritionOpen.
+		assert.equal(notifications[0].undo?.(), true);
+		await flushAll();
+		assert.equal(api.session.draft?.title, 'Bright Chickpea Bowl');
+		assert.deepEqual(api.session.draft?.tags, ['weeknight', 'plant-forward']);
+		assert.equal(api.tagsText, 'weeknight, plant-forward');
+		assert.deepEqual(api.session.assumptions, ['Serving yield estimated as 4']);
+		assert.equal(api.nutritionOpen, true);
+
+		// Later import (Draft 3 after Draft 2) invalidates Draft 2's undo so it cannot clobber Draft 3.
+		api.session.reviewingDraft = false;
+		nextCaptureResult = { recipe: draft2, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 2);
+		const undoDraft2 = notifications[1].undo!;
+
+		api.session.reviewingDraft = false;
+		const draft3 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-3',
+			title: 'Charred Broccoli Pasta',
+			tags: ['pasta'],
+			nutritionStale: false
+		};
+		nextCaptureResult = { recipe: draft3, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 3);
+		assert.equal(undoDraft2(), false, 'earlier undo must not overwrite later Draft 3');
+		assert.equal(api.session.draft?.title, 'Charred Broccoli Pasta');
+
+		// Draft 3's undo restores Draft 2 cleanly.
+		assert.equal(notifications[2].undo?.(), true);
+		await flushAll();
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+
+		// Household switch invalidates pending replacement undo so earlier household draft cannot overwrite current input.
+		api.session.reviewingDraft = false;
+		nextCaptureResult = { recipe: draft3, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		const undoBeforeHouseholdSwitch = notifications.at(-1)!.undo!;
+		const newHouseholdSession = importSessionMod.emptyImportSession();
+		newHouseholdSession.text = 'new household focaccia notes';
+		clientStateFns.set(ownerSignal, 'u-1:hh-shared');
+		clientStateFns.set(sessionSignal, newHouseholdSession);
+		await flushAll();
+		assert.equal(undoBeforeHouseholdSwitch(), false);
+		assert.equal(api.session.draft, null);
+		assert.equal(api.session.text, 'new household focaccia notes');
+
+		// Cancellable photo preparation: manual cancel, session replacement, owner switch, and unmount.
+		const dummyFile = { name: 'card.jpg', type: 'image/jpeg', size: 2048 } as unknown as File;
+
+		// Manual Cancel aborts prepareAIPhoto signal and unlocks controls without setting an error.
+		const p1 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 1);
+		assert.equal(photoCalls[0].signal?.aborted, false);
+		api.cancelPrepare();
+		await p1;
+		assert.equal(photoCalls[0].signal?.aborted, true);
+		assert.equal(api.reading, false);
+		assert.equal(api.error, '');
+		assert.equal(api.session.photo, '');
+
+		// Session replacement while reading aborts prepareAIPhoto and resets reading.
+		const p2 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 2);
+		clientStateFns.set(sessionSignal, importSessionMod.emptyImportSession());
+		await flushAll();
+		await p2;
+		assert.equal(photoCalls[1].signal?.aborted, true);
+		assert.equal(api.reading, false);
+
+		// Household/owner change while reading aborts prepareAIPhoto and resets reading.
+		const p3 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 3);
+		clientStateFns.set(ownerSignal, 'u-1:hh-3');
+		await flushAll();
+		await p3;
+		assert.equal(photoCalls[2].signal?.aborted, true);
+		assert.equal(api.reading, false);
+
+		// Component unmount while reading aborts prepareAIPhoto and resets reading.
+		const p4 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 4);
+		dispose();
+		await p4;
+		assert.equal(photoCalls[3].signal?.aborted, true);
+		assert.equal(api.reading, false);
+	} finally {
+		dispose();
+		importCompiled.clearTimers();
+	}
+
+	// 3. +page.svelte importRecipe(url) scopes undo against later imports, Clear, unapplied RecipeImport input, and household switches.
+	type PageImportUndoApi = {
+		user: User | null;
+		importSession: importSessionMod.ImportSession;
+		recipeImport: { hasUnappliedInput: () => boolean } | undefined;
+		readonly toast: string;
+		readonly toastUndo: (() => void) | null;
+		importRecipe: (url: string) => void;
+	};
+	let pageApi!: PageImportUndoApi;
+	const pageCompiled = compileClientScriptModule(
+		'src/routes/+page.svelte',
+		rawPageSource,
+		`(globalThis as any).__onPageImportUndoInit?.({
+			get user() { return user; },
+			set user(v: User | null) { user = v; },
+			get importSession() { return importSession; },
+			set importSession(v: ImportSession) { importSession = v; },
+			get recipeImport() { return recipeImport; },
+			set recipeImport(v: any) { recipeImport = v; },
+			get toast() { return statusStore.state.toast?.message ?? ''; },
+			get toastUndo() { return statusStore.state.toast?.undo ?? null; },
+			importRecipe
+		});`
+	);
+	pageCompiled.sandbox.__onPageImportUndoInit = (captured: PageImportUndoApi) => {
+		pageApi = captured;
+	};
+	const disposePage = svelteClient.effect_root(() => {
+		pageCompiled.exports.default(
+			{},
+			{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		);
+	});
+	try {
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-1'
+		};
+		const priorDraft = {
+			...structuredClone(createInitialState().recipes[0]),
+			id: 'prior-draft',
+			title: 'Golden Lentil Soup'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'lentils, turmeric',
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			assumptions: ['Assumed red lentils'],
+			reviewingDraft: true
+		};
+
+		// Untouched replacement restores prior draft.
+		pageApi.importRecipe('https://example.com/pasta');
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.equal(pageApi.importSession.draft, null);
+		const firstUndo = pageApi.toastUndo!;
+		assert.ok(firstUndo);
+
+		// Unapplied RecipeImport input blocks stale undo and surfaces review notice.
+		pageApi.recipeImport = { hasUnappliedInput: () => true };
+		firstUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.match(pageApi.toast, /Your import changed again/);
+		pageApi.recipeImport = { hasUnappliedInput: () => false };
+
+		// Untouched undo succeeds once.
+		firstUndo();
+		const restoredAfterUrlUndo: importSessionMod.ImportSession = pageApi.importSession;
+		assert.equal(restoredAfterUrlUndo.draft?.title, 'Golden Lentil Soup');
+
+		// Later import invalidates earlier importRecipe undo.
+		pageApi.importRecipe('https://example.com/one');
+		const staleUrlUndo = pageApi.toastUndo!;
+		pageApi.importRecipe('https://example.com/two');
+		staleUrlUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/two');
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Clearing in place and re-entering the same URL still rejects stale undo via session registration.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/same');
+		const undoBeforeClear = pageApi.toastUndo!;
+		importSessionMod.clearImportSourceInPlace(pageApi.importSession);
+		pageApi.importSession.url = 'https://example.com/same';
+		undoBeforeClear();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Household switch clears prior owner's toast and rejects stale undo so earlier household draft never overwrites current input.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/before-switch');
+		const undoBeforeSwitch = pageApi.toastUndo!;
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-2'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'cabin pancake batter'
+		};
+		await flushAll();
+		assert.equal(pageApi.toastUndo, null);
+		undoBeforeSwitch();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.equal(pageApi.importSession.text, 'cabin pancake batter');
+		assert.equal(pageApi.toast, '');
+	} finally {
+		disposePage();
+		pageCompiled.clearTimers();
+	}
+});

@@ -348,8 +348,9 @@
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
-		cloneImportSession,
+		invalidateImportSessionUndo,
 		isReviewingImportDraft,
+		registerImportSessionUndo,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
 	import {
@@ -6260,6 +6261,7 @@
 			}
 		}
 	}
+	let recipeImport = $state<RecipeImport>();
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
 		if (closingModal === 'generate') {
@@ -6469,7 +6471,7 @@
 		autoStartImport = false;
 		resumeDialog = '';
 		error = '';
-		modal = 'search';
+		openModal('search');
 	}
 	function openImport(text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) {
 		if (!guardKitchenMutation()) return;
@@ -6480,6 +6482,7 @@
 		resumeDialog = '';
 		if (text !== undefined) {
 			if (voiceTarget === 'import') clearVoiceSession();
+			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
 		if (user && !usingHostAI && !connectionModel.catalogLoaded && !catalogLoading)
@@ -6492,15 +6495,38 @@
 		if (!guardKitchenMutation()) return;
 		if (voiceTarget === 'import') clearVoiceSession();
 		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
-		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
-		importSession = session;
+		const replacedOwner = statusOwner;
+		invalidateImportSessionUndo(importSession);
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
+			owner: replacedOwner
+		});
+		importSession = replaced.session;
+		const replacedSession = importSession;
+		if (replaced.previous) {
+			registerImportSessionUndo(replacedSession, replaced);
+		}
 		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
-		if (previous) {
+		if (replaced.previous) {
 			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+				if (
+					statusOwner !== replacedOwner ||
+					importSession !== replacedSession ||
+					recipeImport?.hasUnappliedInput?.()
+				) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				const rolledBack = replaced.rollback($state.snapshot(importSession), {
+					currentOwner: statusOwner
+				});
+				if (!rolledBack.ok) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
 				if (voiceTarget === 'import') clearVoiceSession();
 				importFromSearch = false;
 				autoStartImport = false;
-				importSession = cloneImportSession(previous);
+				importSession = rolledBack.session;
 				resumeDialog = '';
 				error = '';
 				openModal('import');
@@ -6631,6 +6657,7 @@
 		kitchen.recipes = applied.nextRecipes;
 		if (voiceTarget === 'import') clearVoiceSession();
 		const returnTarget = modalReturnFocus;
+		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		importFromSearch = false;
@@ -9081,12 +9108,40 @@
 			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
 		{/snippet}
 		{#if modal === 'import'}<RecipeImport
+				bind:this={recipeImport}
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+				owner={statusOwner}
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
+				notify={(message, undo) => {
+					const replacedSession = importSession;
+					const replacedOwner = statusOwner;
+					notify(
+						message,
+						undo
+							? () => {
+									if (
+										statusOwner !== replacedOwner ||
+										importSession !== replacedSession ||
+										recipeImport?.hasUnappliedInput?.() ||
+										undo() === false
+									) {
+										notify(
+											'Your import changed again. Review the current input before continuing.'
+										);
+										return;
+									}
+									if (voiceTarget === 'import') clearVoiceSession();
+									resumeDialog = '';
+									error = '';
+									modal = 'import';
+								}
+							: undefined
+					);
+				}}
 				{voiceBusy}
 				{scanBusy}
 				canUploadCover={Boolean(user) && online}
