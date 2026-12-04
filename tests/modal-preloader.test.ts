@@ -23,8 +23,10 @@ test('preloader deduplicates concurrent and repeated loads per modal key', async
 		}
 	});
 
+	assert.equal(preloader.peek('recipeDetail'), undefined);
 	preloader.preload('recipeDetail');
 	preloader.preload('recipeDetail');
+	assert.equal(preloader.peek('recipeDetail'), undefined);
 	const [first, second] = await Promise.all([
 		preloader.load('recipeDetail'),
 		preloader.load('recipeDetail')
@@ -35,6 +37,8 @@ test('preloader deduplicates concurrent and repeated loads per modal key', async
 	assert.equal(importCalls, 0);
 	assert.equal(first, second);
 	assert.equal(second, third);
+	assert.equal(preloader.peek('recipeDetail'), first);
+	assert.equal(preloader.peek('recipeImport'), undefined);
 	assert.equal(preloader.has('recipeDetail'), true);
 	assert.equal(preloader.has('recipeImport'), false);
 });

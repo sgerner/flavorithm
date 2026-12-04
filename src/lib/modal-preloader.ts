@@ -16,18 +16,28 @@ const SLOW_EFFECTIVE_TYPES = new Set(['slow-2g', '2g']);
 export function createModalPreloader<M extends Record<string, () => Promise<any>>>(loaders: M) {
 	type Key = keyof M & string;
 	const cache = new Map<Key, Promise<unknown>>();
+	const resolved = new Map<Key, unknown>();
 
 	function load<K extends Key>(key: K): ReturnType<M[K]> {
 		const existing = cache.get(key);
 		if (existing) return existing as ReturnType<M[K]>;
 		const pending = Promise.resolve()
 			.then(() => loaders[key]())
+			.then((value) => {
+				resolved.set(key, value);
+				return value;
+			})
 			.catch((error) => {
 				cache.delete(key);
+				resolved.delete(key);
 				throw error;
 			});
 		cache.set(key, pending);
 		return pending as ReturnType<M[K]>;
+	}
+
+	function peek<K extends Key>(key: K): Awaited<ReturnType<M[K]>> | undefined {
+		return resolved.get(key) as Awaited<ReturnType<M[K]>> | undefined;
 	}
 
 	function preload<K extends Key>(key: K): void {
@@ -44,7 +54,7 @@ export function createModalPreloader<M extends Record<string, () => Promise<any>
 		return cache.has(key);
 	}
 
-	return { load, preload, warm, has };
+	return { load, peek, preload, warm, has };
 }
 
 /** Speculative idle and hover/focus warming runs only when online, Data Saver is off, and not on slow-2g/2g. */
