@@ -5,15 +5,9 @@ import {
 	consumePantry,
 	convertCompatibleQuantity,
 	normalizeName,
-	promoteSampleIngredient,
-	unitInfo,
-	weekStartForDate
+	promoteSampleIngredient
 } from './kitchen-workflows.ts';
 import type { AppState, Ingredient } from './types.ts';
-
-function ingredientBucketKey(name: string, unit: string): string {
-	return `${normalizeName(name)}\u0000${unitInfo(unit).dimension}`;
-}
 
 export type ButlerAction = {
 	id: string;
@@ -50,7 +44,6 @@ export function buildButlerActions(
 	};
 	const mealCommands: { index: number; recipeId: string }[] = [];
 	const recipeChanges = new Map<string, number[]>();
-	const recipeDeletes = new Map<string, number[]>();
 	let planIndex: number | undefined;
 
 	commands.forEach((command, index) => {
@@ -65,7 +58,6 @@ export function buildButlerActions(
 			case 'recipe.delete':
 				share(index, `recipe:${command.id}`);
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
-				recipeDeletes.set(command.id, [...(recipeDeletes.get(command.id) ?? []), index]);
 				break;
 			case 'recipe.open':
 				share(index, `recipe:${command.id}`);
@@ -142,6 +134,7 @@ export function buildButlerActions(
 			for (const recipeIndex of recipeChanges.get(meal.recipeId) ?? []) join(index, recipeIndex);
 		}
 	}
+
 	const groupHasCompletion = (root: number): boolean =>
 		commands.some((command, index) => isCompletionCommand(command) && find(index) === root);
 
@@ -158,65 +151,6 @@ export function buildButlerActions(
 				join(index, candidateIndex);
 			}
 		}
-	});
-
-	const shoppingById = new Map<string, AppState['shopping'][number]>(
-		kitchen.shopping.map((item) => [item.id, item])
-	);
-	for (const command of commands) {
-		if (command.type === 'shopping.upsert') {
-			shoppingById.set(command.item.id, command.item);
-		}
-	}
-	commands.forEach((command, index) => {
-		if (command.type !== 'shopping.delete') return;
-		const shoppingItem = shoppingById.get(command.id);
-		const recipeId = shoppingItem?.sourceKey?.match(/^recipe:(.+)$/)?.[1];
-		if (recipeId) {
-			for (const recipeIndex of recipeDeletes.get(recipeId) ?? []) join(index, recipeIndex);
-		}
-		if (!shoppingItem?.checked || !shoppingItem.name.trim() || !shoppingItem.unit.trim()) return;
-		const itemBucket = ingredientBucketKey(shoppingItem.name, shoppingItem.unit);
-		commands.forEach((candidate, candidateIndex) => {
-			if (
-				candidate.type === 'pantry.upsert' &&
-				candidate.item.name.trim() &&
-				candidate.item.unit.trim() &&
-				ingredientBucketKey(candidate.item.name, candidate.item.unit) === itemBucket
-			) {
-				join(index, candidateIndex);
-			} else if (candidate.type === 'meal.complete' && candidate.deductPantry) {
-				const meal = findMeal(candidate.id, kitchen, commands);
-				if (!meal || shoppingItem.sourceKey !== `week:${weekStartForDate(meal.date)}`) return;
-				const recipe = findRecipe(meal.recipeId, kitchen, commands);
-				if (
-					recipe?.ingredients.some(
-						(ing) =>
-							ing.name.trim() &&
-							ing.unit.trim() &&
-							ingredientBucketKey(ing.name, ing.unit) === itemBucket
-					)
-				) {
-					join(index, candidateIndex);
-				}
-			} else if (
-				candidate.type === 'recipe.complete' &&
-				candidate.deductPantry &&
-				shoppingItem.sourceKey === `recipe:${candidate.id}`
-			) {
-				const recipe = findRecipe(candidate.id, kitchen, commands);
-				if (
-					recipe?.ingredients.some(
-						(ing) =>
-							ing.name.trim() &&
-							ing.unit.trim() &&
-							ingredientBucketKey(ing.name, ing.unit) === itemBucket
-					)
-				) {
-					join(index, candidateIndex);
-				}
-			}
-		});
 	});
 
 	const unclaimedPantryById = new Map<string, number>();

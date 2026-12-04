@@ -1345,39 +1345,38 @@ export function matchesStateEtag(ifMatchHeader: string, currentEtag: string): bo
 	});
 }
 
-type StateSaveSnapshotRow = StateVersionRow & {
-	preferences_json: string | null;
-};
-
-function readStateSaveSnapshot(user: User): StateSaveSnapshotRow {
-	const row = db
-		.prepare(
-			`SELECT users.household_id,
-			        household_state.version AS household_version,
-			        user_preferences.version AS preferences_version,
-			        user_preferences.preferences_json AS preferences_json
-			 FROM users
-			 LEFT JOIN household_state ON household_state.household_id = users.household_id
-			 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
-			 WHERE users.id = ?`
-		)
-		.get(user.id) as StateSaveSnapshotRow | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
-	if (row.household_id !== user.householdId)
-		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
-	return row;
-}
-
 export function saveStateWithEtag(
 	user: User,
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
+	let hasRatings = false;
+	const ratings: Record<string, number> = {};
+	const sharedRecipes = value.recipes.map((recipe) => {
+		const { rating, ...sharedRecipe } = recipe;
+		if (rating !== undefined) {
+			ratings[recipe.id] = rating;
+			hasRatings = true;
+		}
+		return sharedRecipe;
+	});
+	const shared = {
+		pantry: value.pantry,
+		recipes: sharedRecipes,
+		meals: value.meals,
+		shopping: value.shopping
+	};
 	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
+	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const personalPreferences: Preferences = hasRatings
+		? { ...preferencesWithoutRatings, ratings }
+		: preferencesWithoutRatings;
+	const sharedJson = JSON.stringify(shared);
+	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const snapshot = readStateSaveSnapshot(user);
+		const snapshot = readStateVersions(user);
 		if (snapshot.household_version !== null) {
 			if (conditions.ifNoneMatch?.trim() === '*') {
 				throw new ApiError(
@@ -1408,118 +1407,6 @@ export function saveStateWithEtag(
 			if (conditions.ifNoneMatch?.trim() !== '*')
 				throw new ApiError(428, 'If-None-Match: * is required to initialize this kitchen.');
 		}
-		let prevRatings: Record<string, number> = {};
-		if (snapshot.preferences_json !== null) {
-			try {
-				const parsedPreferences = JSON.parse(snapshot.preferences_json) as Preferences;
-				if (parsedPreferences.ratings && typeof parsedPreferences.ratings === 'object') {
-					prevRatings = parsedPreferences.ratings;
-				}
-			} catch {
-				// Ignore unreadable legacy preferences when resolving rating updates.
-			}
-		}
-		const hasIncomingPrefRatings = sanitizedPreferences.ratings !== undefined;
-		const incomingPrefRatings = sanitizedPreferences.ratings ?? {};
-		let hasRatings = false;
-		const ratings: Record<string, number> = {};
-		const currentRecipeIds = new Set<string>();
-		const sharedRecipes = value.recipes.map((recipe) => {
-			currentRecipeIds.add(recipe.id);
-			const { rating: rawRecipeRating, ...sharedRecipe } = recipe;
-			const recipeRating =
-				rawRecipeRating !== undefined && rawRecipeRating > 0 ? rawRecipeRating : undefined;
-			const rawPrev = prevRatings[recipe.id];
-			const prev = rawPrev !== undefined && rawPrev > 0 ? rawPrev : undefined;
-			const rawPrefRating = hasIncomingPrefRatings ? incomingPrefRatings[recipe.id] : undefined;
-			const prefRating =
-				rawPrefRating !== undefined && rawPrefRating > 0 ? rawPrefRating : undefined;
-			let resolved: number | undefined;
-			if (!hasIncomingPrefRatings) {
-				resolved = recipeRating;
-			} else if (recipeRating === prefRating) {
-				resolved = recipeRating;
-			} else if (prev !== undefined) {
-				if (prefRating !== prev && recipeRating === prev) {
-					resolved = prefRating;
-				} else if (recipeRating !== prev && prefRating === prev) {
-					resolved = recipeRating;
-				} else {
-					resolved = prefRating ?? recipeRating;
-				}
-			} else {
-				resolved = prefRating ?? recipeRating;
-			}
-			if (resolved !== undefined) {
-				ratings[recipe.id] = resolved;
-				hasRatings = true;
-			}
-			return sharedRecipe;
-		});
-		if (hasIncomingPrefRatings) {
-			const orphanRecipeIds = Object.keys(incomingPrefRatings).filter(
-				(recipeId) => !currentRecipeIds.has(recipeId)
-			);
-			if (orphanRecipeIds.length > 0) {
-				const prevSharedRecipeIds = new Set<string>();
-				if (snapshot.household_version !== null) {
-					const existingShared = db
-						.prepare('SELECT state_json FROM household_state WHERE household_id = ?')
-						.get(user.householdId) as { state_json: string } | undefined;
-					if (existingShared) {
-						try {
-							const parsedShared = JSON.parse(existingShared.state_json) as {
-								recipes?: Array<{ id?: string }>;
-							};
-							for (const item of parsedShared.recipes ?? []) {
-								if (typeof item?.id === 'string') prevSharedRecipeIds.add(item.id);
-							}
-						} catch {
-							// Ignore unreadable legacy shared state when resolving deleted recipe IDs.
-						}
-					}
-				}
-				for (const recipeId of orphanRecipeIds) {
-					const orphanScore = incomingPrefRatings[recipeId];
-					if (!prevSharedRecipeIds.has(recipeId) && orphanScore !== undefined && orphanScore > 0) {
-						ratings[recipeId] = orphanScore;
-						hasRatings = true;
-					}
-				}
-			}
-		}
-		const recipesChanged = value.recipes.some((recipe) => recipe.rating !== ratings[recipe.id]);
-		const syncedRecipes = recipesChanged
-			? value.recipes.map((recipe, index) => {
-					const personalRating = ratings[recipe.id];
-					if (recipe.rating === personalRating) return recipe;
-					const sharedRecipe = sharedRecipes[index]!;
-					return personalRating === undefined
-						? sharedRecipe
-						: { ...sharedRecipe, rating: personalRating };
-				})
-			: value.recipes;
-		const shared = {
-			pantry: value.pantry,
-			recipes: sharedRecipes,
-			meals: value.meals,
-			shopping: value.shopping
-		};
-		const { ratings: existingPrefRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
-		const prefRatingsUnchanged =
-			hasRatings &&
-			existingPrefRatings !== undefined &&
-			Object.keys(existingPrefRatings).length === Object.keys(ratings).length &&
-			Object.entries(ratings).every(([key, score]) => existingPrefRatings[key] === score);
-		const personalPreferences: Preferences = hasRatings
-			? prefRatingsUnchanged
-				? sanitizedPreferences
-				: { ...preferencesWithoutRatings, ratings }
-			: 'ratings' in sanitizedPreferences
-				? preferencesWithoutRatings
-				: sanitizedPreferences;
-		const sharedJson = JSON.stringify(shared);
-		const personalPreferencesJson = JSON.stringify(personalPreferences);
 		const householdResult = db
 			.prepare(
 				`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
@@ -1550,7 +1437,7 @@ export function saveStateWithEtag(
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
 		return {
-			state: { ...value, recipes: syncedRecipes, preferences: personalPreferences },
+			state: { ...value, preferences: sanitizedPreferences },
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {

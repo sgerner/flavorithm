@@ -210,8 +210,7 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 			name: 'Milk',
 			quantity: 1,
 			unit: 'L',
-			checked: false,
-			sourceKey: 'week:2026-10-19'
+			checked: false
 		}
 	];
 	const existingShopping = kitchen.shopping[0]!;
@@ -301,7 +300,13 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 	assert.equal(preservedSiblings.droppedCommands, 4);
 	assert.doesNotThrow(() => applyButlerCommands(kitchen, preservedSiblings.commands));
 
-	// 2. Dropping any pantry mutation also drops meal.complete(deductPantry: true) and uncoupled shopping.generate
+	// 2. Dropping a pantry mutation for a cooked recipe's ingredient drops deducting completions and uncoupled shopping.generate, while deductPantry: false survives
+	const spinachMeal = kitchen.meals.find((meal) => meal.recipeId === 'lemon-chickpea-orzo')!;
+	const nonDeductChicken = {
+		type: 'meal.complete',
+		id: existingMeal.id,
+		deductPantry: false
+	};
 	const pantryCoupledDrop = (await runAIRequest(
 		contextRequest,
 		provider({
@@ -318,13 +323,31 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 						expires: 'tomorrow'
 					}
 				},
-				{ type: 'meal.complete', id: existingMeal.id, deductPantry: true },
+				{ type: 'meal.complete', id: spinachMeal.id, deductPantry: true },
+				{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: true },
 				{ type: 'shopping.generate', weekStart: '2026-10-19' }
 			]
 		})
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.deepEqual(pantryCoupledDrop.commands, []);
-	assert.equal(pantryCoupledDrop.droppedCommands, 3);
+	assert.equal(pantryCoupledDrop.droppedCommands, 4);
+
+	const nonDeductSurvives = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Marked dinner cooked without pantry deduction.',
+			commands: [
+				{
+					type: 'pantry.upsert',
+					item: { id: 'pantry-garlic', quantity: -1 }
+				},
+				{ type: 'meal.complete', id: existingMeal.id, deductPantry: true },
+				{ ...nonDeductChicken, id: spinachMeal.id }
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(nonDeductSurvives.commands, [{ ...nonDeductChicken, id: spinachMeal.id }]);
+	assert.equal(nonDeductSurvives.droppedCommands, 2);
 
 	// 3. Failed plan mutation drops shopping.generate even if an unrelated pantry/preference change survives
 	const validGarlic = {
@@ -353,6 +376,194 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.deepEqual(uncoupledShoppingDrop.commands, [validGarlic]);
 	assert.equal(uncoupledShoppingDrop.droppedCommands, 2);
+});
+
+test('mixed-reply isolation keeps valid independent actions available without attaching unintended pantry writes to cooking consent', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { buildButlerActions } = await import('../src/lib/butler-actions.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const now = new Date('2026-10-23T18:00:00Z');
+	const kitchen = createInitialState();
+	kitchen.pantry.push({
+		id: 'pantry-beans',
+		name: 'cannellini beans',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Canned goods'
+	});
+	const contextRequest = {
+		...request,
+		context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+	};
+
+	const stockCoffee = {
+		type: 'pantry.upsert',
+		item: {
+			id: 'pantry-coffee',
+			name: 'Coffee beans',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Pantry'
+		}
+	};
+	const surplusBeans = {
+		type: 'pantry.upsert',
+		item: {
+			id: 'pantry-beans',
+			name: 'cannellini beans',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const cookBeans = {
+		type: 'recipe.complete',
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+	const deleteEggs = { type: 'pantry.delete', id: 'pantry-eggs' };
+	const scheduleSalmon = {
+		type: 'meal.upsert',
+		meal: {
+			id: 'friday-salmon',
+			date: '2026-10-24',
+			slot: 'Dinner',
+			recipeId: 'sesame-salmon-bowls',
+			servings: 2
+		}
+	};
+
+	const mixed = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Prepared your bean supper, pantry updates, and Friday salmon.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: { id: 'broken-tart', title: 'Broken Tart', servings: 0 }
+				},
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: 'sunday-tart',
+						date: '2026-10-25',
+						slot: 'Dinner',
+						recipeId: 'broken-tart',
+						servings: 2
+					}
+				},
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'bad-oats',
+						name: 'Rolled oats',
+						quantity: -2,
+						unit: 'cup',
+						category: 'Grains'
+					}
+				},
+				{
+					type: 'shopping.upsert',
+					item: {
+						id: 'bad-napkins',
+						name: 'Paper napkins',
+						quantity: -1,
+						unit: 'pack',
+						checked: false
+					}
+				},
+				stockCoffee,
+				surplusBeans,
+				cookBeans,
+				deleteEggs,
+				scheduleSalmon
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+
+	assert.equal(mixed.droppedCommands, 4);
+	assert.deepEqual(mixed.commands, [
+		stockCoffee,
+		surplusBeans,
+		cookBeans,
+		deleteEggs,
+		scheduleSalmon
+	]);
+
+	const actions = buildButlerActions(mixed.commands, kitchen, now);
+	assert.equal(actions.length, 5);
+	const cookAction = actions.find((action) =>
+		action.commands.some((command) => command.type === 'recipe.complete')
+	);
+	assert.ok(cookAction);
+	assert.deepEqual(cookAction.commands, [cookBeans]);
+	assert.equal(
+		cookAction.commands.some(
+			(command) => command.type === 'pantry.upsert' || command.type === 'pantry.delete'
+		),
+		false
+	);
+
+	const afterCookOnly = applyButlerCommands(kitchen, cookAction.commands, now);
+	assert.equal(afterCookOnly.state.pantry.find((item) => item.id === 'pantry-beans')?.quantity, 0);
+	assert.equal(
+		afterCookOnly.state.pantry.find((item) => item.id === 'pantry-spinach')?.quantity,
+		0
+	);
+	assert.equal(
+		afterCookOnly.state.pantry.some((item) => item.id === 'pantry-coffee'),
+		false
+	);
+	assert.equal(
+		afterCookOnly.state.pantry.some((item) => item.id === 'pantry-eggs'),
+		true
+	);
+	assert.equal(
+		afterCookOnly.state.meals.some((meal) => meal.id === 'friday-salmon'),
+		false
+	);
+
+	// Even when shopping.generate joins non-pantry plan mutations, unrelated/surplus/post-cook pantry writes stay off the cooking consent card
+	const refreshWeek = { type: 'shopping.generate', weekStart: '2026-10-19' };
+	const mixedWithRefresh = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Prepared cooking, pantry, and weekly shopping updates.',
+			commands: [
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'bad-oats',
+						name: 'Rolled oats',
+						quantity: -2,
+						unit: 'cup',
+						category: 'Grains'
+					}
+				},
+				stockCoffee,
+				surplusBeans,
+				cookBeans,
+				deleteEggs,
+				scheduleSalmon,
+				refreshWeek
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.equal(mixedWithRefresh.droppedCommands, 1);
+	const refreshedActions = buildButlerActions(mixedWithRefresh.commands, kitchen, now);
+	assert.equal(refreshedActions.length, 4);
+	const refreshedCookAction = refreshedActions.find((action) =>
+		action.commands.some((command) => command.type === 'recipe.complete')
+	);
+	assert.ok(refreshedCookAction);
+	assert.deepEqual(refreshedCookAction.commands, [cookBeans, scheduleSalmon, refreshWeek]);
+	assert.equal(
+		refreshedCookAction.commands.some(
+			(command) => command.type === 'pantry.upsert' || command.type === 'pantry.delete'
+		),
+		false
+	);
 });
 
 test('butler chat requires bounded conversation and kitchen context before inference', async () => {

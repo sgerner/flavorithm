@@ -166,6 +166,16 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 					modalities: { input: ['text', 'image'], output: ['text'] }
 				}
 			}
+		},
+		azure: {
+			name: 'Azure',
+			env: ['AZURE_API_KEY'],
+			models: {
+				'azure-gpt': {
+					name: 'Azure GPT',
+					modalities: { input: ['text'], output: ['text'] }
+				}
+			}
 		}
 	};
 	const mockFetcher: typeof fetch = async (input, init) => {
@@ -231,10 +241,25 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 	assert.equal(cachedLocal.response.headers.get('pragma'), null);
 	assert.equal(cachedLocal.response.headers.get('expires'), null);
 	assert.equal(catalogFetchCount, 2);
-	const parsedCatalog = (await cachedLocal.response.json()) as {
-		providers: Array<{ id: string; models: Array<{ id: string }> }>;
+	const localText = await cachedLocal.response.text();
+	const parsedCatalog = JSON.parse(localText) as {
+		providers: Array<{
+			id: string;
+			supported: boolean;
+			models?: Array<{ id: string }>;
+			searchText?: string;
+		}>;
 	};
 	assert.equal(parsedCatalog.providers[0]?.id, 'openai');
+	assert.deepEqual(
+		parsedCatalog.providers[0]?.models?.map((m) => m.id),
+		['gpt-test']
+	);
+	const azureEntry = parsedCatalog.providers.find((p) => p.id === 'azure');
+	assert.ok(azureEntry);
+	assert.equal(azureEntry.supported, false);
+	assert.equal('models' in azureEntry, false);
+	assert.equal(azureEntry.searchText, 'azure Azure GPT azure-gpt');
 
 	// Subsequent /api/models requests in proxy and oidc modes also preserve private max-age without refetching.
 	configureMode('proxy');
@@ -249,6 +274,7 @@ test('/api/models preserves private max-age caching, enforces no-store on errors
 	assert.equal(cachedProxy.response.headers.get('pragma'), null);
 	assert.equal(cachedProxy.response.headers.get('expires'), null);
 	assert.equal(catalogFetchCount, 2);
+	assert.equal(await cachedProxy.response.text(), localText);
 
 	configureMode('oidc');
 	const oidcUser = backend.resolveExternalIdentity({
