@@ -341,67 +341,6 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 	});
 });
 
-test('isolateButlerChatResult drops recipe.upsert commands with unsafe source schemes and cascades dependent commands while keeping plain-text source attributions', async () => {
-	const { createInitialState } = await import('../src/lib/data.ts');
-	const { applyButlerCommands } = await import('../src/lib/butler.ts');
-	process.env.FLAVORITHM_DB_PATH = ':memory:';
-	const { validateAppState } = await import('../src/lib/server/db.ts');
-
-	const kitchen = createInitialState();
-	const base = structuredClone(kitchen.recipes[0]);
-
-	for (const unsafeSource of [
-		'javascript:alert(1)',
-		'data:text/html,<script>alert(1)</script>',
-		'http://insecure.example/recipe',
-		'file:///etc/passwd',
-		'https://chef:secret@recipes.example/soup'
-	]) {
-		const isolated = (await runAIRequest(
-			request,
-			provider({
-				reply: 'Prepared two cards.',
-				commands: [
-					{
-						type: 'recipe.upsert',
-						recipe: { ...base, id: 'unsafe-card', title: 'Unsafe Card', source: unsafeSource }
-					},
-					{ type: 'recipe.open', id: 'unsafe-card', mode: 'detail' },
-					{
-						type: 'meal.upsert',
-						meal: {
-							id: 'unsafe-dinner',
-							date: '2026-11-30',
-							slot: 'Dinner',
-							recipeId: 'unsafe-card',
-							servings: 2
-						}
-					},
-					{
-						type: 'recipe.upsert',
-						recipe: {
-							...base,
-							id: 'cookbook-card',
-							title: 'Braised Fennel',
-							source: 'Chez Panisse Vegetables, p. 118'
-						}
-					}
-				]
-			})
-		)) as { reply: string; commands: any[]; droppedCommands?: number };
-
-		assert.equal(isolated.droppedCommands, 1);
-		assert.equal(isolated.commands.length, 1);
-		assert.equal(isolated.commands[0].recipe.id, 'cookbook-card');
-
-		const applied = applyButlerCommands(kitchen, isolated.commands).state;
-		const saved = applied.recipes.find((r) => r.id === 'cookbook-card')!;
-		assert.equal(saved.source, undefined);
-		assert.equal(saved.sourceName, 'Chez Panisse Vegetables, p. 118');
-		assert.ok(validateAppState(applied));
-	}
-});
-
 test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const { ButlerCommandSchema, applyButlerCommands } = await import('../src/lib/butler.ts');

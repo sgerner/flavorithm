@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import type { RequestEvent } from './$types';
-import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import {
 	AIRequestError,
 	importRecipeFromUrl,
 	validateAIRequest,
 	type SecureRecipePageFetcher
 } from '#lib/server/ai.ts';
+import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { ApiError, assertSameOrigin, clientAddress, consumeRateLimit } from '#lib/server/db.ts';
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
@@ -40,13 +40,6 @@ const recipeImportRequestSchema = z.object({
 export type RecipeImportRouteOptions = {
 	pageFetcher?: SecureRecipePageFetcher;
 };
-
-function withNoStore(response: Response): Response {
-	if (!response.headers.has('cache-control')) {
-		response.headers.set('cache-control', 'no-store');
-	}
-	return response;
-}
 
 export const POST = async (event: RequestEvent, options: RecipeImportRouteOptions = {}) => {
 	let user: NonNullable<typeof event.locals.user> | null = null;
@@ -296,6 +289,13 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 		);
 	}
 };
+
+function withNoStore(response: Response): Response {
+	if (!response.headers.has('cache-control')) {
+		response.headers.set('cache-control', 'no-store');
+	}
+	return response;
+}
 
 async function readLimitedBody(request: Request) {
 	if (!request.body) return '';

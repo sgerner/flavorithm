@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
-import { buildShoppingList } from '../src/lib/domain.ts';
-import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import { buildShoppingList, formatRecipeQuantity } from '../src/lib/domain.ts';
+import { completeMeal, reconcileShoppingList } from '../src/lib/kitchen-workflows.ts';
 import { createDraftBaseline, shouldOpenDraftNutrition } from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
@@ -14,8 +14,10 @@ import {
 } from '../src/lib/recipe-scraper.ts';
 import {
 	AIRequestError,
+	classifyRecipeWebpageFailure,
 	fetchCaptureRecipePage,
 	importRecipeFromUrl,
+	shouldFallbackFromRecipeWebpageFailure,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
 
@@ -28,6 +30,7 @@ const storage = await import('../src/lib/server/oauth-storage.ts');
 const host = await import('../src/lib/server/host-ai.ts');
 const hooks = await import('../src/hooks.server.ts');
 const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
+const aiRoute = await import('../src/routes/api/ai/+server.ts');
 
 function structuredPageHtml(recipeNode: Record<string, unknown>, headExtra = '') {
 	return `<!doctype html>
@@ -193,7 +196,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '1 (15-ounce) can chickpeas, drained and rinsed',
-			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
 			inferred: false
 		},
 		{
@@ -1505,97 +1508,751 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
 
-test('importRecipeFromUrl standalone failed fetches explain how to keep the link and paste text or attach a screenshot, and POST /api/recipe-import falls back to supplied notes when webpage fetch is blocked', async () => {
-	await assert.rejects(
-		() =>
-			importRecipeFromUrl(
-				{ url: 'https://www.seriouseats.com/blocked-recipe' },
-				async () => new Response('Forbidden', { status: 403 })
-			),
-		(error: unknown) => {
-			assert.ok(error instanceof AIRequestError);
-			assert.equal(error.status, 502);
-			assert.match(error.message, /status 403/i);
-			assert.match(
-				error.message,
-				/Keep the link in Recipe link and paste the recipe text or attach a screenshot/i
-			);
-			return true;
+test('parseRecipeServings and importRecipeFromUrl rank multi-part yields, default batch/dimension/mass/volume yields to 4, and gate single-serving nutrition across JSON-LD and HTML5 microdata', async () => {
+	assert.deepEqual(parseRecipeServings('1 loaf, 10 slices'), { servings: 10, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf (10-12 slices)'), { servings: 10, inferred: false });
+	assert.deepEqual(parseRecipeServings('6 to 8 servings'), { servings: 6, inferred: false });
+	assert.deepEqual(parseRecipeServings('Serves 6-8'), { servings: 6, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 pan (Serves: 8)'), { servings: 8, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('One 9-inch pie'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('Makes 500 ml'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('Yields 750 g'), { servings: 4, inferred: true });
+
+	// 1. Multi-part ["1 loaf", "10 slices"] keeps "1 slice" nutrition at 10 servings.
+	const slicedLoafHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Banana Walnut Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: ['2 cups all-purpose flour', '3 ripe bananas'],
+		recipeInstructions: ['Mix batter.', 'Bake until a tester comes out clean.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '215 calories',
+			fatContent: '7 g',
+			saturatedFatContent: '1.5 g',
+			sodiumContent: '180 mg',
+			carbohydrateContent: '35 g',
+			fiberContent: '3 g',
+			sugarContent: '16 g',
+			proteinContent: '4 g'
 		}
+	});
+	const slicedLoaf = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/banana-loaf' },
+		async () =>
+			new Response(slicedLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(slicedLoaf.recipe.servings, 10);
+	assert.equal(slicedLoaf.recipe.nutrition.calories, 215);
+	assert.equal(slicedLoaf.recipe.nutrition.protein, 4);
+	assert.equal(slicedLoaf.recipe.nutritionStale, undefined);
+	assert.equal(
+		slicedLoaf.assumptions.some((note) => /Servings were not listed/i.test(note)),
+		false
 	);
 
-	const blockedNotesCook = await backend.registerUser(
-		'Blocked Link Cook',
-		'blocked-link-cook@example.test',
-		'a strong blocked link cook password'
+	// 2. QuantitativeValue { value: 1, unitText: "loaf" } defaults to 4 inferred servings and skips whole-loaf calories.
+	for (const wholeLoafNutrition of [
+		{ '@type': 'NutritionInformation', servingSize: '1 loaf', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', servingSize: '1', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', servingSize: '1 serving', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', calories: '1850 calories' }
+	]) {
+		const wholeLoafHtml = structuredPageHtml({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Brioche Loaf',
+			recipeYield: { '@type': 'QuantitativeValue', value: 1, unitText: 'loaf' },
+			totalTime: 'PT90M',
+			recipeIngredient: ['500 g bread flour', '100 g butter'],
+			recipeInstructions: ['Knead enriched dough.', 'Proof and bake.'],
+			nutrition: wholeLoafNutrition
+		});
+		const wholeLoaf = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/brioche-loaf' },
+			async () =>
+				new Response(wholeLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		);
+		assert.equal(wholeLoaf.recipe.servings, 4);
+		assert.equal(wholeLoaf.recipe.nutrition.calories, 0);
+		assert.equal(wholeLoaf.recipe.nutritionStale, true);
+		assert.ok(wholeLoaf.assumptions.some((note) => /defaulted to 4 servings/i.test(note)));
+		assert.ok(wholeLoaf.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+	}
+
+	// 3. Quantitative range yields, "1 pan (Serves: 8)", and pan-size/mass/volume yields scale accurately without 8x or 0.008x errors.
+	const rangeHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Baked Enchiladas',
+		recipeYield: { '@type': 'QuantitativeValue', minValue: 6, maxValue: 8, unitText: 'servings' },
+		totalTime: 'PT40M',
+		recipeIngredient: ['2 cups red enchilada sauce'],
+		recipeInstructions: ['Roll and bake.']
+	});
+	const rangeImported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/enchiladas' },
+		async () => new Response(rangeHtml, { status: 200, headers: { 'content-type': 'text/html' } })
 	);
-	let blockedFallbackPrompt = '';
-	const blockedNotesRes = await recipeImportRoute.POST(
+	assert.equal(rangeImported.recipe.servings, 6);
+
+	const panHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sheet-Pan Lasagna',
+		recipeYield: '1 pan (Serves: 8)',
+		totalTime: 'PT50M',
+		recipeIngredient: ['1 lb ricotta'],
+		recipeInstructions: ['Layer and bake.']
+	});
+	const panImported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/sheet-pan-lasagna' },
+		async () => new Response(panHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(panImported.recipe.servings, 8);
+	const panShopping = buildShoppingList(
+		[panImported.recipe],
+		[],
+		[
+			{
+				id: 'm-pan',
+				date: '2026-11-25',
+				slot: 'dinner',
+				recipeId: panImported.recipe.id,
+				servings: 8
+			}
+		],
+		new Date('2026-11-25T12:00:00Z')
+	);
+	assert.equal(panShopping[0]?.quantity, 1);
+	assert.equal(panShopping[0]?.unit, 'lb');
+
+	for (const batchYield of ['One 9-inch pie', 'Makes 500 ml', 'Yields 750 g']) {
+		const batchHtml = structuredPageHtml({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: `Batch Recipe (${batchYield})`,
+			recipeYield: batchYield,
+			totalTime: 'PT25M',
+			recipeIngredient: ['200 g sugar'],
+			recipeInstructions: ['Simmer and cool.']
+		});
+		const batchImported = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/batch-recipe' },
+			async () => new Response(batchHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		);
+		assert.equal(batchImported.recipe.servings, 4, `expected 4 servings for ${batchYield}`);
+		assert.ok(
+			batchImported.assumptions.some((note) => /defaulted to 4 servings/i.test(note)),
+			`expected review note for ${batchYield}`
+		);
+		const batchShopping = buildShoppingList(
+			[batchImported.recipe],
+			[],
+			[
+				{
+					id: 'm-batch',
+					date: '2026-11-25',
+					slot: 'dinner',
+					recipeId: batchImported.recipe.id,
+					servings: 4
+				}
+			],
+			new Date('2026-11-25T12:00:00Z')
+		);
+		assert.equal(batchShopping[0]?.quantity, 200);
+		assert.equal(batchShopping[0]?.unit, 'g');
+	}
+});
+
+test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and ItemList ingredients without HTTP 422 or AI calls', async () => {
+	const member = await backend.registerUser(
+		'Structured Schema Cook',
+		'structured-schema-cook@example.test',
+		'a strong structured schema password'
+	);
+
+	const propertyValueHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'PropertyValue Focaccia',
+		recipeYield: { '@type': 'QuantitativeValue', value: 8, unitText: 'servings' },
+		totalTime: 'PT45M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'bread flour', value: 500, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 400, unitCode: 'MLT' },
+			{ '@type': 'PropertyValue', name: 'extra-virgin olive oil', value: 3, unitCode: 'G24' },
+			{ '@type': 'PropertyValue', name: 'instant yeast', value: 2, unitCode: 'G25' },
+			{ '@type': 'PropertyValue', name: 'rosemary', value: 4, unitText: 'sprigs', unitCode: 'C62' },
+			{ '@type': 'PropertyValue', name: 'flaky sea salt', value: 'to taste' }
+		],
+		recipeInstructions: ['Mix dough and proof.', 'Dimple with olive oil and bake.']
+	});
+
+	const itemListHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'ItemList Lentil Soup',
+		recipeYield: '4 servings',
+		totalTime: 'PT35M',
+		recipeIngredient: {
+			'@type': 'ItemList',
+			itemListElement: [
+				{ '@type': 'ListItem', position: 1, name: '1-1/2 cups red lentils' },
+				{ '@type': 'ListItem', position: 2, item: '4 cups vegetable broth' },
+				{
+					'@type': 'ListItem',
+					position: 3,
+					item: {
+						'@type': 'PropertyValue',
+						name: 'carrots',
+						minValue: 2,
+						maxValue: 3,
+						unitCode: 'C62'
+					}
+				}
+			]
+		},
+		recipeInstructions: ['Simmer lentils, broth, and carrots until tender.']
+	});
+
+	let aiCalls = 0;
+	const pvRes = await recipeImportRoute.POST(
 		createRouteEvent({
-			ip: '198.51.100.139',
-			user: blockedNotesCook.user,
-			body: {
-				url: 'https://www.seriouseats.com/blocked-chili#recipe',
-				notes: '2 lb beef chuck, 2 tbsp chili powder. Simmer 2 hours.',
-				usePersonalAI: true,
-				provider: 'openai',
-				model: 'gpt-4o-mini',
-				apiKey: 'sk-blocked-fallback'
-			},
-			fetcher: async (_input, init) => {
-				blockedFallbackPrompt = JSON.parse(String(init?.body)).messages[1].content;
-				return Response.json({
-					choices: [
-						{
-							message: {
-								content: JSON.stringify({
-									title: 'Texas Beef Chili',
-									description: 'Rich braised beef chili.',
-									image: '',
-									time: 120,
-									servings: 6,
-									difficulty: 'Medium',
-									cuisine: 'Tex-Mex',
-									tags: ['Chili'],
-									ingredients: [
-										{ name: 'beef chuck', quantity: 2, unit: 'lb' },
-										{ name: 'chili powder', quantity: 2, unit: 'tbsp' }
-									],
-									steps: ['Brown beef.', 'Simmer with chili powder for 2 hours.'],
-									nutrition: {
-										calories: 480,
-										fat: 28,
-										saturatedFat: 10,
-										sodium: 520,
-										carbs: 8,
-										fiber: 3,
-										sugar: 2,
-										protein: 44
-									},
-									assumptions: ['Estimated salt and liquid.']
-								})
-							}
-						}
-					]
-				});
+			ip: '198.51.100.71',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/pv-focaccia' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for PropertyValue recipes');
 			}
 		}) as never,
 		{
 			pageFetcher: async () =>
-				new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/html' } })
+				new Response(propertyValueHtml, { status: 200, headers: { 'content-type': 'text/html' } })
 		}
 	);
-	assert.equal(blockedNotesRes.status, 200);
-	const blockedPayload = await blockedNotesRes.json();
-	assert.equal(blockedPayload.recipe.source, 'https://www.seriouseats.com/blocked-chili');
-	assert.equal(blockedPayload.recipe.provenance, 'web-import');
-	assert.ok(
-		blockedPayload.assumptions.some((note: string) =>
-			/Could not read the linked recipe webpage.*kept the recipe link/i.test(note)
-		)
+	assert.equal(pvRes.status, 200);
+	const pvPayload = await pvRes.json();
+	assert.equal(pvPayload.recipe.servings, 8);
+	assert.deepEqual(pvPayload.recipe.ingredients, [
+		{ name: 'bread flour', quantity: 500, unit: 'g' },
+		{ name: 'warm water', quantity: 400, unit: 'ml' },
+		{ name: 'extra-virgin olive oil', quantity: 3, unit: 'tbsp' },
+		{ name: 'instant yeast', quantity: 2, unit: 'tsp' },
+		{ name: 'rosemary', quantity: 4, unit: 'sprig' },
+		{ name: 'flaky sea salt', quantity: 1, unit: 'pinch' }
+	]);
+
+	const ilRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.72',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/itemlist-soup' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for ItemList recipes');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(itemListHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
 	);
-	assert.match(blockedFallbackPrompt, /Recipe text supplied by the user/);
-	assert.match(blockedFallbackPrompt, /linked recipe webpage could not be fetched/i);
+	assert.equal(ilRes.status, 200);
+	const ilPayload = await ilRes.json();
+	assert.deepEqual(ilPayload.recipe.ingredients, [
+		{ name: 'red lentils', quantity: 1.5, unit: 'cup' },
+		{ name: 'vegetable broth', quantity: 4, unit: 'cup' },
+		{ name: 'carrots', quantity: 2, unit: 'each' }
+	]);
+
+	// Verify #204 HTML5 microdata lookup shares the exact same structured QuantitativeValue, PropertyValue, ItemList, and #177 serving-basis rules.
+	const microdataStructuredHtml = `<!doctype html>
+<html><body>
+  <article itemscope itemtype="https://schema.org/Recipe">
+    <h1 itemprop="name">Microdata Banana Loaf</h1>
+    <meta itemprop="recipeYield" content="1 9-inch loaf">
+    <span itemprop="recipeYield" itemscope itemtype="https://schema.org/QuantitativeValue">
+      <data itemprop="value" value="10">10</data>
+      <meta itemprop="unitCode" content="SL">
+    </span>
+    <time itemprop="totalTime" datetime="PT55M">55m</time>
+    <ul itemprop="recipeIngredient">
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">250</span>
+        <meta itemprop="unitCode" content="GRM">
+        <span itemprop="name">spelt flour</span>
+      </li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/ListItem">
+        <div itemprop="item" itemscope itemtype="https://schema.org/PropertyValue">
+          <span itemprop="minValue">2</span>
+          <span itemprop="maxValue">3</span>
+          <meta itemprop="unitCode" content="G24">
+          <span itemprop="name">maple syrup</span>
+        </div>
+      </li>
+      <li itemprop="itemListElement">1 (15-ounce) can chickpeas, drained</li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <meta itemprop="quantity" content="1">
+        <meta itemprop="unit" content="packages (14 oz)">
+        <span itemprop="name">firm tofu</span>
+      </li>
+    </ul>
+    <ol itemprop="recipeInstructions">
+      <li itemprop="itemListElement">Whisk dry and wet ingredients.</li>
+      <li itemprop="itemListElement">Bake until golden.</li>
+    </ol>
+    <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+      <span itemprop="servingSize" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="1">
+        <meta itemprop="unitCode" content="SL">
+      </span>
+      <span itemprop="calories" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="210">
+        <meta itemprop="unitText" content="calories">
+      </span>
+      <span itemprop="fatContent" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="6">
+        <meta itemprop="unitCode" content="GRM">
+      </span>
+      <span itemprop="saturatedFatContent">1 g</span>
+      <span itemprop="sodiumContent" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="190">
+        <meta itemprop="unitCode" content="MGM">
+      </span>
+      <span itemprop="carbohydrateContent">33 g</span>
+      <span itemprop="fiberContent">4 g</span>
+      <span itemprop="sugarContent">11 g</span>
+      <span itemprop="proteinContent">6 g</span>
+    </div>
+  </article>
+</body></html>`;
+
+	const mdRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.73',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/microdata-structured-loaf' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for structured microdata recipes');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(microdataStructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(mdRes.status, 200);
+	const mdPayload = await mdRes.json();
+	assert.equal(mdPayload.recipe.servings, 10);
+	assert.equal(mdPayload.recipe.nutritionStale, undefined);
+	assert.equal(mdPayload.recipe.nutrition.calories, 210);
+	assert.equal(mdPayload.recipe.nutrition.sodium, 190);
+	assert.deepEqual(mdPayload.recipe.ingredients, [
+		{ name: 'spelt flour', quantity: 250, unit: 'g' },
+		{ name: 'maple syrup', quantity: 2, unit: 'tbsp' },
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+	]);
+	assert.deepEqual(
+		buildShoppingList(
+			[mdPayload.recipe],
+			[
+				{ id: 'md-flour', name: 'spelt flour', quantity: 500, unit: 'g', category: 'Pantry' },
+				{
+					id: 'md-maple',
+					name: 'maple syrup',
+					quantity: 60,
+					unit: 'ml',
+					category: 'Oils & condiments'
+				},
+				{
+					id: 'md-wrong-can',
+					name: 'chickpeas',
+					quantity: 2,
+					unit: 'can (28 oz)',
+					category: 'Canned goods'
+				},
+				{
+					id: 'md-wrong-pkg',
+					name: 'firm tofu',
+					quantity: 2,
+					unit: 'package (16 oz)',
+					category: 'Proteins'
+				}
+			],
+			[
+				{
+					id: 'md-meal',
+					date: '2026-11-26',
+					slot: 'dinner',
+					recipeId: mdPayload.recipe.id,
+					servings: 10
+				}
+			],
+			new Date('2026-11-26T12:00:00Z')
+		).map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
+
+	// Microdata with unresolved batch-only QuantitativeValue yield ("1 loaf") skips whole-batch nutrition per #177.
+	const mdUnresolvedLoafHtml = microdataStructuredHtml.replace(
+		/<span itemprop="recipeYield"[\s\S]*?<\/span>/,
+		''
+	);
+	const mdUnresolved = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/microdata-unresolved-loaf' },
+		async () =>
+			new Response(mdUnresolvedLoafHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(mdUnresolved.recipe.servings, 4);
+	assert.equal(mdUnresolved.recipe.nutrition.calories, 0);
+	assert.equal(mdUnresolved.recipe.nutritionStale, true);
+	assert.ok(mdUnresolved.assumptions.some((note) => /defaulted to 4 servings/i.test(note)));
+	assert.ok(mdUnresolved.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+
+	assert.equal(aiCalls, 0);
+});
+
+test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl entities, hyphenated/slash/multi-word units, multipliers, container weights, headers, and stocked deductions', () => {
+	const cases = [
+		{
+			line: '1&frasl;2 cup whole milk',
+			expected: { quantity: 0.5, unit: 'cup', name: 'whole milk' },
+			inferred: false
+		},
+		{
+			line: '1 1&frasl;2 tbsp maple syrup',
+			expected: { quantity: 1.5, unit: 'tbsp', name: 'maple syrup' },
+			inferred: false
+		},
+		{
+			line: '1¹⁄₂ tsp ground cumin',
+			expected: { quantity: 1.5, unit: 'tsp', name: 'ground cumin' },
+			inferred: false
+		},
+		{
+			line: '2-pound beef chuck roast, cut into chunks',
+			expected: { quantity: 2, unit: 'lb', name: 'beef chuck roast' },
+			inferred: false
+		},
+		{
+			line: '28-ounce can crushed tomatoes',
+			expected: { quantity: 28, unit: 'oz', name: 'crushed tomatoes' },
+			inferred: false
+		},
+		{
+			line: '1 (15-ounce) can chickpeas, drained and rinsed',
+			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
+			inferred: false
+		},
+		{
+			line: '2 cans (14.5 ounces, drained) diced tomatoes',
+			expected: { quantity: 2, unit: 'can (14.5 oz)', name: 'diced tomatoes' },
+			inferred: false
+		},
+		{
+			line: '1 can (drained and rinsed) black beans',
+			expected: { quantity: 1, unit: 'can', name: 'black beans' },
+			inferred: false
+		},
+		{
+			line: '1 can (drained) of chickpeas',
+			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			inferred: false
+		},
+		{
+			line: '2 x 400g chopped tomatoes',
+			expected: { quantity: 800, unit: 'g', name: 'chopped tomatoes' },
+			inferred: false
+		},
+		{
+			line: '2 &times; 400g tins chopped tomatoes',
+			expected: { quantity: 800, unit: 'g', name: 'chopped tomatoes' },
+			inferred: false
+		},
+		{
+			line: '225g/8oz unsalted butter, softened',
+			expected: { quantity: 225, unit: 'g', name: 'unsalted butter' },
+			inferred: false
+		},
+		{
+			line: '1 cup / 120g all-purpose flour',
+			expected: { quantity: 1, unit: 'cup', name: 'all-purpose flour' },
+			inferred: false
+		},
+		{
+			line: '1 to 1-1/2 cups vegetable broth',
+			expected: { quantity: 1, unit: 'cup', name: 'vegetable broth' },
+			inferred: false
+		},
+		{
+			line: '2 US fluid ounces fresh lime juice',
+			expected: { quantity: 2, unit: 'fl oz', name: 'fresh lime juice' },
+			inferred: false
+		},
+		{
+			line: '1 firmly packed cup dark brown sugar',
+			expected: { quantity: 1, unit: 'cup', name: 'dark brown sugar' },
+			inferred: false
+		},
+		{
+			line: '1 (14-ounce) package extra-firm tofu, pressed',
+			expected: { quantity: 1, unit: 'package (14 oz)', name: 'extra-firm tofu' },
+			inferred: false
+		},
+		{
+			line: '1 14-ounce package firm tofu',
+			expected: { quantity: 1, unit: 'package (14 oz)', name: 'firm tofu' },
+			inferred: false
+		},
+		{
+			line: '2 (4-ounce) sticks unsalted butter',
+			expected: { quantity: 8, unit: 'oz', name: 'unsalted butter' },
+			inferred: false
+		},
+		{
+			line: '1 (10-ounce) bag baby spinach',
+			expected: { quantity: 1, unit: 'bag (10 oz)', name: 'baby spinach' },
+			inferred: false
+		},
+		{
+			line: '2 jars of marinara',
+			expected: { quantity: 2, unit: 'jar', name: 'marinara' },
+			inferred: false
+		},
+		{
+			line: '1 package rice noodles',
+			expected: { quantity: 1, unit: 'package', name: 'rice noodles' },
+			inferred: false
+		}
+	];
+
+	for (const entry of cases) {
+		const parsed = parseRecipeIngredientLine(entry.line);
+		assert.deepEqual(parsed.ingredient, entry.expected, `failed for line: ${entry.line}`);
+		assert.equal(Boolean(parsed.inferredNote), entry.inferred, `note mismatch for: ${entry.line}`);
+	}
+
+	const { recipe } = buildStructuredRecipeDraft(
+		{
+			title: 'Braised Tofu Marinara Skillet',
+			description: 'Weeknight tofu braised in crushed tomatoes and marinara.',
+			image: 'https://cdn.example.com/tofu-marinara.jpg',
+			yield: '1 skillet (Serves: 4)',
+			time: 30,
+			ingredients: [
+				'Sauce:',
+				'28-ounce can crushed tomatoes',
+				'2 jars of marinara',
+				'1 to 1-1/2 cups vegetable broth',
+				'For the dressing',
+				'1 (14 oz) firm tofu, cubed',
+				'4 sprigs fresh thyme'
+			],
+			steps: [
+				'Simmer crushed tomatoes, marinara, and broth.',
+				'Add tofu and thyme until heated through.'
+			]
+		},
+		'https://recipes.example.com/tofu-marinara'
+	);
+
+	assert.equal(recipe.servings, 4);
+	assert.deepEqual(
+		recipe.ingredients.map((item) => item.name),
+		['crushed tomatoes', 'marinara', 'vegetable broth', 'firm tofu', 'fresh thyme']
+	);
+
+	// Gram stock covers ounce measurements, ml stock covers cups, and plural jars/sprigs cover singular counts.
+	const pantry = [
+		{ id: 'p-tomatoes', name: 'crushed tomatoes', quantity: 800, unit: 'g', category: 'Pantry' },
+		{ id: 'p-marinara', name: 'marinara', quantity: 2, unit: 'jars', category: 'Pantry' },
+		{ id: 'p-broth', name: 'vegetable broth', quantity: 250, unit: 'ml', category: 'Pantry' },
+		{ id: 'p-tofu', name: 'firm tofu', quantity: 400, unit: 'g', category: 'Protein' },
+		{ id: 'p-thyme', name: 'thyme', quantity: 6, unit: 'sprigs', category: 'Produce' }
+	];
+	const meals = [
+		{ id: 'm-tofu', date: '2026-11-26', slot: 'dinner' as const, recipeId: recipe.id, servings: 4 }
+	];
+	const shopping = buildShoppingList([recipe], pantry, meals, new Date('2026-11-26T12:00:00Z'));
+	assert.deepEqual(shopping, []);
+
+	// Explicitly sized imported packages match same-size pantry lots and never match a different package size by accident.
+	const { recipe: sizedPackageRecipe } = buildStructuredRecipeDraft(
+		{
+			title: 'Chickpea & Tofu Curry',
+			description: 'Sized package curry.',
+			image: '',
+			yield: '4 servings',
+			time: 25,
+			ingredients: [
+				'1 (15-ounce) can chickpeas, drained and rinsed',
+				'1 (14-ounce) package firm tofu, cubed'
+			],
+			steps: ['Simmer chickpeas and tofu in curry sauce.']
+		},
+		'https://recipes.example.com/sized-curry'
+	);
+	assert.deepEqual(sizedPackageRecipe.ingredients, [
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+	]);
+	const wrongSizePantry = [
+		{ id: 'wrong-can', name: 'chickpeas', quantity: 3, unit: 'can (28 oz)', category: 'Canned' },
+		{
+			id: 'wrong-pkg',
+			name: 'firm tofu',
+			quantity: 2,
+			unit: 'package (16 oz)',
+			category: 'Protein'
+		}
+	];
+	const curryMeals = [
+		{
+			id: 'm-curry',
+			date: '2026-11-26',
+			slot: 'dinner' as const,
+			recipeId: sizedPackageRecipe.id,
+			servings: 4
+		}
+	];
+	assert.deepEqual(
+		buildShoppingList(
+			[sizedPackageRecipe],
+			wrongSizePantry,
+			curryMeals,
+			new Date('2026-11-26T12:00:00Z')
+		).map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
+	assert.deepEqual(
+		buildShoppingList(
+			[sizedPackageRecipe],
+			[
+				{
+					id: 'ok-can',
+					name: 'garbanzo beans',
+					quantity: 1,
+					unit: 'cans (15 ounces)',
+					category: 'Canned'
+				},
+				{
+					id: 'ok-pkg',
+					name: 'firm tofu',
+					quantity: 1,
+					unit: 'packages (14-oz)',
+					category: 'Protein'
+				}
+			],
+			curryMeals,
+			new Date('2026-11-26T12:00:00Z')
+		),
+		[]
+	);
+
+	const kitchenState = createNewUserState();
+	kitchenState.recipes = [{ ...recipe, saved: true }];
+	kitchenState.pantry = pantry;
+	kitchenState.meals = meals;
+	const afterCooking = completeMeal(
+		kitchenState,
+		'm-tofu',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-26T18:30:00Z')
+	);
+
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-tomatoes')!.quantity < 10);
+	assert.equal(afterCooking.pantry.find((i) => i.id === 'p-marinara')!.quantity, 0);
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-broth')!.quantity < 15);
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-tofu')!.quantity < 5);
+	assert.equal(afterCooking.pantry.find((i) => i.id === 'p-thyme')!.quantity, 2);
+
+	// Preserves #160 culinary shopping units on partial bulk/cross-system pantry and checked offsets.
+	const partialShopping = buildShoppingList(
+		[recipe],
+		[
+			{ id: 'p-tofu-lb', name: 'firm tofu', quantity: 0.5, unit: 'lb', category: 'Protein' },
+			{
+				id: 'p-broth-gal',
+				name: 'vegetable broth',
+				quantity: 0.0546875,
+				unit: 'gal',
+				category: 'Pantry'
+			},
+			{ id: 'p-marinara-1', name: 'marinara', quantity: 1, unit: 'jars', category: 'Pantry' }
+		],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	);
+	const tofuShortage = partialShopping.find((item) => item.name === 'firm tofu');
+	assert.deepEqual(tofuShortage && { unit: tofuShortage.unit, quantity: tofuShortage.quantity }, {
+		unit: 'oz',
+		quantity: 6
+	});
+	const brothShortage = partialShopping.find((item) => item.name === 'vegetable broth');
+	assert.deepEqual(
+		brothShortage && { unit: brothShortage.unit, quantity: brothShortage.quantity },
+		{
+			unit: 'tbsp',
+			quantity: 2
+		}
+	);
+	const marinaraShortage = partialShopping.find((item) => item.name === 'marinara');
+	assert.deepEqual(
+		marinaraShortage && { unit: marinaraShortage.unit, quantity: marinaraShortage.quantity },
+		{ unit: 'jar', quantity: 1 }
+	);
+
+	const crossSystemBroth = buildShoppingList(
+		[recipe],
+		[{ id: 'p-broth-ml', name: 'vegetable broth', quantity: 100, unit: 'ml', category: 'Pantry' }],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	).find((item) => item.name === 'vegetable broth');
+	assert.equal(crossSystemBroth?.unit, 'cup');
+	assert.equal(crossSystemBroth?.quantity, 0.577325);
+	assert.equal(formatRecipeQuantity(crossSystemBroth!.quantity), '0.58');
+
+	const reconciledWithCheckedLb = reconcileShoppingList(
+		[
+			{
+				id: 'checked-tomatoes-lb',
+				name: 'crushed tomatoes',
+				quantity: 1,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-11-23'
+			}
+		],
+		partialShopping,
+		'week:2026-11-23'
+	);
+	const remainingTomatoes = reconciledWithCheckedLb.find(
+		(item) => !item.checked && item.name === 'crushed tomatoes'
+	);
+	assert.deepEqual(
+		remainingTomatoes && { unit: remainingTomatoes.unit, quantity: remainingTomatoes.quantity },
+		{ unit: 'oz', quantity: 12 }
+	);
 });
 
 test('importRecipeFromUrl and POST /api/recipe-import handle share strings, preserve notes on structured pages, and forward notes on unstructured AI fallback', async () => {
@@ -2348,4 +3005,910 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
+});
+
+test('importRecipeFromUrl retains credential-free HTTPS og:image covers up to 4,000 chars when JSON-LD lacks an image', async () => {
+	const basePrefix = 'https://cdn.example.com/covers/';
+	const longCover = `${basePrefix}${'c'.repeat(4_000 - basePrefix.length)}`;
+	assert.equal(longCover.length, 4_000);
+
+	// 1. Structured JSON-LD without image falls back to <meta property="og:image"> (including 4,000-char URLs).
+	const structuredWithOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Herb Focaccia',
+			recipeYield: '6 servings',
+			totalTime: 'PT40M',
+			recipeIngredient: ['500 g bread flour', '2 tbsp olive oil'],
+			recipeInstructions: ['Dimple dough with olive oil.', 'Bake until golden.']
+		},
+		`<template><meta property="og:image" content="https://cdn.example.com/ignored-template.jpg"></template>
+		 <meta property="og:image" content="http://cdn.example.com/insecure.jpg">
+		 <meta property="og:image:secure_url" content="${longCover}">`
+	);
+	const structuredOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/focaccia' },
+		async () =>
+			new Response(structuredWithOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(structuredOg.recipe.image, longCover);
+
+	// 2. Unstructured AI fallback resolves relative og:image over HTTPS and rejects credentialed or oversized URLs.
+	const unstructuredRelativeOgHtml = `<!doctype html><html><head>
+		<meta property="og:image" content="https://user:pass@cdn.example.com/secret.jpg">
+		<meta property="og:image" content="${longCover}x">
+		<meta property="og:image" content="/media/pan-sauce.jpg?w=1200&amp;fit=crop">
+	</head><body><article><h1>Shallot Pan Sauce</h1><p>Simmer shallots with stock and butter.</p></article></body></html>`;
+
+	const mockModelDraft = () =>
+		Response.json({
+			choices: [
+				{
+					message: {
+						content: JSON.stringify({
+							title: 'Shallot Pan Sauce',
+							description: 'Quick savory pan sauce.',
+							image: '',
+							time: 10,
+							servings: 2,
+							difficulty: 'Easy',
+							cuisine: 'French',
+							tags: ['Sauce'],
+							ingredients: [{ name: 'shallot', quantity: 1, unit: 'piece' }],
+							steps: ['Simmer shallots and whisk in butter.'],
+							nutrition: {
+								calories: 120,
+								fat: 11,
+								saturatedFat: 7,
+								sodium: 180,
+								carbs: 4,
+								fiber: 0,
+								sugar: 1,
+								protein: 1
+							},
+							assumptions: []
+						})
+					}
+				}
+			]
+		});
+
+	const aiFallbackOg = await importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/pan-sauce',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-test',
+				fetcher: async () => mockModelDraft()
+			})
+		},
+		async () =>
+			new Response(unstructuredRelativeOgHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(
+		aiFallbackOg.recipe.image,
+		'https://recipes.example.com/media/pan-sauce.jpg?w=1200&fit=crop'
+	);
+
+	// 3. Pure http://, credentialed, or local/private og:image leaves recipe.image empty.
+	const badOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Plain Broth',
+			recipeYield: '2 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['4 cups water', '1 tsp salt'],
+			recipeInstructions: ['Simmer gently.']
+		},
+		`<meta property="og:image" content="http://cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://user:pass@cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://localhost/internal.jpg">
+		 <meta property="og:image" content="https://127.0.0.1/internal.jpg">`
+	);
+	const rejectedOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/plain-broth' },
+		async () => new Response(badOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(rejectedOg.recipe.image, '');
+});
+
+test('POST /api/ai standalone capture URL fetch failures consume zero ai-user rate-limit slots across personal and ChatGPT connections', async (t) => {
+	const quotaUser = await backend.registerUser(
+		'Quota Guard Cook',
+		'quota-guard@example.test',
+		'a strong quota guard password'
+	);
+	const grant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'quota-guard-subject',
+		email: 'quota-guard@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-chatgpt-access-token',
+			refreshToken: 'chatgpt-refresh-token',
+			idToken: 'chatgpt-id-token',
+			codexAccountId: 'acct-quota-guard'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		throw new Error('OAuth token refresh must not run on failed standalone URL fetch or 429');
+	});
+
+	// Pre-consume 29 of the 30 hourly ai-user slots so only 1 slot remains.
+	for (let i = 0; i < 29; i += 1) {
+		backend.consumeRateLimit(`ai-user:${quotaUser.user.id}`, 30, 60 * 60 * 1000);
+	}
+
+	let providerCalls = 0;
+	const failingStatuses = [502, 415, 422];
+	for (const failStatus of failingStatuses) {
+		const personalFailRes = await aiRoute.POST(
+			createRouteEvent({
+				url: 'https://kitchen.example.test/api/ai',
+				ip: '198.51.100.88',
+				user: quotaUser.user,
+				body: {
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-personal',
+					url: 'https://blocked.example.com/recipe',
+					reasoning: { effort: 'medium' }
+				},
+				fetcher: async () => {
+					providerCalls += 1;
+					throw new Error('provider should not be called when standalone URL fetch fails');
+				}
+			}) as never,
+			{
+				pageFetcher: async () => {
+					if (failStatus === 502) return new Response('Forbidden', { status: 403 });
+					if (failStatus === 415) {
+						return new Response('{}', {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					return new Response('<html><body></body></html>', {
+						status: 200,
+						headers: { 'content-type': 'text/html' }
+					});
+				}
+			}
+		);
+		assert.equal(personalFailRes.status, failStatus);
+	}
+
+	// ChatGPT connection standalone URL fetch failure also consumes zero ai-user slots.
+	const chatgptFailRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				url: 'https://blocked.example.com/chatgpt-recipe'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				throw new Error('ChatGPT should not be called when standalone URL fetch fails');
+			}
+		}) as never,
+		{
+			pageFetcher: async () => new Response('Blocked', { status: 403 })
+		}
+	);
+	assert.equal(chatgptFailRes.status, 502);
+	assert.equal(providerCalls, 0);
+
+	// The single remaining 30th slot is still available for a real model capture!
+	const successRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '2 eggs, 1 tbsp butter. Scramble gently.'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Soft Scrambled Eggs',
+									description: 'Creamy eggs.',
+									image: '',
+									time: 5,
+									servings: 1,
+									difficulty: 'Easy',
+									cuisine: 'French',
+									tags: ['Breakfast'],
+									ingredients: [
+										{ name: 'eggs', quantity: 2, unit: 'piece' },
+										{ name: 'butter', quantity: 1, unit: 'tbsp' }
+									],
+									steps: ['Whisk eggs and cook gently in butter.'],
+									nutrition: {
+										calories: 240,
+										fat: 19,
+										saturatedFat: 9,
+										sodium: 190,
+										carbs: 1,
+										fiber: 0,
+										sugar: 1,
+										protein: 13
+									},
+									assumptions: []
+								})
+							}
+						}
+					]
+				});
+			}
+		}) as never
+	);
+	assert.equal(successRes.status, 200);
+	assert.equal(providerCalls, 1);
+
+	// And now the 31st model call hits the 429 rate limit (including ChatGPT before OAuth refresh).
+	const exhaustedRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedRes.status, 429);
+
+	const exhaustedChatgptRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedChatgptRes.status, 429);
+	assert.equal(oauthRefreshCalls, 0);
+});
+
+test('extractMetaRecipeImage preserves #207 Twitter image metadata aliases alongside Open Graph with OG precedence and zero remote image fetches', async () => {
+	const metaUser = await backend.registerUser(
+		'Twitter Meta Chef',
+		'twitter-meta-chef@example.test',
+		'a strong twitter meta chef password'
+	);
+	const contactedHosts = new Set<string>();
+
+	const makeDraftFetcher =
+		(title: string): typeof fetch =>
+		async (input) => {
+			contactedHosts.add(new URL(String(input)).hostname);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title,
+								description: 'Extracted draft.',
+								image: '',
+								time: 20,
+								servings: 4,
+								difficulty: 'Easy',
+								cuisine: 'Mediterranean',
+								tags: ['Dinner'],
+								ingredients: [{ name: 'olive oil', quantity: 2, unit: 'tbsp' }],
+								steps: ['Toss and serve.'],
+								nutrition: {
+									calories: 210,
+									fat: 14,
+									saturatedFat: 2,
+									sodium: 180,
+									carbs: 16,
+									fiber: 2,
+									sugar: 2,
+									protein: 4
+								},
+								assumptions: []
+							})
+						}
+					}
+				]
+			});
+		};
+
+	// 1. Structured page with <meta name="twitter:image"> (after ignored <noscript> and invalid http:// og:image) resolves relative path.
+	const twitterNameHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Roasted Pepper Crostini',
+			recipeYield: '4 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['1 baguette', '2 roasted red peppers'],
+			recipeInstructions: ['Toast slices and top with peppers.']
+		},
+		`<noscript><meta property="og:image" content="https://images-cdn.example.com/noscript.jpg"></noscript>
+		 <meta property="og:image" content="http://images-cdn.example.com/insecure.jpg">
+		 <meta property="og:image" content="https://images-cdn.example.com:8443/custom-port.jpg">
+		 <meta name="twitter:image" content="/covers/crostini.jpg?fit=crop&amp;w=1200">`
+	);
+	const twitterNameRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.102.10',
+			user: metaUser.user,
+			body: { url: 'https://recipes.example.com/crostini' },
+			fetcher: makeDraftFetcher('Roasted Pepper Crostini')
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(twitterNameHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(twitterNameRes.status, 200);
+	assert.equal(
+		(await twitterNameRes.json()).recipe.image,
+		'https://recipes.example.com/covers/crostini.jpg?fit=crop&w=1200'
+	);
+
+	// 2. Open Graph takes precedence even when a valid twitter:image:src appears earlier in <head>.
+	const ogPrecedenceHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Charred Broccolini',
+			recipeYield: '4 servings',
+			totalTime: 'PT15M',
+			recipeIngredient: ['1 bunch broccolini', '1 lemon'],
+			recipeInstructions: ['Char broccolini and squeeze lemon over top.']
+		},
+		`<meta name="twitter:image:src" content="https://images-cdn.example.com/twitter-card.jpg">
+		 <meta property="og:image:url" content="https://images-cdn.example.com/og-preferred.jpg">`
+	);
+	const ogPrecedenceRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.102.11',
+			user: metaUser.user,
+			body: { url: 'https://recipes.example.com/broccolini' }
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(ogPrecedenceHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(ogPrecedenceRes.status, 200);
+	assert.equal(
+		(await ogPrecedenceRes.json()).recipe.image,
+		'https://images-cdn.example.com/og-preferred.jpg'
+	);
+
+	// 3. Unstructured capture on POST /api/ai also extracts twitter:image:src and twitter:image:url without fetching the image host.
+	const unstructuredTwitterSrcHtml = `<!doctype html><html><head>
+		<meta property="twitter:image:src" content="https://images-cdn.example.com/shakshuka-card.webp">
+	</head><body><article><h1>Green Shakshuka</h1><p>Simmer spinach, herbs, and eggs in olive oil.</p></article></body></html>`;
+	const aiTwitterRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.102.12',
+			user: metaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-twitter-meta',
+				url: 'https://recipes.example.com/green-shakshuka'
+			},
+			fetcher: makeDraftFetcher('Green Shakshuka')
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(unstructuredTwitterSrcHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(aiTwitterRes.status, 200);
+	assert.equal(
+		(await aiTwitterRes.json()).recipe.image,
+		'https://images-cdn.example.com/shakshuka-card.webp'
+	);
+
+	// Remote cover images are never fetched by the server.
+	assert.equal(contactedHosts.has('images-cdn.example.com'), false);
+	assert.deepEqual([...contactedHosts].sort(), ['api.openai.com', 'recipes.example.com']);
+});
+
+test('POST /api/recipe-import and POST /api/ai share 3-way fallback classification, #177 stale nutrition handling, and deferred quota/OAuth guards', async (t) => {
+	// 1. Direct helper contract: unavailable_page vs rejected_url vs cancelled.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	assert.equal(
+		classifyRecipeWebpageFailure(new AIRequestError('Down', 502), preAborted.signal),
+		'cancelled'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(
+			new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' })
+		),
+		'cancelled'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(
+			new AIRequestError('Recipe page URL must resolve to a public address.', 400)
+		),
+		'rejected_url'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(new AIRequestError('Recipe page returned status 403.', 502)),
+		'unavailable_page'
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page returned status 403.', 502),
+			{ hasFallbackInput: false }
+		),
+		false
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page returned status 403.', 502),
+			{ hasFallbackInput: true }
+		),
+		true
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page URL must resolve to a public address.', 400),
+			{ hasFallbackInput: true }
+		),
+		false
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' }),
+			{ hasFallbackInput: true }
+		),
+		false
+	);
+
+	const sharedUser = await backend.registerUser(
+		'Shared Fallback Chef',
+		'shared-fallback-chef@example.test',
+		'a strong shared fallback chef password'
+	);
+	const expiredGrant = storage.saveChatGPTAccount({
+		userId: sharedUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'shared-fallback-subject:acct',
+		email: 'shared-fallback-chef@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-shared-access-token',
+			refreshToken: 'shared-refresh-token',
+			idToken: 'shared-id-token',
+			codexAccountId: 'acct-shared-fallback'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		return Response.json({
+			access_token: 'refreshed-shared-access-token',
+			refresh_token: 'refreshed-shared-refresh-token',
+			expires_in: 3600
+		});
+	});
+
+	const zeroMacroDraft = (title: string) => ({
+		title,
+		description: 'Fallback draft from user notes.',
+		image: 'https://hallucinated.example.com/ignore-me.jpg',
+		time: 30,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Comfort',
+		tags: ['Dinner'],
+		ingredients: [
+			{ name: 'lentils', quantity: 1, unit: 'cup' },
+			{ name: 'vegetable broth', quantity: 4, unit: 'cup' }
+		],
+		steps: ['Simmer lentils in broth until tender.'],
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		},
+		assumptions: [
+			'Links in recipe text were not fetched; use Recipe link to import a webpage and verify these AI-estimated details.',
+			'Assumed brown lentils.'
+		]
+	});
+
+	let providerCalls = 0;
+	const zeroMacroProvider: typeof fetch = async () => {
+		providerCalls += 1;
+		return Response.json({
+			choices: [{ message: { content: JSON.stringify(zeroMacroDraft('Red Lentil Soup')) } }]
+		});
+	};
+
+	// 2. #177 reconciliation on link-and-notes structured page: container yield ("1 loaf") skips page nutrition,
+	//    sets nutritionStale: true, opens nutrition disclosure, strips duplicate page title, and keeps user cooking note without AI.
+	const ambiguousLoafHtml = `<!doctype html><html><head>
+		<title>Rosemary Olive Oil Loaf | Example Bakery</title>
+		<meta name="twitter:image" content="https://images-cdn.example.com/rosemary-loaf.jpg">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Rosemary Olive Oil Loaf',
+			recipeYield: '1 loaf',
+			totalTime: 'PT55M',
+			recipeIngredient: ['3 cups bread flour', '2 tbsp rosemary'],
+			recipeInstructions: ['Mix dough.', 'Bake until golden.'],
+			nutrition: {
+				'@type': 'NutritionInformation',
+				calories: '480 kcal',
+				fatContent: '14 g',
+				saturatedFatContent: '2 g',
+				sodiumContent: '510 mg',
+				carbohydrateContent: '74 g',
+				fiberContent: '4 g',
+				sugarContent: '3 g',
+				proteinContent: '12 g'
+			}
+		})}</script>
+	</head><body><h1>Rosemary Olive Oil Loaf</h1></body></html>`;
+
+	const structuredLoafRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.10',
+			user: sharedUser.user,
+			body: {
+				url: 'https://bakery.example.com/rosemary-loaf',
+				notes: 'Rosemary Olive Oil Loaf | Example Bakery\nBrush crust with flaky salt.',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(ambiguousLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(structuredLoafRes.status, 200);
+	assert.equal(providerCalls, 0);
+	assert.equal(oauthRefreshCalls, 0);
+	const structuredLoafBody = await structuredLoafRes.json();
+	assert.equal(structuredLoafBody.recipe.servings, 4);
+	assert.equal(structuredLoafBody.recipe.nutrition.calories, 0);
+	assert.equal(structuredLoafBody.recipe.nutritionStale, true);
+	assert.equal(
+		shouldOpenDraftNutrition(
+			structuredLoafBody.recipe,
+			createDraftBaseline(structuredLoafBody.recipe)
+		),
+		true
+	);
+	assert.equal(structuredLoafBody.recipe.image, 'https://images-cdn.example.com/rosemary-loaf.jpg');
+	assert.ok(
+		structuredLoafBody.assumptions.some((note: string) => /Skipped page nutrition/i.test(note))
+	);
+	assert.ok(
+		structuredLoafBody.assumptions.some((note: string) => /Brush crust with flaky salt/i.test(note))
+	);
+	assert.equal(
+		structuredLoafBody.assumptions.some((note: string) => /Example Bakery/i.test(note)),
+		false
+	);
+
+	// 3. Standalone unavailable page on POST /api/recipe-import (including expired ChatGPT grant) fails with 502,
+	//    consuming 0 ai-user slots and 0 OAuth refreshes.
+	const standaloneFailRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.11',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{
+			pageFetcher: async () => new Response('Blocked by WAF', { status: 403 })
+		}
+	);
+	assert.equal(standaloneFailRes.status, 502);
+	assert.equal(providerCalls, 0);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 4. Unavailable page WITH notes/text falls back identically on BOTH POST /api/recipe-import and POST /api/ai,
+	//    preserving source, setting provenance: 'ai-generated', omitting UNFETCHED_LINK_WARNING, and marking zero nutrition stale (#177).
+	for (const routeKind of ['recipe-import', 'ai'] as const) {
+		const res =
+			routeKind === 'recipe-import'
+				? await recipeImportRoute.POST(
+						createRouteEvent({
+							ip: '198.51.103.12',
+							user: sharedUser.user,
+							body: {
+								url: 'https://blocked.example.com/lentil-soup',
+								notes: '1 cup red lentils, 4 cups vegetable broth. Simmer 25 minutes.',
+								provider: 'openai',
+								model: 'gpt-4o-mini',
+								apiKey: 'sk-shared-fallback'
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+					)
+				: await aiRoute.POST(
+						createRouteEvent({
+							url: 'https://kitchen.example.test/api/ai',
+							ip: '198.51.103.13',
+							user: sharedUser.user,
+							body: {
+								action: 'capture',
+								url: 'https://blocked.example.com/lentil-soup',
+								prompt: '1 cup red lentils, 4 cups vegetable broth. Simmer 25 minutes.',
+								provider: 'openai',
+								model: 'gpt-4o-mini',
+								apiKey: 'sk-shared-fallback'
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+					);
+		assert.equal(res.status, 200, `expected 200 fallback on ${routeKind}`);
+		const payload = await res.json();
+		assert.equal(payload.recipe.source, 'https://blocked.example.com/lentil-soup');
+		assert.equal(payload.recipe.provenance, 'ai-generated');
+		assert.equal(payload.recipe.image, '');
+		assert.equal(payload.recipe.nutritionStale, true);
+		assert.equal(
+			shouldOpenDraftNutrition(payload.recipe, createDraftBaseline(payload.recipe)),
+			true
+		);
+		assert.ok(
+			payload.assumptions.some((note: string) => /Could not read the linked webpage/i.test(note))
+		);
+		assert.equal(
+			payload.assumptions.some((note: string) => /not fetched/i.test(note)),
+			false
+		);
+	}
+	assert.equal(providerCalls, 2);
+
+	// 5. Rejected URLs (400: HTTP scheme, credentials, custom port, private DNS, redirect to metadata IP)
+	//    NEVER fall back on EITHER route even when notes/prompt are present.
+	const callsBeforeRejected = providerCalls;
+	for (const rejectedCase of [
+		{ url: 'http://recipes.example.com/lentil-soup', dns: '93.184.216.34', redirect: false },
+		{
+			url: 'https://user:pass@recipes.example.com/lentil-soup',
+			dns: '93.184.216.34',
+			redirect: false
+		},
+		{ url: 'https://recipes.example.com:8443/lentil-soup', dns: '93.184.216.34', redirect: false },
+		{ url: 'https://rebind.example.test/lentil-soup', dns: '10.0.0.25', redirect: false },
+		{ url: 'https://public.example.test/shortlink', dns: '93.184.216.34', redirect: true }
+	]) {
+		const rejectedFetcher: SecureRecipePageFetcher = (targetUrl, signal) =>
+			fetchCaptureRecipePage(targetUrl, {
+				signal,
+				resolveAddresses: async () => [rejectedCase.dns],
+				requestPinned: async () =>
+					rejectedCase.redirect
+						? new Response(null, {
+								status: 302,
+								headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+							})
+						: new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
+			});
+
+		const importRejectedRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.103.14',
+				user: sharedUser.user,
+				body: {
+					url: rejectedCase.url,
+					notes: '1 cup lentils, 4 cups broth',
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: expiredGrant.id
+				},
+				fetcher: zeroMacroProvider
+			}) as never,
+			{ pageFetcher: rejectedFetcher }
+		);
+		assert.equal(
+			importRejectedRes.status,
+			400,
+			`expected 400 on /api/recipe-import for ${rejectedCase.url}`
+		);
+
+		const aiRejectedRes = await aiRoute.POST(
+			createRouteEvent({
+				url: 'https://kitchen.example.test/api/ai',
+				ip: '198.51.103.15',
+				user: sharedUser.user,
+				body: {
+					action: 'capture',
+					url: rejectedCase.url,
+					prompt: '1 cup lentils, 4 cups broth',
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: expiredGrant.id
+				},
+				fetcher: zeroMacroProvider
+			}) as never,
+			{ pageFetcher: rejectedFetcher }
+		);
+		assert.equal(aiRejectedRes.status, 400, `expected 400 on /api/ai for ${rejectedCase.url}`);
+	}
+	assert.equal(providerCalls, callsBeforeRejected);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 6. Cancellations (mid-fetch AbortController.abort() -> 499 request_cancelled) NEVER fall back on EITHER route even with notes/prompt.
+	for (const routeKind of ['recipe-import', 'ai'] as const) {
+		const cancelController = new AbortController();
+		const abortingPageFetcher: SecureRecipePageFetcher = async () => {
+			cancelController.abort();
+			throw new Error('socket hang up after abort');
+		};
+		const cancelledRes =
+			routeKind === 'recipe-import'
+				? await recipeImportRoute.POST(
+						createRouteEvent({
+							ip: '198.51.103.16',
+							user: sharedUser.user,
+							signal: cancelController.signal,
+							body: {
+								url: 'https://slow.example.com/lentil-soup',
+								notes: '1 cup lentils, 4 cups broth',
+								provider: 'chatgpt',
+								model: 'gpt-5-codex',
+								connectionId: expiredGrant.id
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: abortingPageFetcher }
+					)
+				: await aiRoute.POST(
+						createRouteEvent({
+							url: 'https://kitchen.example.test/api/ai',
+							ip: '198.51.103.17',
+							user: sharedUser.user,
+							signal: cancelController.signal,
+							body: {
+								action: 'capture',
+								url: 'https://slow.example.com/lentil-soup',
+								prompt: '1 cup lentils, 4 cups broth',
+								provider: 'chatgpt',
+								model: 'gpt-5-codex',
+								connectionId: expiredGrant.id
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: abortingPageFetcher }
+					);
+		assert.equal(cancelledRes.status, 499, `expected 499 on ${routeKind}`);
+		assert.deepEqual(await cancelledRes.json(), {
+			error: 'The AI request was cancelled.',
+			code: 'request_cancelled'
+		});
+	}
+	assert.equal(providerCalls, callsBeforeRejected);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 7. Invalid reasoning on expired ChatGPT grant fails with 400 on /api/recipe-import before OAuth refresh or ai-user quota,
+	//    while valid link-and-notes fallback refreshes expired ChatGPT OAuth once and succeeds.
+	const invalidReasoningRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.18',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				notes: '1 cup lentils, 4 cups broth',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id,
+				reasoning: { enabled: false, effort: 'low' }
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+	);
+	assert.equal(invalidReasoningRes.status, 400);
+	assert.equal(oauthRefreshCalls, 0);
+
+	let codexFallbackCalls = 0;
+	const validChatgptFallbackRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.19',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				notes: '1 cup lentils, 4 cups broth',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: async () => {
+				codexFallbackCalls += 1;
+				const sse =
+					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(zeroMacroDraft('Codex Lentil Soup')) })}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+					'data: [DONE]\r\n\r\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { 'content-type': 'text/event-stream' }
+				});
+			}
+		}) as never,
+		{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+	);
+	assert.equal(validChatgptFallbackRes.status, 200);
+	assert.equal(oauthRefreshCalls, 1);
+	assert.equal(codexFallbackCalls, 1);
 });

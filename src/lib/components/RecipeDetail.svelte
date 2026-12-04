@@ -61,6 +61,10 @@
 		edit,
 		remove,
 		toggleHidden,
+		filterByTag,
+		filterByCuisine,
+		activeTags = [],
+		activeCuisine = '',
 		onaskbasil,
 		busy,
 		initialServings,
@@ -85,6 +89,10 @@
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		filterByTag?: (tag: string) => void;
+		filterByCuisine?: (cuisine: string) => void;
+		activeTags?: string[];
+		activeCuisine?: string;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
@@ -170,6 +178,20 @@
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
 	}
+
+	function normalizeFacetKey(value: string): string {
+		return value.trim().replace(/\s+/g, ' ').toLowerCase();
+	}
+
+	function isCuisineActive(cuisine: string): boolean {
+		const target = normalizeFacetKey(cuisine);
+		return Boolean(target) && normalizeFacetKey(activeCuisine) === target;
+	}
+
+	function isTagActive(tag: string): boolean {
+		const target = normalizeFacetKey(tag);
+		return Boolean(target) && activeTags.some((entry) => normalizeFacetKey(entry) === target);
+	}
 </script>
 
 <ModalDialog
@@ -187,7 +209,14 @@
 	></div>
 	<div class="detail-body">
 		{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
-				{[recipe.cuisine, recipe.difficulty].filter(Boolean).join(' · ')}
+				{#if recipe.cuisine.trim()}<button
+						type="button"
+						class="cuisine-badge"
+						class:active={isCuisineActive(recipe.cuisine)}
+						aria-pressed={isCuisineActive(recipe.cuisine)}
+						onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
+					>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
+					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 			</div>{/if}
 		<h2>{recipe.title}</h2>
 		<p class="muted">{recipe.description}</p>
@@ -204,7 +233,15 @@
 		</div>
 		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 				{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-				{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+				{#each recipe.tags as tag}<li>
+						<button
+							type="button"
+							class="recipe-badge"
+							class:active={isTagActive(tag)}
+							aria-pressed={isTagActive(tag)}
+							onclick={() => filterByTag?.(tag)}>{tag}</button
+						>
+					</li>{/each}
 			</ul>{/if}
 		<div class="detail-actions">
 			<button

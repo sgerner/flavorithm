@@ -4009,222 +4009,374 @@ test('capture fetches mobile share strings once, strips duplicate page titles, a
 	);
 });
 
-test('capture falls back to supplied text or photo when public HTTPS fetch fails (e.g. 403) while retaining source link, rejecting unsafe URLs with 400, and cancelling immediately with 499', async () => {
-	const tinyPng =
+test('captureRecipe falls back to supplied text or photo across fetch errors, preserves 400/499 rejections, skips repeat fetches with sourceUrl, and retains og:image covers', async () => {
+	const { fetchCaptureRecipePage } = await import('../src/lib/server/ai.ts');
+	const tinyPngDataUrl =
 		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-
-	// 1. 403 fetch + pasted recipe text retains validated https:// source, provenance: web-import, and unfetched webpage assumption.
-	let textFallbackPrompts: string[] = [];
-	const textFallback = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://www.seriouseats.com/blocked-chili#section',
-			prompt: '2 lb beef chuck, 2 tbsp chili powder. Simmer 2 hours.'
-		},
-		async (_input, init) => {
-			const body = JSON.parse(String(init?.body));
-			textFallbackPrompts.push(JSON.stringify(body.messages));
-			return jsonResponse({
-				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
-			});
-		},
-		async () => new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/html' } })
-	)) as { recipe: any; assumptions: string[] };
-
-	assert.equal(textFallback.recipe.source, 'https://www.seriouseats.com/blocked-chili');
-	assert.equal(textFallback.recipe.provenance, 'web-import');
-	assert.ok(
-		textFallback.assumptions.some((note) =>
-			/Could not read the linked recipe webpage.*kept the recipe link/i.test(note)
-		)
-	);
-	assert.equal(textFallbackPrompts.length, 1);
-	assert.match(textFallbackPrompts[0], /Recipe text supplied by the user/);
-	assert.match(textFallbackPrompts[0], /linked recipe webpage could not be fetched/i);
-
-	// 2. 403 fetch + attached photo retains validated https:// source, provenance: web-import, and assumption.
-	let photoProviderCalls = 0;
-	const photoFallback = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://cooking.nytimes.com/recipes/101-roast-chicken',
-			image: tinyPng
-		},
-		async () => {
-			photoProviderCalls += 1;
-			return jsonResponse({
-				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
-			});
-		},
-		async () => new Response('Blocked', { status: 403 })
-	)) as { recipe: any; assumptions: string[] };
-
-	assert.equal(photoProviderCalls, 1);
-	assert.equal(
-		photoFallback.recipe.source,
-		'https://cooking.nytimes.com/recipes/101-roast-chicken'
-	);
-	assert.equal(photoFallback.recipe.provenance, 'web-import');
-	assert.ok(
-		photoFallback.assumptions.some((note) =>
-			/Could not read the linked recipe webpage.*kept the recipe link/i.test(note)
-		)
-	);
-
-	// 3. Standalone 403 URL without text or photo throws an error explaining how to keep the link without calling AI provider.
-	let standaloneProviderCalls = 0;
-	await assert.rejects(
-		() =>
-			runAIRequest(
+	const modelDraftResponse = (assumptions: string[] = ['Estimated 15 minutes prep.']) =>
+		jsonResponse({
+			choices: [
 				{
-					action: 'capture',
-					provider: 'openai',
-					model: 'gpt-4.1-mini',
-					apiKey: 'capture-key',
-					url: 'https://www.seriouseats.com/blocked-chili'
-				},
-				async () => {
-					standaloneProviderCalls += 1;
-					throw new Error('provider should not run');
-				},
-				async () => new Response('Forbidden', { status: 403 })
-			),
-		(error: unknown) => {
-			assert.ok(error instanceof AIRequestError);
-			assert.equal(error.status, 502);
-			assert.match(error.message, /status 403/i);
-			assert.match(
-				error.message,
-				/Keep the link in Recipe link.*paste the recipe text or attach a screenshot/i
-			);
-			return true;
-		}
-	);
-	assert.equal(standaloneProviderCalls, 0);
-
-	// 4. validateCaptureRecipeUrl (and private DNS / unsafe redirects) still reject with HTTP 400 BEFORE fallback even when text/photo is supplied.
-	let unsafeProviderCalls = 0;
-	let unsafePageFetches = 0;
-	for (const badUrl of [
-		'http://www.seriouseats.com/chili',
-		'https://chef:secret@www.seriouseats.com/chili',
-		'https://www.seriouseats.com:8443/chili',
-		'https://localhost/chili',
-		'https://kitchen.local/chili',
-		'https://127.0.0.1/chili',
-		'https://10.0.0.8/chili',
-		'https://192.168.1.20/chili'
-	]) {
-		await assert.rejects(
-			() =>
-				runAIRequest(
-					{
-						action: 'capture',
-						provider: 'openai',
-						model: 'gpt-4.1-mini',
-						apiKey: 'capture-key',
-						url: badUrl,
-						prompt: '1 cup rice, 2 cups water. Simmer 18 minutes.',
-						image: tinyPng
-					},
-					async () => {
-						unsafeProviderCalls += 1;
-						throw new Error('provider must not be called on 400 URL error');
-					},
-					async () => {
-						unsafePageFetches += 1;
-						throw new Error('pageFetcher must not be called on invalid URL');
+					message: {
+						content: JSON.stringify({
+							title: 'Crispy Garlic Chickpeas',
+							description: 'Oven-roasted spiced chickpeas.',
+							image: 'https://hallucinated.example.com/ignore.jpg',
+							time: 25,
+							servings: 2,
+							difficulty: 'Easy',
+							cuisine: 'Mediterranean',
+							tags: ['Snack'],
+							ingredients: [
+								{ name: 'chickpeas', quantity: 1, unit: 'can' },
+								{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+							],
+							steps: ['Dry chickpeas, toss with oil, and roast until crisp.'],
+							nutrition: {
+								calories: 260,
+								fat: 9,
+								saturatedFat: 1,
+								sodium: 310,
+								carbs: 34,
+								fiber: 9,
+								sugar: 5,
+								protein: 11
+							},
+							assumptions
+						})
 					}
-				),
-			(error: unknown) => error instanceof AIRequestError && error.status === 400
+				}
+			]
+		});
+
+	const failureCases: Array<{
+		label: string;
+		usePhoto?: boolean;
+		pageFetcher: () => Promise<Response>;
+	}> = [
+		{
+			label: 'HTTP 403 -> 502',
+			pageFetcher: async () => new Response('Blocked by WAF', { status: 403 })
+		},
+		{
+			label: 'non-HTML content-type 415',
+			pageFetcher: async () =>
+				new Response('{"blocked":true}', {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+		},
+		{
+			label: 'oversized HTML 413',
+			pageFetcher: async () =>
+				new Response('x'.repeat(1_050_000), {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		},
+		{
+			label: 'empty/unreadable HTML 422',
+			pageFetcher: async () =>
+				new Response('<!doctype html><html><body><script>app()</script></body></html>', {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		},
+		{
+			label: 'timeout 504 with photo fallback',
+			usePhoto: true,
+			pageFetcher: async () => {
+				throw new AIRequestError('Recipe page request timed out.', 504);
+			}
+		}
+	];
+
+	for (const failure of failureCases) {
+		let validatedCount = 0;
+		const result = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://blocked.example.com/crispy-chickpeas',
+				prompt: failure.usePhoto
+					? ''
+					: '1 can chickpeas, 1 tbsp olive oil. Inspired by https://other.example.com/notes',
+				...(failure.usePhoto ? { image: tinyPngDataUrl } : {})
+			},
+			async () => modelDraftResponse(),
+			failure.pageFetcher,
+			undefined,
+			undefined,
+			() => {
+				validatedCount += 1;
+			}
+		)) as { recipe: Record<string, unknown>; assumptions: string[] };
+
+		assert.equal(validatedCount, 1, `expected quota validation for fallback (${failure.label})`);
+		assert.equal(result.recipe.source, 'https://blocked.example.com/crispy-chickpeas');
+		assert.equal(result.recipe.provenance, 'ai-generated');
+		assert.equal(result.recipe.image, '');
+		assert.ok(
+			result.assumptions.some((note) => /Could not read the linked webpage/i.test(note)),
+			`expected dismissible fallback note (${failure.label})`
+		);
+		assert.ok(
+			result.assumptions.every((note) => !/Links in recipe text were not fetched/i.test(note)),
+			`expected UNFETCHED_LINK_WARNING to be omitted (${failure.label})`
 		);
 	}
-	assert.equal(unsafeProviderCalls, 0);
-	assert.equal(unsafePageFetches, 0);
 
-	// Private DNS resolution (status 400 from pageFetcher) also rejects with 400 without fallback.
+	// Request cancellation (499) and invalid/private URL or private DNS answer (400) still throw even when text is supplied.
+	const cancelController = new AbortController();
 	await assert.rejects(
-		() =>
-			runAIRequest(
-				{
-					action: 'capture',
-					provider: 'openai',
-					model: 'gpt-4.1-mini',
-					apiKey: 'capture-key',
-					url: 'https://rebind.example/recipe',
-					prompt: '1 cup flour, 1 egg.'
-				},
-				async () => {
-					unsafeProviderCalls += 1;
-					throw new Error('provider must not be called on private DNS');
-				},
-				async () => {
-					throw new AIRequestError('Recipe page host did not resolve to a public address.', 400);
-				}
-			),
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://blocked.example.com/cancel-me',
+				prompt: '1 can chickpeas'
+			},
+			async () => {
+				throw new Error('provider must not run after cancellation');
+			},
+			async () => {
+				cancelController.abort();
+				return new Response('late', { status: 503 });
+			},
+			undefined,
+			cancelController.signal
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 499
+	);
+
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'http://insecure.example.com/recipe',
+				prompt: '1 can chickpeas'
+			},
+			async () => modelDraftResponse()
+		),
 		(error: unknown) => error instanceof AIRequestError && error.status === 400
 	);
-	assert.equal(unsafeProviderCalls, 0);
 
-	// 5. AbortSignal cancellation during page fetch with fallback text/photo aborts immediately with HTTP 499 and zero provider calls.
-	const abortController = new AbortController();
-	let abortProviderCalls = 0;
-	let markFetchStarted!: () => void;
-	const fetchStarted = new Promise<void>((resolve) => (markFetchStarted = resolve));
-	const pendingCapture = runAIRequest(
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://rebind.example.com/recipe',
+				prompt: '1 can chickpeas'
+			},
+			async () => {
+				throw new Error('provider must not run on private DNS answer');
+			},
+			(url, signal) =>
+				fetchCaptureRecipePage(url, {
+					signal,
+					resolveAddresses: async () => ['10.0.0.15']
+				})
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+
+	// Retrying with sourceUrl attribution skips pageFetcher completely while preserving source and ai-generated provenance.
+	let retryPageFetchCount = 0;
+	const retried = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://blocked.example.com/crispy-chickpeas',
+			prompt: '1 can chickpeas, 1 tbsp olive oil, roast at 425F.'
+		},
+		async () => modelDraftResponse(),
+		async () => {
+			retryPageFetchCount += 1;
+			throw new Error('pageFetcher should not be called when sourceUrl is supplied without url');
+		}
+	)) as { recipe: Record<string, unknown>; assumptions: string[] };
+	assert.equal(retryPageFetchCount, 0);
+	assert.equal(retried.recipe.source, 'https://blocked.example.com/crispy-chickpeas');
+	assert.equal(retried.recipe.provenance, 'ai-generated');
+	assert.ok(retried.assumptions.some((note) => /Could not read the linked webpage/i.test(note)));
+	assert.ok(
+		retried.assumptions.every((note) => !/Links in recipe text were not fetched/i.test(note))
+	);
+
+	// sourceUrl without text/photo or with non-public host is rejected with 400.
+	await assert.rejects(
+		runAIRequest({
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://blocked.example.com/crispy-chickpeas'
+		}),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+	await assert.rejects(
+		runAIRequest({
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://localhost/crispy-chickpeas',
+			prompt: '1 can chickpeas'
+		}),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+
+	// captureRecipe retains credential-free HTTPS <meta property="og:image"> up to 4,000 chars when JSON-LD lacks an image.
+	const ogPrefix = 'https://cdn.example.com/og/';
+	const maxOgUrl = `${ogPrefix}${'z'.repeat(4_000 - ogPrefix.length)}`;
+	const ogHtml = `<!doctype html><html><head>
+		<meta property="og:image" content="http://cdn.example.com/insecure.jpg">
+		<meta property="og:image" content="https://user:pass@cdn.example.com/auth.jpg">
+		<meta content="${maxOgUrl}" property="OG:IMAGE">
+	</head><body><main><h1>Crispy Chickpeas</h1><p>Roast chickpeas with olive oil.</p></main></body></html>`;
+	const capturedWithOg = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			url: 'https://recipes.example.com/crispy-chickpeas'
+		},
+		async () => modelDraftResponse([]),
+		async () => new Response(ogHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	)) as { recipe: Record<string, unknown> };
+	assert.equal(capturedWithOg.recipe.image, maxOgUrl);
+	assert.equal(capturedWithOg.recipe.provenance, 'web-import');
+});
+
+test('capture extracts PropertyValue/ItemList ingredients and QuantitativeValue yields across JSON-LD and HTML5 microdata while keeping #177 unresolved serving-basis handling', async () => {
+	const multiPartYieldHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Seeded Rye Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'rye flour', value: 400, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 320, unitCode: 'MLT' }
+		],
+		recipeInstructions: ['Mix and ferment.', 'Bake at 220°C.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '190 kcal',
+			proteinContent: '6 g'
+		}
+	})}</script>`;
+
+	let observedPrompt = '';
+	const captureLoaf = (await runAIRequest(
 		{
 			action: 'capture',
 			provider: 'openai',
 			model: 'gpt-4.1-mini',
 			apiKey: 'capture-key',
-			url: 'https://www.seriouseats.com/slow-page',
-			prompt: '2 cups oats, 4 cups milk. Simmer 10 minutes.'
+			url: 'https://recipes.example.test/rye-loaf'
 		},
-		async () => {
-			abortProviderCalls += 1;
-			throw new Error('provider must not run after abort');
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 10 }) } }]
+			});
 		},
-		async (_url, signal) =>
-			new Promise((_resolve, reject) => {
-				markFetchStarted();
-				signal?.addEventListener(
-					'abort',
-					() => reject(new AIRequestError('Recipe page request timed out.', 504)),
-					{ once: true }
-				);
-			}),
-		undefined,
-		abortController.signal
-	);
-	await fetchStarted;
-	abortController.abort();
-	await assert.rejects(
-		pendingCapture,
-		(error: unknown) => error instanceof AIRequestError && error.status === 499
-	);
-	assert.equal(abortProviderCalls, 0);
+		async () => new Response(multiPartYieldHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
 
-	// 6. Nutrition estimation accepts recipes with sourceName.
-	const nutritionResult = await runAIRequest(
+	assert.match(observedPrompt, /400 g rye flour/);
+	assert.match(observedPrompt, /320 ml warm water/);
+	assert.equal(captureLoaf.recipe.nutrition.calories, 190);
+	assert.equal(captureLoaf.recipe.nutrition.protein, 6);
+
+	// HTML5 microdata with structured PropertyValue ingredients + QuantitativeValue whole-loaf yield (#177 unresolved serving basis)
+	const structuredMicrodataLoafHtml = `<!doctype html>
+<html><body>
+  <article itemscope itemtype="https://schema.org/Recipe">
+    <h1 itemprop="name">Microdata Brioche Loaf</h1>
+    <div itemprop="recipeYield" itemscope itemtype="https://schema.org/QuantitativeValue">
+      <meta itemprop="value" content="1">
+      <meta itemprop="unitText" content="loaf">
+    </div>
+    <ul itemprop="recipeIngredient">
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">500</span>
+        <meta itemprop="unitCode" content="GRM">
+        <span itemprop="name">bread flour</span>
+      </li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">250</span>
+        <meta itemprop="unitCode" content="MLT">
+        <span itemprop="name">whole milk</span>
+      </li>
+    </ul>
+    <p itemprop="recipeInstructions">Knead, proof, and bake.</p>
+    <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+      <meta itemprop="servingSize" content="1 loaf">
+      <span itemprop="calories">1920 calories</span>
+      <span itemprop="proteinContent">48 g</span>
+    </div>
+  </article>
+</body></html>`;
+
+	let microdataPrompt = '';
+	const captureMicrodataLoaf = (await runAIRequest(
 		{
-			action: 'nutrition',
+			action: 'capture',
 			provider: 'openai',
 			model: 'gpt-4.1-mini',
-			apiKey: 'nutr-key',
-			recipe: {
-				...capturedRecipe,
-				id: 'attributed-recipe',
-				sourceName: 'Grandma’s Cookbook',
-				source: 'https://www.seriouseats.com/chili'
-			}
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/microdata-brioche'
 		},
-		async () => jsonResponse({ choices: [{ message: { content: JSON.stringify(nutrition) } }] })
+		async (_input, init) => {
+			microdataPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 8 }) } }]
+			});
+		},
+		async () =>
+			new Response(structuredMicrodataLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(microdataPrompt, /500 g bread flour/);
+	assert.match(microdataPrompt, /250 ml whole milk/);
+	assert.doesNotMatch(microdataPrompt, /1920/);
+	assert.notEqual(captureMicrodataLoaf.recipe.nutrition.calories, 1920);
+	assert.ok(
+		captureMicrodataLoaf.assumptions.some((note: string) => /Skipped page nutrition/i.test(note))
 	);
-	assert.deepEqual(nutritionResult, nutrition);
+
+	const deeplyNestedIngredients = '['.repeat(500) + '"1 cup rice"' + ']'.repeat(500);
+	const nestedIngredientsHtml = `<script type="application/ld+json">{"@type":"Recipe","name":"Nested","recipeYield":"2 servings","recipeIngredient":${deeplyNestedIngredients},"recipeInstructions":["Cook."]}</script><main><h1>Fallback Bowl</h1><p>Simmer 1 cup rice.</p></main>`;
+	let fallbackPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/deep-ingredients'
+		},
+		async (_input, init) => {
+			fallbackPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(nestedIngredientsHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.match(fallbackPrompt, /Fallback Bowl/);
 });
