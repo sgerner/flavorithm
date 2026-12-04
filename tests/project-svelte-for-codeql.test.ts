@@ -78,6 +78,11 @@ test('CLI projects every .svelte file in src/ to valid unminified TypeScript and
 
 	const tempOutDir = mkdtempSync(join(tmpdir(), 'flavorithm-codeql-svelte-'));
 	try {
+		writeFileSync(
+			join(tempOutDir, '.flavorithm-codeql-projection'),
+			'flavorithm-codeql-projection-v1\n',
+			'utf8'
+		);
 		const staleFile = join(tempOutDir, 'src/obsolete/DeletedComponent.svelte.ts');
 		mkdirSync(join(tempOutDir, 'src/obsolete'), { recursive: true });
 		writeFileSync(staleFile, 'export const stale = true;\n', 'utf8');
@@ -123,6 +128,47 @@ test('CLI projects every .svelte file in src/ to valid unminified TypeScript and
 		}
 	} finally {
 		rmSync(tempOutDir, { recursive: true, force: true });
+	}
+});
+
+test('refuses to clean non-owned output directories, unrelated files, and source directory overlaps', () => {
+	const unownedOutDir = mkdtempSync(join(tmpdir(), 'flavorithm-codeql-unowned-'));
+	const protectedFile = join(unownedOutDir, 'keep-me.txt');
+	writeFileSync(protectedFile, 'user data\n', 'utf8');
+
+	const mixedOutDir = mkdtempSync(join(tmpdir(), 'flavorithm-codeql-mixed-'));
+	writeFileSync(
+		join(mixedOutDir, '.flavorithm-codeql-projection'),
+		'flavorithm-codeql-projection-v1\n',
+		'utf8'
+	);
+	const generatedFile = join(mixedOutDir, 'src/obsolete/DeletedComponent.svelte.ts');
+	const unrelatedFile = join(mixedOutDir, 'notes.txt');
+	mkdirSync(join(mixedOutDir, 'src/obsolete'), { recursive: true });
+	writeFileSync(generatedFile, 'export const stale = true;\n', 'utf8');
+	writeFileSync(unrelatedFile, 'keep this file\n', 'utf8');
+
+	try {
+		assert.throws(
+			() => projectSvelteDirectory({ rootDir: repoRoot, outDir: unownedOutDir }),
+			/Refusing to clean non-generated output directory/
+		);
+		assert.equal(readFileSync(protectedFile, 'utf8'), 'user data\n');
+
+		assert.throws(
+			() => projectSvelteDirectory({ rootDir: repoRoot, outDir: mixedOutDir }),
+			/Refusing to clean output directory containing non-generated content/
+		);
+		assert.equal(existsSync(generatedFile), true, 'Validation must finish before cleanup begins');
+		assert.equal(readFileSync(unrelatedFile, 'utf8'), 'keep this file\n');
+
+		assert.throws(
+			() => projectSvelteDirectory({ rootDir: repoRoot, outDir: join(repoRoot, 'src') }),
+			/overlaps the Svelte source directory/
+		);
+	} finally {
+		rmSync(unownedOutDir, { recursive: true, force: true });
+		rmSync(mixedOutDir, { recursive: true, force: true });
 	}
 });
 

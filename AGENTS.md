@@ -3,7 +3,7 @@
 ## Environment and dependencies
 
 - Requires Node.js 24 or newer (`>=24.0.0`, matching `package.json` and CI).
-- Run `npm ci` locally for clean, reproducible installs, or `npm install` when adding or updating dependencies; CI and Docker builds run `npm ci --ignore-scripts` to skip lifecycle scripts.
+- Run `npm ci` locally for clean, reproducible installs, or `npm install` when adding or updating dependencies; CI, Security, Publish container, and Docker builds run `npm ci --ignore-scripts` to skip lifecycle scripts.
 - Local `npm ci` (outside `NODE_ENV=production`) runs the `prepare` script to initialize Husky hooks automatically.
 - `.husky/pre-commit` runs `npx lint-staged` to format staged files with Prettier only; it intentionally skips static and test checks to keep commits fast, so run the verification commands below before pushing.
 - Run `npm run format` to format the repository with Prettier, or `npm run format:check` to check formatting without modifying files.
@@ -19,8 +19,8 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 5. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`); fails on application Svelte warnings.
 6. `npm run test:smoke` — verify `./build/handler.js` exists and is fresh, bind `server.mjs` on ephemeral `127.0.0.1` loopback ports against an in-memory database (or target a running container via `FLAVORITHM_SMOKE_URL`, skipping local `build/` checks), and smoke-test production HTTP routes.
 7. `npm run test:sso` — verify `./build/handler.js` exists and is fresh, bind `server.mjs` on an ephemeral `127.0.0.1` loopback port (or target a running container via `FLAVORITHM_SMOKE_URL`, skipping local `build/` checks), and smoke-test SSO and trusted-proxy authentication.
-8. `docker build --tag flavorithm:ci .` — verify the production container image build (requires a running Docker daemon); CI also runs `npm run readiness` and runs `npm run test:smoke` and `npm run test:sso` against hardened `flavorithm:ci` containers via `FLAVORITHM_SMOKE_URL`.
-9. `npm audit --audit-level=high` — audit the full lockfile (including bundled dependencies) for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; both the CI and Security workflows run `npm ci --ignore-scripts`).
+8. `docker build --tag flavorithm:ci .` — verify the production container image build (requires a running Docker daemon); CI and Publish container also run `npm run readiness` and run `npm run test:smoke` and `npm run test:sso` against hardened containers via `FLAVORITHM_SMOKE_URL` (in Publish container, gating `sha-<commit>` before `docker login ghcr.io` and `docker push` run with bounded retries on transient registry errors).
+9. `npm audit --audit-level=high` — audit the full lockfile (including bundled dependencies) for high or critical vulnerabilities as run in the Security workflow (requires network access to reach the npm registry; the CI, Security, and Publish container workflows all run `npm ci --ignore-scripts`).
 
 ### Notes and edge cases
 

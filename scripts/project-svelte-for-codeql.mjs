@@ -1,10 +1,24 @@
-import { globSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, posix, relative, resolve } from 'node:path';
+import {
+	existsSync,
+	globSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmdirSync,
+	unlinkSync,
+	writeFileSync
+} from 'node:fs';
+import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'svelte/compiler';
 
 export const DEFAULT_SOURCE_DIR = 'src';
 export const DEFAULT_OUTPUT_DIR = 'codeql-svelte';
+
+const PROJECTION_MARKER = '.flavorithm-codeql-projection';
+const PROJECTION_MARKER_CONTENT = 'flavorithm-codeql-projection-v1\n';
 
 /**
  * @typedef {import('svelte/compiler').AST.Root} SvelteRoot
@@ -192,6 +206,99 @@ function indentBlock(text, depth) {
 		.split('\n')
 		.map((line) => (line.length > 0 ? `${prefix}${line}` : ''))
 		.join('\n');
+}
+
+/**
+ * @param {string} parent
+ * @param {string} target
+ * @returns {boolean}
+ */
+function isPathWithin(parent, target) {
+	const relativePath = relative(parent, target);
+	return (
+		relativePath === '' ||
+		(relativePath !== '..' && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath))
+	);
+}
+
+/**
+ * @param {string} directory
+ * @param {boolean} isRoot
+ * @returns {void}
+ */
+function assertOwnedProjectionContents(directory, isRoot) {
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		const entryPath = resolve(directory, entry.name);
+		if (isRoot && entry.name === PROJECTION_MARKER) {
+			if (
+				!entry.isFile() ||
+				entry.isSymbolicLink() ||
+				readFileSync(entryPath, 'utf8') !== PROJECTION_MARKER_CONTENT
+			) {
+				throw new Error(
+					`Refusing to clean output directory with an invalid projection marker: ${directory}`
+				);
+			}
+			continue;
+		}
+		if (entry.isDirectory()) {
+			assertOwnedProjectionContents(entryPath, false);
+			continue;
+		}
+		if (entry.isFile() && entry.name.endsWith('.svelte.ts')) continue;
+		throw new Error(
+			`Refusing to clean output directory containing non-generated content: ${entryPath}`
+		);
+	}
+}
+
+/**
+ * @param {string} directory
+ * @param {boolean} isRoot
+ * @returns {void}
+ */
+function clearOwnedProjectionFiles(directory, isRoot) {
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		if (isRoot && entry.name === PROJECTION_MARKER) continue;
+		const entryPath = resolve(directory, entry.name);
+		if (entry.isDirectory()) {
+			clearOwnedProjectionFiles(entryPath, false);
+			rmdirSync(entryPath);
+		} else {
+			unlinkSync(entryPath);
+		}
+	}
+}
+
+/**
+ * Mark a fresh output directory, or clear only generated files from a directory previously marked by this tool.
+ *
+ * @param {string} outDir
+ * @returns {void}
+ */
+function prepareProjectionDirectory(outDir) {
+	if (!existsSync(outDir)) {
+		mkdirSync(outDir, { recursive: true });
+		writeFileSync(resolve(outDir, PROJECTION_MARKER), PROJECTION_MARKER_CONTENT, { flag: 'wx' });
+		return;
+	}
+
+	const directoryStat = lstatSync(outDir);
+	if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
+		throw new Error(`Refusing to use a non-directory or symlinked output path: ${outDir}`);
+	}
+
+	const markerPath = resolve(outDir, PROJECTION_MARKER);
+	if (!existsSync(markerPath)) {
+		if (readdirSync(outDir).length > 0) {
+			throw new Error(`Refusing to clean non-generated output directory: ${outDir}`);
+		}
+		writeFileSync(markerPath, PROJECTION_MARKER_CONTENT, { flag: 'wx' });
+		return;
+	}
+
+	assertOwnedProjectionContents(outDir, true);
+	clearOwnedProjectionFiles(outDir, true);
 }
 
 /**
@@ -1083,18 +1190,17 @@ export function projectSvelteDirectory(options = {}) {
 	const srcDir = resolve(rootDir, options.srcDir ?? DEFAULT_SOURCE_DIR);
 	const outDir = resolve(rootDir, options.outDir ?? DEFAULT_OUTPUT_DIR);
 
-	const relOutToRoot = relative(rootDir, outDir);
-	if (!relOutToRoot || relOutToRoot === '.' || relOutToRoot.startsWith('..')) {
-		if (!options.outDir) {
-			throw new Error(`Refusing unsafe default output directory: ${outDir}`);
-		}
+	if (isPathWithin(srcDir, outDir) || isPathWithin(outDir, srcDir)) {
+		throw new Error(
+			`Refusing projection output directory that overlaps the Svelte source directory: ${outDir}`
+		);
 	}
 
 	const discovered = globSync('**/*.svelte', { cwd: srcDir })
 		.map((entry) => entry.replaceAll('\\', '/'))
 		.sort();
 
-	rmSync(outDir, { recursive: true, force: true });
+	prepareProjectionDirectory(outDir);
 
 	/** @type {string[]} */
 	const sourceFiles = [];
