@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
-import { buildShoppingList } from '../src/lib/domain.ts';
-import { completeMeal } from '../src/lib/kitchen-workflows.ts';
+import { buildShoppingList, formatRecipeQuantity } from '../src/lib/domain.ts';
+import { completeMeal, reconcileShoppingList } from '../src/lib/kitchen-workflows.ts';
 import { createDraftBaseline, shouldOpenDraftNutrition } from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
@@ -196,7 +196,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '1 (15-ounce) can chickpeas, drained and rinsed',
-			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
 			inferred: false
 		},
 		{
@@ -1506,6 +1506,753 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('parseRecipeServings and importRecipeFromUrl rank multi-part yields, default batch/dimension/mass/volume yields to 4, and gate single-serving nutrition across JSON-LD and HTML5 microdata', async () => {
+	assert.deepEqual(parseRecipeServings('1 loaf, 10 slices'), { servings: 10, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf (10-12 slices)'), { servings: 10, inferred: false });
+	assert.deepEqual(parseRecipeServings('6 to 8 servings'), { servings: 6, inferred: false });
+	assert.deepEqual(parseRecipeServings('Serves 6-8'), { servings: 6, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 pan (Serves: 8)'), { servings: 8, inferred: false });
+	assert.deepEqual(parseRecipeServings('1 loaf'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('One 9-inch pie'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('Makes 500 ml'), { servings: 4, inferred: true });
+	assert.deepEqual(parseRecipeServings('Yields 750 g'), { servings: 4, inferred: true });
+
+	// 1. Multi-part ["1 loaf", "10 slices"] keeps "1 slice" nutrition at 10 servings.
+	const slicedLoafHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Banana Walnut Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: ['2 cups all-purpose flour', '3 ripe bananas'],
+		recipeInstructions: ['Mix batter.', 'Bake until a tester comes out clean.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '215 calories',
+			fatContent: '7 g',
+			saturatedFatContent: '1.5 g',
+			sodiumContent: '180 mg',
+			carbohydrateContent: '35 g',
+			fiberContent: '3 g',
+			sugarContent: '16 g',
+			proteinContent: '4 g'
+		}
+	});
+	const slicedLoaf = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/banana-loaf' },
+		async () =>
+			new Response(slicedLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(slicedLoaf.recipe.servings, 10);
+	assert.equal(slicedLoaf.recipe.nutrition.calories, 215);
+	assert.equal(slicedLoaf.recipe.nutrition.protein, 4);
+	assert.equal(slicedLoaf.recipe.nutritionStale, undefined);
+	assert.equal(
+		slicedLoaf.assumptions.some((note) => /Servings were not listed/i.test(note)),
+		false
+	);
+
+	// 2. QuantitativeValue { value: 1, unitText: "loaf" } defaults to 4 inferred servings and skips whole-loaf calories.
+	for (const wholeLoafNutrition of [
+		{ '@type': 'NutritionInformation', servingSize: '1 loaf', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', servingSize: '1', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', servingSize: '1 serving', calories: '1850 calories' },
+		{ '@type': 'NutritionInformation', calories: '1850 calories' }
+	]) {
+		const wholeLoafHtml = structuredPageHtml({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Brioche Loaf',
+			recipeYield: { '@type': 'QuantitativeValue', value: 1, unitText: 'loaf' },
+			totalTime: 'PT90M',
+			recipeIngredient: ['500 g bread flour', '100 g butter'],
+			recipeInstructions: ['Knead enriched dough.', 'Proof and bake.'],
+			nutrition: wholeLoafNutrition
+		});
+		const wholeLoaf = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/brioche-loaf' },
+			async () =>
+				new Response(wholeLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		);
+		assert.equal(wholeLoaf.recipe.servings, 4);
+		assert.equal(wholeLoaf.recipe.nutrition.calories, 0);
+		assert.equal(wholeLoaf.recipe.nutritionStale, true);
+		assert.ok(wholeLoaf.assumptions.some((note) => /defaulted to 4 servings/i.test(note)));
+		assert.ok(wholeLoaf.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+	}
+
+	// 3. Quantitative range yields, "1 pan (Serves: 8)", and pan-size/mass/volume yields scale accurately without 8x or 0.008x errors.
+	const rangeHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Baked Enchiladas',
+		recipeYield: { '@type': 'QuantitativeValue', minValue: 6, maxValue: 8, unitText: 'servings' },
+		totalTime: 'PT40M',
+		recipeIngredient: ['2 cups red enchilada sauce'],
+		recipeInstructions: ['Roll and bake.']
+	});
+	const rangeImported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/enchiladas' },
+		async () => new Response(rangeHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(rangeImported.recipe.servings, 6);
+
+	const panHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sheet-Pan Lasagna',
+		recipeYield: '1 pan (Serves: 8)',
+		totalTime: 'PT50M',
+		recipeIngredient: ['1 lb ricotta'],
+		recipeInstructions: ['Layer and bake.']
+	});
+	const panImported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/sheet-pan-lasagna' },
+		async () => new Response(panHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(panImported.recipe.servings, 8);
+	const panShopping = buildShoppingList(
+		[panImported.recipe],
+		[],
+		[
+			{
+				id: 'm-pan',
+				date: '2026-11-25',
+				slot: 'dinner',
+				recipeId: panImported.recipe.id,
+				servings: 8
+			}
+		],
+		new Date('2026-11-25T12:00:00Z')
+	);
+	assert.equal(panShopping[0]?.quantity, 1);
+	assert.equal(panShopping[0]?.unit, 'lb');
+
+	for (const batchYield of ['One 9-inch pie', 'Makes 500 ml', 'Yields 750 g']) {
+		const batchHtml = structuredPageHtml({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: `Batch Recipe (${batchYield})`,
+			recipeYield: batchYield,
+			totalTime: 'PT25M',
+			recipeIngredient: ['200 g sugar'],
+			recipeInstructions: ['Simmer and cool.']
+		});
+		const batchImported = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/batch-recipe' },
+			async () => new Response(batchHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		);
+		assert.equal(batchImported.recipe.servings, 4, `expected 4 servings for ${batchYield}`);
+		assert.ok(
+			batchImported.assumptions.some((note) => /defaulted to 4 servings/i.test(note)),
+			`expected review note for ${batchYield}`
+		);
+		const batchShopping = buildShoppingList(
+			[batchImported.recipe],
+			[],
+			[
+				{
+					id: 'm-batch',
+					date: '2026-11-25',
+					slot: 'dinner',
+					recipeId: batchImported.recipe.id,
+					servings: 4
+				}
+			],
+			new Date('2026-11-25T12:00:00Z')
+		);
+		assert.equal(batchShopping[0]?.quantity, 200);
+		assert.equal(batchShopping[0]?.unit, 'g');
+	}
+});
+
+test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and ItemList ingredients without HTTP 422 or AI calls', async () => {
+	const member = await backend.registerUser(
+		'Structured Schema Cook',
+		'structured-schema-cook@example.test',
+		'a strong structured schema password'
+	);
+
+	const propertyValueHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'PropertyValue Focaccia',
+		recipeYield: { '@type': 'QuantitativeValue', value: 8, unitText: 'servings' },
+		totalTime: 'PT45M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'bread flour', value: 500, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 400, unitCode: 'MLT' },
+			{ '@type': 'PropertyValue', name: 'extra-virgin olive oil', value: 3, unitCode: 'G24' },
+			{ '@type': 'PropertyValue', name: 'instant yeast', value: 2, unitCode: 'G25' },
+			{ '@type': 'PropertyValue', name: 'rosemary', value: 4, unitText: 'sprigs', unitCode: 'C62' },
+			{ '@type': 'PropertyValue', name: 'flaky sea salt', value: 'to taste' }
+		],
+		recipeInstructions: ['Mix dough and proof.', 'Dimple with olive oil and bake.']
+	});
+
+	const itemListHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'ItemList Lentil Soup',
+		recipeYield: '4 servings',
+		totalTime: 'PT35M',
+		recipeIngredient: {
+			'@type': 'ItemList',
+			itemListElement: [
+				{ '@type': 'ListItem', position: 1, name: '1-1/2 cups red lentils' },
+				{ '@type': 'ListItem', position: 2, item: '4 cups vegetable broth' },
+				{
+					'@type': 'ListItem',
+					position: 3,
+					item: {
+						'@type': 'PropertyValue',
+						name: 'carrots',
+						minValue: 2,
+						maxValue: 3,
+						unitCode: 'C62'
+					}
+				}
+			]
+		},
+		recipeInstructions: ['Simmer lentils, broth, and carrots until tender.']
+	});
+
+	let aiCalls = 0;
+	const pvRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.71',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/pv-focaccia' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for PropertyValue recipes');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(propertyValueHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(pvRes.status, 200);
+	const pvPayload = await pvRes.json();
+	assert.equal(pvPayload.recipe.servings, 8);
+	assert.deepEqual(pvPayload.recipe.ingredients, [
+		{ name: 'bread flour', quantity: 500, unit: 'g' },
+		{ name: 'warm water', quantity: 400, unit: 'ml' },
+		{ name: 'extra-virgin olive oil', quantity: 3, unit: 'tbsp' },
+		{ name: 'instant yeast', quantity: 2, unit: 'tsp' },
+		{ name: 'rosemary', quantity: 4, unit: 'sprig' },
+		{ name: 'flaky sea salt', quantity: 1, unit: 'pinch' }
+	]);
+
+	const ilRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.72',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/itemlist-soup' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for ItemList recipes');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(itemListHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(ilRes.status, 200);
+	const ilPayload = await ilRes.json();
+	assert.deepEqual(ilPayload.recipe.ingredients, [
+		{ name: 'red lentils', quantity: 1.5, unit: 'cup' },
+		{ name: 'vegetable broth', quantity: 4, unit: 'cup' },
+		{ name: 'carrots', quantity: 2, unit: 'each' }
+	]);
+
+	// Verify #204 HTML5 microdata lookup shares the exact same structured QuantitativeValue, PropertyValue, ItemList, and #177 serving-basis rules.
+	const microdataStructuredHtml = `<!doctype html>
+<html><body>
+  <article itemscope itemtype="https://schema.org/Recipe">
+    <h1 itemprop="name">Microdata Banana Loaf</h1>
+    <meta itemprop="recipeYield" content="1 9-inch loaf">
+    <span itemprop="recipeYield" itemscope itemtype="https://schema.org/QuantitativeValue">
+      <data itemprop="value" value="10">10</data>
+      <meta itemprop="unitCode" content="SL">
+    </span>
+    <time itemprop="totalTime" datetime="PT55M">55m</time>
+    <ul itemprop="recipeIngredient">
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">250</span>
+        <meta itemprop="unitCode" content="GRM">
+        <span itemprop="name">spelt flour</span>
+      </li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/ListItem">
+        <div itemprop="item" itemscope itemtype="https://schema.org/PropertyValue">
+          <span itemprop="minValue">2</span>
+          <span itemprop="maxValue">3</span>
+          <meta itemprop="unitCode" content="G24">
+          <span itemprop="name">maple syrup</span>
+        </div>
+      </li>
+      <li itemprop="itemListElement">1 (15-ounce) can chickpeas, drained</li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <meta itemprop="quantity" content="1">
+        <meta itemprop="unit" content="packages (14 oz)">
+        <span itemprop="name">firm tofu</span>
+      </li>
+    </ul>
+    <ol itemprop="recipeInstructions">
+      <li itemprop="itemListElement">Whisk dry and wet ingredients.</li>
+      <li itemprop="itemListElement">Bake until golden.</li>
+    </ol>
+    <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+      <span itemprop="servingSize" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="1">
+        <meta itemprop="unitCode" content="SL">
+      </span>
+      <span itemprop="calories" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="210">
+        <meta itemprop="unitText" content="calories">
+      </span>
+      <span itemprop="fatContent" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="6">
+        <meta itemprop="unitCode" content="GRM">
+      </span>
+      <span itemprop="saturatedFatContent">1 g</span>
+      <span itemprop="sodiumContent" itemscope itemtype="https://schema.org/QuantitativeValue">
+        <meta itemprop="value" content="190">
+        <meta itemprop="unitCode" content="MGM">
+      </span>
+      <span itemprop="carbohydrateContent">33 g</span>
+      <span itemprop="fiberContent">4 g</span>
+      <span itemprop="sugarContent">11 g</span>
+      <span itemprop="proteinContent">6 g</span>
+    </div>
+  </article>
+</body></html>`;
+
+	const mdRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.73',
+			user: member.user,
+			body: { url: 'https://recipes.example.com/microdata-structured-loaf' },
+			fetcher: async () => {
+				aiCalls += 1;
+				throw new Error('AI must not be called for structured microdata recipes');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(microdataStructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(mdRes.status, 200);
+	const mdPayload = await mdRes.json();
+	assert.equal(mdPayload.recipe.servings, 10);
+	assert.equal(mdPayload.recipe.nutritionStale, undefined);
+	assert.equal(mdPayload.recipe.nutrition.calories, 210);
+	assert.equal(mdPayload.recipe.nutrition.sodium, 190);
+	assert.deepEqual(mdPayload.recipe.ingredients, [
+		{ name: 'spelt flour', quantity: 250, unit: 'g' },
+		{ name: 'maple syrup', quantity: 2, unit: 'tbsp' },
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+	]);
+	assert.deepEqual(
+		buildShoppingList(
+			[mdPayload.recipe],
+			[
+				{ id: 'md-flour', name: 'spelt flour', quantity: 500, unit: 'g', category: 'Pantry' },
+				{
+					id: 'md-maple',
+					name: 'maple syrup',
+					quantity: 60,
+					unit: 'ml',
+					category: 'Oils & condiments'
+				},
+				{
+					id: 'md-wrong-can',
+					name: 'chickpeas',
+					quantity: 2,
+					unit: 'can (28 oz)',
+					category: 'Canned goods'
+				},
+				{
+					id: 'md-wrong-pkg',
+					name: 'firm tofu',
+					quantity: 2,
+					unit: 'package (16 oz)',
+					category: 'Proteins'
+				}
+			],
+			[
+				{
+					id: 'md-meal',
+					date: '2026-11-26',
+					slot: 'dinner',
+					recipeId: mdPayload.recipe.id,
+					servings: 10
+				}
+			],
+			new Date('2026-11-26T12:00:00Z')
+		).map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
+
+	// Microdata with unresolved batch-only QuantitativeValue yield ("1 loaf") skips whole-batch nutrition per #177.
+	const mdUnresolvedLoafHtml = microdataStructuredHtml.replace(
+		/<span itemprop="recipeYield"[\s\S]*?<\/span>/,
+		''
+	);
+	const mdUnresolved = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/microdata-unresolved-loaf' },
+		async () =>
+			new Response(mdUnresolvedLoafHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(mdUnresolved.recipe.servings, 4);
+	assert.equal(mdUnresolved.recipe.nutrition.calories, 0);
+	assert.equal(mdUnresolved.recipe.nutritionStale, true);
+	assert.ok(mdUnresolved.assumptions.some((note) => /defaulted to 4 servings/i.test(note)));
+	assert.ok(mdUnresolved.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+
+	assert.equal(aiCalls, 0);
+});
+
+test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl entities, hyphenated/slash/multi-word units, multipliers, container weights, headers, and stocked deductions', () => {
+	const cases = [
+		{
+			line: '1&frasl;2 cup whole milk',
+			expected: { quantity: 0.5, unit: 'cup', name: 'whole milk' },
+			inferred: false
+		},
+		{
+			line: '1 1&frasl;2 tbsp maple syrup',
+			expected: { quantity: 1.5, unit: 'tbsp', name: 'maple syrup' },
+			inferred: false
+		},
+		{
+			line: '1¹⁄₂ tsp ground cumin',
+			expected: { quantity: 1.5, unit: 'tsp', name: 'ground cumin' },
+			inferred: false
+		},
+		{
+			line: '2-pound beef chuck roast, cut into chunks',
+			expected: { quantity: 2, unit: 'lb', name: 'beef chuck roast' },
+			inferred: false
+		},
+		{
+			line: '28-ounce can crushed tomatoes',
+			expected: { quantity: 28, unit: 'oz', name: 'crushed tomatoes' },
+			inferred: false
+		},
+		{
+			line: '1 (15-ounce) can chickpeas, drained and rinsed',
+			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
+			inferred: false
+		},
+		{
+			line: '2 cans (14.5 ounces, drained) diced tomatoes',
+			expected: { quantity: 2, unit: 'can (14.5 oz)', name: 'diced tomatoes' },
+			inferred: false
+		},
+		{
+			line: '1 can (drained and rinsed) black beans',
+			expected: { quantity: 1, unit: 'can', name: 'black beans' },
+			inferred: false
+		},
+		{
+			line: '1 can (drained) of chickpeas',
+			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			inferred: false
+		},
+		{
+			line: '2 x 400g chopped tomatoes',
+			expected: { quantity: 800, unit: 'g', name: 'chopped tomatoes' },
+			inferred: false
+		},
+		{
+			line: '2 &times; 400g tins chopped tomatoes',
+			expected: { quantity: 800, unit: 'g', name: 'chopped tomatoes' },
+			inferred: false
+		},
+		{
+			line: '225g/8oz unsalted butter, softened',
+			expected: { quantity: 225, unit: 'g', name: 'unsalted butter' },
+			inferred: false
+		},
+		{
+			line: '1 cup / 120g all-purpose flour',
+			expected: { quantity: 1, unit: 'cup', name: 'all-purpose flour' },
+			inferred: false
+		},
+		{
+			line: '1 to 1-1/2 cups vegetable broth',
+			expected: { quantity: 1, unit: 'cup', name: 'vegetable broth' },
+			inferred: false
+		},
+		{
+			line: '2 US fluid ounces fresh lime juice',
+			expected: { quantity: 2, unit: 'fl oz', name: 'fresh lime juice' },
+			inferred: false
+		},
+		{
+			line: '1 firmly packed cup dark brown sugar',
+			expected: { quantity: 1, unit: 'cup', name: 'dark brown sugar' },
+			inferred: false
+		},
+		{
+			line: '1 (14-ounce) package extra-firm tofu, pressed',
+			expected: { quantity: 1, unit: 'package (14 oz)', name: 'extra-firm tofu' },
+			inferred: false
+		},
+		{
+			line: '1 14-ounce package firm tofu',
+			expected: { quantity: 1, unit: 'package (14 oz)', name: 'firm tofu' },
+			inferred: false
+		},
+		{
+			line: '2 (4-ounce) sticks unsalted butter',
+			expected: { quantity: 8, unit: 'oz', name: 'unsalted butter' },
+			inferred: false
+		},
+		{
+			line: '1 (10-ounce) bag baby spinach',
+			expected: { quantity: 1, unit: 'bag (10 oz)', name: 'baby spinach' },
+			inferred: false
+		},
+		{
+			line: '2 jars of marinara',
+			expected: { quantity: 2, unit: 'jar', name: 'marinara' },
+			inferred: false
+		},
+		{
+			line: '1 package rice noodles',
+			expected: { quantity: 1, unit: 'package', name: 'rice noodles' },
+			inferred: false
+		}
+	];
+
+	for (const entry of cases) {
+		const parsed = parseRecipeIngredientLine(entry.line);
+		assert.deepEqual(parsed.ingredient, entry.expected, `failed for line: ${entry.line}`);
+		assert.equal(Boolean(parsed.inferredNote), entry.inferred, `note mismatch for: ${entry.line}`);
+	}
+
+	const { recipe } = buildStructuredRecipeDraft(
+		{
+			title: 'Braised Tofu Marinara Skillet',
+			description: 'Weeknight tofu braised in crushed tomatoes and marinara.',
+			image: 'https://cdn.example.com/tofu-marinara.jpg',
+			yield: '1 skillet (Serves: 4)',
+			time: 30,
+			ingredients: [
+				'Sauce:',
+				'28-ounce can crushed tomatoes',
+				'2 jars of marinara',
+				'1 to 1-1/2 cups vegetable broth',
+				'For the dressing',
+				'1 (14 oz) firm tofu, cubed',
+				'4 sprigs fresh thyme'
+			],
+			steps: [
+				'Simmer crushed tomatoes, marinara, and broth.',
+				'Add tofu and thyme until heated through.'
+			]
+		},
+		'https://recipes.example.com/tofu-marinara'
+	);
+
+	assert.equal(recipe.servings, 4);
+	assert.deepEqual(
+		recipe.ingredients.map((item) => item.name),
+		['crushed tomatoes', 'marinara', 'vegetable broth', 'firm tofu', 'fresh thyme']
+	);
+
+	// Gram stock covers ounce measurements, ml stock covers cups, and plural jars/sprigs cover singular counts.
+	const pantry = [
+		{ id: 'p-tomatoes', name: 'crushed tomatoes', quantity: 800, unit: 'g', category: 'Pantry' },
+		{ id: 'p-marinara', name: 'marinara', quantity: 2, unit: 'jars', category: 'Pantry' },
+		{ id: 'p-broth', name: 'vegetable broth', quantity: 250, unit: 'ml', category: 'Pantry' },
+		{ id: 'p-tofu', name: 'firm tofu', quantity: 400, unit: 'g', category: 'Protein' },
+		{ id: 'p-thyme', name: 'thyme', quantity: 6, unit: 'sprigs', category: 'Produce' }
+	];
+	const meals = [
+		{ id: 'm-tofu', date: '2026-11-26', slot: 'dinner' as const, recipeId: recipe.id, servings: 4 }
+	];
+	const shopping = buildShoppingList([recipe], pantry, meals, new Date('2026-11-26T12:00:00Z'));
+	assert.deepEqual(shopping, []);
+
+	// Explicitly sized imported packages match same-size pantry lots and never match a different package size by accident.
+	const { recipe: sizedPackageRecipe } = buildStructuredRecipeDraft(
+		{
+			title: 'Chickpea & Tofu Curry',
+			description: 'Sized package curry.',
+			image: '',
+			yield: '4 servings',
+			time: 25,
+			ingredients: [
+				'1 (15-ounce) can chickpeas, drained and rinsed',
+				'1 (14-ounce) package firm tofu, cubed'
+			],
+			steps: ['Simmer chickpeas and tofu in curry sauce.']
+		},
+		'https://recipes.example.com/sized-curry'
+	);
+	assert.deepEqual(sizedPackageRecipe.ingredients, [
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+	]);
+	const wrongSizePantry = [
+		{ id: 'wrong-can', name: 'chickpeas', quantity: 3, unit: 'can (28 oz)', category: 'Canned' },
+		{
+			id: 'wrong-pkg',
+			name: 'firm tofu',
+			quantity: 2,
+			unit: 'package (16 oz)',
+			category: 'Protein'
+		}
+	];
+	const curryMeals = [
+		{
+			id: 'm-curry',
+			date: '2026-11-26',
+			slot: 'dinner' as const,
+			recipeId: sizedPackageRecipe.id,
+			servings: 4
+		}
+	];
+	assert.deepEqual(
+		buildShoppingList(
+			[sizedPackageRecipe],
+			wrongSizePantry,
+			curryMeals,
+			new Date('2026-11-26T12:00:00Z')
+		).map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
+	assert.deepEqual(
+		buildShoppingList(
+			[sizedPackageRecipe],
+			[
+				{
+					id: 'ok-can',
+					name: 'garbanzo beans',
+					quantity: 1,
+					unit: 'cans (15 ounces)',
+					category: 'Canned'
+				},
+				{
+					id: 'ok-pkg',
+					name: 'firm tofu',
+					quantity: 1,
+					unit: 'packages (14-oz)',
+					category: 'Protein'
+				}
+			],
+			curryMeals,
+			new Date('2026-11-26T12:00:00Z')
+		),
+		[]
+	);
+
+	const kitchenState = createNewUserState();
+	kitchenState.recipes = [{ ...recipe, saved: true }];
+	kitchenState.pantry = pantry;
+	kitchenState.meals = meals;
+	const afterCooking = completeMeal(
+		kitchenState,
+		'm-tofu',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-26T18:30:00Z')
+	);
+
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-tomatoes')!.quantity < 10);
+	assert.equal(afterCooking.pantry.find((i) => i.id === 'p-marinara')!.quantity, 0);
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-broth')!.quantity < 15);
+	assert.ok(afterCooking.pantry.find((i) => i.id === 'p-tofu')!.quantity < 5);
+	assert.equal(afterCooking.pantry.find((i) => i.id === 'p-thyme')!.quantity, 2);
+
+	// Preserves #160 culinary shopping units on partial bulk/cross-system pantry and checked offsets.
+	const partialShopping = buildShoppingList(
+		[recipe],
+		[
+			{ id: 'p-tofu-lb', name: 'firm tofu', quantity: 0.5, unit: 'lb', category: 'Protein' },
+			{
+				id: 'p-broth-gal',
+				name: 'vegetable broth',
+				quantity: 0.0546875,
+				unit: 'gal',
+				category: 'Pantry'
+			},
+			{ id: 'p-marinara-1', name: 'marinara', quantity: 1, unit: 'jars', category: 'Pantry' }
+		],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	);
+	const tofuShortage = partialShopping.find((item) => item.name === 'firm tofu');
+	assert.deepEqual(tofuShortage && { unit: tofuShortage.unit, quantity: tofuShortage.quantity }, {
+		unit: 'oz',
+		quantity: 6
+	});
+	const brothShortage = partialShopping.find((item) => item.name === 'vegetable broth');
+	assert.deepEqual(
+		brothShortage && { unit: brothShortage.unit, quantity: brothShortage.quantity },
+		{
+			unit: 'tbsp',
+			quantity: 2
+		}
+	);
+	const marinaraShortage = partialShopping.find((item) => item.name === 'marinara');
+	assert.deepEqual(
+		marinaraShortage && { unit: marinaraShortage.unit, quantity: marinaraShortage.quantity },
+		{ unit: 'jar', quantity: 1 }
+	);
+
+	const crossSystemBroth = buildShoppingList(
+		[recipe],
+		[{ id: 'p-broth-ml', name: 'vegetable broth', quantity: 100, unit: 'ml', category: 'Pantry' }],
+		meals,
+		new Date('2026-11-26T12:00:00Z')
+	).find((item) => item.name === 'vegetable broth');
+	assert.equal(crossSystemBroth?.unit, 'cup');
+	assert.equal(crossSystemBroth?.quantity, 0.577325);
+	assert.equal(formatRecipeQuantity(crossSystemBroth!.quantity), '0.58');
+
+	const reconciledWithCheckedLb = reconcileShoppingList(
+		[
+			{
+				id: 'checked-tomatoes-lb',
+				name: 'crushed tomatoes',
+				quantity: 1,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-11-23'
+			}
+		],
+		partialShopping,
+		'week:2026-11-23'
+	);
+	const remainingTomatoes = reconciledWithCheckedLb.find(
+		(item) => !item.checked && item.name === 'crushed tomatoes'
+	);
+	assert.deepEqual(
+		remainingTomatoes && { unit: remainingTomatoes.unit, quantity: remainingTomatoes.quantity },
+		{ unit: 'oz', quantity: 12 }
+	);
 });
 
 test('importRecipeFromUrl and POST /api/recipe-import handle share strings, preserve notes on structured pages, and forward notes on unstructured AI fallback', async () => {
