@@ -33,6 +33,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -164,6 +165,7 @@ function createPantryHarness() {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -402,11 +404,34 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
-		// 4. Explicit '0' saves 0 so the row is marked Depleted
+		// 4. Explicit '0' saves 0 so the row is marked Depleted while preserving the prior positive 3-cup baseline
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		api.pantryDraft!.quantity = '0';
 		await api.savePantryEdit();
 		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 3);
+
+		// 5. Updating quantity to a new positive value updates restockQuantity, and incompatible unit on 0 clears stale baseline
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '500';
+		api.pantryDraft!.unit = 'g';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 500);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 500);
+
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '0';
+		api.pantryDraft!.unit = 'kg';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 0.5);
+
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '0';
+		api.pantryDraft!.unit = 'tub';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal('restockQuantity' in api.kitchen.pantry[0]!, false);
 	} finally {
 		harness.dispose();
 	}
