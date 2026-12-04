@@ -15,7 +15,9 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 FROM node:26-bookworm-slim AS runtime
 ENV NODE_ENV=production \
 	HOST=0.0.0.0 \
-	PORT=3000
+	PORT=3000 \
+	NPM_CONFIG_CACHE=/tmp/.npm \
+	NPM_CONFIG_UPDATE_NOTIFIER=false
 WORKDIR /app
 
 LABEL org.opencontainers.image.source="https://github.com/sgerner/flavorithm" \
@@ -26,6 +28,7 @@ COPY --from=production-dependencies --chown=node:node /app/package.json ./packag
 COPY --from=build --chown=node:node /app/build ./build
 COPY --chown=node:node server.mjs ./server.mjs
 COPY --chown=node:node scripts/readiness.mjs ./scripts/readiness.mjs
+COPY --chown=node:node scripts/reset-password.mjs ./scripts/reset-password.mjs
 RUN mkdir -p /app/data && chown node:node /app/data
 
 USER node

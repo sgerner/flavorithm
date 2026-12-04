@@ -586,6 +586,7 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 	for (const chipSelector of [
 		'.filter-tabs button.active',
 		'.shopping-filters button.active',
+		'.stock-filters button.active',
 		'.expiry-filters button.active'
 	]) {
 		const chipRule = appRules.find(
@@ -608,6 +609,7 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 	assert.ok(primaryGroupRule, 'Expected nav button.current primary group rule');
 	assert.ok(!primaryGroupRule.selector.includes('.filter-tabs'));
 	assert.ok(!primaryGroupRule.selector.includes('.shopping-filters'));
+	assert.ok(!primaryGroupRule.selector.includes('.stock-filters'));
 	assert.ok(!primaryGroupRule.selector.includes('.expiry-filters'));
 
 	const focusRule = appRules.find(
@@ -842,6 +844,7 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		'.primary',
 		'.filter-tabs button.active',
 		'.shopping-filters button.active',
+		'.stock-filters button.active',
 		'.expiry-filters button.active',
 		'.theme-grid button.active',
 		'.steps-list li button.done',

@@ -2,20 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import {
-	GUEST_SCHEMA_KEY,
-	GUEST_SCHEMA_VERSION,
 	clearGuestData,
 	clearGuestKitchen,
-	hasCurrentGuestSchema,
-	markGuestSchemaCurrent,
 	quarantineLegacyKitchen,
 	sanitizeKitchenState
 } from '../src/lib/guest-storage.ts';
 import {
-	backfillSampleData,
 	clearSampleData,
 	hasSampleData,
-	promoteSampleBookmark,
 	promoteSampleIngredient
 } from '../src/lib/kitchen-workflows.ts';
 import type { AppState } from '../src/lib/types.ts';
@@ -361,45 +355,104 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
 
-test('guest schema marker and false sample flags survive reload and clear cleanly on signup', () => {
-	const store = memoryStorage(new Map());
-	assert.equal(hasCurrentGuestSchema(store), false);
-	markGuestSchemaCurrent(store);
-	assert.equal(store.getItem(GUEST_SCHEMA_KEY), GUEST_SCHEMA_VERSION);
-	assert.equal(hasCurrentGuestSchema(store), true);
+test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {
+	const raw = {
+		...createNewUserState(),
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			},
+			{
+				id: 'p-bad-baseline',
+				name: 'salt',
+				quantity: 0,
+				unit: 'tsp',
+				category: 'Spices',
+				restockQuantity: 0
+			}
+		],
+		shopping: [
+			{
+				id: 's-beans',
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can (15 oz)',
+				checked: false,
+				category: '  Canned goods  ',
+				sample: true
+			},
+			{
+				id: 's-week-pasta',
+				name: 'pasta',
+				quantity: 500,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 500,
+				restockUnit: 'g',
+				restockSample: false
+			},
+			{
+				id: 's-orphan-floor',
+				name: 'rice',
+				quantity: 1,
+				unit: 'cup',
+				checked: false,
+				category: '   ',
+				restockQuantity: -5,
+				restockUnit: 'cup',
+				restockSample: true
+			}
+		]
+	};
 
-	const guest = createInitialState();
-	guest.pantry = guest.pantry.map((item) =>
-		item.id === 'pantry-eggs' ? promoteSampleIngredient({ ...item, quantity: 10 }) : item
-	);
-	guest.recipes = guest.recipes.map((recipe) =>
-		recipe.id === 'lemon-herb-chicken' ? promoteSampleBookmark({ ...recipe, saved: true }) : recipe
-	);
-	store.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitizeKitchenState(guest)));
-
-	// Simulate page reload before dismissing starter banner ('flavorithm-started' unset).
-	const schemaCurrent = hasCurrentGuestSchema(store);
-	const parsedReload = sanitizeKitchenState(JSON.parse(store.getItem('flavorithm-guest-kitchen')!));
-	const loaded = schemaCurrent ? parsedReload : backfillSampleData(parsedReload, { schemaCurrent });
-	assert.equal(loaded.pantry.find((item) => item.id === 'pantry-eggs')?.sample, false);
-	assert.equal(
-		loaded.recipes.find((recipe) => recipe.id === 'lemon-herb-chicken')?.sampleSaved,
-		false
-	);
-
-	// Signup preparation keeps promoted eggs and lemon-herb-chicken while stripping untouched samples.
-	const prepared = clearSampleData(loaded);
-	assert.deepEqual(
-		prepared.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
-		[{ id: 'pantry-eggs', quantity: 10 }]
-	);
-	assert.deepEqual(
-		prepared.recipes.filter((recipe) => recipe.saved).map((recipe) => recipe.id),
-		['lemon-herb-chicken']
-	);
-
-	clearGuestData(store);
-	assert.equal(store.getItem('flavorithm-guest-kitchen'), null);
-	assert.equal(store.getItem(GUEST_SCHEMA_KEY), null);
-	assert.equal(hasCurrentGuestSchema(store), false);
+	const sanitized = sanitizeKitchenState(raw);
+	const validated = validateAppState(sanitized);
+	assert.ok(validated);
+	assert.deepEqual(validated.pantry[0], {
+		id: 'p-pasta',
+		name: 'pasta',
+		quantity: 0,
+		unit: 'g',
+		category: 'Grains',
+		restockQuantity: 500
+	});
+	assert.equal('restockQuantity' in validated.pantry[1]!, false);
+	assert.deepEqual(validated.shopping[0], {
+		id: 's-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods',
+		sample: true
+	});
+	assert.deepEqual(validated.shopping[1], {
+		id: 's-week-pasta',
+		name: 'pasta',
+		quantity: 500,
+		unit: 'g',
+		checked: false,
+		category: 'Grains',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 500,
+		restockUnit: 'g',
+		restockSample: false
+	});
+	assert.deepEqual(validated.shopping[2], {
+		id: 's-orphan-floor',
+		name: 'rice',
+		quantity: 1,
+		unit: 'cup',
+		checked: false
+	});
+	for (const entry of [...validated.pantry, ...validated.shopping]) {
+		assert.equal(Object.values(entry).includes(undefined), false);
+	}
 });

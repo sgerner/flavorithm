@@ -26,6 +26,11 @@
 		expiresAt: number;
 	};
 
+	export type PendingUnsyncedHouseholdExit = {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	} | null;
+
 	let {
 		modal,
 		user = null,
@@ -38,6 +43,7 @@
 		memberToRemove = null,
 		joinCodeError = '',
 		error = '',
+		pendingUnsyncedExit = null,
 		joinCode = $bindable(''),
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
 		onAskRemoveMember,
@@ -46,6 +52,10 @@
 		onCopyInvite,
 		onJoin,
 		onConfirmJoin,
+		onDiscardAndJoin = () => {},
+		onDiscardAndConfirmJoin = () => {},
+		onDiscardAndLeave = () => {},
+		onCancelUnsyncedExit = () => {},
 		onOpenLeave,
 		onCancelSubdialog,
 		onCancelRemoveMember,
@@ -64,6 +74,7 @@
 		memberToRemove?: HouseholdMemberItem | null;
 		joinCodeError?: string;
 		error?: string;
+		pendingUnsyncedExit?: PendingUnsyncedHouseholdExit;
 		joinCode?: string;
 		formEl?: HTMLFormElement;
 		onAskRemoveMember: (member: HouseholdMemberItem) => void;
@@ -72,6 +83,10 @@
 		onCopyInvite: () => void;
 		onJoin: (event: SubmitEvent) => void;
 		onConfirmJoin: () => void;
+		onDiscardAndJoin?: () => void;
+		onDiscardAndConfirmJoin?: () => void;
+		onDiscardAndLeave?: () => void;
+		onCancelUnsyncedExit?: () => void;
 		onOpenLeave: () => void;
 		onCancelSubdialog: () => void;
 		onCancelRemoveMember: () => void;
@@ -217,6 +232,43 @@
 		>
 	</form>
 	{#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
+	{#if pendingUnsyncedExit?.kind === 'join'}
+		<div class="unsynced-exit-confirm" role="alert">
+			<p>
+				You have unsynced kitchen edits in your current household. Export a backup first, or discard
+				those unsynced edits to join this household.
+			</p>
+			<div class="unsynced-exit-actions">
+				<button
+					type="button"
+					class="secondary"
+					use:busyAction={householdBusy}
+					use:focusHandoff={{
+						target: 'form button[type="submit"]',
+						fallback: '#household-join-code, .dialog-close'
+					}}
+					onclick={() => {
+						if (!householdBusy) onExportKitchen();
+					}}><Download size={16} /> Export backup</button
+				><button
+					type="button"
+					class="primary danger-action"
+					use:busyAction={householdBusy}
+					onclick={() => {
+						if (!householdBusy) onDiscardAndJoin();
+					}}>Discard changes and join</button
+				><button
+					type="button"
+					class="text-button"
+					use:busyAction={householdBusy}
+					use:focusHandoff={{ target: '#household-join-code', fallback: '.dialog-close' }}
+					onclick={() => {
+						if (!householdBusy) onCancelUnsyncedExit();
+					}}>Cancel</button
+				>
+			</div>
+		</div>
+	{/if}
 	{#if members.length > 1}
 		<button
 			class="text-button danger full"
@@ -246,6 +298,32 @@
 		}}><Download size={17} /> Export backup</button
 	>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
+	{#if pendingUnsyncedExit?.kind === 'join'}
+		<div class="unsynced-exit-confirm" role="alert">
+			<p>
+				You have unsynced kitchen edits in your current household. Export a backup above, or discard
+				those unsynced edits to replace your kitchen.
+			</p>
+			<div class="unsynced-exit-actions">
+				<button
+					type="button"
+					class="primary danger-action"
+					use:busyAction={householdBusy}
+					onclick={() => {
+						if (!householdBusy) onDiscardAndConfirmJoin();
+					}}>Discard changes and replace</button
+				><button
+					type="button"
+					class="text-button"
+					use:busyAction={householdBusy}
+					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
+					onclick={() => {
+						if (!householdBusy) onCancelUnsyncedExit();
+					}}>Cancel</button
+				>
+			</div>
+		</div>
+	{/if}
 	<div class="dialog-actions">
 		<button
 			class="secondary"
@@ -291,6 +369,43 @@
 		</p>
 	{/if}
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
+	{#if pendingUnsyncedExit?.kind === 'leave'}
+		<div class="unsynced-exit-confirm" role="alert">
+			<p>
+				You have unsynced kitchen edits in this household. Export a backup first, or discard those
+				unsynced edits to leave now.
+			</p>
+			<div class="unsynced-exit-actions">
+				<button
+					type="button"
+					class="secondary"
+					use:busyAction={busy || householdBusy}
+					use:focusHandoff={{
+						target: '.dialog-actions .danger-action',
+						fallback: '.dialog-close'
+					}}
+					onclick={() => {
+						if (!busy && !householdBusy) onExportKitchen();
+					}}><Download size={16} /> Export backup</button
+				><button
+					type="button"
+					class="primary danger-action"
+					use:busyAction={busy || householdBusy}
+					onclick={() => {
+						if (!busy && !householdBusy) onDiscardAndLeave();
+					}}>Discard changes and leave</button
+				><button
+					type="button"
+					class="text-button"
+					use:busyAction={busy || householdBusy}
+					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
+					onclick={() => {
+						if (!busy && !householdBusy) onCancelUnsyncedExit();
+					}}>Cancel</button
+				>
+			</div>
+		</div>
+	{/if}
 	<div class="dialog-actions">
 		<button
 			class="secondary"

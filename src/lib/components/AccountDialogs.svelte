@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ArrowRight } from '@lucide/svelte';
+	import { ArrowRight, Check, Copy } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import FormField from './FormField.svelte';
 
@@ -10,6 +10,7 @@
 		emailDelivery = false,
 		busy = false,
 		error = '',
+		resetToken = '',
 		authNameError = '',
 		authEmailError = '',
 		authPasswordError = '',
@@ -18,7 +19,8 @@
 		resetPasswordError = '',
 		recoverEmailError = '',
 		cliRecoverEmailError = '',
-		cliRecoverCommandEmail = 'you@example.com',
+		cliRecoverCommand = "npm run auth:reset-password -- --email 'you@example.com' --password-stdin",
+		cliRecoverCopied = false,
 		authMode = $bindable('register'),
 		name = $bindable(''),
 		email = $bindable(''),
@@ -29,6 +31,10 @@
 		onDeleteAccount,
 		onRecover,
 		onOpenRecover,
+		onReopenReset = () => {},
+		onDismissReset = () => {},
+		onCliEmailInput = () => {},
+		onCopyCliRecoverCommand = () => {},
 		onBackToLogin = () => {},
 		onToggleAuthMode
 	}: {
@@ -38,6 +44,7 @@
 		emailDelivery?: boolean;
 		busy?: boolean;
 		error?: string;
+		resetToken?: string;
 		authNameError?: string;
 		authEmailError?: string;
 		authPasswordError?: string;
@@ -46,7 +53,8 @@
 		resetPasswordError?: string;
 		recoverEmailError?: string;
 		cliRecoverEmailError?: string;
-		cliRecoverCommandEmail?: string;
+		cliRecoverCommand?: string;
+		cliRecoverCopied?: boolean;
 		authMode?: string;
 		name?: string;
 		email?: string;
@@ -57,6 +65,10 @@
 		onDeleteAccount: (event: SubmitEvent) => void;
 		onRecover: (event: SubmitEvent) => void;
 		onOpenRecover: () => void;
+		onReopenReset?: () => void;
+		onDismissReset?: () => void;
+		onCliEmailInput?: () => void;
+		onCopyCliRecoverCommand?: () => void;
 		onBackToLogin?: () => void;
 		onToggleAuthMode: () => void;
 	} = $props();
@@ -77,6 +89,24 @@
 	<span class="dialog-spark">✳</span>
 	<h2>{authMode === 'register' ? 'Create an account' : 'Sign in'}</h2>
 	<p class="muted">Sync your pantry, recipes, and household.</p>
+	{#if resetToken}
+		<div class="reset-reopen-banner" role="status">
+			<p>You have an active password reset link in this tab.</p>
+			<div class="reset-reopen-actions">
+				<button
+					type="button"
+					class="secondary"
+					use:focusHandoff={{ target: '#reset-password', fallback: '.dialog-close' }}
+					onclick={onReopenReset}>Reopen password reset</button
+				><button
+					type="button"
+					class="text-button"
+					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+					onclick={onDismissReset}>Dismiss</button
+				>
+			</div>
+		</div>
+	{/if}
 	<form novalidate bind:this={formEl} onsubmit={onAuthenticate}>
 		{#if authMode === 'register'}
 			<FormField
@@ -86,7 +116,13 @@
 				error={authNameError}
 			>
 				{#snippet children(field)}
-					<input maxlength="80" autocomplete="name" bind:value={name} {...field} />
+					<input
+						maxlength="80"
+						autocomplete="name"
+						data-dialog-initial-focus=""
+						bind:value={name}
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 		{/if}
@@ -98,7 +134,13 @@
 			invalid={Boolean(authEmailError || error)}
 		>
 			{#snippet children(field)}
-				<input type="email" autocomplete="email" bind:value={email} {...field} />
+				<input
+					type="email"
+					autocomplete="email"
+					data-dialog-initial-focus={authMode !== 'register' ? '' : undefined}
+					bind:value={email}
+					{...field}
+				/>
 			{/snippet}
 		</FormField>
 		<FormField
@@ -170,6 +212,7 @@
 					type="password"
 					maxlength="128"
 					autocomplete="current-password"
+					data-dialog-initial-focus=""
 					bind:value={deletePassword}
 					{...field}
 				/>
@@ -207,6 +250,7 @@
 							type="password"
 							maxlength="128"
 							autocomplete="new-password"
+							data-dialog-initial-focus=""
 							bind:value={password}
 							{...field}
 						/>
@@ -223,7 +267,13 @@
 					alert={!error}
 				>
 					{#snippet children(field)}
-						<input type="email" autocomplete="email" bind:value={email} {...field} />
+						<input
+							type="email"
+							autocomplete="email"
+							data-dialog-initial-focus=""
+							bind:value={email}
+							{...field}
+						/>
 					{/snippet}
 				</FormField>
 			{/if}
@@ -238,14 +288,12 @@
 						: 'Send reset link'}<ArrowRight size={17} /></button
 			>
 		</form>
-		{#if modal === 'recover'}
-			<button
-				type="button"
-				class="text-button full"
-				use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
-				onclick={onBackToLogin}>Back to sign in</button
-			>
-		{/if}
+		<button
+			type="button"
+			class="text-button full"
+			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+			onclick={onBackToLogin}>Back to sign in</button
+		>
 	{:else}
 		<p class="muted">
 			Email delivery is not configured on this server, so reset links cannot be sent by email.
@@ -260,18 +308,35 @@
 			alert={!error}
 		>
 			{#snippet children(field)}
-				<input type="email" maxlength="254" autocomplete="email" bind:value={email} {...field} />
+				<input
+					type="email"
+					maxlength="254"
+					autocomplete="email"
+					data-dialog-initial-focus=""
+					bind:value={email}
+					oninput={onCliEmailInput}
+					{...field}
+				/>
 			{/snippet}
 		</FormField>
 		<div class="cli-recovery-box">
-			<p class="field-help">
+			<p class="field-help" id="cli-recover-command-help">
 				A server operator can reset a local account password and revoke active sessions from the
 				host or container terminal:
 			</p>
 			<div class="invite-code">
-				<code>npm run auth:reset-password -- --email {cliRecoverCommandEmail} --password-stdin</code
+				<code>{cliRecoverCommand}</code><button
+					type="button"
+					class="icon-button"
+					aria-label={cliRecoverCopied ? 'Reset command copied' : 'Copy reset command'}
+					aria-describedby="cli-recover-command-help"
+					onclick={onCopyCliRecoverCommand}
+					>{#if cliRecoverCopied}<Check size={17} />{:else}<Copy size={17} />{/if}</button
 				>
 			</div>
+			{#if cliRecoverCopied}
+				<p class="field-help" role="status">Reset command copied to clipboard.</p>
+			{/if}
 			<p class="field-help">
 				Pipe a replacement password via standard input (10–128 characters) to keep it out of shell
 				history and scrollback, or ask the server operator to configure email delivery.

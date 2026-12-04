@@ -87,8 +87,6 @@ src/
   hooks.server.ts                 session lookup and response security headers
   service-worker.ts               static asset cache and offline navigation shell
   lib/
-    components/AccountDialogs.svelte account sign-in, registration, recovery, and deletion dialogs
-    components/HouseholdDialogs.svelte household members, invitations, join, and leave dialogs
     components/RecipeDetail.svelte recipe details, cooking steps, nutrition, ratings
     components/RecipeImport.svelte capture input and editable recipe drafts
     data.ts                        starter recipes, pantry, and initial guest kitchen
@@ -253,7 +251,7 @@ sqlite3 data/flavorithm.sqlite ".backup 'backups/flavorithm-backup.sqlite'"
 
 Alternatively, stop the app gracefully and copy the database after the process exits. Do not copy only the main `.sqlite` file while the app is running: uncheckpointed changes may still be in its write-ahead log. Also back up `oauth.key` whenever present (Codex device-code login, host-wide ChatGPT sharing, and local OAuth use `oauth.key` when that file exists) as well as `FLAVORITHM_OAUTH_ENCRYPTION_KEY` when configured, separately from SQLite. Without the matching key, encrypted OAuth credentials in a restored database cannot be decrypted. Store backups and keys securely, and test a restore before relying on them.
 
-To restore a file-copy backup, stop the app first, replace the database, and remove any old `-wal` or `-shm` sidecars before restarting. Restore any `oauth.key` from the backup and any configured `FLAVORITHM_OAUTH_ENCRYPTION_KEY` at the same time. For Docker named volumes and the Skynet bind mount, use the [Docker backup and restore steps](docs/docker-deployment.md#back-up-and-restore) so the copied files keep the runtime user's ownership.
+To restore a file-copy backup, stop the app first, replace the database, and remove any old `-wal` or `-shm` sidecars before restarting. Restore any `oauth.key` from the backup—or delete any existing `oauth.key` in the target directory when the backup omits `oauth.key`—and restore any configured `FLAVORITHM_OAUTH_ENCRYPTION_KEY` at the same time. For Docker named volumes and the Skynet bind mount, use the [Docker backup and restore steps](docs/docker-deployment.md#back-up-and-restore) so the copied files keep the runtime user's ownership.
 
 The app includes a personal JSON export in Settings. It is not a replacement for a database backup: it does not contain server credentials or encrypted OAuth tokens.
 
@@ -290,7 +288,6 @@ Give the process a persistent writable volume for `FLAVORITHM_DB_PATH`; the defa
 | `npm run build`               | Build the SvelteKit Node adapter app.                                                                                                                          |
 | `npm start`                   | Run the built app with `server.mjs`.                                                                                                                           |
 | `npm run test:smoke`          | Start the built app with an isolated in-memory database and exercise production HTTP routes. Build first.                                                      |
-| `npm run test:browser`        | Opt-in local headless Chromium check against `server.mjs` for guest signup, account, recovery, and household flows. Build first; set `CHROME_BIN` if needed.   |
 | `npm run seed:dev`            | Create a disposable prefilled local demo account; see [development fixtures](docs/dev-fixtures.md).                                                            |
 | `npm run auth:reset-password` | Reset a local account password from the terminal and revoke active sessions.                                                                                   |
 | `npm run readiness`           | Check deployment configuration without printing credentials.                                                                                                   |

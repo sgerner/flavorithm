@@ -1,7 +1,7 @@
 import {
 	HOST_CONNECTION_ID,
-	type ConnectionModel,
-	type ConnectionProvider
+	type CatalogProvider,
+	type ConnectionModel
 } from '#lib/ai-connections.ts';
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
@@ -182,20 +182,24 @@ export async function runSignedInHydration<TState, TConnections>(options: {
  */
 export async function runConcurrentModelCatalog(options: {
 	connectionsTask?: Promise<void>;
+	skipPublicCatalog?: boolean;
 	isCurrent: () => boolean;
 	getEntitledAccountId: () => string | null;
-	fetchPublicCatalog: () => Promise<{ providers: ConnectionProvider[] }>;
+	fetchPublicCatalog: () => Promise<{ providers: CatalogProvider[] }>;
 	fetchAccountCatalog: (
 		accountId: string
 	) => Promise<{ providers: Array<{ models: ConnectionModel[] }> }>;
 	onResult: (result: {
-		catalog: SettledValue<{ providers: ConnectionProvider[] }>;
+		catalog: SettledValue<{ providers: CatalogProvider[] } | null>;
 		account: SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>;
 		queriedAccountId: string | null;
 	}) => void | Promise<void>;
 }): Promise<void> {
 	let queriedAccountId = options.getEntitledAccountId();
-	const catalogTask = settle(options.fetchPublicCatalog());
+	const catalogTask: Promise<SettledValue<{ providers: CatalogProvider[] } | null>> =
+		options.skipPublicCatalog
+			? Promise.resolve({ status: 'fulfilled' as const, value: null })
+			: settle(options.fetchPublicCatalog());
 	let accountTask: Promise<
 		SettledValue<{ providers: Array<{ models: ConnectionModel[] }> } | null>
 	> | null = queriedAccountId ? settle(options.fetchAccountCatalog(queriedAccountId)) : null;
@@ -296,7 +300,6 @@ export async function runHouseholdTransition<
 	fetchState: () => Promise<TState>;
 	adoptState: (state: TState) => void;
 	applyRoster: (roster: TRoster) => void;
-	refreshConnections?: () => Promise<void>;
 }): Promise<void> {
 	const roster = await options.mutateHousehold();
 	options.onMutated();
@@ -305,9 +308,6 @@ export async function runHouseholdTransition<
 	if (!auth.stateLoaded) {
 		const state = await options.fetchState();
 		options.adoptState(state);
-	}
-	if (options.refreshConnections) {
-		await options.refreshConnections();
 	}
 }
 
@@ -412,17 +412,15 @@ export function prepareGuestKitchenForAuth(
  */
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
-	hadAuthenticatedSession?: boolean;
 	getKitchen: () => AppState;
 	authenticateRequest: () => Promise<{ user: User }>;
 	onAuthenticated: (user: User, initialKitchen: AppState) => void;
 	stageGuestKitchen: (guestKitchen: AppState) => void;
 	hasSyncError: () => boolean;
 	clearGuestStorage: () => void;
-	fetchState: () => Promise<{ state?: AppState | null; etag?: string | null }>;
-	getStateEtag?: () => string | null;
-	createState: (state: AppState) => Promise<{ state?: AppState | null; etag?: string | null }>;
-	adoptKitchen: (state: AppState, etag?: string) => void;
+	fetchState: () => Promise<{ state?: AppState | null }>;
+	createState: (state: AppState) => Promise<{ state?: AppState | null }>;
+	adoptKitchen: (state: AppState) => void;
 	hasPendingSnapshot: () => boolean;
 	syncKitchen: () => Promise<void>;
 	isOnline: () => boolean;
@@ -430,60 +428,38 @@ export async function runLocalAuthenticateWorkflow(options: {
 	failStateLoad: (message: string) => void;
 	now?: Date;
 }): Promise<{ user: User; guestKitchen: AppState | null; stateLoaded: boolean }> {
-	const guestKitchen = options.hadAuthenticatedSession
-		? null
-		: prepareGuestKitchenForAuth(options.authMode, options.getKitchen(), options.now);
+	const guestKitchen = prepareGuestKitchenForAuth(
+		options.authMode,
+		options.getKitchen(),
+		options.now
+	);
 	const result = await options.authenticateRequest();
 	const authenticatedUser = result.user;
-	options.onAuthenticated(authenticatedUser, createNewUserState());
-	let stateLoaded = false;
+	options.onAuthenticated(authenticatedUser, guestKitchen ?? createNewUserState());
 	if (guestKitchen) {
-		const sanitized = sanitizeKitchenState(guestKitchen);
-		let initialLoadError: unknown = null;
-		let hadServerState = false;
-		let baselineAdopted = false;
-		try {
-			const saved = await options.fetchState();
-			hadServerState = Boolean(saved.state);
-			const initialEtag = saved.etag ?? options.getStateEtag?.() ?? '';
-			options.adoptKitchen(sanitizeKitchenState(saved.state || createNewUserState()), initialEtag);
-			baselineAdopted = true;
-		} catch (err) {
-			initialLoadError = err;
-			options.adoptKitchen(createNewUserState(), '');
-			baselineAdopted = true;
-		}
-		options.stageGuestKitchen(sanitized);
-		if (baselineAdopted && !options.hasSyncError()) {
+		options.stageGuestKitchen(guestKitchen);
+		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
-		if (initialLoadError) {
-			options.failStateLoad((initialLoadError as Error).message);
-			return { user: authenticatedUser, guestKitchen, stateLoaded: false };
-		}
-		stateLoaded = true;
-		try {
-			if (!hadServerState && !options.hasPendingSnapshot()) {
-				const created = await options.createState(sanitized);
-				options.adoptKitchen(created.state || sanitized, created.etag ?? undefined);
+	}
+	let stateLoaded = false;
+	try {
+		const saved = await options.fetchState();
+		if (guestKitchen) {
+			options.adoptKitchen(saved.state || createNewUserState());
+			if (!saved.state && !options.hasPendingSnapshot()) {
+				const created = await options.createState(guestKitchen);
+				options.adoptKitchen(created.state || guestKitchen);
 			} else {
 				await options.syncKitchen();
 			}
-		} catch {
-			// Keep staged guest edits queued in the local pending journal when initial sync fails.
-		}
-		return { user: authenticatedUser, guestKitchen, stateLoaded };
-	}
-
-	try {
-		const saved = await options.fetchState();
-		if (saved.state) {
-			options.adoptKitchen(saved.state, saved.etag ?? options.getStateEtag?.() ?? undefined);
+		} else if (saved.state) {
+			options.adoptKitchen(saved.state);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		} else {
 			const initial = createNewUserState();
 			const created = await options.createState(initial);
-			options.adoptKitchen(created.state || initial, created.etag ?? undefined);
+			options.adoptKitchen(created.state || initial);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		}
 		stateLoaded = true;
@@ -493,146 +469,79 @@ export async function runLocalAuthenticateWorkflow(options: {
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
 }
 
-/**
- * Strip the one-time `?reset` token query parameter from a browser URL once reset finishes
- * or closes, returning the replacement relative URL or null when `?reset` is absent.
- */
-export function stripResetQueryParam(href: string): string | null {
+export const RESET_TOKEN_SESSION_KEY = 'flavorithm-reset-token';
+const MAX_RESET_TOKEN_LENGTH = 512;
+
+type ResetTokenSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** Store an active password reset token in tab-scoped sessionStorage only (never localStorage). */
+export function persistSessionResetToken(
+	sessionStorage: Pick<Storage, 'setItem'> | null | undefined,
+	token: string
+): boolean {
+	const trimmed = token.trim();
+	if (!trimmed || trimmed.length > MAX_RESET_TOKEN_LENGTH || !sessionStorage) return false;
 	try {
-		const parsed = new URL(href);
-		if (!parsed.searchParams.has('reset')) return null;
-		parsed.searchParams.delete('reset');
-		return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+		sessionStorage.setItem(RESET_TOKEN_SESSION_KEY, trimmed);
+		return true;
 	} catch {
-		return null;
+		return false;
 	}
 }
 
-/**
- * Execute password-recovery link request or token-based password reset, revoking any active
- * local session state and clearing `?reset` once a password reset completes.
- */
-export async function runPasswordRecoveryWorkflow(options: {
-	mode: 'recover' | 'reset';
-	requestPasswordReset: () => Promise<unknown>;
-	resetPassword: () => Promise<unknown>;
-	clearRevokedSession: () => void;
-	clearResetUrl?: () => void;
-	onComplete: (mode: 'recover' | 'reset', message: string) => void;
-}): Promise<void> {
-	if (options.mode === 'reset') {
-		await options.resetPassword();
-		options.clearRevokedSession();
-		options.clearResetUrl?.();
-		options.onComplete('reset', 'Password reset. Sign in with your new password.');
-		return;
+/** Read a tab-scoped password reset token from sessionStorage if valid. */
+export function readSessionResetToken(
+	sessionStorage: Pick<Storage, 'getItem'> | null | undefined
+): string {
+	if (!sessionStorage) return '';
+	try {
+		const raw = sessionStorage.getItem(RESET_TOKEN_SESSION_KEY);
+		const trimmed = typeof raw === 'string' ? raw.trim() : '';
+		return trimmed && trimmed.length <= MAX_RESET_TOKEN_LENGTH ? trimmed : '';
+	} catch {
+		return '';
 	}
-	await options.requestPasswordReset();
-	options.onComplete('recover', 'If an account exists, a reset link is on its way.');
 }
 
-/**
- * Remove all per-user Flavorithm browser storage entries (pending journals, quarantine backups,
- * voice preferences, and last-account cache) without touching unrelated keys.
- */
-export function removeAccountStorageKeys(
-	storage:
-		(Pick<Storage, 'removeItem'> & Partial<Pick<Storage, 'length' | 'key'>>) | null | undefined,
-	userId: string
+/** Remove any tab-scoped password reset token from sessionStorage. */
+export function clearSessionResetToken(
+	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
 ): void {
-	if (!storage || !userId) return;
-	const encodedId = encodeURIComponent(userId);
+	if (!sessionStorage) return;
 	try {
-		storage.removeItem('flavorithm-last-account');
+		sessionStorage.removeItem(RESET_TOKEN_SESSION_KEY);
 	} catch {
-		// Ignore restricted browser storage.
-	}
-	try {
-		storage.removeItem(`flavorithm-voice:${userId}`);
-		if (encodedId !== userId) storage.removeItem(`flavorithm-voice:${encodedId}`);
-	} catch {
-		// Ignore restricted browser storage.
-	}
-	try {
-		const candidateKeys = new Set<string>();
-		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
-			for (let i = 0; i < storage.length; i++) {
-				const k = storage.key(i);
-				if (k) candidateKeys.add(k);
-			}
-		}
-		for (const k of Object.keys(storage)) {
-			candidateKeys.add(k);
-		}
-		for (const key of candidateKeys) {
-			if (!key.startsWith('flavorithm-')) continue;
-			if (
-				key.includes(`:${userId}:`) ||
-				key.includes(`:${encodedId}:`) ||
-				key.endsWith(`:${userId}`) ||
-				key.endsWith(`:${encodedId}`)
-			) {
-				storage.removeItem(key);
-			}
-		}
-	} catch {
-		// Ignore restricted browser storage when enumerating account keys.
+		// Ignore blocked or unavailable sessionStorage.
 	}
 }
 
 /**
- * Commit inline edits, flush pending shared household edits when other members remain in the
- * household, delete the server account, and scrub all local session/storage keys.
+ * Resolve the active password reset token at page mount:
+ * - Managed-auth installations clear any stored token and never open local password reset.
+ * - A fresh `?reset=` query token is saved to tab-scoped sessionStorage and opens the reset dialog.
+ * - Reloading the tab after `?reset=` was scrubbed restores the token for one-click reopen in Sign in.
  */
-export async function runDeleteAccountWorkflow<
-	TRoster extends { members?: unknown[] } = { members?: unknown[] }
->(options: {
-	userId: string | null | undefined;
-	commitInlineEdits: () => void;
-	cancelSaveTimer?: () => void;
-	awaitPendingWrites?: () => Promise<void>;
-	getMemberCount: () => number;
-	fetchHouseholdRoster?: () => Promise<TRoster | null | undefined>;
-	applyHouseholdRoster?: (roster: TRoster) => void;
-	flushSharedKitchen: () => Promise<void>;
-	deleteAccountRequest: () => Promise<unknown>;
-	storage?: (Pick<Storage, 'removeItem'> & Partial<Pick<Storage, 'length' | 'key'>>) | null;
-	clearGuestStorage?: () => void;
-	clearLocalAccountState: () => void;
-	notify: (message: string) => void;
-}): Promise<{ flushedSharedState: boolean }> {
-	options.commitInlineEdits();
-	options.cancelSaveTimer?.();
-	await options.awaitPendingWrites?.();
-	let memberCount = options.getMemberCount();
-	if (memberCount === 0 && options.fetchHouseholdRoster) {
-		try {
-			const roster = await options.fetchHouseholdRoster();
-			if (roster && Array.isArray(roster.members)) {
-				options.applyHouseholdRoster?.(roster);
-				memberCount = roster.members.length;
-			}
-		} catch {
-			// Fall back to solo deletion if household roster cannot be checked.
-		}
+export function resolveInitialResetToken(options: {
+	urlResetToken: string | null;
+	managedAuth: boolean;
+	sessionStorage?: ResetTokenSessionStorage | null;
+}): { resetToken: string; openResetModal: boolean } {
+	if (options.managedAuth) {
+		clearSessionResetToken(options.sessionStorage);
+		return { resetToken: '', openResetModal: false };
 	}
-	let flushedSharedState = false;
-	if (memberCount > 1) {
-		await options.flushSharedKitchen();
-		flushedSharedState = true;
+	const incoming = options.urlResetToken?.trim() ?? '';
+	if (incoming && incoming.length <= MAX_RESET_TOKEN_LENGTH) {
+		persistSessionResetToken(options.sessionStorage, incoming);
+		return { resetToken: incoming, openResetModal: true };
 	}
-	await options.deleteAccountRequest();
-	if (options.userId) {
-		removeAccountStorageKeys(options.storage, options.userId);
-	} else {
-		try {
-			options.storage?.removeItem('flavorithm-last-account');
-		} catch {
-			// Ignore restricted browser storage.
-		}
-	}
-	options.clearLocalAccountState();
-	options.clearGuestStorage?.();
-	options.notify('Your account and personal data have been deleted.');
-	return { flushedSharedState };
+	const stored = readSessionResetToken(options.sessionStorage);
+	return { resetToken: stored, openResetModal: false };
+}
+
+/** True when a logout request failed because the network/server was unreachable rather than an HTTP response error. */
+export function isConnectivityLogoutError(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return true;
+	const status = (error as { status?: unknown }).status;
+	return typeof status !== 'number';
 }
