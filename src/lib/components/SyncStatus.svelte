@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
@@ -108,8 +109,10 @@
 		if (typeof value === 'object') {
 			const item = value as Record<string, unknown>;
 			if (typeof item.title === 'string') return item.title;
-			if (typeof item.name === 'string')
-				return `${item.name}${item.quantity !== undefined ? ` · ${item.quantity} ${item.unit || ''}` : ''}`;
+			if (typeof item.name === 'string') {
+				const unit = typeof item.unit === 'string' ? item.unit.trim() : '';
+				return `${item.name}${item.quantity !== undefined ? ` · ${item.quantity}${unit ? ` ${unit}` : ''}` : ''}`;
+			}
 			return Object.entries(item)
 				.map(([key, entry]) => `${key}: ${valueText(entry)}`)
 				.join('; ');
@@ -161,6 +164,7 @@
 		{:else if online && !syncing && (!displaced || !ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
 		{#if (pending || conflicts.length > 0 || displaced || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
@@ -169,7 +173,12 @@
 			>
 		{/if}
 		{#if displaced && dismissDisplaced && !reviewOpen}
-			<button class="secondary" type="button" onclick={dismissDisplaced}>Dismiss</button>
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={dismissDisplaced}>Dismiss</button
+			>
 		{/if}
 		{#if reviewOpen}
 			<div id={reviewPanelId} class="sync-review">
@@ -218,14 +227,22 @@
 					<button
 						class="secondary"
 						type="button"
-						disabled={syncing || !online}
-						onclick={() => resolve('remote')}>Use household values</button
+						disabled={!online}
+						use:busyAction={syncing}
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						onclick={() => {
+							if (!syncing && online) resolve('remote');
+						}}>Use household values</button
 					>
 					<button
 						class="primary"
 						type="button"
-						disabled={syncing || !online}
-						onclick={() => resolve('local')}>Use my values</button
+						disabled={!online}
+						use:busyAction={syncing}
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						onclick={() => {
+							if (!syncing && online) resolve('local');
+						}}>Use my values</button
 					>
 				</div>
 			</div>
