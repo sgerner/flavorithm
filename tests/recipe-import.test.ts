@@ -26,8 +26,10 @@ import {
 } from '../src/lib/recipe-scraper.ts';
 import {
 	AIRequestError,
+	classifyRecipeWebpageFailure,
 	fetchCaptureRecipePage,
 	importRecipeFromUrl,
+	shouldFallbackFromRecipeWebpageFailure,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
 
@@ -40,6 +42,7 @@ const storage = await import('../src/lib/server/oauth-storage.ts');
 const host = await import('../src/lib/server/host-ai.ts');
 const hooks = await import('../src/hooks.server.ts');
 const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
+const aiRoute = await import('../src/routes/api/ai/+server.ts');
 
 function structuredPageHtml(recipeNode: Record<string, unknown>, headExtra = '') {
 	return `<!doctype html>
@@ -2763,4 +2766,910 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
+});
+
+test('importRecipeFromUrl retains credential-free HTTPS og:image covers up to 4,000 chars when JSON-LD lacks an image', async () => {
+	const basePrefix = 'https://cdn.example.com/covers/';
+	const longCover = `${basePrefix}${'c'.repeat(4_000 - basePrefix.length)}`;
+	assert.equal(longCover.length, 4_000);
+
+	// 1. Structured JSON-LD without image falls back to <meta property="og:image"> (including 4,000-char URLs).
+	const structuredWithOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Herb Focaccia',
+			recipeYield: '6 servings',
+			totalTime: 'PT40M',
+			recipeIngredient: ['500 g bread flour', '2 tbsp olive oil'],
+			recipeInstructions: ['Dimple dough with olive oil.', 'Bake until golden.']
+		},
+		`<template><meta property="og:image" content="https://cdn.example.com/ignored-template.jpg"></template>
+		 <meta property="og:image" content="http://cdn.example.com/insecure.jpg">
+		 <meta property="og:image:secure_url" content="${longCover}">`
+	);
+	const structuredOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/focaccia' },
+		async () =>
+			new Response(structuredWithOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(structuredOg.recipe.image, longCover);
+
+	// 2. Unstructured AI fallback resolves relative og:image over HTTPS and rejects credentialed or oversized URLs.
+	const unstructuredRelativeOgHtml = `<!doctype html><html><head>
+		<meta property="og:image" content="https://user:pass@cdn.example.com/secret.jpg">
+		<meta property="og:image" content="${longCover}x">
+		<meta property="og:image" content="/media/pan-sauce.jpg?w=1200&amp;fit=crop">
+	</head><body><article><h1>Shallot Pan Sauce</h1><p>Simmer shallots with stock and butter.</p></article></body></html>`;
+
+	const mockModelDraft = () =>
+		Response.json({
+			choices: [
+				{
+					message: {
+						content: JSON.stringify({
+							title: 'Shallot Pan Sauce',
+							description: 'Quick savory pan sauce.',
+							image: '',
+							time: 10,
+							servings: 2,
+							difficulty: 'Easy',
+							cuisine: 'French',
+							tags: ['Sauce'],
+							ingredients: [{ name: 'shallot', quantity: 1, unit: 'piece' }],
+							steps: ['Simmer shallots and whisk in butter.'],
+							nutrition: {
+								calories: 120,
+								fat: 11,
+								saturatedFat: 7,
+								sodium: 180,
+								carbs: 4,
+								fiber: 0,
+								sugar: 1,
+								protein: 1
+							},
+							assumptions: []
+						})
+					}
+				}
+			]
+		});
+
+	const aiFallbackOg = await importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/pan-sauce',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-test',
+				fetcher: async () => mockModelDraft()
+			})
+		},
+		async () =>
+			new Response(unstructuredRelativeOgHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(
+		aiFallbackOg.recipe.image,
+		'https://recipes.example.com/media/pan-sauce.jpg?w=1200&fit=crop'
+	);
+
+	// 3. Pure http://, credentialed, or local/private og:image leaves recipe.image empty.
+	const badOgHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Plain Broth',
+			recipeYield: '2 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['4 cups water', '1 tsp salt'],
+			recipeInstructions: ['Simmer gently.']
+		},
+		`<meta property="og:image" content="http://cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://user:pass@cdn.example.com/plain.jpg">
+		 <meta property="og:image" content="https://localhost/internal.jpg">
+		 <meta property="og:image" content="https://127.0.0.1/internal.jpg">`
+	);
+	const rejectedOg = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/plain-broth' },
+		async () => new Response(badOgHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(rejectedOg.recipe.image, '');
+});
+
+test('POST /api/ai standalone capture URL fetch failures consume zero ai-user rate-limit slots across personal and ChatGPT connections', async (t) => {
+	const quotaUser = await backend.registerUser(
+		'Quota Guard Cook',
+		'quota-guard@example.test',
+		'a strong quota guard password'
+	);
+	const grant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'quota-guard-subject',
+		email: 'quota-guard@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-chatgpt-access-token',
+			refreshToken: 'chatgpt-refresh-token',
+			idToken: 'chatgpt-id-token',
+			codexAccountId: 'acct-quota-guard'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		throw new Error('OAuth token refresh must not run on failed standalone URL fetch or 429');
+	});
+
+	// Pre-consume 29 of the 30 hourly ai-user slots so only 1 slot remains.
+	for (let i = 0; i < 29; i += 1) {
+		backend.consumeRateLimit(`ai-user:${quotaUser.user.id}`, 30, 60 * 60 * 1000);
+	}
+
+	let providerCalls = 0;
+	const failingStatuses = [502, 415, 422];
+	for (const failStatus of failingStatuses) {
+		const personalFailRes = await aiRoute.POST(
+			createRouteEvent({
+				url: 'https://kitchen.example.test/api/ai',
+				ip: '198.51.100.88',
+				user: quotaUser.user,
+				body: {
+					action: 'capture',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-personal',
+					url: 'https://blocked.example.com/recipe',
+					reasoning: { effort: 'medium' }
+				},
+				fetcher: async () => {
+					providerCalls += 1;
+					throw new Error('provider should not be called when standalone URL fetch fails');
+				}
+			}) as never,
+			{
+				pageFetcher: async () => {
+					if (failStatus === 502) return new Response('Forbidden', { status: 403 });
+					if (failStatus === 415) {
+						return new Response('{}', {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					return new Response('<html><body></body></html>', {
+						status: 200,
+						headers: { 'content-type': 'text/html' }
+					});
+				}
+			}
+		);
+		assert.equal(personalFailRes.status, failStatus);
+	}
+
+	// ChatGPT connection standalone URL fetch failure also consumes zero ai-user slots.
+	const chatgptFailRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				url: 'https://blocked.example.com/chatgpt-recipe'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				throw new Error('ChatGPT should not be called when standalone URL fetch fails');
+			}
+		}) as never,
+		{
+			pageFetcher: async () => new Response('Blocked', { status: 403 })
+		}
+	);
+	assert.equal(chatgptFailRes.status, 502);
+	assert.equal(providerCalls, 0);
+
+	// The single remaining 30th slot is still available for a real model capture!
+	const successRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '2 eggs, 1 tbsp butter. Scramble gently.'
+			},
+			fetcher: async () => {
+				providerCalls += 1;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Soft Scrambled Eggs',
+									description: 'Creamy eggs.',
+									image: '',
+									time: 5,
+									servings: 1,
+									difficulty: 'Easy',
+									cuisine: 'French',
+									tags: ['Breakfast'],
+									ingredients: [
+										{ name: 'eggs', quantity: 2, unit: 'piece' },
+										{ name: 'butter', quantity: 1, unit: 'tbsp' }
+									],
+									steps: ['Whisk eggs and cook gently in butter.'],
+									nutrition: {
+										calories: 240,
+										fat: 19,
+										saturatedFat: 9,
+										sodium: 190,
+										carbs: 1,
+										fiber: 0,
+										sugar: 1,
+										protein: 13
+									},
+									assumptions: []
+								})
+							}
+						}
+					]
+				});
+			}
+		}) as never
+	);
+	assert.equal(successRes.status, 200);
+	assert.equal(providerCalls, 1);
+
+	// And now the 31st model call hits the 429 rate limit (including ChatGPT before OAuth refresh).
+	const exhaustedRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-personal',
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedRes.status, 429);
+
+	const exhaustedChatgptRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.100.88',
+			user: quotaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'chatgpt',
+				model: 'gpt-5.4',
+				connectionId: grant.id,
+				prompt: '1 cup oats'
+			}
+		}) as never
+	);
+	assert.equal(exhaustedChatgptRes.status, 429);
+	assert.equal(oauthRefreshCalls, 0);
+});
+
+test('extractMetaRecipeImage preserves #207 Twitter image metadata aliases alongside Open Graph with OG precedence and zero remote image fetches', async () => {
+	const metaUser = await backend.registerUser(
+		'Twitter Meta Chef',
+		'twitter-meta-chef@example.test',
+		'a strong twitter meta chef password'
+	);
+	const contactedHosts = new Set<string>();
+
+	const makeDraftFetcher =
+		(title: string): typeof fetch =>
+		async (input) => {
+			contactedHosts.add(new URL(String(input)).hostname);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title,
+								description: 'Extracted draft.',
+								image: '',
+								time: 20,
+								servings: 4,
+								difficulty: 'Easy',
+								cuisine: 'Mediterranean',
+								tags: ['Dinner'],
+								ingredients: [{ name: 'olive oil', quantity: 2, unit: 'tbsp' }],
+								steps: ['Toss and serve.'],
+								nutrition: {
+									calories: 210,
+									fat: 14,
+									saturatedFat: 2,
+									sodium: 180,
+									carbs: 16,
+									fiber: 2,
+									sugar: 2,
+									protein: 4
+								},
+								assumptions: []
+							})
+						}
+					}
+				]
+			});
+		};
+
+	// 1. Structured page with <meta name="twitter:image"> (after ignored <noscript> and invalid http:// og:image) resolves relative path.
+	const twitterNameHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Roasted Pepper Crostini',
+			recipeYield: '4 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['1 baguette', '2 roasted red peppers'],
+			recipeInstructions: ['Toast slices and top with peppers.']
+		},
+		`<noscript><meta property="og:image" content="https://images-cdn.example.com/noscript.jpg"></noscript>
+		 <meta property="og:image" content="http://images-cdn.example.com/insecure.jpg">
+		 <meta property="og:image" content="https://images-cdn.example.com:8443/custom-port.jpg">
+		 <meta name="twitter:image" content="/covers/crostini.jpg?fit=crop&amp;w=1200">`
+	);
+	const twitterNameRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.102.10',
+			user: metaUser.user,
+			body: { url: 'https://recipes.example.com/crostini' },
+			fetcher: makeDraftFetcher('Roasted Pepper Crostini')
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(twitterNameHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(twitterNameRes.status, 200);
+	assert.equal(
+		(await twitterNameRes.json()).recipe.image,
+		'https://recipes.example.com/covers/crostini.jpg?fit=crop&w=1200'
+	);
+
+	// 2. Open Graph takes precedence even when a valid twitter:image:src appears earlier in <head>.
+	const ogPrecedenceHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Charred Broccolini',
+			recipeYield: '4 servings',
+			totalTime: 'PT15M',
+			recipeIngredient: ['1 bunch broccolini', '1 lemon'],
+			recipeInstructions: ['Char broccolini and squeeze lemon over top.']
+		},
+		`<meta name="twitter:image:src" content="https://images-cdn.example.com/twitter-card.jpg">
+		 <meta property="og:image:url" content="https://images-cdn.example.com/og-preferred.jpg">`
+	);
+	const ogPrecedenceRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.102.11',
+			user: metaUser.user,
+			body: { url: 'https://recipes.example.com/broccolini' }
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(ogPrecedenceHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(ogPrecedenceRes.status, 200);
+	assert.equal(
+		(await ogPrecedenceRes.json()).recipe.image,
+		'https://images-cdn.example.com/og-preferred.jpg'
+	);
+
+	// 3. Unstructured capture on POST /api/ai also extracts twitter:image:src and twitter:image:url without fetching the image host.
+	const unstructuredTwitterSrcHtml = `<!doctype html><html><head>
+		<meta property="twitter:image:src" content="https://images-cdn.example.com/shakshuka-card.webp">
+	</head><body><article><h1>Green Shakshuka</h1><p>Simmer spinach, herbs, and eggs in olive oil.</p></article></body></html>`;
+	const aiTwitterRes = await aiRoute.POST(
+		createRouteEvent({
+			url: 'https://kitchen.example.test/api/ai',
+			ip: '198.51.102.12',
+			user: metaUser.user,
+			body: {
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-twitter-meta',
+				url: 'https://recipes.example.com/green-shakshuka'
+			},
+			fetcher: makeDraftFetcher('Green Shakshuka')
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				contactedHosts.add(new URL(url).hostname);
+				return new Response(unstructuredTwitterSrcHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(aiTwitterRes.status, 200);
+	assert.equal(
+		(await aiTwitterRes.json()).recipe.image,
+		'https://images-cdn.example.com/shakshuka-card.webp'
+	);
+
+	// Remote cover images are never fetched by the server.
+	assert.equal(contactedHosts.has('images-cdn.example.com'), false);
+	assert.deepEqual([...contactedHosts].sort(), ['api.openai.com', 'recipes.example.com']);
+});
+
+test('POST /api/recipe-import and POST /api/ai share 3-way fallback classification, #177 stale nutrition handling, and deferred quota/OAuth guards', async (t) => {
+	// 1. Direct helper contract: unavailable_page vs rejected_url vs cancelled.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	assert.equal(
+		classifyRecipeWebpageFailure(new AIRequestError('Down', 502), preAborted.signal),
+		'cancelled'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(
+			new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' })
+		),
+		'cancelled'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(
+			new AIRequestError('Recipe page URL must resolve to a public address.', 400)
+		),
+		'rejected_url'
+	);
+	assert.equal(
+		classifyRecipeWebpageFailure(new AIRequestError('Recipe page returned status 403.', 502)),
+		'unavailable_page'
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page returned status 403.', 502),
+			{ hasFallbackInput: false }
+		),
+		false
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page returned status 403.', 502),
+			{ hasFallbackInput: true }
+		),
+		true
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('Recipe page URL must resolve to a public address.', 400),
+			{ hasFallbackInput: true }
+		),
+		false
+	);
+	assert.equal(
+		shouldFallbackFromRecipeWebpageFailure(
+			new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' }),
+			{ hasFallbackInput: true }
+		),
+		false
+	);
+
+	const sharedUser = await backend.registerUser(
+		'Shared Fallback Chef',
+		'shared-fallback-chef@example.test',
+		'a strong shared fallback chef password'
+	);
+	const expiredGrant = storage.saveChatGPTAccount({
+		userId: sharedUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'shared-fallback-subject:acct',
+		email: 'shared-fallback-chef@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-shared-access-token',
+			refreshToken: 'shared-refresh-token',
+			idToken: 'shared-id-token',
+			codexAccountId: 'acct-shared-fallback'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		return Response.json({
+			access_token: 'refreshed-shared-access-token',
+			refresh_token: 'refreshed-shared-refresh-token',
+			expires_in: 3600
+		});
+	});
+
+	const zeroMacroDraft = (title: string) => ({
+		title,
+		description: 'Fallback draft from user notes.',
+		image: 'https://hallucinated.example.com/ignore-me.jpg',
+		time: 30,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Comfort',
+		tags: ['Dinner'],
+		ingredients: [
+			{ name: 'lentils', quantity: 1, unit: 'cup' },
+			{ name: 'vegetable broth', quantity: 4, unit: 'cup' }
+		],
+		steps: ['Simmer lentils in broth until tender.'],
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		},
+		assumptions: [
+			'Links in recipe text were not fetched; use Recipe link to import a webpage and verify these AI-estimated details.',
+			'Assumed brown lentils.'
+		]
+	});
+
+	let providerCalls = 0;
+	const zeroMacroProvider: typeof fetch = async () => {
+		providerCalls += 1;
+		return Response.json({
+			choices: [{ message: { content: JSON.stringify(zeroMacroDraft('Red Lentil Soup')) } }]
+		});
+	};
+
+	// 2. #177 reconciliation on link-and-notes structured page: container yield ("1 loaf") skips page nutrition,
+	//    sets nutritionStale: true, opens nutrition disclosure, strips duplicate page title, and keeps user cooking note without AI.
+	const ambiguousLoafHtml = `<!doctype html><html><head>
+		<title>Rosemary Olive Oil Loaf | Example Bakery</title>
+		<meta name="twitter:image" content="https://images-cdn.example.com/rosemary-loaf.jpg">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Rosemary Olive Oil Loaf',
+			recipeYield: '1 loaf',
+			totalTime: 'PT55M',
+			recipeIngredient: ['3 cups bread flour', '2 tbsp rosemary'],
+			recipeInstructions: ['Mix dough.', 'Bake until golden.'],
+			nutrition: {
+				'@type': 'NutritionInformation',
+				calories: '480 kcal',
+				fatContent: '14 g',
+				saturatedFatContent: '2 g',
+				sodiumContent: '510 mg',
+				carbohydrateContent: '74 g',
+				fiberContent: '4 g',
+				sugarContent: '3 g',
+				proteinContent: '12 g'
+			}
+		})}</script>
+	</head><body><h1>Rosemary Olive Oil Loaf</h1></body></html>`;
+
+	const structuredLoafRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.10',
+			user: sharedUser.user,
+			body: {
+				url: 'https://bakery.example.com/rosemary-loaf',
+				notes: 'Rosemary Olive Oil Loaf | Example Bakery\nBrush crust with flaky salt.',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(ambiguousLoafHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(structuredLoafRes.status, 200);
+	assert.equal(providerCalls, 0);
+	assert.equal(oauthRefreshCalls, 0);
+	const structuredLoafBody = await structuredLoafRes.json();
+	assert.equal(structuredLoafBody.recipe.servings, 4);
+	assert.equal(structuredLoafBody.recipe.nutrition.calories, 0);
+	assert.equal(structuredLoafBody.recipe.nutritionStale, true);
+	assert.equal(
+		shouldOpenDraftNutrition(
+			structuredLoafBody.recipe,
+			createDraftBaseline(structuredLoafBody.recipe)
+		),
+		true
+	);
+	assert.equal(structuredLoafBody.recipe.image, 'https://images-cdn.example.com/rosemary-loaf.jpg');
+	assert.ok(
+		structuredLoafBody.assumptions.some((note: string) => /Skipped page nutrition/i.test(note))
+	);
+	assert.ok(
+		structuredLoafBody.assumptions.some((note: string) => /Brush crust with flaky salt/i.test(note))
+	);
+	assert.equal(
+		structuredLoafBody.assumptions.some((note: string) => /Example Bakery/i.test(note)),
+		false
+	);
+
+	// 3. Standalone unavailable page on POST /api/recipe-import (including expired ChatGPT grant) fails with 502,
+	//    consuming 0 ai-user slots and 0 OAuth refreshes.
+	const standaloneFailRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.11',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{
+			pageFetcher: async () => new Response('Blocked by WAF', { status: 403 })
+		}
+	);
+	assert.equal(standaloneFailRes.status, 502);
+	assert.equal(providerCalls, 0);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 4. Unavailable page WITH notes/text falls back identically on BOTH POST /api/recipe-import and POST /api/ai,
+	//    preserving source, setting provenance: 'ai-generated', omitting UNFETCHED_LINK_WARNING, and marking zero nutrition stale (#177).
+	for (const routeKind of ['recipe-import', 'ai'] as const) {
+		const res =
+			routeKind === 'recipe-import'
+				? await recipeImportRoute.POST(
+						createRouteEvent({
+							ip: '198.51.103.12',
+							user: sharedUser.user,
+							body: {
+								url: 'https://blocked.example.com/lentil-soup',
+								notes: '1 cup red lentils, 4 cups vegetable broth. Simmer 25 minutes.',
+								provider: 'openai',
+								model: 'gpt-4o-mini',
+								apiKey: 'sk-shared-fallback'
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+					)
+				: await aiRoute.POST(
+						createRouteEvent({
+							url: 'https://kitchen.example.test/api/ai',
+							ip: '198.51.103.13',
+							user: sharedUser.user,
+							body: {
+								action: 'capture',
+								url: 'https://blocked.example.com/lentil-soup',
+								prompt: '1 cup red lentils, 4 cups vegetable broth. Simmer 25 minutes.',
+								provider: 'openai',
+								model: 'gpt-4o-mini',
+								apiKey: 'sk-shared-fallback'
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+					);
+		assert.equal(res.status, 200, `expected 200 fallback on ${routeKind}`);
+		const payload = await res.json();
+		assert.equal(payload.recipe.source, 'https://blocked.example.com/lentil-soup');
+		assert.equal(payload.recipe.provenance, 'ai-generated');
+		assert.equal(payload.recipe.image, '');
+		assert.equal(payload.recipe.nutritionStale, true);
+		assert.equal(
+			shouldOpenDraftNutrition(payload.recipe, createDraftBaseline(payload.recipe)),
+			true
+		);
+		assert.ok(
+			payload.assumptions.some((note: string) => /Could not read the linked webpage/i.test(note))
+		);
+		assert.equal(
+			payload.assumptions.some((note: string) => /not fetched/i.test(note)),
+			false
+		);
+	}
+	assert.equal(providerCalls, 2);
+
+	// 5. Rejected URLs (400: HTTP scheme, credentials, custom port, private DNS, redirect to metadata IP)
+	//    NEVER fall back on EITHER route even when notes/prompt are present.
+	const callsBeforeRejected = providerCalls;
+	for (const rejectedCase of [
+		{ url: 'http://recipes.example.com/lentil-soup', dns: '93.184.216.34', redirect: false },
+		{
+			url: 'https://user:pass@recipes.example.com/lentil-soup',
+			dns: '93.184.216.34',
+			redirect: false
+		},
+		{ url: 'https://recipes.example.com:8443/lentil-soup', dns: '93.184.216.34', redirect: false },
+		{ url: 'https://rebind.example.test/lentil-soup', dns: '10.0.0.25', redirect: false },
+		{ url: 'https://public.example.test/shortlink', dns: '93.184.216.34', redirect: true }
+	]) {
+		const rejectedFetcher: SecureRecipePageFetcher = (targetUrl, signal) =>
+			fetchCaptureRecipePage(targetUrl, {
+				signal,
+				resolveAddresses: async () => [rejectedCase.dns],
+				requestPinned: async () =>
+					rejectedCase.redirect
+						? new Response(null, {
+								status: 302,
+								headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+							})
+						: new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
+			});
+
+		const importRejectedRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.103.14',
+				user: sharedUser.user,
+				body: {
+					url: rejectedCase.url,
+					notes: '1 cup lentils, 4 cups broth',
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: expiredGrant.id
+				},
+				fetcher: zeroMacroProvider
+			}) as never,
+			{ pageFetcher: rejectedFetcher }
+		);
+		assert.equal(
+			importRejectedRes.status,
+			400,
+			`expected 400 on /api/recipe-import for ${rejectedCase.url}`
+		);
+
+		const aiRejectedRes = await aiRoute.POST(
+			createRouteEvent({
+				url: 'https://kitchen.example.test/api/ai',
+				ip: '198.51.103.15',
+				user: sharedUser.user,
+				body: {
+					action: 'capture',
+					url: rejectedCase.url,
+					prompt: '1 cup lentils, 4 cups broth',
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: expiredGrant.id
+				},
+				fetcher: zeroMacroProvider
+			}) as never,
+			{ pageFetcher: rejectedFetcher }
+		);
+		assert.equal(aiRejectedRes.status, 400, `expected 400 on /api/ai for ${rejectedCase.url}`);
+	}
+	assert.equal(providerCalls, callsBeforeRejected);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 6. Cancellations (mid-fetch AbortController.abort() -> 499 request_cancelled) NEVER fall back on EITHER route even with notes/prompt.
+	for (const routeKind of ['recipe-import', 'ai'] as const) {
+		const cancelController = new AbortController();
+		const abortingPageFetcher: SecureRecipePageFetcher = async () => {
+			cancelController.abort();
+			throw new Error('socket hang up after abort');
+		};
+		const cancelledRes =
+			routeKind === 'recipe-import'
+				? await recipeImportRoute.POST(
+						createRouteEvent({
+							ip: '198.51.103.16',
+							user: sharedUser.user,
+							signal: cancelController.signal,
+							body: {
+								url: 'https://slow.example.com/lentil-soup',
+								notes: '1 cup lentils, 4 cups broth',
+								provider: 'chatgpt',
+								model: 'gpt-5-codex',
+								connectionId: expiredGrant.id
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: abortingPageFetcher }
+					)
+				: await aiRoute.POST(
+						createRouteEvent({
+							url: 'https://kitchen.example.test/api/ai',
+							ip: '198.51.103.17',
+							user: sharedUser.user,
+							signal: cancelController.signal,
+							body: {
+								action: 'capture',
+								url: 'https://slow.example.com/lentil-soup',
+								prompt: '1 cup lentils, 4 cups broth',
+								provider: 'chatgpt',
+								model: 'gpt-5-codex',
+								connectionId: expiredGrant.id
+							},
+							fetcher: zeroMacroProvider
+						}) as never,
+						{ pageFetcher: abortingPageFetcher }
+					);
+		assert.equal(cancelledRes.status, 499, `expected 499 on ${routeKind}`);
+		assert.deepEqual(await cancelledRes.json(), {
+			error: 'The AI request was cancelled.',
+			code: 'request_cancelled'
+		});
+	}
+	assert.equal(providerCalls, callsBeforeRejected);
+	assert.equal(oauthRefreshCalls, 0);
+
+	// 7. Invalid reasoning on expired ChatGPT grant fails with 400 on /api/recipe-import before OAuth refresh or ai-user quota,
+	//    while valid link-and-notes fallback refreshes expired ChatGPT OAuth once and succeeds.
+	const invalidReasoningRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.18',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				notes: '1 cup lentils, 4 cups broth',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id,
+				reasoning: { enabled: false, effort: 'low' }
+			},
+			fetcher: zeroMacroProvider
+		}) as never,
+		{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+	);
+	assert.equal(invalidReasoningRes.status, 400);
+	assert.equal(oauthRefreshCalls, 0);
+
+	let codexFallbackCalls = 0;
+	const validChatgptFallbackRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.103.19',
+			user: sharedUser.user,
+			body: {
+				url: 'https://blocked.example.com/lentil-soup',
+				notes: '1 cup lentils, 4 cups broth',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id
+			},
+			fetcher: async () => {
+				codexFallbackCalls += 1;
+				const sse =
+					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(zeroMacroDraft('Codex Lentil Soup')) })}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+					'data: [DONE]\r\n\r\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { 'content-type': 'text/event-stream' }
+				});
+			}
+		}) as never,
+		{ pageFetcher: async () => new Response('Blocked', { status: 403 }) }
+	);
+	assert.equal(validChatgptFallbackRes.status, 200);
+	assert.equal(oauthRefreshCalls, 1);
+	assert.equal(codexFallbackCalls, 1);
 });
