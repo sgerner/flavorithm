@@ -1,5 +1,6 @@
 import { escapeSelectorValue } from './focus.ts';
 import {
+	CANONICAL_PANTRY_CATEGORIES,
 	countRemainingShoppingItems,
 	expiryStatus,
 	filterShoppingItems,
@@ -13,6 +14,9 @@ import {
 	type ExpiryStatus,
 	type PantryCategoryOption,
 	type PantryDraft,
+	type PantrySort,
+	type PantryStockFilter,
+	type PantryStockSummary,
 	type ShoppingFilter,
 	type ShoppingItemDraft,
 	type ShoppingItemSnapshot
@@ -30,15 +34,28 @@ export {
 	type ShoppingFilter
 };
 
-export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = [
-	'Produce',
-	'Grains',
-	'Oils & condiments',
-	'Canned goods',
-	'Dairy & eggs',
-	'Spices',
-	'Pantry'
-] as const;
+export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = CANONICAL_PANTRY_CATEGORIES;
+
+export const PANTRY_SORT_OPTIONS: ReadonlyArray<{ id: PantrySort; label: string }> = [
+	{ id: 'category', label: 'Category sections' },
+	{ id: 'expires', label: 'Best before' },
+	{ id: 'name', label: 'Name A to Z' },
+	{ id: 'added', label: 'Date added' }
+];
+
+export type PantryStockOption = {
+	id: PantryStockFilter;
+	label: string;
+	count: number;
+};
+
+export function buildPantryStockOptions(summary: PantryStockSummary): PantryStockOption[] {
+	return [
+		{ id: 'all', label: 'All stock', count: summary.total },
+		{ id: 'in-stock', label: 'In stock', count: summary.inStock },
+		{ id: 'out-of-stock', label: 'Out of stock', count: summary.depleted }
+	];
+}
 
 export type ShoppingDraftWithId = ShoppingItemDraft & { id: string };
 
@@ -288,13 +305,22 @@ export function pantryFocusSelectors(
 	const escaped = escapeSelectorValue(nextRowId);
 	if (kind === 'restock') {
 		return [
+			`.pantry-row:not([inert]) [data-pantry-restock="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
 			`[data-pantry-restock="${escaped}"]`,
 			`[data-pantry-edit="${escaped}"]`,
 			`[data-pantry-remove="${escaped}"]`,
 			...fallbacks
 		];
 	}
-	return [`[data-pantry-edit="${escaped}"]`, `[data-pantry-remove="${escaped}"]`, ...fallbacks];
+	return [
+		`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+		`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+		`[data-pantry-edit="${escaped}"]`,
+		`[data-pantry-remove="${escaped}"]`,
+		...fallbacks
+	];
 }
 
 export function shoppingFocusSelectors(

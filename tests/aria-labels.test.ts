@@ -433,6 +433,14 @@ const ToggleButtonServer = loadServerComponent(
 	primitiveModMap
 );
 
+const DisclosureButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/DisclosureButton.svelte'),
+		'src/lib/components/DisclosureButton.svelte'
+	),
+	primitiveModMap
+);
+
 const FormFieldServer = loadServerComponent(
 	compileServerComponent(
 		readRepoFile('src/lib/components/FormField.svelte'),
@@ -466,6 +474,7 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/DisclosureButton.svelte': { __esModule: true, default: DisclosureButtonServer },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
 	'#lib/components/RecipeImport.svelte': {
 		__esModule: true,
@@ -1158,12 +1167,15 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		'Cooked history'
 	);
 	assert.deepEqual(historyNames, [
+		`Weeknight Chili ${expectedHistoryDate} · 4 servings · 2 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate}`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate}`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate}`,
+		`Weeknight Chili ${expectedHistoryDate} · 2 servings · 1 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Mushroom Risotto ${expectedHistoryDate} · 2 servings`,
 		`View rating Mushroom Risotto, ${expectedHistoryDate}`
 	]);
 

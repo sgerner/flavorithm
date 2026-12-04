@@ -4,6 +4,7 @@
 	import {
 		Camera,
 		Carrot,
+		ChevronDown,
 		Mic,
 		Plus,
 		RefreshCw,
@@ -18,21 +19,29 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
+	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import { busyAction, focusFirstMatching, focusHandoff, hasLostFocus } from '#lib/focus.ts';
 	import {
 		expiryStatus,
 		filterPantryItems,
+		groupPantryByCategory,
 		listPantryCategories,
-		type PantryDraft
+		sortPantryItems,
+		summarizePantryStock,
+		type PantryDraft,
+		type PantrySort,
+		type PantryStockFilter
 	} from '#lib/kitchen-workflows.ts';
 	import {
 		applyPantryDraft,
 		buildPantryCategorySuggestions,
 		buildPantryExpiryOptions,
+		buildPantryStockOptions,
 		expiryBadgeLabel,
 		ingredientEmoji,
+		PANTRY_SORT_OPTIONS,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		switchPantryDraft
@@ -45,8 +54,11 @@
 		pantry = $bindable<AppState['pantry']>([]),
 		pantryDraft = $bindable<PantryDraft | null>(null),
 		pantryFilter = $bindable('all'),
+		pantryStock = $bindable<PantryStockFilter>('all'),
+		pantrySort = $bindable<PantrySort>('category'),
 		pantryQuery = $bindable(''),
 		pantryCategory = $bindable('all'),
+		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
 		hasSampleRecords,
@@ -71,8 +83,11 @@
 		pantry: AppState['pantry'];
 		pantryDraft?: PantryDraft | null;
 		pantryFilter?: string;
+		pantryStock?: PantryStockFilter;
+		pantrySort?: PantrySort;
 		pantryQuery?: string;
 		pantryCategory?: string;
+		collapsedPantryCategories?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
 		hasSampleRecords: boolean;
@@ -95,13 +110,19 @@
 		onCancelEdit?: () => void | Promise<void>;
 	} = $props();
 
-	let visiblePantry = $derived(
+	let pantryStockSummary = $derived(summarizePantryStock(pantry));
+	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
+	let filteredPantry = $derived(
 		filterPantryItems(pantry, {
 			query: pantryQuery,
 			category: pantryCategory,
-			expiry: pantryFilter
+			expiry: pantryFilter,
+			stock: pantryStock
 		})
 	);
+	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
+	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
+	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
@@ -111,13 +132,17 @@
 			string,
 			{ useFirst?: string; restock?: string; edit?: string; remove: string }
 		>();
-		for (const item of visiblePantry) {
+		const orderedItems = shouldGroupPantry
+			? groupedPantry.flatMap((group) => group.items)
+			: visiblePantry;
+		for (const item of orderedItems) {
 			const name = normalizeLabelPart(item.name) || 'ingredient';
 			const editing = pantryDraft?.id === item.id;
 			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
 			const expiry = expiryStatus(item.expires);
 			const expiresText = item.expires?.trim();
-			const amountText = `${item.quantity}${item.unit ? ` ${item.unit}` : ''}`.trim();
+			const amountText =
+				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
 			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
 			map.set(item.id, {
 				useFirst:
@@ -136,6 +161,16 @@
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry));
 
+	function togglePantryCategorySection(key: string) {
+		if (collapsedPantryCategories[key]) {
+			const next = { ...collapsedPantryCategories };
+			delete next[key];
+			collapsedPantryCategories = next;
+		} else {
+			collapsedPantryCategories = { ...collapsedPantryCategories, [key]: true };
+		}
+	}
+
 	function handleCategoryScroll() {
 		if (onSyncCategoryOverflow) {
 			onSyncCategoryOverflow();
@@ -146,6 +181,58 @@
 
 	function activeFocusDoc() {
 		return typeof document !== 'undefined' ? document : null;
+	}
+
+	function firstMatchingTarget(...selectors: string[]): HTMLElement | null {
+		const doc = activeFocusDoc();
+		if (!doc || typeof doc.querySelector !== 'function') return null;
+		for (const selector of selectors) {
+			const el = doc.querySelector<HTMLElement>(selector);
+			if (el) return el;
+		}
+		return null;
+	}
+
+	const pantryEditFallback = () =>
+		firstMatchingTarget(
+			'.filtered-pantry-empty button',
+			'.pantry-table .pantry-row:not([inert]) .pantry-edit-button',
+			'[data-pantry-reset-filters]',
+			'[data-pantry-add]',
+			'.pantry-search input',
+			'.pantry-footer button'
+		);
+	const pantryRemoveFallback = () =>
+		firstMatchingTarget(
+			'.filtered-pantry-empty button',
+			'.pantry-table .pantry-row:not([inert]) .pantry-edit-button',
+			'.pantry-table .pantry-row:not([inert]) .pantry-remove-button',
+			'[data-pantry-reset-filters]',
+			'[data-pantry-add]',
+			'.pantry-footer button',
+			'.page-heading button'
+		);
+	const pantryRestockFallback = () =>
+		firstMatchingTarget(
+			'.filtered-pantry-empty button',
+			'.pantry-table .pantry-row:not([inert]) .restock-item',
+			'.pantry-table .pantry-row:not([inert]) .pantry-edit-button',
+			'[data-pantry-reset-filters]',
+			'[data-pantry-add]',
+			'.pantry-footer button',
+			'.page-heading button'
+		);
+
+	function computeSurvivingIds(nextPantry: AppState['pantry']): string[] {
+		return sortPantryItems(
+			filterPantryItems(nextPantry, {
+				query: pantryQuery,
+				category: pantryCategory,
+				expiry: pantryFilter,
+				stock: pantryStock
+			}),
+			pantrySort
+		).map((entry) => entry.id);
 	}
 
 	async function startPantryEdit(item: AppState['pantry'][number]) {
@@ -175,12 +262,15 @@
 		const nextPantry = applyPantryDraft(pantry, draft);
 		pantry = nextPantry;
 		pantryDraft = null;
+		const savedItem = nextPantry.find((entry) => entry.id === editedId);
+		const savedCategoryKey = (savedItem?.category.trim() || 'Pantry').toLowerCase();
+		if (savedCategoryKey && collapsedPantryCategories[savedCategoryKey]) {
+			const next = { ...collapsedPantryCategories };
+			delete next[savedCategoryKey];
+			collapsedPantryCategories = next;
+		}
 		if (!restoreFocus) return;
-		const survivingIds = filterPantryItems(nextPantry, {
-			query: pantryQuery,
-			category: pantryCategory,
-			expiry: pantryFilter
-		}).map((entry) => entry.id);
+		const survivingIds = computeSurvivingIds(nextPantry);
 		if (!survivingIds.length) onAnnounceFilter?.();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await tick();
@@ -216,11 +306,7 @@
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		const nextPantry = pantry.filter((entry) => entry.id !== item.id);
 		pantry = nextPantry;
-		const survivingIds = filterPantryItems(nextPantry, {
-			query: pantryQuery,
-			category: pantryCategory,
-			expiry: pantryFilter
-		}).map((entry) => entry.id);
+		const survivingIds = computeSurvivingIds(nextPantry);
 		if (!survivingIds.length) onAnnounceFilter?.();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await tick();
@@ -237,11 +323,7 @@
 		);
 		pantry = nextPantry;
 		onAnnounceFilter?.();
-		const survivingIds = filterPantryItems(nextPantry, {
-			query: pantryQuery,
-			category: pantryCategory,
-			expiry: pantryFilter
-		}).map((entry) => entry.id);
+		const survivingIds = computeSurvivingIds(nextPantry);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);
 		await tick();
 		const doc = activeFocusDoc();
@@ -254,8 +336,245 @@
 		pantryQuery = '';
 		pantryCategory = 'all';
 		pantryFilter = 'all';
+		pantryStock = 'all';
+		pantrySort = 'category';
+		collapsedPantryCategories = {};
 	}
 </script>
+
+{#snippet pantryRowContent(item: AppState['pantry'][number])}
+	{@const expiry = expiryStatus(item.expires)}{@const itemDomId = encodeURIComponent(
+		item.id
+	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
+		pantryRowLabels.get(item.id)}
+	{#if pantryDraft?.id === item.id}<form
+			class="pantry-edit-form"
+			novalidate
+			onsubmit={(event) => {
+				event.preventDefault();
+				void savePantryEdit();
+			}}
+		>
+			<div class="pantry-edit-header">
+				<div class="pantry-ingredient pantry-edit-name-wrap">
+					<span class="ingredient-symbol" aria-hidden="true"
+						>{ingredientEmoji(pantryDraft?.name?.trim() || item.name)}</span
+					>
+					<div class="pantry-field pantry-name-field">
+						<label class="pantry-field-label" for={`pantry-name-${itemDomId}`}
+							><span>Ingredient name</span><span class="visually-hidden"
+								>{` for `}<span id={`pantry-item-${itemDomId}`}>{item.name}</span></span
+							></label
+						><input
+							id={`pantry-name-${itemDomId}`}
+							class="pantry-name-input"
+							type="text"
+							maxlength="200"
+							bind:value={
+								() => pantryDraft?.name ?? item.name,
+								(value) => {
+									if (pantryDraft) pantryDraft.name = value;
+								}
+							}
+							use:focusHandoff={{
+								row: '.pantry-row',
+								target: '.pantry-edit-button',
+								fallback: pantryEditFallback
+							}}
+							onkeydown={handlePantryInputKeydown}
+						/>
+					</div>
+					{#if item.sample}<small class="sample-badge">Sample</small>{/if}
+				</div>
+				<div class="pantry-edit-actions">
+					<button
+						type="submit"
+						class="primary pantry-done-button"
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}>Done</button
+					><button
+						type="button"
+						class="secondary pantry-cancel-button"
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onclick={() => void cancelPantryEdit()}>Cancel</button
+					><button
+						type="button"
+						class="icon-button pantry-remove-button"
+						data-pantry-remove={item.id}
+						aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button, .pantry-remove-button',
+							fallback: pantryRemoveFallback
+						}}
+						onclick={() => void removePantryItem(item)}><X size={16} aria-hidden="true" /></button
+					>
+				</div>
+			</div>
+			<div class="pantry-edit-fields" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
+						><span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span></label
+					><input
+						id={`pantry-amount-${itemDomId}`}
+						type="number"
+						min="0"
+						max="1000000"
+						step="any"
+						bind:value={
+							() => pantryDraft?.quantity ?? null,
+							(value) => {
+								if (pantryDraft) pantryDraft.quantity = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>
+				</div>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
+						><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span></label
+					><input
+						id={`pantry-unit-${itemDomId}`}
+						type="text"
+						maxlength="40"
+						bind:value={
+							() => pantryDraft?.unit ?? '',
+							(value) => {
+								if (pantryDraft) pantryDraft.unit = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>
+				</div>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
+						><span>Category</span><span class="visually-hidden">{` for ${item.name}`}</span></label
+					><input
+						id={`pantry-category-${itemDomId}`}
+						type="text"
+						maxlength="100"
+						list="pantry-category-suggestions"
+						bind:value={
+							() => pantryDraft?.category ?? '',
+							(value) => {
+								if (pantryDraft) pantryDraft.category = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>
+				</div>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
+						><span>Best before</span><span class="visually-hidden">{` for ${item.name}`}</span
+						></label
+					><input
+						id={`pantry-expiry-${itemDomId}`}
+						type="date"
+						bind:value={
+							() => pantryDraft?.expires ?? '',
+							(value) => {
+								if (pantryDraft) pantryDraft.expires = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>
+				</div>
+			</div>
+		</form>{:else}<span class="pantry-ingredient">
+			<span class="ingredient-symbol" aria-hidden="true">{ingredientEmoji(item.name)}</span><span
+				class="ingredient-meta"
+				><span class="ingredient-title-line"
+					><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
+					>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+				><span class="ingredient-tags"
+					><span class="category-badge">{item.category.trim() || 'Pantry'}</span
+					>{#if depleted}<button
+							type="button"
+							class="text-button restock-item"
+							data-pantry-restock={item.id}
+							aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
+							use:focusHandoff={{
+								row: '.pantry-row',
+								target: '.restock-item, .pantry-edit-button',
+								fallback: pantryRestockFallback
+							}}
+							onclick={() => void onRestock([item.id])}><ShoppingBasket size={14} />Restock</button
+						>{:else if expiry === 'soon' && item.quantity > 0}<button
+							type="button"
+							class="text-button use-first"
+							aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
+							use:focusHandoff={{
+								target: '.discover-pantry-bar button, .filter-tabs button.active',
+								fallback: '#kitchen-content'
+							}}
+							onclick={() => onUseFirst([item])}
+							><Sparkles size={14} aria-hidden="true" />Use first</button
+						>{/if}</span
+				></span
+			>
+		</span><span class="pantry-amount"
+			>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
+		><span class="pantry-expiry"
+			><small
+				class="expiry-badge"
+				class:depleted
+				class:expired={!depleted && expiry === 'expired'}
+				class:soon={!depleted && expiry === 'soon'}
+				>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
+			>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
+		>
+		<div class="pantry-row-actions" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
+			<button
+				type="button"
+				class="text-button pantry-edit-button"
+				data-pantry-edit={item.id}
+				aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
+				use:focusHandoff={{
+					within: '.pantry-row',
+					target: '.pantry-name-input, input[type="number"]'
+				}}
+				onclick={() => void startPantryEdit(item)}>Edit</button
+			><button
+				type="button"
+				class="icon-button pantry-remove-button"
+				data-pantry-remove={item.id}
+				aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
+				use:focusHandoff={{
+					row: '.pantry-row',
+					target: '.pantry-edit-button, .pantry-remove-button',
+					fallback: pantryRemoveFallback
+				}}
+				onclick={() => void removePantryItem(item)}><X size={16} aria-hidden="true" /></button
+			>
+		</div>{/if}
+{/snippet}
 
 <section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
 	<div>
@@ -268,9 +587,12 @@
 </section>
 <div class="pantry-summary">
 	<span class="pantry-summary-meta"
-		><span><b>{pantry.length}</b> ingredients</span
-		>{#if pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
-				class="depleted-actions"
+		><span class="pantry-summary-counts"
+			><span><b>{pantryStockSummary.inStock}</b> in stock</span><span
+				class="pantry-summary-divider"
+				aria-hidden="true">·</span
+			><span><b>{pantryStockSummary.depleted}</b> depleted</span></span
+		>{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
 				><button
 					class="text-button restock-depleted"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
@@ -339,8 +661,38 @@
 					}}><X size={16} aria-hidden="true" /></button
 				>{/if}
 		</div>
+		<div class="pantry-sort">
+			<label class="pantry-sort-label" for="pantry-sort-select">Sort by</label><select
+				id="pantry-sort-select"
+				class="pantry-sort-select"
+				bind:value={pantrySort}
+				onchange={() => onAnnounceFilter?.()}
+			>
+				{#each PANTRY_SORT_OPTIONS as option (option.id)}<option value={option.id}
+						>{option.label}</option
+					>{/each}
+			</select>
+		</div>
+	</div>
+	<div class="pantry-status-bars">
+		<div class="stock-filters" role="group" aria-label="Filter pantry by stock status">
+			{#each stockOptions as option (option.id)}<ToggleButton
+					class={{ active: pantryStock === option.id }}
+					pressed={pantryStock === option.id}
+					onclick={() => {
+						pantryStock = option.id;
+						onAnnounceFilter?.();
+					}}
+					><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
+						class="filter-count"
+						>{option.count}<span class="visually-hidden"
+							>{` ${option.count === 1 ? 'item' : 'items'}`}</span
+						></span
+					></ToggleButton
+				>{/each}
+		</div>
 		<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
-			{#each expiryOptions as option}<ToggleButton
+			{#each expiryOptions as option (option.id)}<ToggleButton
 					class={{ active: pantryFilter === option.id }}
 					pressed={pantryFilter === option.id}
 					onclick={() => {
@@ -402,270 +754,63 @@
 	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
 			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
 		</div>
-		<div class="pantry-list" role="list" aria-label="Pantry ingredients">
-			{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
-					item.expires
-				)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-					Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
-					pantryRowLabels.get(item.id)}
-				<div
-					class="pantry-row"
-					class:editing={pantryDraft?.id === item.id}
-					role="listitem"
-					animate:flip={{ duration: motionDuration(200) }}
-					in:revealMotion|global={{ y: 8, duration: 200 }}
-					out:fadeMotion={{ duration: 120 }}
-				>
-					{#if pantryDraft?.id === item.id}<form
-							class="pantry-edit-form"
-							novalidate
-							onsubmit={(event) => {
-								event.preventDefault();
-								void savePantryEdit();
-							}}
-						>
-							<div class="pantry-edit-header">
-								<span class="pantry-ingredient">
-									<span class="ingredient-symbol" aria-hidden="true"
-										>{ingredientEmoji(pantryDraft?.name?.trim() || item.name)}</span
-									><span class="ingredient-title-line"
-										><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
-											>Ingredient name for <span id={`pantry-item-${itemDomId}`}>{item.name}</span
-											></label
-										><input
-											id={`pantry-name-${itemDomId}`}
-											class="pantry-name-input"
-											type="text"
-											maxlength="200"
-											bind:value={
-												() => pantryDraft?.name ?? '',
-												(value) => {
-													if (pantryDraft) pantryDraft.name = value;
-												}
-											}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.pantry-edit-button',
-												fallback:
-													'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-											}}
-											onkeydown={handlePantryInputKeydown}
-										/>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+		{#if shouldGroupPantry}<div class="pantry-sections">
+				{#each groupedPantry as group (group.key)}{@const hasEditingItem = group.items.some(
+						(entry) => pantryDraft?.id === entry.id
+					)}{@const isExpanded =
+						!collapsedPantryCategories[group.key] ||
+						hasEditingItem}{@const groupPanelId = `pantry-group-${encodeURIComponent(group.key)}`}
+					<section class="pantry-category-section">
+						<h2 class="pantry-section-heading">
+							<DisclosureButton
+								class="pantry-section-toggle"
+								expanded={isExpanded}
+								controls={isExpanded ? groupPanelId : undefined}
+								onclick={() => togglePantryCategorySection(group.key)}
+							>
+								<span class="pantry-section-title">{group.label}</span><span class="visually-hidden"
+									>{', '}</span
+								><span class="pantry-section-count"
+									>{group.count}<span class="visually-hidden"
+										>{` ${group.count === 1 ? 'item' : 'items'} section`}</span
+									></span
+								><ChevronDown
+									size={16}
+									aria-hidden="true"
+									class={`pantry-section-chevron${isExpanded ? ' expanded' : ''}`}
+								/>
+							</DisclosureButton>
+						</h2>
+						{#if isExpanded}<div
+								id={groupPanelId}
+								class="pantry-list"
+								role="list"
+								aria-label={`${group.label} ingredients`}
+							>
+								{#each group.items as item (item.id)}<div
+										class="pantry-row"
+										class:editing={pantryDraft?.id === item.id}
+										role="listitem"
+										animate:flip={{ duration: motionDuration(200) }}
+										in:revealMotion|global={{ y: 8, duration: 200 }}
+										out:fadeMotion={{ duration: 120 }}
 									>
-								</span>
-								<div class="pantry-edit-actions">
-									<button
-										type="submit"
-										class="primary pantry-done-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}>Done</button
-									><button
-										type="button"
-										class="secondary pantry-cancel-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}
-										onclick={() => void cancelPantryEdit()}>Cancel</button
-									><button
-										type="button"
-										class="icon-button pantry-remove-button"
-										data-pantry-remove={item.id}
-										aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button, .pantry-remove-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-footer button'
-										}}
-										onclick={() => void removePantryItem(item)}
-										><X size={16} aria-hidden="true" /></button
-									>
-								</div>
-							</div>
-							<div
-								class="pantry-edit-fields"
-								role="group"
-								aria-labelledby={`pantry-item-${itemDomId}`}
-							>
-								<div class="pantry-field">
-									<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
-										><span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span
-										></label
-									><input
-										id={`pantry-amount-${itemDomId}`}
-										type="number"
-										min="0"
-										max="1000000"
-										step="any"
-										bind:value={
-											() => pantryDraft?.quantity ?? null,
-											(value) => {
-												if (pantryDraft) pantryDraft.quantity = value;
-											}
-										}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}
-										onkeydown={handlePantryInputKeydown}
-									/>
-								</div>
-								<div class="pantry-field">
-									<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
-										><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span
-										></label
-									><input
-										id={`pantry-unit-${itemDomId}`}
-										type="text"
-										maxlength="40"
-										bind:value={
-											() => pantryDraft?.unit ?? '',
-											(value) => {
-												if (pantryDraft) pantryDraft.unit = value;
-											}
-										}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}
-										onkeydown={handlePantryInputKeydown}
-									/>
-								</div>
-								<div class="pantry-field">
-									<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
-										><span>Category</span><span class="visually-hidden">{` for ${item.name}`}</span
-										></label
-									><input
-										id={`pantry-category-${itemDomId}`}
-										type="text"
-										maxlength="100"
-										list="pantry-category-suggestions"
-										bind:value={
-											() => pantryDraft?.category ?? '',
-											(value) => {
-												if (pantryDraft) pantryDraft.category = value;
-											}
-										}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}
-										onkeydown={handlePantryInputKeydown}
-									/>
-								</div>
-								<div class="pantry-field">
-									<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
-										><span>Best before</span><span class="visually-hidden"
-											>{` for ${item.name}`}</span
-										></label
-									><input
-										id={`pantry-expiry-${itemDomId}`}
-										type="date"
-										bind:value={
-											() => pantryDraft?.expires ?? '',
-											(value) => {
-												if (pantryDraft) pantryDraft.expires = value;
-											}
-										}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback:
-												'[data-pantry-reset-filters], [data-pantry-add], .pantry-search input, .pantry-footer button'
-										}}
-										onkeydown={handlePantryInputKeydown}
-									/>
-								</div>
-							</div>
-						</form>{:else}<span class="pantry-ingredient">
-							<span class="ingredient-symbol" aria-hidden="true">{ingredientEmoji(item.name)}</span
-							><span class="ingredient-meta"
-								><span class="ingredient-title-line"
-									><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-									>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
-								><span class="ingredient-tags"
-									><span class="category-badge">{item.category.trim() || 'Pantry'}</span
-									>{#if depleted}<button
-											type="button"
-											class="text-button restock-item"
-											data-pantry-restock={item.id}
-											aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.restock-item, .pantry-edit-button',
-												fallback:
-													'[data-pantry-reset-filters], [data-pantry-add], .pantry-footer button'
-											}}
-											onclick={() => void onRestock([item.id])}
-											><ShoppingBasket size={14} />Restock</button
-										>{:else if expiry === 'soon' && item.quantity > 0}<button
-											type="button"
-											class="text-button use-first"
-											aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
-											use:focusHandoff={{
-												target: '.discover-pantry-bar button, .filter-tabs button.active',
-												fallback: '#kitchen-content'
-											}}
-											onclick={() => onUseFirst([item])}
-											><Sparkles size={14} aria-hidden="true" />Use first</button
-										>{/if}</span
-								></span
-							>
-						</span><span class="pantry-amount"
-							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
-						><span class="pantry-expiry"
-							><small
-								class="expiry-badge"
-								class:depleted
-								class:expired={!depleted && expiry === 'expired'}
-								class:soon={!depleted && expiry === 'soon'}
-								>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
-							>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
-						>
-						<div
-							class="pantry-row-actions"
-							role="group"
-							aria-labelledby={`pantry-item-${itemDomId}`}
-						>
-							<button
-								type="button"
-								class="text-button pantry-edit-button"
-								data-pantry-edit={item.id}
-								aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
-								use:focusHandoff={{
-									within: '.pantry-row',
-									target: '.pantry-name-input, input[type="number"]'
-								}}
-								onclick={() => void startPantryEdit(item)}>Edit</button
-							><button
-								type="button"
-								class="icon-button pantry-remove-button"
-								data-pantry-remove={item.id}
-								aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
-								use:focusHandoff={{
-									row: '.pantry-row',
-									target: '.pantry-edit-button, .pantry-remove-button',
-									fallback: '[data-pantry-reset-filters], [data-pantry-add], .pantry-footer button'
-								}}
-								onclick={() => void removePantryItem(item)}
-								><X size={16} aria-hidden="true" /></button
-							>
-						</div>{/if}
-				</div>{/each}
-		</div>{/if}
+										{@render pantryRowContent(item)}
+									</div>{/each}
+							</div>{/if}
+					</section>{/each}
+			</div>{:else}<div class="pantry-list" role="list" aria-label="Pantry ingredients">
+				{#each visiblePantry as item (item.id)}<div
+						class="pantry-row"
+						class:editing={pantryDraft?.id === item.id}
+						role="listitem"
+						animate:flip={{ duration: motionDuration(200) }}
+						in:revealMotion|global={{ y: 8, duration: 200 }}
+						out:fadeMotion={{ duration: 120 }}
+					>
+						{@render pantryRowContent(item)}
+					</div>{/each}
+			</div>{/if}{/if}
 </div>
 {#if !pantry.length}<div class="empty-state">
 		<Carrot size={40} />
@@ -674,13 +819,13 @@
 	</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
-		<p>Try another search, category, or expiry filter.</p>
+		<p>Try another search, stock, category, or expiry filter.</p>
 		<button
 			type="button"
 			class="secondary"
 			data-pantry-reset-filters
 			use:focusHandoff={{
-				target: '.pantry-search input, .expiry-filters button.active',
+				target: '.pantry-search input, .stock-filters button.active, .expiry-filters button.active',
 				fallback: '#kitchen-content'
 			}}
 			onclick={() => {
@@ -768,6 +913,34 @@
 	.pantry-categories :global(button) {
 		min-width: 44px;
 		min-height: 44px;
+		justify-content: center;
+	}
+	.pantry-sort {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.pantry-sort-label {
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--muted);
+		white-space: nowrap;
+	}
+	.pantry-sort-select {
+		min-height: 44px;
+		min-width: 170px;
+		padding: 8px 12px;
+		font-size: 14px;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+	}
+	.pantry-status-bars {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px 16px;
+		flex-wrap: wrap;
 	}
 	.pantry-summary-meta {
 		display: flex;
@@ -775,9 +948,75 @@
 		flex-wrap: wrap;
 		gap: 8px 18px;
 	}
+	.pantry-summary-counts {
+		display: inline-flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.pantry-summary-divider {
+		color: var(--muted);
+	}
 	.pantry-summary-meta > button {
 		min-height: 44px;
 		min-width: 44px;
+	}
+	.pantry-sections {
+		display: flex;
+		flex-direction: column;
+	}
+	.pantry-category-section {
+		display: flex;
+		flex-direction: column;
+	}
+	.pantry-section-heading {
+		margin: 0;
+		font-size: 15px;
+		font-weight: 650;
+	}
+	.pantry-section-heading :global(.pantry-section-toggle) {
+		width: 100%;
+		min-height: 44px;
+		min-width: 44px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 10px 12px;
+		background: var(--wash);
+		color: var(--ink);
+		border-bottom: 1px solid var(--line);
+		text-align: left;
+		font-family: 'Manrope', sans-serif;
+		font-size: 15px;
+		font-weight: 650;
+	}
+	.pantry-section-title {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.pantry-section-count {
+		min-width: 24px;
+		padding: 1px 7px;
+		background: var(--surface);
+		color: var(--muted);
+		border: 1px solid var(--line);
+		font-family: 'DM Sans', sans-serif;
+		font-size: 12px;
+		font-weight: 600;
+		text-align: center;
+	}
+	.pantry-section-heading :global(.pantry-section-chevron) {
+		margin-left: auto;
+		color: var(--muted);
+		transition: transform 0.16s ease;
+	}
+	.pantry-section-heading :global(.pantry-section-chevron.expanded) {
+		transform: rotate(180deg);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.pantry-section-heading :global(.pantry-section-chevron) {
+			transition: none;
+		}
 	}
 	.pantry-ingredient {
 		min-width: 0;
@@ -882,29 +1121,23 @@
 	}
 	.pantry-edit-header {
 		display: flex;
-		align-items: center;
+		align-items: flex-end;
 		justify-content: space-between;
 		gap: 10px;
 		flex-wrap: wrap;
 	}
-	.pantry-edit-header > .pantry-ingredient {
-		flex: 1 1 220px;
+	.pantry-edit-name-wrap {
+		display: flex;
+		align-items: flex-end;
+		gap: 12px;
+		flex: 1 1 240px;
 		min-width: 0;
 	}
-	.pantry-edit-header .ingredient-title-line {
-		flex: 1 1 auto;
-		min-width: 0;
+	.pantry-name-field {
+		flex: 1 1 180px;
 	}
 	.pantry-name-input {
-		flex: 1 1 160px;
-		min-width: 0;
-		min-height: 40px;
-		padding: 7px 9px;
-		font-size: 14px;
 		font-weight: 500;
-		color: var(--ink);
-		background: var(--surface);
-		border: 1px solid var(--control-border);
 	}
 	.pantry-edit-actions {
 		display: flex;
@@ -973,6 +1206,25 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
+		.pantry-sort {
+			width: 100%;
+			justify-content: space-between;
+		}
+		.pantry-sort-select {
+			flex: 1 1 auto;
+			min-height: 44px;
+			min-width: 44px;
+			font-size: 16px;
+		}
+		.pantry-status-bars {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 8px;
+		}
+		.pantry-section-heading :global(.pantry-section-toggle) {
+			min-height: 44px;
+			padding: 10px 8px;
+		}
 		.ingredient-meta {
 			flex-direction: row;
 			flex-wrap: wrap;
@@ -1017,8 +1269,16 @@
 			height: 44px;
 			min-height: 44px;
 		}
-		.pantry-edit-header > .pantry-ingredient {
-			flex: 1 1 100%;
+		.pantry-edit-header {
+			align-items: stretch;
+		}
+		.pantry-edit-name-wrap {
+			flex-basis: 100%;
+		}
+		.pantry-edit-actions {
+			margin-left: 0;
+			justify-content: flex-end;
+			width: 100%;
 		}
 		.pantry-name-input {
 			min-height: 44px;
@@ -1058,11 +1318,20 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-sort-select,
 		.pantry-name-input,
 		.pantry-field input {
 			min-height: 44px;
 			padding: 8px;
 			font-size: 16px;
+		}
+	}
+	@media (forced-colors: active) {
+		.pantry-section-heading :global(.pantry-section-toggle) {
+			border-bottom: 1px solid CanvasText;
+		}
+		.pantry-section-count {
+			border: 1px solid CanvasText;
 		}
 	}
 </style>

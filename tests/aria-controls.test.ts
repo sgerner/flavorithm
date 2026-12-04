@@ -463,6 +463,10 @@ const PantryViewServer = loadServerComponent(
 	compileServerComponent(pantryViewSource, 'src/lib/components/PantryView.svelte'),
 	{
 		...baseModMap,
+		'#lib/components/DisclosureButton.svelte': {
+			__esModule: true,
+			default: DisclosureButtonServer
+		},
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
 	}
 );

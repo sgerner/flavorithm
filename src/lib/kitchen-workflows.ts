@@ -1,8 +1,12 @@
 import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types';
 import {
+	CANONICAL_PANTRY_CATEGORIES,
 	buildShoppingList,
+	canonicalizePantryCategory,
 	dateOrdinal,
+	extractIngredientCategoryTag,
 	formatRecipeQuantity,
+	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
 	resolveShoppingQuantity,
@@ -15,6 +19,10 @@ import { hasZeroNutrition } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
+	CANONICAL_PANTRY_CATEGORIES,
+	canonicalizePantryCategory,
+	extractIngredientCategoryTag,
+	inferIngredientCategory,
 	normalizeName,
 	normalizeName as normalizeIngredientName,
 	parseIngredientBatch,
@@ -139,6 +147,8 @@ function nextFreeGeneratedId(sourceKey: string, key: string, usedIds: Set<string
 }
 
 export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
+export type PantrySort = 'category' | 'expires' | 'name' | 'added';
+export type PantryStockFilter = 'all' | 'in-stock' | 'out-of-stock';
 
 export type PantryDraft = {
 	id: string;
@@ -161,35 +171,53 @@ export type PantryCategoryOption = {
 	count: number;
 };
 
+export type PantryCategoryGroup = {
+	key: string;
+	label: string;
+	count: number;
+	items: Ingredient[];
+};
+
+export type PantryStockSummary = {
+	total: number;
+	inStock: number;
+	depleted: number;
+};
+
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name: string;
 		fallbackQuantity?: number;
 	},
-	fallback?: PantryDraftFallback
+	fallback?: PantryDraftFallback | string
 ): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		fallbackQuantity?: number;
 	},
-	fallback: { name: string; quantity?: number }
+	fallback: string | { name: string; quantity?: number }
 ): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+export function normalizePantryDraft(
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		fallbackQuantity?: number;
 	},
-	fallback?: PantryDraftFallback
+	fallback?: PantryDraftFallback | string
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		fallbackQuantity?: number;
 	},
-	fallback?: PantryDraftFallback
+	fallback?: PantryDraftFallback | string
 ): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
-	const rawFallbackQuantity = fallback?.quantity ?? draft.fallbackQuantity;
+	const fallbackObj: PantryDraftFallback | undefined =
+		typeof fallback === 'string' ? { name: fallback } : fallback;
+	const rawFallbackQuantity = fallbackObj?.quantity ?? draft.fallbackQuantity;
 	const clampedFallbackQuantity =
 		typeof rawFallbackQuantity === 'number' && Number.isFinite(rawFallbackQuantity)
 			? Math.max(0, Math.min(rawFallbackQuantity, 1_000_000))
@@ -208,8 +236,8 @@ export function normalizePantryDraft(
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
-	const hasName = draft.name !== undefined || fallback?.name !== undefined;
-	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200).trim();
+	const hasName = draft.name !== undefined || fallbackObj?.name !== undefined;
+	const fallbackName = (fallbackObj?.name ?? '').trim().slice(0, 200).trim();
 	const trimmedDraftName =
 		typeof draft.name === 'string' ? draft.name.trim().slice(0, 200).trim() : '';
 	const name = hasName ? trimmedDraftName || fallbackName || 'Ingredient' : undefined;
@@ -220,6 +248,16 @@ export function normalizePantryDraft(
 		category,
 		...(expires ? { expires } : {})
 	};
+}
+
+export function summarizePantryStock(pantry: Ingredient[]): PantryStockSummary {
+	let inStock = 0;
+	let depleted = 0;
+	for (const item of pantry) {
+		if (Number.isFinite(item.quantity) && item.quantity > 0) inStock += 1;
+		else depleted += 1;
+	}
+	return { total: pantry.length, inStock, depleted };
 }
 
 export function listPantryCategories(
@@ -244,15 +282,23 @@ export function listPantryCategories(
 
 export function filterPantryItems(
 	pantry: Ingredient[],
-	filters: { query?: string; category?: string; expiry?: string },
+	filters: { query?: string; category?: string; expiry?: string; stock?: string },
 	now: Date = new Date()
 ): Ingredient[] {
 	const search = (filters.query ?? '').trim().toLowerCase();
 	const selectedCategory = (filters.category ?? 'all').trim().toLowerCase() || 'all';
 	const selectedExpiry = (filters.expiry ?? 'all').trim().toLowerCase() || 'all';
+	const selectedStock = (filters.stock ?? 'all').trim().toLowerCase() || 'all';
 	return pantry.filter((item) => {
 		const itemCategory = item.category?.trim() || 'Pantry';
-		if ((selectedExpiry === 'soon' || selectedExpiry === 'expired') && !(item.quantity > 0)) {
+		const isInStock = Number.isFinite(item.quantity) && item.quantity > 0;
+		if (selectedStock === 'in-stock' && !isInStock) {
+			return false;
+		}
+		if ((selectedStock === 'out-of-stock' || selectedStock === 'depleted') && isInStock) {
+			return false;
+		}
+		if ((selectedExpiry === 'soon' || selectedExpiry === 'expired') && !isInStock) {
 			return false;
 		}
 		if (selectedExpiry !== 'all' && expiryStatus(item.expires, now) !== selectedExpiry) {
@@ -266,6 +312,84 @@ export function filterPantryItems(
 		}
 		return true;
 	});
+}
+
+function pantryExpiryOrdinal(expires?: string): number {
+	if (!expires?.trim()) return Number.MAX_SAFE_INTEGER;
+	const parsed = parseCalendarDate(expires);
+	return parsed ? dateOrdinal(parsed) : Number.MAX_SAFE_INTEGER;
+}
+
+function comparePantryText(a: string, b: string): number {
+	return a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b);
+}
+
+export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup[] {
+	const byKey = new Map<
+		string,
+		{
+			key: string;
+			label: string;
+			entries: Array<{ item: Ingredient; index: number; expiryOrdinal: number }>;
+		}
+	>();
+	pantry.forEach((item, index) => {
+		const label = item.category?.trim() || 'Pantry';
+		const key = label.toLowerCase();
+		const expiryOrdinal = pantryExpiryOrdinal(item.expires);
+		const existing = byKey.get(key);
+		if (existing) {
+			existing.entries.push({ item, index, expiryOrdinal });
+		} else {
+			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal }] });
+		}
+	});
+	return Array.from(byKey.values())
+		.sort((a, b) => comparePantryText(a.label, b.label))
+		.map((group) => {
+			const items = [...group.entries]
+				.sort(
+					(a, b) =>
+						comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+						a.expiryOrdinal - b.expiryOrdinal ||
+						a.index - b.index
+				)
+				.map((entry) => entry.item);
+			return {
+				key: group.key,
+				label: group.label,
+				count: items.length,
+				items
+			};
+		});
+}
+
+export function sortPantryItems(pantry: Ingredient[], sort: PantrySort = 'category'): Ingredient[] {
+	if (sort === 'added') return [...pantry];
+	if (sort === 'category') {
+		return groupPantryByCategory(pantry).flatMap((group) => group.items);
+	}
+	const indexed = pantry.map((item, index) => ({
+		item,
+		index,
+		expiryOrdinal: pantryExpiryOrdinal(item.expires)
+	}));
+	if (sort === 'expires') {
+		indexed.sort(
+			(a, b) =>
+				a.expiryOrdinal - b.expiryOrdinal ||
+				comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+				a.index - b.index
+		);
+	} else {
+		indexed.sort(
+			(a, b) =>
+				comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+				a.expiryOrdinal - b.expiryOrdinal ||
+				a.index - b.index
+		);
+	}
+	return indexed.map((entry) => entry.item);
 }
 
 function calendarDate(value: Date): { year: number; month: number; day: number } | undefined {
@@ -1128,6 +1252,51 @@ function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boo
 }
 
 /**
+ * Resolve a transferred shopping item's pantry category:
+ * 1. Explicit non-empty item.category on the ShoppingItem
+ * 2. Optional trailing [Category] tag on item.name
+ * 3. Matching pantry lot (active, expired, depleted, or sample) with the same normalized name
+ * 4. Canonical ingredient-name dictionary fallback (or 'Pantry')
+ */
+export function resolveTransferredPantryCategory(
+	pantry: Ingredient[],
+	item: Pick<ShoppingItem, 'name' | 'unit' | 'category'>
+): string {
+	const explicit = item.category?.trim().slice(0, 100);
+	if (explicit) return explicit;
+
+	const tagged = extractIngredientCategoryTag(item.name);
+	if (tagged.category) return tagged.category.slice(0, 100);
+
+	const normalizedName = normalizeName(tagged.name);
+	if (normalizedName) {
+		const userLot = pantry.find((lot) => {
+			const category = lot.category?.trim();
+			return (
+				!lot.sample &&
+				Boolean(category) &&
+				category!.toLowerCase() !== 'pantry' &&
+				normalizeName(lot.name) === normalizedName
+			);
+		});
+		if (userLot) return userLot.category.trim().slice(0, 100);
+
+		const sampleLot = pantry.find((lot) => {
+			const category = lot.category?.trim();
+			return (
+				Boolean(lot.sample) &&
+				Boolean(category) &&
+				category!.toLowerCase() !== 'pantry' &&
+				normalizeName(lot.name) === normalizedName
+			);
+		});
+		if (sampleLot) return sampleLot.category.trim().slice(0, 100);
+	}
+
+	return inferIngredientCategory(tagged.name, item.unit).slice(0, 100) || 'Pantry';
+}
+
+/**
  * Gate incoming pantry items against the 1,000-lot ceiling while normalizing name,
  * unit (with optional fallback), and 6-decimal quantity bounds. Mergeable unexpired
  * non-sample buckets pass even at full capacity; new buckets reserve remaining slots.
@@ -1150,7 +1319,11 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 	let skippedCapacity = 0;
 	const accepted: T[] = [];
 	for (const item of items) {
-		const name = item.name.trim().slice(0, 200);
+		const trimmedName = item.name.trim();
+		const tagged = trimmedName.endsWith(']')
+			? extractIngredientCategoryTag(trimmedName)
+			: undefined;
+		const name = (tagged ? tagged.name : trimmedName).slice(0, 200);
 		const unit = item.unit.trim().slice(0, 40) || fallbackUnit;
 		if (!name || !unit || !Number.isFinite(item.quantity) || item.quantity < MIN_SHOPPING_QUANTITY)
 			continue;
@@ -1163,11 +1336,13 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 			existingKeys.add(key);
 			lotCount += 1;
 		}
+		const existingCategory = (item as { category?: string }).category;
 		accepted.push({
 			...item,
 			name,
 			unit,
-			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
+			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity)),
+			...(!existingCategory?.trim() && tagged?.category ? { category: tagged.category } : {})
 		});
 	}
 	return { accepted, skippedCapacity };
@@ -1185,23 +1360,25 @@ export function transferPurchasedItemsToPantry(
 		{ name: string; unit: ReturnType<typeof unitInfo>; quantityBase: number; category?: string }
 	>();
 	for (const item of purchases) {
+		const tagged = extractIngredientCategoryTag(item.name);
+		const cleanName = tagged.name.slice(0, 200);
 		if (
 			!item.checked ||
 			!Number.isFinite(item.quantity) ||
 			item.quantity < MIN_SHOPPING_QUANTITY ||
-			!item.name.trim() ||
+			!cleanName ||
 			!item.unit.trim()
 		)
 			continue;
 		const unit = unitInfo(item.unit);
-		const key = bucketKey(item.name, item.unit);
+		const key = bucketKey(cleanName, item.unit);
 		const bucket = buckets.get(key) ?? {
-			name: item.name.trim().slice(0, 200),
+			name: cleanName,
 			unit,
 			quantityBase: 0
 		};
 		bucket.quantityBase += item.quantity * unit.factor;
-		const category = item.category?.trim();
+		const category = resolveTransferredPantryCategory(pantry, item);
 		if (
 			category &&
 			(!bucket.category ||
@@ -1851,10 +2028,24 @@ export function upsertMeal(
 export function deleteMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const removed = state.meals.find((meal) => meal.id === mealId);
 	if (!removed) return state;
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
+	if (removed.completedAt) return { ...state, meals };
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const weeksToRefresh = affectedWeekStarts(state.shopping, [removed.date]);
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
+}
+
+/** Restore a removed meal without reapplying any deductions from its original completion. */
+export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		state.meals.length >= MAX_MEALS ||
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	if (meal.completedAt) return { ...state, meals: [...state.meals, meal] };
+	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
 /**

@@ -368,6 +368,28 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 	toggleSandbox.globalThis = toggleSandbox;
 	runInNewContext(toggleCjs, toggleSandbox);
 
+	const disclosureSource = readFileSync('src/lib/components/DisclosureButton.svelte', 'utf8');
+	const disclosureCjs = ts.transpileModule(
+		compile(disclosureSource, {
+			filename: 'src/lib/components/DisclosureButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const disclosureExports: { default?: any } = {};
+	const disclosureSandbox: Record<string, unknown> = {
+		exports: disclosureExports,
+		require: (id: string) => {
+			if (id in baseModMap) return baseModMap[id];
+			throw new Error(`Unexpected DisclosureButton SSR import ${id}`);
+		},
+		Boolean,
+		String,
+		Object
+	};
+	disclosureSandbox.globalThis = disclosureSandbox;
+	runInNewContext(disclosureCjs, disclosureSandbox);
+
 	const source = readFileSync('src/lib/components/PantryView.svelte', 'utf8');
 	const compiled = compile(source, {
 		filename: 'src/lib/components/PantryView.svelte',
@@ -380,6 +402,10 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 	const exports: { default?: any } = {};
 	const modMap: Record<string, unknown> = {
 		...baseModMap,
+		'#lib/components/DisclosureButton.svelte': {
+			__esModule: true,
+			default: disclosureExports.default
+		},
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: toggleExports.default }
 	};
 	const sandbox: Record<string, unknown> = {
