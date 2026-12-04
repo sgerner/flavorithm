@@ -5,6 +5,7 @@
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
+	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
@@ -35,6 +36,8 @@
 		Bookmark,
 		ShoppingBasket,
 		CalendarPlus,
+		Share2,
+		Copy,
 		Star,
 		ArrowUpRight,
 		ChefHat,
@@ -48,6 +51,8 @@
 		shop,
 		plan,
 		cook = () => {},
+		share = () => {},
+		duplicate = () => {},
 		rate,
 		nutrition,
 		edit,
@@ -58,6 +63,7 @@
 		cancelNutrition,
 		oncancel,
 		initialServings,
+		focusRating = false,
 		preferences,
 		returnFocus,
 		fallbackFocus,
@@ -70,6 +76,8 @@
 		shop: (servings: number) => void;
 		plan: (servings: number) => void;
 		cook?: (servings: number) => void;
+		share?: (servings: number) => void;
+		duplicate?: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
 		edit: () => void;
@@ -80,6 +88,7 @@
 		cancelNutrition?: () => void;
 		oncancel?: () => void;
 		initialServings?: number;
+		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
@@ -225,6 +234,24 @@
 					if (isValidServings(servingCount)) shop(servingCount);
 				}}><ShoppingBasket size={17} /> Shopping list</button
 			><button
+				class="secondary recipe-manage-button"
+				disabled={!validServings}
+				aria-describedby={!validServings
+					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+					: undefined}
+				onclick={() => {
+					if (isValidServings(servingCount)) share(servingCount);
+				}}><Share2 size={17} /> Share</button
+			><button
+				class="secondary recipe-manage-button"
+				disabled={!validServings}
+				aria-describedby={!validServings
+					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+					: undefined}
+				onclick={() => {
+					if (isValidServings(servingCount)) duplicate(servingCount);
+				}}><Copy size={17} /> Duplicate</button
+			><button
 				type="button"
 				class="secondary recipe-manage-button"
 				onclick={() => onaskbasil?.(activeServings)}
@@ -245,7 +272,7 @@
 		</div>
 		<p class="field-help" id="servings-help">
 			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
-			or shop.
+			shop, share, or duplicate.
 		</p>
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
@@ -477,6 +504,9 @@
 							type="button"
 							role="radio"
 							tabindex={ratingTabIndex(recipe.rating, n)}
+							data-dialog-initial-focus={focusRating && ratingTabIndex(recipe.rating, n) === 0
+								? ''
+								: undefined}
 							aria-checked={recipe.rating === n}
 							aria-label={starRatingLabel(n)}
 							onclick={() => rate(toggleRecipeRating(recipe.rating, n))}
@@ -497,6 +527,7 @@
 		{#if recipe.source}<a class="source-link" href={recipe.source} target="_blank" rel="noreferrer"
 				>View original recipe <ArrowUpRight size={15} /></a
 			>{/if}
+		<StatusRegion modal />
 	</div>
 </ModalDialog>
 

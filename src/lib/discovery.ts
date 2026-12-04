@@ -19,6 +19,26 @@ export const DIET_OPTIONS = [
 
 export type DietValue = (typeof DIET_OPTIONS)[number]['value'];
 
+export const MAX_ALLERGIES_LENGTH = 2_000;
+
+export const COOKING_TIME_VALUES = [15, 30, 45, 60, 120] as const;
+export type CookingTimeOption = (typeof COOKING_TIME_VALUES)[number];
+
+export const COOKING_TIME_OPTIONS: ReadonlyArray<{
+	value: CookingTimeOption;
+	label: string;
+	shortLabel: string;
+}> = [
+	{ value: 15, label: '15 minutes', shortLabel: '15 min' },
+	{ value: 30, label: '30 minutes', shortLabel: '30 min' },
+	{ value: 45, label: '45 minutes', shortLabel: '45 min' },
+	{ value: 60, label: '60 minutes', shortLabel: '60 min' },
+	{ value: 120, label: '120 minutes', shortLabel: '120 min' }
+];
+
+export const COMPLEXITY_VALUES = ['Easy', 'Moderate', 'Adventurous'] as const;
+export type ComplexityOption = (typeof COMPLEXITY_VALUES)[number];
+
 export type DietConflictCategory =
 	'meat' | 'poultry' | 'seafood' | 'dairy' | 'egg' | 'honey' | 'gluten' | 'carb';
 
@@ -110,6 +130,99 @@ export function dietLabel(value: string | undefined | null): string {
 	return canonical
 		? canonical.charAt(0).toUpperCase() + canonical.slice(1)
 		: 'No dietary restriction';
+}
+
+/** Normalize a diet value to a canonical picker option so UI selects never go blank. */
+export function normalizeDietOption(value: string | undefined | null): DietValue {
+	const canonical = normalizeDiet(value);
+	return DIET_OPTIONS.some((option) => option.value === canonical)
+		? (canonical as DietValue)
+		: 'none';
+}
+
+/** Normalize a cooking time value to a supported picker option so controls never go blank. */
+export function normalizeCookingTimeOption(
+	value: unknown,
+	fallback: CookingTimeOption = 45
+): CookingTimeOption {
+	const numeric =
+		typeof value === 'number'
+			? value
+			: typeof value === 'string' && value.trim() !== ''
+				? Number(value)
+				: Number.NaN;
+	if (!Number.isFinite(numeric) || numeric <= 0) return fallback;
+	return COOKING_TIME_VALUES.reduce((closest, candidate) =>
+		Math.abs(candidate - numeric) < Math.abs(closest - numeric) ? candidate : closest
+	);
+}
+
+/** Normalize a complexity string to one of the canonical picker options. */
+export function normalizeComplexityOption(
+	value: unknown,
+	fallback: ComplexityOption = 'Easy'
+): ComplexityOption {
+	if (typeof value !== 'string') return fallback;
+	const cleaned = foldAscii(value);
+	if (/easy|simple|beginner|low/.test(cleaned)) return 'Easy';
+	if (/moderate|medium|intermediate/.test(cleaned)) return 'Moderate';
+	if (/adventurous|hard|challenging|advanced|high|ambitious|complex/.test(cleaned)) {
+		return 'Adventurous';
+	}
+	return fallback;
+}
+
+/** Return stored or draft allergy text as a string without truncating. */
+export function normalizeAllergies(value: unknown, fallback = ''): string {
+	return typeof value === 'string' ? value : fallback;
+}
+
+export function hasActiveDiet(diet: string | undefined | null): boolean {
+	return normalizeDiet(diet) !== 'none';
+}
+
+export function hasActiveDietaryRestrictions(
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): boolean {
+	if (hasActiveDiet(preferences.diet)) return true;
+	const { allergens, emptyStopwordSegments } = parseAllergyInput(preferences.allergies);
+	return allergens.length > 0 || emptyStopwordSegments.length > 0;
+}
+export type GenerateDraft = {
+	maxTime: CookingTimeOption;
+	diet: DietValue;
+	allergies: string;
+};
+
+export function createGenerateDraft(
+	preferences: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): GenerateDraft {
+	return {
+		maxTime: normalizeCookingTimeOption(preferences.maxTime),
+		diet: normalizeDietOption(preferences.diet),
+		allergies: normalizeAllergies(preferences.allergies)
+	};
+}
+
+export function mergeGeneratePreferences(
+	preferences: Preferences,
+	draft: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): Preferences {
+	const canonicalSavedDiet = normalizeDiet(preferences.diet);
+	const savedIsCustomDiet =
+		canonicalSavedDiet !== 'none' &&
+		!DIET_OPTIONS.some((option) => option.value === canonicalSavedDiet);
+	const diet =
+		savedIsCustomDiet && draft.diet === 'none' ? canonicalSavedDiet : normalizeDiet(draft.diet);
+	const rawAllergies = normalizeAllergies(draft.allergies);
+	const allergies =
+		rawAllergies === preferences.allergies ? preferences.allergies : rawAllergies.trim();
+	return {
+		...preferences,
+		maxTime: draft.maxTime,
+		diet,
+		allergies
+	};
 }
 
 const IRREGULAR_SINGULARS: Record<string, string> = {
@@ -3108,11 +3221,126 @@ export function evaluateRecipeConflicts(
 	};
 }
 
+const CUISINE_SUFFIX_TOKENS = new Set([
+	'inspired',
+	'style',
+	'fusion',
+	'cuisine',
+	'fare',
+	'cooking'
+]);
+
+function canonicalCuisine(value: string): string {
+	const tokens = foldAscii(value)
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+	while (tokens.length > 1 && CUISINE_SUFFIX_TOKENS.has(tokens[tokens.length - 1])) {
+		tokens.pop();
+	}
+	return tokens.join(' ');
+}
+
+const REGIONAL_CUISINE_FAMILIES: Record<string, readonly string[]> = {
+	mediterranean: ['greek', 'spanish', 'levantine', 'moroccan', 'turkish', 'aegean', 'cypriot'],
+	indian: ['south asian', 'punjabi', 'goan', 'bengali', 'sri lankan', 'kerala'],
+	'middle eastern': ['levantine', 'lebanese', 'persian', 'turkish', 'syrian', 'armenian'],
+	mexican: ['tex mex', 'latin american', 'oaxacan', 'baja', 'yucatecan'],
+	american: ['southern', 'cajun', 'creole', 'new england', 'tex mex', 'bbq', 'barbecue'],
+	japanese: ['okinawan'],
+	thai: ['isaan']
+};
+
+const ASIAN_SPECIFIC_CUISINES = new Set([
+	'japanese',
+	'thai',
+	'chinese',
+	'korean',
+	'vietnamese',
+	'indian',
+	'south asian',
+	'malaysian',
+	'indonesian',
+	'filipino',
+	'taiwanese',
+	'singaporean'
+]);
+
+const ASIAN_UMBRELLA_CUISINES = new Set(['asian', 'pan asian']);
+const EAST_ASIAN_CUISINES = new Set(['japanese', 'chinese', 'korean', 'taiwanese']);
+const SOUTHEAST_ASIAN_CUISINES = new Set([
+	'thai',
+	'vietnamese',
+	'malaysian',
+	'indonesian',
+	'filipino',
+	'singaporean'
+]);
+
+/** Return similarity weight in [0, 1] between a preferred cuisine choice and a recipe cuisine label. */
+export function cuisineMatchWeight(preferred: string, recipeCuisine: string): number {
+	const left = canonicalCuisine(preferred);
+	const right = canonicalCuisine(recipeCuisine);
+	if (!left || !right) return 0;
+	if (left === right) return 1;
+
+	if (
+		REGIONAL_CUISINE_FAMILIES[left]?.includes(right) ||
+		REGIONAL_CUISINE_FAMILIES[right]?.includes(left)
+	) {
+		return left === 'indian' || right === 'indian' ? 0.95 : 0.9;
+	}
+
+	if (
+		(left === 'east asian' && EAST_ASIAN_CUISINES.has(right)) ||
+		(right === 'east asian' && EAST_ASIAN_CUISINES.has(left)) ||
+		(left === 'southeast asian' && SOUTHEAST_ASIAN_CUISINES.has(right)) ||
+		(right === 'southeast asian' && SOUTHEAST_ASIAN_CUISINES.has(left))
+	) {
+		return 0.85;
+	}
+
+	if (
+		(ASIAN_UMBRELLA_CUISINES.has(left) && ASIAN_SPECIFIC_CUISINES.has(right)) ||
+		(ASIAN_UMBRELLA_CUISINES.has(right) && ASIAN_SPECIFIC_CUISINES.has(left))
+	) {
+		return 0.55;
+	}
+
+	return 0;
+}
+
+/** Format saved cooking time, complexity, cuisines, dietary style, and allergy exclusions for display. */
+export function formatSavedPreferencesSummary(
+	preferences: Pick<Preferences, 'maxTime' | 'complexity' | 'cuisines' | 'diet' | 'allergies'>
+): string {
+	const cuisinesLabel = preferences.cuisines?.length
+		? preferences.cuisines.join(', ')
+		: 'Open to every cuisine';
+	const resolvedDietLabel = dietLabel(preferences.diet);
+	const { allergens, emptyStopwordSegments } = parseAllergyInput(preferences.allergies);
+	const rawAllergies = preferences.allergies?.trim() ?? '';
+	const allergiesLabel = allergens.length
+		? `Avoids: ${allergens.join(', ')}`
+		: emptyStopwordSegments.length && rawAllergies
+			? `Avoids: ${rawAllergies}`
+			: 'No listed ingredient exclusions';
+	return `${preferences.maxTime} minutes · ${preferences.complexity} · ${cuisinesLabel} · ${resolvedDietLabel} · ${allergiesLabel}`;
+}
+
+function recipeSatisfiesDietTag(recipeTags: readonly string[], diet: string): boolean {
+	const tags = new Set(recipeTags.map((tag) => normalizeDiet(tag)));
+	if (tags.has(diet)) return true;
+	if (diet === 'vegetarian' && tags.has('vegan')) return true;
+	if (diet === 'pescatarian' && (tags.has('vegan') || tags.has('vegetarian'))) return true;
+	if (diet === 'dairy-free' && tags.has('vegan')) return true;
+	return false;
+}
+
 function difficultyKey(value: string): string {
 	const cleaned = normalized(value);
 	if (/easy|simple|beginner|low/.test(cleaned)) return 'easy';
 	if (/medium|moderate|intermediate/.test(cleaned)) return 'medium';
-	if (/hard|challenging|advanced|high/.test(cleaned)) return 'hard';
+	if (/hard|challenging|advanced|high|adventurous|ambitious|complex/.test(cleaned)) return 'hard';
 	return cleaned;
 }
 
@@ -3179,14 +3407,16 @@ function scoreRecipe(
 	recipe: Recipe,
 	pantryItems: Map<string, { item: Ingredient; expiry: ReturnType<typeof expiryStatus> }[]>,
 	preferences: Preferences,
-	rated: RatedRecipe[]
+	rated: RatedRecipe[],
+	report: RecipeConflictReport
 ): number {
 	let score = 0;
 	const rating = recipeRating(recipe, preferences);
 	if (rating !== undefined) score += (rating - 3) * 5;
 
 	score +=
-		averageSignal(rated, (other) => normalized(other.cuisine) === normalized(recipe.cuisine)) * 4.5;
+		averageSignal(rated, (other) => cuisineMatchWeight(other.cuisine, recipe.cuisine) >= 0.85) *
+		4.5;
 	const candidateTags = new Set(recipe.tags.map(normalized));
 	score +=
 		averageSignal(rated, (other) => other.tags.some((tag) => candidateTags.has(normalized(tag)))) *
@@ -3199,8 +3429,12 @@ function scoreRecipe(
 	score += learnedTimeSignal(recipe, rated) * 2.5;
 
 	const preferredCuisines = preferences.cuisines ?? [];
-	if (preferredCuisines.some((cuisine) => normalized(cuisine) === normalized(recipe.cuisine)))
-		score += 5;
+	let bestCuisineMatch = 0;
+	for (const cuisine of preferredCuisines) {
+		const weight = cuisineMatchWeight(cuisine, recipe.cuisine);
+		if (weight > bestCuisineMatch) bestCuisineMatch = weight;
+	}
+	score += bestCuisineMatch * 5;
 
 	if (Number.isFinite(preferences.maxTime) && preferences.maxTime > 0) {
 		if (recipe.time <= preferences.maxTime) score += 2;
@@ -3218,7 +3452,23 @@ function scoreRecipe(
 
 	const diet = normalizeDiet(preferences.diet);
 	if (diet !== 'none') {
-		if (recipe.tags.some((tag) => normalized(tag).includes(diet))) score += 2;
+		const hasDietConflict =
+			report.dietCategories.length > 0 ||
+			(diet === 'gluten-free' && report.labelCheckItems.length > 0);
+		if (!hasDietConflict) {
+			score += recipeSatisfiesDietTag(recipe.tags, diet)
+				? 6
+				: recipe.ingredients.length > 0
+					? 5
+					: 2.5;
+		} else {
+			score -= 35;
+		}
+	}
+	if (report.allergenMatches.length > 0) {
+		score -= 45 + (report.allergenMatches.length - 1) * 10;
+	} else if (report.labelCheckItems.length > 0 || report.unrecognizedAllergens.length > 0) {
+		score -= 20;
 	}
 
 	const pantryMatch = pantryScores(recipe, pantryItems);
@@ -3270,13 +3520,17 @@ export function rankPantryRecipes(
 		.flatMap((recipe, index) => {
 			const targetMatch = pantryScores(recipe, matchIndex);
 			if (targetMatch.available <= 0) return [];
+			const report = evaluateRecipeConflicts(recipe, preferences);
 			const score =
 				targetMatch.available * 18 +
 				targetMatch.expiring * 8 +
-				scoreRecipe(recipe, pantryIndex, preferences, rated);
-			return [{ recipe, index, score }];
+				scoreRecipe(recipe, pantryIndex, preferences, rated, report);
+			return [{ recipe, index, score, hasConflict: report.hasConflict }];
 		})
-		.sort((a, b) => b.score - a.score || a.index - b.index)
+		.sort(
+			(a, b) =>
+				Number(a.hasConflict) - Number(b.hasConflict) || b.score - a.score || a.index - b.index
+		)
 		.map(({ recipe }) => recipe);
 }
 
@@ -3289,17 +3543,25 @@ export function rankRecipes(
 	options?: { includeConflicts?: boolean }
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const eligible = options?.includeConflicts
-		? recipes
-		: recipes.filter((recipe) => !evaluateRecipeConflicts(recipe, preferences).hasConflict);
+	const includeConflicts = Boolean(options?.includeConflicts);
 	const rated = ratedSignals(recipes, preferences);
 	const pantryIndex = buildPantryIndex(pantry, safeNow);
-	return eligible
-		.map((recipe, index) => ({
-			recipe,
-			index,
-			score: scoreRecipe(recipe, pantryIndex, preferences, rated)
-		}))
-		.sort((a, b) => b.score - a.score || a.index - b.index)
+	return recipes
+		.flatMap((recipe, index) => {
+			const report = evaluateRecipeConflicts(recipe, preferences);
+			if (!includeConflicts && report.hasConflict) return [];
+			return [
+				{
+					recipe,
+					index,
+					hasConflict: report.hasConflict,
+					score: scoreRecipe(recipe, pantryIndex, preferences, rated, report)
+				}
+			];
+		})
+		.sort(
+			(a, b) =>
+				Number(a.hasConflict) - Number(b.hasConflict) || b.score - a.score || a.index - b.index
+		)
 		.map(({ recipe }) => recipe);
 }
