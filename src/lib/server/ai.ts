@@ -3297,19 +3297,13 @@ function isRecipeNode(value: Record<string, unknown>) {
 
 function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedRecipeData | undefined {
 	const title = scalarText(value.name);
-	const ingredients = Array.isArray(value.recipeIngredient)
-		? value.recipeIngredient
-				.filter((item): item is string => typeof item === 'string')
-				.slice(0, 60)
-				.map((item) => item.trim().slice(0, 200))
-				.filter(Boolean)
-		: [];
+	const ingredients = extractStructuredIngredients(value.recipeIngredient ?? value.ingredients);
 	const steps = flattenInstructionText(value.recipeInstructions)
 		.slice(0, 40)
 		.map((item) => item.slice(0, 10_000));
 	if (!title || ingredients.length === 0 || steps.length === 0) return undefined;
 	const image = extractImageUrl(value.image);
-	const yieldText = scalarText(value.recipeYield).slice(0, 100);
+	const yieldText = extractStructuredYield(value.recipeYield).slice(0, 200);
 	const nutritionRecord =
 		value.nutrition && typeof value.nutrition === 'object' && !Array.isArray(value.nutrition)
 			? (value.nutrition as Record<string, unknown>)
@@ -3483,7 +3477,7 @@ type MicrodataScope = {
 	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
 	propNames: string[];
 	parentScope?: MicrodataScope;
-	parentInstructionCapture?: MicrodataPropCapture;
+	parentListCapture?: MicrodataPropCapture;
 };
 
 type MicrodataPropCapture = {
@@ -3641,6 +3635,10 @@ function isInstructionPropList(propNames: readonly string[]): boolean {
 	return propNames.includes('recipeInstructions') || propNames.includes('instructions');
 }
 
+function isIngredientPropList(propNames: readonly string[]): boolean {
+	return propNames.includes('recipeIngredient') || propNames.includes('ingredients');
+}
+
 function isStepLikeScope(scope: MicrodataScope): boolean {
 	const rawTypes = Array.isArray(scope.record['@type'])
 		? scope.record['@type']
@@ -3657,6 +3655,45 @@ function isStepLikeScope(scope: MicrodataScope): boolean {
 		scope.propNames.includes('instructions') ||
 		scope.propNames.includes('itemListElement') ||
 		scope.propNames.includes('step')
+	);
+}
+
+function shouldFallbackScopeText(scope: MicrodataScope): boolean {
+	if (
+		scope.record.text !== undefined ||
+		scope.record.name !== undefined ||
+		scope.record.value !== undefined ||
+		scope.record.minValue !== undefined ||
+		scope.record.maxValue !== undefined ||
+		scope.record.amount !== undefined ||
+		scope.record.quantity !== undefined ||
+		scope.record.itemListElement !== undefined ||
+		scope.record.item !== undefined
+	) {
+		return false;
+	}
+	if (isStepLikeScope(scope)) return true;
+	const rawTypes = Array.isArray(scope.record['@type'])
+		? scope.record['@type']
+		: [scope.record['@type']];
+	if (
+		rawTypes.some(
+			(type) =>
+				typeof type === 'string' && /^(?:PropertyValue|QuantitativeValue|ListItem)$/i.test(type)
+		)
+	) {
+		return true;
+	}
+	return (
+		scope.propNames.includes('recipeIngredient') ||
+		scope.propNames.includes('ingredients') ||
+		scope.propNames.includes('recipeYield') ||
+		scope.propNames.includes('yield') ||
+		scope.propNames.includes('item') ||
+		scope.propNames.includes('servingSize') ||
+		Object.values(STRUCTURED_NUTRITION_FIELDS)
+			.flat()
+			.some((field) => scope.propNames.includes(field))
 	);
 }
 
@@ -3718,21 +3755,35 @@ function findMicrodataRecipeRecord(
 			} else {
 				const text = normalizeHtmlText(entry.propCapture.textBuffer);
 				if (text) {
-					const enclosingInstructionCapture = activePropCaptures.findLast(
+					const enclosingListCapture = activePropCaptures.findLast(
 						(candidate) =>
 							candidate.targetScope === entry.propCapture!.targetScope &&
-							isInstructionPropList(candidate.propNames)
+							(isInstructionPropList(candidate.propNames) ||
+								isIngredientPropList(candidate.propNames))
 					);
 					const isChildInstructionProp =
 						entry.propCapture.propNames.includes('recipeInstructions') ||
 						entry.propCapture.propNames.includes('instructions') ||
 						entry.propCapture.propNames.includes('itemListElement') ||
 						entry.propCapture.propNames.includes('step');
-					if (enclosingInstructionCapture && isChildInstructionProp) {
-						enclosingInstructionCapture.nestedItems.push(text);
-					} else if (isInstructionPropList(entry.propCapture.propNames) && text.includes('\n')) {
-						for (const stepLine of text.split(/\n+/)) {
-							const cleaned = stepLine.trim();
+					const isChildIngredientProp =
+						entry.propCapture.propNames.includes('recipeIngredient') ||
+						entry.propCapture.propNames.includes('ingredients') ||
+						entry.propCapture.propNames.includes('itemListElement') ||
+						entry.propCapture.propNames.includes('item');
+					if (
+						enclosingListCapture &&
+						((isInstructionPropList(enclosingListCapture.propNames) && isChildInstructionProp) ||
+							(isIngredientPropList(enclosingListCapture.propNames) && isChildIngredientProp))
+					) {
+						enclosingListCapture.nestedItems.push(text);
+					} else if (
+						(isInstructionPropList(entry.propCapture.propNames) ||
+							isIngredientPropList(entry.propCapture.propNames)) &&
+						text.includes('\n')
+					) {
+						for (const lineItem of text.split(/\n+/)) {
+							const cleaned = lineItem.trim();
 							if (cleaned) {
 								addMicrodataProperty(
 									entry.propCapture.targetScope.record,
@@ -3760,12 +3811,7 @@ function findMicrodataRecipeRecord(
 	};
 
 	const finalizeScope = (scope: MicrodataScope) => {
-		if (
-			isStepLikeScope(scope) &&
-			scope.record.text === undefined &&
-			scope.record.itemListElement === undefined &&
-			scope.record.name === undefined
-		) {
+		if (shouldFallbackScopeText(scope)) {
 			const ownText = normalizeHtmlText(scope.textBuffer);
 			if (ownText) scope.record.text = ownText;
 		}
@@ -3774,8 +3820,17 @@ function findMicrodataRecipeRecord(
 			scope.propNames.includes('step') ||
 			scope.propNames.includes('recipeInstructions') ||
 			scope.propNames.includes('instructions');
-		if (scope.parentInstructionCapture && isInstructionChild) {
-			scope.parentInstructionCapture.nestedItems.push(scope.record);
+		const isIngredientChild =
+			scope.propNames.includes('itemListElement') ||
+			scope.propNames.includes('item') ||
+			scope.propNames.includes('recipeIngredient') ||
+			scope.propNames.includes('ingredients');
+		if (
+			scope.parentListCapture &&
+			((isInstructionPropList(scope.parentListCapture.propNames) && isInstructionChild) ||
+				(isIngredientPropList(scope.parentListCapture.propNames) && isIngredientChild))
+		) {
+			scope.parentListCapture.nestedItems.push(scope.record);
 		} else if (scope.parentScope && scope.propNames.length > 0) {
 			addMicrodataProperty(scope.parentScope.record, scope.propNames, scope.record);
 		}
@@ -3861,10 +3916,12 @@ function findMicrodataRecipeRecord(
 			if (types.length === 1) record['@type'] = types[0];
 			else if (types.length > 1) record['@type'] = types;
 
-			const parentInstructionCapture = parentScope
+			const parentListCapture = parentScope
 				? activePropCaptures.findLast(
 						(candidate) =>
-							candidate.targetScope === parentScope && isInstructionPropList(candidate.propNames)
+							candidate.targetScope === parentScope &&
+							(isInstructionPropList(candidate.propNames) ||
+								isIngredientPropList(candidate.propNames))
 					)
 				: undefined;
 
@@ -3873,7 +3930,7 @@ function findMicrodataRecipeRecord(
 				textBuffer: createHtmlTextBuffer(),
 				propNames,
 				parentScope,
-				parentInstructionCapture
+				parentListCapture
 			};
 			allScopes.push(newScope);
 
@@ -3933,6 +3990,224 @@ function extractTagList(value: unknown): string[] {
 		.map((entry) => entry.trim().slice(0, 100))
 		.filter(Boolean)
 		.slice(0, 30);
+}
+
+const SCHEMA_UNIT_CODE_MAP: Record<string, string> = {
+	grm: 'g',
+	kgm: 'kg',
+	mgm: 'mg',
+	onz: 'oz',
+	lbr: 'lb',
+	mlt: 'ml',
+	ltr: 'l',
+	g21: 'cup',
+	g24: 'tbsp',
+	g25: 'tsp',
+	oza: 'fl oz',
+	pti: 'pt',
+	qti: 'qt',
+	gll: 'gal',
+	c62: 'each',
+	h87: 'each',
+	ea: 'each',
+	nar: 'each',
+	niu: 'each',
+	pk: 'package',
+	bg: 'bag',
+	bx: 'box',
+	bo: 'bottle',
+	jr: 'jar',
+	ca: 'can',
+	sl: 'slice',
+	bh: 'bunch'
+};
+
+function resolveSchemaUnitLabel(record: Record<string, unknown>): string {
+	const unitText = scalarText(record.unitText ?? record.unitName ?? record.unit ?? '').trim();
+	if (unitText) {
+		const mapped = SCHEMA_UNIT_CODE_MAP[unitText.toLowerCase()];
+		return mapped ?? unitText;
+	}
+	const rawCode = scalarText(record.unitCode ?? '').trim();
+	if (!rawCode) return '';
+	const shortCode = rawCode.includes('/') ? (rawCode.split('/').pop() ?? rawCode) : rawCode;
+	return SCHEMA_UNIT_CODE_MAP[shortCode.toLowerCase()] ?? shortCode;
+}
+
+function extractQuantitativeAmount(record: Record<string, unknown>): string {
+	const directValue = record.value ?? record.amount ?? record.quantity;
+	if (
+		directValue !== undefined &&
+		directValue !== null &&
+		typeof directValue !== 'object' &&
+		typeof directValue !== 'boolean'
+	) {
+		const rawVal = String(directValue).trim();
+		if (rawVal) return rawVal;
+	}
+	const minText =
+		record.minValue !== undefined &&
+		record.minValue !== null &&
+		typeof record.minValue !== 'object' &&
+		typeof record.minValue !== 'boolean'
+			? String(record.minValue).trim()
+			: '';
+	const maxText =
+		record.maxValue !== undefined &&
+		record.maxValue !== null &&
+		typeof record.maxValue !== 'object' &&
+		typeof record.maxValue !== 'boolean'
+			? String(record.maxValue).trim()
+			: '';
+	if (minText && maxText) {
+		return minText === maxText ? minText : `${minText}-${maxText}`;
+	}
+	if (minText || maxText) return minText || maxText;
+	return '';
+}
+
+function appendUnitWithoutDuplicating(amount: string, unit: string): string {
+	const cleanAmount = amount.trim();
+	const cleanUnit = unit.trim();
+	if (!cleanUnit) return cleanAmount;
+	if (!cleanAmount) return cleanUnit;
+	const lowerAmount = cleanAmount.toLowerCase();
+	const lowerUnit = cleanUnit.toLowerCase();
+	if (
+		lowerAmount.endsWith(` ${lowerUnit}`) ||
+		lowerAmount.endsWith(`-${lowerUnit}`) ||
+		(lowerAmount.endsWith(lowerUnit) && /\d$/.test(lowerAmount.slice(0, -lowerUnit.length)))
+	) {
+		return cleanAmount;
+	}
+	return `${cleanAmount} ${cleanUnit}`;
+}
+
+function formatQuantitativeRecord(record: Record<string, unknown>): string {
+	let amount = extractQuantitativeAmount(record);
+	let unit = resolveSchemaUnitLabel(record);
+	if (!amount && record.value && typeof record.value === 'object' && !Array.isArray(record.value)) {
+		const nested = record.value as Record<string, unknown>;
+		amount = extractQuantitativeAmount(nested);
+		if (!unit) unit = resolveSchemaUnitLabel(nested);
+	}
+	const combined = appendUnitWithoutDuplicating(amount, unit);
+	if (combined) return combined;
+	return scalarText(record.name ?? record.text ?? record.description ?? '').trim();
+}
+
+function formatPropertyValueIngredient(record: Record<string, unknown>): string {
+	const name = scalarText(record.name ?? '').trim();
+	let amount = extractQuantitativeAmount(record);
+	let unit = resolveSchemaUnitLabel(record);
+	const nestedCandidate = record.value ?? record.amount ?? record.quantity;
+	if (
+		!amount &&
+		nestedCandidate &&
+		typeof nestedCandidate === 'object' &&
+		!Array.isArray(nestedCandidate)
+	) {
+		const nested = nestedCandidate as Record<string, unknown>;
+		amount = extractQuantitativeAmount(nested);
+		if (!unit) unit = resolveSchemaUnitLabel(nested);
+	}
+
+	const numericAmount = amount ? Number(amount.replace(',', '.')) : Number.NaN;
+	const isZeroNumeric = Number.isFinite(numericAmount) && numericAmount === 0;
+	const isNonQuantUnit = /^(?:to\s+taste|as\s+needed|as\s+desired|optional|for\s+\w+)/i.test(unit);
+	const hasDigits = /\d/.test(amount);
+
+	if (name && amount && (!hasDigits || (isZeroNumeric && isNonQuantUnit))) {
+		const descriptor = [isZeroNumeric ? '' : amount, unit].filter(Boolean).join(' ').trim();
+		return descriptor ? `${name}, ${descriptor}` : name;
+	}
+
+	const measurement = appendUnitWithoutDuplicating(hasDigits ? amount : '', unit);
+	if (measurement && name) {
+		if (!/\d/.test(measurement) && /^(?:to\s+taste|as\s+needed|optional)\b/i.test(measurement)) {
+			return `${name}, ${measurement}`;
+		}
+		return `${measurement} ${name}`;
+	}
+	if (name) return name;
+	if (measurement) return measurement;
+	return scalarText(record.text ?? record.description ?? '').trim();
+}
+
+function extractStructuredYield(value: unknown): string {
+	const maxDepth = 32;
+	const maxNodes = 500;
+	const parts: string[] = [];
+	const stack: Array<{ item: unknown; depth: number }> = [{ item: value, depth: 0 }];
+	let visited = 0;
+
+	while (stack.length && parts.length < 20) {
+		const current = stack.pop()!;
+		visited += 1;
+		if (visited > maxNodes || current.depth > maxDepth) return '';
+		const { item, depth } = current;
+		if (typeof item === 'string' || typeof item === 'number') {
+			const text = String(item).trim();
+			if (text) parts.push(text);
+		} else if (Array.isArray(item)) {
+			const slice = item.slice(0, 20);
+			for (let i = slice.length - 1; i >= 0; i -= 1) {
+				stack.push({ item: slice[i], depth: depth + 1 });
+			}
+		} else if (item && typeof item === 'object') {
+			const record = item as Record<string, unknown>;
+			if ('itemListElement' in record) {
+				stack.push({ item: record.itemListElement, depth: depth + 1 });
+			} else if ('item' in record && record.item !== undefined && record.item !== null) {
+				stack.push({ item: record.item, depth: depth + 1 });
+			} else {
+				const formatted = formatQuantitativeRecord(record);
+				if (formatted) parts.push(formatted);
+			}
+		}
+	}
+
+	return parts.join(', ');
+}
+
+function extractStructuredIngredients(value: unknown): string[] {
+	const maxDepth = 32;
+	const maxNodes = 1_000;
+	const output: string[] = [];
+	const stack: Array<{ item: unknown; depth: number }> = [{ item: value, depth: 0 }];
+	let visited = 0;
+
+	while (stack.length && output.length < 60) {
+		const current = stack.pop()!;
+		visited += 1;
+		if (visited > maxNodes || current.depth > maxDepth) return [];
+		const { item, depth } = current;
+
+		if (typeof item === 'string') {
+			const lines = item.includes('\n') ? item.split(/\r?\n+/) : [item];
+			for (const rawLine of lines) {
+				const trimmed = rawLine.trim().slice(0, 200);
+				if (trimmed && output.length < 60) output.push(trimmed);
+			}
+		} else if (Array.isArray(item)) {
+			const slice = item.slice(0, 80);
+			for (let i = slice.length - 1; i >= 0; i -= 1) {
+				stack.push({ item: slice[i], depth: depth + 1 });
+			}
+		} else if (item && typeof item === 'object') {
+			const record = item as Record<string, unknown>;
+			if ('itemListElement' in record) {
+				stack.push({ item: record.itemListElement, depth: depth + 1 });
+			} else if ('item' in record && record.item !== undefined && record.item !== null) {
+				stack.push({ item: record.item, depth: depth + 1 });
+			} else {
+				const formatted = formatPropertyValueIngredient(record).trim().slice(0, 200);
+				if (formatted) output.push(formatted);
+			}
+		}
+	}
+
+	return output;
 }
 
 function flattenInstructionText(value: unknown): string[] {
@@ -4136,7 +4411,17 @@ const CONTAINER_OR_BATCH_UNITS = new Set([
 	'galette',
 	'galettes',
 	'bundt',
-	'bundts'
+	'bundts',
+	'boule',
+	'boules',
+	'baguette',
+	'baguettes',
+	'crust',
+	'crusts',
+	'log',
+	'logs',
+	'block',
+	'blocks'
 ]);
 
 const MEASUREMENT_BASIS_UNIT =
@@ -4320,34 +4605,53 @@ function singularizeBasisUnit(unit: string): string {
 		.join(' ');
 }
 
-function isSingleContainerYield(recipeYield: string): boolean {
-	const segments = recipeYield
-		.split(/[,;]/)
-		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
+function cleanYieldSegmentDimensions(segment: string): string {
+	return segment
+		.replace(
+			/\b\d+(?:\.\d+)?\s*(?:[x×]|by)\s*\d+(?:\.\d+)?(?:\s*-?\s*(?:inch(?:es)?|in\.?|cm|mm)\b|["″])?/gi,
+			' '
+		)
+		.replace(/\b\d+(?:\.\d+)?(?:\s*-?\s*(?:inch(?:es)?|in\.?|cm|mm)\b|["″])/gi, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function splitYieldSegments(recipeYield: string): string[] {
+	const splitPattern =
+		/[,;|\n]+|(?<!\d)\/(?!\d)|(?<=[a-z])\s+(?:and|or)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?\d)/i;
+	const strippedSegments = recipeYield
+		.split(splitPattern)
+		.map((segment) => cleanYieldSegmentDimensions(segment.replace(/\s*\([^)]*\)\s*/g, ' ')))
 		.filter(Boolean);
+	const parenSegments = recipeYield
+		.split(
+			/[,;|()\n]+|(?<!\d)\/(?!\d)|(?<=[a-z])\s+(?:and|or)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?\d)/i
+		)
+		.map((segment) => cleanYieldSegmentDimensions(segment))
+		.filter(Boolean);
+	return [...new Set([...strippedSegments, ...parenSegments])];
+}
+
+function isSingleContainerYield(recipeYield: string): boolean {
+	const segments = splitYieldSegments(recipeYield);
 	return segments.some((segment) => {
-		const match = /^(?:makes\s+|yields?\s+)?(\d+(?:[.,]\d+)?)\s+([a-z][a-z\s-]{0,30})$/i.exec(
-			segment
-		);
+		const match =
+			/^(?:makes\s+|yields?\s+)?(?:about\s+|approx\.?\s+)?(1(?:[.,]0+)?|one|a|an)\s+([a-z][a-z\s-]{0,30})$/i.exec(
+				segment
+			);
 		if (!match) return false;
-		const count = Number(match[1].replace(',', '.'));
-		return count === 1 && isUnsupportedServingUnit(normalizeBasisUnit(match[2]));
+		return isUnsupportedServingUnit(normalizeBasisUnit(match[2]));
 	});
 }
 
 function findMatchingYieldCount(recipeYield: string, servingUnit: string): number | undefined {
 	const targetSingular = singularizeBasisUnit(servingUnit);
-	const strippedSegments = recipeYield
-		.split(/[,;]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
-		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
-		.filter(Boolean);
-	const parenSegments = recipeYield
-		.split(/[,;()]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
-		.map((segment) => segment.trim())
-		.filter(Boolean);
-	const segments = [...strippedSegments, ...parenSegments];
+	const segments = splitYieldSegments(recipeYield);
 	for (const segment of segments) {
-		const match = /^(?:makes\s+|yields?\s+)?(\d+)\s+([a-z][a-z\s-]{0,30})$/i.exec(segment);
+		const match =
+			/^(?:makes\s+|yields?\s+)?(?:about\s+|approx\.?\s+|approximately\s+)?(\d+)(?:\s*(?:[-–—]|to|or)\s*\d+)?\s+([a-z][a-z\s-]{0,30})$/i.exec(
+				segment
+			);
 		if (!match) continue;
 		const count = Number(match[1]);
 		const yieldUnit = normalizeBasisUnit(match[2]);
@@ -4366,12 +4670,13 @@ function findMatchingYieldCount(recipeYield: string, servingUnit: string): numbe
 function nutritionRawText(value: unknown): string {
 	if (value && typeof value === 'object' && !Array.isArray(value)) {
 		const record = value as Record<string, unknown>;
-		return [
-			scalarText(record.value ?? record.name ?? record.text ?? ''),
-			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
-		]
-			.filter(Boolean)
-			.join(' ');
+		const amount =
+			extractQuantitativeAmount(record) ||
+			scalarText(record.value ?? record.name ?? record.text ?? '');
+		const unit =
+			resolveSchemaUnitLabel(record) ||
+			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '');
+		return [amount, unit].filter(Boolean).join(' ');
 	}
 	return scalarText(value);
 }
@@ -4396,7 +4701,8 @@ function parseNutritionMeasurement(
 	const record =
 		value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 	const unitHint = record
-		? scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
+		? resolveSchemaUnitLabel(record) ||
+			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
 		: '';
 	const unitSource = (unitHint || rawText.slice(match.index + match[0].length))
 		.toLowerCase()
