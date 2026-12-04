@@ -7,17 +7,23 @@ import { normalizeDiet } from '../src/lib/discovery.ts';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
+	AIRequestSchema,
+	aiValidation,
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
+	normalizeRecipeSearchQuery,
+	parseAIRequest,
+	parseDataImage,
 	parseModelJson,
 	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
 	validateAIRequest,
-	validateCaptureRecipeUrl
+	validateCaptureRecipeUrl,
+	withHostAIOverride
 } from '../src/lib/server/ai.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
@@ -1975,6 +1981,447 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 	);
 });
 
+test('parseDataImage, validateAIRequest, and runAIRequest enforce base64 remainders/trailing bits, 5 MB boundaries, AbortSignal 499, and onValidated order in a single pass', async (t) => {
+	assert.throws(
+		() => parseDataImage(undefined),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'An image is required for ingredient recognition.'
+	);
+	assert.throws(
+		() => parseDataImage(`data:image/png;base64,${'A'.repeat(7_000_000)}`),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image is too large.'
+	);
+
+	for (const badFormat of [
+		'data:image/svg+xml;base64,aGVsbG8=',
+		'data:image/png,aGVsbG8=',
+		'data:image/png;base64,',
+		'data:image/png;base64,=',
+		'data:image/png;base64,==',
+		'data:image/png;base64,a===',
+		'data:image/png;base64,aG=sbG8=',
+		'data:image/png;base64,ab-_',
+		'data:image/png;base64,aGVs bG8='
+	]) {
+		assert.throws(
+			() => parseDataImage(badFormat),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.',
+			`expected format error for ${badFormat}`
+		);
+	}
+
+	for (const badBase64 of [
+		'data:image/png;base64,A',
+		'data:image/png;base64,AAAAA',
+		'data:image/png;base64,A=',
+		'data:image/png;base64,A==',
+		'data:image/png;base64,AQ=',
+		'data:image/png;base64,AAE==',
+		'data:image/png;base64,AAAA=',
+		'data:image/png;base64,AAAA==',
+		'data:image/png;base64,AB',
+		'data:image/png;base64,AB==',
+		'data:image/png;base64,AAB',
+		'data:image/png;base64,AAB='
+	]) {
+		assert.throws(
+			() => parseDataImage(badBase64),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Image data is not valid base64.',
+			`expected invalid base64 error for ${badBase64}`
+		);
+	}
+
+	assert.deepEqual(parseDataImage('DATA:IMAGE/JPG;BASE64,AQ=='), {
+		mediaType: 'image/jpeg',
+		base64: 'AQ==',
+		dataUrl: 'DATA:IMAGE/JPG;BASE64,AQ==',
+		byteLength: 1
+	});
+	assert.deepEqual(parseDataImage('data:image/webp;base64,AAE='), {
+		mediaType: 'image/webp',
+		base64: 'AAE=',
+		dataUrl: 'data:image/webp;base64,AAE=',
+		byteLength: 2
+	});
+	assert.deepEqual(parseDataImage('data:image/gif;base64,aGVsbG8'), {
+		mediaType: 'image/gif',
+		base64: 'aGVsbG8',
+		dataUrl: 'data:image/gif;base64,aGVsbG8',
+		byteLength: 5
+	});
+
+	// Exact 5 MB decoded boundary (and 5 MB base64 boundary for Anthropic) passes, +1 byte returns 413 without calling onValidated.
+	const exactFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024).toString('base64')}`;
+	const overFiveMbImage = `data:image/png;base64,${Buffer.alloc(5 * 1024 * 1024 + 1).toString('base64')}`;
+	const exactAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_160).toString('base64')}`;
+	const overAnthropicImage = `data:image/jpeg;base64,${Buffer.alloc(3_932_161).toString('base64')}`;
+
+	assert.ok(
+		validateAIRequest({
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: exactFiveMbImage
+		})
+	);
+	assert.ok(
+		validateAIRequest({
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: exactAnthropicImage
+		})
+	);
+
+	let invalidValidatedCalls = 0;
+	for (const invalidPayload of [
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: 'data:image/png;base64,AB=='
+		},
+		{
+			action: 'vision',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'vision-key',
+			image: overFiveMbImage
+		},
+		{
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-key',
+			image: overAnthropicImage
+		}
+	]) {
+		await assert.rejects(
+			runAIRequest(
+				invalidPayload,
+				async () => {
+					throw new Error('provider must not run');
+				},
+				undefined,
+				undefined,
+				undefined,
+				() => {
+					invalidValidatedCalls += 1;
+				}
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError && (error.status === 400 || error.status === 413)
+		);
+	}
+	assert.equal(invalidValidatedCalls, 0);
+
+	// Single-pass reuse across parseAIRequest -> validateAIRequest -> runAIRequest preserves onValidated order and never mutates request.reasoning.
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+	const events: string[] = [];
+	const parsedCapture = parseAIRequest({
+		action: 'capture',
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'anthropic-key',
+		reasoning: { enabled: true },
+		image: 'data:image/png;base64,aGVsbG8='
+	});
+	const validatedCapture = validateAIRequest(parsedCapture, { requireRouteConnectionId: true });
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	let observedAnthropicThinking: unknown;
+	await runAIRequest(
+		validatedCapture,
+		async (input, init) => {
+			const url = String(input);
+			if (url === 'https://models.dev/api.json') {
+				events.push('catalog');
+				return jsonResponse({
+					anthropic: {
+						name: 'Anthropic',
+						models: {
+							'claude-sonnet-4-6': {
+								name: 'Claude Sonnet 4.6',
+								reasoning: true,
+								reasoning_options: [
+									{ type: 'toggle' },
+									{ type: 'budget_tokens', min: 1024, max: 16384 }
+								],
+								modalities: { input: ['text', 'image'], output: ['text'] }
+							}
+						}
+					}
+				});
+			}
+			events.push('provider');
+			const body = JSON.parse(String(init?.body));
+			observedAnthropicThinking = body.thinking;
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(capturedRecipe) }]
+			});
+		},
+		undefined,
+		undefined,
+		undefined,
+		() => {
+			events.push('onValidated');
+		}
+	);
+
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+	assert.deepEqual(events, ['onValidated', 'catalog', 'provider']);
+	assert.deepEqual(observedAnthropicThinking, { type: 'enabled', budget_tokens: 2048 });
+	assert.deepEqual(
+		validatedCapture.reasoning,
+		{ enabled: true },
+		'runAIRequest must not mutate validated request.reasoning'
+	);
+
+	// Pre-aborted signal on runAIRequest entry with a pre-validated request rejects with 499 before onValidated or fetcher.
+	const abortedController = new AbortController();
+	abortedController.abort();
+	let abortedValidatedCalls = 0;
+	await assert.rejects(
+		runAIRequest(
+			validatedCapture,
+			async () => {
+				throw new Error('fetcher must not run when signal is already aborted');
+			},
+			undefined,
+			undefined,
+			abortedController.signal,
+			() => {
+				abortedValidatedCalls += 1;
+			}
+		),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(abortedValidatedCalls, 0);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+});
+
+test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed image and isolates execution from post-validation request mutations', async (t) => {
+	const schemaSpy = t.mock.method(AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(aiValidation, 'parseDataImage');
+
+	const originalVision = {
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-5',
+		apiKey: 'key-1',
+		reasoning: { effort: 'low' },
+		pantry: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }],
+		image: 'data:image/png;base64,aGVsbG8='
+	};
+
+	const validatedVision = validateAIRequest(originalVision);
+	assert.notEqual(validatedVision, originalVision);
+	assert.equal(Object.isFrozen(validatedVision), true);
+	assert.equal(Object.isFrozen(validatedVision.reasoning), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry[0]), true);
+	assert.ok(validatedVision.parsedImage);
+	assert.equal(Object.isFrozen(validatedVision.parsedImage), true);
+	assert.deepEqual(validatedVision.parsedImage, {
+		mediaType: 'image/png',
+		base64: 'aGVsbG8=',
+		dataUrl: 'data:image/png;base64,aGVsbG8=',
+		byteLength: 5
+	});
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Direct mutation attempts on the validated snapshot, its nested fields, or its parsedImage fail.
+	assert.throws(() => {
+		(validatedVision as { image?: string }).image = 'data:image/jpeg;base64,AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.parsedImage as { base64: string }).base64 = 'AQ==';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.reasoning as { effort?: string }).effort = 'high';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.pantry[0] as { name: string }).name = 'Arsenic';
+	}, TypeError);
+
+	// Mutate the caller's original request after validation (including changing the image to an invalid/different payload,
+	// changing provider/model/apiKey, and mutating nested objects/arrays).
+	originalVision.provider = 'anthropic';
+	originalVision.model = 'claude-sonnet-4-6';
+	originalVision.apiKey = 'key-2';
+	originalVision.reasoning.effort = 'high';
+	originalVision.pantry[0].name = 'Mutated Ingredient';
+	originalVision.image = 'data:image/jpeg;base64,not-valid-base64';
+
+	let observedVisionUrl = '';
+	let observedVisionAuth = '';
+	let observedVisionBody: Record<string, any> | undefined;
+	await runAIRequest(validatedVision, async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			return jsonResponse({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-5': {
+							name: 'GPT-5',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		observedVisionUrl = url;
+		observedVisionAuth = new Headers(init?.headers).get('authorization') ?? '';
+		observedVisionBody = JSON.parse(String(init?.body));
+		return jsonResponse({
+			choices: [
+				{
+					finish_reason: 'stop',
+					message: {
+						content: JSON.stringify({
+							ingredients: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }]
+						})
+					}
+				}
+			]
+		});
+	});
+
+	assert.equal(observedVisionUrl, 'https://api.openai.com/v1/chat/completions');
+	assert.equal(observedVisionAuth, 'Bearer key-1');
+	assert.equal(observedVisionBody?.model, 'gpt-5');
+	assert.equal(observedVisionBody?.reasoning_effort, 'low');
+	const sentImageUrl = observedVisionBody?.messages?.[1]?.content?.find(
+		(part: { type?: string }) => part.type === 'image_url'
+	)?.image_url?.url;
+	assert.equal(sentImageUrl, 'data:image/png;base64,aGVsbG8=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Also verify capture + chat + Host AI override snapshots isolate nested prompt/messages/image mutations.
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const originalCapture = {
+		action: 'capture' as const,
+		usePersonalAI: false,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		apiKey: 'key-3',
+		reasoning: { enabled: false, effort: 'high' },
+		prompt: 'Original braised fennel notes',
+		image: 'data:image/webp;base64,AAE='
+	};
+	const parsedCapture = parseAIRequest(originalCapture);
+	assert.equal(Object.isFrozen(parsedCapture), true);
+	assert.throws(() => {
+		(parsedCapture as { prompt?: string }).prompt = 'Tampered parsed prompt';
+	}, TypeError);
+
+	const hostOverridden = withHostAIOverride(parsedCapture, {
+		model: '  gpt-5-codex  ',
+		accountId: 'host-acct-1'
+	});
+	assert.notEqual(hostOverridden, parsedCapture);
+	assert.equal(Object.isFrozen(hostOverridden), true);
+	assert.equal(hostOverridden.provider, 'chatgpt');
+	assert.equal(hostOverridden.model, 'gpt-5-codex');
+	assert.equal(hostOverridden.connectionId, 'host-acct-1');
+	assert.equal(hostOverridden.reasoning, undefined);
+	assert.equal(hostOverridden.apiKey, undefined);
+	assert.equal(hostOverridden.usePersonalAI, undefined);
+	// Initial parsedCapture remains intact as well.
+	assert.equal(parsedCapture.provider, 'anthropic');
+
+	const validatedHostCapture = validateAIRequest(hostOverridden, {
+		requireRouteConnectionId: true
+	});
+	assert.notEqual(validatedHostCapture, hostOverridden);
+	assert.equal(Object.isFrozen(validatedHostCapture), true);
+	assert.equal(validatedHostCapture.parsedImage?.dataUrl, 'data:image/webp;base64,AAE=');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Mutate originalCapture after parse/override/validation and verify execution still uses validatedHostCapture.
+	originalCapture.prompt = 'Mutated capture prompt after validation';
+	originalCapture.image = 'data:image/png;base64,bad!';
+
+	let observedCapturePayload: Record<string, any> | undefined;
+	await runAIRequest(
+		validatedHostCapture,
+		async (_input, init) => {
+			observedCapturePayload = JSON.parse(String(init?.body));
+			const sse =
+				`data: ${JSON.stringify({
+					type: 'response.output_text.delta',
+					delta: JSON.stringify({ ...capturedRecipe, assumptions: [] })
+				})}\r\n\r\n` +
+				`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+				'data: [DONE]\r\n\r\n';
+			return new Response(sse, {
+				status: 200,
+				headers: { 'content-type': 'text/event-stream' }
+			});
+		},
+		undefined,
+		{ accessToken: 'tok-host', codex: true }
+	);
+	const serializedInput = JSON.stringify(observedCapturePayload?.input);
+	assert.match(serializedInput, /Original braised fennel notes/);
+	assert.doesNotMatch(serializedInput, /Mutated capture prompt/);
+	assert.ok(serializedInput.includes('data:image/webp;base64,AAE='));
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Forged frozen objects with a fake parsedImage are never trusted without going through validateAIRequest.
+	const forgedFrozen = Object.freeze({
+		action: 'vision' as const,
+		provider: 'openai',
+		model: 'gpt-4.1-mini',
+		apiKey: 'key-4',
+		image: 'data:image/png;base64,not-valid-base64',
+		parsedImage: Object.freeze({
+			mediaType: 'image/png',
+			base64: 'aGVsbG8=',
+			dataUrl: 'data:image/png;base64,aGVsbG8=',
+			byteLength: 5
+		})
+	});
+	await assert.rejects(
+		runAIRequest(forgedFrozen, async () => {
+			throw new Error('forged request must fail validation before provider call');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.message === 'Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.'
+	);
+});
+
 test('search fails with a clear configuration error when Brave is not configured', async () => {
 	const previous = process.env.BRAVE_SEARCH_API_KEY;
 	delete process.env.BRAVE_SEARCH_API_KEY;
@@ -2045,6 +2492,56 @@ test('search returns only real Brave results with HTTPS URLs', async () => {
 				}
 			]
 		});
+	} finally {
+		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previous;
+	}
+});
+
+test('normalizeRecipeSearchQuery strips AI and pantry instructions before querying Brave Search', async () => {
+	assert.equal(normalizeRecipeSearchQuery(''), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('   '), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('mac and cheese'), 'mac and cheese recipe');
+	assert.equal(normalizeRecipeSearchQuery('no-cook gazpacho'), 'no-cook gazpacho recipe');
+	assert.equal(normalizeRecipeSearchQuery('麻婆豆腐'), '麻婆豆腐 recipe');
+	assert.equal(
+		normalizeRecipeSearchQuery('seasonal weeknight recipes'),
+		'seasonal weeknight recipes'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Use these ingredients first, prioritizing them because they are expiring: spinach, chickpeas, feta. Build a practical recipe that uses as much of them as possible while following my preferences.'
+		),
+		'spinach, chickpeas, feta recipe'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Build practical recipes around what is currently in my pantry: black beans, sweet potato, lime.'
+		),
+		'black beans, sweet potato, lime recipe'
+	);
+	assert.equal(normalizeRecipeSearchQuery('pantry pasta'), 'pantry pasta recipe');
+	assert.equal(normalizeRecipeSearchQuery('İzmir köfte'), 'İzmir köfte recipe');
+
+	const previous = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	let observedQuery = '';
+	try {
+		await runAIRequest(
+			{
+				action: 'search',
+				prompt:
+					'Use these ingredients first, prioritizing them because they are expiring: mushrooms, thyme. Build a practical recipe that uses as much of them as possible while following my preferences.',
+				provider: 'openai',
+				model: '',
+				apiKey: ''
+			},
+			async (input) => {
+				observedQuery = new URL(String(input)).searchParams.get('q') ?? '';
+				return jsonResponse({ web: { results: [] } });
+			}
+		);
+		assert.equal(observedQuery, 'mushrooms, thyme recipe');
 	} finally {
 		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
 		else process.env.BRAVE_SEARCH_API_KEY = previous;
@@ -4007,4 +4504,376 @@ test('capture fetches mobile share strings once, strips duplicate page titles, a
 			}),
 		(error: unknown) => error instanceof AIRequestError && error.status === 400
 	);
+});
+
+test('captureRecipe falls back to supplied text or photo across fetch errors, preserves 400/499 rejections, skips repeat fetches with sourceUrl, and retains og:image covers', async () => {
+	const { fetchCaptureRecipePage } = await import('../src/lib/server/ai.ts');
+	const tinyPngDataUrl =
+		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+	const modelDraftResponse = (assumptions: string[] = ['Estimated 15 minutes prep.']) =>
+		jsonResponse({
+			choices: [
+				{
+					message: {
+						content: JSON.stringify({
+							title: 'Crispy Garlic Chickpeas',
+							description: 'Oven-roasted spiced chickpeas.',
+							image: 'https://hallucinated.example.com/ignore.jpg',
+							time: 25,
+							servings: 2,
+							difficulty: 'Easy',
+							cuisine: 'Mediterranean',
+							tags: ['Snack'],
+							ingredients: [
+								{ name: 'chickpeas', quantity: 1, unit: 'can' },
+								{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+							],
+							steps: ['Dry chickpeas, toss with oil, and roast until crisp.'],
+							nutrition: {
+								calories: 260,
+								fat: 9,
+								saturatedFat: 1,
+								sodium: 310,
+								carbs: 34,
+								fiber: 9,
+								sugar: 5,
+								protein: 11
+							},
+							assumptions
+						})
+					}
+				}
+			]
+		});
+
+	const failureCases: Array<{
+		label: string;
+		usePhoto?: boolean;
+		pageFetcher: () => Promise<Response>;
+	}> = [
+		{
+			label: 'HTTP 403 -> 502',
+			pageFetcher: async () => new Response('Blocked by WAF', { status: 403 })
+		},
+		{
+			label: 'non-HTML content-type 415',
+			pageFetcher: async () =>
+				new Response('{"blocked":true}', {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+		},
+		{
+			label: 'oversized HTML 413',
+			pageFetcher: async () =>
+				new Response('x'.repeat(1_050_000), {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		},
+		{
+			label: 'empty/unreadable HTML 422',
+			pageFetcher: async () =>
+				new Response('<!doctype html><html><body><script>app()</script></body></html>', {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		},
+		{
+			label: 'timeout 504 with photo fallback',
+			usePhoto: true,
+			pageFetcher: async () => {
+				throw new AIRequestError('Recipe page request timed out.', 504);
+			}
+		}
+	];
+
+	for (const failure of failureCases) {
+		let validatedCount = 0;
+		const result = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://blocked.example.com/crispy-chickpeas',
+				prompt: failure.usePhoto
+					? ''
+					: '1 can chickpeas, 1 tbsp olive oil. Inspired by https://other.example.com/notes',
+				...(failure.usePhoto ? { image: tinyPngDataUrl } : {})
+			},
+			async () => modelDraftResponse(),
+			failure.pageFetcher,
+			undefined,
+			undefined,
+			() => {
+				validatedCount += 1;
+			}
+		)) as { recipe: Record<string, unknown>; assumptions: string[] };
+
+		assert.equal(validatedCount, 1, `expected quota validation for fallback (${failure.label})`);
+		assert.equal(result.recipe.source, 'https://blocked.example.com/crispy-chickpeas');
+		assert.equal(result.recipe.provenance, 'ai-generated');
+		assert.equal(result.recipe.image, '');
+		assert.ok(
+			result.assumptions.some((note) => /Could not read the linked webpage/i.test(note)),
+			`expected dismissible fallback note (${failure.label})`
+		);
+		assert.ok(
+			result.assumptions.every((note) => !/Links in recipe text were not fetched/i.test(note)),
+			`expected UNFETCHED_LINK_WARNING to be omitted (${failure.label})`
+		);
+	}
+
+	// Request cancellation (499) and invalid/private URL or private DNS answer (400) still throw even when text is supplied.
+	const cancelController = new AbortController();
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://blocked.example.com/cancel-me',
+				prompt: '1 can chickpeas'
+			},
+			async () => {
+				throw new Error('provider must not run after cancellation');
+			},
+			async () => {
+				cancelController.abort();
+				return new Response('late', { status: 503 });
+			},
+			undefined,
+			cancelController.signal
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 499
+	);
+
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'http://insecure.example.com/recipe',
+				prompt: '1 can chickpeas'
+			},
+			async () => modelDraftResponse()
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'openai-key',
+				url: 'https://rebind.example.com/recipe',
+				prompt: '1 can chickpeas'
+			},
+			async () => {
+				throw new Error('provider must not run on private DNS answer');
+			},
+			(url, signal) =>
+				fetchCaptureRecipePage(url, {
+					signal,
+					resolveAddresses: async () => ['10.0.0.15']
+				})
+		),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+
+	// Retrying with sourceUrl attribution skips pageFetcher completely while preserving source and ai-generated provenance.
+	let retryPageFetchCount = 0;
+	const retried = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://blocked.example.com/crispy-chickpeas',
+			prompt: '1 can chickpeas, 1 tbsp olive oil, roast at 425F.'
+		},
+		async () => modelDraftResponse(),
+		async () => {
+			retryPageFetchCount += 1;
+			throw new Error('pageFetcher should not be called when sourceUrl is supplied without url');
+		}
+	)) as { recipe: Record<string, unknown>; assumptions: string[] };
+	assert.equal(retryPageFetchCount, 0);
+	assert.equal(retried.recipe.source, 'https://blocked.example.com/crispy-chickpeas');
+	assert.equal(retried.recipe.provenance, 'ai-generated');
+	assert.ok(retried.assumptions.some((note) => /Could not read the linked webpage/i.test(note)));
+	assert.ok(
+		retried.assumptions.every((note) => !/Links in recipe text were not fetched/i.test(note))
+	);
+
+	// sourceUrl without text/photo or with non-public host is rejected with 400.
+	await assert.rejects(
+		runAIRequest({
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://blocked.example.com/crispy-chickpeas'
+		}),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+	await assert.rejects(
+		runAIRequest({
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			sourceUrl: 'https://localhost/crispy-chickpeas',
+			prompt: '1 can chickpeas'
+		}),
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
+	);
+
+	// captureRecipe retains credential-free HTTPS <meta property="og:image"> up to 4,000 chars when JSON-LD lacks an image.
+	const ogPrefix = 'https://cdn.example.com/og/';
+	const maxOgUrl = `${ogPrefix}${'z'.repeat(4_000 - ogPrefix.length)}`;
+	const ogHtml = `<!doctype html><html><head>
+		<meta property="og:image" content="http://cdn.example.com/insecure.jpg">
+		<meta property="og:image" content="https://user:pass@cdn.example.com/auth.jpg">
+		<meta content="${maxOgUrl}" property="OG:IMAGE">
+	</head><body><main><h1>Crispy Chickpeas</h1><p>Roast chickpeas with olive oil.</p></main></body></html>`;
+	const capturedWithOg = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'openai-key',
+			url: 'https://recipes.example.com/crispy-chickpeas'
+		},
+		async () => modelDraftResponse([]),
+		async () => new Response(ogHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	)) as { recipe: Record<string, unknown> };
+	assert.equal(capturedWithOg.recipe.image, maxOgUrl);
+	assert.equal(capturedWithOg.recipe.provenance, 'web-import');
+});
+
+test('capture extracts PropertyValue/ItemList ingredients and QuantitativeValue yields across JSON-LD and HTML5 microdata while keeping #177 unresolved serving-basis handling', async () => {
+	const multiPartYieldHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Seeded Rye Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'rye flour', value: 400, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 320, unitCode: 'MLT' }
+		],
+		recipeInstructions: ['Mix and ferment.', 'Bake at 220°C.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '190 kcal',
+			proteinContent: '6 g'
+		}
+	})}</script>`;
+
+	let observedPrompt = '';
+	const captureLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/rye-loaf'
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 10 }) } }]
+			});
+		},
+		async () => new Response(multiPartYieldHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(observedPrompt, /400 g rye flour/);
+	assert.match(observedPrompt, /320 ml warm water/);
+	assert.equal(captureLoaf.recipe.nutrition.calories, 190);
+	assert.equal(captureLoaf.recipe.nutrition.protein, 6);
+
+	// HTML5 microdata with structured PropertyValue ingredients + QuantitativeValue whole-loaf yield (#177 unresolved serving basis)
+	const structuredMicrodataLoafHtml = `<!doctype html>
+<html><body>
+  <article itemscope itemtype="https://schema.org/Recipe">
+    <h1 itemprop="name">Microdata Brioche Loaf</h1>
+    <div itemprop="recipeYield" itemscope itemtype="https://schema.org/QuantitativeValue">
+      <meta itemprop="value" content="1">
+      <meta itemprop="unitText" content="loaf">
+    </div>
+    <ul itemprop="recipeIngredient">
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">500</span>
+        <meta itemprop="unitCode" content="GRM">
+        <span itemprop="name">bread flour</span>
+      </li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">250</span>
+        <meta itemprop="unitCode" content="MLT">
+        <span itemprop="name">whole milk</span>
+      </li>
+    </ul>
+    <p itemprop="recipeInstructions">Knead, proof, and bake.</p>
+    <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+      <meta itemprop="servingSize" content="1 loaf">
+      <span itemprop="calories">1920 calories</span>
+      <span itemprop="proteinContent">48 g</span>
+    </div>
+  </article>
+</body></html>`;
+
+	let microdataPrompt = '';
+	const captureMicrodataLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/microdata-brioche'
+		},
+		async (_input, init) => {
+			microdataPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 8 }) } }]
+			});
+		},
+		async () =>
+			new Response(structuredMicrodataLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(microdataPrompt, /500 g bread flour/);
+	assert.match(microdataPrompt, /250 ml whole milk/);
+	assert.doesNotMatch(microdataPrompt, /1920/);
+	assert.notEqual(captureMicrodataLoaf.recipe.nutrition.calories, 1920);
+	assert.ok(
+		captureMicrodataLoaf.assumptions.some((note: string) => /Skipped page nutrition/i.test(note))
+	);
+
+	const deeplyNestedIngredients = '['.repeat(500) + '"1 cup rice"' + ']'.repeat(500);
+	const nestedIngredientsHtml = `<script type="application/ld+json">{"@type":"Recipe","name":"Nested","recipeYield":"2 servings","recipeIngredient":${deeplyNestedIngredients},"recipeInstructions":["Cook."]}</script><main><h1>Fallback Bowl</h1><p>Simmer 1 cup rice.</p></main>`;
+	let fallbackPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/deep-ingredients'
+		},
+		async (_input, init) => {
+			fallbackPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(nestedIngredientsHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.match(fallbackPrompt, /Fallback Bowl/);
 });

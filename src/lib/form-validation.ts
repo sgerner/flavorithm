@@ -6,9 +6,12 @@ import {
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
 	MAX_NUTRITION_VALUE,
+	MAX_RECIPE_SOURCE_NAME_LENGTH,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
 	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
+	isPublicHttpsSourceUrl,
 	isPublicHttpsUrl,
 	isValidServings,
 	parseDraftTags
@@ -197,6 +200,40 @@ export function validatePassword(
 	return '';
 }
 
+export function validatePantryDraft(draft: {
+	name: string;
+	quantity: number | string | null | undefined;
+	unit: string;
+	category: string;
+	expires: string;
+}) {
+	const name = draft.name.trim();
+	const quantity =
+		draft.quantity == null || String(draft.quantity).trim() === '' ? 0 : Number(draft.quantity);
+	const expiry = draft.expires.trim();
+	const parsedExpiry = new Date(`${expiry}T00:00:00Z`);
+	return {
+		name: !name
+			? 'Enter an ingredient name.'
+			: name.length > 200
+				? 'Use 200 characters or fewer.'
+				: '',
+		quantity:
+			!Number.isFinite(quantity) || quantity < 0 || quantity > MAX_INGREDIENT_QUANTITY
+				? 'Enter an amount from 0 to 1,000,000.'
+				: '',
+		unit: draft.unit.trim().length > 40 ? 'Use 40 characters or fewer.' : '',
+		category: draft.category.trim().length > 100 ? 'Use 100 characters or fewer.' : '',
+		expires:
+			expiry &&
+			(!/^\d{4}-\d{2}-\d{2}$/.test(expiry) ||
+				Number.isNaN(parsedExpiry.getTime()) ||
+				parsedExpiry.toISOString().slice(0, 10) !== expiry)
+				? 'Enter a valid best-before date.'
+				: ''
+	};
+}
+
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
 	let hasToken = false;
@@ -228,6 +265,7 @@ export type RecipeDraftValidation = {
 	cuisine: string;
 	difficulty: string;
 	description: string;
+	sourceName: string;
 	image: string;
 	source: string;
 	tags: string;
@@ -251,6 +289,7 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		cuisine: '',
 		difficulty: '',
 		description: '',
+		sourceName: '',
 		image: '',
 		source: '',
 		tags: '',
@@ -324,6 +363,13 @@ export function validateRecipeDraftFields(
 		record('Description');
 	}
 
+	const sourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
+	if (sourceName.length > MAX_RECIPE_SOURCE_NAME_LENGTH) {
+		result.sourceName = 'Keep source under 200 characters.';
+		result.hasDetailErrors = true;
+		record('Source');
+	}
+
 	if (options.checkImage) {
 		const image = draft.image.trim();
 		if (image && !(options.coverPathPattern && options.coverPathPattern.test(image))) {
@@ -335,9 +381,12 @@ export function validateRecipeDraftFields(
 		}
 	}
 
-	const source = (draft.source ?? '').trim();
-	if (source && !isPublicHttpsUrl(source)) {
-		result.source = 'Use a public HTTPS source link, or leave it blank.';
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	if (source && !isPublicHttpsSourceUrl(source)) {
+		result.source =
+			source.length > MAX_RECIPE_SOURCE_URL_LENGTH
+				? 'Use a public HTTPS source link under 4,000 characters, or leave it blank.'
+				: 'Use a public HTTPS source link without credentials, or leave it blank.';
 		result.hasDetailErrors = true;
 		record('Source link');
 	}

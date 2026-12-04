@@ -2,13 +2,24 @@ import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
-import type { RequestHandler } from './$types';
-import { AIRequestError, parseAIRequest, runAIRequest, validateAIRequest } from '#lib/server/ai.ts';
+import type { RequestEvent } from './$types';
+import {
+	AIRequestError,
+	parseAIRequest,
+	runAIRequest,
+	validateAIRequest,
+	withHostAIOverride,
+	type SecureRecipePageFetcher
+} from '#lib/server/ai.ts';
 import { ApiError, assertSameOrigin, consumeRateLimit } from '#lib/server/db.ts';
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
-export const POST: RequestHandler = async (event) => {
+export type AIRouteOptions = {
+	pageFetcher?: SecureRecipePageFetcher;
+};
+
+export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) => {
 	let user: NonNullable<typeof event.locals.user> | null = null;
 	let usingHostAI = false;
 	let hostTarget: { userId: string; accountId: string } | null = null;
@@ -43,42 +54,29 @@ export const POST: RequestHandler = async (event) => {
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
 
-		let parsed = parseAIRequest(body, event.request.signal);
-		const record = body as Record<string, unknown>;
-		const isSearch = parsed.action === 'search';
+		let request = parseAIRequest(body, event.request.signal);
+		const isSearch = request.action === 'search';
 		const host = isSearch ? null : getHostAIFor(currentUser.id);
 
 		if (!isSearch) {
-			const explicitPersonal = parsed.usePersonalAI === true;
+			const explicitPersonal = request.usePersonalAI === true;
 			const explicitHost =
-				parsed.usePersonalAI === false || parsed.connectionId === HOST_CONNECTION_ID;
+				request.usePersonalAI === false || request.connectionId === HOST_CONNECTION_ID;
 			const hasPersonalApiKey =
-				typeof parsed.provider === 'string' &&
-				parsed.provider !== 'chatgpt' &&
-				typeof parsed.apiKey === 'string' &&
-				parsed.apiKey.trim().length > 0;
+				typeof request.provider === 'string' &&
+				request.provider !== 'chatgpt' &&
+				typeof request.apiKey === 'string' &&
+				request.apiKey.trim().length > 0;
 			const hasPersonalChatGPT =
-				parsed.provider === 'chatgpt' &&
-				typeof parsed.connectionId === 'string' &&
-				parsed.connectionId.trim().length > 0 &&
-				parsed.connectionId !== HOST_CONNECTION_ID;
+				request.provider === 'chatgpt' &&
+				typeof request.connectionId === 'string' &&
+				request.connectionId.trim().length > 0 &&
+				request.connectionId !== HOST_CONNECTION_ID;
 			const usePersonal =
 				explicitPersonal || (!explicitHost && (hasPersonalApiKey || hasPersonalChatGPT));
 
 			if (host && !usePersonal) {
-				const {
-					reasoning: _reasoning,
-					apiKey: _apiKey,
-					usePersonalAI: _usePersonalAI,
-					...rest
-				} = record;
-				body = {
-					...rest,
-					provider: 'chatgpt',
-					model: host.model,
-					connectionId: host.accountId
-				};
-				parsed = parseAIRequest(body, event.request.signal);
+				request = withHostAIOverride(request, host, event.request.signal);
 				usingHostAI = true;
 				hostTarget = { userId: host.userId, accountId: host.accountId };
 			} else if (!host && explicitHost) {
@@ -93,10 +91,10 @@ export const POST: RequestHandler = async (event) => {
 			consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 		};
 
-		isChatGPTProvider = parsed.provider === 'chatgpt' && !isSearch;
+		isChatGPTProvider = request.provider === 'chatgpt' && !isSearch;
 
 		if (isChatGPTProvider) {
-			const accountId = parsed.connectionId?.trim() ?? '';
+			const accountId = request.connectionId?.trim() ?? '';
 			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');
 			if (!usingHostAI && accountId === HOST_CONNECTION_ID) {
 				throw new ApiError(
@@ -116,10 +114,39 @@ export const POST: RequestHandler = async (event) => {
 					'chatgpt_account_not_found'
 				);
 			}
-			validateAIRequest(body, {
+			const validatedRequest = validateAIRequest(request, {
 				signal: event.request.signal,
 				requireRouteConnectionId: true
 			});
+			if (request.action === 'capture') {
+				const result = await runAIRequest(
+					validatedRequest,
+					event.fetch,
+					options.pageFetcher,
+					undefined,
+					event.request.signal,
+					consumeQuotaOnce,
+					(execute) =>
+						withChatGPTConnection(
+							targetUserId,
+							targetAccountId,
+							event.fetch,
+							(resolved) =>
+								execute(
+									{
+										accessToken: resolved.accessToken,
+										codex: resolved.codex,
+										catalogFetcher: event.fetch
+									},
+									resolved.fetcher
+								),
+							{ sharedHost: usingHostAI }
+						)
+				);
+				return Response.json(result, {
+					headers: { 'cache-control': 'no-store' }
+				});
+			}
 			consumeQuotaOnce();
 			const result = await withChatGPTConnection(
 				targetUserId,
@@ -127,9 +154,9 @@ export const POST: RequestHandler = async (event) => {
 				event.fetch,
 				(resolved) =>
 					runAIRequest(
-						body,
+						validatedRequest,
 						resolved.fetcher,
-						undefined,
+						options.pageFetcher,
 						{
 							accessToken: resolved.accessToken,
 							codex: resolved.codex,
@@ -145,15 +172,15 @@ export const POST: RequestHandler = async (event) => {
 			});
 		}
 
-		validateAIRequest(body, {
+		const validatedRequest = validateAIRequest(request, {
 			signal: event.request.signal,
 			requireRouteConnectionId: true
 		});
 		return Response.json(
 			await runAIRequest(
-				body,
+				validatedRequest,
 				event.fetch,
-				undefined,
+				options.pageFetcher,
 				undefined,
 				event.request.signal,
 				consumeQuotaOnce

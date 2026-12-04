@@ -7,7 +7,8 @@ import {
 	MAX_AI_PHOTO_INPUT_BYTES,
 	MAX_COVER_BYTES,
 	prepareAIPhoto,
-	prepareCover
+	prepareCover,
+	prepareCoverFromDataUrl
 } from '../src/lib/cover-upload.ts';
 
 type MockOptions = {
@@ -266,4 +267,40 @@ test('prepareCover keeps existing 10 MB input limit, 1200px edge, and 300 KB out
 	assert.equal(state.canvasHeight, 600);
 	assert.deepEqual(state.qualities, [0.85, 0.7]);
 	assert.equal(state.bitmapClosed, 1);
+});
+
+test('prepareCoverFromDataUrl re-encodes attached import data URLs into 1200px JPEG blobs under 300 KB and rejects invalid payloads', async (t) => {
+	const validPngDataUrl = `data:image/png;base64,${Buffer.from('fake-png-bytes').toString('base64')}`;
+	const state = installPhotoMocks(t, {
+		bitmapWidth: 1600,
+		bitmapHeight: 1200,
+		blobSizeForQuality: (quality) => (quality > 0.7 ? MAX_COVER_BYTES + 25 : 180_000)
+	});
+
+	const coverBlob = await prepareCoverFromDataUrl(validPngDataUrl);
+	assert.equal(coverBlob.type, 'image/jpeg');
+	assert.equal(coverBlob.size, 180_000);
+	assert.equal(state.canvasWidth, 1200);
+	assert.equal(state.canvasHeight, 900);
+	assert.deepEqual(state.qualities, [0.85, 0.7]);
+	assert.equal(state.bitmapClosed, 1);
+
+	const invalidState = installPhotoMocks(t);
+	await assert.rejects(
+		prepareCoverFromDataUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='),
+		/Choose a JPG, PNG, or WebP photo\./
+	);
+	for (const badDataUrl of [
+		'',
+		'https://images.example.com/photo.jpg',
+		'data:image/jpeg;base64,',
+		'data:image/jpeg;base64,not valid base64$$$',
+		`data:image/jpeg;base64,${'A'.repeat(MAX_AI_PHOTO_DATA_URL_LENGTH)}`
+	]) {
+		await assert.rejects(
+			prepareCoverFromDataUrl(badDataUrl),
+			/Could not read that photo\. Try another file\./
+		);
+	}
+	assert.equal(invalidState.decodeCalls, 0);
 });
