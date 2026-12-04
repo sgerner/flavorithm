@@ -5,6 +5,7 @@ import type { AppState } from '#lib/types.ts';
 
 function isPublicHttpsUrl(value: string): boolean {
 	if (!value) return true;
+	if (!/^[\u0000-\u0020]*https:/i.test(value)) return false;
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && !url.username && !url.password;
@@ -49,6 +50,7 @@ export const recipeSchema = z.object({
 	steps: z.array(z.string().max(10_000)).max(200),
 	nutrition: nutritionSchema,
 	source: publicUrlSchema.optional(),
+	sourceName: z.string().trim().min(1).max(200).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
