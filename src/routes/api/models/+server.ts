@@ -6,6 +6,7 @@ import { ApiError } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
 import {
 	AIRequestError,
+	getCompactPublicModelCatalogJson,
 	getPublicModelCatalog,
 	resolveChatGPTModelCatalog
 } from '#lib/server/ai.ts';
@@ -72,8 +73,11 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 				headers: { 'cache-control': 'no-store' }
 			});
 		}
-		return Response.json(await getPublicModelCatalog(fetch, request?.signal), {
-			headers: { 'cache-control': 'private, max-age=3600' }
+		return new Response(await getCompactPublicModelCatalogJson(fetch, request?.signal), {
+			headers: {
+				'content-type': 'application/json',
+				'cache-control': 'private, max-age=3600'
+			}
 		});
 	} catch (error) {
 		return mapSignedInAIRouteError(error, {
