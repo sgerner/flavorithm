@@ -268,6 +268,797 @@ test('edits staged during an in-flight save are rebased and then synced without 
 	assert.equal(sync.state.preferences.allergies, 'walnuts');
 });
 
+test('undo reverts staged during an in-flight PUT retain a fresh writeId, rebase, and restore server state', async () => {
+	const user = makeUser();
+	const base = createNewUserState();
+	base.shopping.push(
+		{ id: 'milk', name: 'whole milk', quantity: 1, unit: 'gallon', checked: false },
+		{ id: 'lemons', name: 'lemons', quantity: 4, unit: 'piece', checked: false }
+	);
+	const removedMilk = structuredClone(base);
+	removedMilk.shopping = removedMilk.shopping.filter((item) => item.id !== 'milk');
+
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	const secondPut = deferred<void>();
+	let server = structuredClone(base);
+	let putCount = 0;
+	const sync = harness({
+		user,
+		reactiveStage: true,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: new Proxy(structuredClone(server), {}),
+				etag: putCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				putCount += 1;
+				server = requireValidState(state);
+				if (putCount === 1) {
+					return firstPut.promise;
+				}
+				secondPut.resolve();
+				return { state: new Proxy(structuredClone(server), {}), etag: 'v3' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, new Proxy(structuredClone(base), {}), 'v1');
+	await Promise.resolve();
+	sync.state = removedMilk;
+	sync.controller.stage(removedMilk);
+	const journalKey = [...sync.storage.values.keys()].find((key) =>
+		key.startsWith('flavorithm-pending-journal:')
+	);
+	assert.ok(journalKey);
+	const initialWriteId = JSON.parse(sync.storage.getItem(journalKey) || '{}').writeId;
+
+	const inFlight = sync.controller.sync();
+	for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCount, 1);
+	sync.setStates.length = 0;
+
+	// Simulate toastUndo restoring a Svelte proxy-wrapped snapshot while PUT /api/state is in flight.
+	sync.state = base;
+	sync.controller.stage(new Proxy(structuredClone(base), {}));
+	const revertRaw = sync.storage.getItem(journalKey);
+	assert.ok(revertRaw, 'in-flight undo revert must stay in the local journal');
+	const revertEntry = JSON.parse(revertRaw);
+	assert.notEqual(revertEntry.writeId, initialWriteId);
+	assert.deepEqual(
+		revertEntry.local.shopping.map((item: { id: string }) => item.id),
+		['milk', 'lemons']
+	);
+
+	firstPut.resolve({ state: new Proxy(structuredClone(removedMilk), {}), etag: 'v2' });
+	await inFlight;
+	await secondPut.promise;
+	for (let attempt = 0; attempt < 20 && sync.controller.snapshot(); attempt += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	assert.equal(putCount, 2);
+	assert.equal(
+		sync.setStates.some((snapshot) => !snapshot.shopping.some((item) => item.id === 'milk')),
+		false,
+		'UI state must never reset to the undone deletion when the first PUT finishes'
+	);
+	assert.deepEqual(
+		sync.state.shopping.map((item) => item.id),
+		['milk', 'lemons']
+	);
+	assert.deepEqual(
+		server.shopping.map((item) => item.id),
+		['milk', 'lemons']
+	);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.storage.getItem(journalKey), null);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '');
+});
+
+test('double-toggling back to serverState during an in-flight PUT retires the slot without a second PUT', async () => {
+	const user = makeUser();
+	const base = createNewUserState();
+	base.shopping.push({
+		id: 'eggs',
+		name: 'eggs',
+		quantity: 12,
+		unit: 'piece',
+		checked: false
+	});
+	const checkedEggs = structuredClone(base);
+	checkedEggs.shopping[0].checked = true;
+
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	let server = structuredClone(base);
+	let getCount = 0;
+	let putCount = 0;
+	const sync = harness({
+		user,
+		reactiveStage: true,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCount += 1;
+				return {
+					state: structuredClone(server),
+					etag: putCount === 0 ? 'v1' : 'v2',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (state) => {
+				putCount += 1;
+				server = requireValidState(state);
+				if (putCount === 1) return firstPut.promise;
+				return { state: structuredClone(server), etag: 'v3' };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'v1');
+	await Promise.resolve();
+	sync.state = checkedEggs;
+	sync.controller.stage(checkedEggs);
+
+	const inFlight = sync.controller.sync();
+	for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCount, 1);
+
+	// Uncheck back to base, then check again while the first PUT is still in flight.
+	sync.state = base;
+	sync.controller.stage(base);
+	sync.state = checkedEggs;
+	sync.controller.stage(checkedEggs);
+
+	firstPut.resolve({ state: structuredClone(checkedEggs), etag: 'v2' });
+	await inFlight;
+	for (let tick = 0; tick < 10; tick += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	assert.equal(getCount, 1);
+	assert.equal(putCount, 1);
+	assert.equal(sync.state.shopping[0]?.checked, true);
+	assert.equal(server.shopping[0]?.checked, true);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(
+		[...sync.storage.values.keys()].filter((key) => key.startsWith('flavorithm-pending-journal:'))
+			.length,
+		0
+	);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '');
+});
+
+test('reverting to baseline during an in-flight GET error or conflict retires own, while PUT errors retain own', async () => {
+	const user = makeUser();
+	const base = createNewUserState();
+	const edited = structuredClone(base);
+	edited.preferences.maxTime = 20;
+
+	// 1. GET network error after in-flight revert retires own without leaving phantom pending state.
+	const failingGet = deferred<{
+		state: AppState;
+		etag: string;
+		userId: string;
+		householdId: string;
+	}>();
+	let puts = 0;
+	const getErrorSync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: () => failingGet.promise,
+			put: async (state) => {
+				puts += 1;
+				return { state, etag: 'v2' };
+			}
+		})
+	});
+	getErrorSync.controller.initialize(user, base, 'v1');
+	getErrorSync.state = edited;
+	getErrorSync.controller.stage(edited);
+	const inFlightGetError = getErrorSync.controller.sync();
+	await Promise.resolve();
+	getErrorSync.state = base;
+	getErrorSync.controller.stage(base);
+	assert.ok(
+		[...getErrorSync.storage.values.keys()].some((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		)
+	);
+	failingGet.reject(new Error('Network unavailable'));
+	await inFlightGetError;
+	assert.equal(puts, 0);
+	assert.equal(getErrorSync.controller.snapshot(), null);
+	assert.equal(
+		[...getErrorSync.storage.values.keys()].filter((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		).length,
+		0
+	);
+	assert.equal(getErrorSync.state.preferences.maxTime, base.preferences.maxTime);
+	assert.equal(getErrorSync.statuses.at(-1)?.pending, false);
+	assert.equal(getErrorSync.statuses.at(-1)?.error, '');
+
+	// 2. Non-saving conflict exit (GET succeeds, no PUT sent) after in-flight revert also retires own.
+	const conflictGet = deferred<{
+		state: AppState;
+		etag: string;
+		userId: string;
+		householdId: string;
+	}>();
+	const remoteConflict = structuredClone(base);
+	remoteConflict.preferences.maxTime = 60;
+	const conflictSync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: () => conflictGet.promise,
+			put: async (state) => {
+				puts += 1;
+				return { state, etag: 'v3' };
+			}
+		})
+	});
+	conflictSync.controller.initialize(user, base, 'v1');
+	conflictSync.state = edited;
+	conflictSync.controller.stage(edited);
+	const inFlightConflict = conflictSync.controller.sync();
+	await Promise.resolve();
+	conflictSync.state = base;
+	conflictSync.controller.stage(base);
+	conflictGet.resolve({
+		state: remoteConflict,
+		etag: 'v2',
+		userId: user.id,
+		householdId: user.householdId
+	});
+	await inFlightConflict;
+	assert.equal(puts, 0);
+	assert.equal(conflictSync.controller.snapshot(), null);
+	assert.equal(conflictSync.statuses.at(-1)?.pending, false);
+	assert.deepEqual(conflictSync.statuses.at(-1)?.conflicts, []);
+	assert.equal(conflictSync.statuses.at(-1)?.error, '');
+
+	// 3. If PUT was already sent before throwing, own is retained because server persistence is indeterminate.
+	const failingPut = deferred<{ state: AppState; etag: string }>();
+	let putCalls = 0;
+	const putErrorSync = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(base),
+				etag: 'v1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: () => {
+				putCalls += 1;
+				return failingPut.promise;
+			}
+		})
+	});
+	putErrorSync.controller.initialize(user, base, 'v1');
+	putErrorSync.state = edited;
+	putErrorSync.controller.stage(edited);
+	const inFlightPutError = putErrorSync.controller.sync();
+	for (let tick = 0; tick < 10 && putCalls < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCalls, 1);
+	putErrorSync.state = base;
+	putErrorSync.controller.stage(base);
+	failingPut.reject(new Error('Connection reset'));
+	await inFlightPutError;
+	assert.ok(putErrorSync.controller.snapshot());
+	assert.equal(putErrorSync.statuses.at(-1)?.pending, true);
+	assert.equal(putErrorSync.statuses.at(-1)?.error, 'Connection reset');
+});
+
+test('reverting to baseline during sync(remote) rebases onto previous local state to keep revert conflicts and deltas', async () => {
+	for (const resolution of ['local', 'remote'] as const) {
+		const user = makeUser(`user-revert-${resolution}`, `home-revert-${resolution}`);
+		const base = createNewUserState();
+		base.pantry.push({
+			id: 'garlic',
+			name: 'garlic',
+			quantity: 4,
+			unit: 'clove',
+			category: 'Produce'
+		});
+		const firstLocal = structuredClone(base);
+		firstLocal.preferences.maxTime = 20;
+		firstLocal.pantry = [];
+
+		const remoteConflict = structuredClone(base);
+		remoteConflict.preferences.maxTime = 60;
+
+		const firstPut = deferred<{ state: AppState; etag: string }>();
+		let server = structuredClone(remoteConflict);
+		let currentEtag = 'etag-2';
+		let putCount = 0;
+
+		const sync = harness({
+			user,
+			reactiveStage: true,
+			transport: () => ({
+				identity: { userId: user.id, householdId: user.householdId },
+				get: async () => ({
+					state: structuredClone(server),
+					etag: currentEtag,
+					userId: user.id,
+					householdId: user.householdId
+				}),
+				put: async (state) => {
+					putCount += 1;
+					server = requireValidState(state);
+					if (putCount === 1) return firstPut.promise;
+					currentEtag = 'etag-4';
+					return { state: structuredClone(server), etag: currentEtag };
+				}
+			})
+		});
+
+		sync.controller.initialize(user, base, 'etag-1');
+		await Promise.resolve();
+		sync.state = firstLocal;
+		sync.controller.stage(firstLocal);
+		await sync.controller.sync();
+		assert.equal(sync.statuses.at(-1)?.reviewedEtag, 'etag-2');
+		assert.deepEqual(sync.statuses.at(-1)?.conflicts, [
+			{
+				path: 'kitchen.preferences.maxTime',
+				local: 20,
+				remote: 60
+			}
+		]);
+
+		const resolvingRemote = sync.controller.sync('remote');
+		for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+			await Promise.resolve();
+		}
+		assert.equal(putCount, 1);
+
+		// Undo back to base while sync('remote') PUT (which saves maxTime: 60, pantry: []) is in flight.
+		sync.state = base;
+		sync.controller.stage(base);
+
+		currentEtag = 'etag-3';
+		firstPut.resolve({ state: structuredClone(server), etag: currentEtag });
+		await resolvingRemote;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		assert.equal(putCount, 1);
+		assert.ok(sync.controller.snapshot());
+		assert.equal(sync.statuses.at(-1)?.pending, true);
+		assert.equal(sync.statuses.at(-1)?.reviewedEtag, 'etag-3');
+		assert.deepEqual(sync.statuses.at(-1)?.conflicts, [
+			{
+				path: 'kitchen.preferences.maxTime',
+				local: 45,
+				remote: 60
+			}
+		]);
+		assert.equal(sync.state.preferences.maxTime, 45);
+		assert.deepEqual(
+			sync.state.pantry.map((item) => item.id),
+			['garlic']
+		);
+
+		await sync.controller.sync(resolution);
+		await Promise.resolve();
+		assert.equal(putCount, 2);
+		assert.equal(sync.controller.snapshot(), null);
+		assert.equal(sync.statuses.at(-1)?.pending, false);
+		assert.deepEqual(sync.statuses.at(-1)?.conflicts, []);
+		assert.equal(server.preferences.maxTime, resolution === 'local' ? 45 : 60);
+		assert.deepEqual(
+			server.pantry.map((item) => item.id),
+			['garlic'],
+			'non-conflicting revert delta (restored garlic) must be preserved under both resolutions'
+		);
+	}
+});
+
+test('in-flight reverts on compacted journals retire folded ancestors on GET failure and stay retired across refreshLease', async () => {
+	let clock = 1_000;
+	const user = makeUser('compact-revert-u', 'compact-revert-h');
+	const base = createNewUserState();
+	base.shopping.push({
+		id: 'bread',
+		name: 'sourdough bread',
+		quantity: 1,
+		unit: 'loaf',
+		checked: false
+	});
+	const stepOne = structuredClone(base);
+	stepOne.preferences.maxTime = 30;
+	const stepTwo = structuredClone(stepOne);
+	stepTwo.shopping = [];
+
+	// 1. Folded ancestor whose earlier removeItem failed does not resurrect when an in-flight revert exits via GET error.
+	const stickyAncestorStorage = memoryStorage();
+	const originalRemove = stickyAncestorStorage.removeItem;
+	let blockFirstRemove = true;
+	stickyAncestorStorage.removeItem = (key) => {
+		if (blockFirstRemove && key.startsWith('flavorithm-pending-journal:')) {
+			blockFirstRemove = false;
+			throw new Error('QuotaExceededError');
+		}
+		originalRemove(key);
+	};
+
+	const tabOne = harness({ user, storage: stickyAncestorStorage, now: () => clock });
+	tabOne.controller.initialize(user, base, 'v1');
+	tabOne.state = stepOne;
+	tabOne.controller.stage(stepOne);
+	tabOne.controller.releaseLease();
+
+	clock += 50;
+	const failingGet = deferred<{
+		state: AppState;
+		etag: string;
+		userId: string;
+		householdId: string;
+	}>();
+	const tabTwo = harness({
+		user,
+		storage: stickyAncestorStorage,
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: () => failingGet.promise,
+			put: async (state) => ({ state, etag: 'unused' })
+		})
+	});
+	assert.equal(tabTwo.controller.restore(user), true);
+	tabTwo.state = stepTwo;
+	tabTwo.controller.stage(stepTwo);
+	assert.equal(
+		[...stickyAncestorStorage.values.keys()].filter((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		).length,
+		2,
+		'blocked removeItem leaves folded ancestor in storage alongside compacted entry'
+	);
+
+	const inFlightGet = tabTwo.controller.sync();
+	await Promise.resolve();
+	clock += 10;
+	tabTwo.state = base;
+	tabTwo.controller.stage(base);
+	failingGet.reject(new Error('Offline'));
+	await inFlightGet;
+
+	assert.equal(tabTwo.controller.snapshot(), null);
+	assert.equal(
+		[...stickyAncestorStorage.values.keys()].filter((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		).length,
+		0,
+		'retiring an in-flight revert on GET error must also retire its newly exposed folded ancestor'
+	);
+	clock += 60_000;
+	tabTwo.controller.refreshLease();
+	assert.equal(tabTwo.controller.snapshot(), null);
+
+	// 2. Compacted journal reverted during in-flight PUT syncs back to base and stays retired after refreshLease.
+	const cleanStorage = memoryStorage();
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	const secondPut = deferred<void>();
+	let server = structuredClone(base);
+	let putCount = 0;
+	const writerA = harness({ user, storage: cleanStorage, now: () => clock });
+	writerA.controller.initialize(user, base, 'v1');
+	writerA.state = stepOne;
+	writerA.controller.stage(stepOne);
+	writerA.controller.releaseLease();
+
+	clock += 50;
+	const writerB = harness({
+		user,
+		storage: cleanStorage,
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: putCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				putCount += 1;
+				server = requireValidState(state);
+				if (putCount === 1) return firstPut.promise;
+				secondPut.resolve();
+				return { state: structuredClone(server), etag: 'v3' };
+			}
+		})
+	});
+	assert.equal(writerB.controller.restore(user), true);
+	writerB.state = stepTwo;
+	writerB.controller.stage(stepTwo);
+
+	const inFlightPut = writerB.controller.sync();
+	for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCount, 1);
+
+	clock += 10;
+	writerB.state = base;
+	writerB.controller.stage(base);
+
+	firstPut.resolve({ state: structuredClone(stepTwo), etag: 'v2' });
+	await inFlightPut;
+	await secondPut.promise;
+	for (let attempt = 0; attempt < 20 && writerB.controller.snapshot(); attempt += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	assert.equal(putCount, 2);
+	assert.deepEqual(
+		server.shopping.map((item) => item.id),
+		['bread']
+	);
+	assert.equal(server.preferences.maxTime, base.preferences.maxTime);
+	assert.equal(writerB.controller.snapshot(), null);
+	writerB.controller.stage(structuredClone(writerB.state), { echo: true });
+	clock += 60_000;
+	writerB.controller.refreshLease();
+	assert.equal(writerB.controller.snapshot(), null);
+	assert.equal(writerB.statuses.at(-1)?.pending, false);
+});
+
+test('multi-writer post-save cleanup still retires later acknowledged journals after an earlier writer error', async () => {
+	let clock = 1_000;
+	const user = makeUser('multi-retire-u', 'multi-retire-h');
+	const base = createNewUserState();
+	base.shopping.push({
+		id: 'milk',
+		name: 'whole milk',
+		quantity: 1,
+		unit: 'gallon',
+		checked: false
+	});
+	const editA = structuredClone(base);
+	editA.preferences.maxTime = 25;
+	const toggleA = structuredClone(base);
+	toggleA.preferences.maxTime = 30;
+	const editB = structuredClone(editA);
+	editB.shopping[0].checked = true;
+
+	// 1. Cleanup failure on writer-a does not skip retiring writer-b's acknowledged journal.
+	const cleanupStorage = memoryStorage();
+	const originalRemove = cleanupStorage.removeItem;
+	let blockWriterARemove = false;
+	const keyPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
+	const keyA = `${keyPrefix}writer-a`;
+	const keyB = `${keyPrefix}writer-b`;
+	cleanupStorage.removeItem = (key) => {
+		if (blockWriterARemove && key === keyA) {
+			throw new Error('Blocked removeItem for writer-a');
+		}
+		originalRemove(key);
+	};
+
+	const firstPut = deferred<{ state: AppState; etag: string }>();
+	let server = structuredClone(base);
+	let putCount = 0;
+
+	const writerA = harness({
+		user,
+		storage: cleanupStorage,
+		writerId: 'writer-a',
+		now: () => clock
+	});
+	writerA.controller.initialize(user, base, 'v1');
+	writerA.state = editA;
+	writerA.controller.stage(editA);
+
+	clock += 50;
+	const writerB = harness({
+		user,
+		storage: cleanupStorage,
+		writerId: 'writer-b',
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: putCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				putCount += 1;
+				server = requireValidState(state);
+				if (putCount === 1) return firstPut.promise;
+				return { state: structuredClone(server), etag: 'v3' };
+			}
+		})
+	});
+	assert.equal(writerB.controller.restore(user), true);
+	writerB.state = editB;
+	writerB.controller.stage(editB);
+	assert.ok(cleanupStorage.getItem(keyA));
+	assert.ok(cleanupStorage.getItem(keyB));
+
+	const inFlightPut = writerB.controller.sync();
+	for (let tick = 0; tick < 10 && putCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(putCount, 1);
+
+	// Both writers stage newer writeIds while PUT is in flight whose deltas are already included in editB.
+	clock += 10;
+	writerA.state = toggleA;
+	writerA.controller.stage(toggleA);
+	clock += 10;
+	writerA.state = editA;
+	writerA.controller.stage(editA);
+
+	clock += 10;
+	writerB.state = editA;
+	writerB.controller.stage(editA);
+	clock += 10;
+	writerB.state = editB;
+	writerB.controller.stage(editB);
+
+	blockWriterARemove = true;
+	firstPut.resolve({ state: structuredClone(editB), etag: 'v2' });
+	await inFlightPut;
+	for (let tick = 0; tick < 10; tick += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	assert.equal(
+		putCount,
+		1,
+		'acknowledged later writer must not trigger a redundant continuation PUT'
+	);
+	assert.equal(cleanupStorage.getItem(keyB), null, 'writer-b journal must be retired from storage');
+	assert.ok(cleanupStorage.getItem(keyA), 'writer-a journal stayed unremovable while blocked');
+	assert.equal(writerB.controller.snapshot(), null);
+	assert.equal(writerB.statuses.at(-1)?.pending, false);
+	assert.equal(
+		writerB.statuses.at(-1)?.error,
+		'The server saved these changes, but acknowledged journal entries could not be retired.'
+	);
+
+	// Once writer-a's stuck slot clears and household state unchecks milk on v3, no stale writer-b baseline causes false conflicts.
+	blockWriterARemove = false;
+	cleanupStorage.removeItem(keyA);
+	const serverV3 = structuredClone(editB);
+	serverV3.shopping[0].checked = false;
+	const reloaded = harness({ user, storage: cleanupStorage, now: () => clock });
+	reloaded.controller.initialize(user, serverV3, 'v3');
+	assert.equal(reloaded.controller.snapshot(), null);
+	assert.deepEqual(reloaded.statuses.at(-1)?.conflicts, []);
+	assert.equal(reloaded.state.shopping[0]?.checked, false);
+
+	// 2. Rebase durability failure on writer-a keeps the first error while still retiring writer-b's acknowledged journal.
+	const rebaseStorage = memoryStorage();
+	const originalSet = rebaseStorage.setItem;
+	const originalRebaseRemove = rebaseStorage.removeItem;
+	let failWriterARebase = false;
+	let failWriterCRemove = false;
+	const keyC = `${keyPrefix}writer-c`;
+	rebaseStorage.setItem = (key, value) => {
+		if (failWriterARebase && key === keyA) {
+			throw new Error('QuotaExceededError');
+		}
+		originalSet(key, value);
+	};
+	rebaseStorage.removeItem = (key) => {
+		if (failWriterCRemove && key === keyC) {
+			throw new Error('Blocked removeItem for writer-c');
+		}
+		originalRebaseRemove(key);
+	};
+
+	const secondScenarioPut = deferred<{ state: AppState; etag: string }>();
+	let secondServer = structuredClone(base);
+	let secondPutCount = 0;
+
+	clock += 100;
+	const tabA = harness({ user, storage: rebaseStorage, writerId: 'writer-a', now: () => clock });
+	tabA.controller.initialize(user, base, 'v1');
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+
+	clock += 50;
+	const tabC = harness({ user, storage: rebaseStorage, writerId: 'writer-c', now: () => clock });
+	assert.equal(tabC.controller.restore(user), true);
+	const editC = structuredClone(editA);
+	editC.preferences.allergies = 'peanuts';
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	clock += 50;
+	const tabB = harness({
+		user,
+		storage: rebaseStorage,
+		writerId: 'writer-b',
+		now: () => clock,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(secondServer),
+				etag: secondPutCount === 0 ? 'v1' : 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				secondPutCount += 1;
+				secondServer = requireValidState(state);
+				if (secondPutCount === 1) return secondScenarioPut.promise;
+				return { state: structuredClone(secondServer), etag: 'v3' };
+			}
+		})
+	});
+	assert.equal(tabB.controller.restore(user), true);
+	const editABC = structuredClone(editC);
+	editABC.shopping[0].checked = true;
+	tabB.state = editABC;
+	tabB.controller.stage(editABC);
+
+	const secondInFlight = tabB.controller.sync();
+	for (let tick = 0; tick < 10 && secondPutCount < 1; tick += 1) {
+		await Promise.resolve();
+	}
+	assert.equal(secondPutCount, 1);
+
+	// writer-a stages a genuinely newer edit (needs rebase), while writer-b and writer-c double-toggle back to editABC.
+	clock += 10;
+	const newerA = structuredClone(editA);
+	newerA.preferences.maxTime = 15;
+	tabA.state = newerA;
+	tabA.controller.stage(newerA);
+
+	clock += 10;
+	tabB.state = editC;
+	tabB.controller.stage(editC);
+	clock += 10;
+	tabB.state = editABC;
+	tabB.controller.stage(editABC);
+
+	clock += 10;
+	tabC.state = editA;
+	tabC.controller.stage(editA);
+	clock += 10;
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	failWriterARebase = true;
+	failWriterCRemove = true;
+	secondScenarioPut.resolve({ state: structuredClone(editABC), etag: 'v2' });
+	await secondInFlight;
+
+	assert.equal(
+		rebaseStorage.getItem(keyB),
+		null,
+		'writer-b acknowledged journal must still be retired'
+	);
+	assert.equal(
+		tabB.statuses.find((status) => !status.syncing && status.error !== '')?.error,
+		'Earlier edits were saved, but newer edits could not be rebased durably.',
+		'first error from writer-a rebase must be kept separately even when later retirement fails'
+	);
+});
+
 test('unresolved conflicts retain the queue until an explicit resolution is chosen', async () => {
 	const user = makeUser();
 	const base = createNewUserState();
