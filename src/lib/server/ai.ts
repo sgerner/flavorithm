@@ -127,7 +127,7 @@ const RecipeInputSchema = z.object({
 	hidden: z.boolean().optional()
 });
 
-const AIRequestSchema = z
+export const AIRequestSchema = z
 	.object({
 		action: z.enum(['generate', 'vision', 'nutrition', 'search', 'capture', 'chat']),
 		provider: z
@@ -579,17 +579,134 @@ function isReasoningActive(
 	);
 }
 
-export function parseAIRequest(input: unknown, signal?: AbortSignal): AIRequest {
+type DeepReadonly<T> = T extends (...args: never[]) => unknown
+	? T
+	: T extends readonly (infer U)[]
+		? readonly DeepReadonly<U>[]
+		: T extends object
+			? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+			: T;
+
+export type ParsedDataImage = Readonly<{
+	mediaType: string;
+	base64: string;
+	dataUrl: string;
+	byteLength: number;
+}>;
+
+export type ParsedAIRequest = DeepReadonly<AIRequest>;
+export type ValidatedAIRequest = ParsedAIRequest & {
+	readonly parsedImage?: ParsedDataImage;
+};
+
+const parsedAIRequests = new WeakSet<ParsedAIRequest>();
+const validatedAIRequests = new WeakSet<ValidatedAIRequest>();
+
+function isParsedAIRequest(input: unknown): input is ParsedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		parsedAIRequests.has(input as ParsedAIRequest)
+	);
+}
+
+function isValidatedAIRequest(input: unknown): input is ValidatedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		validatedAIRequests.has(input as ValidatedAIRequest)
+	);
+}
+
+function deepFreeze<T>(value: T): DeepReadonly<T> {
+	if (!value || typeof value !== 'object') {
+		return value as DeepReadonly<T>;
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i += 1) {
+			deepFreeze(value[i]);
+		}
+	} else {
+		for (const key of Object.keys(value)) {
+			deepFreeze((value as Record<string, unknown>)[key]);
+		}
+	}
+	return Object.freeze(value) as DeepReadonly<T>;
+}
+
+export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRequest {
+	if (isParsedAIRequest(input)) {
+		assertRequestActive(signal);
+		return input;
+	}
+	if (isValidatedAIRequest(input)) {
+		assertRequestActive(signal);
+		const { parsedImage: _parsedImage, ...rest } = input;
+		const base = Object.freeze(rest) as ParsedAIRequest;
+		parsedAIRequests.add(base);
+		return base;
+	}
 	const parsed = AIRequestSchema.safeParse(input);
 	if (!parsed.success) throw new AIRequestError('Invalid AI request.');
 	assertRequestActive(signal);
-	return parsed.data;
+	const frozen = deepFreeze(parsed.data);
+	parsedAIRequests.add(frozen);
+	return frozen;
+}
+
+export function withHostAIOverride(
+	input: unknown,
+	host: { model: string; accountId: string },
+	signal?: AbortSignal
+): ParsedAIRequest {
+	const base = parseAIRequest(input, signal);
+	if (typeof host?.model !== 'string' || typeof host?.accountId !== 'string') {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	const model = host.model.trim();
+	if (model.length > 200 || host.accountId.length > 100) {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	assertRequestActive(signal);
+	const { reasoning: _reasoning, apiKey: _apiKey, usePersonalAI: _usePersonalAI, ...rest } = base;
+	const overridden: ParsedAIRequest = Object.freeze({
+		...rest,
+		provider: 'chatgpt',
+		model,
+		connectionId: host.accountId
+	});
+	parsedAIRequests.add(overridden);
+	return overridden;
 }
 
 export function validateAIRequest(
 	input: unknown,
 	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
-): AIRequest {
+): ValidatedAIRequest {
+	if (isValidatedAIRequest(input)) {
+		assertRequestActive(options?.signal);
+		if (input.action === 'search') {
+			const searchKey =
+				typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
+			if (!searchKey) {
+				throw new AIRequestError(
+					'Recipe search is not configured on this installation. Ask the server operator to enable online recipe search.',
+					503
+				);
+			}
+		} else if (options?.requireRouteConnectionId && input.provider === 'chatgpt') {
+			if (!input.connectionId?.trim()) {
+				throw new AIRequestError('Select a connected ChatGPT account.');
+			}
+			if (!input.model?.trim()) {
+				throw new AIRequestError('A provider, model, and API key are required.');
+			}
+		}
+		return input;
+	}
+
 	const request = parseAIRequest(input, options?.signal);
 
 	if (request.action === 'search') {
@@ -601,8 +718,12 @@ export function validateAIRequest(
 				503
 			);
 		}
-		return request;
+		const snapshot: ValidatedAIRequest = Object.freeze({ ...request });
+		validatedAIRequests.add(snapshot);
+		return snapshot;
 	}
+
+	let parsedImage: ParsedDataImage | undefined;
 
 	if (request.action === 'capture') {
 		const explicitUrl = request.url?.trim() || undefined;
@@ -611,7 +732,7 @@ export function validateAIRequest(
 			throw new AIRequestError('Add recipe text, a photo, or a recipe URL to create a draft.');
 		}
 		if (request.image) {
-			const image = parseDataImage(request.image);
+			const image = aiValidation.parseDataImage(request.image);
 			if (image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 				throw new AIRequestError('Recipe photos must be 5 MB or smaller.', 413);
 			}
@@ -621,6 +742,7 @@ export function validateAIRequest(
 					413
 				);
 			}
+			parsedImage = image;
 		}
 		const promptText = request.prompt ?? '';
 		if (explicitUrl) {
@@ -676,7 +798,7 @@ export function validateAIRequest(
 	}
 
 	if (request.action === 'vision') {
-		const image = parseDataImage(request.image);
+		const image = aiValidation.parseDataImage(request.image);
 		if (image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 			throw new AIRequestError('Ingredient photos must be 5 MB or smaller.', 413);
 		}
@@ -686,6 +808,7 @@ export function validateAIRequest(
 				413
 			);
 		}
+		parsedImage = image;
 	} else if (request.action === 'chat') {
 		if (!request.messages?.length || request.messages.at(-1)?.role !== 'user' || !request.context) {
 			throw new AIRequestError(
@@ -702,7 +825,17 @@ export function validateAIRequest(
 		}
 	}
 
-	return request;
+	const frozenImage = parsedImage
+		? Object.isFrozen(parsedImage)
+			? parsedImage
+			: Object.freeze({ ...parsedImage })
+		: undefined;
+	const snapshot: ValidatedAIRequest = Object.freeze({
+		...request,
+		...(frozenImage ? { parsedImage: frozenImage } : {})
+	});
+	validatedAIRequests.add(snapshot);
+	return snapshot;
 }
 
 export type ChatGPTConnectionContext = {
@@ -724,7 +857,10 @@ export async function runAIRequest(
 	onValidated?: () => void,
 	connectionRunner?: ChatGPTConnectionRunner
 ) {
-	const request = validateAIRequest(input, { signal: requestSignal });
+	assertRequestActive(requestSignal);
+	const request = isValidatedAIRequest(input)
+		? input
+		: validateAIRequest(input, { signal: requestSignal });
 	const requestFetcher = withRequestSignal(fetcher, requestSignal);
 	let validatedNotified = false;
 	const notifyValidated = () => {
@@ -797,7 +933,6 @@ export async function runAIRequest(
 					requestSignal,
 					notifyValidated
 				);
-				request.reasoning = validatedCapture.reasoning;
 				notifyValidated();
 				assertRequestActive(requestSignal);
 				return callProvider(
@@ -829,11 +964,13 @@ export async function runAIRequest(
 		requestSignal,
 		notifyValidated
 	);
-	request.reasoning = validated.reasoning;
-	const { provider, selectedModel, selectedApiKey, reasoningActive } = validated;
+	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } = validated;
 
 	const prompt = buildPrompt(request);
-	const image = request.action === 'vision' ? parseDataImage(request.image) : undefined;
+	const image =
+		request.action === 'vision'
+			? (request.parsedImage ?? aiValidation.parseDataImage(request.image))
+			: undefined;
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Ingredient photos must be 5 MB or smaller.', 413);
 	}
@@ -847,7 +984,7 @@ export async function runAIRequest(
 		prompt,
 		image,
 		requestFetcher,
-		request.reasoning,
+		reasoning,
 		reasoningActive,
 		requestSignal
 	);
@@ -1020,7 +1157,7 @@ async function validateProviderAndReasoning(
 	return { provider, selectedModel, selectedApiKey, reasoning, reasoningActive };
 }
 
-function buildPrompt(request: AIRequest): string {
+function buildPrompt(request: ParsedAIRequest): string {
 	switch (request.action) {
 		case 'chat': {
 			if (!request.messages?.length || request.messages.at(-1)?.role !== 'user' || !request.context)
@@ -1081,7 +1218,9 @@ function buildPrompt(request: AIRequest): string {
 	}
 }
 
-function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 'id'>[] {
+function projectPantry(
+	pantry: ReadonlyArray<DeepReadonly<Omit<Ingredient, 'id'>>>
+): Omit<Ingredient, 'id'>[] {
 	return pantry.slice(0, 300).map(({ name, quantity, unit, category, expires }) => ({
 		name,
 		quantity,
@@ -1091,13 +1230,13 @@ function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 
 	}));
 }
 
-function projectPreferences(preferences: Preferences): Preferences {
+function projectPreferences(preferences: DeepReadonly<Preferences>): Preferences {
 	return {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
 		maxTime: preferences.maxTime,
 		complexity: preferences.complexity,
-		cuisines: preferences.cuisines ?? [],
+		cuisines: preferences.cuisines ? [...preferences.cuisines] : [],
 		theme: preferences.theme,
 		dark: preferences.dark,
 		provider: preferences.provider,
@@ -1105,9 +1244,18 @@ function projectPreferences(preferences: Preferences): Preferences {
 	};
 }
 
-function projectRecipe(
-	recipe: Omit<Recipe, 'id'> & { id?: string }
-): Omit<Recipe, 'id' | 'image' | 'source' | 'rating' | 'saved'> {
+function projectRecipe(recipe: DeepReadonly<Omit<Recipe, 'id'> & { id?: string }>): {
+	title: string;
+	description: string;
+	time: number;
+	servings: number;
+	difficulty: string;
+	cuisine: string;
+	tags: readonly string[];
+	ingredients: ReadonlyArray<DeepReadonly<Recipe['ingredients'][number]>>;
+	steps: readonly string[];
+	nutrition: DeepReadonly<Recipe['nutrition']>;
+} {
 	return {
 		title: recipe.title,
 		description: recipe.description,
@@ -1122,27 +1270,56 @@ function projectRecipe(
 	};
 }
 
-function parseDataImage(image: string | undefined) {
+function decodeBase64Sextet(code: number): number {
+	if (code >= 65 && code <= 90) return code - 65;
+	if (code >= 97 && code <= 122) return code - 71;
+	if (code >= 48 && code <= 57) return code + 4;
+	if (code === 43) return 62;
+	if (code === 47) return 63;
+	return -1;
+}
+
+export function parseDataImage(image: string | undefined): ParsedDataImage {
 	if (!image) throw new AIRequestError('An image is required for ingredient recognition.');
 	if (image.length > MAX_IMAGE_DATA_LENGTH) throw new AIRequestError('Image is too large.');
-	const match = /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(image);
-	if (!match)
+	const headerMatch = /^data:image\/(png|jpe?g|webp|gif);base64,/i.exec(image.slice(0, 24));
+	if (!headerMatch) {
 		throw new AIRequestError('Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.');
-	const decodedImage = Buffer.from(match[2], 'base64');
+	}
+	const base64 = image.slice(headerMatch[0].length);
+	let padLength = 0;
+	if (base64.endsWith('==')) padLength = 2;
+	else if (base64.endsWith('=')) padLength = 1;
+	const unpaddedLength = base64.length - padLength;
 	if (
-		!decodedImage.byteLength ||
-		decodedImage.toString('base64').replace(/=+$/, '') !== match[2].replace(/=+$/, '')
+		unpaddedLength === 0 ||
+		/[^A-Za-z0-9+/]/.test(padLength > 0 ? base64.slice(0, unpaddedLength) : base64)
 	) {
+		throw new AIRequestError('Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.');
+	}
+	const remainder = unpaddedLength % 4;
+	if (remainder === 1 || (padLength > 0 && base64.length % 4 !== 0)) {
 		throw new AIRequestError('Image data is not valid base64.');
 	}
-	const mediaType = match[1].toLowerCase().replace('jpg', 'jpeg');
-	return {
+	if (remainder === 2 && (decodeBase64Sextet(base64.charCodeAt(unpaddedLength - 1)) & 0x0f) !== 0) {
+		throw new AIRequestError('Image data is not valid base64.');
+	}
+	if (remainder === 3 && (decodeBase64Sextet(base64.charCodeAt(unpaddedLength - 1)) & 0x03) !== 0) {
+		throw new AIRequestError('Image data is not valid base64.');
+	}
+	const rawMediaType = headerMatch[1].toLowerCase();
+	const mediaType = rawMediaType === 'jpg' ? 'jpeg' : rawMediaType;
+	return Object.freeze({
 		mediaType: `image/${mediaType}`,
-		base64: match[2],
+		base64,
 		dataUrl: image,
-		byteLength: decodedImage.byteLength
-	};
+		byteLength: Math.floor((unpaddedLength * 3) / 4)
+	});
 }
+
+export const aiValidation = {
+	parseDataImage
+};
 
 const underlyingFetchers = new WeakMap<Fetcher, Fetcher>();
 
@@ -1923,6 +2100,21 @@ function invalidProviderResult() {
 	);
 }
 
+export function normalizeRecipeSearchQuery(rawPrompt: string): string {
+	const terms = rawPrompt
+		.slice(0, 2000)
+		.trim()
+		.replace(/^use these ingredients first, prioritizing them because they are expiring:\s*/i, '')
+		.replace(/^build practical recipes around what is currently in my pantry:\s*(.*?)\.?$/is, '$1')
+		.replace(
+			/\.\s*build a practical recipe that uses as much of them as possible while following my preferences\.?$/i,
+			''
+		)
+		.trim();
+	if (!terms) return 'seasonal weeknight recipes';
+	return /\brecipes?\b/i.test(terms) ? terms : `${terms} recipe`;
+}
+
 async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: AbortSignal) {
 	const searchKey = typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
 	if (!searchKey) {
@@ -1932,7 +2124,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 		);
 	}
 	const url = new URL('https://api.search.brave.com/res/v1/web/search');
-	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
+	url.searchParams.set('q', normalizeRecipeSearchQuery(prompt));
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
 	const body = await fetchJsonUpstream(
@@ -2327,7 +2519,7 @@ export function shouldFallbackFromRecipeWebpageFailure(
 }
 
 async function captureRecipe(
-	request: AIRequest,
+	request: ValidatedAIRequest,
 	pageFetcher: SecureRecipePageFetcher,
 	executeModelCall: (
 		prompt: string,
@@ -2335,7 +2527,8 @@ async function captureRecipe(
 	) => Promise<unknown>,
 	requestSignal?: AbortSignal
 ) {
-	const image = request.image ? parseDataImage(request.image) : undefined;
+	const image =
+		request.parsedImage ?? (request.image ? aiValidation.parseDataImage(request.image) : undefined);
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Recipe photos must be 5 MB or smaller.', 413);
 	}
@@ -3331,19 +3524,13 @@ function isRecipeNode(value: Record<string, unknown>) {
 
 function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedRecipeData | undefined {
 	const title = scalarText(value.name);
-	const ingredients = Array.isArray(value.recipeIngredient)
-		? value.recipeIngredient
-				.filter((item): item is string => typeof item === 'string')
-				.slice(0, 60)
-				.map((item) => item.trim().slice(0, 200))
-				.filter(Boolean)
-		: [];
+	const ingredients = extractStructuredIngredients(value.recipeIngredient ?? value.ingredients);
 	const steps = flattenInstructionText(value.recipeInstructions)
 		.slice(0, 40)
 		.map((item) => item.slice(0, 10_000));
 	if (!title || ingredients.length === 0 || steps.length === 0) return undefined;
 	const image = extractImageUrl(value.image);
-	const yieldText = scalarText(value.recipeYield).slice(0, 100);
+	const yieldText = extractStructuredYield(value.recipeYield).slice(0, 200);
 	const nutritionRecord =
 		value.nutrition && typeof value.nutrition === 'object' && !Array.isArray(value.nutrition)
 			? (value.nutrition as Record<string, unknown>)
@@ -3496,7 +3683,7 @@ type MicrodataScope = {
 	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
 	propNames: string[];
 	parentScope?: MicrodataScope;
-	parentInstructionCapture?: MicrodataPropCapture;
+	parentListCapture?: MicrodataPropCapture;
 };
 
 type MicrodataPropCapture = {
@@ -3654,6 +3841,10 @@ function isInstructionPropList(propNames: readonly string[]): boolean {
 	return propNames.includes('recipeInstructions') || propNames.includes('instructions');
 }
 
+function isIngredientPropList(propNames: readonly string[]): boolean {
+	return propNames.includes('recipeIngredient') || propNames.includes('ingredients');
+}
+
 function isStepLikeScope(scope: MicrodataScope): boolean {
 	const rawTypes = Array.isArray(scope.record['@type'])
 		? scope.record['@type']
@@ -3670,6 +3861,45 @@ function isStepLikeScope(scope: MicrodataScope): boolean {
 		scope.propNames.includes('instructions') ||
 		scope.propNames.includes('itemListElement') ||
 		scope.propNames.includes('step')
+	);
+}
+
+function shouldFallbackScopeText(scope: MicrodataScope): boolean {
+	if (
+		scope.record.text !== undefined ||
+		scope.record.name !== undefined ||
+		scope.record.value !== undefined ||
+		scope.record.minValue !== undefined ||
+		scope.record.maxValue !== undefined ||
+		scope.record.amount !== undefined ||
+		scope.record.quantity !== undefined ||
+		scope.record.itemListElement !== undefined ||
+		scope.record.item !== undefined
+	) {
+		return false;
+	}
+	if (isStepLikeScope(scope)) return true;
+	const rawTypes = Array.isArray(scope.record['@type'])
+		? scope.record['@type']
+		: [scope.record['@type']];
+	if (
+		rawTypes.some(
+			(type) =>
+				typeof type === 'string' && /^(?:PropertyValue|QuantitativeValue|ListItem)$/i.test(type)
+		)
+	) {
+		return true;
+	}
+	return (
+		scope.propNames.includes('recipeIngredient') ||
+		scope.propNames.includes('ingredients') ||
+		scope.propNames.includes('recipeYield') ||
+		scope.propNames.includes('yield') ||
+		scope.propNames.includes('item') ||
+		scope.propNames.includes('servingSize') ||
+		Object.values(STRUCTURED_NUTRITION_FIELDS)
+			.flat()
+			.some((field) => scope.propNames.includes(field))
 	);
 }
 
@@ -3731,21 +3961,35 @@ function findMicrodataRecipeRecord(
 			} else {
 				const text = normalizeHtmlText(entry.propCapture.textBuffer);
 				if (text) {
-					const enclosingInstructionCapture = activePropCaptures.findLast(
+					const enclosingListCapture = activePropCaptures.findLast(
 						(candidate) =>
 							candidate.targetScope === entry.propCapture!.targetScope &&
-							isInstructionPropList(candidate.propNames)
+							(isInstructionPropList(candidate.propNames) ||
+								isIngredientPropList(candidate.propNames))
 					);
 					const isChildInstructionProp =
 						entry.propCapture.propNames.includes('recipeInstructions') ||
 						entry.propCapture.propNames.includes('instructions') ||
 						entry.propCapture.propNames.includes('itemListElement') ||
 						entry.propCapture.propNames.includes('step');
-					if (enclosingInstructionCapture && isChildInstructionProp) {
-						enclosingInstructionCapture.nestedItems.push(text);
-					} else if (isInstructionPropList(entry.propCapture.propNames) && text.includes('\n')) {
-						for (const stepLine of text.split(/\n+/)) {
-							const cleaned = stepLine.trim();
+					const isChildIngredientProp =
+						entry.propCapture.propNames.includes('recipeIngredient') ||
+						entry.propCapture.propNames.includes('ingredients') ||
+						entry.propCapture.propNames.includes('itemListElement') ||
+						entry.propCapture.propNames.includes('item');
+					if (
+						enclosingListCapture &&
+						((isInstructionPropList(enclosingListCapture.propNames) && isChildInstructionProp) ||
+							(isIngredientPropList(enclosingListCapture.propNames) && isChildIngredientProp))
+					) {
+						enclosingListCapture.nestedItems.push(text);
+					} else if (
+						(isInstructionPropList(entry.propCapture.propNames) ||
+							isIngredientPropList(entry.propCapture.propNames)) &&
+						text.includes('\n')
+					) {
+						for (const lineItem of text.split(/\n+/)) {
+							const cleaned = lineItem.trim();
 							if (cleaned) {
 								addMicrodataProperty(
 									entry.propCapture.targetScope.record,
@@ -3773,12 +4017,7 @@ function findMicrodataRecipeRecord(
 	};
 
 	const finalizeScope = (scope: MicrodataScope) => {
-		if (
-			isStepLikeScope(scope) &&
-			scope.record.text === undefined &&
-			scope.record.itemListElement === undefined &&
-			scope.record.name === undefined
-		) {
+		if (shouldFallbackScopeText(scope)) {
 			const ownText = normalizeHtmlText(scope.textBuffer);
 			if (ownText) scope.record.text = ownText;
 		}
@@ -3787,8 +4026,17 @@ function findMicrodataRecipeRecord(
 			scope.propNames.includes('step') ||
 			scope.propNames.includes('recipeInstructions') ||
 			scope.propNames.includes('instructions');
-		if (scope.parentInstructionCapture && isInstructionChild) {
-			scope.parentInstructionCapture.nestedItems.push(scope.record);
+		const isIngredientChild =
+			scope.propNames.includes('itemListElement') ||
+			scope.propNames.includes('item') ||
+			scope.propNames.includes('recipeIngredient') ||
+			scope.propNames.includes('ingredients');
+		if (
+			scope.parentListCapture &&
+			((isInstructionPropList(scope.parentListCapture.propNames) && isInstructionChild) ||
+				(isIngredientPropList(scope.parentListCapture.propNames) && isIngredientChild))
+		) {
+			scope.parentListCapture.nestedItems.push(scope.record);
 		} else if (scope.parentScope && scope.propNames.length > 0) {
 			addMicrodataProperty(scope.parentScope.record, scope.propNames, scope.record);
 		}
@@ -3874,10 +4122,12 @@ function findMicrodataRecipeRecord(
 			if (types.length === 1) record['@type'] = types[0];
 			else if (types.length > 1) record['@type'] = types;
 
-			const parentInstructionCapture = parentScope
+			const parentListCapture = parentScope
 				? activePropCaptures.findLast(
 						(candidate) =>
-							candidate.targetScope === parentScope && isInstructionPropList(candidate.propNames)
+							candidate.targetScope === parentScope &&
+							(isInstructionPropList(candidate.propNames) ||
+								isIngredientPropList(candidate.propNames))
 					)
 				: undefined;
 
@@ -3886,7 +4136,7 @@ function findMicrodataRecipeRecord(
 				textBuffer: createHtmlTextBuffer(),
 				propNames,
 				parentScope,
-				parentInstructionCapture
+				parentListCapture
 			};
 			allScopes.push(newScope);
 
@@ -3946,6 +4196,224 @@ function extractTagList(value: unknown): string[] {
 		.map((entry) => entry.trim().slice(0, 100))
 		.filter(Boolean)
 		.slice(0, 30);
+}
+
+const SCHEMA_UNIT_CODE_MAP: Record<string, string> = {
+	grm: 'g',
+	kgm: 'kg',
+	mgm: 'mg',
+	onz: 'oz',
+	lbr: 'lb',
+	mlt: 'ml',
+	ltr: 'l',
+	g21: 'cup',
+	g24: 'tbsp',
+	g25: 'tsp',
+	oza: 'fl oz',
+	pti: 'pt',
+	qti: 'qt',
+	gll: 'gal',
+	c62: 'each',
+	h87: 'each',
+	ea: 'each',
+	nar: 'each',
+	niu: 'each',
+	pk: 'package',
+	bg: 'bag',
+	bx: 'box',
+	bo: 'bottle',
+	jr: 'jar',
+	ca: 'can',
+	sl: 'slice',
+	bh: 'bunch'
+};
+
+function resolveSchemaUnitLabel(record: Record<string, unknown>): string {
+	const unitText = scalarText(record.unitText ?? record.unitName ?? record.unit ?? '').trim();
+	if (unitText) {
+		const mapped = SCHEMA_UNIT_CODE_MAP[unitText.toLowerCase()];
+		return mapped ?? unitText;
+	}
+	const rawCode = scalarText(record.unitCode ?? '').trim();
+	if (!rawCode) return '';
+	const shortCode = rawCode.includes('/') ? (rawCode.split('/').pop() ?? rawCode) : rawCode;
+	return SCHEMA_UNIT_CODE_MAP[shortCode.toLowerCase()] ?? shortCode;
+}
+
+function extractQuantitativeAmount(record: Record<string, unknown>): string {
+	const directValue = record.value ?? record.amount ?? record.quantity;
+	if (
+		directValue !== undefined &&
+		directValue !== null &&
+		typeof directValue !== 'object' &&
+		typeof directValue !== 'boolean'
+	) {
+		const rawVal = String(directValue).trim();
+		if (rawVal) return rawVal;
+	}
+	const minText =
+		record.minValue !== undefined &&
+		record.minValue !== null &&
+		typeof record.minValue !== 'object' &&
+		typeof record.minValue !== 'boolean'
+			? String(record.minValue).trim()
+			: '';
+	const maxText =
+		record.maxValue !== undefined &&
+		record.maxValue !== null &&
+		typeof record.maxValue !== 'object' &&
+		typeof record.maxValue !== 'boolean'
+			? String(record.maxValue).trim()
+			: '';
+	if (minText && maxText) {
+		return minText === maxText ? minText : `${minText}-${maxText}`;
+	}
+	if (minText || maxText) return minText || maxText;
+	return '';
+}
+
+function appendUnitWithoutDuplicating(amount: string, unit: string): string {
+	const cleanAmount = amount.trim();
+	const cleanUnit = unit.trim();
+	if (!cleanUnit) return cleanAmount;
+	if (!cleanAmount) return cleanUnit;
+	const lowerAmount = cleanAmount.toLowerCase();
+	const lowerUnit = cleanUnit.toLowerCase();
+	if (
+		lowerAmount.endsWith(` ${lowerUnit}`) ||
+		lowerAmount.endsWith(`-${lowerUnit}`) ||
+		(lowerAmount.endsWith(lowerUnit) && /\d$/.test(lowerAmount.slice(0, -lowerUnit.length)))
+	) {
+		return cleanAmount;
+	}
+	return `${cleanAmount} ${cleanUnit}`;
+}
+
+function formatQuantitativeRecord(record: Record<string, unknown>): string {
+	let amount = extractQuantitativeAmount(record);
+	let unit = resolveSchemaUnitLabel(record);
+	if (!amount && record.value && typeof record.value === 'object' && !Array.isArray(record.value)) {
+		const nested = record.value as Record<string, unknown>;
+		amount = extractQuantitativeAmount(nested);
+		if (!unit) unit = resolveSchemaUnitLabel(nested);
+	}
+	const combined = appendUnitWithoutDuplicating(amount, unit);
+	if (combined) return combined;
+	return scalarText(record.name ?? record.text ?? record.description ?? '').trim();
+}
+
+function formatPropertyValueIngredient(record: Record<string, unknown>): string {
+	const name = scalarText(record.name ?? '').trim();
+	let amount = extractQuantitativeAmount(record);
+	let unit = resolveSchemaUnitLabel(record);
+	const nestedCandidate = record.value ?? record.amount ?? record.quantity;
+	if (
+		!amount &&
+		nestedCandidate &&
+		typeof nestedCandidate === 'object' &&
+		!Array.isArray(nestedCandidate)
+	) {
+		const nested = nestedCandidate as Record<string, unknown>;
+		amount = extractQuantitativeAmount(nested);
+		if (!unit) unit = resolveSchemaUnitLabel(nested);
+	}
+
+	const numericAmount = amount ? Number(amount.replace(',', '.')) : Number.NaN;
+	const isZeroNumeric = Number.isFinite(numericAmount) && numericAmount === 0;
+	const isNonQuantUnit = /^(?:to\s+taste|as\s+needed|as\s+desired|optional|for\s+\w+)/i.test(unit);
+	const hasDigits = /\d/.test(amount);
+
+	if (name && amount && (!hasDigits || (isZeroNumeric && isNonQuantUnit))) {
+		const descriptor = [isZeroNumeric ? '' : amount, unit].filter(Boolean).join(' ').trim();
+		return descriptor ? `${name}, ${descriptor}` : name;
+	}
+
+	const measurement = appendUnitWithoutDuplicating(hasDigits ? amount : '', unit);
+	if (measurement && name) {
+		if (!/\d/.test(measurement) && /^(?:to\s+taste|as\s+needed|optional)\b/i.test(measurement)) {
+			return `${name}, ${measurement}`;
+		}
+		return `${measurement} ${name}`;
+	}
+	if (name) return name;
+	if (measurement) return measurement;
+	return scalarText(record.text ?? record.description ?? '').trim();
+}
+
+function extractStructuredYield(value: unknown): string {
+	const maxDepth = 32;
+	const maxNodes = 500;
+	const parts: string[] = [];
+	const stack: Array<{ item: unknown; depth: number }> = [{ item: value, depth: 0 }];
+	let visited = 0;
+
+	while (stack.length && parts.length < 20) {
+		const current = stack.pop()!;
+		visited += 1;
+		if (visited > maxNodes || current.depth > maxDepth) return '';
+		const { item, depth } = current;
+		if (typeof item === 'string' || typeof item === 'number') {
+			const text = String(item).trim();
+			if (text) parts.push(text);
+		} else if (Array.isArray(item)) {
+			const slice = item.slice(0, 20);
+			for (let i = slice.length - 1; i >= 0; i -= 1) {
+				stack.push({ item: slice[i], depth: depth + 1 });
+			}
+		} else if (item && typeof item === 'object') {
+			const record = item as Record<string, unknown>;
+			if ('itemListElement' in record) {
+				stack.push({ item: record.itemListElement, depth: depth + 1 });
+			} else if ('item' in record && record.item !== undefined && record.item !== null) {
+				stack.push({ item: record.item, depth: depth + 1 });
+			} else {
+				const formatted = formatQuantitativeRecord(record);
+				if (formatted) parts.push(formatted);
+			}
+		}
+	}
+
+	return parts.join(', ');
+}
+
+function extractStructuredIngredients(value: unknown): string[] {
+	const maxDepth = 32;
+	const maxNodes = 1_000;
+	const output: string[] = [];
+	const stack: Array<{ item: unknown; depth: number }> = [{ item: value, depth: 0 }];
+	let visited = 0;
+
+	while (stack.length && output.length < 60) {
+		const current = stack.pop()!;
+		visited += 1;
+		if (visited > maxNodes || current.depth > maxDepth) return [];
+		const { item, depth } = current;
+
+		if (typeof item === 'string') {
+			const lines = item.includes('\n') ? item.split(/\r?\n+/) : [item];
+			for (const rawLine of lines) {
+				const trimmed = rawLine.trim().slice(0, 200);
+				if (trimmed && output.length < 60) output.push(trimmed);
+			}
+		} else if (Array.isArray(item)) {
+			const slice = item.slice(0, 80);
+			for (let i = slice.length - 1; i >= 0; i -= 1) {
+				stack.push({ item: slice[i], depth: depth + 1 });
+			}
+		} else if (item && typeof item === 'object') {
+			const record = item as Record<string, unknown>;
+			if ('itemListElement' in record) {
+				stack.push({ item: record.itemListElement, depth: depth + 1 });
+			} else if ('item' in record && record.item !== undefined && record.item !== null) {
+				stack.push({ item: record.item, depth: depth + 1 });
+			} else {
+				const formatted = formatPropertyValueIngredient(record).trim().slice(0, 200);
+				if (formatted) output.push(formatted);
+			}
+		}
+	}
+
+	return output;
 }
 
 function flattenInstructionText(value: unknown): string[] {
@@ -4149,7 +4617,17 @@ const CONTAINER_OR_BATCH_UNITS = new Set([
 	'galette',
 	'galettes',
 	'bundt',
-	'bundts'
+	'bundts',
+	'boule',
+	'boules',
+	'baguette',
+	'baguettes',
+	'crust',
+	'crusts',
+	'log',
+	'logs',
+	'block',
+	'blocks'
 ]);
 
 const MEASUREMENT_BASIS_UNIT =
@@ -4333,34 +4811,53 @@ function singularizeBasisUnit(unit: string): string {
 		.join(' ');
 }
 
-function isSingleContainerYield(recipeYield: string): boolean {
-	const segments = recipeYield
-		.split(/[,;]/)
-		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
+function cleanYieldSegmentDimensions(segment: string): string {
+	return segment
+		.replace(
+			/\b\d+(?:\.\d+)?\s*(?:[x×]|by)\s*\d+(?:\.\d+)?(?:\s*-?\s*(?:inch(?:es)?|in\.?|cm|mm)\b|["″])?/gi,
+			' '
+		)
+		.replace(/\b\d+(?:\.\d+)?(?:\s*-?\s*(?:inch(?:es)?|in\.?|cm|mm)\b|["″])/gi, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function splitYieldSegments(recipeYield: string): string[] {
+	const splitPattern =
+		/[,;|\n]+|(?<!\d)\/(?!\d)|(?<=[a-z])\s+(?:and|or)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?\d)/i;
+	const strippedSegments = recipeYield
+		.split(splitPattern)
+		.map((segment) => cleanYieldSegmentDimensions(segment.replace(/\s*\([^)]*\)\s*/g, ' ')))
 		.filter(Boolean);
+	const parenSegments = recipeYield
+		.split(
+			/[,;|()\n]+|(?<!\d)\/(?!\d)|(?<=[a-z])\s+(?:and|or)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?\d)/i
+		)
+		.map((segment) => cleanYieldSegmentDimensions(segment))
+		.filter(Boolean);
+	return [...new Set([...strippedSegments, ...parenSegments])];
+}
+
+function isSingleContainerYield(recipeYield: string): boolean {
+	const segments = splitYieldSegments(recipeYield);
 	return segments.some((segment) => {
-		const match = /^(?:makes\s+|yields?\s+)?(\d+(?:[.,]\d+)?)\s+([a-z][a-z\s-]{0,30})$/i.exec(
-			segment
-		);
+		const match =
+			/^(?:makes\s+|yields?\s+)?(?:about\s+|approx\.?\s+)?(1(?:[.,]0+)?|one|a|an)\s+([a-z][a-z\s-]{0,30})$/i.exec(
+				segment
+			);
 		if (!match) return false;
-		const count = Number(match[1].replace(',', '.'));
-		return count === 1 && isUnsupportedServingUnit(normalizeBasisUnit(match[2]));
+		return isUnsupportedServingUnit(normalizeBasisUnit(match[2]));
 	});
 }
 
 function findMatchingYieldCount(recipeYield: string, servingUnit: string): number | undefined {
 	const targetSingular = singularizeBasisUnit(servingUnit);
-	const strippedSegments = recipeYield
-		.split(/[,;]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
-		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
-		.filter(Boolean);
-	const parenSegments = recipeYield
-		.split(/[,;()]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
-		.map((segment) => segment.trim())
-		.filter(Boolean);
-	const segments = [...strippedSegments, ...parenSegments];
+	const segments = splitYieldSegments(recipeYield);
 	for (const segment of segments) {
-		const match = /^(?:makes\s+|yields?\s+)?(\d+)\s+([a-z][a-z\s-]{0,30})$/i.exec(segment);
+		const match =
+			/^(?:makes\s+|yields?\s+)?(?:about\s+|approx\.?\s+|approximately\s+)?(\d+)(?:\s*(?:[-–—]|to|or)\s*\d+)?\s+([a-z][a-z\s-]{0,30})$/i.exec(
+				segment
+			);
 		if (!match) continue;
 		const count = Number(match[1]);
 		const yieldUnit = normalizeBasisUnit(match[2]);
@@ -4379,12 +4876,13 @@ function findMatchingYieldCount(recipeYield: string, servingUnit: string): numbe
 function nutritionRawText(value: unknown): string {
 	if (value && typeof value === 'object' && !Array.isArray(value)) {
 		const record = value as Record<string, unknown>;
-		return [
-			scalarText(record.value ?? record.name ?? record.text ?? ''),
-			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
-		]
-			.filter(Boolean)
-			.join(' ');
+		const amount =
+			extractQuantitativeAmount(record) ||
+			scalarText(record.value ?? record.name ?? record.text ?? '');
+		const unit =
+			resolveSchemaUnitLabel(record) ||
+			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '');
+		return [amount, unit].filter(Boolean).join(' ');
 	}
 	return scalarText(value);
 }
@@ -4409,7 +4907,8 @@ function parseNutritionMeasurement(
 	const record =
 		value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 	const unitHint = record
-		? scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
+		? resolveSchemaUnitLabel(record) ||
+			scalarText(record.unitCode ?? record.unitText ?? record.unitName ?? '')
 		: '';
 	const unitSource = (unitHint || rawText.slice(match.index + match[0].length))
 		.toLowerCase()
@@ -4944,4 +5443,5 @@ export function getCompactPublicModelCatalogJson(
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */
 export function resetPublicModelCatalogCache(): void {
 	publicCatalogCache = new WeakMap();
+	cachedReasoningModels.clear();
 }
