@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formatRecipeQuantity } from '#lib/domain.ts';
 import { ButlerCommandSchema, type ButlerCommand, type ButlerEffect } from './butler.ts';
 import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types.ts';
 
@@ -615,6 +616,8 @@ export function previewButlerCommand(
 				.map(([key, item]) => {
 					if (key === 'recipeId')
 						return `Recipe: ${findBatchRecipe(String(item))?.title ?? String(item)}`;
+					if (key === 'quantity' && typeof item === 'number')
+						return `${words(key)}: ${formatRecipeQuantity(item)}`;
 					return `${words(key)}: ${typeof item === 'object' ? '\n' : ''}${format(item, depth + 1)}`;
 				})
 				.join('\n');
@@ -782,7 +785,12 @@ function formatCommandDetail(
 				].filter(Boolean);
 				const visibleIngredients = recipe.ingredients
 					.slice(0, MAX_RECIPE_DETAIL_INGREDIENTS)
-					.map((item) => truncateInline(`${item.quantity} ${item.unit} ${item.name}`, 32));
+					.map((item) =>
+						truncateInline(
+							`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''} ${item.name}`,
+							32
+						)
+					);
 				const extraIngredients = recipe.ingredients.length - visibleIngredients.length;
 				const ingredients = visibleIngredients.length
 					? `Ingredients: ${truncateInline(visibleIngredients.join(', '), 84)}${
@@ -825,7 +833,7 @@ function formatCommandDetail(
 				const verb = exists ? 'Update pantry item' : 'Add pantry item';
 				const parts = [
 					`${verb}: ${cleanInline(item.name)}`,
-					cleanInline(`${item.quantity} ${item.unit}`),
+					cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`),
 					cleanInline(item.category),
 					item.expires ? `expires ${cleanInline(item.expires)}` : ''
 				].filter(Boolean);
@@ -834,7 +842,7 @@ function formatCommandDetail(
 			case 'pantry.delete': {
 				const item = findPantryItem(command.id, lookup);
 				if (!item) return `Remove pantry item: ${cleanInline(command.id)}`;
-				return `Remove pantry item: ${cleanInline(item.name)} · ${cleanInline(`${item.quantity} ${item.unit}`)}`;
+				return `Remove pantry item: ${cleanInline(item.name)} · ${cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`)}`;
 			}
 			case 'meal.upsert': {
 				const exists = hasExistingRecord(
@@ -886,7 +894,7 @@ function formatCommandDetail(
 				const verb = exists ? 'Update shopping item' : 'Add shopping item';
 				return [
 					`${verb}: ${cleanInline(item.name)}`,
-					cleanInline(`${item.quantity} ${item.unit}`),
+					cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`),
 					item.checked ? 'purchased' : ''
 				]
 					.filter(Boolean)
@@ -895,7 +903,7 @@ function formatCommandDetail(
 			case 'shopping.delete': {
 				const item = findShoppingItem(command.id, lookup);
 				if (!item) return `Remove shopping item: ${cleanInline(command.id)}`;
-				return `Remove shopping item: ${cleanInline(item.name)} · ${cleanInline(`${item.quantity} ${item.unit}`)}`;
+				return `Remove shopping item: ${cleanInline(item.name)} · ${cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`)}`;
 			}
 			case 'shopping.generate': {
 				const weekLabel = command.weekStart ? `Week of ${command.weekStart}` : 'Current week';
@@ -954,7 +962,7 @@ function describe(
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Pantry · ${item.quantity} ${item.unit}${item.expires ? ` · expires ${item.expires}` : ''}`
+				summary: `Pantry · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}${item.expires ? ` · expires ${item.expires}` : ''}`
 			};
 		}
 		case 'pantry.delete': {
@@ -1014,7 +1022,7 @@ function describe(
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Shopping list · ${item.quantity} ${item.unit}`
+				summary: `Shopping list · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`
 			};
 		}
 		case 'shopping.delete': {
