@@ -42,8 +42,7 @@
 		userName = '',
 		syncing = false,
 		pendingSync = false,
-		open = $bindable(false),
-		draft = $bindable('')
+		open = $bindable(false)
 	}: {
 		kitchen: AppState;
 		owner: string;
@@ -51,7 +50,6 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
-		draft?: string;
 		activeRecipe?: Recipe | null;
 		onreturn?: () => void;
 		onclearcontext?: () => void;
@@ -83,6 +81,7 @@
 			window.removeEventListener('resize', update);
 		};
 	});
+	let draft = $state('');
 	let messages = $state<Message[]>([]);
 	let busy = $state(false);
 	let applying = $state('');

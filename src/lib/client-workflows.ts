@@ -243,7 +243,6 @@ export async function runOpenSettingsWorkflow(options: {
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
 	loadConnectionsAndCatalog: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
-	onSessionExpired?: () => void;
 	onAuthError?: (error: unknown) => void;
 	onError: (error: unknown) => void;
 }): Promise<void> {
@@ -261,12 +260,7 @@ export async function runOpenSettingsWorkflow(options: {
 		options.onAuthError?.(authResult.reason);
 	}
 	const currentUserId = options.getCurrentUserId();
-	if (!currentUserId) {
-		if (options.initialUserId && authResult.status === 'fulfilled') {
-			options.onSessionExpired?.();
-		}
-		return;
-	}
+	if (!currentUserId) return;
 
 	const authReloadedState =
 		authResult.status === 'fulfilled' && Boolean(authResult.value.stateLoaded);
