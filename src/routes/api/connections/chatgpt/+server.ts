@@ -22,8 +22,7 @@ import {
 	enforceChatGPTStartRateLimit,
 	getChatGPTOAuthAvailability,
 	listChatGPTAccounts,
-	startChatGPTOAuth,
-	finishChatGPTCompanion
+	startChatGPTOAuth
 } from '#lib/server/chatgpt-oauth.ts';
 
 const bodySchema = z.discriminatedUnion('action', [
@@ -39,20 +38,7 @@ const bodySchema = z.discriminatedUnion('action', [
 	}),
 	z.object({ action: z.literal('disconnect'), accountId: z.string().min(1).max(100) }),
 	z.object({ action: z.literal('poll'), loginId: z.uuid() }),
-	z.object({ action: z.literal('cancel'), loginId: z.uuid() }),
-	z.object({
-		action: z.literal('import'),
-		bundle: z.object({
-			version: z.literal(1),
-			pairingId: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-			iv: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
-			tag: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
-			data: z
-				.string()
-				.regex(/^[A-Za-z0-9_-]+$/)
-				.max(90_000)
-		})
-	})
+	z.object({ action: z.literal('cancel'), loginId: z.uuid() })
 ]);
 
 function handleError(error: unknown): Response {
@@ -139,10 +125,10 @@ export const POST: RequestHandler = async (event) => {
 		if (!address) throw new ApiError(403, 'The request source could not be verified');
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
-		if (Number.isFinite(contentLength) && contentLength > 100_000)
+		if (Number.isFinite(contentLength) && contentLength > 4_096)
 			throw new ApiError(413, 'Request body is too large');
 		const body = await event.request.text();
-		if (Buffer.byteLength(body, 'utf8') > 100_000)
+		if (Buffer.byteLength(body, 'utf8') > 4_096)
 			throw new ApiError(413, 'Request body is too large');
 		let value: unknown;
 		try {
@@ -155,8 +141,6 @@ export const POST: RequestHandler = async (event) => {
 		const parsed = bodySchema.safeParse(value);
 		if (!parsed.success)
 			throw new ApiError(400, 'Please provide a valid ChatGPT connection action');
-		if (parsed.data.action !== 'import' && Buffer.byteLength(body, 'utf8') > 4_096)
-			throw new ApiError(413, 'Request body is too large');
 
 		if (parsed.data.action === 'host') {
 			configureHostAI(event.locals.user.id, parsed.data.accountId, parsed.data.model);
@@ -186,18 +170,6 @@ export const POST: RequestHandler = async (event) => {
 			};
 			return Response.json(
 				parsed.data.action === 'poll' ? await pollCodexDevice(input) : cancelCodexDevice(input),
-				{ headers: { 'Cache-Control': 'no-store' } }
-			);
-		}
-		if (parsed.data.action === 'import') {
-			consumeRateLimit(`chatgpt-import:${event.locals.user.id}`, 20, 15 * 60 * 1000);
-			return Response.json(
-				await finishChatGPTCompanion({
-					userId: event.locals.user.id,
-					sessionBinding,
-					appUrl: event.url,
-					bundle: parsed.data.bundle
-				}),
 				{ headers: { 'Cache-Control': 'no-store' } }
 			);
 		}
