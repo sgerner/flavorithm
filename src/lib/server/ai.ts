@@ -2253,6 +2253,7 @@ async function captureRecipe(
 	return buildCapturedRecipeDraft(modelResult, {
 		sourceUrl,
 		sourceRecipe,
+		captureAdaptation: { userText, hasImage: Boolean(image) },
 		prefixAssumptions
 	});
 }
@@ -2351,11 +2352,17 @@ async function fetchDecodedRecipePage(
 	return { html, sourceUrl };
 }
 
+type CaptureAdaptationOptions = {
+	userText?: string;
+	hasImage?: boolean;
+};
+
 function buildCapturedRecipeDraft(
 	modelResult: unknown,
 	options: {
 		sourceUrl?: string;
 		sourceRecipe?: ImportedRecipeData;
+		captureAdaptation?: CaptureAdaptationOptions;
 		prefixAssumptions?: string[];
 		provenance?: 'web-import' | 'ai-generated';
 	} = {}
@@ -2363,18 +2370,19 @@ function buildCapturedRecipeDraft(
 	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
 	if (!parsed.success) throw invalidProviderResult();
 	const { assumptions: modelAssumptions, ...draft } = parsed.data;
-	const { sourceUrl, sourceRecipe, prefixAssumptions = [] } = options;
+	const { sourceUrl, sourceRecipe, captureAdaptation, prefixAssumptions = [] } = options;
 	const serverAssumptions: string[] = [];
 	const ingredients = draft.ingredients.map((ingredient) => {
 		const coerced = coerceCaptureIngredient(ingredient);
 		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
 		return coerced.ingredient;
 	});
-	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings);
+	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
 	const skippedNutritionNote = skippedCaptureNutritionNote(
 		sourceRecipe,
 		draft.servings,
-		mergeNutrition
+		mergeNutrition,
+		captureAdaptation
 	);
 	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
 	const boundedAssumptions = mergeCaptureAssumptions(
@@ -2382,14 +2390,16 @@ function buildCapturedRecipeDraft(
 		serverAssumptions,
 		prefixAssumptions
 	);
+	const nutrition = mergeNutrition
+		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
+		: draft.nutrition;
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
 			...draft,
 			ingredients,
-			nutrition: mergeNutrition
-				? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
-				: draft.nutrition,
+			nutrition,
+			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
 			image: safeHttpsUrl(sourceRecipe?.image ?? '') ?? '',
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
@@ -2537,52 +2547,49 @@ function coerceCaptureIngredient(ingredient: Recipe['ingredients'][number]): {
 	};
 }
 
-type SkippedNutritionReason =
-	| { kind: 'unsupported-serving-size'; servingSize: string }
-	| { kind: 'mismatched-servings'; servingSize: string; servings: number }
-	| { kind: 'non-single-serving' };
-
-function resolveSkippedNutritionReason(
+function buildSkippedNutritionNote(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
-	mergeNutrition: boolean
-): SkippedNutritionReason | undefined {
+	mergeNutrition: boolean,
+	mode: 'capture' | 'scraped',
+	options?: CaptureAdaptationOptions
+): string | undefined {
 	if (!sourceRecipe || mergeNutrition) return undefined;
+	if (options?.userText || options?.hasImage) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
-	if (sourceRecipe.servingSize) {
-		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
-		if (!basis.supported) {
-			return { kind: 'unsupported-serving-size', servingSize: sourceRecipe.servingSize };
-		}
-		if (basis.requiredServings !== undefined && basis.requiredServings !== servings) {
-			return {
-				kind: 'mismatched-servings',
-				servingSize: sourceRecipe.servingSize,
-				servings
-			};
-		}
+	const suffix =
+		mode === 'capture' ? ', and estimated values per serving.' : '; defaulted to 0 for review.';
+	const reason = skippedNutritionReason(sourceRecipe, servings);
+	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			mode === 'capture'
+				? `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+				: `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
+		);
 	}
-	return { kind: 'non-single-serving' };
+	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
+		return normalizeCaptureAssumption(
+			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings${suffix}`
+		);
+	}
+	if (reason === 'inferred_yield') {
+		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
+		return trimmedYield
+			? normalizeCaptureAssumption(
+					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count${suffix}`
+				)
+			: `Skipped page nutrition because servings were not listed on the page${suffix}`;
+	}
+	return `Skipped page nutrition because values were not per single serving${suffix}`;
 }
 
 function skippedCaptureNutritionNote(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
-	mergeNutrition: boolean
+	mergeNutrition: boolean,
+	options?: CaptureAdaptationOptions
 ): string | undefined {
-	const reason = resolveSkippedNutritionReason(sourceRecipe, servings, mergeNutrition);
-	if (!reason) return undefined;
-	if (reason.kind === 'unsupported-serving-size') {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${reason.servingSize}" and estimated values per serving.`
-		);
-	}
-	if (reason.kind === 'mismatched-servings') {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${reason.servingSize}" because the draft uses ${reason.servings} servings, and estimated values per serving.`
-		);
-	}
-	return 'Skipped page nutrition because values were not per single serving, and estimated values per serving.';
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'capture', options);
 }
 
 function normalizeCaptureAssumption(note: string): string {
@@ -2749,58 +2756,100 @@ function htmlToRecipeText(html: string): string {
 		if (HTML_BLOCK_ELEMENTS.has(token.name)) boundary();
 	}
 
-	return (
-		normalizeHtmlText(mainText) ||
-		normalizeHtmlText(articleText) ||
-		normalizeHtmlText(documentText)
-	).slice(0, 20_000);
+	const normalizedMain = normalizeHtmlText(mainText);
+	const normalizedArticle = normalizeHtmlText(articleText);
+	const normalizedDocument = normalizeHtmlText(documentText);
+	return selectPrimaryHtmlText(normalizedMain, normalizedArticle, normalizedDocument).slice(
+		0,
+		20_000
+	);
+}
+
+function selectPrimaryHtmlText(main: string, article: string, documentText: string): string {
+	for (const candidate of [main, article]) {
+		if (!candidate) continue;
+		if (!isMinorHtmlContainerText(candidate, documentText)) return candidate;
+	}
+	return documentText;
+}
+
+function isMinorHtmlContainerText(candidate: string, documentText: string): boolean {
+	if (candidate.length >= 200) return false;
+	const candidateReadable = countReadableCharacters(candidate);
+	const documentReadable = countReadableCharacters(documentText);
+	return documentReadable >= candidateReadable * 2 && documentReadable - candidateReadable >= 40;
+}
+
+function countReadableCharacters(text: string): number {
+	let count = 0;
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (
+			(code >= 48 && code <= 57) ||
+			(code >= 65 && code <= 90) ||
+			(code >= 97 && code <= 122) ||
+			code >= 192
+		) {
+			count += 1;
+		}
+	}
+	return count;
 }
 
 function createHtmlTextBuffer() {
-	return { parts: [] as string[], length: 0, lastCharacter: '' };
+	return {
+		parts: [] as string[],
+		length: 0,
+		pendingSpace: false,
+		newlineCount: 0
+	};
 }
 
 function appendHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>, text: string) {
-	const available = 20_000 - buffer.length;
-	if (available <= 0 || !text) return;
-	let addition = text.slice(0, available);
-	if (addition === '\n' && buffer.lastCharacter === '\n') return;
-	if (addition.length > 1 && buffer.lastCharacter === '\n') {
-		addition = addition.replace(/^\n+/, '\n');
+	if (buffer.length >= 20_000 || !text) return;
+	if (text === '\n') {
+		buffer.pendingSpace = false;
+		if (buffer.length > 0 && buffer.newlineCount < 2) {
+			buffer.parts.push('\n');
+			buffer.length += 1;
+			buffer.newlineCount += 1;
+		}
+		return;
 	}
-	if (!addition) return;
-	buffer.parts.push(addition);
-	buffer.length += addition.length;
-	buffer.lastCharacter = addition[addition.length - 1];
+	let chunk = '';
+	for (let index = 0; index < text.length && buffer.length < 20_000; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code === 13) continue;
+		if (code === 10) {
+			buffer.pendingSpace = false;
+			if (buffer.length > 0 && buffer.newlineCount < 2) {
+				chunk += '\n';
+				buffer.length += 1;
+				buffer.newlineCount += 1;
+			}
+			continue;
+		}
+		if (code === 32 || code === 9 || code === 12) {
+			if (buffer.length > 0 && buffer.newlineCount === 0) {
+				buffer.pendingSpace = true;
+			}
+			continue;
+		}
+		if (buffer.pendingSpace) {
+			chunk += ' ';
+			buffer.length += 1;
+			buffer.pendingSpace = false;
+			if (buffer.length >= 20_000) break;
+		}
+		chunk += text[index];
+		buffer.length += 1;
+		buffer.newlineCount = 0;
+	}
+	if (chunk) buffer.parts.push(chunk);
 }
 
 function normalizeHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>) {
-	const input = buffer.parts.join('');
-	const output: string[] = [];
-	let pendingSpace = false;
-	let newlineCount = 0;
-	for (let index = 0; index < input.length; index += 1) {
-		const character = input[index];
-		if (character === '\r') continue;
-		if (character === '\n') {
-			while (output.at(-1) === ' ') output.pop();
-			if (output && newlineCount < 2) {
-				output.push('\n');
-				newlineCount += 1;
-			}
-			pendingSpace = false;
-			continue;
-		}
-		if (character === ' ' || character === '\t' || character === '\f') {
-			pendingSpace = output.length > 0 && newlineCount === 0;
-			continue;
-		}
-		if (pendingSpace) output.push(' ');
-		output.push(character);
-		pendingSpace = false;
-		newlineCount = 0;
-	}
-	return output.join('').trim();
+	return buffer.parts.join('').trim();
 }
 
 function hasHiddenHtmlAncestor(hiddenDepth: Map<string, number>) {
@@ -3133,19 +3182,7 @@ function skippedScrapedNutritionNote(
 	servings: number,
 	mergeNutrition: boolean
 ): string | undefined {
-	const reason = resolveSkippedNutritionReason(sourceRecipe, servings, mergeNutrition);
-	if (!reason) return undefined;
-	if (reason.kind === 'unsupported-serving-size') {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${reason.servingSize}" because values were not per single serving; defaulted to 0 for review.`
-		);
-	}
-	if (reason.kind === 'mismatched-servings') {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${reason.servingSize}" because the draft uses ${reason.servings} servings; defaulted to 0 for review.`
-		);
-	}
-	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'scraped');
 }
 
 function extractTagList(value: unknown): string[] {
@@ -3351,7 +3388,15 @@ const CONTAINER_OR_BATCH_UNITS = new Set([
 	'tart',
 	'tarts',
 	'pizza',
-	'pizzas'
+	'pizzas',
+	'quiche',
+	'quiches',
+	'cheesecake',
+	'cheesecakes',
+	'galette',
+	'galettes',
+	'bundt',
+	'bundts'
 ]);
 
 const MEASUREMENT_BASIS_UNIT =
@@ -3385,13 +3430,38 @@ function parseStructuredNutrition(
 	return Object.keys(result).length ? result : undefined;
 }
 
+function isAllZeroNutrition(nutrition: Recipe['nutrition']): boolean {
+	return (Object.keys(STRUCTURED_NUTRITION_FIELDS) as Array<keyof Recipe['nutrition']>).every(
+		(key) => nutrition[key] === 0
+	);
+}
+
+function skippedNutritionReason(
+	sourceRecipe: ImportedRecipeData,
+	servings: number
+): 'inferred_yield' | 'unsupported_serving_size' | 'servings_mismatch' | 'not_single_serving' {
+	const { inferred: inferredYield } = parseRecipeServings(sourceRecipe.yield);
+	if (sourceRecipe.servingSize) {
+		const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield, {
+			ignoreInferredYield: true
+		});
+		if (!basis.supported) return 'unsupported_serving_size';
+		if (basis.requiredServings !== undefined && basis.requiredServings !== servings) {
+			return 'servings_mismatch';
+		}
+	}
+	if (inferredYield) return 'inferred_yield';
+	return 'not_single_serving';
+}
+
 function canMergeSourceNutrition(
 	sourceRecipe: ImportedRecipeData | undefined,
-	servings: number
+	servings: number,
+	options?: { userText?: string; hasImage?: boolean }
 ): sourceRecipe is ImportedRecipeData & { nutrition: Partial<Recipe['nutrition']> } {
+	if (options?.userText || options?.hasImage) return false;
 	if (!sourceRecipe?.nutrition) return false;
-	if (!sourceRecipe.servingSize) return true;
-	const basis = parseSingleServingBasis(sourceRecipe.servingSize, sourceRecipe.yield);
+	const basis = parseSingleServingBasis(sourceRecipe.servingSize ?? '', sourceRecipe.yield);
 	if (!basis.supported) return false;
 	if (basis.requiredServings !== undefined && basis.requiredServings !== servings) return false;
 	return true;
@@ -3426,11 +3496,27 @@ function hasUnsupportedNutritionBasis(source: Record<string, unknown>, recipeYie
 	);
 }
 
+function hasContainerServingQualifier(value: string): boolean {
+	for (const match of value.matchAll(/\(([^()]*)\)/g)) {
+		const inner = normalizeBasisUnit(match[1]);
+		if (!inner) continue;
+		if (inner.split(/\s+/).some((word) => CONTAINER_OR_BATCH_UNITS.has(word))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function parseSingleServingBasis(
 	servingSize: string,
-	recipeYield: string
+	recipeYield: string,
+	options?: { ignoreInferredYield?: boolean }
 ): { supported: boolean; requiredServings?: number } {
+	if (!options?.ignoreInferredYield && parseRecipeServings(recipeYield).inferred) {
+		return { supported: false };
+	}
 	const raw = servingSize.replace(/\s+/g, ' ').trim();
+	if (hasContainerServingQualifier(raw)) return { supported: false };
 	if (!raw) return { supported: true };
 	if (
 		/^(?:(?:per|a|one|single)\s+(?:serving|portion)|serving|portion)(?:\s*\([^)]*\))?$/i.test(raw)
@@ -3511,10 +3597,15 @@ function isSingleContainerYield(recipeYield: string): boolean {
 
 function findMatchingYieldCount(recipeYield: string, servingUnit: string): number | undefined {
 	const targetSingular = singularizeBasisUnit(servingUnit);
-	const segments = recipeYield
-		.split(/[,;]/)
+	const strippedSegments = recipeYield
+		.split(/[,;]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
 		.map((segment) => segment.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
 		.filter(Boolean);
+	const parenSegments = recipeYield
+		.split(/[,;()]|\s+\/\s+|(?<=[a-z])\s+and\s+(?=\d)/i)
+		.map((segment) => segment.trim())
+		.filter(Boolean);
+	const segments = [...strippedSegments, ...parenSegments];
 	for (const segment of segments) {
 		const match = /^(?:makes\s+|yields?\s+)?(\d+)\s+([a-z][a-z\s-]{0,30})$/i.exec(segment);
 		if (!match) continue;
