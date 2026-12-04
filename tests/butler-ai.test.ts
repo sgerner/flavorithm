@@ -161,6 +161,8 @@ test('butler chat cascade-drops dependent commands and counts every omitted acti
 					recipe: { id: 'broken-soup', title: 'Broken Soup', servings: 0 }
 				},
 				{ type: 'recipe.open', id: 'broken-soup', mode: 'detail' },
+				{ type: 'recipe.duplicate', id: 'broken-soup', servings: 4 },
+				{ type: 'recipe.share', id: 'broken-soup', servings: 4 },
 				{ type: 'recipe.delete', id: 'broken-soup' },
 				{ type: 'meal.complete', id: 'dinner-1', deductPantry: true },
 				validPantryCommand
@@ -169,8 +171,8 @@ test('butler chat cascade-drops dependent commands and counts every omitted acti
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.equal(cascaded.reply, 'I have added the garlic; the soup card needed another pass.');
 	assert.deepEqual(cascaded.commands, [validPantryCommand]);
-	// 1 invalid command (`recipe.upsert`) + 4 cascade-dropped dependents -> droppedCommands counts all 5 omitted commands
-	assert.equal(cascaded.droppedCommands, 5);
+	// 1 invalid command (`recipe.upsert`) + 6 cascade-dropped dependents -> droppedCommands counts all 7 omitted commands
+	assert.equal(cascaded.droppedCommands, 7);
 	const applied = applyButlerCommands(kitchen, cascaded.commands);
 	assert.ok(applied.state.pantry.some((item) => item.id === 'garlic-1'));
 
@@ -231,6 +233,8 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 		}
 	};
 	const openSaved = { type: 'recipe.open', id: savedRecipe.id, mode: 'detail' };
+	const duplicateSaved = { type: 'recipe.duplicate', id: savedRecipe.id, servings: 4 };
+	const shareSaved = { type: 'recipe.share', id: savedRecipe.id, servings: 4 };
 	const completeExistingMeal = {
 		type: 'meal.complete',
 		id: existingMeal.id,
@@ -282,6 +286,8 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 				},
 				validDinner,
 				openSaved,
+				duplicateSaved,
+				shareSaved,
 				completeExistingMeal,
 				deleteExistingPantry,
 				deleteExistingShopping,
@@ -292,6 +298,8 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 	assert.deepEqual(preservedSiblings.commands, [
 		validDinner,
 		openSaved,
+		duplicateSaved,
+		shareSaved,
 		completeExistingMeal,
 		deleteExistingPantry,
 		deleteExistingShopping,
@@ -376,6 +384,20 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.deepEqual(uncoupledShoppingDrop.commands, [validGarlic]);
 	assert.equal(uncoupledShoppingDrop.droppedCommands, 2);
+
+	const nonPlanUiEffectsPreserveShopping = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Refreshed the week despite malformed share and duplicate cards.',
+			commands: [
+				{ type: 'recipe.duplicate', id: savedRecipe.id, servings: 0 },
+				{ type: 'recipe.share', id: savedRecipe.id, servings: 0 },
+				refreshWeek
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(nonPlanUiEffectsPreserveShopping.commands, [refreshWeek]);
+	assert.equal(nonPlanUiEffectsPreserveShopping.droppedCommands, 2);
 });
 
 test('mixed-reply isolation keeps valid independent actions available without attaching unintended pantry writes to cooking consent', async () => {
@@ -710,7 +732,7 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 
 test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
 	const { createInitialState } = await import('../src/lib/data.ts');
-	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const { ButlerCommandSchema, applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
 	kitchen.recipes.push(
 		{ ...kitchen.recipes[0], id: 'risotto-1', title: 'Saffron Risotto' },
@@ -763,13 +785,19 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 15);
+	assert.equal(commandVariants.length, 17);
+	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
 	const recipeCompleteVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'recipe.complete'
 	);
 	assert.ok(recipeCompleteVariant);
 	assert.equal(recipeCompleteVariant.additionalProperties, false);
 	assert.deepEqual(recipeCompleteVariant.required, ['type', 'id', 'deductPantry']);
+	for (const expectedType of ['recipe.duplicate', 'recipe.share']) {
+		const variant = commandVariants.find((entry) => entry.properties?.type?.const === expectedType);
+		assert.ok(variant);
+		assert.equal(variant.additionalProperties, false);
+	}
 	const prefVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'preferences.update'
 	);
