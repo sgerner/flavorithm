@@ -17,6 +17,7 @@ import {
 	parseMealPlanScope,
 	promoteSampleIngredient,
 	refreshMealPlanScope,
+	refreshMealPlanScopes,
 	refreshRecipeShopping,
 	retireCheckedShoppingItems,
 	unitInfo,
@@ -436,8 +437,7 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
-					for (const scopeKey of touchedScopes)
-						state = refreshMealPlanScope(state, scopeKey, safeNow);
+					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
@@ -523,8 +523,7 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
-					for (const scopeKey of touchedScopes)
-						state = refreshMealPlanScope(state, scopeKey, safeNow);
+					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
@@ -560,10 +559,8 @@ export function applyButlerCommands(
 				} else {
 					const activeScopes = activeMealPlanScopes(state.shopping);
 					if (activeScopes.length > 0) {
-						for (const scopeKey of activeScopes) {
-							touchedScopes.add(scopeKey);
-							state = refreshMealPlanScope(state, scopeKey, safeNow);
-						}
+						for (const scopeKey of activeScopes) touchedScopes.add(scopeKey);
+						state = refreshMealPlanScopes(state, activeScopes, safeNow);
 					} else {
 						const todayKey = localDateKey(safeNow);
 						const mondayKey = weekStartForDate(todayKey);
@@ -623,7 +620,7 @@ export function applyButlerCommands(
 	}
 	if (pantryChanged) {
 		recordShoppingScopes(state);
-		for (const scopeKey of touchedScopes) state = refreshMealPlanScope(state, scopeKey, safeNow);
+		state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 		for (const recipeId of touchedRecipes) {
 			if (state.recipes.some((item) => item.id === recipeId)) {
 				state = refreshRecipeShopping(state, recipeId, safeNow, {
