@@ -1099,6 +1099,16 @@ main {
 	font-weight: 500;
 	letter-spacing: -0.4px;
 }
+.calendar-toolbar .text-button {
+	padding: 7px 10px;
+	border: 2px solid transparent;
+}
+.calendar-toolbar .text-button.active {
+	background: var(--chip-active-bg);
+	color: var(--ink);
+	border-color: var(--chip-active-border);
+	font-weight: 700;
+}
 .calendar-grid {
 	display: grid;
 	grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -1404,6 +1414,7 @@ main {
 .field input,
 .field select,
 .field textarea {
+	min-height: 44px;
 	padding: 12px;
 	font-size: 14px;
 	width: 100%;
@@ -1480,6 +1491,7 @@ textarea[aria-invalid='true'] {
 .settings-section > p {
 	font-size: 14px;
 	margin-top: 8px;
+	overflow-wrap: anywhere;
 }
 .theme-grid {
 	display: grid;
@@ -1610,15 +1622,28 @@ textarea[aria-invalid='true'] {
 	color: var(--paper);
 	font-size: 23px;
 }
+.toast.modal-toast {
+	left: 50%;
+}
 .toast button {
 	display: grid;
 	place-items: center;
 	margin-left: 10px;
 }
-.toast .toast-undo {
+.toast button.toast-undo {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 6px 10px;
 	font-weight: 600;
 	text-decoration: underline;
 	text-underline-offset: 3px;
+	white-space: nowrap;
+}
+.toast button:focus-visible {
+	outline-color: var(--focus-inner);
+	outline-offset: 2px;
+	box-shadow: 0 0 0 2px var(--focus-outer);
 }
 .recipe-dialog {
 	max-width: 980px;
@@ -2268,7 +2293,7 @@ textarea[aria-invalid='true'] {
 		font-size: 17px;
 	}
 	.calendar-toolbar .text-button {
-		padding-left: 5px;
+		padding-inline: 8px;
 	}
 	.shopping-layout {
 		margin-top: 15px;
@@ -2534,7 +2559,7 @@ textarea[aria-invalid='true'] {
 }
 
 .quiz-options.quiz-time {
-	grid-template-columns: repeat(4, minmax(0, 1fr));
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .quiz-options.quiz-cuisines {
@@ -3266,6 +3291,10 @@ textarea[aria-invalid='true'] {
 		min-width: 44px;
 		min-height: 44px;
 		flex: 0 0 auto;
+	}
+	.toast button.toast-undo {
+		flex: 0 0 auto;
+		width: auto;
 	}
 
 	.onboarding-intro {
@@ -4985,6 +5014,7 @@ textarea[aria-invalid='true'] {
 	textarea:focus,
 	select:focus,
 	.skip-link:focus,
+	.toast button:focus-visible,
 	.recipe-image:has(.image-open:focus-visible),
 	.image-open:focus-visible,
 	.quiz-options.quiz-time .quiz-option:focus-within,
@@ -5001,6 +5031,7 @@ textarea[aria-invalid='true'] {
 	.shopping-filters button.active,
 	.stock-filters button.active,
 	.expiry-filters button.active,
+	.calendar-toolbar .text-button.active,
 	.steps-list li button.done,
 	.check-box.checked,
 	.quiz-options.quiz-time input:checked + span {
