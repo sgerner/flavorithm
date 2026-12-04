@@ -62,6 +62,7 @@
 		onaskbasil,
 		busy,
 		initialServings,
+		focusRating = false,
 		preferences,
 		returnFocus,
 		fallbackFocus,
@@ -85,6 +86,7 @@
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
+		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
@@ -492,6 +494,9 @@
 							type="button"
 							role="radio"
 							tabindex={ratingTabIndex(recipe.rating, n)}
+							data-dialog-initial-focus={focusRating && ratingTabIndex(recipe.rating, n) === 0
+								? ''
+								: undefined}
 							aria-checked={recipe.rating === n}
 							aria-label={starRatingLabel(n)}
 							onclick={() => rate(toggleRecipeRating(recipe.rating, n))}
