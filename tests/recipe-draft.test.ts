@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
-import { buildShoppingList } from '#lib/domain.ts';
+import {
+	buildShoppingList,
+	formatQuantityText as domainFormatQuantityText,
+	parseQuantityText as domainParseQuantityText
+} from '#lib/domain.ts';
 import { recipeNeedsNutritionRefresh, reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import { createBlankRecipe } from '#lib/recipe-collection.ts';
 import {
@@ -10,10 +14,11 @@ import {
 	type ImportSession
 } from '#lib/import-session.ts';
 import {
-	applyPastedIngredients,
 	applyPastedSteps,
 	createDraftBaseline,
 	describeInvalidControl,
+	displayDraftQuantityInput,
+	formatDraftQuantityInputs,
 	formatIngredientQuantity,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
@@ -27,9 +32,11 @@ import {
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
+	normalizeDraftQuantityInput,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
 	parseIngredientQuantity,
+	parsePastedSteps,
 	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
@@ -461,7 +468,10 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 	);
 });
 
-test('fraction parsing and formatting support ASCII, mixed, Unicode, and decimal quantities and reject out-of-range values', () => {
+test('fraction parsing and formatting share one domain parser across edit and import forms and reject out-of-range values', () => {
+	assert.equal(parseQuantityText, domainParseQuantityText);
+	assert.equal(formatQuantityText, domainFormatQuantityText);
+
 	const validCases: readonly [string, number, string][] = [
 		['1/2', 0.5, '1/2'],
 		['1 1/2', 1.5, '1 1/2'],
@@ -480,6 +490,11 @@ test('fraction parsing and formatting support ASCII, mixed, Unicode, and decimal
 		assert.equal(parseIngredientQuantity(raw), expectedNumeric, `parseIngredientQuantity(${raw})`);
 		assert.equal(formatQuantityText(expectedNumeric), expectedFormatted);
 		assert.equal(formatIngredientQuantity(expectedNumeric), expectedFormatted);
+		assert.equal(displayDraftQuantityInput(`  ${raw}  `, expectedNumeric), `  ${raw}  `);
+		assert.deepEqual(normalizeDraftQuantityInput(`  ${raw}  `), {
+			quantity: expectedNumeric,
+			text: raw
+		});
 
 		const draft = sampleDraft({
 			ingredients: [{ name: 'Flour', quantity: raw as unknown as number, unit: 'cup' }]
@@ -569,111 +584,107 @@ test('typing 1/2 over 0.5 keeps hasRecipeEditorChanges false and preserves basel
 	);
 });
 
-test('applyPastedIngredients and applyPastedSteps parse multi-line lists, skip headers, preserve preparation commas, replace blank starters, and cap limits', () => {
+test('parsePastedSteps and applyPastedSteps parse multi-line steps, skip #177/#226 group headers, replace blank rows, and enforce the 40-step limit without silent truncation', () => {
 	const blank = createBlankRecipe();
-	const tenIngredientPaste = [
-		'For the pancakes:',
-		'1 1/2 cups all-purpose flour',
-		'3 1/2 tsp baking powder',
-		'¾ tsp kosher salt',
-		'1 tbsp granulated sugar',
-		'1 1/4 cups whole milk',
-		'2 large eggs, beaten',
-		'3 tbsp unsalted butter, melted',
-		'1 tsp vanilla extract',
-		'--- For serving ---',
-		'1/2 cup maple syrup',
-		'⅔ cup fresh blueberries'
-	].join('\n');
-
-	const pastedIngredients = applyPastedIngredients(blank.ingredients, tenIngredientPaste);
-	assert.ok(pastedIngredients);
-	assert.equal(pastedIngredients.firstInsertedIndex, 0);
-	assert.equal(pastedIngredients.items.length, 10);
-	assert.deepEqual(pastedIngredients.items[0], {
-		name: 'all-purpose flour',
-		quantity: 1.5,
-		unit: 'cup'
-	});
-	assert.deepEqual(pastedIngredients.items[2], {
-		name: 'kosher salt',
-		quantity: 0.75,
-		unit: 'tsp'
-	});
-	assert.deepEqual(pastedIngredients.items[5], {
-		name: 'eggs',
-		quantity: 2,
-		unit: 'each'
-	});
-	assert.deepEqual(pastedIngredients.items[9], {
-		name: 'fresh blueberries',
-		quantity: 0.666667,
-		unit: 'cup'
-	});
-
-	const appendedIngredients = applyPastedIngredients(
-		[{ name: 'Lemon zest', quantity: 1, unit: 'tsp' }],
-		'1/4 cup cheddar, gruyere\n1 pinch nutmeg'
-	);
-	assert.ok(appendedIngredients);
-	assert.equal(appendedIngredients.firstInsertedIndex, 1);
-	assert.equal(appendedIngredients.items.length, 3);
-	assert.equal(appendedIngredients.items[1].name, 'cheddar, gruyere');
-
-	const nearIngredientCap = Array.from({ length: MAX_DRAFT_INGREDIENTS - 1 }, (_, idx) => ({
-		name: `Item ${idx + 1}`,
-		quantity: 1,
-		unit: 'cup'
-	}));
-	const cappedIngredients = applyPastedIngredients(
-		nearIngredientCap,
-		'1 cup oats\n2 cups water\n1 pinch salt'
-	);
-	assert.ok(cappedIngredients);
-	assert.equal(cappedIngredients.items.length, MAX_DRAFT_INGREDIENTS);
-	assert.equal(cappedIngredients.firstInsertedIndex, MAX_DRAFT_INGREDIENTS - 1);
-	assert.equal(applyPastedIngredients(cappedIngredients.items, '1 cup extra'), null);
-
 	const sixStepPaste = [
 		'Directions:',
+		'For the batter:',
+		'[Dry mix]',
 		'1. Whisk the flour, baking powder, salt, and sugar in a large bowl.',
 		'2) Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.',
 		'Step 3: Whisk until the batter is mostly smooth with a few small lumps.',
+		'--- For cooking ---',
+		'[Griddle]',
 		'4. Heat a lightly oiled griddle over medium-high heat.',
 		'5 - Pour 1/4 cup batter per pancake onto the griddle.',
 		'6. Cook until bubbles form and flip until golden brown on both sides.'
 	].join('\n');
 
+	assert.equal(parsePastedSteps(sixStepPaste).length, 6);
 	const pastedSteps = applyPastedSteps(blank.steps, sixStepPaste);
-	assert.ok(pastedSteps);
+	assert.equal(pastedSteps.ok, true);
+	if (!pastedSteps.ok) return;
 	assert.equal(pastedSteps.firstInsertedIndex, 0);
-	assert.equal(pastedSteps.items.length, 6);
+	assert.equal(pastedSteps.steps.length, 6);
 	assert.equal(
-		pastedSteps.items[0],
+		pastedSteps.steps[0],
 		'Whisk the flour, baking powder, salt, and sugar in a large bowl.'
 	);
 	assert.equal(
-		pastedSteps.items[1],
+		pastedSteps.steps[1],
 		'Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.'
 	);
 	assert.equal(
-		pastedSteps.items[2],
+		pastedSteps.steps[2],
 		'Whisk until the batter is mostly smooth with a few small lumps.'
 	);
 
+	// Direct row paste replaces a blank middle step or inserts after a non-blank step
+	const replacedBlankMid = applyPastedSteps(
+		['Preheat oven.', '   ', 'Serve warm.'],
+		'1. Mix.\n2. Bake.',
+		{
+			replaceIndex: 1
+		}
+	);
+	assert.deepEqual(replacedBlankMid, {
+		ok: true,
+		steps: ['Preheat oven.', 'Mix.', 'Bake.', 'Serve warm.'],
+		firstInsertedIndex: 1
+	});
+
+	const insertedAfterNonBlank = applyPastedSteps(
+		['Preheat oven.', 'Serve warm.'],
+		'1. Mix.\n2. Bake.',
+		{
+			replaceIndex: 0
+		}
+	);
+	assert.deepEqual(insertedAfterNonBlank, {
+		ok: true,
+		steps: ['Preheat oven.', 'Mix.', 'Bake.', 'Serve warm.'],
+		firstInsertedIndex: 1
+	});
+
+	// Empty or header-only paste returns an explicit error
+	assert.deepEqual(applyPastedSteps(blank.steps, '   \nDirections:\n[Sauce]\nFor garnish:'), {
+		ok: false,
+		error: 'Enter at least one cooking step to add.'
+	});
+
+	// Exceeding MAX_DRAFT_STEPS returns an explicit error instead of silently truncating
 	const nearStepCap = Array.from({ length: MAX_DRAFT_STEPS - 1 }, (_, idx) => `Step ${idx + 1}`);
-	const cappedSteps = applyPastedSteps(nearStepCap, '1. Finish dish.\n2. Extra step.');
-	assert.ok(cappedSteps);
-	assert.equal(cappedSteps.items.length, MAX_DRAFT_STEPS);
-	assert.equal(cappedSteps.firstInsertedIndex, MAX_DRAFT_STEPS - 1);
-	assert.equal(applyPastedSteps(cappedSteps.items, '1. Overflow step.'), null);
+	assert.deepEqual(applyPastedSteps(nearStepCap, '1. Finish dish.'), {
+		ok: true,
+		steps: [...nearStepCap, 'Finish dish.'],
+		firstInsertedIndex: MAX_DRAFT_STEPS - 1
+	});
+	assert.deepEqual(applyPastedSteps(nearStepCap, '1. Finish dish.\n2. Overflow step.'), {
+		ok: false,
+		error: `Use ${MAX_DRAFT_STEPS} steps or fewer.`
+	});
 
 	const extendedHeadingSteps = applyPastedSteps(
 		blank.steps,
 		'Cooking directions:\n1. Toast spices.\n### Step-by-step instructions\n2. Simmer sauce.'
 	);
-	assert.ok(extendedHeadingSteps);
-	assert.deepEqual(extendedHeadingSteps.items, ['Toast spices.', 'Simmer sauce.']);
+	assert.deepEqual(extendedHeadingSteps, {
+		ok: true,
+		steps: ['Toast spices.', 'Simmer sauce.'],
+		firstInsertedIndex: 0
+	});
+
+	// Uncommitted pasteStepsText marks RecipeEditor dirty
+	const baseSnap = {
+		draft: structuredClone(seedRecipes[0]),
+		tagsText: seedRecipes[0].tags.join(', '),
+		pasteStepsText: ''
+	};
+	assert.equal(
+		hasRecipeEditorChanges(baseSnap, { ...baseSnap, pasteStepsText: '1. Garnish with herbs.' }),
+		true
+	);
+	assert.equal(hasRecipeEditorChanges(baseSnap, { ...baseSnap, pasteStepsText: '   ' }), false);
 });
 
 test('formatQuantityText preserves exact 6-decimal quantities without snapping to nearby fractions or dirtying drafts', () => {
@@ -719,15 +730,17 @@ test('formatQuantityText preserves exact 6-decimal quantities without snapping t
 		nutritionStale: false
 	});
 	const baseline = createDraftBaseline(preciseRecipe);
-	const initialInputs = preciseRecipe.ingredients.map((item) =>
-		formatIngredientQuantity(item.quantity)
-	);
+	const initialInputs = formatDraftQuantityInputs(preciseRecipe.ingredients);
 	assert.deepEqual(initialInputs, ['0.333', '0.1254', '1/3']);
 
 	const blurredDraft = structuredClone(preciseRecipe);
-	blurredDraft.ingredients.forEach((item, idx) => {
-		item.quantity = parseIngredientQuantity(initialInputs[idx])!;
+	const blurredInputs = initialInputs.map((raw, idx) => {
+		const displayed = displayDraftQuantityInput(raw, blurredDraft.ingredients[idx].quantity);
+		const normalized = normalizeDraftQuantityInput(displayed)!;
+		blurredDraft.ingredients[idx].quantity = normalized.quantity;
+		return normalized.text;
 	});
+	assert.deepEqual(blurredInputs, ['0.333', '0.1254', '1/3']);
 
 	assert.equal(
 		hasRecipeEditorChanges(
@@ -739,9 +752,7 @@ test('formatQuantityText preserves exact 6-decimal quantities without snapping t
 			{
 				draft: blurredDraft,
 				tagsText: preciseRecipe.tags.join(', '),
-				quantityInputs: blurredDraft.ingredients.map((item) =>
-					formatIngredientQuantity(item.quantity)
-				)
+				quantityInputs: blurredInputs
 			}
 		),
 		false

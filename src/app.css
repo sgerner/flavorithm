@@ -4095,7 +4095,6 @@ textarea[aria-invalid='true'] {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	flex-wrap: wrap;
 	gap: 12px;
 	margin-bottom: 10px;
 }
@@ -4104,49 +4103,7 @@ textarea[aria-invalid='true'] {
 	font-size: 18px;
 }
 
-.draft-section-actions {
-	display: flex;
-	align-items: center;
-	flex-wrap: wrap;
-	gap: 12px;
-	margin-left: auto;
-}
-
 .draft-section-heading button {
-	min-width: 44px;
-	min-height: 44px;
-}
-
-.draft-paste-panel {
-	margin: 0 0 14px;
-	padding: 14px;
-	background: var(--wash);
-	border: 1px solid var(--line);
-	border-radius: 10px;
-}
-
-.draft-paste-panel .field {
-	margin-bottom: 12px;
-}
-
-.draft-paste-panel textarea {
-	width: 100%;
-	min-width: 0;
-	min-height: 110px;
-	font-size: 14px;
-	line-height: 1.55;
-	resize: vertical;
-}
-
-.draft-paste-actions {
-	display: flex;
-	align-items: center;
-	justify-content: flex-end;
-	flex-wrap: wrap;
-	gap: 10px;
-}
-
-.draft-paste-actions > button {
 	min-width: 44px;
 	min-height: 44px;
 }
@@ -4365,7 +4322,6 @@ textarea[aria-invalid='true'] {
 
 	.draft-summary .field input,
 	.draft-summary .field select,
-	.draft-paste-panel textarea,
 	.draft-ingredient input,
 	.draft-step textarea {
 		font-size: 16px;
@@ -4476,7 +4432,6 @@ textarea[aria-invalid='true'] {
 
 	.draft-summary .field input,
 	.draft-summary .field select,
-	.draft-paste-panel textarea,
 	.draft-ingredient input,
 	.draft-step textarea {
 		font-size: 16px;

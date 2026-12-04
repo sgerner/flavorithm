@@ -9,7 +9,7 @@ import {
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import {
-	applyPastedIngredients,
+	applyPastedSteps,
 	createDraftBaseline,
 	parseIngredientQuantity,
 	shouldOpenDraftNutrition,
@@ -1546,21 +1546,24 @@ Ingredients:
 2 tbsp extra-virgin olive oil
 6 oz boneless chicken breast
 1 1/2 cups whole milk
+1/3 cup heavy cream
+¾ tsp kosher salt
 
 Directions:
-1. Sear chicken breast in olive oil until golden.
-2. Simmer gently with milk and cream until tender.`;
+1. Sear chicken breast in olive oil until golden.`;
 
 	const parsed = parseStructuredRecipeText(rawPaste);
 	assert.ok(parsed);
-
-	const expanded = applyPastedIngredients(
-		parsed.recipe.ingredients,
-		'1/3 cup heavy cream\n¾ tsp kosher salt'
-	);
-	assert.ok(expanded);
-	parsed.recipe.ingredients = expanded.items;
+	assert.equal(parsed.recipe.ingredients.length, 5);
 	parsed.recipe.ingredients[3].quantity = parseIngredientQuantity('1/3')!;
+
+	const expandedSteps = applyPastedSteps(
+		parsed.recipe.steps,
+		'2. Simmer gently with milk and cream until tender.\n3. Season with kosher salt and serve.'
+	);
+	assert.equal(expandedSteps.ok, true);
+	if (!expandedSteps.ok) return;
+	parsed.recipe.steps = expandedSteps.steps;
 
 	const validated = validateRecipeDraft(parsed.recipe, { assumptions: parsed.assumptions });
 	assert.equal(validated.ok, true);
@@ -1720,4 +1723,114 @@ Directions:
 	assert.equal(checkedChickenAfterCook.quantity, 3);
 	assert.equal(checkedChickenAfterCook.unit, 'oz');
 	assert.ok(backend.validateAppState(afterCooked));
+});
+
+test('parseStructuredRecipeText handles #177 colon/yield groups and #226 bracket ingredient groups linearly', () => {
+	const groupedText = `Spiced Oat & Berry Bake
+Yield: 1 loaf, 12 slices
+Total time: 45 minutes
+
+Cozy baked oatmeal for a crowd.
+
+Ingredients:
+For the base:
+[Grains]
+1½ cups rolled oats [Pantry, Grains]
+1/3 cup maple syrup []
+--- For the topping ---
+- [Dairy, eggs]
+2 large eggs, beaten [Dairy, eggs; fresh]
+[   ]
+⅔ cup fresh blueberries [  Produce  ]
+2 eggs [a [b]]
+
+Directions:
+[Assembly]
+1. Whisk beaten eggs and maple syrup together.
+For baking:
+2. Fold in rolled oats and top with blueberries, then bake until set.`;
+
+	const grouped = parseStructuredRecipeText(groupedText);
+	assert.ok(grouped);
+	assert.equal(grouped.recipe.servings, 12);
+	assert.equal(grouped.recipe.time, 45);
+	assert.equal(grouped.recipe.description, 'Cozy baked oatmeal for a crowd.');
+	assert.deepEqual(grouped.recipe.ingredients, [
+		{ name: 'rolled oats', quantity: 1.5, unit: 'cup' },
+		{ name: 'maple syrup', quantity: 0.333333, unit: 'cup' },
+		{ name: 'eggs', quantity: 2, unit: 'each' },
+		{ name: 'fresh blueberries', quantity: 0.666667, unit: 'cup' },
+		{ name: 'eggs [a [b]]', quantity: 2, unit: 'each' }
+	]);
+	assert.deepEqual(grouped.recipe.steps, [
+		'Whisk beaten eggs and maple syrup together.',
+		'Fold in rolled oats and top with blueberries, then bake until set.'
+	]);
+
+	// #177 container-only yield consumes Yield metadata without leaking into description, defaults servings to 4, and opens nutrition review
+	const containerYieldText = `Banana Bread
+Yield: 1 loaf
+Cook time: 55 minutes
+
+Ingredients:
+Batter:
+2 cups all-purpose flour
+3 ripe bananas
+
+Instructions:
+1. Mash bananas, fold in flour, and bake.`;
+	const containerParsed = parseStructuredRecipeText(containerYieldText);
+	assert.ok(containerParsed);
+	assert.equal(containerParsed.recipe.servings, 4);
+	assert.equal(containerParsed.recipe.description, '');
+	assert.equal(containerParsed.recipe.nutritionStale, true);
+	assert.equal(
+		shouldOpenDraftNutrition(containerParsed.recipe, createDraftBaseline(containerParsed.recipe)),
+		true
+	);
+	assert.ok(
+		containerParsed.assumptions.some((note) =>
+			/Servings were not listed.*defaulted to 4/i.test(note)
+		)
+	);
+
+	// #177 all-colon-headers fallback preserves items when every line under Ingredients ends with a colon
+	const allColonHeaders = parseStructuredRecipeText(`Two-Part Glaze
+Serves: 4
+Ingredients:
+Batter:
+Glaze:
+Directions:
+1. Combine batter and glaze.`);
+	assert.ok(allColonHeaders);
+	assert.deepEqual(
+		allColonHeaders.recipe.ingredients.map((item) => item.name),
+		['Batter', 'Glaze']
+	);
+
+	// #226 linear-time guarantee on 20,000-char bracket and delimiter-heavy recipe text (< 50 ms)
+	const bracketHeavyBody = [
+		'Bulk Kitchen Prep',
+		'Serves: 6',
+		'Ingredients:',
+		`[Produce${','.repeat(4_000)}]`,
+		...'1 1/2 cups rolled oats [Pantry, Grains]\n'.repeat(180).trim().split('\n'),
+		`2 eggs [Dairy${';'.repeat(4_000)}]`,
+		'Directions:',
+		`[Steps${','.repeat(2_000)}]`,
+		'1. Combine everything in a Dutch oven.',
+		'2. Simmer gently until tender.'
+	]
+		.join('\n')
+		.slice(0, 20_000);
+
+	const startMs = performance.now();
+	const bulkParsed = parseStructuredRecipeText(bracketHeavyBody);
+	const elapsedMs = performance.now() - startMs;
+	assert.ok(bulkParsed);
+	assert.equal(bulkParsed.recipe.ingredients.length, 60);
+	assert.ok(
+		elapsedMs < 50,
+		`expected 20k-char bracket-grouped recipe import under 50ms, got ${elapsedMs.toFixed(2)}ms`
+	);
 });

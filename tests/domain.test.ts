@@ -4,14 +4,18 @@ import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/
 import { rankRecipes } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	formatQuantityText,
 	formatRecipeQuantity,
+	normalizeFractions,
 	normalizeName,
 	parseCalendarDate,
 	parseIngredientBatch,
 	parseIngredientLine,
 	parseIngredientLines,
+	parseQuantityText,
 	preferenceSummary,
 	resolveShoppingQuantity,
+	roundRecipeQuantity,
 	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
@@ -624,6 +628,14 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 	assert.equal(parseIngredientLine('[Produce]'), undefined);
 	assert.equal(parseIngredientLine('0 eggs'), undefined);
 	assert.equal(parseIngredientLine('1/0 cup milk'), undefined);
+	assert.equal(normalizeFractions('1½\u20442'), '1 1/2/2');
+	assert.equal(parseQuantityText('1 1/2'), 1.5);
+	assert.equal(parseQuantityText('1\u20443'), 0.333333);
+	assert.equal(parseQuantityText('⅐'), roundRecipeQuantity(1 / 7));
+	assert.equal(parseQuantityText('⅑'), roundRecipeQuantity(1 / 9));
+	assert.equal(parseQuantityText('⅒'), 0.1);
+	assert.equal(formatQuantityText(0.333), '0.333');
+	assert.equal(formatQuantityText(0.333333), '1/3');
 });
 
 test('splitIngredientSegments, parseIngredientBatch, and parseIngredientLine handle nested, unmatched, and empty brackets linearly', () => {

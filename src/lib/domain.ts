@@ -74,26 +74,40 @@ addUnits('count:dash', 'count', 1, 'dash', ['dash', 'dashes']);
 
 const sortedUnitAliases = Object.keys(unitAliases).sort((a, b) => b.length - a.length);
 
-const unicodeFractions: Record<string, number> = {
-	'¼': 1 / 4,
-	'½': 1 / 2,
-	'¾': 3 / 4,
-	'⅐': 1 / 7,
-	'⅑': 1 / 9,
-	'⅒': 1 / 10,
-	'⅓': 1 / 3,
-	'⅔': 2 / 3,
-	'⅕': 1 / 5,
-	'⅖': 2 / 5,
-	'⅗': 3 / 5,
-	'⅘': 4 / 5,
-	'⅙': 1 / 6,
-	'⅚': 5 / 6,
-	'⅛': 1 / 8,
-	'⅜': 3 / 8,
-	'⅝': 5 / 8,
-	'⅞': 7 / 8
+const VULGAR_FRACTION_TEXT: Record<string, string> = {
+	'¼': '1/4',
+	'½': '1/2',
+	'¾': '3/4',
+	'⅐': '1/7',
+	'⅑': '1/9',
+	'⅒': '1/10',
+	'⅓': '1/3',
+	'⅔': '2/3',
+	'⅕': '1/5',
+	'⅖': '2/5',
+	'⅗': '3/5',
+	'⅘': '4/5',
+	'⅙': '1/6',
+	'⅚': '5/6',
+	'⅛': '1/8',
+	'⅜': '3/8',
+	'⅝': '5/8',
+	'⅞': '7/8'
 };
+
+const DISPLAY_FRACTIONS: ReadonlyArray<readonly [number, string]> = [
+	[1 / 8, '1/8'],
+	[1 / 6, '1/6'],
+	[1 / 4, '1/4'],
+	[1 / 3, '1/3'],
+	[3 / 8, '3/8'],
+	[1 / 2, '1/2'],
+	[5 / 8, '5/8'],
+	[2 / 3, '2/3'],
+	[3 / 4, '3/4'],
+	[5 / 6, '5/6'],
+	[7 / 8, '7/8']
+];
 
 export type ParsedIngredient = {
 	name: string;
@@ -195,68 +209,143 @@ function minReadableShoppingQuantity(unit: UnitInfo): number {
 	return MIN_READABLE_BY_DISPLAY[unit.display] ?? MIN_READABLE_SHOPPING_QUANTITY;
 }
 
-function roundParsedQuantity(value: number): number {
+export function roundRecipeQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
-	const mixedAscii = /^(\d+)(?:\s+|-)(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
-	if (mixedAscii) {
-		const whole = Number(mixedAscii[1]);
-		const num = Number(mixedAscii[2]);
-		const den = Number(mixedAscii[3]);
-		const rest = mixedAscii[4].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(whole + num / den), rest };
+export function normalizeFractions(input: string): string {
+	let out = '';
+	for (let i = 0; i < input.length; i += 1) {
+		const ch = input[i];
+		if (ch === '\u2044') {
+			out += '/';
+			continue;
+		}
+		const ascii = VULGAR_FRACTION_TEXT[ch];
+		if (ascii !== undefined) {
+			let prevIdx = out.length - 1;
+			while (prevIdx >= 0 && (out[prevIdx] === ' ' || out[prevIdx] === '\t')) {
+				prevIdx -= 1;
+			}
+			if (prevIdx >= 0) {
+				const prevCode = out.charCodeAt(prevIdx);
+				if (prevCode >= 48 && prevCode <= 57) {
+					out = `${out.slice(0, prevIdx + 1)} ${ascii}`;
+					continue;
+				}
+			}
+			out += ascii;
+			continue;
+		}
+		out += ch;
 	}
-
-	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
-	if (mixedUnicode) {
-		const whole = Number(mixedUnicode[1]);
-		const frac = unicodeFractions[mixedUnicode[2]] ?? 0;
-		const rest = mixedUnicode[3].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(whole + frac), rest };
-	}
-
-	const asciiFraction = /^(\d+)\s*[\/⁄]\s*(\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
-	if (asciiFraction) {
-		const num = Number(asciiFraction[1]);
-		const den = Number(asciiFraction[2]);
-		const rest = asciiFraction[3].trim();
-		if (!rest) return undefined;
-		if (den <= 0) return { quantity: 0, rest };
-		return { quantity: roundParsedQuantity(num / den), rest };
-	}
-
-	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
-	if (singleUnicode) {
-		const frac = unicodeFractions[singleUnicode[1]] ?? 0;
-		const rest = singleUnicode[2].trim();
-		if (!rest) return undefined;
-		return { quantity: roundParsedQuantity(frac), rest };
-	}
-
-	const decimal = /^(\d+(?:\.\d+)?|\.\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(text);
-	if (decimal) {
-		const quantity = Number(decimal[1]);
-		const rest = decimal[2].trim();
-		if (!rest || !Number.isFinite(quantity)) return undefined;
-		return { quantity: roundParsedQuantity(quantity), rest };
-	}
-
-	return undefined;
+	return out;
 }
 
-function isBracketOnlySegment(value: string): boolean {
+export function parseQuantityText(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 64 || trimmed.startsWith('-')) return null;
+	const normalized = normalizeFractions(trimmed).replace(/\s+/g, ' ').trim();
+
+	const mixed = /^(\d+)[ -](\d+) ?\/ ?(\d+)$/.exec(normalized);
+	if (mixed) {
+		const whole = Number(mixed[1]);
+		const num = Number(mixed[2]);
+		const den = Number(mixed[3]);
+		if (!Number.isFinite(whole) || !Number.isFinite(num) || !Number.isFinite(den)) return null;
+		if (den <= 0 || num <= 0 || num >= den) return null;
+		const resolved = roundRecipeQuantity(whole + num / den);
+		return resolved > 0 ? resolved : null;
+	}
+
+	const simple = /^(\d+) ?\/ ?(\d+)$/.exec(normalized);
+	if (simple) {
+		const num = Number(simple[1]);
+		const den = Number(simple[2]);
+		if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+		const resolved = roundRecipeQuantity(num / den);
+		return resolved > 0 ? resolved : null;
+	}
+
+	let decimalText: string | null = null;
+	if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized)) {
+		decimalText = normalized;
+	} else if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(normalized)) {
+		decimalText = normalized.replace(/,/g, '');
+	} else if (/^\d+,\d{1,2}$/.test(normalized)) {
+		decimalText = normalized.replace(',', '.');
+	}
+	if (decimalText !== null) {
+		const value = Number(decimalText);
+		if (!Number.isFinite(value) || value <= 0) return null;
+		const resolved = roundRecipeQuantity(value);
+		return resolved > 0 ? resolved : null;
+	}
+
+	return null;
+}
+
+export function formatQuantityText(value: number): string {
+	if (!Number.isFinite(value) || value <= 0) return '';
+	const rounded = roundRecipeQuantity(value);
+	if (rounded <= 0) return '';
+	const whole = Math.floor(rounded + 5e-7);
+	const frac = rounded - whole;
+	if (Math.abs(frac) <= 5e-7) {
+		return String(whole);
+	}
+	for (const [target, label] of DISPLAY_FRACTIONS) {
+		if (Math.abs(frac - target) <= 5e-7) {
+			return whole > 0 ? `${whole} ${label}` : label;
+		}
+	}
+	let fixed = rounded.toFixed(6);
+	while (fixed.endsWith('0')) fixed = fixed.slice(0, -1);
+	if (fixed.endsWith('.')) fixed = fixed.slice(0, -1);
+	return fixed;
+}
+
+function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
+	const match =
+		/^(\d+(?:\s+|-)\d+\s*[\/⁄]\s*\d+|\d+(?:\s+|-)?[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]|\d+\s*[\/⁄]\s*\d+|[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]|\d+(?:\.\d+)?|\.\d+)(?=\s|[a-zA-Z]|$)(.*)$/.exec(
+			text
+		);
+	if (!match) return undefined;
+	const rest = match[2].trim();
+	if (!rest) return undefined;
+	return { quantity: parseQuantityText(match[1]) ?? 0, rest };
+}
+
+export function isBracketOnlySegment(value: string): boolean {
 	return (
 		value.startsWith('[') &&
 		value.endsWith(']') &&
 		value.indexOf('[', 1) === -1 &&
 		value.indexOf(']', 1) === value.length - 1
 	);
+}
+
+export function stripTrailingBracketTag(value: string): { text: string; tag: string } | undefined {
+	if (!value.endsWith(']')) return undefined;
+	let openBracket = -1;
+	for (let i = value.length - 2; i >= 0; i -= 1) {
+		const ch = value[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return undefined;
+	const itemText = value.slice(0, openBracket).trim();
+	if (!itemText) return undefined;
+	const tag = value
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 60);
+	return { text: itemText, tag };
 }
 
 function isIngredientDelimiter(code: number): boolean {
@@ -270,28 +359,10 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	if (!working || isBracketOnlySegment(working)) return undefined;
 
 	let category = 'Pantry';
-	if (working.endsWith(']')) {
-		let openBracket = -1;
-		for (let i = working.length - 2; i >= 0; i -= 1) {
-			const ch = working[i];
-			if (ch === ']') break;
-			if (ch === '[') {
-				openBracket = i;
-				break;
-			}
-		}
-		if (openBracket > 0) {
-			const itemText = working.slice(0, openBracket).trim();
-			if (itemText) {
-				const parsedCategory = working
-					.slice(openBracket + 1, -1)
-					.trim()
-					.replace(/\s+/g, ' ')
-					.slice(0, 60);
-				working = itemText.replace(/[.,;:]$/, '').trim();
-				if (parsedCategory) category = parsedCategory;
-			}
-		}
+	const strippedBracket = stripTrailingBracketTag(working);
+	if (strippedBracket) {
+		working = strippedBracket.text.replace(/[.,;:]$/, '').trim();
+		if (strippedBracket.tag) category = strippedBracket.tag;
 	}
 	if (!working || /^[\d\s\/⁄.\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) return undefined;
 

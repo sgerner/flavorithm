@@ -1,14 +1,7 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
-import {
-	formatQuantityText,
-	isSectionHeaderLine,
-	isStepsSectionHeading,
-	normalizeSteps,
-	parseQuantityText,
-	parseRecipeIngredientLine,
-	roundRecipeQuantity
-} from './recipe-scraper.ts';
+import { formatQuantityText, parseQuantityText, roundRecipeQuantity } from './domain.ts';
+import { isSectionHeaderLine, isStepsSectionHeading, normalizeSteps } from './recipe-scraper.ts';
 
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
@@ -22,11 +15,6 @@ export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');
 export const DRAFT_ADD_STEP_LABEL = prefixSafeLabel('Add', 'step');
 export const DRAFT_ADD_INGREDIENT_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_INGREDIENT_LABEL, 'row');
 export const DRAFT_ADD_STEP_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_STEP_LABEL, 'row');
-export const DRAFT_CANCEL_PASTE_INGREDIENTS_LABEL = prefixSafeLabel(
-	'Cancel',
-	'pasting ingredients'
-);
-export const DRAFT_CANCEL_PASTE_STEPS_LABEL = prefixSafeLabel('Cancel', 'pasting steps');
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
@@ -70,6 +58,7 @@ export type RecipeEditorSnapshot = {
 	draft: Recipe;
 	tagsText: string;
 	quantityInputs?: readonly string[];
+	pasteStepsText?: string;
 };
 
 export function parseIngredientQuantity(value: unknown): number | null {
@@ -100,64 +89,84 @@ export function quantitiesEqual(left: number, right: number): boolean {
 	return Math.abs(left - right) <= 5e-7;
 }
 
-export function isBlankStarterIngredient(item: RecipeIngredient): boolean {
-	if (item.name.trim() !== '') return false;
-	const unit = item.unit.trim();
-	if (unit !== '' && unit !== 'piece') return false;
-	const qty = parseIngredientQuantity(item.quantity);
-	return qty !== null && quantitiesEqual(qty, 1);
+export function formatDraftQuantityInputs(ingredients: readonly RecipeIngredient[]): string[] {
+	return ingredients.map((item) => formatIngredientQuantity(item.quantity));
 }
 
-export function parsePastedIngredients(rawText: string): RecipeIngredient[] {
-	return rawText
-		.slice(0, 20_000)
-		.split(/\r?\n/)
-		.filter((line) => !isSectionHeaderLine(line))
-		.map((line) => parseRecipeIngredientLine(line).ingredient);
+export function displayDraftQuantityInput(raw: string | undefined, quantity: number): string {
+	if (raw !== undefined) {
+		const parsed = parseIngredientQuantity(raw);
+		if (parsed !== null && Number.isFinite(quantity) && quantitiesEqual(parsed, quantity)) {
+			return raw;
+		}
+		if (parsed === null && !Number.isFinite(quantity)) {
+			return raw;
+		}
+	}
+	return formatIngredientQuantity(quantity);
 }
 
-export function applyPastedIngredients(
-	existing: readonly RecipeIngredient[],
-	rawText: string,
-	limit: number = MAX_DRAFT_INGREDIENTS
-): { items: RecipeIngredient[]; firstInsertedIndex: number } | null {
-	const parsed = parsePastedIngredients(rawText);
-	if (parsed.length === 0) return null;
-	const replaceStarter =
-		existing.length === 0 || (existing.length === 1 && isBlankStarterIngredient(existing[0]));
-	const base = replaceStarter ? [] : [...existing];
-	const available = Math.max(0, limit - base.length);
-	if (available === 0) return null;
-	const accepted = parsed.slice(0, available);
-	return {
-		items: [...base, ...accepted],
-		firstInsertedIndex: base.length
-	};
+export function normalizeDraftQuantityInput(
+	raw: string | undefined
+): { quantity: number; text: string } | null {
+	if (raw === undefined) return null;
+	const parsed = parseIngredientQuantity(raw);
+	if (parsed === null) return null;
+	return { quantity: parsed, text: raw.trim() };
 }
+
+export type PasteStepsResult =
+	{ ok: true; steps: string[]; firstInsertedIndex: number } | { ok: false; error: string };
 
 export function parsePastedSteps(rawText: string): string[] {
 	const lines = rawText
 		.slice(0, 20_000)
 		.split(/\r?\n/)
 		.filter((line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line));
-	return normalizeSteps(lines);
+	return normalizeSteps(lines, Number.MAX_SAFE_INTEGER);
 }
 
 export function applyPastedSteps(
 	existing: readonly string[],
 	rawText: string,
-	limit: number = MAX_DRAFT_STEPS
-): { items: string[]; firstInsertedIndex: number } | null {
-	const parsed = parsePastedSteps(rawText);
-	if (parsed.length === 0) return null;
+	options?: { limit?: number; replaceIndex?: number }
+): PasteStepsResult {
+	const limit = options?.limit ?? MAX_DRAFT_STEPS;
+	const bounded = rawText.slice(0, 20_000);
+	if (!bounded.trim()) {
+		return { ok: false, error: 'Enter at least one cooking step to add.' };
+	}
+	const parsed = parsePastedSteps(bounded);
+	if (parsed.length === 0) {
+		return { ok: false, error: 'Enter at least one cooking step to add.' };
+	}
+	if (options?.replaceIndex !== undefined) {
+		const idx = options.replaceIndex;
+		if (idx >= 0 && idx < existing.length) {
+			const replaceTarget = existing[idx].trim() === '';
+			const before = existing.slice(0, replaceTarget ? idx : idx + 1);
+			const after = existing.slice(idx + 1);
+			const combined = [...before, ...parsed, ...after];
+			if (combined.length > limit) {
+				return { ok: false, error: `Use ${limit} steps or fewer.` };
+			}
+			return {
+				ok: true,
+				steps: combined,
+				firstInsertedIndex: before.length
+			};
+		}
+	}
 	const replaceStarter =
 		existing.length === 0 || (existing.length === 1 && existing[0].trim() === '');
 	const base = replaceStarter ? [] : [...existing];
-	const available = Math.max(0, limit - base.length);
-	if (available === 0) return null;
-	const accepted = parsed.slice(0, available);
+	const combined = [...base, ...parsed];
+	if (combined.length > limit) {
+		return { ok: false, error: `Use ${limit} steps or fewer.` };
+	}
 	return {
-		items: [...base, ...accepted],
+		ok: true,
+		steps: combined,
 		firstInsertedIndex: base.length
 	};
 }
@@ -177,6 +186,7 @@ export function hasRecipeEditorChanges(
 		a.description !== b.description ||
 		a.image !== b.image ||
 		initial.tagsText !== current.tagsText ||
+		(initial.pasteStepsText ?? '').trim() !== (current.pasteStepsText ?? '').trim() ||
 		a.ingredients.length !== b.ingredients.length ||
 		a.steps.length !== b.steps.length
 	) {

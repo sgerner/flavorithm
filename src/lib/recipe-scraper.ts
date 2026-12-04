@@ -1,5 +1,15 @@
-import { unitInfo } from './domain.ts';
+import {
+	formatQuantityText,
+	isBracketOnlySegment,
+	normalizeFractions,
+	parseQuantityText,
+	roundRecipeQuantity,
+	stripTrailingBracketTag,
+	unitInfo
+} from './domain.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
+
+export { formatQuantityText, normalizeFractions, parseQuantityText, roundRecipeQuantity };
 
 export type ScrapedRecipeMetadata = {
 	title: string;
@@ -24,41 +34,6 @@ const MAX_ASSUMPTIONS = 30;
 const MAX_NOTE_LENGTH = 300;
 const DEFAULT_TIME_MINUTES = 30;
 const DEFAULT_SERVINGS = 4;
-
-const VULGAR_FRACTIONS: Record<string, string> = {
-	'½': '1/2',
-	'⅓': '1/3',
-	'⅔': '2/3',
-	'¼': '1/4',
-	'¾': '3/4',
-	'⅕': '1/5',
-	'⅖': '2/5',
-	'⅗': '3/5',
-	'⅘': '4/5',
-	'⅙': '1/6',
-	'⅚': '5/6',
-	'⅐': '1/7',
-	'⅛': '1/8',
-	'⅜': '3/8',
-	'⅝': '5/8',
-	'⅞': '7/8',
-	'⅑': '1/9',
-	'⅒': '1/10'
-};
-
-const DISPLAY_FRACTIONS: ReadonlyArray<readonly [number, string]> = [
-	[1 / 8, '1/8'],
-	[1 / 6, '1/6'],
-	[1 / 4, '1/4'],
-	[1 / 3, '1/3'],
-	[3 / 8, '3/8'],
-	[1 / 2, '1/2'],
-	[5 / 8, '5/8'],
-	[2 / 3, '2/3'],
-	[3 / 4, '3/4'],
-	[5 / 6, '5/6'],
-	[7 / 8, '7/8']
-];
 
 const NAMED_HTML_ENTITIES: Record<string, string> = {
 	amp: '&',
@@ -267,129 +242,30 @@ function canonicalUnit(token: string): string | undefined {
 	return unitInfo(mapped).display;
 }
 
-export function roundRecipeQuantity(value: number): number {
-	const rounded = Math.round(value * 1_000_000) / 1_000_000;
-	return Object.is(rounded, -0) ? 0 : rounded;
-}
-
-export function normalizeFractions(input: string): string {
-	let result = input.replace(/\u2044/g, '/');
-	for (const [glyph, ascii] of Object.entries(VULGAR_FRACTIONS)) {
-		result = result
-			.replace(new RegExp(`(\\d)[ \\t]*${glyph}`, 'g'), `$1 ${ascii}`)
-			.replaceAll(glyph, ascii);
-	}
-	return result;
-}
-
-export function parseQuantityText(raw: string): number | null {
-	const trimmed = raw.trim();
-	if (!trimmed || trimmed.length > 64 || trimmed.startsWith('-')) return null;
-	const normalized = normalizeFractions(trimmed).replace(/\s+/g, ' ').trim();
-
-	const mixed = /^(\d+)[ -](\d+) ?\/ ?(\d+)$/.exec(normalized);
-	if (mixed) {
-		const whole = Number(mixed[1]);
-		const num = Number(mixed[2]);
-		const den = Number(mixed[3]);
-		if (!Number.isFinite(whole) || !Number.isFinite(num) || !Number.isFinite(den)) return null;
-		if (den <= 0 || num <= 0 || num >= den) return null;
-		const resolved = roundRecipeQuantity(whole + num / den);
-		return resolved > 0 ? resolved : null;
-	}
-
-	const simple = /^(\d+) ?\/ ?(\d+)$/.exec(normalized);
-	if (simple) {
-		const num = Number(simple[1]);
-		const den = Number(simple[2]);
-		if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
-		const resolved = roundRecipeQuantity(num / den);
-		return resolved > 0 ? resolved : null;
-	}
-
-	let decimalText: string | null = null;
-	if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized)) {
-		decimalText = normalized;
-	} else if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(normalized)) {
-		decimalText = normalized.replace(/,/g, '');
-	} else if (/^\d+,\d{1,2}$/.test(normalized)) {
-		decimalText = normalized.replace(',', '.');
-	}
-	if (decimalText !== null) {
-		const value = Number(decimalText);
-		if (!Number.isFinite(value) || value <= 0) return null;
-		const resolved = roundRecipeQuantity(value);
-		return resolved > 0 ? resolved : null;
-	}
-
-	return null;
-}
-
-export function formatQuantityText(value: number): string {
-	if (!Number.isFinite(value) || value <= 0) return '';
-	const rounded = roundRecipeQuantity(value);
-	if (rounded <= 0) return '';
-	const whole = Math.floor(rounded + 5e-7);
-	const frac = rounded - whole;
-	if (Math.abs(frac) <= 5e-7) {
-		return String(whole);
-	}
-	for (const [target, label] of DISPLAY_FRACTIONS) {
-		if (Math.abs(frac - target) <= 5e-7) {
-			return whole > 0 ? `${whole} ${label}` : label;
-		}
-	}
-	let fixed = rounded.toFixed(6);
-	while (fixed.endsWith('0')) fixed = fixed.slice(0, -1);
-	if (fixed.endsWith('.')) fixed = fixed.slice(0, -1);
-	return fixed;
-}
-
 function parseLeadingNumber(text: string): { value: number; rest: string } | undefined {
-	const trimmed = text.trim().replace(/^(?:about|approx\.?|approximately)\s+(?=\d|\.)/i, '');
-
-	const mixed = /^(\d+)(?:\s+|-)(?:(\d+)\s*\/\s*(\d+))(?=\s|[-–—]|[a-zA-Z(]|$)/.exec(trimmed);
-	if (mixed) {
-		const whole = Number(mixed[1]);
-		const num = Number(mixed[2]);
-		const den = Number(mixed[3]);
-		if (den > 0 && num < den) {
-			return {
-				value: whole + num / den,
-				rest: stripRangeContinuation(trimmed.slice(mixed[0].length))
-			};
-		}
-	}
-
-	const fraction = /^(\d+)\s*\/\s*(\d+)(?=\s|[-–—]|[a-zA-Z(]|$)/.exec(trimmed);
-	if (fraction) {
-		const num = Number(fraction[1]);
-		const den = Number(fraction[2]);
-		if (den > 0) {
-			return {
-				value: num / den,
-				rest: stripRangeContinuation(trimmed.slice(fraction[0].length))
-			};
-		}
-	}
-
-	const decimalOrThousands =
-		/^(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+,\d{1,2}(?!\d)|\d+(?:\.\d+)?|\.\d+)(?=\s|[-–—]|[a-zA-Z(]|$)/.exec(
+	const trimmed = normalizeFractions(text)
+		.trim()
+		.replace(/^(?:about|approx\.?|approximately)\s+(?=\d|\.)/i, '');
+	const match =
+		/^(\d+(?:\s+|-)\d+\s*\/\s*\d+|\d+\s*\/\s*\d+|\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+,\d{1,2}(?!\d)|\d+(?:\.\d+)?|\.\d+)(?=\s|[-–—]|[a-zA-Z(]|$)/.exec(
 			trimmed
 		);
-	if (decimalOrThousands) {
-		const raw = decimalOrThousands[0];
-		const isDecimalComma = /^\d+,\d{1,2}$/.test(raw);
-		const normalized = isDecimalComma ? raw.replace(',', '.') : raw.replace(/,/g, '');
-		const value = Number(normalized);
-		if (Number.isFinite(value)) {
-			return {
-				value,
-				rest: stripRangeContinuation(trimmed.slice(raw.length))
-			};
-		}
+	if (!match) return undefined;
+	const rawToken = match[1];
+	const tail = trimmed.slice(rawToken.length);
+	const parsed = parseQuantityText(rawToken);
+	if (parsed !== null) {
+		return {
+			value: parsed,
+			rest: stripRangeContinuation(tail)
+		};
 	}
-
+	if (/^(?:0+(?:[.,]0+)?|\.0+|0+\s*\/\s*[1-9]\d*)$/.test(rawToken)) {
+		return {
+			value: 0,
+			rest: stripRangeContinuation(tail)
+		};
+	}
 	return undefined;
 }
 
@@ -479,11 +355,15 @@ function clampPositiveQuantity(value: number): number {
 }
 
 export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine {
-	const decoded = decodeRecipeText(rawLine)
+	let decoded = decodeRecipeText(rawLine)
 		.replace(/\s+/g, ' ')
 		.trim()
 		.replace(/^[•*▪◦\-–—]+\s*/, '')
 		.trim();
+	const strippedBracket = stripTrailingBracketTag(decoded.replace(/[.,;:]$/, '').trim());
+	if (strippedBracket) {
+		decoded = strippedBracket.text.replace(/[.,;:]$/, '').trim();
+	}
 	const normalized = normalizeFractions(decoded);
 	const toTaste = /\bto taste\b/i.test(decoded);
 
@@ -802,6 +682,11 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 export function isSectionHeaderLine(line: string): boolean {
 	const trimmed = decodeRecipeText(line).replace(/\s+/g, ' ').trim();
 	if (!trimmed) return true;
+	const withoutBullet = trimmed
+		.replace(/^[•*▪◦\-–—]+\s+/, '')
+		.replace(/[.,;:]$/, '')
+		.trim();
+	if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBullet)) return true;
 	if (/^[-–—*=_\s]+$/.test(trimmed)) return true;
 	if (/^#{1,6}\s+\S/.test(trimmed)) return true;
 	if (
@@ -856,7 +741,7 @@ export function isSectionHeaderLine(line: string): boolean {
 	return true;
 }
 
-export function normalizeSteps(rawSteps: string[]): string[] {
+export function normalizeSteps(rawSteps: string[], maxSteps: number = 40): string[] {
 	const expanded =
 		rawSteps.length === 1 && /\r?\n/.test(rawSteps[0]) ? rawSteps[0].split(/\r?\n+/) : rawSteps;
 	const cleaned = expanded
@@ -869,7 +754,7 @@ export function normalizeSteps(rawSteps: string[]): string[] {
 				.slice(0, 10_000)
 		)
 		.filter(Boolean)
-		.slice(0, 40);
+		.slice(0, maxSteps);
 	return cleaned;
 }
 
@@ -1118,12 +1003,12 @@ function parseDurationMinutes(value: string): number {
 	const trimmed = value.trim().slice(0, 120);
 	if (!trimmed) return 0;
 	let total = 0;
-	const hourMatch = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/i.exec(trimmed);
+	const hourMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/i.exec(trimmed);
 	if (hourMatch) {
 		const hours = Number(hourMatch[1]);
 		if (Number.isFinite(hours) && hours > 0) total += hours * 60;
 	}
-	const minMatch = /(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/i.exec(trimmed);
+	const minMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/i.exec(trimmed);
 	if (minMatch) {
 		const mins = Number(minMatch[1]);
 		if (Number.isFinite(mins) && mins > 0) total += mins;
@@ -1172,7 +1057,7 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 		);
 		if (yieldMatch) {
 			const candidate = yieldMatch[1].trim();
-			if (!parseRecipeServings(candidate).inferred) {
+			if (!parseRecipeServings(candidate).inferred || parseLeadingNumber(candidate) !== undefined) {
 				if (!meta.yieldText) meta.yieldText = candidate;
 				matchedCount += 1;
 				continue;
@@ -1332,7 +1217,22 @@ export function parseStructuredRecipeText(
 		if (ingredientLines.length < 2 || measuredCount < 2) return null;
 	}
 
-	const filteredIngredientLines = ingredientLines.filter((line) => !isSectionHeaderLine(line));
+	const nonHeaderIngredientLines = ingredientLines.filter((line) => !isSectionHeaderLine(line));
+	const colonFallbackLines =
+		nonHeaderIngredientLines.length === 0 && hasIngredientsHeading && hasStepsHeading
+			? ingredientLines.filter((line) => {
+					const trimmed = line.trim();
+					if (!trimmed || /^[-–—*=_\s]+$/.test(trimmed)) return false;
+					const withoutBullet = trimmed
+						.replace(/^[•*▪◦\-–—]+\s+/, '')
+						.replace(/[.,;:]$/, '')
+						.trim();
+					if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBullet)) return false;
+					return !isIngredientsSectionHeading(trimmed);
+				})
+			: [];
+	const filteredIngredientLines =
+		nonHeaderIngredientLines.length > 0 ? nonHeaderIngredientLines : colonFallbackLines;
 	const filteredStepLines = stepLines.filter(
 		(line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line)
 	);
