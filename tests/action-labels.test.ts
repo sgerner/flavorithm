@@ -27,6 +27,7 @@ import {
 } from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -443,6 +444,7 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/aria-labels.ts': ariaLabelsMod,
 	'#lib/domain.ts': domainMod,
 	'#lib/focus.ts': {
 		...focusMod,
@@ -846,6 +848,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
