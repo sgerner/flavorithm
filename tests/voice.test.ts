@@ -31,6 +31,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { User } from '../src/lib/types.ts';
@@ -1742,7 +1743,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	);
 	assert.deepEqual(
 		busyActionMatches.filter((expr) => expr.includes('voiceBusy')),
-		['busy || reading || voiceBusy']
+		['busy || reading || voiceBusy || scanBusy']
 	);
 	assert.ok(busyActionMatches.filter((expr) => expr.includes('voiceBlocking')).length >= 6);
 
@@ -2073,6 +2074,7 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 			'#lib/kitchen-export.ts': kitchenExportMod,
 			'#lib/client-sync.ts': syncMod,
 			'#lib/recipe-scraper.ts': scraperMod,
+			'#lib/search-picker.ts': searchPickerMod,
 			'#lib/state-schema.ts': stateSchemaMod,
 			'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 			'#lib/components/ButlerChat.svelte': { default: noopComponent },
@@ -4075,6 +4077,7 @@ function createVoicePageHarness(options: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
