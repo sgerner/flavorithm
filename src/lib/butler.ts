@@ -500,7 +500,7 @@ export function applyButlerCommands(
 			case 'meal.delete': {
 				requireId(state.meals, command.id);
 				const removed = state.meals.find((item) => item.id === command.id);
-				if (removed) touchedWeeks.add(weekStartForDate(removed.date));
+				if (removed && !removed.completedAt) touchedWeeks.add(weekStartForDate(removed.date));
 				state = deleteMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
