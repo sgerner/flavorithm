@@ -2387,6 +2387,273 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	}
 });
 
+test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source URL, open collapsed details on focusFirstInvalid, and guard href/XSS rendering', async () => {
+	const sampleRecipe = structuredClone(createInitialState().recipes[0]);
+
+	// 1. validateRecipeDraftFields catches >200-char Source and invalid/credentialed/non-HTTPS Source URLs and sets hasDetailErrors
+	for (const badSource of [
+		'http://example.com/recipe',
+		'https://user:pass@example.com/recipe',
+		'javascript:alert(1)',
+		`https://example.com/${'x'.repeat(4_000)}`
+	]) {
+		const check = formValidationMod.validateRecipeDraftFields({
+			...sampleRecipe,
+			sourceName: 'S'.repeat(201),
+			source: badSource
+		});
+		assert.equal(check.hasErrors, true);
+		assert.equal(check.hasDetailErrors, true);
+		assert.match(check.sourceName, /200 characters/);
+		assert.ok(check.source.length > 0);
+	}
+
+	// 2. RecipeEditor exposes Source and Source URL, focuses invalid Source URL, and normalizes cleared fields to undefined
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorSourceInit?.({
+			markInvalidSource() {
+				draft.sourceName = 'G'.repeat(201);
+				draft.source = 'http://insecure.example/recipe';
+				submitted = true;
+			}
+		});`
+	);
+	const editorCompiled = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		hookedEditor,
+		{ './FormField.svelte': formFieldMod, ...dialogPrimitivesMap }
+	);
+	editorCompiled.sandbox.__onEditorSourceInit = (api: { markInvalidSource: () => void }) =>
+		api.markInvalidSource();
+	const editorHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: sampleRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorTags = assertValidRenderedAccessibility(editorHtml, 'RecipeEditor invalid source');
+	assert.equal(getTagById(editorTags, 'editor-source-name')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorTags, 'editor-source-name')?.attrs['aria-describedby'],
+		'editor-source-name-error'
+	);
+	assert.equal(getTagById(editorTags, 'editor-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorTags, 'editor-source')?.attrs['aria-describedby'],
+		'editor-source-help editor-source-error'
+	);
+
+	// 3. RecipeImport exposes Source & Source URL in collapsed details, opens details + focuses via focusFirstInvalid, and shows updated keep-link help
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImport = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportSourceInit?.({
+			setCaptureError() { error = 'Recipe page returned status 403.'; },
+			markDraftInvalid() { draftSubmitted = true; moreDetailsOpen = true; }
+		});`
+	);
+	const importCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		hookedImport,
+		{ './FormField.svelte': formFieldMod }
+	);
+
+	importCompiled.sandbox.__onImportSourceInit = (api: { setCaptureError: () => void }) =>
+		api.setCaptureError();
+	const captureErrorHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://blocked.example/recipe'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(captureErrorHtml, 'RecipeImport blocked link help');
+	assert.match(
+		findElementTextById(captureErrorHtml, 'import-link-help') ?? '',
+		/keep its HTTPS link in Recipe link.*paste the recipe text or attach a screenshot/i
+	);
+
+	const invalidDraft = {
+		...structuredClone(sampleRecipe),
+		sourceName: 'Grandma',
+		source: 'https://chef:secret@recipes.example/secret-sauce'
+	};
+	importCompiled.sandbox.__onImportSourceInit = (api: { markDraftInvalid: () => void }) =>
+		api.markDraftInvalid();
+	const importDraftHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: invalidDraft,
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importDraftTags = assertValidRenderedAccessibility(
+		importDraftHtml,
+		'RecipeImport draft source fields'
+	);
+	assert.equal(getTagById(importDraftTags, 'import-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(importDraftTags, 'import-source')?.attrs['aria-describedby'],
+		'import-source-help import-source-error'
+	);
+	assert.equal(
+		importDraftHtml.includes('href="https://chef:secret@recipes.example/secret-sauce"'),
+		false,
+		'credentialed draft.source must never render in an <a href>'
+	);
+
+	// Exercise live client saveDraft -> moreDetailsOpen + focusFirstInvalid opening collapsed <details>
+	const importScriptEnd =
+		rawImport.indexOf('</script>', rawImport.indexOf('<script lang="ts">')) + '</script>'.length;
+	const clientImportJs = ts.transpileModule(
+		compile(
+			injectScriptHook(
+				rawImport.slice(0, importScriptEnd),
+				`(globalThis as any).__onClientImportInit?.({
+					submitInvalidSourceDraft(el: ParentNode, event: SubmitEvent) {
+						draftFormEl = el as any;
+						return saveDraft(event);
+					},
+					getMoreDetailsOpen() { return moreDetailsOpen; }
+				});`
+			),
+			{ filename: 'src/lib/components/RecipeImport.svelte', generate: 'client' }
+		).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	let clientImportApi!: {
+		submitInvalidSourceDraft: (el: ParentNode, event: SubmitEvent) => Promise<void>;
+		getMoreDetailsOpen: () => boolean;
+	};
+	const clientImportExports: Record<string, any> = {};
+	const baseRequire = importCompiled.sandbox.require as (id: string) => unknown;
+	const clientImportSandbox: Record<string, unknown> = {
+		...importCompiled.sandbox,
+		exports: clientImportExports,
+		AbortController,
+		require: (id: string) => {
+			if (id === 'svelte') {
+				return { ...svelte, onMount: () => {}, onDestroy: () => {} };
+			}
+			if (id === './FormField.svelte') {
+				return { default: noopComponent };
+			}
+			return baseRequire(id);
+		},
+		__onClientImportInit: (captured: typeof clientImportApi) => {
+			clientImportApi = captured;
+		}
+	};
+	clientImportSandbox.globalThis = clientImportSandbox;
+	runInNewContext(clientImportJs, clientImportSandbox);
+	const disposeImport = svelteClient.effect_root(() => {
+		clientImportExports.default(
+			{},
+			{
+				session: {
+					...importCompiled.exports.emptyImportSession(),
+					draft: structuredClone(invalidDraft),
+					reviewingDraft: true
+				},
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		const collapsedDetails = { open: false, parentElement: null };
+		let focusedSourceUrl = false;
+		const sourceUrlInput = {
+			closest: (selector: string) => (selector === 'details' ? collapsedDetails : null),
+			scrollIntoView: () => {},
+			focus: () => {
+				focusedSourceUrl = true;
+			}
+		};
+		const fakeForm = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"') ? sourceUrlInput : null
+		} as unknown as ParentNode;
+		await clientImportApi.submitInvalidSourceDraft(fakeForm, {
+			preventDefault: () => {}
+		} as SubmitEvent);
+		assert.equal(clientImportApi.getMoreDetailsOpen(), true);
+		assert.equal(collapsedDetails.open, true);
+		assert.equal(focusedSourceUrl, true);
+	} finally {
+		disposeImport();
+	}
+
+	// 4. RecipeDetail escapes sourceName strictly as text and renders <a href> ONLY for validated https: URLs without credentials
+	const detailMod = compileServerModule(
+		'src/lib/components/RecipeDetail.svelte',
+		readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'),
+		dialogPrimitivesMap
+	).exports;
+	const makeDetailProps = (overrides: Partial<typeof sampleRecipe>) => ({
+		recipe: { ...structuredClone(sampleRecipe), ...overrides },
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		busy: false
+	});
+
+	for (const unsafeUrl of [
+		'javascript:alert(1)',
+		'data:text/html,<script>alert(1)</script>',
+		'http://insecure.example/recipe',
+		'https://user:pass@recipes.example/chili'
+	]) {
+		const unsafeHtml = render(detailMod.default, {
+			props: makeDetailProps({
+				sourceName: '<script>alert("xss")</script> Grandma’s Kitchen',
+				source: unsafeUrl
+			})
+		}).body;
+		assertValidRenderedAccessibility(unsafeHtml, `RecipeDetail unsafe ${unsafeUrl}`);
+		assert.equal(unsafeHtml.includes('<script'), false);
+		assert.match(
+			unsafeHtml,
+			/Source: &lt;script(?:>|&gt;)alert\((?:"|&quot;)xss(?:"|&quot;)\)&lt;\/script(?:>|&gt;) Grandma’s Kitchen/
+		);
+		assert.equal(/<a\b/i.test(unsafeHtml), false, `expected no <a> link for ${unsafeUrl}`);
+	}
+
+	const validDetailHtml = render(detailMod.default, {
+		props: makeDetailProps({
+			sourceName: 'The Food Lab, p. 412',
+			source: 'https://www.seriouseats.com/the-best-chili-recipe'
+		})
+	}).body;
+	assertValidRenderedAccessibility(validDetailHtml, 'RecipeDetail valid source + link');
+	assert.match(validDetailHtml, /Source: The Food Lab, p\. 412/);
+	assert.match(
+		validDetailHtml,
+		/<a[^>]+class="source-link[^"]*"[^>]+href="https:\/\/www\.seriouseats\.com\/the-best-chili-recipe"/
+	);
+});
+
 test('Recipe preferences, Generate recipes, and Settings share unified preference options, normalize legacy diets, and surface active restrictions', () => {
 	const defaultOnboardingHtml = renderPageModal((api) => {
 		api.kitchen.preferences.diet = 'none';

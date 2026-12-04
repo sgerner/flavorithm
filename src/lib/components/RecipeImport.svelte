@@ -49,6 +49,7 @@
 		isPublicHttpsUrl,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
+		MAX_RECIPE_SOURCE_NAME_LENGTH,
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
@@ -882,7 +883,8 @@
 					onclick={openSettings}>Open AI settings</button
 				>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
-					If a website can’t be read, copy its recipe text or attach a screenshot instead.
+					If a website can’t be read, keep its HTTPS link in Recipe link and paste the recipe text
+					or attach a screenshot to create a draft with the source link.
 				</p>{/if}{/if}
 		{#if !visionSupported && !error}<p class="field-help" role="status">
 				Your selected model accepts text only. Choose an image-capable model in{#if openSettings}
@@ -937,6 +939,12 @@
 	</form>
 {:else}
 	{@const draft = session.draft!}
+	{@const draftSourceUrl =
+		draft.source && isPublicHttpsUrl(draft.source.trim()) ? draft.source.trim() : null}
+	{@const draftSourceName =
+		typeof draft.sourceName === 'string'
+			? draft.sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH)
+			: ''}
 	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
@@ -1273,6 +1281,16 @@
 						/>
 					{/snippet}
 				</FormField>{/if}
+			<FormField id="import-source-name" label="Source" error={draftValidation.sourceName}>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.sourceName}
+						maxlength="200"
+						placeholder="Cookbook, author, or family member (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 			<FormField
 				id="import-source"
 				label="Source link"
@@ -1336,8 +1354,12 @@
 				retryAvailable = false;
 			}}>Discard draft</button
 		>
-		{#if draft.source && isPublicHttpsUrl(draft.source.trim())}<p class="field-help">
-				<a href={draft.source.trim()} target="_blank" rel="noreferrer">Original source</a>
+		{#if draftSourceUrl || draftSourceName}<p class="field-help">
+				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
+						·
+					{/if}{/if}{#if draftSourceUrl}<a href={draftSourceUrl} target="_blank" rel="noreferrer"
+						>Original source</a
+					>{/if}
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'
