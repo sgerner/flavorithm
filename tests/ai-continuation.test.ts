@@ -458,7 +458,18 @@ function injectContinuationHook(svelteSource: string): string {
 		restoreAIContinuation,
 		dismissAIContinuation,
 		closeDialog,
+		openOnboarding,
+		openGenerate,
+		get generateMaxTime() { return generateMaxTime; },
+		set generateMaxTime(value: number) { generateMaxTime = value as any; },
+		get generateDiet() { return generateDiet; },
+		set generateDiet(value: string) { generateDiet = value as any; },
+		get generateAllergies() { return generateAllergies; },
+		set generateAllergies(value: string) { generateAllergies = value; },
+		get capabilities() { return capabilities; },
+		set capabilities(value: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = value; },
 		generate,
+		internetSearch,
 		askButler,
 		captureImport,
 		saveImportedRecipe,
@@ -559,7 +570,14 @@ type PageContinuationApi = {
 	restoreAIContinuation: () => void;
 	dismissAIContinuation: () => void;
 	closeDialog: () => void;
+	openOnboarding: () => void;
+	openGenerate: () => void;
+	generateMaxTime: number;
+	generateDiet: string;
+	generateAllergies: string;
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	generate: () => Promise<void>;
+	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	askButler: (
 		message: string,
 		history: { role: 'user' | 'assistant'; content: string }[],
@@ -2320,6 +2338,219 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		assert.equal(api.modal, 'household');
 		assert.equal(api.error, 'Unable to check household members.');
 		assert.equal(api.householdBusy, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('dismissing Generate preserves saved preferences and submitting carries the entire saved or buffered allergy value', async () => {
+	const aiPayloads: Array<Record<string, any>> = [];
+	const putPayloads: Array<Record<string, any>> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
+				aiPayloads.push(body);
+				if (body.action === 'generate') {
+					return new Response(JSON.stringify({ recipes: [makeRecipe('gen-dal', 'Coconut Dal')] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'search') {
+					return new Response(
+						JSON.stringify({
+							results: [
+								{
+									title: 'Dal Recipe',
+									url: 'https://example.test/dal',
+									description: 'Spiced lentils.'
+								}
+							]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'nutrition') {
+					return new Response(
+						JSON.stringify({
+							nutrition: {
+								calories: 380,
+								fat: 12,
+								saturatedFat: 6,
+								sodium: 410,
+								carbs: 48,
+								fiber: 9,
+								sugar: 5,
+								protein: 16
+							}
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'vision') {
+					return new Response(
+						JSON.stringify({
+							ingredients: [{ name: 'ginger', quantity: 1, unit: 'piece', category: 'Produce' }]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'capture') {
+					return new Response(
+						JSON.stringify({ recipe: makeRecipe('cap-1', 'Captured Dal'), assumptions: [] }),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'chat') {
+					return new Response(JSON.stringify({ reply: 'Ready to cook.', commands: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+			}
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				putPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+				return new Response(JSON.stringify({ state: null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"v2"' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api, storage } = harness;
+		const prefix = 'salmon, sesame, soy, ';
+		const tail = 'severe peanut & tree nut allergy';
+		const fullSavedAllergies =
+			`${prefix.repeat(Math.floor((2_000 - tail.length) / prefix.length))}`.padEnd(
+				2_000 - tail.length,
+				' '
+			) + tail;
+		assert.equal(fullSavedAllergies.length, 2_000);
+
+		const savedRecipe = makeRecipe('herb-rice', 'Herb Rice');
+		api.kitchen.recipes = [savedRecipe];
+		api.kitchen.preferences.diet = 'Vegetarian';
+		api.kitchen.preferences.maxTime = 45;
+		api.kitchen.preferences.allergies = fullSavedAllergies;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test';
+		api.user = { ...userA };
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+
+		// 1. Opening Generate initializes buffered draft without mutating kitchen.preferences.
+		api.openGenerate();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generateDiet, 'vegetarian');
+		assert.equal(api.generateMaxTime, 45);
+		assert.equal(api.generateAllergies, fullSavedAllergies);
+		assert.equal(api.kitchen.preferences.diet, 'Vegetarian');
+
+		const snapshotStorage = () =>
+			JSON.stringify(
+				Object.keys(storage).map((key) => [key, (storage as unknown as Storage).getItem(key)])
+			);
+		const storageBeforeCancel = snapshotStorage();
+		api.generateMaxTime = 120;
+		api.generateDiet = 'vegan';
+		api.generateAllergies = 'peanuts, shellfish';
+
+		// Dismissing via closeDialog() preserves saved preferences, storage, and /api/state.
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.preferences.maxTime, 45);
+		assert.equal(api.kitchen.preferences.diet, 'Vegetarian');
+		assert.equal(api.kitchen.preferences.allergies, fullSavedAllergies);
+		assert.equal(snapshotStorage(), storageBeforeCancel);
+		assert.equal(putPayloads.length, 0);
+
+		// Dismissing via Escape also preserves saved preferences and resets the draft on next open.
+		api.openGenerate();
+		assert.equal(api.generateMaxTime, 45);
+		assert.equal(api.generateDiet, 'vegetarian');
+		assert.equal(api.generateAllergies, fullSavedAllergies);
+		api.generateMaxTime = 15;
+		api.generateDiet = 'low-carb';
+		api.generateAllergies = 'cashews';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.preferences.maxTime, 45);
+		assert.equal(api.kitchen.preferences.diet, 'Vegetarian');
+		assert.equal(api.kitchen.preferences.allergies, fullSavedAllergies);
+
+		// 2. Submitting Generate carries the entire 2,000-char saved allergy value alongside buffered overrides without mutating saved preferences.
+		api.openGenerate();
+		api.prompt = 'Quick coconut curry';
+		api.generateMaxTime = 120;
+		api.generateDiet = 'dairy-free';
+		await api.generate();
+		assert.equal(api.modal, '');
+		assert.equal(aiPayloads.length, 1);
+		assert.equal(aiPayloads[0].action, 'generate');
+		assert.equal(aiPayloads[0].preferences.maxTime, 120);
+		assert.equal(aiPayloads[0].preferences.diet, 'dairy-free');
+		assert.equal(aiPayloads[0].preferences.allergies.length, 2_000);
+		assert.equal(aiPayloads[0].preferences.allergies, fullSavedAllergies);
+		assert.ok(aiPayloads[0].preferences.allergies.endsWith(tail));
+		assert.equal(api.kitchen.preferences.maxTime, 45);
+		assert.equal(api.kitchen.preferences.diet, 'Vegetarian');
+		assert.equal(api.kitchen.preferences.allergies, fullSavedAllergies);
+
+		// 3. Submitting Generate with an edited 2,000-char buffered allergy value carries the entire override while keeping saved preferences intact.
+		const overrideTail = 'mustard seed & lupin';
+		const fullBufferedOverride =
+			`${'celery, sesame, '.repeat(Math.floor((2_000 - overrideTail.length) / 16))}`.padEnd(
+				2_000 - overrideTail.length,
+				'x'
+			) + overrideTail;
+		assert.equal(fullBufferedOverride.length, 2_000);
+		api.openGenerate();
+		api.prompt = 'Herb lentil soup';
+		api.generateAllergies = fullBufferedOverride;
+		await api.generate();
+		assert.equal(aiPayloads.length, 2);
+		assert.equal(aiPayloads[1].preferences.allergies.length, 2_000);
+		assert.equal(aiPayloads[1].preferences.allergies, fullBufferedOverride);
+		assert.equal(api.kitchen.preferences.allergies, fullSavedAllergies);
+
+		// 4. Non-generate AI calls omit top-level preferences while chat forwards the full saved allergy value in context.
+		api.prompt = 'red lentil dal';
+		await api.internetSearch();
+		api.selected = savedRecipe;
+		await api.refreshNutrition();
+		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.jpg', { type: 'image/jpeg' });
+		await api.scanPantryPhoto(photo);
+		await api.captureImport(
+			{ prompt: '1 cup lentils, simmer 20 min' },
+			new AbortController().signal
+		);
+		await api.askButler('What can I cook tonight?', []);
+
+		const nonGenerateActions = aiPayloads.slice(2).map((payload) => payload.action);
+		assert.deepEqual(nonGenerateActions, ['search', 'nutrition', 'vision', 'capture', 'chat']);
+		for (const payload of aiPayloads.slice(2)) {
+			assert.equal(
+				'preferences' in payload,
+				false,
+				`expected ${payload.action} payload to omit top-level preferences`
+			);
+		}
+		const chatPayload = aiPayloads.at(-1)!;
+		assert.equal(JSON.parse(chatPayload.context).preferences.allergies, fullSavedAllergies);
 	} finally {
 		harness.dispose();
 	}
