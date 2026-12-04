@@ -1,3 +1,4 @@
+import { normalizeDiet } from './discovery.ts';
 import type { Preferences, User } from './types.ts';
 
 export const SCAN_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
@@ -19,7 +20,15 @@ export type PendingAIContinuation =
 			guestFilters?: GenerateGuestFilters;
 			draftFilters?: GenerateDraftFilters;
 	  }
-	| { kind: 'butler'; prompt: string }
+	| {
+			kind: 'butler';
+			prompt: string;
+			recipeId?: string;
+			servings?: number;
+			baseServings?: number;
+			fromMeal?: boolean;
+			tab?: 'recipe' | 'nutrition';
+	  }
 	| { kind: 'scan'; returnToPantryModal?: boolean }
 	| { kind: 'nutrition'; recipeId: string; servings?: number };
 
@@ -49,20 +58,8 @@ export function hasAIConnection(args: {
 	return true;
 }
 
-const GENERATE_DIET_LABELS: Record<string, string> = {
-	none: 'none',
-	vegetarian: 'Vegetarian',
-	vegan: 'Vegan',
-	pescatarian: 'Pescatarian',
-	'gluten-free': 'Gluten-free',
-	'dairy-free': 'Dairy-free',
-	'low-carb': 'Low-carb'
-};
-
 export function normalizeGenerateDiet(diet: string): string {
-	const trimmed = diet.trim();
-	if (!trimmed) return 'none';
-	return GENERATE_DIET_LABELS[trimmed.toLowerCase()] ?? trimmed;
+	return normalizeDiet(diet);
 }
 
 export function createGenerateDraftFilters(
@@ -82,7 +79,7 @@ export function captureGenerateGuestFilters(
 	const normalizedDefaults = createGenerateDraftFilters(defaults);
 	const filters: GenerateGuestFilters = {};
 	if (current.maxTime !== normalizedDefaults.maxTime) filters.maxTime = current.maxTime;
-	if (current.diet !== normalizedDefaults.diet && current.diet !== defaults.diet) {
+	if (normalizeGenerateDiet(current.diet) !== normalizedDefaults.diet) {
 		filters.diet = current.diet;
 	}
 	if (current.allergies !== normalizedDefaults.allergies) filters.allergies = current.allergies;
@@ -105,7 +102,9 @@ export function resolveRestoredGenerateFilters(
 ): GenerateDraftFilters {
 	const base = createGenerateDraftFilters(accountPreferences);
 	if (continuation?.guestFilters) {
-		return applyGenerateGuestFilters({ ...base }, continuation.guestFilters);
+		return createGenerateDraftFilters(
+			applyGenerateGuestFilters({ ...base }, continuation.guestFilters)
+		);
 	}
 	if (continuation?.draftFilters) {
 		return createGenerateDraftFilters(continuation.draftFilters);
@@ -119,7 +118,7 @@ export function mergeGeneratePreferences<
 	return {
 		...preferences,
 		maxTime: draftFilters.maxTime,
-		diet: draftFilters.diet,
+		diet: normalizeGenerateDiet(draftFilters.diet),
 		allergies: draftFilters.allergies
 	};
 }

@@ -40,6 +40,7 @@
 	import type { PageData } from './$types';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
+		describeBy,
 		focusFirstInvalid,
 		validateEmail,
 		validateInviteCode,
@@ -122,13 +123,14 @@
 		buildShoppingList,
 		formatRecipeQuantity,
 		normalizeName,
-		parseIngredientLines,
+		parseIngredientBatch,
 		preferenceSummary
 	} from '#lib/domain.ts';
 	import {
 		addPantryItems,
 		backfillSampleData,
 		completeMeal,
+		completeRecipe,
 		countRemainingShoppingItems,
 		deleteMeal,
 		deleteRecipe,
@@ -162,7 +164,13 @@
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
-	import { rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+	import {
+		DIET_OPTIONS,
+		evaluateRecipeConflicts,
+		normalizeDiet,
+		rankPantryRecipes,
+		rankRecipes
+	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
@@ -177,7 +185,12 @@
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
-	import { applyRecipeRating } from '#lib/recipe-detail.ts';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
+	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
@@ -465,7 +478,7 @@
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
+		quizDiet = normalizeDiet(kitchen.preferences.diet);
 		quizAllergies = kitchen.preferences.allergies;
 		formSubmitted = false;
 		modal = 'onboarding';
@@ -490,6 +503,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipe = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
@@ -560,7 +574,7 @@
 			maxTime: quizTime,
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
-			diet: quizDiet,
+			diet: normalizeDiet(quizDiet),
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
@@ -806,17 +820,55 @@
 		pantryInput = '';
 		importSession = emptyImportSession();
 		butlerDraft = '';
+		clearPinnedButlerRecipe();
 		prompt = '';
 		generateFilters = createGenerateDraftFilters(defaultPreferences);
 		resumeDialog = '';
 		clearPendingAIState();
 	}
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
+	let searchResultLabels = $derived.by(() => {
+		const disambiguate = createLabelDisambiguator();
+		return searchResults.map((result) =>
+			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
+		);
+	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
 	let members = $state<HouseholdMember[]>([]);
 	let householdInvites = $state<HouseholdInvite[]>([]);
 	let canManageHousehold = $state(false);
+	let householdMemberLabels = $derived.by(() => {
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<string, string>();
+		if (!canManageHousehold) return map;
+		for (const member of members) {
+			if (member.role === 'owner' || member.id === user?.id) continue;
+			const name = normalizeLabelPart(member.name);
+			const email = normalizeLabelPart(member.email);
+			const qualifier =
+				name && email && name.toLowerCase() !== email.toLowerCase() ? email : undefined;
+			map.set(
+				member.id,
+				disambiguateRemove(prefixSafeLabel('Remove', name || email || 'member', qualifier))
+			);
+		}
+		return map;
+	});
+	let householdInviteLabels = $derived.by(() => {
+		const disambiguateRevoke = createLabelDisambiguator();
+		const map = new Map<string, { expiryText: string; revoke: string }>();
+		for (const invite of householdInvites) {
+			const expiryText = Number.isFinite(invite.expiresAt)
+				? cookedBadgeFormatter.format(invite.expiresAt)
+				: 'Unknown date';
+			map.set(invite.inviteId, {
+				expiryText,
+				revoke: disambiguateRevoke(prefixSafeLabel('Revoke', 'invitation', `expires ${expiryText}`))
+			});
+		}
+		return map;
+	});
 	let householdBusy = $state(false);
 	let memberToRemove = $state<HouseholdMember | null>(null);
 	let inviteCode = $state('');
@@ -834,6 +886,12 @@
 	let pickingForSlot = $state(false);
 	let editingMealId = $state('');
 	let cookingMealId = $state('');
+	let cookingRecipeId = $state('');
+	let cookingServings = $state<number | null>(2);
+	let plannedCookMealId = $state('');
+	let plannedCookMealDate = $state('');
+	let plannedCookMealSlot = $state('');
+	let completeTodaysPlan = $state(false);
 	let deductPantry = $state(false);
 	let leftoverServings = $state<number | null>(0);
 	let pantryFilter = $state('all');
@@ -859,10 +917,35 @@
 			? validatePlannedServings(plannedServings)
 			: ''
 	);
-	let activeCookingMeal = $derived(kitchen.meals.find((item) => item.id === cookingMealId));
+	let activeCookingMeal = $derived(
+		cookingMealId ? kitchen.meals.find((item) => item.id === cookingMealId) : undefined
+	);
+	let cookingServingsError = $derived(
+		formSubmitted && modal === 'cookMeal' && !activeCookingMeal
+			? validatePlannedServings(cookingServings)
+			: ''
+	);
+	let cookPlanError = $derived(
+		formSubmitted && modal === 'cookMeal' && !activeCookingMeal && completeTodaysPlan
+			? validatePlannedCookTarget(
+					kitchen.meals,
+					plannedCookMealId,
+					cookingRecipeId,
+					plannedCookMealDate,
+					plannedCookMealSlot
+				).error
+			: ''
+	);
+	let effectiveCookMaxServings = $derived(
+		activeCookingMeal
+			? activeCookingMeal.servings
+			: typeof cookingServings === 'number' && isValidServings(cookingServings)
+				? cookingServings
+				: MAX_SERVINGS
+	);
 	let leftoverError = $derived(
 		formSubmitted && modal === 'cookMeal'
-			? validateLeftoverServings(leftoverServings, activeCookingMeal?.servings ?? MAX_SERVINGS)
+			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
 	let pantryFieldError = $derived(
@@ -1081,9 +1164,29 @@
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
 		}
-		return filter === 'For you'
-			? rankRecipes(matches, kitchen.pantry, kitchen.preferences)
-			: matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+		if (filter === 'For you') {
+			const includeConflicts = page === 'saved' || Boolean(query.trim());
+			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+				includeConflicts
+			});
+		}
+		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+	});
+	let recipeCardLabels = $derived.by(() => {
+		const disambiguateOpen = createLabelDisambiguator();
+		const disambiguateSave = createLabelDisambiguator();
+		const disambiguateTitle = createLabelDisambiguator();
+		const map = new Map<string, { open: string; save: string; titleAria?: string }>();
+		for (const recipe of recipes) {
+			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const titleLabel = disambiguateTitle(cleanTitle);
+			map.set(recipe.id, {
+				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
+				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
+				titleAria: titleLabel === cleanTitle ? undefined : titleLabel
+			});
+		}
+		return map;
 	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
@@ -1092,6 +1195,36 @@
 			expiry: pantryFilter
 		})
 	);
+	let pantryRowLabels = $derived.by(() => {
+		const disambiguateUseFirst = createLabelDisambiguator();
+		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateEdit = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+		>();
+		for (const item of visiblePantry) {
+			const name = normalizeLabelPart(item.name) || 'ingredient';
+			const editing = pantryDraft?.id === item.id;
+			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+			const expiry = expiryStatus(item.expires);
+			const expiresText = item.expires?.trim();
+			const amountText = `${item.quantity}${item.unit ? ` ${item.unit}` : ''}`.trim();
+			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			map.set(item.id, {
+				useFirst:
+					!editing && !depleted && expiry === 'soon' && item.quantity > 0
+						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
+						: undefined,
+				restock:
+					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
+			});
+		}
+		return map;
+	});
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(
 		[
@@ -1285,6 +1418,39 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let cookedHistoryLabels = $derived.by(() => {
+		const disambiguateUse = createLabelDisambiguator();
+		const disambiguateClear = createLabelDisambiguator();
+		const disambiguateRating = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				completedDate: string;
+				useLeftover?: string;
+				clearLeftovers?: string;
+				rating: string;
+			}
+		>();
+		for (const meal of visibleCompletedMeals) {
+			const recipe = recipesById.get(meal.recipeId);
+			if (!recipe) continue;
+			const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const completedDate = formatCompletedDate(meal.completedAt, historyDateFormatter);
+			const hasLeftovers = Boolean(meal.leftoverServings);
+			const ratingPrefix = recipe.rating ? 'View rating' : 'Rate recipe';
+			map.set(meal.id, {
+				completedDate,
+				useLeftover: hasLeftovers
+					? disambiguateUse(prefixSafeLabel('Use 1 leftover', title, completedDate))
+					: undefined,
+				clearLeftovers: hasLeftovers
+					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
+					: undefined,
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+			});
+		}
+		return map;
+	});
 	function ingredientEmoji(name: string) {
 		return /tomato/i.test(name)
 			? '🍅'
@@ -2074,20 +2240,15 @@
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (voiceBusy || busy) return;
-		if (validatePantryInput(pantryInput)) {
+		const boundedInput = pantryInput.slice(0, 20_000);
+		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
+		if (!parsed.length) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
-		const boundedInput = pantryInput.slice(0, 20_000);
-		const segments = boundedInput
-			.split(/[,;\r\n]+(?![^\[\]]*\])/)
-			.map((value) => value.trim())
-			.filter(Boolean);
-		const parsed = parseIngredientLines(boundedInput);
-		const rejectedInput = Math.max(0, segments.length - parsed.length);
 		commitInlineEdits();
 		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, parsed, {
 			fallbackUnit: 'each'
@@ -2281,6 +2442,7 @@
 			await flushKitchen();
 			await request('/api/auth', { action: 'logout' });
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
@@ -2313,14 +2475,47 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
+	type ResetChatGPTConnectionOptions = {
+		advanceAttempt?: boolean;
+		clearActive?: boolean;
+		stopPoll?: boolean;
+		closePopup?: boolean;
+	};
+	function resetChatGPTConnectionAttempt(options: ResetChatGPTConnectionOptions = {}) {
+		if (options.advanceAttempt) connectionAttempt++;
+		if (options.clearActive) connectionActive = false;
+		if (options.stopPoll) {
+			connectionPoll?.stop();
+			connectionPoll = undefined;
+		}
+		if (options.closePopup) {
+			connectionPopup?.close();
+			connectionPopup = null;
+		}
+		connectionBusy = false;
+		chatGPTAuthorizationUrl = '';
+		chatGPTDevice = null;
+	}
+	async function cancelPendingChatGPTDevice(loginId: string | undefined, owner?: string) {
+		if (!loginId || !user || (owner !== undefined && user.id !== owner)) return;
+		try {
+			await request('/api/connections/chatgpt', { action: 'cancel', loginId });
+		} catch {
+			/* Session expiry also prevents pending authorization from saving credentials. */
+		}
+	}
 	function clearAIConnectionState() {
-		connectionAttempt++;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
 		if (aiController) {
 			aiController.abort();
 			aiController = undefined;
 			busy = false;
 		}
-		connectionActive = false;
 		apiKey = '';
 		providers = [];
 		accountModels = [];
@@ -2328,13 +2523,6 @@
 		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>) {
@@ -2516,25 +2704,17 @@
 	async function changeConnection(providerId?: string) {
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
 		if (providerId && providerId !== kitchen.preferences.provider) {
 			apiKey = '';
 			kitchen.preferences.provider = providerId;
 		}
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (currentDevice && user) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		void cancelPendingChatGPTDevice(currentDevice?.loginId);
 		kitchen.preferences.model = '';
 		kitchen.preferences.reasoning = undefined;
 		accountModels = [];
@@ -2551,7 +2731,12 @@
 			return;
 		}
 		const currentDevice = chatGPTDevice;
-		const attempt = ++connectionAttempt;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		const attempt = connectionAttempt;
 		const owner = user.id;
 		const previousAccountId = kitchen.preferences.chatgptAccountId;
 		const previousModel = kitchen.preferences.model;
@@ -2581,20 +2766,9 @@
 			}
 			return true;
 		};
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		if (currentDevice) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		void cancelPendingChatGPTDevice(currentDevice?.loginId, owner);
 		connectionActive = true;
 		connectionBusy = true;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		error = '';
 		const popup =
 			chatGPT.mode === 'device'
@@ -2603,6 +2777,59 @@
 		connectionPopup = popup;
 		const isCurrentInSettings = () =>
 			attempt === connectionAttempt && user?.id === owner && modal === 'settings';
+		function startChatGPTPoll<T>(config: {
+			intervalMs: number;
+			expiresAt: number;
+			timeoutMessage: string;
+			closePopupOnStop?: boolean;
+			shouldRetryError?: (error: unknown, expired: boolean) => boolean;
+			requestPoll: () => Promise<T>;
+			onPollResult: (value: T, stop: () => void) => Promise<boolean>;
+		}) {
+			return startConnectionPoll({
+				intervalMs: config.intervalMs,
+				expiresAt: config.expiresAt,
+				attempt,
+				getAttempt: () => connectionAttempt,
+				owner,
+				getOwner: () => user?.id,
+				isOpen: () => modal === 'settings',
+				poll: async ({ expired, stop }) => {
+					try {
+						const pollValue = await config.requestPoll();
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (await config.onPollResult(pollValue, stop)) {
+							return false;
+						}
+						if (expired) {
+							stop();
+							resetChatGPTConnectionAttempt({
+								clearActive: true,
+								closePopup: config.closePopupOnStop
+							});
+							error = config.timeoutMessage;
+							return false;
+						}
+					} catch (e) {
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (config.shouldRetryError?.(e, expired)) return;
+						stop();
+						resetChatGPTConnectionAttempt({
+							clearActive: true,
+							closePopup: config.closePopupOnStop
+						});
+						error = (e as Error).message;
+						return false;
+					}
+				}
+			});
+		}
 		try {
 			const previousAccounts = new Map(chatGPT.accounts.map((a) => [a.id, a.updatedAt]));
 			const previous = JSON.stringify(chatGPT.accounts);
@@ -2614,78 +2841,45 @@
 			if (!isCurrentInSettings()) {
 				popup?.close();
 				if (connectionPopup === popup) connectionPopup = null;
-				if (result?.kind === 'device' && user?.id === owner) {
-					void request('/api/connections/chatgpt', {
-						action: 'cancel',
-						loginId: result.loginId
-					}).catch(() => {});
+				if (result?.kind === 'device') {
+					void cancelPendingChatGPTDevice(result.loginId, owner);
 				}
 				return;
 			}
 			if (result.kind === 'device') {
 				chatGPTDevice = result;
-				connectionPoll = startConnectionPoll({
+				connectionPoll = startChatGPTPoll({
 					intervalMs: result.interval * 1000,
 					expiresAt: result.expiresAt,
-					attempt,
-					getAttempt: () => connectionAttempt,
-					owner,
-					getOwner: () => user?.id,
-					isOpen: () => modal === 'settings',
-					poll: async ({ expired, stop }) => {
-						try {
-							const connected = await request('/api/connections/chatgpt', {
-								action: 'poll',
-								loginId: result.loginId
-							});
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							if (connected.connected) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								await refreshConnections();
-								if (attempt !== connectionAttempt || user?.id !== owner) return false;
-								if (!(await applyConnectedPreferences(connected.accountId))) return false;
-								notify(
-									kitchen.preferences.model
-										? 'ChatGPT reconnected.'
-										: 'ChatGPT connected. Choose a model.'
-								);
-								return false;
-							}
-							if (expired) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								error = 'ChatGPT authorization expired. Start again.';
-								return false;
-							}
-						} catch (e) {
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							const status = (e as { status?: number }).status;
-							// Keep the original login alive through brief deployment/network outages.
-							if (
-								chatGPTDevice &&
-								!expired &&
-								Date.now() < result.expiresAt &&
-								(status === undefined || status === 429 || status >= 500)
-							)
-								return;
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTDevice = null;
-							error = (e as Error).message;
-							return false;
-						}
+					timeoutMessage: 'ChatGPT authorization expired. Start again.',
+					// Keep the original login alive through brief deployment/network outages.
+					shouldRetryError: (e, expired) => {
+						const status = (e as { status?: number }).status;
+						return Boolean(
+							chatGPTDevice &&
+							!expired &&
+							Date.now() < result.expiresAt &&
+							(status === undefined || status === 429 || status >= 500)
+						);
+					},
+					requestPoll: () =>
+						request('/api/connections/chatgpt', {
+							action: 'poll',
+							loginId: result.loginId
+						}),
+					onPollResult: async (connected, stop) => {
+						if (!connected.connected) return false;
+						stop();
+						resetChatGPTConnectionAttempt({ clearActive: true });
+						await refreshConnections();
+						if (attempt !== connectionAttempt || user?.id !== owner) return true;
+						if (!(await applyConnectedPreferences(connected.accountId))) return true;
+						notify(
+							kitchen.preferences.model
+								? 'ChatGPT reconnected.'
+								: 'ChatGPT connected. Choose a model.'
+						);
+						return true;
 					}
 				});
 				return;
@@ -2695,107 +2889,60 @@
 			if (connectionPopup) connectionPopup.location.href = result.authorizationUrl;
 			const expiresAt =
 				typeof result.expiresAt === 'number' ? result.expiresAt : Date.now() + CHATGPT_OAUTH_TTL_MS;
-			connectionPoll = startConnectionPoll({
+			connectionPoll = startChatGPTPoll({
 				intervalMs: CHATGPT_OAUTH_POLL_INTERVAL_MS,
 				expiresAt,
-				attempt,
-				getAttempt: () => connectionAttempt,
-				owner,
-				getOwner: () => user?.id,
-				isOpen: () => modal === 'settings',
-				poll: async ({ expired, stop }) => {
-					try {
-						await refreshConnections();
-						if (!isCurrentInSettings()) {
-							stop();
-							return false;
-						}
-						const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
-						if (connectionChanged || connectionPopup?.closed) {
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							const account = chatGPT.accounts.find(
-								(a) =>
-									a.id !== HOST_CONNECTION_ID &&
-									a.connected &&
-									(accountId
-										? a.id === accountId
-										: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
-							);
-							if (account && connectionChanged) {
-								connectionPopup?.close();
-								connectionPopup = null;
-								if (!(await applyConnectedPreferences(account.id))) return false;
-								notify(
-									!account.planEnabled
-										? 'ChatGPT signed in. Enable plan usage to generate recipes.'
-										: kitchen.preferences.model
-											? 'ChatGPT reconnected.'
-											: 'ChatGPT connected. Choose a model to cook with your plan.'
-								);
-							} else if (!connectionChanged) {
-								connectionPopup = null;
-								notify('The authorization window closed. Your previous connection is unchanged.');
-							}
-							return false;
-						}
-						if (expired) {
-							stop();
-							connectionPopup?.close();
-							connectionPopup = null;
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							error = 'The connection window timed out. Try connecting again.';
-							return false;
-						}
-					} catch (e) {
-						stop();
-						if (!isCurrentInSettings()) return false;
+				timeoutMessage: 'The connection window timed out. Try connecting again.',
+				closePopupOnStop: true,
+				requestPoll: () => refreshConnections(),
+				onPollResult: async (_value, stop) => {
+					const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
+					if (!connectionChanged && !connectionPopup?.closed) return false;
+					stop();
+					resetChatGPTConnectionAttempt({ clearActive: true });
+					const account = chatGPT.accounts.find(
+						(a) =>
+							a.id !== HOST_CONNECTION_ID &&
+							a.connected &&
+							(accountId
+								? a.id === accountId
+								: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
+					);
+					if (account && connectionChanged) {
 						connectionPopup?.close();
 						connectionPopup = null;
-						connectionActive = false;
-						connectionBusy = false;
-						chatGPTAuthorizationUrl = '';
-						chatGPTDevice = null;
-						error = (e as Error).message;
-						return false;
+						if (!(await applyConnectedPreferences(account.id))) return true;
+						notify(
+							!account.planEnabled
+								? 'ChatGPT signed in. Enable plan usage to generate recipes.'
+								: kitchen.preferences.model
+									? 'ChatGPT reconnected.'
+									: 'ChatGPT connected. Choose a model to cook with your plan.'
+						);
+					} else if (!connectionChanged) {
+						connectionPopup = null;
+						notify('The authorization window closed. Your previous connection is unchanged.');
 					}
+					return true;
 				}
 			});
 		} catch (e) {
 			popup?.close();
 			if (connectionPopup === popup) connectionPopup = null;
 			if (!isCurrentInSettings()) return;
-			connectionActive = false;
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt({ clearActive: true });
 			error = (e as Error).message;
 		}
 	}
 	async function cancelChatGPTDevice() {
 		const current = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (current && user) {
-			try {
-				await request('/api/connections/chatgpt', { action: 'cancel', loginId: current.loginId });
-			} catch {
-				/* Session expiry also prevents pending authorization from saving credentials. */
-			}
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		await cancelPendingChatGPTDevice(current?.loginId);
 	}
 	async function copyChatGPTDeviceCode() {
 		if (!chatGPTDevice) return;
@@ -2828,9 +2975,7 @@
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt();
 		}
 	}
 	function hasPersonalAIReady() {
@@ -2869,10 +3014,26 @@
 				error = '';
 				modal = 'generate';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				if (recipe) {
+					pinnedButlerRecipeId = recipe.id;
+					resumeSelectedServings = continuation.servings;
+					pinnedButlerBaseServings = continuation.baseServings ?? recipe.servings;
+					pinnedButlerFromMeal = Boolean(continuation.fromMeal);
+					resumeSelectedDetailTab = continuation.tab ?? 'recipe';
+				} else {
+					clearPinnedButlerRecipe();
+				}
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
 				modal = '';
 				await butlerChat?.reopen(continuation.prompt);
 				break;
+			}
 			case 'scan':
 				modal = 'pantry';
 				if (stagedScanFile && isAIReady()) {
@@ -2905,9 +3066,24 @@
 				generateFilters = resolveRestoredGenerateFilters(kitchen.preferences, continuation);
 				modal = '';
 				break;
-			case 'butler':
+			case 'butler': {
+				const recipe = continuation.recipeId
+					? (recipesById.get(continuation.recipeId) ?? null)
+					: null;
+				clearPinnedButlerRecipe();
+				selectedMealServings = recipe
+					? resolveRestoredButlerServings(
+							recipe,
+							continuation.servings,
+							continuation.baseServings,
+							Boolean(continuation.fromMeal)
+						)
+					: undefined;
+				selectedDetailTab = recipe ? (continuation.tab ?? 'recipe') : 'recipe';
+				selected = recipe;
 				modal = '';
 				break;
+			}
 			case 'scan':
 				modal = resolveDismissedScanModal(
 					Boolean(stagedScanFile),
@@ -3079,7 +3255,10 @@
 		);
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
-				preferences: kitchen.preferences,
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
@@ -3138,9 +3317,73 @@
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
 	let selectedMealServings = $state<number | undefined>();
-	let cookingSessionKey = $derived(
-		`${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${selected?.id ?? ''}`
+	let pinnedButlerRecipeId = $state<string | undefined>();
+	let resumeSelectedServings = $state<number | undefined>();
+	let pinnedButlerBaseServings = $state<number | undefined>();
+	let pinnedButlerFromMeal = $state(false);
+	let resumeSelectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let activeButlerRecipe = $derived(
+		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
 	);
+	function clearPinnedButlerRecipe() {
+		pinnedButlerRecipeId = undefined;
+		resumeSelectedServings = undefined;
+		pinnedButlerBaseServings = undefined;
+		pinnedButlerFromMeal = false;
+		resumeSelectedDetailTab = 'recipe';
+	}
+	function resolveRestoredButlerServings(
+		recipe: Recipe,
+		targetServings: number | undefined,
+		baseServings: number | undefined,
+		fromMeal: boolean
+	) {
+		if (
+			!fromMeal &&
+			baseServings !== undefined &&
+			targetServings === baseServings &&
+			recipe.servings !== baseServings
+		) {
+			return undefined;
+		}
+		return targetServings;
+	}
+	function askBasilFromRecipe(recipe: Recipe, servings: number) {
+		if (busy) cancelAIRequest();
+		pinnedButlerRecipeId = recipe.id;
+		resumeSelectedServings = servings;
+		pinnedButlerBaseServings = recipe.servings;
+		pinnedButlerFromMeal = selectedMealServings !== undefined;
+		resumeSelectedDetailTab = selectedDetailTab;
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		void butlerChat?.reopen();
+	}
+	function restorePinnedButlerRecipe() {
+		if (!pinnedButlerRecipeId) return;
+		const targetId = pinnedButlerRecipeId;
+		const targetServings = resumeSelectedServings;
+		const baseServings = pinnedButlerBaseServings;
+		const fromMeal = pinnedButlerFromMeal;
+		const targetTab = resumeSelectedDetailTab;
+		clearPinnedButlerRecipe();
+		if (modal || editingRecipe) return;
+		const recipe = recipesById.get(targetId) ?? null;
+		if (!recipe) return;
+		selectedMealServings = resolveRestoredButlerServings(
+			recipe,
+			targetServings,
+			baseServings,
+			fromMeal
+		);
+		selectedDetailTab = targetTab;
+		selected = recipe;
+	}
+	function sessionKeyForRecipe(recipeId: string) {
+		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
+	}
+	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
 		if (selected && !cookingSteps[cookingSessionKey]) cookingSteps[cookingSessionKey] = [];
 	});
@@ -3150,14 +3393,38 @@
 		signal?: AbortSignal,
 		recipeDrafts: Recipe[] = []
 	) {
-		const continuation: PendingAIContinuation = { kind: 'butler', prompt: message };
+		const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
+		const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
+		const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
+		const continuationFromMeal = selected
+			? selectedMealServings !== undefined
+			: pinnedButlerFromMeal;
+		const continuationTab = selected ? selectedDetailTab : resumeSelectedDetailTab;
+		const continuation: PendingAIContinuation = {
+			kind: 'butler',
+			prompt: message,
+			...(continuationRecipeId
+				? {
+						recipeId: continuationRecipeId,
+						servings: continuationServings,
+						baseServings: continuationBaseServings,
+						fromMeal: continuationFromMeal,
+						tab: continuationTab
+					}
+				: {})
+		};
 		if (!(await needAI(continuation))) {
 			if (modal === 'auth' || modal === 'settings') {
-				void butlerChat?.close();
+				clearPinnedButlerRecipe();
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+				void butlerChat?.close({ restoreRecipe: false });
 				return null;
 			}
 			pendingAIContinuation = null;
-			butlerChat?.close();
+			await butlerChat?.close();
+			restorePinnedButlerRecipe();
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
@@ -3165,12 +3432,22 @@
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
 		const context = JSON.stringify({
 			...JSON.parse(snapshot),
-			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark },
+			preferences: {
+				diet: normalizeDiet(diet),
+				allergies,
+				maxTime,
+				complexity,
+				cuisines,
+				theme,
+				dark
+			},
 			today: dateKey(new Date()),
 			availableThemes: themes,
 			recipeDrafts,
 			selectedRecipeId:
-				selected?.id ?? (editingRecipeMode === 'edit' ? editingRecipe?.id : undefined),
+				selected?.id ??
+				(editingRecipeMode === 'edit' ? editingRecipe?.id : undefined) ??
+				activeButlerRecipe?.id,
 			userName: user?.name?.trim().slice(0, 80),
 			page
 		});
@@ -3194,7 +3471,11 @@
 			);
 		} catch (e) {
 			if (isAISetupRedirectError(e)) {
-				void butlerChat?.close();
+				clearPinnedButlerRecipe();
+				selected = null;
+				selectedMealServings = undefined;
+				selectedDetailTab = 'recipe';
+				void butlerChat?.close({ restoreRecipe: false });
 				return null;
 			}
 			throw e;
@@ -3213,29 +3494,50 @@
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
 		kitchen = result.state;
 		pruneEditingShoppingState();
+		if (
+			pinnedButlerRecipeId &&
+			!kitchen.recipes.some((recipe) => recipe.id === pinnedButlerRecipeId)
+		) {
+			clearPinnedButlerRecipe();
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
-				butlerChat?.close();
+				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
+				const savedServings = resumeSelectedServings;
+				const savedBaseServings = pinnedButlerBaseServings;
+				const savedFromMeal = pinnedButlerFromMeal;
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
-					const meal = kitchen.meals.find(
-						(item) => item.recipeId === recipe.id && !item.completedAt
+					const todaysMeal = kitchen.meals.find(
+						(item) =>
+							item.recipeId === recipe.id && !item.completedAt && item.date === dateKey(new Date())
 					);
-					if (meal) openCookDialog(meal);
-					else {
-						selectedMealServings = undefined;
-						selectedDetailTab = 'recipe';
-						selected = recipe;
-					}
+					const meal =
+						todaysMeal ??
+						kitchen.meals.find((item) => item.recipeId === recipe.id && !item.completedAt);
+					if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
+					else if (meal) openCookDialog(meal);
+					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
-					selectedMealServings = undefined;
+					selectedMealServings =
+						recipe && wasPinnedSameRecipe
+							? resolveRestoredButlerServings(
+									recipe,
+									savedServings,
+									savedBaseServings,
+									savedFromMeal
+								)
+							: undefined;
 					selectedDetailTab = 'recipe';
 					selected = recipe ?? null;
 				}
 			} else if (effect.type === 'ui') {
-				butlerChat?.close();
+				clearPinnedButlerRecipe();
+				void butlerChat?.close({ restoreRecipe: false });
 				openButlerControl(effect.action);
 			}
 		}
@@ -3847,6 +4149,7 @@
 		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'create';
 		editingRecipe = createBlankRecipe();
 	}
@@ -3855,6 +4158,7 @@
 		if (!draft) return;
 		selected = null;
 		selectedMealServings = undefined;
+		clearPinnedButlerRecipe();
 		editingRecipeMode = 'edit';
 		editingRecipe = draft;
 	}
@@ -3963,8 +4267,49 @@
 		plannedServings = 2;
 		editingMealId = '';
 		cookingMealId = '';
+		cookingRecipeId = '';
+		cookingServings = 2;
+		plannedCookMealId = '';
+		plannedCookMealDate = '';
+		plannedCookMealSlot = '';
+		completeTodaysPlan = false;
 		deductPantry = false;
 		leftoverServings = 0;
+	}
+	function validatePlannedCookTarget(
+		meals: Meal[],
+		targetMealId: string,
+		recipeId: string,
+		expectedDate: string,
+		expectedSlot: string
+	): { meal?: Meal; error: string } {
+		const slotLabel = (expectedSlot.trim() || 'meal').toLowerCase();
+		if (!targetMealId) {
+			return {
+				error: `Today’s planned ${slotLabel} is no longer available. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		const target = meals.find((item) => item.id === targetMealId);
+		if (!target) {
+			return {
+				error: `Today’s planned ${slotLabel} was deleted. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		if (target.completedAt) {
+			return {
+				error: `Today’s planned ${slotLabel} was already marked cooked. Uncheck this option to log a separate unscheduled cook, and review pantry deduction before saving.`
+			};
+		}
+		if (
+			target.recipeId !== recipeId ||
+			(expectedDate && target.date !== expectedDate) ||
+			(expectedSlot && target.slot !== expectedSlot)
+		) {
+			return {
+				error: `Today’s planned ${slotLabel} was moved. Uncheck this option to log an unscheduled cook instead.`
+			};
+		}
+		return { meal: target, error: '' };
 	}
 	function hasValidMealForm(servings: number | null): servings is number {
 		return (
@@ -3993,6 +4338,7 @@
 	function confirmDeleteRecipe() {
 		const recipe = recipeToDelete;
 		if (!recipe) return;
+		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
@@ -4190,17 +4536,74 @@
 		if (meal.completedAt) return;
 		resetMealDialogState();
 		cookingMealId = meal.id;
+		cookingRecipeId = meal.recipeId;
+		cookingServings = meal.servings;
 		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
+		lastModal = 'cookMeal';
 		modal = 'cookMeal';
+	}
+	function openRecipeCookDialog(recipe: Recipe, servings = recipe.servings) {
+		const normalizedServings = isValidServings(servings)
+			? servings
+			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
+		const todayDate = dateKey(new Date());
+		const todaysMeal = kitchen.meals.find(
+			(item) => item.recipeId === recipe.id && !item.completedAt && item.date === todayDate
+		);
+		resetMealDialogState();
+		cookingRecipeId = recipe.id;
+		cookingServings = normalizedServings;
+		plannedCookMealId = todaysMeal?.id ?? '';
+		plannedCookMealDate = todaysMeal?.date ?? '';
+		plannedCookMealSlot = todaysMeal?.slot ?? '';
+		completeTodaysPlan = Boolean(todaysMeal);
+		deductPantry = false;
+		leftoverServings = 0;
+		formSubmitted = false;
+		lastModal = 'cookMeal';
+		selectedMealServings = normalizedServings;
+		modal = 'cookMeal';
+	}
+	function setCompleteTodaysPlan(next: boolean) {
+		if (completeTodaysPlan === next) return;
+		completeTodaysPlan = next;
+		deductPantry = false;
 	}
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
-		const meal = kitchen.meals.find((item) => item.id === cookingMealId);
-		if (!meal) return;
+		const scheduledMeal = cookingMealId
+			? kitchen.meals.find((item) => item.id === cookingMealId)
+			: undefined;
+		if (cookingMealId && !scheduledMeal) return;
+
+		const recipeId = scheduledMeal?.recipeId ?? cookingRecipeId;
+		if (!recipeId) return;
+
+		const plannedTarget =
+			!scheduledMeal && completeTodaysPlan
+				? validatePlannedCookTarget(
+						kitchen.meals,
+						plannedCookMealId,
+						recipeId,
+						plannedCookMealDate,
+						plannedCookMealSlot
+					)
+				: { meal: undefined, error: '' };
+
 		if (
-			validateLeftoverServings(leftoverServings, meal.servings) ||
+			(!scheduledMeal &&
+				(validatePlannedServings(cookingServings) || typeof cookingServings !== 'number')) ||
+			plannedTarget.error ||
+			validateLeftoverServings(
+				leftoverServings,
+				scheduledMeal
+					? scheduledMeal.servings
+					: typeof cookingServings === 'number' && isValidServings(cookingServings)
+						? cookingServings
+						: MAX_SERVINGS
+			) ||
 			typeof leftoverServings !== 'number'
 		) {
 			formSubmitted = true;
@@ -4209,17 +4612,42 @@
 			return;
 		}
 		formSubmitted = false;
-		const recipeId = meal.recipeId;
-		const servingsCooked = meal.servings;
-		kitchen = completeMeal(kitchen, meal.id, {
-			deductPantry,
-			leftoverServings: Math.round(leftoverServings)
-		});
+		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
+		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+
+		if (mealToComplete) {
+			let nextKitchen = kitchen;
+			if (!scheduledMeal && mealToComplete.servings !== targetServings) {
+				nextKitchen = upsertMeal(
+					nextKitchen,
+					{ ...mealToComplete, servings: targetServings },
+					undefined,
+					{ preserveSample: Boolean(mealToComplete.sample) }
+				);
+			}
+			kitchen = completeMeal(nextKitchen, mealToComplete.id, {
+				deductPantry,
+				leftoverServings: Math.round(leftoverServings)
+			});
+		} else {
+			try {
+				kitchen = completeRecipe(kitchen, recipeId, {
+					servings: targetServings,
+					deductPantry,
+					leftoverServings: Math.round(leftoverServings)
+				});
+			} catch (e) {
+				notify((e as Error).message);
+				return;
+			}
+		}
+
 		pruneEditingShoppingState();
+		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
 		resetMealDialogState();
 		modal = '';
-		const recipe = kitchen.recipes.find((item) => item.id === recipeId);
-		selectedMealServings = servingsCooked;
+		const recipe = recipesById.get(recipeId);
+		selectedMealServings = targetServings;
 		selectedDetailTab = 'recipe';
 		if (recipe) selected = recipe;
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
@@ -4314,6 +4742,10 @@
 		if (!selected || !isMealSlot(mealSlot)) return;
 		if (!hasValidMealForm(plannedServings)) {
 			await focusInvalidMealField();
+			return;
+		}
+		if (kitchen.meals.length >= 1000) {
+			notify('This proposal exceeds the kitchen storage limit. Please make room first.');
 			return;
 		}
 		formSubmitted = false;
@@ -4693,7 +5125,10 @@
 		} else if (butlerOpen) {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
-			else butlerOpen = false;
+			else {
+				butlerOpen = false;
+				restorePinnedButlerRecipe();
+			}
 		} else if (mobileNav) {
 			e.preventDefault?.();
 			mobileNav = false;
@@ -4990,6 +5425,7 @@
 				}
 			}
 			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
 			clearHouseholdViewState();
 			try {
 				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
@@ -5365,6 +5801,16 @@
 			bind:open={butlerOpen}
 			bind:draft={butlerDraft}
 			{kitchen}
+			activeRecipe={activeButlerRecipe}
+			onreturn={() => {
+				if (butlerChat?.close) void butlerChat.close();
+				else {
+					butlerOpen = false;
+					restorePinnedButlerRecipe();
+				}
+			}}
+			onclearcontext={clearPinnedButlerRecipe}
+			onclose={restorePinnedButlerRecipe}
 			owner={butlerOwner}
 			request={askButler}
 			apply={applyButler}
@@ -5714,8 +6160,18 @@
 							</div>
 						</div>
 					{/if}
+					{#if normalizeDiet(kitchen.preferences.diet) !== 'none' || Boolean(kitchen.preferences.allergies.trim())}
+						<p class="discover-scope-note">
+							Dietary and allergy filtering scans ingredients and tags only — recipe steps and notes
+							are not scanned. Always check package labels before cooking.
+						</p>
+					{/if}
 					<div class="recipe-grid">
-						{#each recipes as recipe, i (recipe.id)}<article
+						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
+							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
@@ -5729,7 +6185,7 @@
 											selectedDetailTab = 'recipe';
 											selected = recipe;
 										}}
-										aria-label={`Open ${recipe.title}`}
+										aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt={recipe.title}
@@ -5739,7 +6195,8 @@
 										class:saved={recipe.saved}
 										class="save-recipe"
 										onclick={() => saveRecipe(recipe)}
-										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
+										aria-label={cardLabels?.save ??
+											prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
 										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 									>
 								</div>
@@ -5751,12 +6208,20 @@
 									</div>
 									<button
 										class="recipe-title"
+										aria-label={cardLabels?.titleAria}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
 											selected = recipe;
 										}}>{recipe.title}<ArrowUpRight size={18} /></button
 									>
+									{#if conflict.hasConflict}<div class="card-conflict-warning">
+											<span class="conflict-pill">{conflict.badge}</span>
+											<span
+												>{conflict.summary} · Ingredients/tags only (steps &amp; notes not scanned); check
+												labels before cooking.</span
+											>
+										</div>{/if}
 									<p>{recipe.description}</p>
 									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
@@ -5851,6 +6316,7 @@
 								></span
 							>{/if}{#if hasSampleRecords}<button
 								class="text-button"
+								aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 								use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
@@ -5960,7 +6426,8 @@
 							{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
 									item.expires
 								)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-									Number.isFinite(item.quantity) && item.quantity <= 0}
+									Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
+									pantryRowLabels.get(item.id)}
 								<div
 									class="pantry-row"
 									class:editing={pantryDraft?.id === item.id}
@@ -6019,7 +6486,7 @@
 													><button
 														type="button"
 														class="icon-button pantry-remove-button"
-														aria-label={`Remove ${item.name}`}
+														aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 														use:focusHandoff={{
 															row: '.pantry-row',
 															target: '.pantry-remove-button',
@@ -6127,7 +6594,8 @@
 													>{#if depleted}<button
 															type="button"
 															class="text-button restock-item"
-															aria-label={`Restock ${item.name}`}
+															aria-label={rowLabels?.restock ??
+																prefixSafeLabel('Restock', item.name)}
 															use:focusHandoff={{
 																row: '.pantry-row',
 																target: '.restock-item, .pantry-edit-button',
@@ -6139,6 +6607,8 @@
 														>{:else if expiry === 'soon' && item.quantity > 0}<button
 															type="button"
 															class="text-button use-first"
+															aria-label={rowLabels?.useFirst ??
+																prefixSafeLabel('Use first', item.name)}
 															use:focusHandoff={{
 																target: '.discover-pantry-bar button, .filter-tabs button.active',
 																fallback: '#kitchen-content'
@@ -6149,7 +6619,7 @@
 												></span
 											>
 										</span><span class="pantry-amount"
-											>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+											>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 										><span class="pantry-expiry"
 											><small
 												class="expiry-badge"
@@ -6169,7 +6639,7 @@
 												type="button"
 												class="text-button pantry-edit-button"
 												data-pantry-edit={item.id}
-												aria-label={`Edit ${item.name}`}
+												aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
 												use:focusHandoff={{
 													within: '.pantry-row',
 													target: 'input[type="number"]'
@@ -6178,7 +6648,7 @@
 											><button
 												type="button"
 												class="icon-button pantry-remove-button"
-												aria-label={`Remove ${item.name}`}
+												aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 												use:focusHandoff={{
 													row: '.pantry-row',
 													target: '.pantry-remove-button',
@@ -6342,7 +6812,10 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+								)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
+										class="cooked-history-row"
+										use:recipeCover={recipe}
+									>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt=""
@@ -6353,7 +6826,8 @@
 										/>
 										<div>
 											<b>{recipe.title}</b><span
-												>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+												>{historyLabels?.completedDate ??
+													formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
 												servings{meal.leftoverServings
 													? ` · ${meal.leftoverServings} leftover`
 													: ''}</span
@@ -6362,7 +6836,7 @@
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
-													aria-label={`Use 1 leftover of ${recipe.title}`}
+													aria-label={historyLabels?.useLeftover}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6370,7 +6844,7 @@
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
-													aria-label={`Clear leftovers for ${recipe.title}`}
+													aria-label={historyLabels?.clearLeftovers}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6379,6 +6853,7 @@
 													>Clear leftovers <Check size={15} /></button
 												>{/if}<button
 												class="text-button"
+												aria-label={historyLabels?.rating}
 												onclick={() => {
 													selectedMealServings = undefined;
 													selectedDetailTab = 'recipe';
@@ -6567,8 +7042,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{formatRecipeQuantity(item.quantity)}
-										{item.unit}<button
+										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}
@@ -6649,6 +7123,7 @@
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
+		preferences={kitchen.preferences}
 		initialServings={selectedMealServings ?? selected.servings}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
@@ -6666,6 +7141,8 @@
 				`recipe:${selected!.id}`
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
+		cook={(servings) => openRecipeCookDialog(selected!, servings)}
+		onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
 		oncancel={() => cancelAIRequest()}
 		edit={() => openRecipeEditor(selected!)}
@@ -6772,24 +7249,20 @@
 							>{/each}
 					</div>
 				</fieldset>
-				<details class="quiz-dietary">
+				<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
 					<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 					<FormField id="onboarding-diet" label="Dietary style">
 						{#snippet children(field)}
 							<select bind:value={quizDiet} {...field}
-								><option value="none">No dietary restriction</option><option value="vegetarian"
-									>Vegetarian</option
-								><option value="vegan">Vegan</option><option value="pescatarian">Pescatarian</option
-								><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-									>Dairy-free</option
-								></select
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
 					<FormField
 						id="onboarding-allergies"
 						label="Allergies or ingredients to avoid"
-						help="These guide generation. Check ingredients and labels before cooking."
+						help="Culinary guidance for discovery and generation (checks ingredients and tags only, not steps or notes). Check package labels before cooking."
 					>
 						{#snippet children(field)}
 							<input
@@ -7023,11 +7496,14 @@
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select bind:value={generateFilters.diet} {...field}
-								><option value="none">A bit of everything</option><option>Vegetarian</option><option
-									>Vegan</option
-								><option>Pescatarian</option><option>Gluten-free</option><option>Dairy-free</option
-								><option>Low-carb</option></select
+							<select
+								bind:value={
+									() => normalizeDiet(generateFilters.diet),
+									(value) => (generateFilters.diet = normalizeDiet(value))
+								}
+								{...field}
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
@@ -7035,7 +7511,7 @@
 				<FormField
 					id="generate-allergies"
 					label="Allergies & ingredients to avoid"
-					help="Check all ingredients and substitutions against your allergies before cooking."
+					help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
 				>
 					{#snippet children(field)}
 						<input
@@ -7394,6 +7870,7 @@
 						>
 						{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 								class="text-button danger member-remove"
+								aria-label={householdMemberLabels.get(member.id)}
 								use:busyAction={householdBusy}
 								onclick={() => askRemoveMember(member)}>Remove</button
 							>{/if}
@@ -7402,14 +7879,15 @@
 			{#if canManageHousehold}<section class="household-invites">
 					<h3>Invitations</h3>
 					{#if householdInvites.length}<div class="invite-list">
-							{#each householdInvites as invite (invite.inviteId)}<div class="invite-row">
+							{#each householdInvites as invite (invite.inviteId)}{@const inviteLabel =
+									householdInviteLabels.get(invite.inviteId)}
+								<div class="invite-row">
 									<span
-										>Expires {new Date(invite.expiresAt).toLocaleDateString('en', {
-											month: 'short',
-											day: 'numeric'
-										})}</span
+										>Expires {inviteLabel?.expiryText ??
+											cookedBadgeFormatter.format(invite.expiresAt)}</span
 									><button
 										class="text-button danger"
+										aria-label={inviteLabel?.revoke}
 										use:busyAction={householdBusy}
 										use:focusHandoff={{
 											row: '.invite-row',
@@ -7744,11 +8222,62 @@
 				</div>
 			</form>
 		{:else if modal === 'cookMeal'}
-			{@const cookingMeal = kitchen.meals.find((meal) => meal.id === cookingMealId)}
-			{@const cookingRecipe = cookingMeal ? recipesById.get(cookingMeal.recipeId) : undefined}
+			{@const cookingMeal = cookingMealId
+				? kitchen.meals.find((meal) => meal.id === cookingMealId)
+				: undefined}
+			{@const targetRecipeId = cookingMeal?.recipeId ?? cookingRecipeId}
+			{@const cookingRecipe = targetRecipeId ? recipesById.get(targetRecipeId) : undefined}
+			{@const plannedCookSlotLabel = (plannedCookMealSlot.trim() || 'meal').toLowerCase()}
+			{@const displayCookServings =
+				typeof cookingServings === 'number' && isValidServings(cookingServings)
+					? cookingServings
+					: (cookingRecipe?.servings ?? 1)}
 			<h2>Mark meal cooked</h2>
 			<p class="muted">{cookingRecipe?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
+				{#if !cookingMeal}<FormField
+						id="cook-servings"
+						label="Servings cooked"
+						help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+						error={cookingServingsError}
+						alert
+					>
+						{#snippet children(field)}
+							<input
+								type="number"
+								min="1"
+								max={MAX_SERVINGS}
+								step="1"
+								bind:value={cookingServings}
+								{...field}
+							/>
+						{/snippet}
+					</FormField>{/if}
+				{#if !cookingMeal && (plannedCookMealId || completeTodaysPlan)}<label
+						class="cook-option"
+						for="cook-todays-plan"
+						><input
+							id="cook-todays-plan"
+							type="checkbox"
+							aria-describedby={describeBy(
+								'cook-todays-plan-help',
+								cookPlanError && 'cook-todays-plan-error'
+							)}
+							aria-invalid={cookPlanError ? 'true' : 'false'}
+							bind:checked={() => completeTodaysPlan, setCompleteTodaysPlan}
+						/><span
+							><b>Complete today’s planned {plannedCookSlotLabel}</b><small
+								id="cook-todays-plan-help"
+								>Marks your scheduled meal cooked instead of adding a duplicate history entry.</small
+							></span
+						></label
+					>{#if cookPlanError}<p
+							class="error cook-option-error"
+							id="cook-todays-plan-error"
+							role="alert"
+						>
+							{cookPlanError}
+						</p>{/if}{/if}
 				<label class="cook-option" for="cook-deduct"
 					><input
 						id="cook-deduct"
@@ -7758,14 +8287,17 @@
 						bind:checked={deductPantry}
 					/><span
 						><b>Deduct ingredients from pantry</b><small id="cook-deduct-help"
-							>Uses the planned serving amount and available matching stock.</small
+							>Uses {cookingMeal
+								? 'the planned serving amount'
+								: `${displayCookServings} cooked ${displayCookServings === 1 ? 'serving' : 'servings'}`}
+							and available matching stock.</small
 						></span
 					></label
 				>
 				<FormField
 					id="cook-leftovers"
 					label="Leftover servings"
-					help={`Enter a whole number from 0 to ${(cookingMeal?.servings ?? MAX_SERVINGS).toLocaleString('en-US')} servings. Enter 0 if there are no leftovers.`}
+					help={`Enter a whole number from 0 to ${effectiveCookMaxServings.toLocaleString('en-US')} servings. Enter 0 if there are no leftovers.`}
 					error={leftoverError}
 					alert
 				>
@@ -7773,7 +8305,7 @@
 						<input
 							type="number"
 							min="0"
-							max={cookingMeal?.servings ?? MAX_SERVINGS}
+							max={effectiveCookMaxServings}
 							step="1"
 							bind:value={leftoverServings}
 							{...field}
@@ -7799,7 +8331,10 @@
 		{:else if modal === 'pickRecipe'}
 			<h2>Choose a recipe</h2>
 			<div class="pick-list">
-				{#each kitchen.recipes as recipe}<button
+				{#each kitchen.recipes as recipe}{@const conflict = evaluateRecipeConflicts(
+						recipe,
+						kitchen.preferences
+					)}<button
 						type="button"
 						use:recipeCover={recipe}
 						onclick={() => choosePickedRecipe(recipe)}
@@ -7810,7 +8345,12 @@
 							height="60"
 							loading="lazy"
 							decoding="async"
-						/><span><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+						/><span
+							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+									><span class="conflict-pill">{conflict.badge}</span>
+									{conflict.summary} · Check labels</small
+								>{/if}</span
 						><Plus size={17} /></button
 					>{/each}
 			</div>
@@ -7871,12 +8411,13 @@
 				><Plus size={17} />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
-				{#each searchResults as result}<div class="web-result">
+				{#each searchResults as result, i}<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} /></b>
 							<p>{result.description}</p></a
 						><button
 							class="secondary"
+							aria-label={searchResultLabels[i]}
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) importRecipe(result.url);
@@ -8089,6 +8630,15 @@
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
+	}
+	.discover-scope-note {
+		padding: 10px 14px;
+		margin: 0 0 18px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		color: var(--ink);
+		font-size: 13px;
+		line-height: 1.5;
 	}
 	.discover-pantry-actions {
 		display: flex;
@@ -8371,6 +8921,9 @@
 		color: var(--muted);
 		line-height: 1.5;
 	}
+	.cook-option-error {
+		margin: -12px 0 22px;
+	}
 	@media (max-width: 650px) {
 		.pantry-controls {
 			gap: 8px;
@@ -8565,6 +9118,38 @@
 		min-height: 44px;
 		padding-inline: 6px;
 	}
+	.card-conflict-warning {
+		margin-top: 8px;
+		padding: 7px 9px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 13px;
+		line-height: 1.5;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+	}
+	.conflict-pill {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+	}
+	.pick-list small.picker-conflict-warning {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		margin-top: 6px;
+		color: var(--danger-ink);
+		font-size: 12px;
+		line-height: 1.45;
+	}
 	.staged-scan {
 		display: flex;
 		align-items: center;
@@ -8589,5 +9174,11 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		min-width: 0;
+	}
+	@media (forced-colors: active) {
+		.card-conflict-warning,
+		.conflict-pill {
+			border: 1px solid CanvasText;
+		}
 	}
 </style>

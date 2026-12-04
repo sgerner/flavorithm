@@ -10,6 +10,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -268,7 +269,7 @@ test('guest dietary filter overrides in Generate recipes preserve customized fie
 	});
 	assert.deepEqual(restoredDraft, {
 		maxTime: 30,
-		diet: 'Vegan',
+		diet: 'vegan',
 		allergies: 'shellfish, peanuts'
 	});
 	// Saved account preferences remain completely unmutated
@@ -281,7 +282,7 @@ test('guest dietary filter overrides in Generate recipes preserve customized fie
 	const mergedPayloadPrefs = mergeGeneratePreferences(savedAccountPreferences, restoredDraft);
 	assert.deepEqual(mergedPayloadPrefs, {
 		maxTime: 30,
-		diet: 'Vegan',
+		diet: 'vegan',
 		allergies: 'shellfish, peanuts'
 	});
 	assert.deepEqual(savedAccountPreferences, {
@@ -298,8 +299,8 @@ test('guest dietary filter overrides in Generate recipes preserve customized fie
 		allergies: 'shellfish, peanuts'
 	});
 	assert.deepEqual(
-		createGenerateDraftFilters({ maxTime: 45, diet: 'vegan', allergies: 'sesame' }),
-		{ maxTime: 45, diet: 'Vegan', allergies: 'sesame' }
+		createGenerateDraftFilters({ maxTime: 45, diet: 'Vegan', allergies: 'sesame' }),
+		{ maxTime: 45, diet: 'vegan', allergies: 'sesame' }
 	);
 });
 
@@ -930,6 +931,7 @@ function createReactivePage(options?: {
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': {
@@ -952,6 +954,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -1992,10 +1995,10 @@ test('signing in from Generate recipes keeps ephemeral guest filters for that re
 
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.prompt, 'Quick crispy tofu bowl');
-		// Ephemeral draft filters merge guest overrides with saved allergies
+		// Ephemeral draft filters merge guest overrides with saved allergies and canonicalize diet
 		assert.deepEqual(api.generateFilters, {
 			maxTime: 30,
-			diet: 'Vegan',
+			diet: 'vegan',
 			allergies: 'shellfish, peanuts'
 		});
 		// Saved account preferences remain completely untouched and zero writes are staged
@@ -2008,7 +2011,7 @@ test('signing in from Generate recipes keeps ephemeral guest filters for that re
 		// Submitting Generate recipes sends ephemeral draft filters in request payload without mutating saved preferences
 		await api.generate();
 		assert.equal(sentGeneratePayload?.preferences?.maxTime, 30);
-		assert.equal(sentGeneratePayload?.preferences?.diet, 'Vegan');
+		assert.equal(sentGeneratePayload?.preferences?.diet, 'vegan');
 		assert.equal(sentGeneratePayload?.preferences?.allergies, 'shellfish, peanuts');
 		assert.equal(api.kitchen.preferences.maxTime, 60);
 		assert.equal(api.kitchen.preferences.diet, 'none');
