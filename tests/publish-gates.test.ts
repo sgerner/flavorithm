@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -898,16 +907,79 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 
 	const [, publishStepsSection = ''] = publishSection.split(/\n    steps:\n/);
 	assert.match(publishStepsSection, /ref:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/);
+	assert.match(
+		publishStepsSection,
+		/uses:\s*actions\/setup-node@[0-9a-f]{40}\s+#\s*v\d+(?:\.\d+)*[\s\S]*?node-version:\s*24[\s\S]*?cache:\s*npm/
+	);
+	assert.match(publishStepsSection, /run:\s*npm ci --ignore-scripts/);
+	assert.doesNotMatch(
+		publishStepsSection,
+		/\bnpm run build\b/,
+		'publish should rely on FLAVORITHM_SMOKE_URL against the rebuilt container without a redundant host build'
+	);
 	assert.equal(
 		(
 			publishStepsSection.match(
 				/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g
 			) ?? []
 		).length,
-		2
+		5
+	);
+	assert.equal(
+		(publishStepsSection.match(/GHCR_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/g) ?? [])
+			.length,
+		1,
+		'GHCR_TOKEN must only be exposed to the final image push step'
 	);
 	assert.doesNotMatch(publishStepsSection, /github\.event\.workflow_run\.head_sha/);
 	assert.doesNotMatch(publishStepsSection, /github\.event\.inputs\.commit_sha/);
+
+	assert.equal(
+		(publishStepsSection.match(/--read-only/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+	);
+	assert.equal(
+		(publishStepsSection.match(/--cap-drop ALL/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+	);
+	assert.equal(
+		(publishStepsSection.match(/--security-opt no-new-privileges:true/g) ?? []).length,
+		3,
+		'readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+	);
+	assert.match(
+		publishStepsSection,
+		/image="ghcr\.io\/\$\{REPOSITORY,,\}:sha-\$COMMIT_SHA"[\s\S]*?"\$image"\s+npm run readiness/
+	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5187\s+npm run test:smoke/
+	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/
+	);
+	assert.match(publishStepsSection, /--password-stdin/);
+	assert.match(
+		publishStepsSection,
+		/docker logout ghcr\.io[\s\S]*?trap\s+\w+\s+EXIT|trap\s+['"][^'"]*docker logout ghcr\.io[^'"]*['"]\s+EXIT/
+	);
+	assert.match(publishStepsSection, /GHCR_MAX_RETRIES:-3/);
+	assert.match(publishStepsSection, /401\|403[\s\S]*?denied/);
+
+	const buildIndex = publishStepsSection.indexOf('docker build ');
+	const readinessIndex = publishStepsSection.indexOf('npm run readiness');
+	const smokeIndex = publishStepsSection.indexOf('npm run test:smoke');
+	const ssoIndex = publishStepsSection.indexOf('npm run test:sso');
+	const loginIndex = publishStepsSection.indexOf('docker login ghcr.io');
+	const pushIndex = publishStepsSection.indexOf('docker push ');
+	assert.ok(buildIndex !== -1 && readinessIndex > buildIndex, 'readiness must run after build');
+	assert.ok(smokeIndex > readinessIndex, 'HTTP smoke test must run after readiness');
+	assert.ok(ssoIndex > smokeIndex, 'SSO smoke test must run after HTTP smoke test');
+	assert.ok(loginIndex > ssoIndex, 'GHCR login must run only after all container checks pass');
+	assert.ok(pushIndex > loginIndex, 'GHCR push must run after GHCR login');
 
 	const extractIfExpression = (section: string): string => {
 		const lines = section.split('\n');
@@ -1096,6 +1168,246 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 	}
 });
 
+function extractPublishStepScript(workflow: string): string {
+	const [, publishSection = ''] = workflow.split(/\n  publish:\n/);
+	const match = publishSection.match(
+		/- name: Publish commit image\n(?: {8}[A-Za-z_][A-Za-z0-9_-]*:.*\n(?: {10}.*\n)*)* {8}run: \|\n((?: {10}.*\n|\n)+)/
+	);
+	assert.ok(match?.[1], 'expected Publish commit image run: | block in container.yml');
+	return match[1]
+		.split('\n')
+		.map((line) => (line.startsWith('          ') ? line.slice(10) : line))
+		.join('\n');
+}
+
+type MockDockerStep = {
+	exitCode: number;
+	stdout?: string;
+	stderr?: string;
+};
+
+async function runPublishCommitScript(options: {
+	loginSteps?: MockDockerStep[];
+	pushSteps?: MockDockerStep[];
+	logoutExitCode?: number;
+	env?: Record<string, string | undefined>;
+}): Promise<{
+	status: number | null;
+	stdout: string;
+	stderr: string;
+	invocations: Array<{ args: string[]; stdin: string }>;
+	sleeps: string[];
+}> {
+	const workflow = readFileSync(containerWorkflowPath, 'utf8');
+	const script = extractPublishStepScript(workflow);
+	const directory = mkdtempSync(join(tmpdir(), 'flavorithm-publish-step-'));
+	const binDir = join(directory, 'bin');
+	const statePath = join(directory, 'docker-state.json');
+	const invocationsPath = join(directory, 'invocations.jsonl');
+	const sleepsPath = join(directory, 'sleeps.log');
+	const scriptFile = join(directory, 'publish-step.sh');
+
+	try {
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(
+			statePath,
+			JSON.stringify({
+				loginIndex: 0,
+				pushIndex: 0,
+				loginSteps: options.loginSteps ?? [{ exitCode: 0, stdout: 'Login Succeeded' }],
+				pushSteps: options.pushSteps ?? [{ exitCode: 0, stdout: 'sha256:deadbeef size: 1234' }],
+				logoutExitCode: options.logoutExitCode ?? 0
+			}),
+			'utf8'
+		);
+		writeFileSync(scriptFile, `set -eo pipefail\n${script}\n`, 'utf8');
+
+		const mockDockerPath = join(binDir, 'docker');
+		writeFileSync(
+			mockDockerPath,
+			`#!/usr/bin/env node
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const stdin = args.includes('--password-stdin') ? readFileSync(0, 'utf8') : '';
+appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify({ args, stdin }) + '\\n', 'utf8');
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const subcommand = args[0];
+if (subcommand === 'logout') {
+	process.exit(state.logoutExitCode ?? 0);
+}
+const key = subcommand === 'login' ? 'login' : 'push';
+const indexKey = key + 'Index';
+const stepsKey = key + 'Steps';
+const steps = state[stepsKey] || [];
+const idx = state[indexKey] || 0;
+const step = steps[Math.min(idx, steps.length - 1)] || { exitCode: 0 };
+state[indexKey] = idx + 1;
+writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(state), 'utf8');
+if (step.stdout) process.stdout.write(step.stdout + '\\n');
+if (step.stderr) process.stderr.write(step.stderr + '\\n');
+process.exit(step.exitCode ?? 0);
+`,
+			'utf8'
+		);
+		chmodSync(mockDockerPath, 0o755);
+
+		const mockSleepPath = join(binDir, 'sleep');
+		writeFileSync(
+			mockSleepPath,
+			`#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+appendFileSync(${JSON.stringify(sleepsPath)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');
+`,
+			'utf8'
+		);
+		chmodSync(mockSleepPath, 0o755);
+
+		const childEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			PATH: `${binDir}:${process.env.PATH ?? ''}`,
+			GHCR_TOKEN: testGithubToken,
+			GHCR_USER: 'sgerner',
+			COMMIT_SHA: defaultSha,
+			REPOSITORY: 'Sgerner/Flavorithm',
+			...options.env
+		};
+		for (const [key, value] of Object.entries(childEnv)) {
+			if (value === undefined) delete childEnv[key];
+		}
+
+		const { status, stdout, stderr } = await new Promise<{
+			status: number | null;
+			stdout: string;
+			stderr: string;
+		}>((resolveRun, rejectRun) => {
+			const child = spawn('bash', ['--noprofile', '--norc', scriptFile], {
+				env: childEnv,
+				stdio: ['ignore', 'pipe', 'pipe']
+			});
+			let out = '';
+			let err = '';
+			child.stdout.setEncoding('utf8');
+			child.stderr.setEncoding('utf8');
+			child.stdout.on('data', (chunk) => (out += chunk));
+			child.stderr.on('data', (chunk) => (err += chunk));
+			child.on('error', rejectRun);
+			child.on('close', (code) => resolveRun({ status: code, stdout: out, stderr: err }));
+		});
+
+		const invocations = existsSync(invocationsPath)
+			? readFileSync(invocationsPath, 'utf8')
+					.trim()
+					.split('\n')
+					.filter(Boolean)
+					.map((line) => JSON.parse(line) as { args: string[]; stdin: string })
+			: [];
+		const sleeps = existsSync(sleepsPath)
+			? readFileSync(sleepsPath, 'utf8').trim().split('\n').filter(Boolean)
+			: [];
+
+		return { status, stdout, stderr, invocations, sleeps };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+test('publish commit script retries transient GHCR login and push errors, aborts on permanent auth errors, and logs out on EXIT', async () => {
+	const recovered = await runPublishCommitScript({
+		loginSteps: [
+			{ exitCode: 1, stderr: 'Error response from daemon: 503 Service Unavailable' },
+			{ exitCode: 1, stderr: 'error parsing HTTP 429 response body: rate limit exceeded' },
+			{ exitCode: 0, stdout: 'Login Succeeded' }
+		],
+		pushSteps: [
+			{
+				exitCode: 1,
+				stdout: 'a401f8b9c403: Pushing [===>] 401.2kB/1.403MB',
+				stderr: 'received unexpected HTTP status: 502 Bad Gateway'
+			},
+			{ exitCode: 1, stderr: 'net/http: TLS handshake timeout' },
+			{ exitCode: 1, stderr: 'connection reset by peer' },
+			{ exitCode: 0, stdout: `sha-${defaultSha}: digest: sha256:abcd size: 999` }
+		]
+	});
+	assert.equal(recovered.status, 0, recovered.stderr);
+	assert.deepEqual(recovered.sleeps, ['1', '2', '1', '2', '4']);
+	const loginCalls = recovered.invocations.filter((call) => call.args[0] === 'login');
+	const pushCalls = recovered.invocations.filter((call) => call.args[0] === 'push');
+	const logoutCalls = recovered.invocations.filter((call) => call.args[0] === 'logout');
+	assert.equal(loginCalls.length, 3, '2 transient login failures + 1 success');
+	for (const call of loginCalls) {
+		assert.deepEqual(call.args, ['login', 'ghcr.io', '--username', 'sgerner', '--password-stdin']);
+		assert.equal(call.stdin, testGithubToken, 'stdin token must be supplied on every retry');
+	}
+	assert.equal(pushCalls.length, 4, '3 transient push failures + 1 success');
+	assert.deepEqual(pushCalls[0]?.args, ['push', `ghcr.io/sgerner/flavorithm:sha-${defaultSha}`]);
+	assert.equal(logoutCalls.length, 1);
+	assert.deepEqual(logoutCalls[0]?.args, ['logout', 'ghcr.io']);
+
+	const exhausted = await runPublishCommitScript({
+		loginSteps: [{ exitCode: 0 }],
+		pushSteps: [
+			{ exitCode: 1, stderr: `503 Service Unavailable (${testGithubToken})` },
+			{ exitCode: 1, stderr: '503 Service Unavailable' },
+			{ exitCode: 1, stderr: '503 Service Unavailable' },
+			{ exitCode: 1, stderr: '503 Service Unavailable' }
+		],
+		logoutExitCode: 1
+	});
+	assert.notEqual(exhausted.status, 0);
+	assert.deepEqual(exhausted.sleeps, ['1', '2', '4']);
+	assert.equal(
+		exhausted.invocations.filter((call) => call.args[0] === 'push').length,
+		4,
+		'initial attempt plus 3 retries'
+	);
+	assert.equal(
+		exhausted.invocations.filter((call) => call.args[0] === 'logout').length,
+		1,
+		'EXIT trap must still run docker logout ghcr.io'
+	);
+	assert.doesNotMatch(exhausted.stderr, new RegExp(testGithubToken));
+	assert.doesNotMatch(exhausted.stdout, new RegExp(testGithubToken));
+
+	for (const permanentLoginError of [
+		'Error response from daemon: login attempt failed with status: 401 Unauthorized',
+		'Error response from daemon: login attempt failed with status: 403 Forbidden',
+		'denied: permission_denied: read_package'
+	]) {
+		const failedLogin = await runPublishCommitScript({
+			loginSteps: [{ exitCode: 1, stderr: permanentLoginError }]
+		});
+		assert.notEqual(failedLogin.status, 0);
+		assert.deepEqual(failedLogin.sleeps, []);
+		assert.equal(
+			failedLogin.invocations.filter((call) => call.args[0] === 'login').length,
+			1,
+			`permanent login error must not retry: ${permanentLoginError}`
+		);
+		assert.equal(failedLogin.invocations.filter((call) => call.args[0] === 'push').length, 0);
+		assert.equal(failedLogin.invocations.filter((call) => call.args[0] === 'logout').length, 1);
+	}
+
+	for (const permanentPushError of [
+		'denied: installation not allowed to Write organization package',
+		'unexpected status from PUT request: 403 Forbidden',
+		'error: HTTP 401'
+	]) {
+		const failedPush = await runPublishCommitScript({
+			loginSteps: [{ exitCode: 0 }],
+			pushSteps: [{ exitCode: 1, stderr: permanentPushError }]
+		});
+		assert.notEqual(failedPush.status, 0);
+		assert.deepEqual(failedPush.sleeps, []);
+		assert.equal(
+			failedPush.invocations.filter((call) => call.args[0] === 'push').length,
+			1,
+			`permanent push error must not retry: ${permanentPushError}`
+		);
+		assert.equal(failedPush.invocations.filter((call) => call.args[0] === 'logout').length, 1);
+	}
+});
+
 function isAllowedWorkflowUsesSpec(rawSpec: string): boolean {
 	const trimmed = rawSpec.trim();
 	const withoutComment = trimmed.replace(/\s+#.*$/, '').trim();
@@ -1175,10 +1487,11 @@ function extractNpmCiCommands(source: string): string[] {
 		.filter((segment) => /\bnpm\s+ci\b/.test(segment));
 }
 
-test('CI, Security, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
+test('CI, Security, Publish container, and Dockerfile enforce --ignore-scripts on every npm ci command', () => {
 	const targets = [
 		{ label: '.github/workflows/ci.yml', path: ciWorkflowPath, minCommands: 1 },
 		{ label: '.github/workflows/security.yml', path: securityWorkflowPath, minCommands: 1 },
+		{ label: '.github/workflows/container.yml', path: containerWorkflowPath, minCommands: 1 },
 		{ label: 'Dockerfile', path: dockerfilePath, minCommands: 2 }
 	];
 
