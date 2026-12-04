@@ -34,6 +34,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -2678,7 +2679,12 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(v: 'create' | 'edit') { editingRecipeMode = v; },
 		get selected() { return selected; },
-		set selected(v: Recipe | null) { selected = v; },
+		set selected(v: Recipe | null) {
+			if (v && !kitchen.recipes.some((r) => r.id === v.id)) {
+				kitchen.recipes = [v, ...kitchen.recipes];
+			}
+			selectedId = v?.id ?? null;
+		},
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
 		get butlerOpen() { return butlerOpen; },
@@ -2740,6 +2746,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },

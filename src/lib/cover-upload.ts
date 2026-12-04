@@ -119,6 +119,42 @@ function blobToDataUrl(blob: Blob, signal?: AbortSignal): Promise<string> {
 	});
 }
 
+function dataUrlToFile(dataUrl: string): File {
+	if (!dataUrl || dataUrl.length > MAX_AI_PHOTO_DATA_URL_LENGTH || !dataUrl.startsWith('data:')) {
+		throw new Error('Could not read that photo. Try another file.');
+	}
+	const comma = dataUrl.indexOf(',');
+	if (comma < 0) {
+		throw new Error('Could not read that photo. Try another file.');
+	}
+	const headerParts = dataUrl
+		.slice(5, comma)
+		.split(';')
+		.map((part) => part.trim().toLowerCase())
+		.filter(Boolean);
+	const mimeType = headerParts[0] && !headerParts[0].includes('=') ? headerParts[0] : '';
+	if (!SUPPORTED_PHOTO_TYPES.includes(mimeType)) {
+		throw new Error('Choose a JPG, PNG, or WebP photo.');
+	}
+	if (!headerParts.includes('base64')) {
+		throw new Error('Could not read that photo. Try another file.');
+	}
+	let binary: string;
+	try {
+		binary = atob(dataUrl.slice(comma + 1).replace(/\s+/g, ''));
+	} catch {
+		throw new Error('Could not read that photo. Try another file.');
+	}
+	if (!binary.length) {
+		throw new Error('Could not read that photo. Try another file.');
+	}
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) {
+		bytes[i] = binary.charCodeAt(i);
+	}
+	return new File([bytes], 'recipe-cover.jpg', { type: mimeType });
+}
+
 /** Decode and redraw to bound storage, correct orientation, and discard camera metadata. */
 export async function prepareCover(file: File): Promise<Blob> {
 	const canvas = await drawPhotoCanvas(file, 10_000_000, '10 MB', 1200);
@@ -127,6 +163,11 @@ export async function prepareCover(file: File): Promise<Blob> {
 		if (blob && blob.size <= MAX_COVER_BYTES) return blob;
 	}
 	throw new Error('This photo is too detailed. Try a smaller photo.');
+}
+
+/** Re-encode an attached import photo data URL into a 1200px JPEG cover blob under MAX_COVER_BYTES. */
+export async function prepareCoverFromDataUrl(dataUrl: string): Promise<Blob> {
+	return prepareCover(dataUrlToFile(dataUrl));
 }
 
 /** Resize and compress a photo for AI vision or recipe capture into a bounded JPEG data URL. */
