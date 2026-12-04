@@ -394,14 +394,33 @@ export const defaultPreferences: Preferences = {
 	model: 'gpt-4o-mini'
 };
 
+function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
+	return {
+		...recipe,
+		ingredients: recipe.ingredients.map((ingredient) => ({ ...ingredient })),
+		steps: [...recipe.steps],
+		tags: [...recipe.tags],
+		...(recipe.nutrition ? { nutrition: { ...recipe.nutrition } } : {}),
+		...overrides
+	};
+}
+
+function cloneDefaultPreferences(): Preferences {
+	return {
+		...defaultPreferences,
+		...(defaultPreferences.ratings ? { ratings: { ...defaultPreferences.ratings } } : {}),
+		...(defaultPreferences.reasoning ? { reasoning: { ...defaultPreferences.reasoning } } : {})
+	};
+}
+
 /** A clean account starts with the curated recipe collection and an empty kitchen. */
 export function createNewUserState(): AppState {
 	return {
 		pantry: [],
-		recipes: structuredClone(seedRecipes).map((recipe) => ({ ...recipe, saved: false })),
+		recipes: seedRecipes.map((recipe) => cloneSeedRecipe(recipe, { saved: false })),
 		meals: [],
 		shopping: [],
-		preferences: structuredClone(defaultPreferences)
+		preferences: cloneDefaultPreferences()
 	};
 }
 
@@ -417,8 +436,8 @@ function dateAtWeekday(day: number): string {
 }
 
 export function createInitialState(): AppState {
-	const recipes = structuredClone(seedRecipes).map((recipe) =>
-		recipe.saved ? { ...recipe, sampleSaved: true } : recipe
+	const recipes = seedRecipes.map((recipe) =>
+		recipe.saved ? cloneSeedRecipe(recipe, { sampleSaved: true }) : cloneSeedRecipe(recipe)
 	);
 	const meals: Meal[] = [
 		{
@@ -447,10 +466,10 @@ export function createInitialState(): AppState {
 		}
 	];
 	return {
-		pantry: structuredClone(seedPantry).map((item) => ({ ...item, sample: true })),
+		pantry: seedPantry.map((item) => ({ ...item, sample: true })),
 		recipes,
 		meals,
 		shopping: [],
-		preferences: structuredClone(defaultPreferences)
+		preferences: cloneDefaultPreferences()
 	};
 }

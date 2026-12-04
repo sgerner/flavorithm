@@ -1658,7 +1658,7 @@ function composeDeltaPair(
 	cloneOutput = true
 ): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
-	if (!deletedOfflinePaths && secondBase === firstLocal) {
+	if (!deletedOfflinePaths && equal(secondBase, firstLocal)) {
 		const base = cloneOutput ? clonePlainValue(firstBase) : firstBase;
 		const needsOrphanFix = hasOrphanedMeals(secondLocal);
 		const local = cloneOutput || needsOrphanFix ? clonePlainValue(secondLocal) : secondLocal;
