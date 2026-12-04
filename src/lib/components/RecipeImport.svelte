@@ -6,6 +6,7 @@
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { ArrowDown, ArrowUp, Camera, Mic, Plus, X, Check, ChevronLeft } from '@lucide/svelte';
 	import { prepareAIPhoto } from '#lib/cover-upload.ts';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		emptyRecipeDraftValidation,
 		fieldAria,
@@ -27,13 +28,13 @@
 		createDraftBaseline,
 		formatRecipeTags,
 		insertDraftItem,
-		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
 		parseRecipeTags,
+		shouldOpenDraftNutrition,
 		syncDraftBaseline,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
@@ -67,9 +68,12 @@
 	let error = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	if (untrack(() => session.draft !== null && session.baseline === null)) {
+		session.baseline = untrack(() => createDraftBaseline(session.draft!));
+	}
 	let moreDetailsOpen = $state(false);
 	let nutritionOpen = $state(
-		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
+		untrack(() => shouldOpenDraftNutrition(session.draft, session.baseline))
 	);
 	let tagsText = $state(untrack(() => (session.draft ? formatRecipeTags(session.draft.tags) : '')));
 	let visionBlocked = $state(false);
@@ -100,9 +104,6 @@
 			(session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim()))
 		)
 	);
-	if (untrack(() => session.draft !== null && session.baseline === null)) {
-		session.baseline = untrack(() => createDraftBaseline(session.draft!));
-	}
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
 		control?.scrollIntoView({ block: 'nearest' });
@@ -238,7 +239,10 @@
 		captureSubmitted = false;
 		draftSubmitted = false;
 		moreDetailsOpen = false;
-		nutritionOpen = nextSession.draft ? !isValidNutrition(nextSession.draft.nutrition) : false;
+		if (nextSession.draft !== null && nextSession.baseline === null) {
+			nextSession.baseline = createDraftBaseline(nextSession.draft);
+		}
+		nutritionOpen = shouldOpenDraftNutrition(nextSession.draft, nextSession.baseline);
 		tagsText = nextSession.draft ? formatRecipeTags(nextSession.draft.tags) : '';
 		visionBlocked = false;
 		error = '';
@@ -246,6 +250,9 @@
 		if (photoInput) photoInput.value = '';
 	}
 	$effect(() => {
+		if (session.draft !== null && session.baseline === null) {
+			session.baseline = createDraftBaseline(session.draft);
+		}
 		if (session !== observedSession) {
 			resetForSessionReplacement(session);
 		} else if (session.draft !== observedDraft) {
@@ -414,7 +421,7 @@
 				tagsText = formatRecipeTags(targetSession.draft!.tags);
 				draftSubmitted = false;
 				moreDetailsOpen = false;
-				nutritionOpen = !isValidNutrition(result.recipe.nutrition);
+				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
 				if (replaced) {
 					notify?.('Recipe draft updated. Undo to restore your previous draft.', () => {
 						const restored = cloneImportSession(replaced);
@@ -546,7 +553,7 @@
 						bind:value={session.url}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
-						disabled={busy}
+						readonly={busy}
 						{...field}
 					/>
 				{/snippet}
@@ -565,7 +572,7 @@
 						maxlength="20000"
 						rows="6"
 						placeholder={'Paste recipe text or notes for a linked page…\n\nOr try: chickpeas, tomatoes, spinach. Make a quick dinner for two.'}
-						disabled={busy}
+						readonly={busy}
 						{...field}></textarea>
 				{/snippet}
 			</FormField>
@@ -584,27 +591,31 @@
 					class="secondary"
 					type="button"
 					onclick={openPhotoPicker}
-					disabled={busy || reading || voiceBusy}
+					use:busyAction={busy || reading || voiceBusy}
 					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
 				<button
 					class="secondary"
 					type="button"
-					onclick={dictate}
-					disabled={busy || reading || voiceBusy}><Mic size={18} />Use voice</button
+					onclick={() => {
+						if (!busy && !reading && !voiceBusy) dictate();
+					}}
+					use:busyAction={busy || reading || voiceBusy}><Mic size={18} />Use voice</button
 				>
 				{#if session.url || session.text || session.photo}<button
 						type="button"
 						class="text-button"
-						disabled={busy || reading || voiceBusy}
+						use:busyAction={busy || reading || voiceBusy}
+						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
 						onclick={() => {
+							if (busy || reading || voiceBusy) return;
 							clearImportSourceInPlace(session);
 							visionBlocked = false;
 							error = '';
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 							retryAvailable = false;
 							if (photoInput) photoInput.value = '';
 						}}>Clear</button
@@ -615,8 +626,10 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						disabled={busy || voiceBusy}
+						use:busyAction={busy || voiceBusy}
+						use:focusHandoff={{ within: '.recipe-dropzone', target: '.capture-tools button' }}
 						onclick={() => {
+							if (busy || voiceBusy) return;
 							session.photo = '';
 							session.photoName = '';
 						}}><X size={18} /></button
@@ -638,16 +651,17 @@
 					Settings{/if} to import photos.
 			</p>{/if}
 		<div class="capture-actions">
-			{#if busy || reading}<button class="secondary" type="button" onclick={cancelPrepare}
-					>Cancel</button
+			{#if busy || reading}<button
+					class="secondary"
+					type="button"
+					use:focusHandoff={{ within: '.capture-actions', target: 'button[type="submit"]' }}
+					onclick={cancelPrepare}>Cancel</button
 				>{/if}
 			<button
 				class="primary full"
 				type="submit"
-				disabled={busy ||
-					reading ||
-					voiceBusy ||
-					(!session.url.trim() && !session.text.trim() && !session.photo)}
+				disabled={!session.url.trim() && !session.text.trim() && !session.photo}
+				use:busyAction={busy || reading || voiceBusy}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
 					size={18}
@@ -657,10 +671,13 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				disabled={voiceBusy}
+				use:busyAction={voiceBusy}
+				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
+					if (voiceBusy) return;
 					error = '';
 					captureSubmitted = false;
+					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
 			>{/if}
@@ -736,6 +753,11 @@
 								class="icon-button"
 								type="button"
 								aria-label={`Dismiss estimate ${i + 1}`}
+								use:focusHandoff={{
+									row: 'li',
+									target: 'button',
+									fallback: '.draft-title input'
+								}}
 								onclick={() =>
 									(session.assumptions = session.assumptions.filter((_, index) => index !== i))}
 								><X size={16} /></button
@@ -948,6 +970,7 @@
 		<button
 			class="text-button"
 			type="button"
+			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
 			onclick={() => {
 				session = emptyImportSession();
 				visionBlocked = false;
@@ -973,12 +996,13 @@
 			<button
 				class="secondary"
 				type="button"
+				use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
 				onclick={() => {
 					session.reviewingDraft = false;
 					draftSubmitted = false;
 					error = '';
 				}}><ChevronLeft size={18} />Back</button
-			><button class="primary" type="submit" disabled={voiceBusy}
+			><button class="primary" type="submit" use:busyAction={voiceBusy}
 				><Check size={18} />Save recipe</button
 			>
 		</div>
