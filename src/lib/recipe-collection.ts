@@ -259,10 +259,7 @@ export function filterRecipes(
 	const activeTagKeys = (state.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean);
 
 	return visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
-		if (
-			search &&
-			!`${recipe.title} ${recipe.cuisine} ${recipe.tags.join(' ')}`.toLowerCase().includes(search)
-		) {
+		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
 		if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
@@ -513,7 +510,12 @@ export function cloneRecipe(recipe: Recipe): Recipe {
 }
 
 function normalizeRecipeSource(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
+	const trimmed = typeof value === 'string' ? value.trim() : '';
+	return trimmed ? trimmed : undefined;
+}
+
+function normalizeRecipeSourceName(value: string | undefined): string | undefined {
+	const trimmed = typeof value === 'string' ? value.trim().slice(0, 200) : '';
 	return trimmed ? trimmed : undefined;
 }
 
@@ -523,6 +525,7 @@ function normalizeEditorComparable(recipe: Recipe) {
 		description: recipe.description.trim().slice(0, 10000),
 		image: recipe.image.trim(),
 		source: normalizeRecipeSource(recipe.source),
+		sourceName: normalizeRecipeSourceName(recipe.sourceName),
 		time: recipe.time,
 		servings: recipe.servings,
 		difficulty: recipe.difficulty.trim().slice(0, 80),
@@ -703,6 +706,8 @@ export function createDuplicateRecipeDraft(
 		COVER_PATH.test(trimmedImage) || isPublicHttpsLink(trimmedImage) ? trimmedImage : '';
 	const trimmedSource = recipe.source?.trim();
 	const source = isPublicHttpsLink(trimmedSource) ? trimmedSource : undefined;
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200);
+	const sourceName = trimmedSourceName || undefined;
 	const importNotes = recipe.importNotes
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
@@ -725,6 +730,7 @@ export function createDuplicateRecipeDraft(
 		steps,
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		...(importNotes?.length ? { importNotes } : {}),
 		...(nutritionStale !== undefined ? { nutritionStale } : {}),
 		provenance: 'manual',
@@ -748,9 +754,11 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		hidden: _hidden,
 		sampleSaved: _sampleSaved,
 		source: rawSource,
+		sourceName: rawSourceName,
 		...clean
 	} = draft;
 	const source = normalizeRecipeSource(rawSource);
+	const sourceName = normalizeRecipeSourceName(rawSourceName);
 	const ingredients = draft.ingredients.map((item) => ({
 		...item,
 		name: item.name.trim(),
@@ -760,6 +768,7 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 	return {
 		...clean,
 		...(source !== undefined ? { source } : {}),
+		...(sourceName !== undefined ? { sourceName } : {}),
 		title: draft.title.trim(),
 		description: draft.description.trim().slice(0, 10_000),
 		image: draft.image.trim(),
@@ -773,6 +782,44 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 			hasZeroNutrition(draft.nutrition) ||
 			isDraftNutritionStale({ ...draft, ingredients }, baseline)
 	};
+}
+
+function safeDecodeUrlPart(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+export function recipeSourceSearchText(source: string | undefined): string {
+	const trimmed = typeof source === 'string' ? source.trim() : '';
+	if (!trimmed) return '';
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol !== 'https:' || url.username || url.password) return '';
+		const raw = [url.hostname, safeDecodeUrlPart(url.pathname)].filter(Boolean).join(' ');
+		const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
+		return `${raw} ${tokenized}`.trim();
+	} catch {
+		return '';
+	}
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return true;
+	const haystack = [
+		recipe.title,
+		recipe.cuisine,
+		recipe.tags.join(' '),
+		recipe.sourceName ?? '',
+		recipeSourceSearchText(recipe.source)
+	]
+		.filter(Boolean)
+		.join(' ')
+		.toLowerCase();
+	return haystack.includes(needle);
 }
 
 export function formatRecipeShareText(recipe: Recipe, servings?: number): string {
@@ -821,9 +868,15 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 		sections.push(`Steps\n${stepLines.join('\n')}`);
 	}
 
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';
 	const trimmedSource = recipe.source?.trim();
-	if (isPublicHttpsLink(trimmedSource)) {
-		sections.push(`Source: ${trimmedSource}`);
+	const safeSource = isPublicHttpsLink(trimmedSource) ? trimmedSource : '';
+	if (trimmedSourceName && safeSource) {
+		sections.push(`Source: ${trimmedSourceName} (${safeSource})`);
+	} else if (trimmedSourceName) {
+		sections.push(`Source: ${trimmedSourceName}`);
+	} else if (safeSource) {
+		sections.push(`Source: ${safeSource}`);
 	}
 
 	return sections.join('\n\n');
@@ -924,6 +977,7 @@ export function mergeEditedRecipe(
 	const resolved: RecipeMergeOptions =
 		typeof options === 'string' ? { prefer: options } : (options ?? {});
 	const draftSource = normalizeRecipeSource(draft.source);
+	const draftSourceName = normalizeRecipeSourceName(draft.sourceName);
 
 	if (!live) {
 		const nutritionNeedsRefresh =
@@ -941,12 +995,13 @@ export function mergeEditedRecipe(
 				: nutritionChanged && !zeroNutrition
 					? false
 					: base.nutritionStale;
-		const { source: _baseSource, ...restBase } = base;
-		const { source: _draftSource, ...restDraft } = draft;
+		const { source: _baseSource, sourceName: _baseSourceName, ...restBase } = base;
+		const { source: _draftSource, sourceName: _draftSourceName, ...restDraft } = draft;
 		const candidate = cloneRecipe({
 			...restBase,
 			...restDraft,
 			...(draftSource !== undefined ? { source: draftSource } : {}),
+			...(draftSourceName !== undefined ? { sourceName: draftSourceName } : {}),
 			saved: true,
 			...(provenance !== undefined ? { provenance } : {}),
 			...(nutritionStale !== undefined ? { nutritionStale } : {})
@@ -1028,6 +1083,15 @@ export function mergeEditedRecipe(
 		normalizedBase.source,
 		draftSource,
 		live.source,
+		(v) => v
+	);
+	const sourceName = mergeField(
+		'sourceName',
+		'Source',
+		base.sourceName,
+		normalizedBase.sourceName,
+		draftSourceName,
+		live.sourceName,
 		(v) => v
 	);
 	const time = mergeField(
@@ -1146,6 +1210,8 @@ export function mergeEditedRecipe(
 	delete merged.sampleSaved;
 	if (source !== undefined) merged.source = source;
 	else delete merged.source;
+	if (sourceName !== undefined) merged.sourceName = sourceName;
+	else delete merged.sourceName;
 	if (provenance !== undefined) merged.provenance = provenance;
 	else delete merged.provenance;
 	if (nutritionStale !== undefined) merged.nutritionStale = nutritionStale;
