@@ -7,7 +7,9 @@ import {
 	completeMeal,
 	completeRecipe,
 	reconcileShoppingList,
-	transferPurchasedItemsToPantry
+	refreshRangeShopping,
+	transferPurchasedItemsToPantry,
+	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import {
 	captureJournalWriterRefs,
@@ -3156,4 +3158,65 @@ test('property: cross-timestamp partial creations, handoffs, deletions, and comp
 			}
 		}
 	}
+});
+
+test('mergeKitchenStates retains checked range:* purchases and recalculates shortages without synthesizing week:* scopes', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const soup: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'lentil-soup',
+		title: 'Lentil Soup',
+		servings: 2,
+		ingredients: [{ name: 'red lentils', quantity: 1, unit: 'cup' }],
+		saved: true
+	};
+	const base = refreshRangeShopping(
+		{
+			...createNewUserState(),
+			recipes: [soup],
+			pantry: [],
+			meals: [
+				{ id: 'tue-soup', date: '2026-10-20', slot: 'Dinner', recipeId: soup.id, servings: 2 }
+			],
+			shopping: []
+		},
+		'2026-10-20',
+		'2026-10-25',
+		now
+	);
+	assert.equal(base.shopping.length, 1);
+	assert.equal(base.shopping[0].sourceKey, 'range:2026-10-20..2026-10-25');
+	assert.equal(base.shopping[0].quantity, 1);
+
+	// Local branch checks off the 1 cup purchase; remote branch schedules another meal inside the range
+	// AND a meal outside the range (which must NOT synthesize a week:* scope).
+	const local: AppState = {
+		...structuredClone(base),
+		shopping: base.shopping.map((item) => ({ ...item, checked: true }))
+	};
+	let remote = upsertMeal(
+		structuredClone(base),
+		{ id: 'fri-soup', date: '2026-10-23', slot: 'Dinner', recipeId: soup.id, servings: 4 },
+		now
+	);
+	remote = upsertMeal(
+		remote,
+		{ id: 'mon-next', date: '2026-10-26', slot: 'Dinner', recipeId: soup.id, servings: 2 },
+		now
+	);
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(
+		merged.state.shopping.some((item) => item.sourceKey?.startsWith('week:')),
+		false
+	);
+	const checkedRow = merged.state.shopping.find(
+		(item) => item.sourceKey === 'range:2026-10-20..2026-10-25' && item.checked
+	);
+	const shortageRow = merged.state.shopping.find(
+		(item) => item.sourceKey === 'range:2026-10-20..2026-10-25' && !item.checked
+	);
+	assert.equal(checkedRow?.quantity, 1);
+	assert.equal(shortageRow?.quantity, 2);
 });

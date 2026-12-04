@@ -3,7 +3,10 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	clampLeftoverServings,
 	convertCompatibleQuantity,
-	reconcileShoppingList
+	parseMealPlanScope,
+	reconcileShoppingList,
+	scopeCoversDate,
+	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
 import { isKitchenState, isKitchenStateShape } from '#lib/state-schema.ts';
 import type {
@@ -1102,46 +1105,24 @@ function restoreMealPantryDeductions(base: AppState, snapshot: AppState): AppSta
 	return restored;
 }
 
-const isWeekScope = (sourceKey: unknown): sourceKey is string =>
-	typeof sourceKey === 'string' && sourceKey.startsWith('week:');
+const isMealPlanScopeKey = (sourceKey: unknown): sourceKey is string =>
+	typeof sourceKey === 'string' &&
+	(sourceKey.startsWith('week:') || Boolean(parseMealPlanScope(sourceKey)));
 
-function formatDateKey(date: Date): string {
-	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
+const parseValidMealPlanScope = (sourceKey: unknown) =>
+	typeof sourceKey === 'string' ? parseMealPlanScope(sourceKey) : undefined;
 
-function parseWeekScopeDate(sourceKey: unknown): string | null {
-	if (typeof sourceKey !== 'string') return null;
-	const match = /^week:(\d{4}-\d{2}-\d{2})$/.exec(sourceKey);
-	if (!match) return null;
-	const parsed = new Date(`${match[1]}T12:00:00`);
-	return Number.isFinite(parsed.getTime()) && formatDateKey(parsed) === match[1] ? match[1] : null;
-}
-
-function weekStartForDate(value: string): string | null {
-	const cleaned = value.trim();
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) return null;
-	const date = new Date(`${cleaned}T12:00:00`);
-	if (!Number.isFinite(date.getTime()) || formatDateKey(date) !== cleaned) return null;
-	date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
-	return formatDateKey(date);
-}
-
-function refreshWeeklyScope(state: AppState, startDate: string): void {
-	const start = new Date(`${startDate}T12:00:00`);
-	if (!Number.isFinite(start.getTime()) || formatDateKey(start) !== startDate) return;
-	const dates = new Set(
-		Array.from({ length: 7 }, (_, index) => {
-			const day = new Date(start);
-			day.setDate(day.getDate() + index);
-			return formatDateKey(day);
-		})
+function refreshMergedMealPlanScope(state: AppState, sourceKey: string): void {
+	const scope = parseMealPlanScope(sourceKey);
+	if (!scope) return;
+	const meals = state.meals.filter(
+		(meal) => !meal.completedAt && scopeCoversDate(scope, meal.date)
 	);
-	const meals = state.meals.filter((meal) => !meal.completedAt && dates.has(meal.date));
 	const recipes = state.recipes.filter((recipe) =>
 		meals.some((meal) => meal.recipeId === recipe.id)
 	);
 	const additions = buildShoppingList(recipes, state.pantry, meals);
-	state.shopping = reconcileShoppingList(state.shopping, additions, `week:${startDate}`);
+	state.shopping = reconcileShoppingList(state.shopping, additions, scope.sourceKey);
 }
 
 const isShoppingEntityPath = /^kitchen\.shopping\[[^\]]+\]$/;
@@ -2017,7 +1998,7 @@ function mergeKitchenStatesDetailed(
 			!equal(remote.pantry, base.pantry) ||
 			!equal(local.recipes, base.recipes) ||
 			!equal(remote.recipes, base.recipes));
-	const refreshedWeekScopes = new Map<string, 'local' | 'remote'>();
+	const refreshedMealPlanScopes = new Map<string, 'local' | 'remote'>();
 
 	const merge = (
 		old: unknown,
@@ -2032,20 +2013,20 @@ function mergeKitchenStatesDetailed(
 			const remoteItem = theirs as ShoppingItem | undefined;
 			if (equal(localItem, remoteItem)) return localItem;
 			if (!oldItem?.checked) {
-				if (localItem?.checked && isWeekScope(localItem.sourceKey)) {
+				if (localItem?.checked && isMealPlanScopeKey(localItem.sourceKey)) {
 					if (equal(remoteItem, oldItem)) return localItem;
 					if (
 						!remoteItem ||
 						(!remoteItem.checked && remoteItem.sourceKey === localItem.sourceKey)
 					) {
-						refreshedWeekScopes.set(localItem.sourceKey, 'remote');
+						refreshedMealPlanScopes.set(localItem.sourceKey, 'remote');
 						return localItem;
 					}
 				}
-				if (remoteItem?.checked && isWeekScope(remoteItem.sourceKey)) {
+				if (remoteItem?.checked && isMealPlanScopeKey(remoteItem.sourceKey)) {
 					if (equal(localItem, oldItem)) return remoteItem;
 					if (!localItem || (!localItem.checked && localItem.sourceKey === remoteItem.sourceKey)) {
-						refreshedWeekScopes.set(remoteItem.sourceKey, 'local');
+						refreshedMealPlanScopes.set(remoteItem.sourceKey, 'local');
 						return remoteItem;
 					}
 				}
@@ -2055,11 +2036,14 @@ function mergeKitchenStatesDetailed(
 			if (
 				getPlanningInputsChanged() &&
 				!oldItem?.checked &&
-				(!localItem || (!localItem.checked && Boolean(parseWeekScopeDate(localItem.sourceKey)))) &&
+				(!localItem ||
+					(!localItem.checked && Boolean(parseValidMealPlanScope(localItem.sourceKey)))) &&
 				(!remoteItem ||
-					(!remoteItem.checked && Boolean(parseWeekScopeDate(remoteItem.sourceKey)))) &&
+					(!remoteItem.checked && Boolean(parseValidMealPlanScope(remoteItem.sourceKey)))) &&
 				Boolean(
-					parseWeekScopeDate(localItem?.sourceKey ?? remoteItem?.sourceKey ?? oldItem?.sourceKey)
+					parseValidMealPlanScope(
+						localItem?.sourceKey ?? remoteItem?.sourceKey ?? oldItem?.sourceKey
+					)
 				)
 			) {
 				return prefer === 'local' ? localItem : (remoteItem ?? localItem);
@@ -2223,12 +2207,12 @@ function mergeKitchenStatesDetailed(
 		}
 	}
 
-	const hasCandidateWeeks =
+	const hasCandidateScopes =
 		state.meals.some((meal) => !meal.completedAt) ||
-		base.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey))) ||
-		local.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey))) ||
-		remote.shopping.some((item) => Boolean(parseWeekScopeDate(item.sourceKey)));
-	if ((hasCandidateWeeks || refreshedWeekScopes.size > 0) && !equal(local, remote)) {
+		base.shopping.some((item) => Boolean(parseValidMealPlanScope(item.sourceKey))) ||
+		local.shopping.some((item) => Boolean(parseValidMealPlanScope(item.sourceKey))) ||
+		remote.shopping.some((item) => Boolean(parseValidMealPlanScope(item.sourceKey)));
+	if ((hasCandidateScopes || refreshedMealPlanScopes.size > 0) && !equal(local, remote)) {
 		const reconciledScopes = new Set<string>();
 		const stateInputsChanged =
 			!equal(state.meals, base.meals) ||
@@ -2236,14 +2220,18 @@ function mergeKitchenStatesDetailed(
 			!equal(state.recipes, base.recipes);
 		const bothBranchesDiverged = !equal(local, base) && !equal(remote, base);
 		if (
-			hasCandidateWeeks &&
+			hasCandidateScopes &&
 			(stateInputsChanged || getPlanningInputsChanged()) &&
 			bothBranchesDiverged
 		) {
-			const affectedWeeks = new Set<string>();
+			const affectedScopes = new Set<string>();
+			let hasRangeScope = false;
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
-				const startDate = parseWeekScopeDate(item.sourceKey);
-				if (startDate) affectedWeeks.add(startDate);
+				const parsed = parseValidMealPlanScope(item.sourceKey);
+				if (parsed) {
+					affectedScopes.add(parsed.sourceKey);
+					if (parsed.kind === 'range') hasRangeScope = true;
+				}
 			}
 			const localPlanningChanged =
 				!equal(local.meals, base.meals) ||
@@ -2253,22 +2241,23 @@ function mergeKitchenStatesDetailed(
 				!equal(remote.meals, base.meals) ||
 				!equal(remote.pantry, base.pantry) ||
 				!equal(remote.recipes, base.recipes);
-			if (localPlanningChanged && remotePlanningChanged) {
+			if (localPlanningChanged && remotePlanningChanged && !hasRangeScope) {
 				for (const meal of state.meals) {
 					if (meal.completedAt) continue;
 					const previous = baseMealsById.get(meal.id);
 					if (!previous || !equal(previous, meal)) {
-						const startDate = weekStartForDate(meal.date);
-						if (startDate) affectedWeeks.add(startDate);
+						const startDate = weekStartForDate(meal.date.trim());
+						const weekScope = startDate ? parseMealPlanScope(`week:${startDate}`) : undefined;
+						if (weekScope) affectedScopes.add(weekScope.sourceKey);
 					}
 				}
 			}
-			for (const startDate of [...affectedWeeks].sort()) {
-				refreshWeeklyScope(state, startDate);
-				reconciledScopes.add(`week:${startDate}`);
+			for (const scopeKey of [...affectedScopes].sort()) {
+				refreshMergedMealPlanScope(state, scopeKey);
+				reconciledScopes.add(scopeKey);
 			}
 		}
-		for (const [sourceKey, branch] of refreshedWeekScopes) {
+		for (const [sourceKey, branch] of refreshedMealPlanScopes) {
 			if (reconciledScopes.has(sourceKey)) continue;
 			const sourceItems = (branch === 'local' ? local : remote).shopping.filter(
 				(item) => item.sourceKey === sourceKey
