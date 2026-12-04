@@ -98,6 +98,7 @@ export type VoiceControllerHost = {
 	getShoppingText: () => string;
 	setShoppingText: (value: string) => void;
 	notify: (message: string) => void;
+	isBlocked?: () => boolean;
 	onUnauthorized?: () => void | Promise<void>;
 	tick?: () => Promise<void>;
 	fetchImpl?: typeof fetch;
@@ -396,6 +397,16 @@ export function createVoiceController(host: VoiceControllerHost) {
 		);
 	}
 
+	function hasRetainedSessionIdentity(sessionIdentity: string | null | undefined): boolean {
+		if (!sessionIdentity) return false;
+		return Boolean(
+			retained &&
+			capture?.hasRetainedAudio &&
+			binding?.ownerId &&
+			binding.sessionIdentity === sessionIdentity
+		);
+	}
+
 	function syncUser(user: User | null): {
 		preservedRetained: boolean;
 		switchedAccount: boolean;
@@ -578,7 +589,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	async function retry() {
 		const target = getTarget();
-		if (getBusy() || !capture?.hasRetainedAudio || !target || !binding) return;
+		if (getBusy() || host.isBlocked?.() || !capture?.hasRetainedAudio || !target || !binding)
+			return;
 		const currentUser = host.getUser();
 		if (binding.ownerId && currentUser) {
 			if (currentUser.id !== binding.ownerId) {
@@ -664,7 +676,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	}
 
 	async function start(target: VoiceTarget) {
-		if (getBusy()) return;
+		if (getBusy() || host.isBlocked?.()) return;
 		const currentModal = host.getModal();
 		const currentUser = host.getUser();
 		const plan = planVoiceStart({
@@ -898,7 +910,15 @@ export function createVoiceController(host: VoiceControllerHost) {
 			pantryVoiceButton = el ?? null;
 		},
 		scheduleIdleFocus,
-		setStateForTest(next: { target?: VoiceTarget | ''; starting?: boolean; retained?: boolean }) {
+		setStateForTest(next: {
+			target?: VoiceTarget | '';
+			starting?: boolean;
+			retained?: boolean;
+			capture?: VoiceCaptureLike;
+		}) {
+			if (next.capture !== undefined) {
+				capture = next.capture;
+			}
 			if (next.target !== undefined) {
 				if (next.target === '') {
 					binding = null;
@@ -922,6 +942,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		},
 		hasRetainedForOwner,
 		hasRetainedForSession,
+		hasRetainedSessionIdentity,
 		syncUser,
 		signOut,
 		syncView,
@@ -935,15 +956,15 @@ export function createVoiceController(host: VoiceControllerHost) {
 			capture?.stop();
 		},
 		dictate() {
-			if (getBusy()) return;
+			if (getBusy() || host.isBlocked?.()) return;
 			void start('pantry');
 		},
 		dictateRecipe() {
-			if (getBusy()) return;
+			if (getBusy() || host.isBlocked?.()) return;
 			void start('import');
 		},
 		dictateShopping() {
-			if (getBusy()) return;
+			if (getBusy() || host.isBlocked?.()) return;
 			void start('shopping');
 		},
 		onShoppingInput,

@@ -11,6 +11,7 @@
 		state: voiceState,
 		retained,
 		error,
+		retryDisabled = false,
 		onstop,
 		oncancel,
 		onretry,
@@ -23,6 +24,7 @@
 		state: VoiceState;
 		retained: boolean;
 		error: string;
+		retryDisabled?: boolean;
 		onstop: () => void;
 		oncancel: () => void;
 		onretry: () => void;
@@ -99,12 +101,14 @@
 				bind:this={retryButton}
 				class="primary"
 				type="button"
-				use:busyAction={busy}
+				use:busyAction={busy || retryDisabled}
 				use:focusHandoff={{
 					target: '.voice-session button',
 					fallback: '.dialog-close, #kitchen-content'
 				}}
-				onclick={onretry}><RefreshCw size={16} /> Retry transcription</button
+				onclick={() => {
+					if (!busy && !retryDisabled) onretry();
+				}}><RefreshCw size={16} /> Retry transcription</button
 			>
 			<button class="secondary" type="button" onclick={onsettings}
 				><Settings size={16} /> Open Settings</button

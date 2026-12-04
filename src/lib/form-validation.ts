@@ -197,6 +197,40 @@ export function validatePassword(
 	return '';
 }
 
+export function validatePantryDraft(draft: {
+	name: string;
+	quantity: number | string | null | undefined;
+	unit: string;
+	category: string;
+	expires: string;
+}) {
+	const name = draft.name.trim();
+	const quantity =
+		draft.quantity == null || String(draft.quantity).trim() === '' ? 0 : Number(draft.quantity);
+	const expiry = draft.expires.trim();
+	const parsedExpiry = new Date(`${expiry}T00:00:00Z`);
+	return {
+		name: !name
+			? 'Enter an ingredient name.'
+			: name.length > 200
+				? 'Use 200 characters or fewer.'
+				: '',
+		quantity:
+			!Number.isFinite(quantity) || quantity < 0 || quantity > MAX_INGREDIENT_QUANTITY
+				? 'Enter an amount from 0 to 1,000,000.'
+				: '',
+		unit: draft.unit.trim().length > 40 ? 'Use 40 characters or fewer.' : '',
+		category: draft.category.trim().length > 100 ? 'Use 100 characters or fewer.' : '',
+		expires:
+			expiry &&
+			(!/^\d{4}-\d{2}-\d{2}$/.test(expiry) ||
+				Number.isNaN(parsedExpiry.getTime()) ||
+				parsedExpiry.toISOString().slice(0, 10) !== expiry)
+				? 'Enter a valid best-before date.'
+				: ''
+	};
+}
+
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
 	const segments = splitIngredientSegments(bounded);
