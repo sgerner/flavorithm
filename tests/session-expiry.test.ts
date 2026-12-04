@@ -33,6 +33,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -65,7 +66,13 @@ registerHooks({
 		if ('online' in __ssrOverride) online = __ssrOverride.online;
 		if ('page' in __ssrOverride) page = __ssrOverride.page;
 		if ('modal' in __ssrOverride) modal = __ssrOverride.modal;
-		if ('selected' in __ssrOverride) selected = __ssrOverride.selected;
+		if ('selected' in __ssrOverride) {
+			const v = __ssrOverride.selected;
+			if (v && !kitchen.recipes.some((r) => r.id === v.id)) {
+				kitchen.recipes = [v, ...kitchen.recipes];
+			}
+			selectedId = v?.id ?? null;
+		}
 		if ('editingRecipe' in __ssrOverride) editingRecipe = __ssrOverride.editingRecipe;
 		if ('butlerOpen' in __ssrOverride) butlerOpen = __ssrOverride.butlerOpen;
 	}
@@ -128,7 +135,12 @@ function injectPageHook(svelteSource: string): string {
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
 		get selected() { return selected; },
-		set selected(value: Recipe | null) { selected = value; },
+		set selected(value: Recipe | null) {
+			if (value && !kitchen.recipes.some((r) => r.id === value.id)) {
+				kitchen.recipes = [value, ...kitchen.recipes];
+			}
+			selectedId = value?.id ?? null;
+		},
 		get editingRecipe() { return editingRecipe; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(value: boolean) { butlerOpen = value; },
@@ -516,6 +528,7 @@ function createPageInstance(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -538,6 +551,7 @@ function createPageInstance(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },

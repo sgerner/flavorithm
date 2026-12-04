@@ -821,6 +821,42 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
 
+test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {
+	const guest = createInitialState();
+	const base = structuredClone(guest.recipes[0]);
+	guest.recipes = [
+		{
+			...base,
+			id: 'valid-both',
+			source: '  https://www.seriouseats.com/chili  ',
+			sourceName: '  Grandma’s Recipe Box  '
+		},
+		{
+			...base,
+			id: 'clamped-and-dropped',
+			source: 'https://user:pass@recipes.example/secret',
+			sourceName: `  ${'C'.repeat(240)}  `
+		},
+		{
+			...base,
+			id: 'blank-and-overlong',
+			source: `https://recipes.example/${'p'.repeat(4_000)}`,
+			sourceName: '    '
+		}
+	];
+
+	const sanitized = sanitizeKitchenState(guest);
+	assert.ok(validateAppState(sanitized));
+	assert.equal(sanitized.recipes[0].source, 'https://www.seriouseats.com/chili');
+	assert.equal(sanitized.recipes[0].sourceName, 'Grandma’s Recipe Box');
+	assert.equal(sanitized.recipes[1].source, undefined);
+	assert.equal('source' in sanitized.recipes[1], false);
+	assert.equal(sanitized.recipes[1].sourceName?.length, 200);
+	assert.equal(sanitized.recipes[2].source, undefined);
+	assert.equal(sanitized.recipes[2].sourceName, undefined);
+	assert.equal('sourceName' in sanitized.recipes[2], false);
+});
+
 test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {
 	const raw = {
 		...createNewUserState(),
