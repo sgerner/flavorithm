@@ -194,9 +194,9 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 	if (preferences.ratings && typeof preferences.ratings === 'object') {
 		const ratings: Record<string, number> = {};
 		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			const trimmedId = recipeId.trim();
-			if (trimmedId && typeof score === 'number' && Number.isFinite(score)) {
-				ratings[trimmedId] = score;
+			const key = recipeId.slice(0, 100);
+			if (key && typeof score === 'number' && Number.isFinite(score)) {
+				ratings[key] = score;
 			}
 		}
 		sanitized.ratings = ratings;

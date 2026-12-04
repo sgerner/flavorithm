@@ -6,12 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import {
-	appStateSchema,
-	normalizeEntityId,
-	preferencesSchema,
-	validateKitchenState
-} from '#lib/state-schema.ts';
+import { appStateSchema, preferencesSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { formatRetryWait };
@@ -1290,26 +1285,14 @@ export function getState(user: User): AppState | null {
 		);
 		const rawRatings =
 			preferences.ratings && typeof preferences.ratings === 'object' ? preferences.ratings : {};
-		const normalizedRatings: Record<string, number> = {};
-		for (const [rawKey, score] of Object.entries(rawRatings)) {
-			const trimmedKey = rawKey.trim();
-			if (trimmedKey && typeof score === 'number' && Number.isFinite(score)) {
-				normalizedRatings[trimmedKey] = score;
-			}
-		}
-		const usedRecipeIds = new Set<string>();
-		const recipes = shared.recipes.map((recipe, index) => {
-			const canonicalId = normalizeEntityId(
-				typeof recipe.id === 'string' ? recipe.id : '',
-				'recipe',
-				index,
-				usedRecipeIds
-			);
+		const recipes = shared.recipes.map((recipe) => {
 			const { rating: _householdRating, ...householdRecipe } = recipe;
-			const personalRating = normalizedRatings[canonicalId];
+			const rawScore = typeof recipe.id === 'string' ? rawRatings[recipe.id] : undefined;
+			const personalRating =
+				typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : undefined;
 			return personalRating === undefined
-				? { ...householdRecipe, id: canonicalId }
-				: { ...householdRecipe, id: canonicalId, rating: personalRating };
+				? householdRecipe
+				: { ...householdRecipe, rating: personalRating };
 		});
 		const parsed = appStateSchema.safeParse({ ...shared, recipes, preferences });
 		return parsed.success ? parsed.data : null;

@@ -16,23 +16,6 @@ function normalizeZero(value: number): number {
 	return Object.is(value, -0) ? 0 : value;
 }
 
-export function normalizeEntityId(
-	value: string,
-	prefix: string,
-	index: number,
-	usedIds: Set<string>
-): string {
-	const base = value.trim().slice(0, 100) || `${prefix}-${index + 1}`;
-	let candidate = base;
-	let suffix = 2;
-	while (usedIds.has(candidate)) {
-		const tag = `-${suffix++}`;
-		candidate = `${base.slice(0, Math.max(1, 100 - tag.length))}${tag}`;
-	}
-	usedIds.add(candidate);
-	return candidate;
-}
-
 const URL_VALIDATION_CACHE_LIMIT = 512;
 const publicHttpsUrlCache = new Map<string, boolean>();
 
@@ -102,7 +85,7 @@ export const recipeIngredientSchema = z
 	}));
 
 const rawRecipeSchema = z.object({
-	id: z.string().max(100),
+	id: z.string().min(1).max(100),
 	title: z.string().trim().min(1).max(200),
 	description: z.string().max(10_000),
 	image: z
@@ -127,14 +110,10 @@ const rawRecipeSchema = z.object({
 	hidden: z.boolean().optional()
 });
 
-function normalizeRecipe(
-	raw: z.output<typeof rawRecipeSchema>,
-	index: number,
-	usedIds: Set<string>
-): Recipe {
+function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 	const source = raw.source || undefined;
 	return {
-		id: normalizeEntityId(raw.id, 'recipe', index, usedIds),
+		id: raw.id,
 		title: raw.title,
 		description: raw.description,
 		image: raw.image.trim(),
@@ -157,9 +136,7 @@ function normalizeRecipe(
 	};
 }
 
-export const recipeSchema = rawRecipeSchema.transform((recipe) =>
-	normalizeRecipe(recipe, 0, new Set())
-);
+export const recipeSchema = rawRecipeSchema.transform((recipe) => normalizeRecipe(recipe));
 
 export const preferencesSchema = z
 	.object({
@@ -185,7 +162,7 @@ export const preferencesSchema = z
 			.optional(),
 		chatgptAccountId: z.string().max(100).optional(),
 		usePersonalAI: z.boolean().optional(),
-		ratings: z.record(z.string().max(100), z.number().min(0).max(5)).optional()
+		ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
 	})
 	.transform((raw): Preferences => {
 		const theme = raw.theme.trim() || 'nosh';
@@ -209,9 +186,7 @@ export const preferencesSchema = z
 		let ratings: Record<string, number> | undefined;
 		if (raw.ratings !== undefined) {
 			ratings = {};
-			for (const [rawKey, score] of Object.entries(raw.ratings)) {
-				const key = rawKey.trim();
-				if (!key) continue;
+			for (const [key, score] of Object.entries(raw.ratings)) {
 				ratings[key] = normalizeZero(score);
 			}
 		}
@@ -235,17 +210,18 @@ export const preferencesSchema = z
 	});
 
 const rawPantryItemSchema = z.object({
-	id: z.string().max(100),
+	id: z.string().min(1).max(100),
 	name: z.string().trim().min(1).max(200),
 	quantity: z.number().min(0).max(1_000_000),
 	unit: z.string().max(40),
 	category: z.string().max(100),
 	expires: z.string().max(50).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1_000_000).optional()
 });
 
 const rawMealSchema = z.object({
-	id: z.string().max(100),
+	id: z.string().min(1).max(100),
 	date: z.string().max(50),
 	slot: z.string().max(100),
 	recipeId: z.string().max(100),
@@ -256,13 +232,38 @@ const rawMealSchema = z.object({
 });
 
 const rawShoppingItemSchema = z.object({
-	id: z.string().max(100),
+	id: z.string().min(1).max(100),
 	name: z.string().trim().min(1).max(200),
 	quantity: z.number().min(0).max(1_000_000),
 	unit: z.string().max(40),
 	checked: z.boolean(),
-	sourceKey: z.string().max(200).optional()
+	category: z.string().max(100).optional(),
+	sourceKey: z.string().max(200).optional(),
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1_000_000).optional(),
+	restockUnit: z.string().max(40).optional(),
+	restockSample: z.boolean().optional()
 });
+
+function reportDuplicateEntityIds(
+	items: ReadonlyArray<{ id: string }>,
+	collection: 'pantry' | 'recipes' | 'meals' | 'shopping',
+	ctx: z.RefinementCtx
+): void {
+	const seen = new Set<string>();
+	for (let index = 0; index < items.length; index += 1) {
+		const { id } = items[index];
+		if (seen.has(id)) {
+			ctx.addIssue({
+				code: 'custom',
+				path: [collection, index, 'id'],
+				message: `Duplicate ${collection} id "${id}".`
+			});
+		} else {
+			seen.add(id);
+		}
+	}
+}
 
 export const appStateSchema = z
 	.object({
@@ -272,31 +273,35 @@ export const appStateSchema = z
 		shopping: z.array(rawShoppingItemSchema).max(1_000),
 		preferences: preferencesSchema
 	})
+	.superRefine((raw, ctx) => {
+		reportDuplicateEntityIds(raw.pantry, 'pantry', ctx);
+		reportDuplicateEntityIds(raw.recipes, 'recipes', ctx);
+		reportDuplicateEntityIds(raw.meals, 'meals', ctx);
+		reportDuplicateEntityIds(raw.shopping, 'shopping', ctx);
+	})
 	.transform((raw): AppState => {
-		const usedPantryIds = new Set<string>();
-		const pantry: Ingredient[] = raw.pantry.map((item, index) => {
+		const pantry: Ingredient[] = raw.pantry.map((item) => {
 			const expires = item.expires?.trim() || undefined;
+			const restockQuantity =
+				item.restockQuantity !== undefined ? normalizeZero(item.restockQuantity) : undefined;
 			return {
-				id: normalizeEntityId(item.id, 'pantry', index, usedPantryIds),
+				id: item.id,
 				name: item.name,
 				quantity: normalizeZero(item.quantity),
 				unit: item.unit.trim() || 'piece',
 				category: item.category.trim() || 'Pantry',
 				...(expires !== undefined ? { expires } : {}),
-				...(item.sample !== undefined ? { sample: item.sample } : {})
+				...(item.sample !== undefined ? { sample: item.sample } : {}),
+				...(restockQuantity !== undefined ? { restockQuantity } : {})
 			};
 		});
 
-		const usedRecipeIds = new Set<string>();
-		const recipes: Recipe[] = raw.recipes.map((recipe, index) =>
-			normalizeRecipe(recipe, index, usedRecipeIds)
-		);
+		const recipes: Recipe[] = raw.recipes.map((recipe) => normalizeRecipe(recipe));
 
-		const usedMealIds = new Set<string>();
-		const meals: Meal[] = raw.meals.map((meal, index) => {
+		const meals: Meal[] = raw.meals.map((meal) => {
 			const completedAt = meal.completedAt?.trim() || undefined;
 			return {
-				id: normalizeEntityId(meal.id, 'meal', index, usedMealIds),
+				id: meal.id,
 				date: meal.date,
 				slot: meal.slot,
 				recipeId: meal.recipeId,
@@ -309,16 +314,26 @@ export const appStateSchema = z
 			};
 		});
 
-		const usedShoppingIds = new Set<string>();
-		const shopping: ShoppingItem[] = raw.shopping.map((item, index) => {
-			const sourceKey = item.sourceKey?.trim() || undefined;
+		const shopping: ShoppingItem[] = raw.shopping.map((item) => {
+			const category = item.category?.trim() || undefined;
+			const sourceKey = item.sourceKey?.trim() ? item.sourceKey : undefined;
+			const restockQuantity =
+				item.restockQuantity !== undefined ? normalizeZero(item.restockQuantity) : undefined;
+			const restockUnit =
+				restockQuantity !== undefined ? item.restockUnit?.trim() || undefined : undefined;
+			const restockSample = restockQuantity !== undefined ? item.restockSample : undefined;
 			return {
-				id: normalizeEntityId(item.id, 'shopping', index, usedShoppingIds),
+				id: item.id,
 				name: item.name,
 				quantity: normalizeZero(item.quantity),
 				unit: item.unit.trim() || 'piece',
 				checked: item.checked,
-				...(sourceKey !== undefined ? { sourceKey } : {})
+				...(category !== undefined ? { category } : {}),
+				...(sourceKey !== undefined ? { sourceKey } : {}),
+				...(item.sample !== undefined ? { sample: item.sample } : {}),
+				...(restockQuantity !== undefined ? { restockQuantity } : {}),
+				...(restockUnit !== undefined ? { restockUnit } : {}),
+				...(restockSample !== undefined ? { restockSample } : {})
 			};
 		});
 

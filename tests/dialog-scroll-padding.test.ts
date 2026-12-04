@@ -382,9 +382,15 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 		baseClearancePxAt16 >= mobileSingleLineTopFromBottom + forcedBorderPx * 2 + focusRingOutset,
 		`Expected ${baseClearancePxAt16}px clearance >= mobile .toast (${mobileSingleLineTopFromBottom}px) + border (${forcedBorderPx * 2}px) + focus ring (${focusRingOutset}px)`
 	);
+	const statusRegionSvelte = readFileSync('src/lib/components/StatusRegion.svelte', 'utf8');
 	assert.match(
 		pageSvelte,
-		/<div[\s\S]*?class="toast"[\s\S]*?use:trackToastClearance=\{toast\}/,
-		'Expected div.toast in +page.svelte to attach use:trackToastClearance for wrapped multi-line toasts'
+		/<StatusRegion\b/,
+		'Expected +page.svelte to render shared StatusRegion for root notifications'
+	);
+	assert.match(
+		statusRegionSvelte,
+		/<div[\s\S]*?class="toast"[\s\S]*?use:trackToastClearance=\{visibleToast\.message\}/,
+		'Expected div.toast in StatusRegion.svelte to attach use:trackToastClearance for wrapped multi-line toasts'
 	);
 });

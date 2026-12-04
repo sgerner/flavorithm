@@ -1,3 +1,4 @@
+import type { PickerOption } from './search-picker.ts';
 import type { Ingredient, Preferences, Recipe } from './types.ts';
 
 export const HOST_CONNECTION_ID = 'host-chatgpt';
@@ -41,23 +42,35 @@ export type ConnectionProvider = {
 	name: string;
 	models: ConnectionModel[];
 	supported: boolean;
+	searchText?: string;
 	apiKeyHint?: string;
 	documentation?: string;
 };
+export type CatalogProvider = Omit<ConnectionProvider, 'models'> & {
+	models?: ConnectionModel[];
+};
 
-export type ResolvedConnectionModel = {
-	provider?: ConnectionProvider;
+export function formatProviderSearchText(
+	provider: Pick<CatalogProvider, 'id' | 'models' | 'searchText'>
+): string {
+	if (provider.searchText !== undefined) return provider.searchText;
+	const modelTerms = (provider.models ?? []).map((model) => `${model.name} ${model.id}`).join(' ');
+	return modelTerms ? `${provider.id} ${modelTerms}` : provider.id;
+}
+
+export type ResolvedConnectionModel<T extends CatalogProvider = CatalogProvider> = {
+	provider?: T;
 	models: ConnectionModel[];
 	selectedModel?: ConnectionModel;
 	catalogLoaded: boolean;
 	modelOmitted: boolean;
 };
 
-export function resolveConnectionModel(
+export function resolveConnectionModel<T extends CatalogProvider = CatalogProvider>(
 	preferences: Pick<Preferences, 'provider' | 'model'>,
-	providers: ConnectionProvider[],
+	providers: readonly T[],
 	accountModels: ConnectionModel[]
-): ResolvedConnectionModel {
+): ResolvedConnectionModel<T> {
 	const subscription = preferences.provider === 'chatgpt';
 	const provider = subscription
 		? undefined
@@ -104,6 +117,11 @@ export function buildAIPayload(
 	}
 	const reasoning =
 		preferences.reasoning ?? (hasReasoningControls(selectedModel?.reasoning) ? {} : undefined);
+	const rawPersonalConnectionId = connectionId ?? preferences.chatgptAccountId;
+	const personalConnectionId =
+		rawPersonalConnectionId?.trim() && rawPersonalConnectionId.trim() !== HOST_CONNECTION_ID
+			? rawPersonalConnectionId.trim()
+			: undefined;
 	const base: Record<string, unknown> = hostModel
 		? {
 				action,
@@ -116,7 +134,7 @@ export function buildAIPayload(
 				action,
 				...(usePersonalAI !== undefined ? { usePersonalAI } : {}),
 				...(preferences.provider === 'chatgpt'
-					? { connectionId: connectionId ?? preferences.chatgptAccountId }
+					? { connectionId: personalConnectionId }
 					: { apiKey }),
 				provider: preferences.provider,
 				model: preferences.model,
@@ -167,24 +185,63 @@ export function modelMetadata(value: unknown): Pick<ConnectionModel, 'reasoning'
 	};
 }
 
-export function searchConnections(providers: ConnectionProvider[], query: string) {
+const CHATGPT_PICKER_OPTION: PickerOption = {
+	id: 'chatgpt',
+	label: 'ChatGPT subscription',
+	detail: 'Authorize your ChatGPT plan · no API key'
+};
+const EMPTY_CONNECTION_OPTIONS: PickerOption[] = [CHATGPT_PICKER_OPTION];
+const connectionOptionsCache = new WeakMap<readonly CatalogProvider[], PickerOption[]>();
+
+export function searchConnections<T extends CatalogProvider>(
+	providers: readonly T[],
+	query: string
+): T[] {
 	const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
 	const popular = ['openai', 'anthropic', 'google', 'openrouter'];
 	const priority = (id: string) => (popular.includes(id) ? popular.indexOf(id) : popular.length);
-	return providers
-		.filter((provider) =>
-			terms.every(
-				(term) =>
-					`${provider.name} ${provider.id}`.toLowerCase().includes(term) ||
-					provider.models.some((model) => `${model.name} ${model.id}`.toLowerCase().includes(term))
-			)
-		)
-		.sort(
-			(a, b) =>
-				Number(b.supported) - Number(a.supported) ||
-				(!terms.length ? priority(a.id) - priority(b.id) : 0) ||
-				a.name.localeCompare(b.name)
-		);
+	const filtered = terms.length
+		? providers.filter((provider) => {
+				const providerHaystack = `${provider.name} ${provider.id}`.toLowerCase();
+				const searchHaystack = provider.searchText?.toLowerCase();
+				return terms.every(
+					(term) =>
+						providerHaystack.includes(term) ||
+						(searchHaystack !== undefined
+							? searchHaystack.includes(term)
+							: (provider.models ?? []).some((model) =>
+									`${model.name} ${model.id}`.toLowerCase().includes(term)
+								))
+				);
+			})
+		: [...providers];
+	return filtered.sort(
+		(a, b) =>
+			Number(b.supported) - Number(a.supported) ||
+			(!terms.length ? priority(a.id) - priority(b.id) : 0) ||
+			a.name.localeCompare(b.name)
+	);
+}
+
+export function buildConnectionOptions(providers: readonly CatalogProvider[]): PickerOption[] {
+	if (!providers.length) return EMPTY_CONNECTION_OPTIONS;
+	const cached = connectionOptionsCache.get(providers);
+	if (cached) return cached;
+	const built: PickerOption[] = [
+		CHATGPT_PICKER_OPTION,
+		...searchConnections(providers, '').map((provider) => ({
+			id: provider.id,
+			label: provider.name,
+			detail: provider.supported
+				? `${(provider.models ?? []).length} models · API key`
+				: 'Integration not yet supported',
+			searchText: formatProviderSearchText(provider),
+			disabled: !provider.supported,
+			searchOnly: !provider.supported
+		}))
+	];
+	connectionOptionsCache.set(providers, built);
+	return built;
 }
 
 export function searchModels(models: ConnectionModel[], query: string) {

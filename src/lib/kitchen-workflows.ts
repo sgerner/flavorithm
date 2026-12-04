@@ -1,4 +1,4 @@
-import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types';
+import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types';
 import {
 	buildShoppingList,
 	dateOrdinal,
@@ -12,6 +12,7 @@ import {
 } from './domain.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
 	normalizeName,
@@ -50,6 +51,69 @@ function roundPantryQuantity(value: number): number {
 
 function bucketKey(name: string, unit: string): string {
 	return `${normalizeName(name)}\u0000${unitInfo(unit).dimension}`;
+}
+
+function specificCategory(category?: string): string | undefined {
+	const trimmed = category?.trim().slice(0, 100);
+	return trimmed && trimmed.toLowerCase() !== 'pantry' ? trimmed : undefined;
+}
+
+const DEFAULT_RESTOCK_BY_UNIT: Record<string, number> = {
+	mg: 1_000,
+	g: 500,
+	oz: 16,
+	ml: 500,
+	'fl oz': 16,
+	tsp: 12,
+	tbsp: 4
+};
+
+function defaultRestockQuantity(unit: string): number {
+	return DEFAULT_RESTOCK_BY_UNIT[unitInfo(unit).display] ?? 1;
+}
+
+/**
+ * Resolve the positive restock baseline (in `next.unit`) when adding or editing a pantry lot.
+ * Positive stock updates the baseline to the new quantity; zero stock preserves any prior
+ * positive baseline across compatible units so marking a lot depleted keeps its refill size.
+ */
+export function resolvePantryRestockBaseline(
+	next: Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'restockQuantity'>,
+	previous?: Ingredient
+): number | undefined {
+	if (Number.isFinite(next.quantity) && next.quantity > 0) {
+		const clamped = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, next.quantity));
+		return clamped > 0 ? clamped : undefined;
+	}
+	if (
+		next.restockQuantity !== undefined &&
+		Number.isFinite(next.restockQuantity) &&
+		next.restockQuantity > 0
+	) {
+		const clamped = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, next.restockQuantity));
+		return clamped > 0 ? clamped : undefined;
+	}
+	if (previous && normalizeName(previous.name) === normalizeName(next.name)) {
+		const priorBaseline =
+			previous.restockQuantity !== undefined &&
+			Number.isFinite(previous.restockQuantity) &&
+			previous.restockQuantity > 0
+				? previous.restockQuantity
+				: Number.isFinite(previous.quantity) && previous.quantity > 0
+					? previous.quantity
+					: undefined;
+		if (priorBaseline !== undefined) {
+			const converted =
+				previous.unit.trim() === next.unit.trim()
+					? priorBaseline
+					: convertCompatibleQuantity(priorBaseline, previous.unit, next.unit);
+			if (converted !== undefined && Number.isFinite(converted) && converted > 0) {
+				const clamped = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, converted));
+				return clamped > 0 ? clamped : undefined;
+			}
+		}
+	}
+	return undefined;
 }
 
 function stableHash(value: string): string {
@@ -188,7 +252,7 @@ export function filterPantryItems(
 	const selectedExpiry = (filters.expiry ?? 'all').trim().toLowerCase() || 'all';
 	return pantry.filter((item) => {
 		const itemCategory = item.category?.trim() || 'Pantry';
-		if (selectedExpiry === 'soon' && !(item.quantity > 0)) {
+		if ((selectedExpiry === 'soon' || selectedExpiry === 'expired') && !(item.quantity > 0)) {
 			return false;
 		}
 		if (selectedExpiry !== 'all' && expiryStatus(item.expires, now) !== selectedExpiry) {
@@ -243,14 +307,59 @@ export function reconcileShoppingList(
 		checkedByBucket.set(key, bucket);
 	}
 	const existingUncheckedIds = new Map<string, string>();
+	const floorsByBucket = new Map<
+		string,
+		{
+			id: string;
+			name: string;
+			quantityBase: number;
+			unit: string;
+			unitInfo: UnitInfo;
+			category?: string;
+			sample?: boolean;
+		}
+	>();
 	for (const item of existing) {
 		if (item.sourceKey !== sourceKey || item.checked) continue;
 		const key = bucketKey(item.name, item.unit);
 		if (!existingUncheckedIds.has(key)) existingUncheckedIds.set(key, item.id);
+		if (
+			item.restockQuantity !== undefined &&
+			Number.isFinite(item.restockQuantity) &&
+			item.restockQuantity > 0
+		) {
+			const floorUnit =
+				item.restockUnit?.trim().slice(0, 40) || item.unit.trim().slice(0, 40) || 'piece';
+			const floorUnitInfo = unitInfo(floorUnit);
+			const floorKey = bucketKey(item.name, floorUnit);
+			const floorBase = item.restockQuantity * floorUnitInfo.factor;
+			const cat = specificCategory(item.category);
+			const isSample = Boolean(item.restockSample || item.sample);
+			const prevFloor = floorsByBucket.get(floorKey);
+			if (!prevFloor) {
+				floorsByBucket.set(floorKey, {
+					id: item.id,
+					name: item.name,
+					quantityBase: floorBase,
+					unit: floorUnit,
+					unitInfo: floorUnitInfo,
+					...(cat ? { category: cat } : {}),
+					...(isSample ? { sample: true } : {})
+				});
+			} else {
+				if (floorBase > prevFloor.quantityBase) {
+					prevFloor.quantityBase = floorBase;
+					prevFloor.unit = floorUnit;
+					prevFloor.unitInfo = floorUnitInfo;
+				}
+				if (!prevFloor.category && cat) prevFloor.category = cat;
+				if (prevFloor.sample && !isSample) delete prevFloor.sample;
+			}
+		}
 	}
 
 	const retained = existing.filter((item) => item.sourceKey !== sourceKey || item.checked);
-	const uncheckedRetained = retained.filter((item) => !item.checked);
+	const uncheckedRetained = retained.filter((item) => !item.checked).map((item) => ({ ...item }));
 	const checkedRetained = retained.filter((item) => item.checked);
 	const usedIds = new Set(retained.map((item) => item.id));
 	const additionBuckets = new Map<
@@ -268,14 +377,17 @@ export function reconcileShoppingList(
 	}
 
 	const generated: ShoppingItem[] = [];
+	const coveredFloorKeys = new Set<string>();
 	for (const [key, bucket] of additionBuckets) {
 		const checkedBucket = checkedByBucket.get(key);
+		const checkedBase = checkedBucket?.quantityBase ?? 0;
 		const resolved = resolveShoppingQuantity(
-			bucket.quantityBase - (checkedBucket?.quantityBase ?? 0),
+			bucket.quantityBase - checkedBase,
 			bucket.units,
 			checkedBucket?.units
 		);
 		if (!resolved) continue;
+		coveredFloorKeys.add(key);
 		const reusableId = existingUncheckedIds.get(key);
 		let id: string;
 		if (reusableId && !usedIds.has(reusableId)) {
@@ -284,20 +396,116 @@ export function reconcileShoppingList(
 		} else {
 			id = nextFreeGeneratedId(sourceKey, key, usedIds);
 		}
-		generated.push({
+		const floor = floorsByBucket.get(key);
+		const uncoveredFloorBase = floor ? Math.max(0, floor.quantityBase - checkedBase) : 0;
+		const uncoveredFloorQty =
+			floor && uncoveredFloorBase > 0
+				? roundShoppingQuantity(
+						Math.min(MAX_SHOPPING_QUANTITY, uncoveredFloorBase / floor.unitInfo.factor)
+					)
+				: 0;
+		let quantity = Math.min(MAX_SHOPPING_QUANTITY, resolved.quantity);
+		if (uncoveredFloorBase > 0) {
+			const floorInResolvedUnit = roundShoppingQuantity(
+				Math.min(MAX_SHOPPING_QUANTITY, uncoveredFloorBase / resolved.unit.factor)
+			);
+			if (floorInResolvedUnit > quantity) quantity = floorInResolvedUnit;
+		}
+		const cat = specificCategory(bucket.item.category) ?? floor?.category;
+		const nextRow: ShoppingItem = {
 			...bucket.item,
 			id,
-			quantity: Math.min(MAX_SHOPPING_QUANTITY, resolved.quantity),
+			quantity,
 			unit: resolved.unit.display,
 			checked: false,
 			sourceKey
+		};
+		delete nextRow.sample;
+		if (cat) nextRow.category = cat;
+		else delete nextRow.category;
+		if (floor && uncoveredFloorQty >= MIN_SHOPPING_QUANTITY) {
+			nextRow.restockQuantity = uncoveredFloorQty;
+			nextRow.restockUnit = floor.unit;
+			if (floor.sample) nextRow.restockSample = true;
+			else delete nextRow.restockSample;
+		} else {
+			delete nextRow.restockQuantity;
+			delete nextRow.restockUnit;
+			delete nextRow.restockSample;
+		}
+		generated.push(nextRow);
+	}
+
+	const fallbackUnscoped: ShoppingItem[] = [];
+	for (const [key, floor] of floorsByBucket) {
+		if (coveredFloorKeys.has(key)) continue;
+		const checkedBase = checkedByBucket.get(key)?.quantityBase ?? 0;
+		const uncoveredFloorBase = floor.quantityBase - checkedBase;
+		const uncoveredQty =
+			uncoveredFloorBase > 0
+				? roundShoppingQuantity(
+						Math.min(MAX_SHOPPING_QUANTITY, uncoveredFloorBase / floor.unitInfo.factor)
+					)
+				: 0;
+		if (uncoveredQty < MIN_SHOPPING_QUANTITY) continue;
+
+		const existingUnscoped = uncheckedRetained.find(
+			(entry) => !entry.sourceKey && bucketKey(entry.name, entry.unit.trim() || 'piece') === key
+		);
+		if (existingUnscoped) {
+			const targetUnit = unitInfo(existingUnscoped.unit.trim() || 'piece');
+			const floorInTargetUnit = roundShoppingQuantity(
+				Math.min(MAX_SHOPPING_QUANTITY, uncoveredFloorBase / targetUnit.factor)
+			);
+			if (floorInTargetUnit > existingUnscoped.quantity) {
+				existingUnscoped.quantity = floorInTargetUnit;
+			}
+			if (!specificCategory(existingUnscoped.category) && floor.category) {
+				existingUnscoped.category = floor.category;
+			}
+			if (existingUnscoped.sample && !floor.sample) {
+				delete existingUnscoped.sample;
+			}
+			continue;
+		}
+
+		let id: string;
+		if (!usedIds.has(floor.id)) {
+			id = floor.id;
+			usedIds.add(id);
+		} else {
+			id = nextFreeItemId(
+				{
+					id: floor.id,
+					name: floor.name,
+					quantity: uncoveredQty,
+					unit: floor.unit,
+					checked: false
+				},
+				usedIds
+			);
+		}
+		fallbackUnscoped.push({
+			id,
+			name: floor.name,
+			quantity: uncoveredQty,
+			unit: floor.unit,
+			checked: false,
+			...(floor.category ? { category: floor.category } : {}),
+			...(floor.sample ? { sample: true } : {})
 		});
 	}
 
-	return [...uncheckedRetained, ...generated, ...checkedRetained].slice(0, 1_000);
+	return [...uncheckedRetained, ...fallbackUnscoped, ...generated, ...checkedRetained].slice(
+		0,
+		1_000
+	);
 }
 
-export type ShoppingItemSnapshot = Pick<ShoppingItem, 'name' | 'quantity' | 'unit'>;
+export type ShoppingItemSnapshot = Pick<
+	ShoppingItem,
+	'name' | 'quantity' | 'unit' | 'sample' | 'restockQuantity' | 'restockUnit' | 'restockSample'
+>;
 
 export interface ShoppingItemDraft {
 	name: string;
@@ -334,13 +542,35 @@ export function normalizeShoppingItem(
 					Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
 				)
 			: fallbackQuantity;
+	const prevName = item.name;
+	const prevUnit = item.unit;
+	const prevQuantity = item.quantity;
 	item.name = name;
 	item.unit = unit;
 	item.quantity = quantity;
 	if (draft) {
+		const changed = prevName !== name || prevUnit !== unit || prevQuantity !== quantity;
+		if (changed) {
+			delete item.sample;
+			delete item.restockSample;
+			if (bucketKey(prevName, prevUnit || 'piece') !== bucketKey(name, unit)) {
+				delete item.restockQuantity;
+				delete item.restockUnit;
+			}
+		}
 		draft.name = name;
 		draft.unit = unit;
 		draft.quantity = quantity;
+	}
+	return item;
+}
+
+/** Toggle a shopping item's checked state and promote sample provenance once checked. */
+export function setShoppingItemChecked(item: ShoppingItem, checked = !item.checked): ShoppingItem {
+	item.checked = checked;
+	if (checked) {
+		delete item.sample;
+		delete item.restockSample;
 	}
 	return item;
 }
@@ -350,7 +580,11 @@ export function snapshotShoppingItem(item: ShoppingItem): ShoppingItemSnapshot {
 	return {
 		name: item.name,
 		quantity: item.quantity,
-		unit: item.unit
+		unit: item.unit,
+		...(item.sample !== undefined ? { sample: item.sample } : {}),
+		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+		...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
+		...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {})
 	};
 }
 
@@ -362,6 +596,14 @@ export function revertShoppingItem(
 	item.name = snapshot.name;
 	item.quantity = snapshot.quantity;
 	item.unit = snapshot.unit;
+	if (snapshot.sample !== undefined) item.sample = snapshot.sample;
+	else delete item.sample;
+	if (snapshot.restockQuantity !== undefined) item.restockQuantity = snapshot.restockQuantity;
+	else delete item.restockQuantity;
+	if (snapshot.restockUnit !== undefined) item.restockUnit = snapshot.restockUnit;
+	else delete item.restockUnit;
+	if (snapshot.restockSample !== undefined) item.restockSample = snapshot.restockSample;
+	else delete item.restockSample;
 	return normalizeShoppingItem(item);
 }
 
@@ -891,7 +1133,12 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 	options?: { fallbackUnit?: string }
 ): { accepted: T[]; skippedCapacity: number } {
 	const existingKeys = new Set(
-		pantry.filter(isMergeablePantryLot).map((item) => bucketKey(item.name, item.unit))
+		pantry
+			.filter(
+				(item) =>
+					isMergeablePantryLot(item) || (Number.isFinite(item.quantity) && item.quantity <= 0)
+			)
+			.map((item) => bucketKey(item.name, item.unit))
 	);
 	const fallbackUnit = options?.fallbackUnit?.trim().slice(0, 40) ?? '';
 	let lotCount = pantry.length;
@@ -927,7 +1174,7 @@ export function transferPurchasedItemsToPantry(
 	purchases: ShoppingItem[],
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): Ingredient[] {
-	const result = pantry.map((item) => ({ ...item }));
+	let result = pantry.map((item) => ({ ...item }));
 	const buckets = new Map<
 		string,
 		{ name: string; unit: ReturnType<typeof unitInfo>; quantityBase: number; category?: string }
@@ -950,7 +1197,11 @@ export function transferPurchasedItemsToPantry(
 		};
 		bucket.quantityBase += item.quantity * unit.factor;
 		const category = item.category?.trim();
-		if (category && (!bucket.category || (bucket.category === 'Pantry' && category !== 'Pantry'))) {
+		if (
+			category &&
+			(!bucket.category ||
+				(!specificCategory(bucket.category) && Boolean(specificCategory(category))))
+		) {
 			bucket.category = category;
 		}
 		buckets.set(key, bucket);
@@ -958,9 +1209,45 @@ export function transferPurchasedItemsToPantry(
 
 	const usedIds = new Set(result.map((item) => item.id));
 	for (const [key, bucket] of buckets) {
+		const quantity = Math.min(
+			MAX_SHOPPING_QUANTITY,
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
+		);
+		if (quantity < MIN_SHOPPING_QUANTITY) continue;
+
 		const destination = result.find(
 			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
 		);
+		let inheritedCategory = specificCategory(bucket.category);
+		if (!inheritedCategory) {
+			for (const item of result) {
+				if (bucketKey(item.name, item.unit) !== key) continue;
+				if (Number.isFinite(item.quantity) && item.quantity <= 0) {
+					const cat = specificCategory(item.category);
+					if (cat) {
+						inheritedCategory = cat;
+						break;
+					}
+				}
+			}
+			if (!inheritedCategory) {
+				for (const item of result) {
+					if (bucketKey(item.name, item.unit) !== key) continue;
+					const cat = specificCategory(item.category);
+					if (cat) {
+						inheritedCategory = cat;
+						break;
+					}
+				}
+			}
+		}
+
+		result = result.filter((item) => {
+			if (item === destination) return true;
+			if (bucketKey(item.name, item.unit) !== key) return true;
+			return !(Number.isFinite(item.quantity) && item.quantity <= 0);
+		});
+
 		if (destination) {
 			const baseline = Number.isFinite(destination.quantity)
 				? Math.max(0, destination.quantity)
@@ -969,14 +1256,15 @@ export function transferPurchasedItemsToPantry(
 				MAX_SHOPPING_QUANTITY,
 				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
 			);
+			if (destination.quantity > 0) {
+				destination.restockQuantity = destination.quantity;
+			}
+			if (!specificCategory(destination.category) && inheritedCategory) {
+				destination.category = inheritedCategory;
+			}
 			continue;
 		}
 		if (result.length >= MAX_PANTRY_ITEMS) continue;
-		const quantity = Math.min(
-			MAX_SHOPPING_QUANTITY,
-			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
-		);
-		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
 		const baseId = createId();
 		let id = baseId;
@@ -988,7 +1276,8 @@ export function transferPurchasedItemsToPantry(
 			name: bucket.name,
 			quantity,
 			unit: bucket.unit.display.slice(0, 40),
-			category: bucket.category?.slice(0, 100) || 'Pantry'
+			category: (inheritedCategory ?? bucket.category)?.slice(0, 100) || 'Pantry',
+			restockQuantity: quantity
 		});
 	}
 	return result;
@@ -1035,18 +1324,30 @@ export function restockDepletedPantryItems(
 	pantry: Ingredient[],
 	shopping: ShoppingItem[],
 	selectedIds?: Iterable<string>,
-	createId: () => string = () => globalThis.crypto.randomUUID()
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const selection = selectedIds ? new Set(selectedIds) : undefined;
 	const nextPantry: Ingredient[] = [];
 	const uncheckedShopping = shopping.filter((item) => !item.checked).map((item) => ({ ...item }));
 	const checkedShopping = shopping.filter((item) => item.checked).map((item) => ({ ...item }));
 	const addedShopping: ShoppingItem[] = [];
 	const usedIds = new Set(shopping.map((item) => item.id));
-	const uncheckedKeys = new Set<string>();
-	for (const entry of uncheckedShopping) {
-		if (!entry.name.trim()) continue;
-		uncheckedKeys.add(bucketKey(entry.name, entry.unit.trim() || 'piece'));
+
+	const stockedBuckets = new Set<string>();
+	const checkedBuckets = new Set<string>();
+	if (!selection) {
+		for (const lot of pantry) {
+			if (!lot.name.trim() || !Number.isFinite(lot.quantity) || !(lot.quantity > 0)) continue;
+			const status = expiryStatus(lot.expires, safeNow);
+			if (status === 'expired' || (Boolean(lot.expires?.trim()) && status === 'unknown')) continue;
+			stockedBuckets.add(bucketKey(lot.name, lot.unit.trim() || 'piece'));
+		}
+		for (const entry of checkedShopping) {
+			if (!entry.name.trim() || !Number.isFinite(entry.quantity) || !(entry.quantity > 0)) continue;
+			checkedBuckets.add(bucketKey(entry.name, entry.unit.trim() || 'piece'));
+		}
 	}
 
 	let restockedCount = 0;
@@ -1062,29 +1363,125 @@ export function restockDepletedPantryItems(
 
 		const unit = item.unit.trim().slice(0, 40) || 'piece';
 		const key = bucketKey(name, unit);
-		if (!uncheckedKeys.has(key)) {
-			if (
-				uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
-				MAX_SHOPPING_ITEMS
-			) {
-				nextPantry.push({ ...item });
-				continue;
-			}
-			uncheckedKeys.add(key);
-			const baseId = createId();
-			let id = baseId;
-			let suffix = 2;
-			while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
-			usedIds.add(id);
-			addedShopping.push({
-				id,
-				name,
-				quantity: 1,
-				unit,
-				checked: false
-			});
-			addedCount++;
+		if (!selection && (stockedBuckets.has(key) || checkedBuckets.has(key))) {
+			restockedCount++;
+			continue;
 		}
+
+		const quantity =
+			item.restockQuantity !== undefined &&
+			Number.isFinite(item.restockQuantity) &&
+			item.restockQuantity > 0
+				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.restockQuantity))
+				: defaultRestockQuantity(unit);
+		const category = specificCategory(item.category);
+		const isSample = Boolean(item.sample);
+
+		const existingAdded = addedShopping.find(
+			(entry) => bucketKey(entry.name, entry.unit.trim() || 'piece') === key
+		);
+		if (existingAdded) {
+			const incomingBase = quantity * unitInfo(unit).factor;
+			const targetUnit = unitInfo(existingAdded.unit.trim() || 'piece');
+			const incomingInTargetUnit = roundShoppingQuantity(
+				Math.min(MAX_SHOPPING_QUANTITY, incomingBase / targetUnit.factor)
+			);
+			if (incomingInTargetUnit > existingAdded.quantity) {
+				existingAdded.quantity = incomingInTargetUnit;
+			}
+			if (!specificCategory(existingAdded.category) && category) {
+				existingAdded.category = category;
+			}
+			if (existingAdded.sample && !isSample) {
+				delete existingAdded.sample;
+			}
+			restockedCount++;
+			continue;
+		}
+
+		const existingUnscoped = uncheckedShopping.find(
+			(entry) =>
+				!entry.sourceKey &&
+				entry.name.trim() &&
+				bucketKey(entry.name, entry.unit.trim() || 'piece') === key
+		);
+		if (existingUnscoped) {
+			if (!specificCategory(existingUnscoped.category) && category) {
+				existingUnscoped.category = category;
+			}
+			if (existingUnscoped.sample && !isSample) {
+				delete existingUnscoped.sample;
+			}
+			restockedCount++;
+			continue;
+		}
+
+		const existingScoped = uncheckedShopping.find(
+			(entry) =>
+				Boolean(entry.sourceKey) &&
+				entry.name.trim() &&
+				bucketKey(entry.name, entry.unit.trim() || 'piece') === key
+		);
+		if (existingScoped) {
+			const incomingBase = quantity * unitInfo(unit).factor;
+			const hadFloor =
+				existingScoped.restockQuantity !== undefined &&
+				Number.isFinite(existingScoped.restockQuantity) &&
+				existingScoped.restockQuantity > 0;
+			const prevFloorUnit =
+				existingScoped.restockUnit?.trim().slice(0, 40) ||
+				existingScoped.unit.trim().slice(0, 40) ||
+				'piece';
+			const prevFloorBase = hadFloor
+				? (existingScoped.restockQuantity ?? 0) * unitInfo(prevFloorUnit).factor
+				: 0;
+			if (!hadFloor || incomingBase > prevFloorBase) {
+				existingScoped.restockQuantity = quantity;
+				existingScoped.restockUnit = unit;
+			}
+			const floorBase = Math.max(incomingBase, prevFloorBase);
+			const scopedUnit = unitInfo(existingScoped.unit.trim() || 'piece');
+			const floorInScopedUnit = roundShoppingQuantity(
+				Math.min(MAX_SHOPPING_QUANTITY, floorBase / scopedUnit.factor)
+			);
+			if (floorInScopedUnit > existingScoped.quantity) {
+				existingScoped.quantity = floorInScopedUnit;
+			}
+			if (!specificCategory(existingScoped.category) && category) {
+				existingScoped.category = category;
+			}
+			if (!hadFloor) {
+				if (isSample) existingScoped.restockSample = true;
+				else delete existingScoped.restockSample;
+			} else if (existingScoped.restockSample && !isSample) {
+				delete existingScoped.restockSample;
+			}
+			restockedCount++;
+			continue;
+		}
+
+		if (
+			uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
+			MAX_SHOPPING_ITEMS
+		) {
+			nextPantry.push({ ...item });
+			continue;
+		}
+		const baseId = createId();
+		let id = baseId;
+		let suffix = 2;
+		while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
+		usedIds.add(id);
+		addedShopping.push({
+			id,
+			name,
+			quantity,
+			unit,
+			checked: false,
+			...(category ? { category } : {}),
+			...(isSample ? { sample: true } : {})
+		});
+		addedCount++;
 		restockedCount++;
 	}
 
@@ -1160,11 +1557,19 @@ function consumePantryDetailed(
 				ingredient.unit,
 				item.unit
 			);
-			if (remainingInPantryUnit !== undefined)
+			if (remainingInPantryUnit !== undefined) {
+				const baseline = Math.max(
+					item.restockQuantity !== undefined && Number.isFinite(item.restockQuantity)
+						? item.restockQuantity
+						: 0,
+					roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
+				);
 				remaining[index] = {
 					...item,
-					quantity: roundPantryQuantity(Math.max(0, remainingInPantryUnit))
+					quantity: roundPantryQuantity(Math.max(0, remainingInPantryUnit)),
+					...(baseline > 0 ? { restockQuantity: baseline } : {})
 				};
+			}
 			need = Math.max(0, need - used);
 		}
 
@@ -1263,6 +1668,30 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 	'protein'
 ];
 
+function withPreferencesRatings(
+	preferences: Preferences,
+	ratings: Record<string, number> | undefined
+): Preferences {
+	const { ratings: _prevRatings, ...rest } = preferences;
+	return ratings && Object.keys(ratings).length > 0 ? { ...rest, ratings } : rest;
+}
+
+function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
+	for (const key of [
+		'source',
+		'provenance',
+		'importNotes',
+		'nutritionStale',
+		'rating',
+		'saved',
+		'sampleSaved',
+		'hidden'
+	] as const) {
+		if (recipe[key] === undefined) delete recipe[key];
+	}
+	return recipe;
+}
+
 /**
  * Insert or update a recipe, track provenance, nutrition staleness, and ratings, and refresh
  * affected weekly and existing single-recipe shopping scopes.
@@ -1270,7 +1699,21 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Date()): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
-	const updated = promoteSampleBookmark(cloneRecipe(recipe));
+	const updated = stripUndefinedRecipeOptionals(promoteSampleBookmark(cloneRecipe(recipe)));
+	if (previous) {
+		if (recipe.saved === undefined && previous.saved !== undefined) {
+			updated.saved = previous.saved;
+		}
+		if (recipe.source === undefined && previous.source !== undefined) {
+			updated.source = previous.source;
+		}
+		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
+			updated.importNotes = [...previous.importNotes];
+		}
+		if (recipe.hidden === undefined && previous.hidden !== undefined) {
+			updated.hidden = previous.hidden;
+		}
+	}
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
@@ -1289,19 +1732,28 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	} else if (previous?.nutritionStale) {
 		updated.nutritionStale = true;
 	}
+	let preferences = state.preferences;
+	if (recipe.rating !== undefined) {
+		const nextRatings = applyRecipeRating(
+			updated,
+			state.preferences.ratings,
+			recipe.rating > 0 ? recipe.rating : undefined
+		);
+		preferences = withPreferencesRatings(state.preferences, nextRatings);
+	} else if (previous) {
+		const existingRating = previous.rating ?? state.preferences.ratings?.[updated.id];
+		if (existingRating !== undefined && existingRating > 0) {
+			const nextRatings = applyRecipeRating(updated, state.preferences.ratings, existingRating);
+			preferences = withPreferencesRatings(state.preferences, nextRatings);
+		} else {
+			delete updated.rating;
+		}
+	} else {
+		delete updated.rating;
+	}
 	const recipes = previous
 		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
 		: [...state.recipes, updated];
-	const preferences =
-		updated.rating !== undefined
-			? {
-					...state.preferences,
-					ratings: {
-						...state.preferences.ratings,
-						[updated.id]: updated.rating
-					}
-				}
-			: state.preferences;
 
 	let next: AppState = { ...state, recipes, preferences };
 	const plannedMealDates = next.meals
@@ -1332,14 +1784,12 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 	);
 	const recipes = state.recipes.filter((recipe) => recipe.id !== recipeId);
 	const meals = state.meals.filter((meal) => meal.recipeId !== recipeId);
-	const shopping = state.shopping.filter(
-		(item) => item.sourceKey !== `recipe:${recipeId}` || item.checked
-	);
+	const shopping = reconcileShoppingList(state.shopping, [], `recipe:${recipeId}`);
 	let preferences = state.preferences;
 	if (state.preferences.ratings && recipeId in state.preferences.ratings) {
 		const ratings = { ...state.preferences.ratings };
 		delete ratings[recipeId];
-		preferences = { ...state.preferences, ratings };
+		preferences = withPreferencesRatings(state.preferences, ratings);
 	}
 	return refreshWeeks({ ...state, recipes, meals, shopping, preferences }, weeksToRefresh, safeNow);
 }
@@ -1530,15 +1980,18 @@ const seedSavedRecipesById = new Map(
 	seedRecipes.filter((recipe) => recipe.saved).map((recipe) => [recipe.id, recipe])
 );
 
-/** Check whether the kitchen currently contains any untouched sample staples, meals, or bookmarks. */
+/** Check whether the kitchen currently contains any untouched sample staples, meals, bookmarks, or restocks. */
 export function hasSampleData(
-	state: Pick<AppState, 'pantry' | 'meals' | 'recipes'>,
+	state: Pick<AppState, 'pantry' | 'meals' | 'recipes'> & {
+		shopping?: readonly Pick<ShoppingItem, 'sample' | 'restockSample'>[];
+	},
 	hasSampleMeal?: boolean
 ): boolean {
 	return (
 		state.pantry.some((item) => Boolean(item.sample)) ||
 		(hasSampleMeal ?? state.meals.some((meal) => Boolean(meal.sample))) ||
-		state.recipes.some((recipe) => Boolean(recipe.saved && recipe.sampleSaved))
+		state.recipes.some((recipe) => Boolean(recipe.saved && recipe.sampleSaved)) ||
+		Boolean(state.shopping?.some((item) => Boolean(item.sample || item.restockSample)))
 	);
 }
 
@@ -1627,6 +2080,7 @@ function weekEndKey(startKey: string): string | undefined {
  * promoted kitchen data and refreshing generated weekly shopping lists.
  */
 export function clearSampleData(state: AppState, now: Date = new Date()): AppState {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const pantry = state.pantry.filter((item) => !item.sample).map((item) => ({ ...item }));
 	const meals = state.meals.filter((meal) => !meal.sample).map((meal) => ({ ...meal }));
 	const recipes = state.recipes.map((recipe) => {
@@ -1634,7 +2088,26 @@ export function clearSampleData(state: AppState, now: Date = new Date()): AppSta
 		return sampleSaved ? { ...rest, saved: false } : { ...rest };
 	});
 
-	let shopping = state.shopping.map((item) => ({ ...item }));
+	const strippedRecipeIds = new Set<string>();
+	let shopping = state.shopping
+		.filter((item) => !item.sample)
+		.map((item) => {
+			if (!item.restockSample) return { ...item };
+			const recipeId = item.sourceKey?.match(/^recipe:(.+)$/)?.[1];
+			if (recipeId) strippedRecipeIds.add(recipeId);
+			const {
+				restockQuantity: _restockQuantity,
+				restockUnit: _restockUnit,
+				restockSample: _restockSample,
+				...clean
+			} = item;
+			return clean;
+		});
+	for (const recipeId of strippedRecipeIds) {
+		const target = recipes.find((recipe) => recipe.id === recipeId);
+		const additions = target ? buildShoppingList([target], pantry, undefined, safeNow) : [];
+		shopping = reconcileShoppingList(shopping, additions, `recipe:${recipeId}`);
+	}
 	const weeks = new Set(
 		shopping.flatMap((item) => item.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1] ?? [])
 	);
@@ -1644,7 +2117,7 @@ export function clearSampleData(state: AppState, now: Date = new Date()): AppSta
 		const weekMeals = meals.filter(
 			(meal) => !meal.completedAt && meal.date >= startKey && meal.date <= endKey
 		);
-		const additions = buildShoppingList(recipes, pantry, weekMeals, now);
+		const additions = buildShoppingList(recipes, pantry, weekMeals, safeNow);
 		shopping = reconcileShoppingList(shopping, additions, `week:${startKey}`);
 	}
 

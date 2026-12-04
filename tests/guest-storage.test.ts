@@ -355,7 +355,109 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
 
-test('server validation, SQLite state retrieval, and client sanitization produce identical output across all 16 divergent paths', async () => {
+test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {
+	const raw = {
+		...createNewUserState(),
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			},
+			{
+				id: 'p-bad-baseline',
+				name: 'salt',
+				quantity: 0,
+				unit: 'tsp',
+				category: 'Spices',
+				restockQuantity: 0
+			}
+		],
+		shopping: [
+			{
+				id: 's-beans',
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can (15 oz)',
+				checked: false,
+				category: '  Canned goods  ',
+				sample: true
+			},
+			{
+				id: 's-week-pasta',
+				name: 'pasta',
+				quantity: 500,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 500,
+				restockUnit: 'g',
+				restockSample: false
+			},
+			{
+				id: 's-orphan-floor',
+				name: 'rice',
+				quantity: 1,
+				unit: 'cup',
+				checked: false,
+				category: '   ',
+				restockQuantity: -5,
+				restockUnit: 'cup',
+				restockSample: true
+			}
+		]
+	};
+
+	const sanitized = sanitizeKitchenState(raw);
+	const validated = validateAppState(sanitized);
+	assert.ok(validated);
+	assert.deepEqual(validated.pantry[0], {
+		id: 'p-pasta',
+		name: 'pasta',
+		quantity: 0,
+		unit: 'g',
+		category: 'Grains',
+		restockQuantity: 500
+	});
+	assert.equal('restockQuantity' in validated.pantry[1]!, false);
+	assert.deepEqual(validated.shopping[0], {
+		id: 's-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods',
+		sample: true
+	});
+	assert.deepEqual(validated.shopping[1], {
+		id: 's-week-pasta',
+		name: 'pasta',
+		quantity: 500,
+		unit: 'g',
+		checked: false,
+		category: 'Grains',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 500,
+		restockUnit: 'g',
+		restockSample: false
+	});
+	assert.deepEqual(validated.shopping[2], {
+		id: 's-orphan-floor',
+		name: 'rice',
+		quantity: 1,
+		unit: 'cup',
+		checked: false
+	});
+	for (const entry of [...validated.pantry, ...validated.shopping]) {
+		assert.equal(Object.values(entry).includes(undefined), false);
+	}
+});
+
+test('server validation, SQLite state retrieval, and client sanitization produce identical output while preserving exact entity IDs', async () => {
 	const backend = await import(backendModulePath);
 	const { isKitchenState, validateKitchenState } = await import('../src/lib/state-schema.ts');
 
@@ -364,53 +466,47 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 	const rawUnnormalized: AppState = {
 		pantry: [
 			{
-				id: '  pantry-alpha  ', // 1. pantry[].id untrimmed
+				id: '  pantry-alpha  ',
 				name: '  olive oil  ',
 				quantity: 2,
-				unit: '   ', // 2. pantry[].unit blank -> 'piece'
-				category: '   ', // 3. pantry[].category blank -> 'Pantry'
-				expires: '   ', // 4. pantry[].expires blank -> omitted
+				unit: '   ', // blank -> 'piece'
+				category: '   ', // blank -> 'Pantry'
+				expires: '   ', // blank -> omitted
 				sample: true
 			},
 			{
-				id: 'pantry-alpha', // duplicate after trim -> 'pantry-alpha-2'
+				id: 'pantry-alpha',
 				name: 'sea salt',
 				quantity: 1,
 				unit: '  jar  ',
 				category: '  Spices  ',
 				expires: '  2027-01-15  '
-			},
-			{
-				id: '   ', // blank -> 'pantry-3'
-				name: 'black pepper',
-				quantity: 1,
-				unit: '',
-				category: ''
 			}
 		],
 		recipes: [
 			{
 				...baseRecipe,
-				id: '  recipe-soup  ', // 5. recipes[].id untrimmed
+				id: '  recipe-soup  ',
 				title: '  Roasted Tomato Soup  ',
-				image: '  https://example.com/soup.jpg  ', // 6. recipes[].image untrimmed
-				source: '   ', // 7. recipes[].source blank -> omitted
+				image: '  https://example.com/soup.jpg  ',
+				source: '   ', // blank -> omitted
 				provenance: 'manual',
 				rating: 4,
 				sampleSaved: true
 			},
 			{
 				...baseRecipe,
-				id: 'recipe-soup', // duplicate after trim -> 'recipe-soup-2'
+				id: 'recipe-soup',
 				title: 'Garden Salad',
 				image: '   ', // whitespace image -> ''
 				source: '  https://example.com/salad  ',
 				provenance: 'web-import',
+				rating: 5,
 				importNotes: ['  Halved dressing  ']
 			},
 			{
 				...baseRecipe,
-				id: '', // blank -> 'recipe-3'
+				id: 'recipe-toast',
 				title: 'Quick Toast',
 				image: `/api/recipe-covers/${'b'.repeat(64)}`,
 				provenance: 'ai-generated'
@@ -418,52 +514,52 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 		],
 		meals: [
 			{
-				id: '  meal-mon  ', // 8. meals[].id untrimmed
+				id: '  meal-mon  ',
 				date: '2026-05-01',
 				slot: 'Dinner',
-				recipeId: 'recipe-soup',
+				recipeId: '  recipe-soup  ',
 				servings: 2,
-				completedAt: '   ', // 9. meals[].completedAt blank -> omitted
+				completedAt: '   ', // blank -> omitted
 				sample: true
 			},
 			{
-				id: 'meal-mon', // duplicate -> 'meal-mon-2'
+				id: 'meal-tue',
 				date: '2026-05-02',
 				slot: 'Lunch',
-				recipeId: 'recipe-soup-2',
+				recipeId: 'recipe-soup',
 				servings: 2,
 				completedAt: '  2026-05-02T12:30:00Z  '
 			}
 		],
 		shopping: [
 			{
-				id: '  shop-tomatoes  ', // 10. shopping[].id untrimmed
+				id: '  shop-tomatoes  ',
 				name: '  roma tomatoes  ',
 				quantity: 6,
-				unit: '   ', // 11. shopping[].unit blank -> 'piece'
+				unit: '   ', // blank -> 'piece'
 				checked: false,
-				sourceKey: '   ' // 12. shopping[].sourceKey blank -> omitted
+				sourceKey: '   ' // blank -> omitted
 			},
 			{
-				id: 'shop-tomatoes', // duplicate -> 'shop-tomatoes-2'
+				id: 'shop-basil',
 				name: 'basil',
 				quantity: 1,
 				unit: '  bunch  ',
 				checked: true,
-				sourceKey: '  meal:meal-mon  '
+				sourceKey: 'recipe:  recipe-soup  '
 			}
 		],
 		preferences: {
 			...starter.preferences,
-			theme: '   ', // 13. preferences.theme blank -> 'nosh'
+			theme: '   ', // blank -> 'nosh'
 			provider: 'chatgpt',
 			model: 'gpt-5-codex',
-			reasoning: {}, // 14. preferences.reasoning empty -> omitted
-			chatgptAccountId: '  host-chatgpt  ', // 15. host-chatgpt stripped & model cleared
+			reasoning: {}, // empty -> omitted
+			chatgptAccountId: '  host-chatgpt  ', // host-chatgpt stripped & model cleared
 			usePersonalAI: true,
 			ratings: {
-				'  recipe-soup  ': 4, // 16. preferences.ratings untrimmed & blank keys
-				'   ': 2
+				'  recipe-soup  ': 4,
+				'recipe-soup': 5
 			}
 		}
 	};
@@ -481,6 +577,18 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 	assert.equal(JSON.stringify(schemaValidated), JSON.stringify(clientSanitized));
 	assert.equal(JSON.stringify(serverValidated), JSON.stringify(clientSanitized));
 	assert.equal(isKitchenState(schemaValidated), true);
+	assert.equal(schemaValidated.pantry[0]?.id, '  pantry-alpha  ');
+	assert.equal(schemaValidated.pantry[1]?.id, 'pantry-alpha');
+	assert.equal(schemaValidated.recipes[0]?.id, '  recipe-soup  ');
+	assert.equal(schemaValidated.recipes[1]?.id, 'recipe-soup');
+	assert.equal(schemaValidated.meals[0]?.id, '  meal-mon  ');
+	assert.equal(schemaValidated.meals[0]?.recipeId, '  recipe-soup  ');
+	assert.equal(schemaValidated.shopping[0]?.id, '  shop-tomatoes  ');
+	assert.equal(schemaValidated.shopping[1]?.sourceKey, 'recipe:  recipe-soup  ');
+	assert.deepEqual(schemaValidated.preferences.ratings, {
+		'  recipe-soup  ': 4,
+		'recipe-soup': 5
+	});
 
 	// Also verify personal non-host untrimmed chatgptAccountId parity.
 	const withPersonalChatGPT = structuredClone(rawUnnormalized);
@@ -495,7 +603,7 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 		JSON.stringify(sanitizeKitchenState(withPersonalChatGPT))
 	);
 
-	// Verify existing un-normalized SQLite household_state and user_preferences rows normalize cleanly on getState without migration.
+	// Verify existing un-normalized SQLite household_state and user_preferences rows normalize cleanly on getState without rewriting entity IDs.
 	const account = await backend.registerUser(
 		'Canonical Tester',
 		`canonical-${Date.now()}@example.com`,
@@ -530,4 +638,206 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 	const fetchedFresh = backend.getState(account.user);
 	assert.deepEqual(savedFresh, fetchedFresh);
 	assert.equal(JSON.stringify(savedFresh), JSON.stringify(fetchedFresh));
+});
+
+test('legacy whitespace-bearing recipe ID round-trips intact across meals, recipe shopping rows, ratings, SQLite, exports, and recipe deletion', async () => {
+	const backend = await import(backendModulePath);
+	const { validateKitchenState } = await import('../src/lib/state-schema.ts');
+	const { deleteRecipe, shopForScope } = await import('../src/lib/kitchen-workflows.ts');
+	const { exportKitchenArchive } = await import('../src/lib/kitchen-export.ts');
+
+	const legacyRecipeId = '  recipe-legacy-whitespace  ';
+	const legacyScopeKey = `recipe:${legacyRecipeId}`;
+	const base = createNewUserState();
+	const sampleRecipe = structuredClone(createInitialState().recipes[0]);
+	const legacyState: AppState = {
+		...base,
+		pantry: [
+			{
+				id: '  pantry-legacy  ',
+				name: 'garlic',
+				quantity: 2,
+				unit: 'clove',
+				category: 'Produce'
+			}
+		],
+		recipes: [
+			{
+				...sampleRecipe,
+				id: legacyRecipeId,
+				title: 'Legacy Braised Greens',
+				rating: 5,
+				saved: true
+			}
+		],
+		meals: [
+			{
+				id: '  meal-legacy  ',
+				date: '2026-12-06',
+				slot: 'Dinner',
+				recipeId: legacyRecipeId,
+				servings: 4
+			}
+		],
+		shopping: [
+			{
+				id: '  shop-legacy  ',
+				name: 'collard greens',
+				quantity: 2,
+				unit: 'bunch',
+				checked: false,
+				category: 'Produce',
+				sourceKey: legacyScopeKey
+			}
+		],
+		preferences: {
+			...base.preferences,
+			ratings: { [legacyRecipeId]: 5 }
+		}
+	};
+
+	const schemaParsed = validateKitchenState(structuredClone(legacyState));
+	const guestSanitized = sanitizeKitchenState(structuredClone(legacyState));
+	const serverValidated = backend.validateAppState(structuredClone(legacyState));
+	assert.ok(schemaParsed);
+	assert.ok(serverValidated);
+	assert.deepEqual(schemaParsed, guestSanitized);
+	assert.deepEqual(serverValidated, guestSanitized);
+
+	const account = await backend.registerUser(
+		'Legacy Roundtrip',
+		`legacy-roundtrip-${Date.now()}@example.com`,
+		'correct horse battery'
+	);
+	const saved = backend.saveState(account.user, serverValidated, {
+		ifMatch: backend.getStateEtag(account.user),
+		ifNoneMatch: null
+	});
+	const reloaded = backend.getState(account.user);
+	assert.ok(reloaded);
+	assert.deepEqual(reloaded, saved);
+	assert.equal(reloaded.recipes[0]?.id, legacyRecipeId);
+	assert.equal(reloaded.meals[0]?.id, '  meal-legacy  ');
+	assert.equal(reloaded.meals[0]?.recipeId, legacyRecipeId);
+	assert.equal(reloaded.shopping[0]?.id, '  shop-legacy  ');
+	assert.equal(reloaded.shopping[0]?.sourceKey, legacyScopeKey);
+	assert.equal(reloaded.preferences.ratings?.[legacyRecipeId], 5);
+
+	// Export archive preserves exact whitespace-bearing IDs and ratings keys.
+	const archive = await exportKitchenArchive({
+		state: reloaded,
+		user: account.user,
+		storage: memoryStorage(new Map()),
+		fetcher: async () =>
+			new Response(
+				JSON.stringify({
+					state: reloaded,
+					userId: account.user.id,
+					householdId: account.user.householdId
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json', etag: '"v1"' } }
+			)
+	});
+	const parsedArchive = JSON.parse(archive.json) as { state: AppState };
+	assert.equal(parsedArchive.state.recipes[0]?.id, legacyRecipeId);
+	assert.equal(parsedArchive.state.meals[0]?.recipeId, legacyRecipeId);
+	assert.equal(parsedArchive.state.shopping[0]?.sourceKey, legacyScopeKey);
+	assert.equal(parsedArchive.state.preferences.ratings?.[legacyRecipeId], 5);
+
+	// Recipe-scoped shopping and recipe deletion continue matching the exact whitespace-bearing recipe ID.
+	const scopedShop = shopForScope(
+		reloaded.shopping,
+		[
+			{
+				id: '  shop-legacy  ',
+				name: 'collard greens',
+				quantity: 2,
+				unit: 'bunch',
+				checked: false,
+				category: 'Produce',
+				sourceKey: legacyScopeKey
+			},
+			{
+				id: 'shop-extra',
+				name: 'lemon',
+				quantity: 1,
+				unit: 'piece',
+				checked: false,
+				sourceKey: legacyScopeKey
+			}
+		],
+		legacyScopeKey
+	);
+	assert.equal(scopedShop.uncheckedCount, 2);
+	assert.ok(scopedShop.shopping.every((item) => item.sourceKey === legacyScopeKey));
+
+	const afterDelete = deleteRecipe({ ...reloaded, shopping: scopedShop.shopping }, legacyRecipeId);
+	assert.equal(afterDelete.recipes.length, 0);
+	assert.equal(afterDelete.meals.length, 0);
+	assert.equal(afterDelete.shopping.length, 0);
+	assert.equal(afterDelete.preferences.ratings?.[legacyRecipeId], undefined);
+});
+
+test('appStateSchema, validateAppState, repairLegacyKitchenState, and getState report duplicate or empty entity IDs without fabricating replacement IDs', async () => {
+	const backend = await import(backendModulePath);
+	const { appStateSchema, validateKitchenState } = await import('../src/lib/state-schema.ts');
+	const { repairLegacyKitchenState } = await import('../src/lib/offline-sync.ts');
+
+	const base = createNewUserState();
+	const sampleRecipe = structuredClone(createInitialState().recipes[0]);
+	const withDuplicates = {
+		...base,
+		pantry: [
+			{ id: 'dup-pantry', name: 'olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' },
+			{ id: 'dup-pantry', name: 'vinegar', quantity: 1, unit: 'bottle', category: 'Pantry' }
+		],
+		recipes: [
+			{ ...sampleRecipe, id: 'dup-recipe', title: 'First Recipe' },
+			{ ...sampleRecipe, id: 'dup-recipe', title: 'Second Recipe' }
+		],
+		meals: [
+			{ id: 'dup-meal', date: '2026-12-07', slot: 'Lunch', recipeId: 'dup-recipe', servings: 2 },
+			{ id: 'dup-meal', date: '2026-12-08', slot: 'Dinner', recipeId: 'dup-recipe', servings: 2 }
+		],
+		shopping: [
+			{ id: 'dup-shop', name: 'bread', quantity: 1, unit: 'loaf', checked: false },
+			{ id: 'dup-shop', name: 'butter', quantity: 1, unit: 'stick', checked: false }
+		]
+	};
+
+	const parsed = appStateSchema.safeParse(withDuplicates);
+	assert.equal(parsed.success, false);
+	const issuePaths = parsed.error.issues.map((issue) => issue.path.join('.'));
+	assert.deepEqual(issuePaths, ['pantry.1.id', 'recipes.1.id', 'meals.1.id', 'shopping.1.id']);
+	assert.equal(validateKitchenState(withDuplicates), null);
+	assert.equal(backend.validateAppState(withDuplicates), null);
+	assert.equal(repairLegacyKitchenState(withDuplicates, base), null);
+
+	const withEmptyId = {
+		...base,
+		recipes: [{ ...sampleRecipe, id: '' }]
+	};
+	const emptyParsed = appStateSchema.safeParse(withEmptyId);
+	assert.equal(emptyParsed.success, false);
+	assert.equal(emptyParsed.error.issues[0]?.path.join('.'), 'recipes.0.id');
+	assert.equal(backend.validateAppState(withEmptyId), null);
+
+	// Corrupted duplicate IDs in SQLite fail getState instead of fabricating '-2' replacement identities.
+	const account = await backend.registerUser(
+		'Duplicate Rejector',
+		`dup-reject-${Date.now()}@example.com`,
+		'correct horse battery'
+	);
+	const db = backend.getDatabase();
+	const { preferences: rawPrefs, ...rawDuplicateShared } = withDuplicates;
+	db.prepare(
+		`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)
+		 ON CONFLICT(household_id) DO UPDATE SET state_json = excluded.state_json, version = household_state.version + 1`
+	).run(account.user.householdId, JSON.stringify(rawDuplicateShared), Date.now());
+	db.prepare(
+		`INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = user_preferences.version + 1`
+	).run(account.user.id, JSON.stringify(rawPrefs), Date.now());
+
+	assert.equal(backend.getState(account.user), null);
 });

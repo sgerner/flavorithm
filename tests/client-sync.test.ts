@@ -3738,20 +3738,30 @@ test('un-normalized cached baselines and remote /api/state payloads normalize on
 	rawServerState.recipes[0].image = '  https://example.com/cover.jpg  ';
 	rawServerState.recipes[0].source = '';
 	rawServerState.meals[0].id = '  meal-1  ';
-	rawServerState.meals[0].recipeId = 'recipe-1';
+	rawServerState.meals[0].recipeId = '  recipe-1  ';
 	rawServerState.meals[0].completedAt = '';
-	rawServerState.shopping.push({
-		id: '  shop-1  ',
-		name: 'milk',
-		quantity: 1,
-		unit: '',
-		checked: false,
-		sourceKey: '   '
-	});
+	rawServerState.shopping.push(
+		{
+			id: '  shop-1  ',
+			name: 'milk',
+			quantity: 1,
+			unit: '',
+			checked: false,
+			sourceKey: '   '
+		},
+		{
+			id: '  shop-recipe-1  ',
+			name: 'garlic',
+			quantity: 2,
+			unit: 'clove',
+			checked: false,
+			sourceKey: 'recipe:  recipe-1  '
+		}
+	);
 	rawServerState.preferences.theme = '   ';
 	rawServerState.preferences.reasoning = {};
 	rawServerState.preferences.chatgptAccountId = '';
-	rawServerState.preferences.ratings = { '  recipe-1  ': 5, '   ': 3 };
+	rawServerState.preferences.ratings = { '  recipe-1  ': 5 };
 
 	// Seed confirmed cache with raw un-normalized state to verify readConfirmed normalizes cached baselines.
 	storage.setItem(
@@ -3826,6 +3836,15 @@ test('un-normalized cached baselines and remote /api/state payloads normalize on
 	assert.equal(sync.statuses.at(-1)?.pending, false);
 	assert.equal(sync.controller.snapshot(), null);
 	assert.equal(sync.state.preferences.maxTime, 25);
+	assert.equal(sync.state.pantry[0]?.id, '  pantry-eggs  ');
+	assert.equal(sync.state.recipes[0]?.id, '  recipe-1  ');
+	assert.equal(sync.state.meals[0]?.id, '  meal-1  ');
+	assert.equal(sync.state.meals[0]?.recipeId, '  recipe-1  ');
+	assert.equal(
+		sync.state.shopping.find((item) => item.id === '  shop-recipe-1  ')?.sourceKey,
+		'recipe:  recipe-1  '
+	);
+	assert.equal(sync.state.preferences.ratings?.['  recipe-1  '], 5);
 });
 
 function createReloadRng(seed: number): () => number {

@@ -78,8 +78,7 @@ function clampString(value: unknown, max: number, fallback = ''): string {
 }
 
 function sanitizeId(value: unknown, prefix: string, index: number, usedIds: Set<string>): string {
-	const base =
-		(typeof value === 'string' ? value.trim().slice(0, 100) : '') || `${prefix}-${index + 1}`;
+	const base = (typeof value === 'string' ? value.slice(0, 100) : '') || `${prefix}-${index + 1}`;
 	let candidate = base;
 	let suffix = 2;
 	while (usedIds.has(candidate)) {
@@ -124,6 +123,11 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			(typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) : '') || 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
 		result.push({
 			id,
 			name,
@@ -131,7 +135,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			unit,
 			category,
 			...(expires ? { expires } : {}),
-			...(sample !== undefined ? { sample } : {})
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {})
 		});
 	}
 	return result;
@@ -290,9 +295,27 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const checked = Boolean(raw.checked);
+		const category =
+			typeof raw.category === 'string' && raw.category.trim()
+				? raw.category.trim().slice(0, 100)
+				: undefined;
 		const sourceKey =
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
-				? raw.sourceKey.trim().slice(0, 200)
+				? raw.sourceKey.slice(0, 200)
+				: undefined;
+		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
+		const restockUnit =
+			restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
+				? raw.restockUnit.trim().slice(0, 40)
+				: undefined;
+		const restockSample =
+			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
+				? raw.restockSample
 				: undefined;
 		result.push({
 			id,
@@ -300,7 +323,12 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			quantity,
 			unit,
 			checked,
-			...(sourceKey !== undefined ? { sourceKey } : {})
+			...(category !== undefined ? { category } : {}),
+			...(sourceKey !== undefined ? { sourceKey } : {}),
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {}),
+			...(restockUnit !== undefined ? { restockUnit } : {}),
+			...(restockSample !== undefined ? { restockSample } : {})
 		});
 	}
 	return result;
@@ -365,7 +393,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	if (isRecord(value.ratings)) {
 		ratings = {};
 		for (const [rawKey, rawScore] of Object.entries(value.ratings)) {
-			const key = rawKey.trim().slice(0, 100);
+			const key = rawKey.slice(0, 100);
 			const parsed = parseFiniteNumber(rawScore);
 			if (!key || parsed === undefined) continue;
 			ratings[key] = Math.min(5, Math.max(0, parsed));
