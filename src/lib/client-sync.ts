@@ -183,11 +183,20 @@ const enumerableStorage = (
 ): storage is StorageLike & Pick<Storage, 'key' | 'length'> =>
 	typeof storage.length === 'number' && typeof storage.key === 'function';
 
+let nextWriterSequence = 0;
+
 function randomId(): string {
 	return (
 		globalThis.crypto?.randomUUID?.() ||
 		`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 	);
+}
+
+function allocateWriterId(now: number): string {
+	const clampedNow = Math.max(0, Math.floor(Number.isFinite(now) ? now : Date.now()));
+	const ts = clampedNow.toString(36).padStart(9, '0');
+	const seq = (nextWriterSequence++).toString(36).padStart(6, '0');
+	return `w-${ts}-${seq}-${randomId()}`;
 }
 
 function isSameIdentity(user: User | null | undefined, identity: Identity): user is User {
@@ -393,9 +402,9 @@ export function createKitchenSync(options: {
 	let writerId =
 		options.writerId && !hasActiveForeignLease(options.writerId, initialNow)
 			? options.writerId
-			: randomId();
+			: allocateWriterId(initialNow);
 	while (hasActiveForeignLease(writerId, initialNow)) {
-		writerId = randomId();
+		writerId = allocateWriterId(initialNow);
 	}
 	let leaseHeld = false;
 	let restagingFromWake = false;
@@ -404,9 +413,9 @@ export function createKitchenSync(options: {
 		const now = nowOf();
 		if (opts?.purge) purgeExpiredLeases(now);
 		if (hasActiveForeignLease(writerId, now)) {
-			writerId = randomId();
+			writerId = allocateWriterId(now);
 			while (hasActiveForeignLease(writerId, now)) {
-				writerId = randomId();
+				writerId = allocateWriterId(now);
 			}
 		}
 		try {
