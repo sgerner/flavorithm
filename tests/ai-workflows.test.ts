@@ -137,16 +137,22 @@ test('canonical diet and maxTime options match discovery ranking and normalize l
 	assert.equal(normalizeMaxTime(Number.NaN), 45);
 
 	// Every non-'none' canonical diet boosts matching lowercase tags in discovery.ts
+	const neutralIngredients = [
+		{ name: 'broccoli florets', quantity: 2, unit: 'cups' },
+		{ name: 'extra-virgin olive oil', quantity: 1, unit: 'tbsp' }
+	];
 	for (const option of DIET_OPTIONS) {
 		if (option.value === 'none') continue;
 		const matching = {
 			...structuredClone(seedRecipes[0]),
 			id: `match-${option.value}`,
+			ingredients: structuredClone(neutralIngredients),
 			tags: [option.value]
 		};
 		const plain = {
 			...structuredClone(seedRecipes[0]),
 			id: `plain-${option.value}`,
+			ingredients: structuredClone(neutralIngredients),
 			tags: ['weeknight']
 		};
 		const ranked = rankRecipes([plain, matching], [], {
@@ -707,6 +713,7 @@ function compileSsrModule(
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -943,6 +950,7 @@ function createReactiveWorkflowPage(
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,

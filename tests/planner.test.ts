@@ -169,15 +169,20 @@ function injectPlannerHook(svelteSource: string): string {
 			pantryVoiceButton = el;
 		},
 		exportKitchen,
-		exportList,
 		exportPendingChanges,
-		startPantryEdit,
-		setPantryDraftQuantity: (value: string) => {
-			if (pantryDraft) pantryDraft.quantity = value;
-		},
+		exportList,
+		openButlerControl,
+		get shoppingFilter() { return shoppingFilter; },
+		set shoppingFilter(value: 'all' | 'unpurchased') { shoppingFilter = value; },
+		get visibleShopping() { return visibleShopping; },
+		get editingShoppingDraft() { return editingShoppingDraft; },
 		startEditingShoppingItem,
 		finishEditingShoppingItem,
+		applyShoppingEdit,
 		cancelEditingShoppingItem,
+		setShoppingDraft: (patch: Partial<{ name: string; quantity: number | null; unit: string }>) => {
+			if (editingShoppingDraft) Object.assign(editingShoppingDraft, patch);
+		},
 		setShoppingDraftQuantity: (value: number | null) => {
 			if (editingShoppingDraft) editingShoppingDraft.quantity = value;
 		},
@@ -189,6 +194,10 @@ function injectPlannerHook(svelteSource: string): string {
 				quantity: item.quantity,
 				unit: item.unit
 			};
+		},
+		startPantryEdit,
+		setPantryDraftQuantity: (value: string) => {
+			if (pantryDraft) pantryDraft.quantity = value;
 		},
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
@@ -327,15 +336,28 @@ type PlannerHarnessApi = {
 	readonly voiceBusy: boolean;
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
-	exportList: () => Promise<void>;
 	exportPendingChanges: () => void;
-	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	setPantryDraftQuantity: (value: string) => void;
+	exportList: () => Promise<void>;
+	openButlerControl: (target: string) => void;
+	shoppingFilter: 'all' | 'unpurchased';
+	readonly visibleShopping: AppState['shopping'];
+	readonly editingShoppingDraft: {
+		id: string;
+		name: string;
+		quantity: number | null;
+		unit: string;
+	} | null;
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
 	cancelEditingShoppingItem: () => Promise<void>;
+	setShoppingDraft: (
+		patch: Partial<{ name: string; quantity: number | null; unit: string }>
+	) => void;
 	setShoppingDraftQuantity: (value: number | null) => void;
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	setPantryDraftQuantity: (value: string) => void;
 	pantryInput: string;
 	stagedScanFile: File | null;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
@@ -361,6 +383,7 @@ function createModuleMap() {
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -373,8 +396,8 @@ function createModuleMap() {
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
+		'#lib/components/FormField.svelte': noopComponentModule,
+		'#lib/components/DialogCloseButton.svelte': noopComponentModule,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -408,13 +431,14 @@ function createModuleMap() {
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': noopComponentModule,
+		'#lib/components/ButlerChat.svelte': noopComponentModule,
+		'#lib/components/RecipeEditor.svelte': noopComponentModule,
+		'#lib/components/SyncStatus.svelte': noopComponentModule,
+		'#lib/components/AIConnection.svelte': noopComponentModule,
+		'#lib/components/VoiceSettings.svelte': noopComponentModule,
 		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
@@ -511,6 +535,8 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		setInterval,
 		clearInterval,
 		localStorage: makeMemoryStorage(),
+		CSS: { escape: (value: string) => value },
+		document: { querySelector: () => null },
 		window: { location: { assign: () => {}, reload: () => {} } },
 		navigator: { onLine: true }
 	};
@@ -535,7 +561,9 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
-	const navigatorState = { onLine: options?.onLine ?? true };
+	const navigatorState: Record<string, unknown> & { onLine: boolean } = {
+		onLine: options?.onLine ?? true
+	};
 	let mobileViewport = false;
 	let fetchImpl: typeof fetch =
 		options?.fetch ??
@@ -1836,6 +1864,148 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(downloads.length, 5);
 		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte formats pantry and shopping quantities, renders sub-cent shopping input bounds, and disables Share list when visibleShopping is empty', async () => {
+	const pantryRender = renderPlannerHtml((api) => {
+		api.ready = true;
+		api.page = 'pantry';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', category: 'Pantry' },
+				{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', category: 'Spices' },
+				{ id: 'flour', name: 'Flour', quantity: 1.004, unit: 'cup', category: 'Baking' }
+			]
+		};
+	});
+	assert.match(pantryRender.html, /class="pantry-amount[^"]*">0\.33 cup<\/span>/);
+	assert.match(pantryRender.html, /class="pantry-amount[^"]*">0\.0025 tsp<\/span>/);
+	assert.match(pantryRender.html, /class="pantry-amount[^"]*">1 cup<\/span>/);
+	assert.doesNotMatch(pantryRender.html, /0\.333333|1\.004/);
+	assert.equal(pantryRender.api.kitchen.pantry[0]?.quantity, 0.333333);
+	assert.equal(pantryRender.api.kitchen.pantry[2]?.quantity, 1.004);
+
+	const shoppingReadRender = renderPlannerHtml((api) => {
+		api.ready = true;
+		api.page = 'shopping';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: [
+				{ id: 's1', name: 'Milk', quantity: 1.666667, unit: 'L', checked: false },
+				{ id: 's2', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true },
+				{ id: 's3', name: 'Flour', quantity: 1.001, unit: 'cup', checked: false }
+			]
+		};
+	});
+	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">1\.67 L<button/);
+	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">0\.0025 tsp<button/);
+	assert.match(shoppingReadRender.html, /class="shopping-quantity[^"]*">1 cup<button/);
+	assert.doesNotMatch(shoppingReadRender.html, /1\.666667|1\.001/);
+	assert.equal(shoppingReadRender.api.kitchen.shopping[2]?.quantity, 1.001);
+	const enabledShareIdx = shoppingReadRender.html.indexOf('Share list</button>');
+	assert.notEqual(enabledShareIdx, -1);
+	const enabledShareButton = shoppingReadRender.html.slice(
+		shoppingReadRender.html.lastIndexOf('<button', enabledShareIdx),
+		enabledShareIdx
+	);
+	assert.equal(enabledShareButton.includes('disabled'), false);
+
+	let editInitPromise: Promise<void> | undefined;
+	const shoppingEditRender = renderPlannerHtml((api) => {
+		api.ready = true;
+		api.page = 'shopping';
+		const item = { id: 's1', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: false };
+		api.kitchen = { ...dataMod.createNewUserState(), shopping: [item] };
+		editInitPromise = api.startEditingShoppingItem(api.kitchen.shopping[0]);
+	});
+	await editInitPromise;
+	assert.match(
+		shoppingEditRender.html,
+		/<input[^>]*aria-label="Quantity of Saffron"[^>]*type="number"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+	);
+
+	const allPurchasedHiddenRender = renderPlannerHtml((api) => {
+		api.ready = true;
+		api.page = 'shopping';
+		api.shoppingFilter = 'unpurchased';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: [{ id: 'done-1', name: 'Garlic', quantity: 2, unit: 'clove', checked: true }]
+		};
+	});
+	assert.equal(allPurchasedHiddenRender.api.visibleShopping.length, 0);
+	const disabledShareIdx = allPurchasedHiddenRender.html.indexOf('Share list</button>');
+	assert.notEqual(disabledShareIdx, -1);
+	const disabledShareButton = allPurchasedHiddenRender.html.slice(
+		allPurchasedHiddenRender.html.lastIndexOf('<button', disabledShareIdx),
+		disabledShareIdx
+	);
+	assert.equal(disabledShareButton.includes('disabled'), true);
+});
+
+test('+page.svelte preserves sub-cent inline shopping edits and filters exportList by visibleShopping', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		api.ready = true;
+		api.page = 'shopping';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: [
+				{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', checked: false },
+				{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true }
+			]
+		};
+
+		// Sub-cent inline edit preserved and 7+ decimal edit rounded with roundShoppingQuantity.
+		await api.startEditingShoppingItem(api.kitchen.shopping[1]);
+		api.setShoppingDraft({ quantity: 0.000001 });
+		await api.finishEditingShoppingItem(api.kitchen.shopping[1]);
+		assert.equal(api.kitchen.shopping[1].quantity, 0.000001);
+
+		await api.startEditingShoppingItem(api.kitchen.shopping[1]);
+		api.setShoppingDraft({ quantity: 0.0025 });
+		await api.finishEditingShoppingItem(api.kitchen.shopping[1]);
+		assert.equal(api.kitchen.shopping[1].quantity, 0.0025);
+
+		// Blank, zero, and negative edits fall back to prior valid quantity (0.0025).
+		for (const invalidQty of [null, 0, -4]) {
+			await api.startEditingShoppingItem(api.kitchen.shopping[1]);
+			api.setShoppingDraft({ quantity: invalidQty });
+			await api.finishEditingShoppingItem(api.kitchen.shopping[1]);
+			assert.equal(api.kitchen.shopping[1].quantity, 0.0025);
+		}
+
+		// Show all ('all') exports both unchecked and checked rows with formatted quantities while keeping 6-decimal state.
+		const copiedTexts: string[] = [];
+		navigatorState.clipboard = {
+			writeText: async (text: string) => {
+				copiedTexts.push(text);
+			}
+		};
+		api.shoppingFilter = 'all';
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 0.33 cup Olive oil\n✓ 0.0025 tsp Saffron']);
+		assert.equal(api.kitchen.shopping[0].quantity, 0.333333);
+
+		// Hide purchased ('unpurchased') exports only visibleShopping (unpurchased rows).
+		api.shoppingFilter = 'unpurchased';
+		await api.exportList();
+		assert.equal(copiedTexts.length, 2);
+		assert.equal(copiedTexts[1], '☐ 0.33 cup Olive oil');
+
+		// When all rows are checked under 'unpurchased', visibleShopping is empty and exportList / export-shopping no-op.
+		api.kitchen.shopping[0].checked = true;
+		assert.equal(api.visibleShopping.length, 0);
+		await api.exportList();
+		api.openButlerControl('export-shopping');
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(copiedTexts.length, 2);
+		assert.equal(downloads.length, 0);
 	} finally {
 		harness.dispose();
 	}

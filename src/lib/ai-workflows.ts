@@ -1,19 +1,16 @@
 import { buildAIPayload, type ConnectionModel } from './ai-connections.ts';
+import {
+	DIET_OPTIONS,
+	normalizeDiet as normalizeDiscoveryDiet,
+	type DietValue
+} from './discovery.ts';
 import { dateOrdinal, parseCalendarDate } from './domain.ts';
 import { expiryStatus } from './kitchen-workflows.ts';
 import type { Ingredient, Preferences, Recipe } from './types.ts';
 
-export const DIET_OPTIONS = [
-	{ value: 'none', label: 'No dietary restriction' },
-	{ value: 'vegetarian', label: 'Vegetarian' },
-	{ value: 'vegan', label: 'Vegan' },
-	{ value: 'pescatarian', label: 'Pescatarian' },
-	{ value: 'gluten-free', label: 'Gluten-free' },
-	{ value: 'dairy-free', label: 'Dairy-free' },
-	{ value: 'low-carb', label: 'Low-carb' }
-] as const;
+export { DIET_OPTIONS };
 
-export type CanonicalDiet = (typeof DIET_OPTIONS)[number]['value'];
+export type CanonicalDiet = DietValue;
 
 export const MAX_TIME_OPTIONS = [15, 30, 45, 60, 120] as const;
 
@@ -33,26 +30,11 @@ export type PreferenceDraft = {
 	allergies: string;
 };
 
-const NONE_DIET_ALIASES = new Set([
-	'',
-	'none',
-	'any',
-	'flexible',
-	'no-preference',
-	'no-dietary-restriction',
-	'a-bit-of-everything'
-]);
-
 const CANONICAL_DIET_SET = new Set<string>(DIET_OPTIONS.map((option) => option.value));
 
 export function normalizeDiet(value: unknown): CanonicalDiet {
 	if (typeof value !== 'string') return 'none';
-	const cleaned = value
-		.trim()
-		.toLowerCase()
-		.split(/[\s_]+/)
-		.join('-');
-	if (NONE_DIET_ALIASES.has(cleaned)) return 'none';
+	const cleaned = normalizeDiscoveryDiet(value);
 	if (CANONICAL_DIET_SET.has(cleaned)) return cleaned as CanonicalDiet;
 	return 'none';
 }
@@ -248,7 +230,9 @@ export function projectGeneratePreferences(preferences: Preferences): ProjectedP
 			: DEFAULT_MAX_TIME;
 
 	return {
-		diet: (typeof preferences.diet === 'string' ? preferences.diet : 'none').slice(0, 200),
+		diet: normalizeDiscoveryDiet(
+			typeof preferences.diet === 'string' ? preferences.diet : 'none'
+		).slice(0, 200),
 		allergies: typeof preferences.allergies === 'string' ? preferences.allergies.trim() : '',
 		maxTime,
 		complexity: (typeof preferences.complexity === 'string' ? preferences.complexity : '').slice(
