@@ -442,20 +442,19 @@ try {
 			'--disable-gpu',
 			'--disable-dev-shm-usage',
 			'--disable-background-networking',
+			'--disable-site-isolation-trials',
 			'--disable-features=RenderDocument,BackForwardCache',
 			'--no-first-run',
 			'--no-default-browser-check',
 			'--window-size=1280,900',
 			`--remote-debugging-port=${debugPort}`,
 			`--user-data-dir=${profileDir}`,
-			'about:blank'
+			`${baseUrl}/api/auth`
 		],
 		{ stdio: 'ignore', detached: true }
 	);
 
 	const devToolsOrigin = `http://127.0.0.1:${debugPort}`;
-	/** @type {{ webSocketDebuggerUrl?: string } | undefined} */
-	let pageTarget;
 	for (let i = 0; i < 150; i++) {
 		if (chrome.exitCode !== null) {
 			throw new Error(`Chrome exited early (${chrome.exitCode}).`);
@@ -463,23 +462,43 @@ try {
 		try {
 			const listRes = await fetch(`${devToolsOrigin}/json/list`);
 			if (listRes.ok) {
-				/** @type {Array<{ type?: string, webSocketDebuggerUrl?: string }>} */
+				/** @type {Array<{ type?: string, url?: string, webSocketDebuggerUrl?: string }>} */
 				const targets = await listRes.json();
-				pageTarget = targets.find(
-					(target) => target.type === 'page' && target.webSocketDebuggerUrl
+				const candidate = targets.find(
+					(target) =>
+						target.type === 'page' &&
+						target.url === `${baseUrl}/api/auth` &&
+						Boolean(target.webSocketDebuggerUrl)
 				);
-				if (pageTarget) break;
+				if (candidate?.webSocketDebuggerUrl) {
+					const probe = await CdpSession.connect(candidate.webSocketDebuggerUrl);
+					const check = await probe
+						.send(
+							'Runtime.evaluate',
+							{
+								expression:
+									"document.readyState === 'complete' && document.contentType === 'application/json'",
+								returnByValue: true
+							},
+							1_000
+						)
+						.catch(() => null);
+					if (check?.result?.value === true) {
+						cdp = probe;
+						break;
+					}
+					probe.close();
+				}
 			}
 		} catch {
-			// Wait for Chrome DevTools endpoint.
+			// Wait for Chrome DevTools endpoint and initial COOP page commit.
 		}
 		await pause(100);
 	}
-	if (!pageTarget?.webSocketDebuggerUrl) {
-		throw new Error('Could not find Chrome page target for CDP session.');
+	if (!cdp) {
+		throw new Error('Could not attach CDP session to settled Chrome page target.');
 	}
 
-	cdp = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
 	const session = cdp;
 	await session.send('Page.enable');
 	await session.send('Runtime.enable');
@@ -527,8 +546,17 @@ try {
 
 	/** @type {Array<{ url: string, status: number, method: string }>} */
 	const apiResponses = [];
+	/** @type {Array<string>} */
+	const pageErrors = [];
 	/** @type {Map<string, { url: string, method: string }>} */
 	const requestMeta = new Map();
+
+	session.on('Runtime.exceptionThrown', (params) => {
+		const details = params.exceptionDetails;
+		pageErrors.push(
+			String(details?.exception?.description || details?.text || 'Uncaught page exception')
+		);
+	});
 
 	session.on('Network.requestWillBeSent', (params) => {
 		const url = String(params.request?.url ?? '');
@@ -555,22 +583,15 @@ try {
 	 * @returns {Promise<any>}
 	 */
 	async function evalInPage(expression) {
-		let outcome;
-		try {
-			outcome = await session.send(
-				'Runtime.evaluate',
-				{
-					expression,
-					awaitPromise: true,
-					returnByValue: true
-				},
-				2_500
-			);
-		} catch (err) {
-			await session.send('Runtime.disable', {}, 2_000).catch(() => {});
-			await session.send('Runtime.enable', {}, 2_000).catch(() => {});
-			throw err;
-		}
+		const outcome = await session.send(
+			'Runtime.evaluate',
+			{
+				expression,
+				awaitPromise: true,
+				returnByValue: true
+			},
+			10_000
+		);
 		if (outcome.exceptionDetails) {
 			const desc =
 				outcome.exceptionDetails.exception?.description ||
@@ -590,7 +611,7 @@ try {
 	 * @returns {Promise<any>}
 	 */
 	async function callInPage(pageFn, ...args) {
-		const globalObj = await session.send('Runtime.evaluate', { expression: 'globalThis' }, 2_500);
+		const globalObj = await session.send('Runtime.evaluate', { expression: 'globalThis' }, 10_000);
 		const objectId = globalObj.result?.objectId;
 		if (!objectId) throw new Error('Could not resolve page globalThis objectId');
 		const outcome = await session.send(
@@ -602,7 +623,7 @@ try {
 				awaitPromise: true,
 				returnByValue: true
 			},
-			5_000
+			10_000
 		);
 		if (outcome.exceptionDetails) {
 			const desc =
@@ -632,11 +653,14 @@ try {
 			await pause(60);
 		}
 		const snapshot = await evalInPage(
-			`JSON.stringify({ url: location.href, dialog: document.querySelector('[role="dialog"]')?.getAttribute('aria-label') ?? null, toast: document.querySelector('.toast')?.textContent?.trim() ?? null, error: document.querySelector('[role="alert"]')?.textContent?.trim() ?? null })`
-		).catch(() => '');
+			`JSON.stringify({ url: location.href, readyState: document.readyState, navMarker: Boolean(globalThis.__flavorithmNavMarker), hasMain: Boolean(document.querySelector('main#kitchen-content')), apiLog: globalThis.__flavorithmApiLog ?? null, dialog: document.querySelector('[role="dialog"]')?.getAttribute('aria-label') ?? null, toast: document.querySelector('.toast')?.textContent?.trim() ?? null, error: document.querySelector('[role="alert"]')?.textContent?.trim() ?? null })`
+		).catch((e) => `evalError:${e instanceof Error ? e.message : String(e)}`);
 		const recentApi = JSON.stringify(apiResponses.slice(-10));
+		const recentErrors = pageErrors.length
+			? ` Errors: ${JSON.stringify(pageErrors.slice(-5))}`
+			: '';
 		throw new Error(
-			`Timed out waiting for ${label}.${lastError ? ` Last error: ${lastError}.` : ''} Page: ${snapshot} API: ${recentApi}`
+			`Timed out waiting for ${label}.${lastError ? ` Last error: ${lastError}.` : ''} Page: ${snapshot} API: ${recentApi}${recentErrors}`
 		);
 	}
 
@@ -645,23 +669,11 @@ try {
 	 */
 	async function navigateTo(url) {
 		await evalInPage(`(globalThis.__flavorithmNavMarker = true)`).catch(() => {});
-		/** @param {number} timeoutMs */
-		const triggerNavigate = async (timeoutMs) => {
-			const navigated = session.waitForEvent(
-				'Page.frameNavigated',
-				(params) => !params?.frame?.parentId && params?.frame?.url === url,
-				timeoutMs
-			);
-			await session.send('Page.navigate', { url });
-			return navigated;
-		};
-		const committed = await triggerNavigate(4_000).catch(() => null);
-		if (!committed) {
-			await triggerNavigate(8_000);
-		}
-		await session.send('Runtime.disable', {}, 2_000).catch(() => {});
-		await session.send('Runtime.enable', {}, 2_000).catch(() => {});
-		await session.send('Network.enable', {}, 2_000).catch(() => {});
+		const loaded = session
+			.waitForEvent('Page.loadEventFired', () => true, 15_000)
+			.catch(() => null);
+		await session.send('Page.navigate', { url });
+		await loaded;
 		await waitFor(
 			`!globalThis.__flavorithmNavMarker && document.readyState === 'complete' && Boolean(document.querySelector('main#kitchen-content')) && Array.isArray(globalThis.__flavorithmApiLog) && globalThis.__flavorithmApiLog.some((r) => r.url === '/api/auth')`,
 			`app shell mount and hydration on ${url}`,
@@ -771,7 +783,10 @@ try {
 	);
 
 	// Toggle 'Lemon-herb chicken & crispy potatoes' bookmark twice (unsave -> save) to promote it.
-	for (const expectedLabel of ['Save recipe', 'Unsave recipe']) {
+	for (const expectedPrefix of [
+		'Save recipe Lemon-herb chicken',
+		'Unsave recipe Lemon-herb chicken'
+	]) {
 		await evalInPage(`(() => {
 			const card = [...document.querySelectorAll('article.recipe-card')].find((el) =>
 				el.textContent?.includes('Lemon-herb chicken')
@@ -783,13 +798,14 @@ try {
 		})()`);
 		await waitFor(
 			() =>
-				callInPage((label) => {
+				callInPage((prefix) => {
 					const card = [...document.querySelectorAll('article.recipe-card')].find((el) =>
 						el.textContent?.includes('Lemon-herb chicken')
 					);
-					return card?.querySelector('button.save-recipe')?.getAttribute('aria-label') === label;
-				}, expectedLabel),
-			`Lemon-herb chicken bookmark -> ${expectedLabel}`
+					const ariaLabel = card?.querySelector('button.save-recipe')?.getAttribute('aria-label');
+					return typeof ariaLabel === 'string' && ariaLabel.startsWith(prefix);
+				}, expectedPrefix),
+			`Lemon-herb chicken bookmark -> ${expectedPrefix}`
 		);
 	}
 
@@ -884,8 +900,12 @@ try {
 	const benUserId = String(benReg.data.user.id);
 
 	// Enter Alice's API key in Settings.
+	await evalInPage(`(globalThis.__flavorithmApiLog = [])`);
 	await clickButtonByText('Settings & themes', 'aside.sidebar');
-	await waitFor(`Boolean(document.querySelector('#ai-provider-api-key'))`, 'API key input visible');
+	await waitFor(
+		`Boolean(document.querySelector('#ai-provider-api-key')) && Array.isArray(globalThis.__flavorithmApiLog) && globalThis.__flavorithmApiLog.some((r) => r.url.startsWith('/api/models'))`,
+		'API key input visible and Settings catalog loaded'
+	);
 	await setInputValue('#ai-provider-api-key', 'sk-alice-tab-secret');
 	await clickButtonByText('Done', '[role="dialog"]');
 	await waitFor(`!document.querySelector('[role="dialog"]')`, 'Settings closed');
