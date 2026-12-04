@@ -1182,7 +1182,7 @@ async function callGoogle(
 	requestSignal?: AbortSignal
 ) {
 	const hasThinkingOverrides = Boolean(reasoning?.effort || reasoning?.budgetTokens !== undefined);
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		`${PROVIDER_ENDPOINTS.google}/models/${encodeURIComponent(model)}:generateContent`,
 		{
@@ -1220,11 +1220,6 @@ async function callGoogle(
 		'Google',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(response.status, 'Google', errorBody, response.headers.get('retry-after'));
-	}
-	const body = await readJsonResponse(response, 'Google', requestSignal);
 	const candidate = body?.candidates?.[0];
 	const finishReason =
 		typeof candidate?.finishReason === 'string' ? candidate.finishReason.toLowerCase() : '';
@@ -1288,7 +1283,7 @@ async function callOpenAICompatible(
 				{ type: 'image_url', image_url: { url: image.dataUrl, detail: 'low' } }
 			]
 		: prompt;
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		endpoint,
 		{
@@ -1319,16 +1314,6 @@ async function callOpenAICompatible(
 		'AI provider',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'AI provider',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'AI provider', requestSignal);
 	const choice = body?.choices?.[0];
 	const finishReason =
 		typeof choice?.finish_reason === 'string' ? choice.finish_reason.toLowerCase() : '';
@@ -1375,7 +1360,7 @@ async function callAnthropic(
 				{ type: 'text', text: prompt }
 			]
 		: prompt;
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		'https://api.anthropic.com/v1/messages',
 		{
@@ -1411,16 +1396,6 @@ async function callAnthropic(
 		'Anthropic',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Anthropic',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'Anthropic', requestSignal);
 	const stopReason = typeof body?.stop_reason === 'string' ? body.stop_reason.toLowerCase() : '';
 	if (
 		stopReason === 'max_tokens' ||
@@ -1820,7 +1795,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		url,
 		{
@@ -1833,18 +1808,9 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 			signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS)
 		},
 		'recipe search',
-		requestSignal
+		requestSignal,
+		'Recipe search'
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Recipe search',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'recipe search', requestSignal);
 	const results = Array.isArray(body?.web?.results)
 		? body.web.results
 				.flatMap((result: any) => {
@@ -3933,15 +3899,25 @@ function upstreamError(
 	);
 }
 
-async function fetchWithTimeout(
+async function fetchJsonUpstream(
 	fetcher: Fetcher,
 	input: RequestInfo | URL,
 	init: RequestInit,
 	service: string,
-	requestSignal?: AbortSignal
-) {
+	requestSignal?: AbortSignal,
+	upstreamService = service
+): Promise<any> {
+	assertRequestActive(requestSignal);
+	const requestInit =
+		requestSignal && !underlyingFetchers.has(fetcher)
+			? {
+					...init,
+					signal: init.signal ? AbortSignal.any([init.signal, requestSignal]) : requestSignal
+				}
+			: init;
+	let response: Response;
 	try {
-		return await fetcher(input, init);
+		response = await fetcher(input, requestInit);
 	} catch (error) {
 		assertRequestActive(requestSignal);
 		if (error instanceof AIRequestError) throw error;
@@ -3952,22 +3928,20 @@ async function fetchWithTimeout(
 			code: 'upstream_error'
 		});
 	}
-}
-
-async function readErrorPayload(response: Response, requestSignal?: AbortSignal): Promise<unknown> {
-	try {
-		return await response.json();
-	} catch {
-		assertRequestActive(requestSignal);
-		return undefined;
+	if (!response.ok) {
+		let errorBody: unknown;
+		try {
+			errorBody = await response.json();
+		} catch {
+			assertRequestActive(requestSignal);
+		}
+		throw upstreamError(
+			response.status,
+			upstreamService,
+			errorBody,
+			response.headers.get('retry-after')
+		);
 	}
-}
-
-async function readJsonResponse(
-	response: Response,
-	service: string,
-	requestSignal?: AbortSignal
-): Promise<any> {
 	try {
 		return await response.json();
 	} catch {
@@ -4081,7 +4055,7 @@ export async function getSupportedModels(
 	fetcher: Fetcher = fetch,
 	requestSignal?: AbortSignal
 ): Promise<SupportedModelResponse> {
-	const response = await fetchWithTimeout(
+	const body = await fetchJsonUpstream(
 		fetcher,
 		'https://models.dev/api.json',
 		{
@@ -4093,16 +4067,6 @@ export async function getSupportedModels(
 		'Model catalog',
 		requestSignal
 	);
-	if (!response.ok) {
-		const errorBody = await readErrorPayload(response, requestSignal);
-		throw upstreamError(
-			response.status,
-			'Model catalog',
-			errorBody,
-			response.headers.get('retry-after')
-		);
-	}
-	const body = await readJsonResponse(response, 'Model catalog', requestSignal);
 	return transformModelCatalog(body);
 }
 
