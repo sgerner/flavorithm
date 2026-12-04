@@ -48,6 +48,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -354,6 +355,7 @@ function compileServerModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -377,6 +379,7 @@ function compileServerModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
@@ -2057,6 +2060,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2080,6 +2084,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -2491,6 +2496,7 @@ function compileClientScriptModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2515,6 +2521,7 @@ function compileClientScriptModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -3345,6 +3352,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3368,6 +3376,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
