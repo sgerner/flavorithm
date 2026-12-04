@@ -50,6 +50,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -138,8 +139,22 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
 	assert.equal(validateRecipeLink('http://example.com/recipe'), '');
-	assert.match(validateRecipeLink('ftp://example.com/recipe'), /http:\/\/ or https:\/\//);
+	assert.equal(
+		validateRecipeLink('Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'),
+		''
+	);
+	assert.equal(validateRecipeLink('[Lemon Pasta](https://recipes.example.com/lemon-pasta)'), '');
+	assert.match(validateRecipeLink('ftp://invalid.example/recipe'), /http:\/\/ or https:\/\//);
+	assert.match(validateRecipeLink('javascript:alert(1)'), /http:\/\/ or https:\/\//);
 	assert.match(validateRecipeLink('not-a-link'), /http:\/\/ or https:\/\//);
+	assert.match(
+		validateRecipeLink('https://example.com/one https://example.com/two'),
+		/single http:\/\/ or https:\/\/ recipe link/i
+	);
+	assert.match(
+		validateRecipeLink(`https://example.com/${'a'.repeat(2_040)}`),
+		/under 2,048 characters/
+	);
 
 	assert.equal(validateRegistrationName('Ada Lovelace'), '');
 	assert.match(validateRegistrationName('A'), /2 to 80/);
@@ -275,7 +290,10 @@ test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the
 
 // --- SSR compilation & DOM/ARIA resolution helpers ---
 
-const noopComponent = () => {};
+const noopComponent = Object.assign(() => {}, {
+	__esModule: true,
+	default: () => {}
+});
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 function injectScriptHook(svelteSource: string, hookCode: string): string {
@@ -304,8 +322,10 @@ function compileServerModule(
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'./ToggleButton.svelte': noopComponent,
+		'./StatusRegion.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/StatusRegion.svelte': noopComponent,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
@@ -336,6 +356,7 @@ function compileServerModule(
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/status.ts': statusMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -826,6 +847,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		rawImport,
 		`(globalThis as any).__onImportInit?.({
 			markCaptureInvalid() { captureSubmitted = true; error = 'Could not read that link.'; },
+			markCaptureSubmittedOnly() { captureSubmitted = true; error = ''; },
+			markMissingAI() {
+				needsAISettings = true;
+				error = 'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.';
+			},
 			markDraftInvalid() { draftSubmitted = true; }
 		});`
 	);
@@ -856,10 +882,68 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		1,
 		'expected exactly one #recipe-import-title in capture view'
 	);
+	const importUrlInput = getTagById(importCaptureTags, 'import-recipe-url');
+	assert.equal(importUrlInput?.attrs.type, 'text');
+	assert.equal(importUrlInput?.attrs.inputmode, 'url');
+	assert.equal(importUrlInput?.attrs.autocapitalize, 'off');
+	assert.equal(importUrlInput?.attrs.autocorrect, 'off');
+	assert.equal(importUrlInput?.attrs.spellcheck, 'false');
+	assert.equal(importUrlInput?.attrs['aria-invalid'], 'true');
 	assert.equal(
-		getTagById(importCaptureTags, 'import-recipe-url')?.attrs['aria-describedby'],
+		importUrlInput?.attrs['aria-describedby'],
 		'import-source-help import-link-help import-recipe-url-error'
 	);
+
+	importCompiled.sandbox.__onImportInit = (api: { markCaptureSubmittedOnly: () => void }) =>
+		api.markCaptureSubmittedOnly();
+	const shareStringHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const shareStringTags = assertValidRenderedAccessibility(
+		shareStringHtml,
+		'RecipeImport valid share string'
+	);
+	assert.equal(getTagById(shareStringTags, 'import-recipe-url')?.attrs['aria-invalid'], 'false');
+
+	importCompiled.sandbox.__onImportInit = (api: { markMissingAI: () => void }) =>
+		api.markMissingAI();
+	const missingAiHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://blog.example.com/unstructured-chili',
+				text: 'Halve the salt'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(missingAiHtml, 'RecipeImport HTTP 422 missing AI recovery');
+	assert.match(missingAiHtml, /class="secondary full"[^>]*>[\s\S]*Open Settings/);
+
+	importCompiled.sandbox.__onImportInit = undefined;
+	const visionDisabledHtml = render(importCompiled.exports.default, {
+		props: {
+			session: importCompiled.exports.emptyImportSession(),
+			visionSupported: false,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(visionDisabledHtml, 'RecipeImport vision disabled');
+	assert.match(visionDisabledHtml, /class="text-button"[^>]*>Settings<\/button>/);
 
 	importCompiled.sandbox.__onImportInit = (api: { markDraftInvalid: () => void }) =>
 		api.markDraftInvalid();
@@ -1394,7 +1478,7 @@ const pageHookCode = `
 		get authEmailError() { return authEmailError; },
 		get authPasswordError() { return authPasswordError; },
 		get pantryFieldError() { return pantryFieldError; },
-		get toast() { return toast; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
 		addIngredients,
 		dateKey,
 		planRecipe,
@@ -1852,6 +1936,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -1867,6 +1952,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -2080,6 +2166,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		);
 	} finally {
 		dispose();
+		statusMod.resetStatus();
 	}
 });
 
