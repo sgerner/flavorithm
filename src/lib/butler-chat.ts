@@ -332,9 +332,13 @@ export function createButlerChat(options: {
 				const targetMessage = currentMessages.find((entry) => entry.id === message.id);
 				const targetAction = targetMessage?.actions?.find((entry) => entry.id === action.id);
 				if (!targetMessage || !targetAction) return;
-				targetAction.status = 'pending';
+				const superseded = currentMessages.some(
+					(entry) => entry.id > targetMessage.id && entry.role === 'assistant'
+				);
+				const nextStatus = superseded ? 'dismissed' : 'pending';
+				targetAction.status = nextStatus;
 				targetMessage.snapshot = previousSnapshot;
-				action.status = 'pending';
+				action.status = nextStatus;
 				message.snapshot = previousSnapshot;
 				options.setMessages([...currentMessages]);
 				options.setRecipeDrafts(

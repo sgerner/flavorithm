@@ -903,7 +903,24 @@ test('multi-card Basil proposals and Undo stay active across /api/state sync whi
 		true
 	);
 
-	// 8. Owner guard blocks Undo callbacks across account/household switches
+	// 8. Undoing an earlier turn's action after a newer assistant reply arrived marks it dismissed (not pending) and resets history
+	await chat.send('Prepare another thyme card');
+	const turnBeforeFollowup = messages.at(-1)!;
+	await chat.applyAction(turnBeforeFollowup, turnBeforeFollowup.actions![1]!);
+	const undoSupersededTurn = toastBox.undo;
+	assert.equal(turnBeforeFollowup.actions![1]!.status, 'applied');
+	await chat.send('Any quick garnish tips?');
+	assert.equal(turnBeforeFollowup.actions![0]!.status, 'dismissed');
+	assert.ok(undoSupersededTurn);
+	undoSupersededTurn();
+	assert.equal(turnBeforeFollowup.actions![1]!.status, 'dismissed');
+	assert.doesNotMatch(formatButlerMessage(turnBeforeFollowup), /\[User applied:/);
+	assert.equal(
+		kitchen.pantry.some((item) => item.id === 'fresh-thyme'),
+		false
+	);
+
+	// 9. Owner guard blocks Undo callbacks across account/household switches
 	await chat.send('Stock thyme for current owner');
 	const ownerGuardedMessage = messages.at(-1)!;
 	await chat.applyAction(ownerGuardedMessage, ownerGuardedMessage.actions![1]!);

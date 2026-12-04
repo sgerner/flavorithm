@@ -4373,6 +4373,130 @@ test('+page.svelte applyButler coordinates canonical snapshot comparison, owner-
 		assert.equal(api.kitchen.recipes.find((recipe) => recipe.id === pasta.id)?.rating, 5);
 		assert.equal(api.kitchen.preferences.ratings?.[pasta.id], 5);
 		assert.equal(api.kitchen.shopping.find((item) => item.id === 'shop-garlic')?.quantity, 4);
+
+		// 3. End-to-end createButlerChat + +page.svelte applyButler + statusStore Undo resets card & history, preserves disjoint household edit, and enforces owner guard
+		let chatDraft = '';
+		let chatMessages: butlerChatMod.ButlerChatMessage[] = [];
+		let chatRecipeDrafts: Recipe[] = [];
+		let chatBusy = false;
+		let chatApplying = '';
+		let chatError = '';
+		let chatFailedPrompt = '';
+		const chat = butlerChatMod.createButlerChat({
+			getKitchen: () => api.kitchen,
+			getOwner: () => (api.user ? `${api.user.id}:${api.user.householdId}` : 'guest:'),
+			isWorking: () => chatBusy || Boolean(chatApplying),
+			getDraft: () => chatDraft,
+			setDraft: (value) => {
+				chatDraft = value;
+			},
+			getMessages: () => chatMessages,
+			setMessages: (value) => {
+				chatMessages = value;
+			},
+			getRecipeDrafts: () => chatRecipeDrafts,
+			setRecipeDrafts: (value) => {
+				chatRecipeDrafts = value;
+			},
+			setBusy: (value) => {
+				chatBusy = value;
+			},
+			setApplying: (value) => {
+				chatApplying = value;
+			},
+			setError: (value) => {
+				chatError = value;
+			},
+			getFailedPrompt: () => chatFailedPrompt,
+			setFailedPrompt: (value) => {
+				chatFailedPrompt = value;
+			},
+			apply: (commands, expectedSnapshot, onUndo) =>
+				api.applyButler(commands, expectedSnapshot, onUndo),
+			request: async () => ({
+				reply: 'Here is the herb bean stew proposal.',
+				commands: [{ type: 'recipe.upsert', recipe: stew }]
+			})
+		});
+
+		await chat.send('Propose the herb bean stew');
+		await flushEffects();
+		const chatTurn = chatMessages.at(-1)!;
+		assert.equal(chatTurn.actions?.[0]?.status, 'pending');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			true
+		);
+
+		await chat.applyAction(chatTurn, chatTurn.actions![0]!);
+		await flushEffects();
+		assert.equal(chatError, '');
+		assert.equal(chatTurn.actions![0]!.status, 'applied');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			false
+		);
+		assert.match(
+			butlerChatMod.pairButlerHistory(chatMessages, butlerChatMod.formatButlerMessage)[1]
+				?.content ?? '',
+			/\[User applied:/
+		);
+
+		// Partner adds a disjoint shopping item before Undo is clicked
+		api.kitchen = {
+			...api.kitchen,
+			shopping: [
+				...api.kitchen.shopping,
+				{
+					id: 'partner-lemons',
+					name: 'lemons',
+					quantity: 3,
+					unit: 'each',
+					checked: false
+				}
+			]
+		};
+		await flushEffects();
+
+		const chatToastUndo = readToastUndo();
+		assert.equal(typeof chatToastUndo, 'function');
+		chatToastUndo!();
+		await flushEffects();
+
+		assert.equal(
+			api.kitchen.recipes.some((entry) => entry.id === stew.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((entry) => entry.id === 'partner-lemons'),
+			true
+		);
+		assert.equal(chatTurn.actions![0]!.status, 'pending');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			true
+		);
+		assert.doesNotMatch(
+			butlerChatMod.pairButlerHistory(chatMessages, butlerChatMod.formatButlerMessage)[1]
+				?.content ?? '',
+			/\[User applied:/
+		);
+
+		// Switching account/household owner invalidates pending Undo across both statusStore and ButlerChat
+		await chat.send('Propose the stew once more');
+		await flushEffects();
+		const secondTurn = chatMessages.at(-1)!;
+		await chat.applyAction(secondTurn, secondTurn.actions![0]!);
+		await flushEffects();
+		assert.equal(secondTurn.actions![0]!.status, 'applied');
+		api.user = {
+			id: 'user-2',
+			name: 'Blair',
+			email: 'blair@example.com',
+			householdId: 'house-2'
+		};
+		await flushEffects();
+		assert.equal(readToastUndo(), null);
 	} finally {
 		harness.dispose();
 	}
