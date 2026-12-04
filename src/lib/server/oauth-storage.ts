@@ -297,16 +297,6 @@ export function consumeHostedOAuthTransaction(
 	};
 }
 
-export function consumeChatGPTPairing(userId: string, id: string): string | null {
-	const row = db
-		.prepare(
-			'DELETE FROM chatgpt_oauth_pairings WHERE id = ? AND user_id = ? RETURNING expires_at, envelope'
-		)
-		.get(id, userId) as { expires_at: number; envelope: string } | undefined;
-	if (!row || row.expires_at <= Date.now()) return null;
-	return decryptHostedPending(userId, id, row.envelope, 'local');
-}
-
 export function encryptChatGPTCredentials(
 	userId: string,
 	accountId: string,

@@ -151,17 +151,24 @@
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
-	import { rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+	import {
+		DIET_OPTIONS,
+		evaluateRecipeConflicts,
+		normalizeDiet,
+		rankPantryRecipes,
+		rankRecipes
+	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
-		filterTabScrollTarget,
-		filterTabsOverflow,
 		finalizeManualRecipe,
 		hasActiveRecipeFilters,
 		insertRecipes,
 		MAX_RECIPES,
-		resetRecipeFilterState
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		resetRecipeFilterState,
+		scrollActiveFilterTab
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -275,17 +282,50 @@
 	let showHiddenRecipes = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
-	let filterOverflow = $state({ left: false, right: false });
+	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
 	function syncFilterOverflow() {
-		if (!filterTabs) {
-			filterOverflow = { left: false, right: false };
-			return;
-		}
-		filterOverflow = filterTabsOverflow({
-			scrollLeft: filterTabs.scrollLeft,
-			clientWidth: filterTabs.clientWidth,
-			scrollWidth: filterTabs.scrollWidth
+		filterOverflow = measureFilterTabsOverflow(filterTabs);
+	}
+	function bindFilterTabsStrip(options: {
+		getContainer: () => HTMLDivElement | null;
+		getTargetKey: () => string | null;
+		datasetKey: 'filter' | 'category';
+		syncOverflow: () => void;
+		resetOverflow: () => void;
+	}) {
+		$effect(() => {
+			const container = options.getContainer();
+			const targetKey = options.getTargetKey();
+			if (!container || targetKey === null) return;
+			let cancelled = false;
+			void tick().then(() => {
+				if (cancelled || options.getContainer() !== container) return;
+				scrollActiveFilterTab(container, {
+					datasetKey: options.datasetKey,
+					targetKey,
+					reducedMotion: prefersReducedMotion()
+				});
+				options.syncOverflow();
+			});
+			return () => {
+				cancelled = true;
+			};
+		});
+		$effect(() => {
+			const container = options.getContainer();
+			if (!container || typeof window === 'undefined') {
+				options.resetOverflow();
+				return;
+			}
+			return observeFilterTabsOverflow(container, options.syncOverflow, {
+				isCurrent: () => options.getContainer() === container,
+				env: {
+					window,
+					document: typeof document !== 'undefined' ? document : undefined,
+					ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+				}
+			});
 		});
 	}
 	function resetRecipeFilters() {
@@ -296,64 +336,27 @@
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentFilter = filter;
-		const currentHidden = showHiddenRecipes;
-		const preferred = lastActivePill;
-		const container = filterTabs;
-		if ((currentPage !== 'discover' && currentPage !== 'saved') || !container) return;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || filterTabs !== container) return;
-			const targetKey =
-				preferred === 'hidden' && currentHidden
-					? 'hidden'
-					: currentFilter !== DEFAULT_RECIPE_FILTER
-						? currentFilter
-						: currentHidden
-							? 'hidden'
-							: DEFAULT_RECIPE_FILTER;
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.filter === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncFilterOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = filterTabs;
-		if (!container || typeof window === 'undefined') return;
-		syncFilterOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncFilterOverflow()) : null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncFilterOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (filterTabs === container) syncFilterOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncFilterOverflow);
-		};
+	bindFilterTabsStrip({
+		getContainer: () => filterTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentFilter = filter;
+			const currentHidden = showHiddenRecipes;
+			const preferred = lastActivePill;
+			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
+			return preferred === 'hidden' && currentHidden
+				? 'hidden'
+				: currentFilter !== DEFAULT_RECIPE_FILTER
+					? currentFilter
+					: currentHidden
+						? 'hidden'
+						: DEFAULT_RECIPE_FILTER;
+		},
+		datasetKey: 'filter',
+		syncOverflow: syncFilterOverflow,
+		resetOverflow: () => {
+			filterOverflow = measureFilterTabsOverflow(null);
+		}
 	});
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
@@ -438,7 +441,7 @@
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
+		quizDiet = normalizeDiet(kitchen.preferences.diet);
 		quizAllergies = kitchen.preferences.allergies;
 		formSubmitted = false;
 		modal = 'onboarding';
@@ -537,7 +540,7 @@
 			maxTime: quizTime,
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
-			diet: quizDiet,
+			diet: normalizeDiet(quizDiet),
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
@@ -1015,9 +1018,13 @@
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
 		}
-		return filter === 'For you'
-			? rankRecipes(matches, kitchen.pantry, kitchen.preferences)
-			: matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+		if (filter === 'For you') {
+			const includeConflicts = page === 'saved' || Boolean(query.trim());
+			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+				includeConflicts
+			});
+		}
+		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
 	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
@@ -1043,74 +1050,25 @@
 		)
 	);
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
-	let pantryCategoryOverflow = $state({ left: false, right: false });
+	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 	function syncPantryCategoryOverflow() {
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentCategory = pantryCategory;
-		const _categories = pantryCategories;
-		const container = pantryCategoryTabs;
-		if (currentPage !== 'pantry' || !container) return;
-		void _categories;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || pantryCategoryTabs !== container) return;
-			const targetKey = currentCategory.trim().toLowerCase() || 'all';
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.category === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncPantryCategoryOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = pantryCategoryTabs;
-		if (!container || typeof window === 'undefined') {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
+	bindFilterTabsStrip({
+		getContainer: () => pantryCategoryTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentCategory = pantryCategory;
+			const categories = pantryCategories;
+			if (currentPage !== 'pantry') return null;
+			void categories.length;
+			return currentCategory.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'category',
+		syncOverflow: syncPantryCategoryOverflow,
+		resetOverflow: () => {
+			pantryCategoryOverflow = measureFilterTabsOverflow(null);
 		}
-		syncPantryCategoryOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined'
-				? new ResizeObserver(() => syncPantryCategoryOverflow())
-				: null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncPantryCategoryOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncPantryCategoryOverflow);
-		};
 	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
@@ -2284,11 +2242,44 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
+	type ResetChatGPTConnectionOptions = {
+		advanceAttempt?: boolean;
+		clearActive?: boolean;
+		stopPoll?: boolean;
+		closePopup?: boolean;
+	};
+	function resetChatGPTConnectionAttempt(options: ResetChatGPTConnectionOptions = {}) {
+		if (options.advanceAttempt) connectionAttempt++;
+		if (options.clearActive) connectionActive = false;
+		if (options.stopPoll) {
+			connectionPoll?.stop();
+			connectionPoll = undefined;
+		}
+		if (options.closePopup) {
+			connectionPopup?.close();
+			connectionPopup = null;
+		}
+		connectionBusy = false;
+		chatGPTAuthorizationUrl = '';
+		chatGPTDevice = null;
+	}
+	async function cancelPendingChatGPTDevice(loginId: string | undefined, owner?: string) {
+		if (!loginId || !user || (owner !== undefined && user.id !== owner)) return;
+		try {
+			await request('/api/connections/chatgpt', { action: 'cancel', loginId });
+		} catch {
+			/* Session expiry also prevents pending authorization from saving credentials. */
+		}
+	}
 	function clearAIConnectionState() {
-		connectionAttempt++;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
 		aiController?.abort();
 		aiController = undefined;
-		connectionActive = false;
 		apiKey = '';
 		providers = [];
 		accountModels = [];
@@ -2296,13 +2287,6 @@
 		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>) {
@@ -2467,25 +2451,17 @@
 	async function changeConnection(providerId?: string) {
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
 		if (providerId && providerId !== kitchen.preferences.provider) {
 			apiKey = '';
 			kitchen.preferences.provider = providerId;
 		}
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (currentDevice && user) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		void cancelPendingChatGPTDevice(currentDevice?.loginId);
 		kitchen.preferences.model = '';
 		kitchen.preferences.reasoning = undefined;
 		accountModels = [];
@@ -2502,7 +2478,12 @@
 			return;
 		}
 		const currentDevice = chatGPTDevice;
-		const attempt = ++connectionAttempt;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		const attempt = connectionAttempt;
 		const owner = user.id;
 		const previousAccountId = kitchen.preferences.chatgptAccountId;
 		const previousModel = kitchen.preferences.model;
@@ -2532,20 +2513,9 @@
 			}
 			return true;
 		};
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		if (currentDevice) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		void cancelPendingChatGPTDevice(currentDevice?.loginId, owner);
 		connectionActive = true;
 		connectionBusy = true;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		error = '';
 		const popup =
 			chatGPT.mode === 'device'
@@ -2554,6 +2524,59 @@
 		connectionPopup = popup;
 		const isCurrentInSettings = () =>
 			attempt === connectionAttempt && user?.id === owner && modal === 'settings';
+		function startChatGPTPoll<T>(config: {
+			intervalMs: number;
+			expiresAt: number;
+			timeoutMessage: string;
+			closePopupOnStop?: boolean;
+			shouldRetryError?: (error: unknown, expired: boolean) => boolean;
+			requestPoll: () => Promise<T>;
+			onPollResult: (value: T, stop: () => void) => Promise<boolean>;
+		}) {
+			return startConnectionPoll({
+				intervalMs: config.intervalMs,
+				expiresAt: config.expiresAt,
+				attempt,
+				getAttempt: () => connectionAttempt,
+				owner,
+				getOwner: () => user?.id,
+				isOpen: () => modal === 'settings',
+				poll: async ({ expired, stop }) => {
+					try {
+						const pollValue = await config.requestPoll();
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (await config.onPollResult(pollValue, stop)) {
+							return false;
+						}
+						if (expired) {
+							stop();
+							resetChatGPTConnectionAttempt({
+								clearActive: true,
+								closePopup: config.closePopupOnStop
+							});
+							error = config.timeoutMessage;
+							return false;
+						}
+					} catch (e) {
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (config.shouldRetryError?.(e, expired)) return;
+						stop();
+						resetChatGPTConnectionAttempt({
+							clearActive: true,
+							closePopup: config.closePopupOnStop
+						});
+						error = (e as Error).message;
+						return false;
+					}
+				}
+			});
+		}
 		try {
 			const previousAccounts = new Map(chatGPT.accounts.map((a) => [a.id, a.updatedAt]));
 			const previous = JSON.stringify(chatGPT.accounts);
@@ -2565,78 +2588,45 @@
 			if (!isCurrentInSettings()) {
 				popup?.close();
 				if (connectionPopup === popup) connectionPopup = null;
-				if (result?.kind === 'device' && user?.id === owner) {
-					void request('/api/connections/chatgpt', {
-						action: 'cancel',
-						loginId: result.loginId
-					}).catch(() => {});
+				if (result?.kind === 'device') {
+					void cancelPendingChatGPTDevice(result.loginId, owner);
 				}
 				return;
 			}
 			if (result.kind === 'device') {
 				chatGPTDevice = result;
-				connectionPoll = startConnectionPoll({
+				connectionPoll = startChatGPTPoll({
 					intervalMs: result.interval * 1000,
 					expiresAt: result.expiresAt,
-					attempt,
-					getAttempt: () => connectionAttempt,
-					owner,
-					getOwner: () => user?.id,
-					isOpen: () => modal === 'settings',
-					poll: async ({ expired, stop }) => {
-						try {
-							const connected = await request('/api/connections/chatgpt', {
-								action: 'poll',
-								loginId: result.loginId
-							});
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							if (connected.connected) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								await refreshConnections();
-								if (attempt !== connectionAttempt || user?.id !== owner) return false;
-								if (!(await applyConnectedPreferences(connected.accountId))) return false;
-								notify(
-									kitchen.preferences.model
-										? 'ChatGPT reconnected.'
-										: 'ChatGPT connected. Choose a model.'
-								);
-								return false;
-							}
-							if (expired) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								error = 'ChatGPT authorization expired. Start again.';
-								return false;
-							}
-						} catch (e) {
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							const status = (e as { status?: number }).status;
-							// Keep the original login alive through brief deployment/network outages.
-							if (
-								chatGPTDevice &&
-								!expired &&
-								Date.now() < result.expiresAt &&
-								(status === undefined || status === 429 || status >= 500)
-							)
-								return;
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTDevice = null;
-							error = (e as Error).message;
-							return false;
-						}
+					timeoutMessage: 'ChatGPT authorization expired. Start again.',
+					// Keep the original login alive through brief deployment/network outages.
+					shouldRetryError: (e, expired) => {
+						const status = (e as { status?: number }).status;
+						return Boolean(
+							chatGPTDevice &&
+							!expired &&
+							Date.now() < result.expiresAt &&
+							(status === undefined || status === 429 || status >= 500)
+						);
+					},
+					requestPoll: () =>
+						request('/api/connections/chatgpt', {
+							action: 'poll',
+							loginId: result.loginId
+						}),
+					onPollResult: async (connected, stop) => {
+						if (!connected.connected) return false;
+						stop();
+						resetChatGPTConnectionAttempt({ clearActive: true });
+						await refreshConnections();
+						if (attempt !== connectionAttempt || user?.id !== owner) return true;
+						if (!(await applyConnectedPreferences(connected.accountId))) return true;
+						notify(
+							kitchen.preferences.model
+								? 'ChatGPT reconnected.'
+								: 'ChatGPT connected. Choose a model.'
+						);
+						return true;
 					}
 				});
 				return;
@@ -2646,107 +2636,60 @@
 			if (connectionPopup) connectionPopup.location.href = result.authorizationUrl;
 			const expiresAt =
 				typeof result.expiresAt === 'number' ? result.expiresAt : Date.now() + CHATGPT_OAUTH_TTL_MS;
-			connectionPoll = startConnectionPoll({
+			connectionPoll = startChatGPTPoll({
 				intervalMs: CHATGPT_OAUTH_POLL_INTERVAL_MS,
 				expiresAt,
-				attempt,
-				getAttempt: () => connectionAttempt,
-				owner,
-				getOwner: () => user?.id,
-				isOpen: () => modal === 'settings',
-				poll: async ({ expired, stop }) => {
-					try {
-						await refreshConnections();
-						if (!isCurrentInSettings()) {
-							stop();
-							return false;
-						}
-						const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
-						if (connectionChanged || connectionPopup?.closed) {
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							const account = chatGPT.accounts.find(
-								(a) =>
-									a.id !== HOST_CONNECTION_ID &&
-									a.connected &&
-									(accountId
-										? a.id === accountId
-										: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
-							);
-							if (account && connectionChanged) {
-								connectionPopup?.close();
-								connectionPopup = null;
-								if (!(await applyConnectedPreferences(account.id))) return false;
-								notify(
-									!account.planEnabled
-										? 'ChatGPT signed in. Enable plan usage to generate recipes.'
-										: kitchen.preferences.model
-											? 'ChatGPT reconnected.'
-											: 'ChatGPT connected. Choose a model to cook with your plan.'
-								);
-							} else if (!connectionChanged) {
-								connectionPopup = null;
-								notify('The authorization window closed. Your previous connection is unchanged.');
-							}
-							return false;
-						}
-						if (expired) {
-							stop();
-							connectionPopup?.close();
-							connectionPopup = null;
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							error = 'The connection window timed out. Try connecting again.';
-							return false;
-						}
-					} catch (e) {
-						stop();
-						if (!isCurrentInSettings()) return false;
+				timeoutMessage: 'The connection window timed out. Try connecting again.',
+				closePopupOnStop: true,
+				requestPoll: () => refreshConnections(),
+				onPollResult: async (_value, stop) => {
+					const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
+					if (!connectionChanged && !connectionPopup?.closed) return false;
+					stop();
+					resetChatGPTConnectionAttempt({ clearActive: true });
+					const account = chatGPT.accounts.find(
+						(a) =>
+							a.id !== HOST_CONNECTION_ID &&
+							a.connected &&
+							(accountId
+								? a.id === accountId
+								: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
+					);
+					if (account && connectionChanged) {
 						connectionPopup?.close();
 						connectionPopup = null;
-						connectionActive = false;
-						connectionBusy = false;
-						chatGPTAuthorizationUrl = '';
-						chatGPTDevice = null;
-						error = (e as Error).message;
-						return false;
+						if (!(await applyConnectedPreferences(account.id))) return true;
+						notify(
+							!account.planEnabled
+								? 'ChatGPT signed in. Enable plan usage to generate recipes.'
+								: kitchen.preferences.model
+									? 'ChatGPT reconnected.'
+									: 'ChatGPT connected. Choose a model to cook with your plan.'
+						);
+					} else if (!connectionChanged) {
+						connectionPopup = null;
+						notify('The authorization window closed. Your previous connection is unchanged.');
 					}
+					return true;
 				}
 			});
 		} catch (e) {
 			popup?.close();
 			if (connectionPopup === popup) connectionPopup = null;
 			if (!isCurrentInSettings()) return;
-			connectionActive = false;
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt({ clearActive: true });
 			error = (e as Error).message;
 		}
 	}
 	async function cancelChatGPTDevice() {
 		const current = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (current && user) {
-			try {
-				await request('/api/connections/chatgpt', { action: 'cancel', loginId: current.loginId });
-			} catch {
-				/* Session expiry also prevents pending authorization from saving credentials. */
-			}
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		await cancelPendingChatGPTDevice(current?.loginId);
 	}
 	async function copyChatGPTDeviceCode() {
 		if (!chatGPTDevice) return;
@@ -2779,9 +2722,7 @@
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt();
 		}
 	}
 	function hasPersonalAIReady() {
@@ -2944,7 +2885,10 @@
 		);
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
-				preferences: kitchen.preferences,
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
@@ -3025,7 +2969,15 @@
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
 		const context = JSON.stringify({
 			...JSON.parse(snapshot),
-			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark },
+			preferences: {
+				diet: normalizeDiet(diet),
+				allergies,
+				maxTime,
+				complexity,
+				cuisines,
+				theme,
+				dark
+			},
 			today: dateKey(new Date()),
 			availableThemes: themes,
 			recipeDrafts,
@@ -4149,6 +4101,10 @@
 		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
+	function clearActiveInvite() {
+		currentInviteId = '';
+		inviteCode = '';
+	}
 	function applyHouseholdRoster(data: {
 		members?: HouseholdMember[];
 		invites?: HouseholdInvite[];
@@ -4161,14 +4117,24 @@
 			currentInviteId &&
 			!householdInvites.some((invite) => invite.inviteId === currentInviteId)
 		) {
-			currentInviteId = '';
-			inviteCode = '';
+			clearActiveInvite();
 		}
 	}
 	async function refreshHousehold() {
 		const data = await request('/api/household');
 		applyHouseholdRoster(data);
 		return data;
+	}
+	async function runHouseholdMutation(action: () => Promise<unknown>) {
+		householdBusy = true;
+		error = '';
+		try {
+			await action();
+		} catch (e) {
+			error = (e as Error).message;
+		} finally {
+			householdBusy = false;
+		}
 	}
 	async function household() {
 		mobileNav = false;
@@ -4177,49 +4143,28 @@
 			return;
 		}
 		modal = 'household';
-		error = '';
-		householdBusy = true;
-		try {
-			await refreshHousehold();
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		await runHouseholdMutation(refreshHousehold);
 	}
 	async function invite() {
 		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
+		await runHouseholdMutation(async () => {
 			const result = await request('/api/household', { action: 'createInvite' });
 			inviteCode = result.inviteCode;
 			currentInviteId = result.inviteId;
 			await refreshHousehold();
 			notify('Invite ready. Share it with someone you cook with.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function revokeInvite(inviteId: string) {
 		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
+		await runHouseholdMutation(async () => {
 			await request('/api/household', { action: 'revokeInvite', inviteId });
 			if (currentInviteId === inviteId) {
-				currentInviteId = '';
-				inviteCode = '';
+				clearActiveInvite();
 			}
 			await refreshHousehold();
 			notify('Invitation revoked.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	function askRemoveMember(member: HouseholdMember) {
 		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
@@ -4230,22 +4175,17 @@
 	}
 	async function confirmRemoveMember() {
 		if (householdBusy || !canManageHousehold || !memberToRemove) return;
-		householdBusy = true;
-		error = '';
-		try {
+		const memberId = memberToRemove.id;
+		await runHouseholdMutation(async () => {
 			await request('/api/household', {
 				action: 'removeMember',
-				memberId: memberToRemove.id
+				memberId
 			});
 			await refreshHousehold();
 			modal = 'household';
 			memberToRemove = null;
 			notify('Member removed from the household.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function openLeaveHousehold() {
 		if (householdBusy) return;
@@ -4271,6 +4211,45 @@
 			householdBusy = false;
 		}
 	}
+	async function executeHouseholdTransition(
+		mutateHousehold: () => Promise<{
+			members?: HouseholdMember[];
+			invites?: HouseholdInvite[];
+			canManage?: boolean;
+		}>,
+		afterMutated?: () => void
+	) {
+		let mutated = false;
+		syncing = true;
+		try {
+			clearTimeout(saveTimer);
+			await flushKitchen();
+			await runHouseholdTransition({
+				mutateHousehold,
+				onMutated: () => {
+					mutated = true;
+					kitchenSync?.clearContext();
+					clearPendingAIState();
+					clearAIConnectionState();
+					clearHouseholdViewState();
+					stateEtag = null;
+					kitchen = createNewUserState();
+					joinCode = '';
+					clearActiveInvite();
+					afterMutated?.();
+				},
+				refreshAuth,
+				fetchState: () => request('/api/state'),
+				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+				applyRoster: applyHouseholdRoster
+			});
+		} catch (e) {
+			if (mutated) modal = 'household';
+			throw e;
+		} finally {
+			syncing = false;
+		}
+	}
 	async function join(eventOrConfirm?: SubmitEvent | boolean) {
 		if (
 			eventOrConfirm &&
@@ -4291,54 +4270,29 @@
 		}
 		formSubmitted = false;
 		householdBusy = true;
-		let joinedHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () =>
-					request('/api/household', {
-						action: 'join',
-						code: joinCode.trim(),
-						...(confirmed ? { confirmReplace: true } : {})
-					}),
-				onMutated: () => {
-					joinedHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
+			await executeHouseholdTransition(() =>
+				request('/api/household', {
+					action: 'join',
+					code: joinCode.trim(),
+					...(confirmed ? { confirmReplace: true } : {})
+				})
+			);
 			modal = 'household';
-			syncing = false;
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
-			syncing = false;
 			const err = e as Error & { status?: number; code?: string };
 			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
 				error = '';
 				modal = 'confirmJoin';
 				return;
 			}
-			if (joinedHousehold) modal = 'household';
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
 				focusFirstInvalid(dialogFormEl);
 			}
 		} finally {
-			syncing = false;
 			householdBusy = false;
 		}
 	}
@@ -4416,10 +4370,7 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
-		if (modal === 'household') {
-			inviteCode = '';
-			currentInviteId = '';
-		}
+		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
@@ -4902,40 +4853,18 @@
 		busy = true;
 		householdBusy = true;
 		error = '';
-		let leftHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () => request('/api/household', { action: 'leave' }),
-				onMutated: () => {
-					leftHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
+			await executeHouseholdTransition(
+				() => request('/api/household', { action: 'leave' }),
+				() => {
 					memberToRemove = null;
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
-			syncing = false;
+				}
+			);
 			modal = '';
 			notify('You now have your own kitchen.');
 		} catch (e) {
-			syncing = false;
-			if (leftHousehold) modal = 'household';
 			error = (e as Error).message;
 		} finally {
-			syncing = false;
 			busy = false;
 			householdBusy = false;
 		}
@@ -5463,8 +5392,18 @@
 							</div>
 						</div>
 					{/if}
+					{#if normalizeDiet(kitchen.preferences.diet) !== 'none' || Boolean(kitchen.preferences.allergies.trim())}
+						<p class="discover-scope-note">
+							Dietary and allergy filtering scans ingredients and tags only — recipe steps and notes
+							are not scanned. Always check package labels before cooking.
+						</p>
+					{/if}
 					<div class="recipe-grid">
-						{#each recipes as recipe, i (recipe.id)}<article
+						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}
+							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
@@ -5506,6 +5445,13 @@
 											selected = recipe;
 										}}>{recipe.title}<ArrowUpRight size={18} /></button
 									>
+									{#if conflict.hasConflict}<div class="card-conflict-warning">
+											<span class="conflict-pill">{conflict.badge}</span>
+											<span
+												>{conflict.summary} · Ingredients/tags only (steps &amp; notes not scanned); check
+												labels before cooking.</span
+											>
+										</div>{/if}
 									<p>{recipe.description}</p>
 									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
@@ -5688,7 +5634,7 @@
 											(pantryCategory =
 												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-											class="category-count"
+											class="filter-count"
 											>{category.count}<span class="visually-hidden"
 												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 											></span
@@ -5898,7 +5844,7 @@
 												></span
 											>
 										</span><span class="pantry-amount"
-											>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+											>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 										><span class="pantry-expiry"
 											><small
 												class="expiry-badge"
@@ -6316,8 +6262,7 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{formatRecipeQuantity(item.quantity)}
-										{item.unit}<button
+										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}
@@ -6398,6 +6343,7 @@
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
+		preferences={kitchen.preferences}
 		initialServings={selectedMealServings ?? selected.servings}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
@@ -6521,24 +6467,20 @@
 							>{/each}
 					</div>
 				</fieldset>
-				<details class="quiz-dietary">
+				<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
 					<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 					<FormField id="onboarding-diet" label="Dietary style">
 						{#snippet children(field)}
 							<select bind:value={quizDiet} {...field}
-								><option value="none">No dietary restriction</option><option value="vegetarian"
-									>Vegetarian</option
-								><option value="vegan">Vegan</option><option value="pescatarian">Pescatarian</option
-								><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-									>Dairy-free</option
-								></select
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
 					<FormField
 						id="onboarding-allergies"
 						label="Allergies or ingredients to avoid"
-						help="These guide generation. Check ingredients and labels before cooking."
+						help="Culinary guidance for discovery and generation (checks ingredients and tags only, not steps or notes). Check package labels before cooking."
 					>
 						{#snippet children(field)}
 							<input
@@ -6772,11 +6714,14 @@
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select bind:value={kitchen.preferences.diet} {...field}
-								><option value="none">A bit of everything</option><option>Vegetarian</option><option
-									>Vegan</option
-								><option>Pescatarian</option><option>Gluten-free</option><option>Low-carb</option
-								></select
+							<select
+								bind:value={
+									() => normalizeDiet(kitchen.preferences.diet),
+									(value) => (kitchen.preferences.diet = normalizeDiet(value))
+								}
+								{...field}
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
@@ -6784,7 +6729,7 @@
 				<FormField
 					id="generate-allergies"
 					label="Allergies & ingredients to avoid"
-					help="Check all ingredients and substitutions against your allergies before cooking."
+					help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
 				>
 					{#snippet children(field)}
 						<input
@@ -7549,7 +7494,10 @@
 		{:else if modal === 'pickRecipe'}
 			<h2>Choose a recipe</h2>
 			<div class="pick-list">
-				{#each kitchen.recipes as recipe}<button
+				{#each kitchen.recipes as recipe}{@const conflict = evaluateRecipeConflicts(
+						recipe,
+						kitchen.preferences
+					)}<button
 						type="button"
 						use:recipeCover={recipe}
 						onclick={() => choosePickedRecipe(recipe)}
@@ -7560,7 +7508,12 @@
 							height="60"
 							loading="lazy"
 							decoding="async"
-						/><span><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+						/><span
+							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+									><span class="conflict-pill">{conflict.badge}</span>
+									{conflict.summary} · Check labels</small
+								>{/if}</span
 						><Plus size={17} /></button
 					>{/each}
 			</div>
@@ -7739,12 +7692,6 @@
 		min-width: 44px;
 		min-height: 44px;
 	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
-	}
 	.pantry-summary-meta {
 		display: flex;
 		align-items: center;
@@ -7845,6 +7792,15 @@
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
+	}
+	.discover-scope-note {
+		padding: 10px 14px;
+		margin: 0 0 18px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		color: var(--ink);
+		font-size: 13px;
+		line-height: 1.5;
 	}
 	.discover-pantry-actions {
 		display: flex;
@@ -8321,6 +8277,38 @@
 		min-height: 44px;
 		padding-inline: 6px;
 	}
+	.card-conflict-warning {
+		margin-top: 8px;
+		padding: 7px 9px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 13px;
+		line-height: 1.5;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+	}
+	.conflict-pill {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+	}
+	.pick-list small.picker-conflict-warning {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		margin-top: 6px;
+		color: var(--danger-ink);
+		font-size: 12px;
+		line-height: 1.45;
+	}
 	.staged-scan {
 		display: flex;
 		align-items: center;
@@ -8345,5 +8333,11 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		min-width: 0;
+	}
+	@media (forced-colors: active) {
+		.card-conflict-warning,
+		.conflict-pill {
+			border: 1px solid CanvasText;
+		}
 	}
 </style>
