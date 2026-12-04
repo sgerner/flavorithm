@@ -10,6 +10,7 @@ import { render } from 'svelte/server';
 import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -27,6 +28,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -394,6 +396,7 @@ const coreModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
@@ -786,6 +789,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
@@ -798,6 +802,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
+				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/butler.ts': butlerMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
