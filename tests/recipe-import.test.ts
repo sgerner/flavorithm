@@ -1210,6 +1210,7 @@ test('RecipeImport disables Create recipe draft and Return to reviewed draft and
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
