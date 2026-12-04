@@ -2,8 +2,14 @@ import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
-import type { RequestHandler } from './$types';
-import { AIRequestError, parseAIRequest, runAIRequest, validateAIRequest } from '#lib/server/ai.ts';
+import type { RequestEvent } from './$types';
+import {
+	AIRequestError,
+	parseAIRequest,
+	runAIRequest,
+	validateAIRequest,
+	type SecureRecipePageFetcher
+} from '#lib/server/ai.ts';
 import {
 	ApiError,
 	assertIdentityPreconditions,
@@ -13,7 +19,11 @@ import {
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
-export const POST: RequestHandler = async (event) => {
+export type AIRouteOptions = {
+	pageFetcher?: SecureRecipePageFetcher;
+};
+
+export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) => {
 	let user: NonNullable<typeof event.locals.user> | null = null;
 	let usingHostAI = false;
 	let hostTarget: { userId: string; accountId: string } | null = null;
@@ -127,6 +137,35 @@ export const POST: RequestHandler = async (event) => {
 				signal: event.request.signal,
 				requireRouteConnectionId: true
 			});
+			if (parsed.action === 'capture') {
+				const result = await runAIRequest(
+					body,
+					event.fetch,
+					options.pageFetcher,
+					undefined,
+					event.request.signal,
+					consumeQuotaOnce,
+					(execute) =>
+						withChatGPTConnection(
+							targetUserId,
+							targetAccountId,
+							event.fetch,
+							(resolved) =>
+								execute(
+									{
+										accessToken: resolved.accessToken,
+										codex: resolved.codex,
+										catalogFetcher: event.fetch
+									},
+									resolved.fetcher
+								),
+							{ sharedHost: usingHostAI }
+						)
+				);
+				return Response.json(result, {
+					headers: { 'cache-control': 'no-store' }
+				});
+			}
 			consumeQuotaOnce();
 			const result = await withChatGPTConnection(
 				targetUserId,
@@ -136,7 +175,7 @@ export const POST: RequestHandler = async (event) => {
 					runAIRequest(
 						body,
 						resolved.fetcher,
-						undefined,
+						options.pageFetcher,
 						{
 							accessToken: resolved.accessToken,
 							codex: resolved.codex,
@@ -160,7 +199,7 @@ export const POST: RequestHandler = async (event) => {
 			await runAIRequest(
 				body,
 				event.fetch,
-				undefined,
+				options.pageFetcher,
 				undefined,
 				event.request.signal,
 				consumeQuotaOnce
