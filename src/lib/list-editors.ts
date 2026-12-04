@@ -226,7 +226,7 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 
 export function shoppingSourceLabel(sourceKey?: string): string {
 	if (sourceKey?.startsWith('recipe:')) return 'Recipe';
-	if (sourceKey?.startsWith('week:')) return 'Meal plan';
+	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
 	return 'Added by you';
 }
 

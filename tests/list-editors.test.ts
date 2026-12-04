@@ -346,6 +346,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -415,6 +416,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 			throw new Error(`Unexpected PantryView SSR import ${id}`);
 		},
 		Date,
+		Set,
 		Number,
 		String,
 		Boolean,
@@ -491,6 +493,50 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 	assert.match(html, /class="pantry-amount[^"]*">0\.33 bunch<\/span>/);
 	assert.doesNotMatch(html, /0\.333333/);
 	assert.match(html, /id="pantry-name-beans-1"[^>]*class="[^"]*pantry-name-input[^"]*"/);
+	assert.equal(listEditorsMod.shoppingSourceLabel('range:2026-04-01:2026-04-05'), 'Meal plan');
+
+	const errorHtml = render(exports.default, {
+		props: {
+			pantry: [
+				{
+					id: 'beans-1',
+					name: 'Black beans',
+					quantity: 2,
+					unit: 'cans',
+					category: 'Canned & jarred'
+				}
+			],
+			pantryDraft: {
+				id: 'beans-1',
+				name: '   ',
+				fallbackQuantity: 2,
+				quantity: -1,
+				unit: '',
+				category: 'Canned & jarred',
+				expires: ''
+			},
+			pantryEditSubmitted: true,
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onCancelScan: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+	assert.match(errorHtml, /id="pantry-name-beans-1"[^>]*aria-invalid="true"/);
+	assert.match(errorHtml, /id="pantry-name-beans-1-error">Enter an ingredient name\.<\/small>/);
+	assert.match(
+		errorHtml,
+		/id="pantry-amount-beans-1-error">Enter an amount from 0 to 1,000,000\.<\/small>/
+	);
 });
 
 test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and before askButler and generate /api/ai calls', async () => {

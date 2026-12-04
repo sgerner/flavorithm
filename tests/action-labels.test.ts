@@ -452,6 +452,7 @@ const baseModMap: Record<string, unknown> = {
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
 	},
+	'#lib/form-validation.ts': formValidationMod,
 	'#lib/kitchen-workflows.ts': workflowsMod,
 	'#lib/list-editors.ts': listEditorsMod,
 	'#lib/recipe-collection.ts': recipeCollectionMod,
