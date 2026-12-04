@@ -17,6 +17,7 @@
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import BasilAvatar from './BasilAvatar.svelte';
 	import ChatMarkdown from './ChatMarkdown.svelte';
+	import StatusRegion from './StatusRegion.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
 	import { previewButlerCommand } from '#lib/butler-actions.ts';
 	import {
@@ -41,8 +42,7 @@
 		userName = '',
 		syncing = false,
 		pendingSync = false,
-		open = $bindable(false),
-		commitInlineEdits
+		open = $bindable(false)
 	}: {
 		kitchen: AppState;
 		owner: string;
@@ -50,7 +50,6 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
-		commitInlineEdits?: () => void;
 		activeRecipe?: Recipe | null;
 		onreturn?: () => void;
 		onclearcontext?: () => void;
@@ -184,7 +183,6 @@
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
 		timeoutMs: 100_000,
-		commitInlineEdits: () => commitInlineEdits?.(),
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
 		onScroll: () => void scroll()
@@ -240,7 +238,6 @@
 		focusLauncherIfInteractive();
 	}
 	export async function reopen(fallbackPrompt = '') {
-		commitInlineEdits?.();
 		await tick();
 		if (fallbackPrompt && !draft.trim()) draft = fallbackPrompt;
 		open = true;
@@ -252,7 +249,6 @@
 			await close();
 			return;
 		}
-		commitInlineEdits?.();
 		open = true;
 		await tick();
 		input?.focus();
@@ -272,7 +268,6 @@
 	}
 	async function applyAction(message: Message, action: Action) {
 		if (working || action.status !== 'pending' || !message.snapshot) return;
-		commitInlineEdits?.();
 		const token = chat.generation;
 		const activeOwner = owner;
 		applying = `${message.id}:${action.id}`;
@@ -280,7 +275,6 @@
 		await tick();
 		if (!chat.alive || token !== chat.generation || activeOwner !== owner) return;
 		try {
-			commitInlineEdits?.();
 			if (message.snapshot !== JSON.stringify(kitchen))
 				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
 			const snapshot = await apply(action.commands, message.snapshot);
@@ -509,11 +503,11 @@
 				</article>
 			{/each}
 		</div>
-		{#if busy}<div class="butler-working" role="status">
-				<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span
+		<div class="butler-working" class:sr-only={!busy} role="status" aria-live="polite">
+			{#if busy}<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span
 					>Basil is considering…</span
-				>
-			</div>{/if}
+				>{/if}
+		</div>
 		{#if error}<div class="butler-error" role="alert">
 				<p>{error}</p>
 				{#if failedPrompt}<button
@@ -564,6 +558,7 @@
 			{#if syncing}<LoaderCircle size={12} class="spin" />Saving changes…{:else if pendingSync}Changes
 				awaiting sync{/if}
 		</div>
+		<StatusRegion modal />
 	</div>
 {/if}
 
