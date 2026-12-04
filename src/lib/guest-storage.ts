@@ -202,7 +202,13 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			protein: clampNumber(rawNutrition.protein, 0, 1_000_000, 0)
 		};
 		const sourceTrimmed = typeof raw.source === 'string' ? raw.source.trim() : '';
-		const source = sourceTrimmed && isPublicHttpsUrl(sourceTrimmed) ? sourceTrimmed : undefined;
+		const source =
+			sourceTrimmed && sourceTrimmed.length <= 4_000 && isPublicHttpsUrl(sourceTrimmed)
+				? sourceTrimmed
+				: undefined;
+		const sourceNameTrimmed =
+			typeof raw.sourceName === 'string' ? raw.sourceName.trim().slice(0, 200) : '';
+		const sourceName = sourceNameTrimmed || undefined;
 		const provenance =
 			raw.provenance === 'web-import' ||
 			raw.provenance === 'ai-generated' ||
@@ -237,6 +243,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			steps,
 			nutrition,
 			...(source !== undefined ? { source } : {}),
+			...(sourceName !== undefined ? { sourceName } : {}),
 			...(provenance !== undefined ? { provenance } : {}),
 			...(importNotes !== undefined ? { importNotes } : {}),
 			...(nutritionStale !== undefined ? { nutritionStale } : {}),
