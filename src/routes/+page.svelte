@@ -2408,6 +2408,7 @@
 		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
+		if (voiceTarget === 'pantry') clearVoiceSession(false);
 		pantryInput = '';
 		stagedScanFile = null;
 		modal = '';
@@ -3917,6 +3918,9 @@
 		activeVoiceProvider = '';
 		current?.stop();
 	}
+	function stopFinalizingDictation() {
+		if (voiceCapture?.isStopping) stopActiveDictation();
+	}
 	function clearVoiceSession(restoreFocus = true) {
 		const { endedTarget, restoreEl, shouldRestore } = untrack(() => {
 			const target = voiceTarget;
@@ -3983,6 +3987,9 @@
 	}
 	function openVoiceSettings() {
 		confirmingVoiceReplaceTarget = '';
+		if (voiceTarget === 'import' && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
 		recordVoiceContinuation(false);
 		if (!voiceRetained && voiceError) {
 			clearVoiceSession(false);
@@ -3991,6 +3998,9 @@
 	}
 	function openVoiceSignIn() {
 		confirmingVoiceReplaceTarget = '';
+		if (voiceTarget === 'import' && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
 		const reopenSettings =
 			modal === 'settings' || !voiceRetained ? true : needsVoiceSettingsAfterAuth();
 		recordVoiceContinuation(reopenSettings);
@@ -4046,9 +4056,13 @@
 	}
 	function redirectVoicePlan(
 		plan: VoiceStartPlan | VoiceRetryPlan,
-		fallbackTarget: VoiceTarget
+		fallbackTarget: VoiceTarget,
+		options?: { exitCurrentImportReview?: boolean }
 	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
 		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+		if (options?.exitCurrentImportReview && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
 		recordVoiceContinuation(
 			plan.action === 'auth' ? needsVoiceSettingsAfterAuth() : false,
 			fallbackTarget
@@ -4124,6 +4138,7 @@
 		const retainedTrigger = planRetainedVoiceTrigger({
 			hasRetainedAudio: Boolean(voiceRetained || voiceCapture?.hasRetainedAudio),
 			retainedTarget: voiceTarget,
+			target,
 			confirmedReplace,
 			modal,
 			page,
@@ -4145,7 +4160,12 @@
 			...voicePlanInput(),
 			target
 		});
-		if (redirectVoicePlan(plan, target)) return;
+		if (
+			redirectVoicePlan(plan, target, {
+				exitCurrentImportReview: target === 'import' && modal === 'import'
+			})
+		)
+			return;
 		const activeEl =
 			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
 				? document.activeElement
@@ -5253,18 +5273,7 @@
 		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
-			confirmingVoiceReplaceTarget = '';
-			if (voiceRetained) {
-				if (voiceBusy) {
-					voiceCapture?.abortUpload();
-					voiceStarting = false;
-					voiceState = 'idle';
-					activeVoiceProvider = '';
-					voiceRetained = true;
-				}
-			} else {
-				clearVoiceSession(false);
-			}
+			clearVoiceSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();
 		else if (pendingAIContinuation && modal === 'delete') {
@@ -7135,6 +7144,7 @@
 								maxlength="2000"
 								bind:value={shoppingText}
 								oninput={() => {
+									stopFinalizingDictation();
 									if (!shoppingText.trim()) shoppingVoiceInput = false;
 								}}
 							/><button
@@ -7406,6 +7416,7 @@
 				{voiceBlocking}
 				voiceRetained={voiceRetained && voiceTarget === 'import'}
 				stopVoice={stopActiveDictation}
+				onedit={stopFinalizingDictation}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -7511,6 +7522,7 @@
 					{#snippet children(field)}
 						<textarea
 							bind:value={pantryInput}
+							oninput={stopFinalizingDictation}
 							maxlength="20000"
 							placeholder={'Tomatoes, spinach, 200 g pasta, 2 eggs…'}
 							rows="5"

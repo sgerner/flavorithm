@@ -49,7 +49,8 @@
 		voiceBusy = false,
 		voiceBlocking = voiceBusy,
 		voiceRetained = false,
-		stopVoice
+		stopVoice,
+		onedit
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -65,6 +66,7 @@
 		voiceBlocking?: boolean;
 		voiceRetained?: boolean;
 		stopVoice?: () => void;
+		onedit?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -350,11 +352,15 @@
 		}
 		const droppedUrl = firstDroppedUrl(event.dataTransfer?.getData('text/uri-list') ?? '');
 		if (droppedUrl) {
+			stopVoice?.();
 			session.url = droppedUrl;
 			return;
 		}
 		const text = event.dataTransfer?.getData('text/plain') || '';
-		if (text) session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		if (text) {
+			stopVoice?.();
+			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		}
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
@@ -513,6 +519,7 @@
 					<input
 						type="url"
 						bind:value={session.url}
+						oninput={() => onedit?.()}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
 						readonly={busy}
@@ -530,6 +537,7 @@
 				{#snippet children(field)}
 					<textarea
 						bind:value={session.text}
+						oninput={() => onedit?.()}
 						onpaste={paste}
 						maxlength="20000"
 						rows="6"

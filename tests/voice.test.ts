@@ -1452,11 +1452,12 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 		}
 	}
 
-	// Retained trigger reopens inactive surface and confirms before in-place replacement
+	// Retained trigger reopens same inactive target, proceeds when starting a different target (#214), and confirms before in-place replacement
 	assert.equal(
 		planRetainedVoiceTrigger({
 			hasRetainedAudio: true,
-			retainedTarget: 'pantry',
+			retainedTarget: 'shopping',
+			target: 'shopping',
 			modal: '',
 			page: 'discover',
 			overlay: false,
@@ -1467,7 +1468,20 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 	assert.equal(
 		planRetainedVoiceTrigger({
 			hasRetainedAudio: true,
+			retainedTarget: 'shopping',
+			target: 'pantry',
+			modal: 'pantry',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		'proceed'
+	);
+	assert.equal(
+		planRetainedVoiceTrigger({
+			hasRetainedAudio: true,
 			retainedTarget: 'pantry',
+			target: 'pantry',
 			modal: 'pantry',
 			page: 'discover',
 			overlay: false,
@@ -1479,6 +1493,7 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 		planRetainedVoiceTrigger({
 			hasRetainedAudio: true,
 			retainedTarget: 'pantry',
+			target: 'pantry',
 			confirmedReplace: true,
 			modal: 'pantry',
 			page: 'discover',
@@ -1896,6 +1911,8 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 		get voiceTarget() { return voiceTarget; },
 		get confirmingVoiceReplaceTarget() { return confirmingVoiceReplaceTarget; },
 		get hasRetainedAudio() { return Boolean(voiceCapture?.hasRetainedAudio); },
+		stopVoiceRecording: () => voiceCapture?.stop(),
+		stopFinalizingDictation,
 		set authMode(v: string) { authMode = v; },
 		set name(v: string) { name = v; },
 		set email(v: string) { email = v; },
@@ -2460,26 +2477,17 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 				assert.equal(api.hasRetainedAudio, true);
 				assert.equal(api.voiceTarget, 'pantry');
 
-				// Closing pantry modal preserves retained WAV in memory
+				// Opening Settings detour from pantry preserves retained WAV (#214), and closing Settings returns to pantry
+				await api.openVoiceSettings();
+				await svelteClient.tick();
+				assert.equal(api.modal, 'settings');
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.hasRetainedAudio, true);
 				api.closeDialog();
-				await svelteClient.tick();
-				assert.equal(api.modal, '');
-				assert.equal(api.voiceRetained, true);
-				assert.equal(api.hasRetainedAudio, true);
-
-				// Switching pages preserves retained WAV
-				api.navigate('shopping');
-				await svelteClient.tick();
-				assert.equal(api.voiceRetained, true);
-				assert.equal(api.hasRetainedAudio, true);
-
-				// External mic shortcut (dictateShopping while pantry holds retained WAV) reopens pantry recovery instead of erasing audio
-				api.dictateShopping();
 				await svelteClient.tick();
 				assert.equal(api.modal, 'pantry');
 				assert.equal(api.voiceRetained, true);
 				assert.equal(api.hasRetainedAudio, true);
-				assert.equal(api.confirmingVoiceReplaceTarget, '');
 
 				// In-place mic tap inside active pantry modal asks for confirmation before replacing
 				api.dictate();
@@ -2500,7 +2508,71 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 				await svelteClient.tick();
 				assert.equal(api.voiceState, 'recording');
 				assert.equal(api.hasRetainedAudio, false);
+				recorderInstance.stop();
+				await new Promise((r) => setTimeout(r, 20));
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, true);
+
+				// Explicitly closing pantry modal clears retained WAV session (#214 contract)
+				api.closeDialog();
+				await svelteClient.tick();
+				assert.equal(api.modal, '');
+				assert.equal(api.voiceRetained, false);
+				assert.equal(api.hasRetainedAudio, false);
+				assert.equal(api.voiceTarget, '');
+
+				// Shopping idle retained WAV survives page navigation (#72 + #214), reopens on dictateShopping(), and clears when starting dictation on a different target
+				api.navigate('shopping');
+				await svelteClient.tick();
+				await api.startDictation('shopping');
+				await svelteClient.tick();
+				recorderInstance.stop();
+				await new Promise((r) => setTimeout(r, 20));
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.voiceTarget, 'shopping');
+
+				api.navigate('pantry');
+				await svelteClient.tick();
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.hasRetainedAudio, true);
+				assert.equal(api.voiceTarget, 'shopping');
+
+				api.dictateShopping();
+				await svelteClient.tick();
+				assert.equal(api.page, 'shopping');
+				assert.equal(api.voiceRetained, true);
+				assert.equal(api.confirmingVoiceReplaceTarget, '');
+
+				// Navigating away from shopping and starting pantry dictation frees shopping retained WAV and records on pantry (#214)
+				api.navigate('discover');
+				await svelteClient.tick();
+				await api.startDictation('pantry');
+				await svelteClient.tick();
+				assert.equal(api.modal, 'pantry');
+				assert.equal(api.voiceTarget, 'pantry');
+				assert.equal(api.voiceState, 'recording');
+				assert.equal(api.hasRetainedAudio, false);
 				api.clearVoiceSession();
+
+				// In-modal Recipe Import draft review exits reviewingDraft before redirecting to Settings (#214)
+				api.importSession = {
+					...importSessionMod.emptyImportSession(),
+					text: '1 cup flour',
+					draft: structuredClone(dataMod.createInitialState().recipes[0]),
+					reviewingDraft: true
+				};
+				api.modal = 'import';
+				api.voiceProvider = 'groq';
+				api.voiceApiKey = '';
+				api.dictateRecipe();
+				await svelteClient.tick();
+				assert.equal(api.modal, 'settings');
+				assert.equal(api.importSession.reviewingDraft, false);
+				api.closeDialog();
+				await svelteClient.tick();
+				assert.equal(api.modal, 'import');
+				api.closeDialog();
 			} finally {
 				dispose();
 			}
@@ -3133,6 +3205,128 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 			if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
 			else Reflect.deleteProperty(globalThis, 'navigator');
 		}
+
+		// 6d. Async SpeechRecognition.stop() (user clicks Stop recording first, then submits OR replaces draft before async final onresult arrives)
+		let asyncRec: any;
+		const prevWinAsync = Object.getOwnPropertyDescriptor(globalThis, 'window');
+		const prevNavAsync = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+		Object.defineProperty(globalThis, 'navigator', {
+			configurable: true,
+			value: { onLine: true, language: 'en-US' }
+		});
+		Object.defineProperty(globalThis, 'window', {
+			configurable: true,
+			value: {
+				SpeechRecognition: class {
+					lang = '';
+					continuous = false;
+					interimResults = true;
+					onresult?: (e: any) => void;
+					onerror?: (e: any) => void;
+					onend?: () => void;
+					constructor() {
+						asyncRec = this;
+					}
+					start() {}
+					stop() {
+						// Real browser SpeechRecognition.stop() finalizes asynchronously without firing onresult/onend inline
+					}
+					abort() {
+						this.onend?.();
+					}
+				}
+			}
+		});
+		try {
+			const { api, dispose } = mountVoicePage({});
+			try {
+				await svelteClient.tick();
+
+				// Click Stop recording on Pantry, then submit BEFORE async final transcript arrives
+				const p1 = api.startDictation('pantry');
+				await svelteClient.tick();
+				asyncRec.onresult?.({ resultIndex: 0, results: [[{ transcript: '2 limes' }]] });
+				await svelteClient.tick();
+				api.stopVoiceRecording();
+				await api.addIngredients();
+				asyncRec.onresult?.({
+					resultIndex: 1,
+					results: [[{ transcript: '2 limes' }], [{ transcript: 'async final after stop+submit' }]]
+				});
+				asyncRec.onend?.();
+				await p1;
+				await svelteClient.tick();
+				assert.equal(api.pantryInput, '');
+				assert.equal(
+					api.kitchen.pantry.some((i: any) => i.name.includes('async final')),
+					false
+				);
+
+				// Click Stop recording on Pantry, then manually overwrite draft BEFORE async final transcript arrives
+				const p2 = api.startDictation('pantry');
+				await svelteClient.tick();
+				asyncRec.onresult?.({ resultIndex: 0, results: [[{ transcript: '2 limes' }]] });
+				await svelteClient.tick();
+				api.stopVoiceRecording();
+				api.pantryInput = '1 bunch cilantro';
+				api.stopFinalizingDictation();
+				asyncRec.onresult?.({
+					resultIndex: 1,
+					results: [
+						[{ transcript: '2 limes' }],
+						[{ transcript: 'async final after manual replace' }]
+					]
+				});
+				asyncRec.onend?.();
+				await p2;
+				await svelteClient.tick();
+				assert.equal(api.pantryInput, '1 bunch cilantro');
+
+				// Click Stop recording on Shopping, then manually replace draft BEFORE async final transcript arrives
+				api.closeDialog();
+				api.navigate('shopping');
+				await svelteClient.tick();
+				const s1 = api.startDictation('shopping');
+				await svelteClient.tick();
+				asyncRec.onresult?.({ resultIndex: 0, results: [[{ transcript: 'milk' }]] });
+				await svelteClient.tick();
+				api.stopVoiceRecording();
+				api.shoppingText = 'extra virgin olive oil';
+				api.stopFinalizingDictation();
+				asyncRec.onresult?.({
+					resultIndex: 1,
+					results: [[{ transcript: 'milk' }], [{ transcript: 'async shopping ghost' }]]
+				});
+				asyncRec.onend?.();
+				await s1;
+				await svelteClient.tick();
+				assert.equal(api.shoppingText, 'extra virgin olive oil');
+
+				// Click Stop recording on Import, then manually replace draft BEFORE async final transcript arrives
+				const i1 = api.startDictation('import');
+				await svelteClient.tick();
+				asyncRec.onresult?.({ resultIndex: 0, results: [[{ transcript: 'Simmer 10m' }]] });
+				await svelteClient.tick();
+				api.stopVoiceRecording();
+				api.importSession.text = 'Bake at 375F for 25 minutes.';
+				api.stopFinalizingDictation();
+				asyncRec.onresult?.({
+					resultIndex: 1,
+					results: [[{ transcript: 'Simmer 10m' }], [{ transcript: 'async import ghost' }]]
+				});
+				asyncRec.onend?.();
+				await i1;
+				await svelteClient.tick();
+				assert.equal(api.importSession.text, 'Bake at 375F for 25 minutes.');
+			} finally {
+				dispose();
+			}
+		} finally {
+			if (prevWinAsync) Object.defineProperty(globalThis, 'window', prevWinAsync);
+			else Reflect.deleteProperty(globalThis, 'window');
+			if (prevNavAsync) Object.defineProperty(globalThis, 'navigator', prevNavAsync);
+			else Reflect.deleteProperty(globalThis, 'navigator');
+		}
 	}
 
 	// 7. #214 userId:householdId session ownership + #233 Settings -> Taste preferences detour across pantry, import, and shopping
@@ -3685,11 +3879,7 @@ type VoicePageHarnessApi = {
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	openButlerControl: (target: string) => void;
 	closeDialog: () => void;
-	seedRetainedVoiceCapture: (
-		capture: unknown,
-		target: 'pantry' | 'import' | 'shopping',
-		retained?: boolean
-	) => void;
+	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
 };
 
 function injectVoicePageHook(svelteSource: string): string {
@@ -3733,10 +3923,10 @@ function injectVoicePageHook(svelteSource: string): string {
 		openSettings,
 		openButlerControl,
 		closeDialog,
-		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget, retained = true) => {
+		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
 			voiceCapture = capture as VoiceCapture;
 			voiceTarget = target;
-			voiceRetained = retained;
+			voiceRetained = true;
 			voiceBinding = {
 				ownerId: user?.id ?? '',
 				householdId: user?.householdId ?? '',
@@ -4243,16 +4433,7 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 		const beforeCancel = cancelledCount;
 		svelteClient.flush(() => {
 			api.modal = 'pantry';
-			api.seedRetainedVoiceCapture(retained, 'pantry', true);
-			api.closeDialog();
-		});
-		assert.equal(cancelledCount, beforeCancel);
-		assert.equal(api.voiceRetained, true);
-		assert.equal(api.voiceTarget, 'pantry');
-
-		svelteClient.flush(() => {
-			api.modal = 'pantry';
-			api.seedRetainedVoiceCapture(retained, 'pantry', false);
+			api.seedRetainedVoiceCapture(retained, 'pantry');
 			api.closeDialog();
 		});
 		assert.equal(cancelledCount, beforeCancel + 1);

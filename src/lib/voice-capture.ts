@@ -380,6 +380,7 @@ export function resolveClosedVoiceContinuation(
 export function planRetainedVoiceTrigger(input: {
 	hasRetainedAudio: boolean;
 	retainedTarget: VoiceTarget | '';
+	target?: VoiceTarget;
 	confirmedReplace?: boolean;
 	modal: string;
 	page: string;
@@ -387,6 +388,9 @@ export function planRetainedVoiceTrigger(input: {
 	reviewingDraft: boolean;
 }): 'proceed' | 'reopen' | 'confirm-replace' {
 	if (!input.hasRetainedAudio || !input.retainedTarget || input.confirmedReplace) {
+		return 'proceed';
+	}
+	if (input.target && input.target !== input.retainedTarget) {
 		return 'proceed';
 	}
 	const active = isVoiceTargetActive(input.retainedTarget, {
@@ -480,6 +484,10 @@ export class VoiceCapture {
 
 	get hasRetainedAudio(): boolean {
 		return Boolean(this.retainedAudio);
+	}
+
+	get isStopping(): boolean {
+		return this.stopping;
 	}
 
 	private setState(value: VoiceState) {
