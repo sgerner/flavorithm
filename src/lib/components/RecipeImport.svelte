@@ -63,6 +63,7 @@
 		dictate,
 		openSettings,
 		voiceBusy = false,
+		scanBusy = false,
 		canUploadCover = false
 	}: {
 		session: ImportSession;
@@ -75,6 +76,7 @@
 		dictate: () => void;
 		openSettings?: () => void;
 		voiceBusy?: boolean;
+		scanBusy?: boolean;
 		canUploadCover?: boolean;
 	} = $props();
 	let busy = $state(false);
@@ -725,9 +727,10 @@
 					class="secondary"
 					type="button"
 					onclick={() => {
-						if (!busy && !reading && !voiceBusy) dictate();
+						if (!busy && !reading && !voiceBusy && !scanBusy) dictate();
 					}}
-					use:busyAction={busy || reading || voiceBusy}><Mic size={18} />Use voice</button
+					use:busyAction={busy || reading || voiceBusy || scanBusy}
+					><Mic size={18} />Use voice</button
 				>
 				{#if session.url || session.text || session.photo}<button
 						type="button"
