@@ -2,10 +2,11 @@
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
 	import { untrack } from 'svelte';
-	import type { FocusTrapOptions } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
 	import {
 		RATING_STARS,
@@ -27,7 +28,7 @@
 		type NutritionMode,
 		type RecipeTab
 	} from '#lib/recipe-detail.ts';
-	import type { Recipe } from '#lib/types.ts';
+	import type { Preferences, Recipe } from '#lib/types.ts';
 	import {
 		Clock,
 		Users,
@@ -53,6 +54,7 @@
 		toggleHidden,
 		busy,
 		initialServings,
+		preferences,
 		returnFocus,
 		fallbackFocus,
 		completedSteps = $bindable<number[]>([]),
@@ -71,6 +73,7 @@
 		toggleHidden: () => void;
 		busy: boolean;
 		initialServings?: number;
+		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
 		completedSteps?: number[];
@@ -114,6 +117,15 @@
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
 	let nutritionMultiplier = $derived(
 		nutritionMultiplierFor(nutritionMode, recipe.servings, activeServings)
+	);
+	let conflict = $derived(preferences ? evaluateRecipeConflicts(recipe, preferences) : null);
+	let hasActiveGuidance = $derived(
+		Boolean(
+			preferences &&
+			(normalizeDiet(preferences.diet) !== 'none' ||
+				Boolean(conflict?.hasConflict) ||
+				parseAllergies(preferences.allergies).length > 0)
+		)
 	);
 	let recipeTabButton = $state<HTMLButtonElement | null>(null);
 	let nutritionTabButton = $state<HTMLButtonElement | null>(null);
@@ -215,6 +227,22 @@
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
 			</p>{/if}
+		{#if conflict?.hasConflict}<div
+				class="conflict-banner"
+				role="region"
+				aria-label="Dietary and allergen guidance"
+			>
+				<div class="conflict-banner-header">
+					<span class="conflict-banner-badge">{conflict.badge}</span>
+					<strong>{conflict.summary}</strong>
+				</div>
+				<p>
+					Checks ingredients and tags only — recipe steps and notes are not scanned. Culinary
+					guidance only, not medical certification{recipe.provenance
+						? ' (especially for imported or AI-generated recipes)'
+						: ''}; always verify every ingredient, substitution, and package label before cooking.
+				</p>
+			</div>{/if}
 		<div class="tabs" role="tablist" aria-label="Recipe details">
 			<button
 				bind:this={recipeTabButton}
@@ -271,13 +299,24 @@
 						</div>
 					</div>
 					<ul class="ingredients-list">
-						{#each recipe.ingredients as item}<li>
+						{#each recipe.ingredients as item, idx}{@const reasons =
+								conflict?.ingredientReasons[idx]}
+							<li class:conflict-ingredient={Boolean(reasons)}>
 								<span
 									>{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
 									{item.unit}</span
-								>{item.name}
+								><span class="ingredient-line-name"
+									>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
+											>{reasons.join(', ')}</small
+										>{/if}</span
+								>
 							</li>{/each}
 					</ul>
+					{#if hasActiveGuidance}<p class="label-check-note">
+							Checks ingredients and tags only (steps and notes are not scanned). Check package
+							labels and sub-ingredients before cooking; dietary and allergy flags are culinary
+							guidance, not medical certification.
+						</p>{/if}
 				</div>
 				<div>
 					<h3>Let's make it</h3>
@@ -379,9 +418,18 @@
 						analysis.
 					</p>
 				</div>
-				{#if busy && oncancel}<button class="secondary full" type="button" onclick={oncancel}
-						>Cancel nutrition refresh</button
-					>{:else}<button class="text-button full" onclick={nutrition} disabled={busy}
+				{#if busy && oncancel}<button
+						class="secondary full"
+						type="button"
+						use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
+						onclick={oncancel}>Cancel nutrition refresh</button
+					>{:else}<button
+						class="text-button full"
+						use:busyAction={busy}
+						use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
+						onclick={() => {
+							if (!busy) nutrition();
+						}}
 						>{busy
 							? 'Refreshing nutrition estimate…'
 							: 'Refresh nutrition estimate with AI'}</button
@@ -437,5 +485,69 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.conflict-banner {
+		padding: 14px 16px;
+		margin: 0 0 22px;
+		background: var(--danger-surface);
+		border-left: 3px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 14px;
+	}
+	.conflict-banner-header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 6px;
+	}
+	.conflict-banner-badge {
+		padding: 2px 7px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.6px;
+		text-transform: uppercase;
+	}
+	.conflict-banner p {
+		font-size: 13px;
+		line-height: 1.6;
+	}
+	.ingredients-list li.conflict-ingredient {
+		padding-inline: 8px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+	}
+	.ingredients-list li.conflict-ingredient span {
+		color: var(--ink);
+	}
+	.ingredients-list li span.ingredient-line-name {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		color: var(--ink);
+		min-width: 0;
+	}
+	.ingredient-conflict-tag {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 12px;
+		font-weight: 600;
+	}
+	.label-check-note {
+		margin-top: 10px;
+		font-size: 13px;
+		line-height: 1.6;
+		color: var(--muted);
+	}
+	@media (forced-colors: active) {
+		.conflict-banner,
+		.conflict-banner-badge,
+		.ingredient-conflict-tag {
+			border: 1px solid CanvasText;
+		}
 	}
 </style>

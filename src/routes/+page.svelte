@@ -38,6 +38,7 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
+	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		focusFirstInvalid,
 		validateEmail,
@@ -150,17 +151,24 @@
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
-	import { rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+	import {
+		DIET_OPTIONS,
+		evaluateRecipeConflicts,
+		normalizeDiet,
+		rankPantryRecipes,
+		rankRecipes
+	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
-		filterTabScrollTarget,
-		filterTabsOverflow,
 		finalizeManualRecipe,
 		hasActiveRecipeFilters,
 		insertRecipes,
 		MAX_RECIPES,
-		resetRecipeFilterState
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		resetRecipeFilterState,
+		scrollActiveFilterTab
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -180,6 +188,7 @@
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import {
 		appendDictatedText,
+		isVoiceDialog,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
 		planVoiceRetry,
@@ -187,6 +196,8 @@
 		resolveClosedDialog,
 		VoiceCapture,
 		type ResumeDialog,
+		type VoiceRetryPlan,
+		type VoiceStartPlan,
 		type VoiceState,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
@@ -273,17 +284,50 @@
 	let showHiddenRecipes = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
-	let filterOverflow = $state({ left: false, right: false });
+	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
 	function syncFilterOverflow() {
-		if (!filterTabs) {
-			filterOverflow = { left: false, right: false };
-			return;
-		}
-		filterOverflow = filterTabsOverflow({
-			scrollLeft: filterTabs.scrollLeft,
-			clientWidth: filterTabs.clientWidth,
-			scrollWidth: filterTabs.scrollWidth
+		filterOverflow = measureFilterTabsOverflow(filterTabs);
+	}
+	function bindFilterTabsStrip(options: {
+		getContainer: () => HTMLDivElement | null;
+		getTargetKey: () => string | null;
+		datasetKey: 'filter' | 'category';
+		syncOverflow: () => void;
+		resetOverflow: () => void;
+	}) {
+		$effect(() => {
+			const container = options.getContainer();
+			const targetKey = options.getTargetKey();
+			if (!container || targetKey === null) return;
+			let cancelled = false;
+			void tick().then(() => {
+				if (cancelled || options.getContainer() !== container) return;
+				scrollActiveFilterTab(container, {
+					datasetKey: options.datasetKey,
+					targetKey,
+					reducedMotion: prefersReducedMotion()
+				});
+				options.syncOverflow();
+			});
+			return () => {
+				cancelled = true;
+			};
+		});
+		$effect(() => {
+			const container = options.getContainer();
+			if (!container || typeof window === 'undefined') {
+				options.resetOverflow();
+				return;
+			}
+			return observeFilterTabsOverflow(container, options.syncOverflow, {
+				isCurrent: () => options.getContainer() === container,
+				env: {
+					window,
+					document: typeof document !== 'undefined' ? document : undefined,
+					ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+				}
+			});
 		});
 	}
 	function resetRecipeFilters() {
@@ -294,64 +338,27 @@
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentFilter = filter;
-		const currentHidden = showHiddenRecipes;
-		const preferred = lastActivePill;
-		const container = filterTabs;
-		if ((currentPage !== 'discover' && currentPage !== 'saved') || !container) return;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || filterTabs !== container) return;
-			const targetKey =
-				preferred === 'hidden' && currentHidden
-					? 'hidden'
-					: currentFilter !== DEFAULT_RECIPE_FILTER
-						? currentFilter
-						: currentHidden
-							? 'hidden'
-							: DEFAULT_RECIPE_FILTER;
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.filter === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncFilterOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = filterTabs;
-		if (!container || typeof window === 'undefined') return;
-		syncFilterOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncFilterOverflow()) : null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncFilterOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (filterTabs === container) syncFilterOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncFilterOverflow);
-		};
+	bindFilterTabsStrip({
+		getContainer: () => filterTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentFilter = filter;
+			const currentHidden = showHiddenRecipes;
+			const preferred = lastActivePill;
+			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
+			return preferred === 'hidden' && currentHidden
+				? 'hidden'
+				: currentFilter !== DEFAULT_RECIPE_FILTER
+					? currentFilter
+					: currentHidden
+						? 'hidden'
+						: DEFAULT_RECIPE_FILTER;
+		},
+		datasetKey: 'filter',
+		syncOverflow: syncFilterOverflow,
+		resetOverflow: () => {
+			filterOverflow = measureFilterTabsOverflow(null);
+		}
 	});
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
@@ -436,7 +443,7 @@
 		quizTime = kitchen.preferences.maxTime;
 		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = kitchen.preferences.diet;
+		quizDiet = normalizeDiet(kitchen.preferences.diet);
 		quizAllergies = kitchen.preferences.allergies;
 		formSubmitted = false;
 		modal = 'onboarding';
@@ -535,7 +542,7 @@
 			maxTime: quizTime,
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
-			diet: quizDiet,
+			diet: normalizeDiet(quizDiet),
 			allergies: quizAllergies.trim(),
 			onboardingStatus: 'completed'
 		});
@@ -1013,9 +1020,13 @@
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
 		}
-		return filter === 'For you'
-			? rankRecipes(matches, kitchen.pantry, kitchen.preferences)
-			: matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+		if (filter === 'For you') {
+			const includeConflicts = page === 'saved' || Boolean(query.trim());
+			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+				includeConflicts
+			});
+		}
+		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
 	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
@@ -1041,74 +1052,25 @@
 		)
 	);
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
-	let pantryCategoryOverflow = $state({ left: false, right: false });
+	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 	function syncPantryCategoryOverflow() {
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentCategory = pantryCategory;
-		const _categories = pantryCategories;
-		const container = pantryCategoryTabs;
-		if (currentPage !== 'pantry' || !container) return;
-		void _categories;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || pantryCategoryTabs !== container) return;
-			const targetKey = currentCategory.trim().toLowerCase() || 'all';
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.category === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncPantryCategoryOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = pantryCategoryTabs;
-		if (!container || typeof window === 'undefined') {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
+	bindFilterTabsStrip({
+		getContainer: () => pantryCategoryTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentCategory = pantryCategory;
+			const categories = pantryCategories;
+			if (currentPage !== 'pantry') return null;
+			void categories.length;
+			return currentCategory.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'category',
+		syncOverflow: syncPantryCategoryOverflow,
+		resetOverflow: () => {
+			pantryCategoryOverflow = measureFilterTabsOverflow(null);
 		}
-		syncPantryCategoryOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined'
-				? new ResizeObserver(() => syncPantryCategoryOverflow())
-				: null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncPantryCategoryOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncPantryCategoryOverflow);
-		};
 	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
@@ -1169,7 +1131,9 @@
 		if (!restoreFocus) return;
 		await tick();
 		document
-			.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+			.querySelector<HTMLButtonElement>(
+				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+			)
 			?.focus();
 	}
 	async function cancelPantryEdit() {
@@ -1178,7 +1142,9 @@
 		if (editedId) {
 			await tick();
 			document
-				.querySelector<HTMLButtonElement>(`[data-pantry-edit="${CSS.escape(editedId)}"]`)
+				.querySelector<HTMLButtonElement>(
+					`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+				)
 				?.focus();
 		}
 	}
@@ -2116,6 +2082,7 @@
 
 	async function authenticate(event: SubmitEvent) {
 		event.preventDefault();
+		if (busy) return;
 		if (managedAuth) {
 			openAuthentication();
 			return;
@@ -2273,11 +2240,44 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
+	type ResetChatGPTConnectionOptions = {
+		advanceAttempt?: boolean;
+		clearActive?: boolean;
+		stopPoll?: boolean;
+		closePopup?: boolean;
+	};
+	function resetChatGPTConnectionAttempt(options: ResetChatGPTConnectionOptions = {}) {
+		if (options.advanceAttempt) connectionAttempt++;
+		if (options.clearActive) connectionActive = false;
+		if (options.stopPoll) {
+			connectionPoll?.stop();
+			connectionPoll = undefined;
+		}
+		if (options.closePopup) {
+			connectionPopup?.close();
+			connectionPopup = null;
+		}
+		connectionBusy = false;
+		chatGPTAuthorizationUrl = '';
+		chatGPTDevice = null;
+	}
+	async function cancelPendingChatGPTDevice(loginId: string | undefined, owner?: string) {
+		if (!loginId || !user || (owner !== undefined && user.id !== owner)) return;
+		try {
+			await request('/api/connections/chatgpt', { action: 'cancel', loginId });
+		} catch {
+			/* Session expiry also prevents pending authorization from saving credentials. */
+		}
+	}
 	function clearAIConnectionState() {
-		connectionAttempt++;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
 		aiController?.abort();
 		aiController = undefined;
-		connectionActive = false;
 		apiKey = '';
 		providers = [];
 		accountModels = [];
@@ -2285,13 +2285,6 @@
 		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>) {
@@ -2416,7 +2409,7 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
-		if (!focusTarget && modal !== 'pantry' && modal !== 'import' && modal !== 'settings') {
+		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
@@ -2456,25 +2449,17 @@
 	async function changeConnection(providerId?: string) {
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
 		if (providerId && providerId !== kitchen.preferences.provider) {
 			apiKey = '';
 			kitchen.preferences.provider = providerId;
 		}
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (currentDevice && user) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		void cancelPendingChatGPTDevice(currentDevice?.loginId);
 		kitchen.preferences.model = '';
 		kitchen.preferences.reasoning = undefined;
 		accountModels = [];
@@ -2491,7 +2476,12 @@
 			return;
 		}
 		const currentDevice = chatGPTDevice;
-		const attempt = ++connectionAttempt;
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		const attempt = connectionAttempt;
 		const owner = user.id;
 		const previousAccountId = kitchen.preferences.chatgptAccountId;
 		const previousModel = kitchen.preferences.model;
@@ -2521,20 +2511,9 @@
 			}
 			return true;
 		};
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		if (currentDevice) {
-			void request('/api/connections/chatgpt', {
-				action: 'cancel',
-				loginId: currentDevice.loginId
-			}).catch(() => {});
-		}
+		void cancelPendingChatGPTDevice(currentDevice?.loginId, owner);
 		connectionActive = true;
 		connectionBusy = true;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
 		error = '';
 		const popup =
 			chatGPT.mode === 'device'
@@ -2543,6 +2522,59 @@
 		connectionPopup = popup;
 		const isCurrentInSettings = () =>
 			attempt === connectionAttempt && user?.id === owner && modal === 'settings';
+		function startChatGPTPoll<T>(config: {
+			intervalMs: number;
+			expiresAt: number;
+			timeoutMessage: string;
+			closePopupOnStop?: boolean;
+			shouldRetryError?: (error: unknown, expired: boolean) => boolean;
+			requestPoll: () => Promise<T>;
+			onPollResult: (value: T, stop: () => void) => Promise<boolean>;
+		}) {
+			return startConnectionPoll({
+				intervalMs: config.intervalMs,
+				expiresAt: config.expiresAt,
+				attempt,
+				getAttempt: () => connectionAttempt,
+				owner,
+				getOwner: () => user?.id,
+				isOpen: () => modal === 'settings',
+				poll: async ({ expired, stop }) => {
+					try {
+						const pollValue = await config.requestPoll();
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (await config.onPollResult(pollValue, stop)) {
+							return false;
+						}
+						if (expired) {
+							stop();
+							resetChatGPTConnectionAttempt({
+								clearActive: true,
+								closePopup: config.closePopupOnStop
+							});
+							error = config.timeoutMessage;
+							return false;
+						}
+					} catch (e) {
+						if (!isCurrentInSettings()) {
+							stop();
+							return false;
+						}
+						if (config.shouldRetryError?.(e, expired)) return;
+						stop();
+						resetChatGPTConnectionAttempt({
+							clearActive: true,
+							closePopup: config.closePopupOnStop
+						});
+						error = (e as Error).message;
+						return false;
+					}
+				}
+			});
+		}
 		try {
 			const previousAccounts = new Map(chatGPT.accounts.map((a) => [a.id, a.updatedAt]));
 			const previous = JSON.stringify(chatGPT.accounts);
@@ -2554,78 +2586,45 @@
 			if (!isCurrentInSettings()) {
 				popup?.close();
 				if (connectionPopup === popup) connectionPopup = null;
-				if (result?.kind === 'device' && user?.id === owner) {
-					void request('/api/connections/chatgpt', {
-						action: 'cancel',
-						loginId: result.loginId
-					}).catch(() => {});
+				if (result?.kind === 'device') {
+					void cancelPendingChatGPTDevice(result.loginId, owner);
 				}
 				return;
 			}
 			if (result.kind === 'device') {
 				chatGPTDevice = result;
-				connectionPoll = startConnectionPoll({
+				connectionPoll = startChatGPTPoll({
 					intervalMs: result.interval * 1000,
 					expiresAt: result.expiresAt,
-					attempt,
-					getAttempt: () => connectionAttempt,
-					owner,
-					getOwner: () => user?.id,
-					isOpen: () => modal === 'settings',
-					poll: async ({ expired, stop }) => {
-						try {
-							const connected = await request('/api/connections/chatgpt', {
-								action: 'poll',
-								loginId: result.loginId
-							});
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							if (connected.connected) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								await refreshConnections();
-								if (attempt !== connectionAttempt || user?.id !== owner) return false;
-								if (!(await applyConnectedPreferences(connected.accountId))) return false;
-								notify(
-									kitchen.preferences.model
-										? 'ChatGPT reconnected.'
-										: 'ChatGPT connected. Choose a model.'
-								);
-								return false;
-							}
-							if (expired) {
-								stop();
-								connectionActive = false;
-								connectionBusy = false;
-								chatGPTDevice = null;
-								error = 'ChatGPT authorization expired. Start again.';
-								return false;
-							}
-						} catch (e) {
-							if (!isCurrentInSettings()) {
-								stop();
-								return false;
-							}
-							const status = (e as { status?: number }).status;
-							// Keep the original login alive through brief deployment/network outages.
-							if (
-								chatGPTDevice &&
-								!expired &&
-								Date.now() < result.expiresAt &&
-								(status === undefined || status === 429 || status >= 500)
-							)
-								return;
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTDevice = null;
-							error = (e as Error).message;
-							return false;
-						}
+					timeoutMessage: 'ChatGPT authorization expired. Start again.',
+					// Keep the original login alive through brief deployment/network outages.
+					shouldRetryError: (e, expired) => {
+						const status = (e as { status?: number }).status;
+						return Boolean(
+							chatGPTDevice &&
+							!expired &&
+							Date.now() < result.expiresAt &&
+							(status === undefined || status === 429 || status >= 500)
+						);
+					},
+					requestPoll: () =>
+						request('/api/connections/chatgpt', {
+							action: 'poll',
+							loginId: result.loginId
+						}),
+					onPollResult: async (connected, stop) => {
+						if (!connected.connected) return false;
+						stop();
+						resetChatGPTConnectionAttempt({ clearActive: true });
+						await refreshConnections();
+						if (attempt !== connectionAttempt || user?.id !== owner) return true;
+						if (!(await applyConnectedPreferences(connected.accountId))) return true;
+						notify(
+							kitchen.preferences.model
+								? 'ChatGPT reconnected.'
+								: 'ChatGPT connected. Choose a model.'
+						);
+						return true;
 					}
 				});
 				return;
@@ -2635,107 +2634,60 @@
 			if (connectionPopup) connectionPopup.location.href = result.authorizationUrl;
 			const expiresAt =
 				typeof result.expiresAt === 'number' ? result.expiresAt : Date.now() + CHATGPT_OAUTH_TTL_MS;
-			connectionPoll = startConnectionPoll({
+			connectionPoll = startChatGPTPoll({
 				intervalMs: CHATGPT_OAUTH_POLL_INTERVAL_MS,
 				expiresAt,
-				attempt,
-				getAttempt: () => connectionAttempt,
-				owner,
-				getOwner: () => user?.id,
-				isOpen: () => modal === 'settings',
-				poll: async ({ expired, stop }) => {
-					try {
-						await refreshConnections();
-						if (!isCurrentInSettings()) {
-							stop();
-							return false;
-						}
-						const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
-						if (connectionChanged || connectionPopup?.closed) {
-							stop();
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							const account = chatGPT.accounts.find(
-								(a) =>
-									a.id !== HOST_CONNECTION_ID &&
-									a.connected &&
-									(accountId
-										? a.id === accountId
-										: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
-							);
-							if (account && connectionChanged) {
-								connectionPopup?.close();
-								connectionPopup = null;
-								if (!(await applyConnectedPreferences(account.id))) return false;
-								notify(
-									!account.planEnabled
-										? 'ChatGPT signed in. Enable plan usage to generate recipes.'
-										: kitchen.preferences.model
-											? 'ChatGPT reconnected.'
-											: 'ChatGPT connected. Choose a model to cook with your plan.'
-								);
-							} else if (!connectionChanged) {
-								connectionPopup = null;
-								notify('The authorization window closed. Your previous connection is unchanged.');
-							}
-							return false;
-						}
-						if (expired) {
-							stop();
-							connectionPopup?.close();
-							connectionPopup = null;
-							connectionActive = false;
-							connectionBusy = false;
-							chatGPTAuthorizationUrl = '';
-							chatGPTDevice = null;
-							error = 'The connection window timed out. Try connecting again.';
-							return false;
-						}
-					} catch (e) {
-						stop();
-						if (!isCurrentInSettings()) return false;
+				timeoutMessage: 'The connection window timed out. Try connecting again.',
+				closePopupOnStop: true,
+				requestPoll: () => refreshConnections(),
+				onPollResult: async (_value, stop) => {
+					const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
+					if (!connectionChanged && !connectionPopup?.closed) return false;
+					stop();
+					resetChatGPTConnectionAttempt({ clearActive: true });
+					const account = chatGPT.accounts.find(
+						(a) =>
+							a.id !== HOST_CONNECTION_ID &&
+							a.connected &&
+							(accountId
+								? a.id === accountId
+								: !previousAccounts.has(a.id) || previousAccounts.get(a.id) !== a.updatedAt)
+					);
+					if (account && connectionChanged) {
 						connectionPopup?.close();
 						connectionPopup = null;
-						connectionActive = false;
-						connectionBusy = false;
-						chatGPTAuthorizationUrl = '';
-						chatGPTDevice = null;
-						error = (e as Error).message;
-						return false;
+						if (!(await applyConnectedPreferences(account.id))) return true;
+						notify(
+							!account.planEnabled
+								? 'ChatGPT signed in. Enable plan usage to generate recipes.'
+								: kitchen.preferences.model
+									? 'ChatGPT reconnected.'
+									: 'ChatGPT connected. Choose a model to cook with your plan.'
+						);
+					} else if (!connectionChanged) {
+						connectionPopup = null;
+						notify('The authorization window closed. Your previous connection is unchanged.');
 					}
+					return true;
 				}
 			});
 		} catch (e) {
 			popup?.close();
 			if (connectionPopup === popup) connectionPopup = null;
 			if (!isCurrentInSettings()) return;
-			connectionActive = false;
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt({ clearActive: true });
 			error = (e as Error).message;
 		}
 	}
 	async function cancelChatGPTDevice() {
 		const current = chatGPTDevice;
-		connectionAttempt++;
-		connectionActive = false;
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		if (current && user) {
-			try {
-				await request('/api/connections/chatgpt', { action: 'cancel', loginId: current.loginId });
-			} catch {
-				/* Session expiry also prevents pending authorization from saving credentials. */
-			}
-		}
+		resetChatGPTConnectionAttempt({
+			advanceAttempt: true,
+			clearActive: true,
+			stopPoll: true,
+			closePopup: true
+		});
+		await cancelPendingChatGPTDevice(current?.loginId);
 	}
 	async function copyChatGPTDeviceCode() {
 		if (!chatGPTDevice) return;
@@ -2768,9 +2720,7 @@
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
-			connectionBusy = false;
-			chatGPTAuthorizationUrl = '';
-			chatGPTDevice = null;
+			resetChatGPTConnectionAttempt();
 		}
 	}
 	function hasPersonalAIReady() {
@@ -2933,7 +2883,10 @@
 		);
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
-				preferences: kitchen.preferences,
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
@@ -3014,7 +2967,15 @@
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
 		const context = JSON.stringify({
 			...JSON.parse(snapshot),
-			preferences: { diet, allergies, maxTime, complexity, cuisines, theme, dark },
+			preferences: {
+				diet: normalizeDiet(diet),
+				allergies,
+				maxTime,
+				complexity,
+				cuisines,
+				theme,
+				dark
+			},
 			today: dateKey(new Date()),
 			availableThemes: themes,
 			recipeDrafts,
@@ -3100,11 +3061,11 @@
 	function openButlerControl(target: string) {
 		switch (target) {
 			case 'settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
 				break;
 			case 'voice-settings':
-				if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings('voice');
 				break;
 			case 'ai-settings':
@@ -3174,6 +3135,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (busy) return;
 		const currentPrompt = prompt;
 		const guestFilters = !user
 			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
@@ -3423,8 +3385,8 @@
 	}
 	function openVoiceSettings() {
 		pendingAIContinuation = null;
-		if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
-		else if (voiceTarget === 'pantry' || voiceTarget === 'import') resumeDialog = voiceTarget;
+		if (isVoiceDialog(modal)) resumeDialog = modal;
+		else if (isVoiceDialog(voiceTarget)) resumeDialog = voiceTarget;
 		else resumeDialog = '';
 		void openSettings('voice');
 	}
@@ -3432,30 +3394,33 @@
 		voiceCapture?.discard();
 		clearVoiceSession();
 	}
-	async function retryVoiceTranscription() {
-		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
-		const plan = planVoiceRetry({
+	function voicePlanInput() {
+		return {
 			modal,
-			voiceTarget,
 			provider: voiceProvider,
 			localAvailable: localVoiceAvailable,
 			signedIn: Boolean(user),
 			apiKey: voiceApiKey
+		};
+	}
+	function redirectVoicePlan(
+		plan: VoiceStartPlan | VoiceRetryPlan
+	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
+		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
+		pendingAIContinuation = null;
+		resumeDialog = plan.resumeDialog;
+		if (plan.action === 'auth') openAuthentication();
+		else void openSettings('voice');
+		notify(plan.message);
+		return true;
+	}
+	async function retryVoiceTranscription() {
+		if (voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		const plan = planVoiceRetry({
+			...voicePlanInput(),
+			voiceTarget
 		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan)) return;
 		if (plan.action === 'error') {
 			voiceError = plan.message;
 			notify(plan.message);
@@ -3487,27 +3452,10 @@
 	async function startDictation(target: VoiceTarget) {
 		if (voiceBusy) return;
 		const plan = planVoiceStart({
-			target,
-			modal,
-			provider: voiceProvider,
-			localAvailable: localVoiceAvailable,
-			signedIn: Boolean(user),
-			apiKey: voiceApiKey
+			...voicePlanInput(),
+			target
 		});
-		if (plan.action === 'auth') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			openAuthentication();
-			notify(plan.message);
-			return;
-		}
-		if (plan.action === 'settings') {
-			pendingAIContinuation = null;
-			resumeDialog = plan.resumeDialog;
-			void openSettings('voice');
-			notify(plan.message);
-			return;
-		}
+		if (redirectVoicePlan(plan)) return;
 		const activeEl =
 			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
 				? document.activeElement
@@ -4161,6 +4109,10 @@
 		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
+	function clearActiveInvite() {
+		currentInviteId = '';
+		inviteCode = '';
+	}
 	function applyHouseholdRoster(data: {
 		members?: HouseholdMember[];
 		invites?: HouseholdInvite[];
@@ -4173,14 +4125,24 @@
 			currentInviteId &&
 			!householdInvites.some((invite) => invite.inviteId === currentInviteId)
 		) {
-			currentInviteId = '';
-			inviteCode = '';
+			clearActiveInvite();
 		}
 	}
 	async function refreshHousehold() {
 		const data = await request('/api/household');
 		applyHouseholdRoster(data);
 		return data;
+	}
+	async function runHouseholdMutation(action: () => Promise<unknown>) {
+		householdBusy = true;
+		error = '';
+		try {
+			await action();
+		} catch (e) {
+			error = (e as Error).message;
+		} finally {
+			householdBusy = false;
+		}
 	}
 	async function household() {
 		mobileNav = false;
@@ -4189,76 +4151,52 @@
 			return;
 		}
 		modal = 'household';
-		error = '';
-		householdBusy = true;
-		try {
-			await refreshHousehold();
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		await runHouseholdMutation(refreshHousehold);
 	}
 	async function invite() {
-		if (!canManageHousehold) return;
-		householdBusy = true;
-		error = '';
-		try {
+		if (!canManageHousehold || householdBusy) return;
+		await runHouseholdMutation(async () => {
 			const result = await request('/api/household', { action: 'createInvite' });
 			inviteCode = result.inviteCode;
 			currentInviteId = result.inviteId;
 			await refreshHousehold();
 			notify('Invite ready. Share it with someone you cook with.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function revokeInvite(inviteId: string) {
-		if (!canManageHousehold) return;
-		householdBusy = true;
-		error = '';
-		try {
+		if (!canManageHousehold || householdBusy) return;
+		await runHouseholdMutation(async () => {
 			await request('/api/household', { action: 'revokeInvite', inviteId });
 			if (currentInviteId === inviteId) {
-				currentInviteId = '';
-				inviteCode = '';
+				clearActiveInvite();
 			}
 			await refreshHousehold();
 			notify('Invitation revoked.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	function askRemoveMember(member: HouseholdMember) {
-		if (!canManageHousehold || member.role === 'owner' || member.id === user?.id) return;
+		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
+			return;
 		memberToRemove = member;
 		modal = 'removeMember';
 		error = '';
 	}
 	async function confirmRemoveMember() {
-		if (!canManageHousehold || !memberToRemove) return;
-		householdBusy = true;
-		error = '';
-		try {
+		if (householdBusy || !canManageHousehold || !memberToRemove) return;
+		const memberId = memberToRemove.id;
+		await runHouseholdMutation(async () => {
 			await request('/api/household', {
 				action: 'removeMember',
-				memberId: memberToRemove.id
+				memberId
 			});
 			await refreshHousehold();
 			modal = 'household';
 			memberToRemove = null;
 			notify('Member removed from the household.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function openLeaveHousehold() {
+		if (householdBusy) return;
 		mobileNav = false;
 		if (!user) {
 			openAuthentication();
@@ -4281,6 +4219,45 @@
 			householdBusy = false;
 		}
 	}
+	async function executeHouseholdTransition(
+		mutateHousehold: () => Promise<{
+			members?: HouseholdMember[];
+			invites?: HouseholdInvite[];
+			canManage?: boolean;
+		}>,
+		afterMutated?: () => void
+	) {
+		let mutated = false;
+		syncing = true;
+		try {
+			clearTimeout(saveTimer);
+			await flushKitchen();
+			await runHouseholdTransition({
+				mutateHousehold,
+				onMutated: () => {
+					mutated = true;
+					kitchenSync?.clearContext();
+					clearPendingAIState();
+					clearAIConnectionState();
+					clearHouseholdViewState();
+					stateEtag = null;
+					kitchen = createNewUserState();
+					joinCode = '';
+					clearActiveInvite();
+					afterMutated?.();
+				},
+				refreshAuth,
+				fetchState: () => request('/api/state'),
+				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+				applyRoster: applyHouseholdRoster
+			});
+		} catch (e) {
+			if (mutated) modal = 'household';
+			throw e;
+		} finally {
+			syncing = false;
+		}
+	}
 	async function join(eventOrConfirm?: SubmitEvent | boolean) {
 		if (
 			eventOrConfirm &&
@@ -4289,6 +4266,7 @@
 		) {
 			eventOrConfirm.preventDefault();
 		}
+		if (householdBusy) return;
 		const confirmed = eventOrConfirm === true;
 		error = '';
 		if (validateInviteCode(joinCode)) {
@@ -4300,59 +4278,34 @@
 		}
 		formSubmitted = false;
 		householdBusy = true;
-		let joinedHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () =>
-					request('/api/household', {
-						action: 'join',
-						code: joinCode.trim(),
-						...(confirmed ? { confirmReplace: true } : {})
-					}),
-				onMutated: () => {
-					joinedHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
+			await executeHouseholdTransition(() =>
+				request('/api/household', {
+					action: 'join',
+					code: joinCode.trim(),
+					...(confirmed ? { confirmReplace: true } : {})
+				})
+			);
 			modal = 'household';
-			syncing = false;
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
-			syncing = false;
 			const err = e as Error & { status?: number; code?: string };
 			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
 				error = '';
 				modal = 'confirmJoin';
 				return;
 			}
-			if (joinedHousehold) modal = 'household';
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
 				focusFirstInvalid(dialogFormEl);
 			}
 		} finally {
-			syncing = false;
 			householdBusy = false;
 		}
 	}
 	async function refreshNutrition() {
-		if (!selected) return;
+		if (busy || !selected) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		selectedDetailTab = 'nutrition';
@@ -4425,12 +4378,9 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
-		if (modal === 'household') {
-			inviteCode = '';
-			currentInviteId = '';
-		}
+		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
-		if ((modal === 'pantry' || modal === 'import') && voiceTarget === modal) {
+		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
 		}
 		if (modal === 'onboarding') dismissOnboarding();
@@ -4688,7 +4638,7 @@
 	}
 	async function deleteAccount(event: SubmitEvent) {
 		event.preventDefault();
-		if (managedAuth) return;
+		if (managedAuth || busy) return;
 		error = '';
 		if (validatePassword(deletePassword, 'delete')) {
 			formSubmitted = true;
@@ -4762,7 +4712,7 @@
 		}
 	}
 	async function sendEmailVerification() {
-		if (!user || user.emailVerified || !capabilities.emailDelivery) return;
+		if (verificationBusy || !user || user.emailVerified || !capabilities.emailDelivery) return;
 		verificationBusy = true;
 		error = '';
 		try {
@@ -4863,6 +4813,7 @@
 	}
 	async function recover(event: SubmitEvent) {
 		event.preventDefault();
+		if (busy) return;
 		if (managedAuth) {
 			openAuthentication();
 			return;
@@ -4906,43 +4857,22 @@
 		}
 	}
 	async function leaveHousehold() {
+		if (busy || householdBusy) return;
 		busy = true;
 		householdBusy = true;
 		error = '';
-		let leftHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () => request('/api/household', { action: 'leave' }),
-				onMutated: () => {
-					leftHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
+			await executeHouseholdTransition(
+				() => request('/api/household', { action: 'leave' }),
+				() => {
 					memberToRemove = null;
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
-			syncing = false;
+				}
+			);
 			modal = '';
 			notify('You now have your own kitchen.');
 		} catch (e) {
-			syncing = false;
-			if (leftHousehold) modal = 'household';
 			error = (e as Error).message;
 		} finally {
-			syncing = false;
 			busy = false;
 			householdBusy = false;
 		}
@@ -4977,6 +4907,7 @@
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
+		if (busy) return;
 		if (!capabilities.recipeSearch) {
 			error = 'Web recipe search is not configured for this kitchen.';
 			await tick();
@@ -5029,11 +4960,17 @@
 						bind:this={voiceStopButton}
 						type="button"
 						class="primary"
+						use:focusHandoff={{
+							within: '.voice-session',
+							target: 'button',
+							fallback: '.dialog-close, #kitchen-content'
+						}}
 						onclick={() => voiceCapture?.stop()}>Stop recording</button
 					>{/if}<button
 					bind:this={voiceCancelButton}
 					type="button"
 					class="secondary"
+					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
 					onclick={() => clearVoiceSession()}>Cancel voice</button
 				>
 			</div>
@@ -5053,13 +4990,21 @@
 					bind:this={voiceRetryButton}
 					class="primary"
 					type="button"
+					use:busyAction={voiceBusy}
+					use:focusHandoff={{
+						target: '.voice-session button',
+						fallback: '.dialog-close, #kitchen-content'
+					}}
 					onclick={() => {
 						void retryVoiceTranscription();
 					}}><RefreshCw size={16} /> Retry transcription</button
 				><button class="secondary" type="button" onclick={openVoiceSettings}
 					><Settings size={16} /> Open Settings</button
-				><button class="text-button" type="button" onclick={discardVoiceRecording}
-					>Discard recording</button
+				><button
+					class="text-button"
+					type="button"
+					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+					onclick={discardVoiceRecording}>Discard recording</button
 				>
 			</div>
 		</div>{/if}
@@ -5252,10 +5197,12 @@
 					exportPending={exportPendingChanges}
 				/>{/if}
 			{#if showStarter && hasSampleRecords}<div class="starter-note">
-					<span><Sparkles size={14} /> Sample kitchen</span><button onclick={freshKitchen}
-						>Clear sample data</button
+					<span><Sparkles size={14} /> Sample kitchen</span><button
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						onclick={freshKitchen}>Clear sample data</button
 					><button
 						aria-label="Dismiss sample kitchen notice"
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
 							showStarter = false;
 							localStorage.setItem('flavorithm-started', 'yes');
@@ -5286,14 +5233,14 @@
 							type="button"
 							aria-label={scanIngredientsLabel(scanBusy)}
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBusy}
 							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 						>
 						<button
 							class="secondary"
 							type="button"
 							aria-label={ACTION_LABELS.dictateIngredients}
-							disabled={busy || voiceBusy}
+							use:busyAction={busy || voiceBusy}
 							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
@@ -5314,13 +5261,13 @@
 									type="button"
 									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
-									disabled={scanBusy || busy || voiceBusy}
+									use:busyAction={scanBusy || busy || voiceBusy}
 									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
 									type="button"
 									aria-label={ACTION_LABELS.dictateIngredients}
-									disabled={busy || voiceBusy}
+									use:busyAction={busy || voiceBusy}
 									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
@@ -5334,7 +5281,15 @@
 					</section>
 					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-							<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+							<button
+								class="secondary"
+								type="button"
+								use:focusHandoff={{
+									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"]`,
+									fallback: '#kitchen-content'
+								}}
+								onclick={() => cancelScan()}>Cancel</button
+							>
 						</div>{/if}{/if}
 				<section class="recipe-section">
 					<div class="section-heading">
@@ -5412,6 +5367,7 @@
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
+									use:focusHandoff={{ within: '.search-box', target: 'input' }}
 									onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
@@ -5430,6 +5386,7 @@
 							<div class="discover-pantry-actions">
 								{#if activePriorityPantry.length}<button
 										class="text-button"
+										use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
 										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
 									>{/if}
 								<button
@@ -5443,8 +5400,18 @@
 							</div>
 						</div>
 					{/if}
+					{#if normalizeDiet(kitchen.preferences.diet) !== 'none' || Boolean(kitchen.preferences.allergies.trim())}
+						<p class="discover-scope-note">
+							Dietary and allergy filtering scans ingredients and tags only — recipe steps and notes
+							are not scanned. Always check package labels before cooking.
+						</p>
+					{/if}
 					<div class="recipe-grid">
-						{#each recipes as recipe, i (recipe.id)}<article
+						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}
+							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
@@ -5486,6 +5453,13 @@
 											selected = recipe;
 										}}>{recipe.title}<ArrowUpRight size={18} /></button
 									>
+									{#if conflict.hasConflict}<div class="card-conflict-warning">
+											<span class="conflict-pill">{conflict.badge}</span>
+											<span
+												>{conflict.summary} · Ingredients/tags only (steps &amp; notes not scanned); check
+												labels before cooking.</span
+											>
+										</div>{/if}
 									<p>{recipe.description}</p>
 									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
@@ -5524,8 +5498,14 @@
 											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 											: 'No recipes match your current search or filters.'}
 								</p>
-								<button type="button" class="secondary" onclick={resetRecipeFilters}
-									>Reset filters</button
+								<button
+									type="button"
+									class="secondary"
+									use:focusHandoff={{
+										within: '.recipe-section',
+										target: '.filter-tabs button.active, .search-box input'
+									}}
+									onclick={resetRecipeFilters}>Reset filters</button
 								>
 							</div>{:else}<div class="empty-state">
 								<Heart size={36} />
@@ -5557,10 +5537,14 @@
 						><span><b>{kitchen.pantry.length}</b> ingredients</span
 						>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
 								class="depleted-actions"
-								><button class="text-button restock-depleted" onclick={() => restockPantryItems()}
+								><button
+									class="text-button restock-depleted"
+									use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+									onclick={() => restockPantryItems()}
 									><ShoppingBasket size={16} />Restock depleted items</button
 								><button
 									class="text-button"
+									use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 									onclick={() => {
 										commitInlineEdits();
 										kitchen.pantry = kitchen.pantry.filter(
@@ -5568,8 +5552,10 @@
 										);
 									}}>Clear depleted items</button
 								></span
-							>{/if}{#if hasSampleRecords}<button class="text-button" onclick={freshKitchen}
-								>Clear sample data</button
+							>{/if}{#if hasSampleRecords}<button
+								class="text-button"
+								use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
 					>
 					<div>
@@ -5577,17 +5563,29 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							disabled={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBusy}
 							onclick={openPantryPhotoScan}
 							><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-						><button class="secondary" type="button" disabled={busy || voiceBusy} onclick={dictate}
+						><button
+							class="secondary"
+							type="button"
+							use:busyAction={busy || voiceBusy}
+							onclick={dictate}
 							><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 						>
 					</div>
 				</div>
 				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-						<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+						<button
+							class="secondary"
+							type="button"
+							use:focusHandoff={{
+								target: '.pantry-summary div button',
+								fallback: '#kitchen-content'
+							}}
+							onclick={() => cancelScan()}>Cancel</button
+						>
 					</div>{/if}
 				<div class="pantry-controls">
 					<div class="pantry-filter-bar">
@@ -5601,6 +5599,7 @@
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
+									use:focusHandoff={{ within: '.search-box', target: 'input' }}
 									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
@@ -5643,7 +5642,7 @@
 											(pantryCategory =
 												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-											class="category-count"
+											class="filter-count"
 											>{category.count}<span class="visually-hidden"
 												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 											></span
@@ -5701,15 +5700,35 @@
 													>
 												</span>
 												<div class="pantry-edit-actions">
-													<button type="submit" class="primary pantry-done-button">Done</button
+													<button
+														type="submit"
+														class="primary pantry-done-button"
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}>Done</button
 													><button
 														type="button"
 														class="secondary pantry-cancel-button"
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}
 														onclick={() => cancelPantryEdit()}>Cancel</button
 													><button
 														type="button"
 														class="icon-button pantry-remove-button"
 														aria-label={`Remove ${item.name}`}
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-remove-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+														}}
 														onclick={() => removePantryItem(item)}
 														><X size={16} aria-hidden="true" /></button
 													>
@@ -5732,6 +5751,12 @@
 														max="1000000"
 														step="any"
 														bind:value={pantryDraft.quantity}
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}
 														onkeydown={handlePantryInputKeydown}
 													/>
 												</div>
@@ -5745,6 +5770,12 @@
 														type="text"
 														maxlength="40"
 														bind:value={pantryDraft.unit}
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}
 														onkeydown={handlePantryInputKeydown}
 													/>
 												</div>
@@ -5759,6 +5790,12 @@
 														maxlength="100"
 														list="pantry-category-suggestions"
 														bind:value={pantryDraft.category}
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}
 														onkeydown={handlePantryInputKeydown}
 													/>
 												</div>
@@ -5771,6 +5808,12 @@
 														id={`pantry-expiry-${itemDomId}`}
 														type="date"
 														bind:value={pantryDraft.expires}
+														use:focusHandoff={{
+															row: '.pantry-row',
+															target: '.pantry-edit-button',
+															fallback:
+																'.filtered-pantry-empty button, .pantry-search input, .pantry-footer button'
+														}}
 														onkeydown={handlePantryInputKeydown}
 													/>
 												</div>
@@ -5788,18 +5831,28 @@
 															type="button"
 															class="text-button restock-item"
 															aria-label={`Restock ${item.name}`}
+															use:focusHandoff={{
+																row: '.pantry-row',
+																target: '.restock-item, .pantry-edit-button',
+																fallback:
+																	'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+															}}
 															onclick={() => restockPantryItems([item.id])}
 															><ShoppingBasket size={14} />Restock</button
 														>{:else if expiry === 'soon' && item.quantity > 0}<button
 															type="button"
 															class="text-button use-first"
+															use:focusHandoff={{
+																target: '.discover-pantry-bar button, .filter-tabs button.active',
+																fallback: '#kitchen-content'
+															}}
 															onclick={() => useFirstIngredients([item])}
 															><Sparkles size={14} aria-hidden="true" />Use first</button
 														>{/if}</span
 												></span
 											>
 										</span><span class="pantry-amount"
-											>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+											>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 										><span class="pantry-expiry"
 											><small
 												class="expiry-badge"
@@ -5820,11 +5873,21 @@
 												class="text-button pantry-edit-button"
 												data-pantry-edit={item.id}
 												aria-label={`Edit ${item.name}`}
+												use:focusHandoff={{
+													within: '.pantry-row',
+													target: 'input[type="number"]'
+												}}
 												onclick={() => startPantryEdit(item)}>Edit</button
 											><button
 												type="button"
 												class="icon-button pantry-remove-button"
 												aria-label={`Remove ${item.name}`}
+												use:focusHandoff={{
+													row: '.pantry-row',
+													target: '.pantry-remove-button',
+													fallback:
+														'.filtered-pantry-empty button, .pantry-footer button, .page-heading button'
+												}}
 												onclick={() => removePantryItem(item)}
 												><X size={16} aria-hidden="true" /></button
 											>
@@ -5840,13 +5903,24 @@
 						<Carrot size={34} />
 						<h2>No matching ingredients</h2>
 						<p>Try another search, category, or expiry filter.</p>
-						<button type="button" class="secondary" onclick={resetPantryFilters}
-							>Reset filters</button
+						<button
+							type="button"
+							class="secondary"
+							use:focusHandoff={{
+								target: '.pantry-search input, .expiry-filters button.active',
+								fallback: '#kitchen-content'
+							}}
+							onclick={resetPantryFilters}>Reset filters</button
 						>
 					</div>{/if}
 				<div class="pantry-footer">
-					<button class="primary" onclick={cookFromPantry}
-						><Sparkles size={17} /> Cook from my pantry</button
+					<button
+						class="primary"
+						use:focusHandoff={{
+							target: '.discover-pantry-bar button, .filter-tabs button.active',
+							fallback: '#kitchen-content'
+						}}
+						onclick={cookFromPantry}><Sparkles size={17} /> Cook from my pantry</button
 					>
 				</div>
 			{:else if page === 'planner'}
@@ -5945,6 +6019,12 @@
 														<button
 															class="remove-meal"
 															aria-label="Remove planned meal"
+															use:focusHandoff={{
+																row: '.calendar-meal',
+																target: '.remove-meal',
+																within: '.meal-slot',
+																fallback: '.add-meal'
+															}}
 															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
 														>
 													</div>
@@ -5986,10 +6066,18 @@
 											{#if meal.leftoverServings}<button
 													class="text-button"
 													aria-label={`Use 1 leftover of ${recipe.title}`}
+													use:focusHandoff={{
+														within: '.cooked-history-actions',
+														target: 'button'
+													}}
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
 													aria-label={`Clear leftovers for ${recipe.title}`}
+													use:focusHandoff={{
+														within: '.cooked-history-actions',
+														target: 'button'
+													}}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
 												>{/if}<button
@@ -6007,6 +6095,7 @@
 						{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
 								type="button"
 								class="secondary history-more"
+								use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
 								onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
 							>{/if}{:else}<p class="muted history-empty">
 							Meals marked cooked will appear here. You can add leftovers and update pantry stock
@@ -6104,6 +6193,11 @@
 									class="check-box"
 									class:checked={item.checked}
 									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+									use:focusHandoff={{
+										row: '.shopping-row',
+										target: '.check-box',
+										fallback: '.shopping-complete button'
+									}}
 									onclick={() => {
 										item.checked = !item.checked;
 										if (
@@ -6157,7 +6251,14 @@
 												}}
 											/></span
 										>
-										<button type="submit" class="text-button">Done</button>
+										<button
+											type="submit"
+											class="text-button"
+											use:focusHandoff={{
+												within: '.shopping-row',
+												target: '.shopping-quantity button'
+											}}>Done</button
+										>
 									</form>
 								{:else}
 									<div class="shopping-item-edit">
@@ -6169,12 +6270,15 @@
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
-										>{formatRecipeQuantity(item.quantity)}
-										{item.unit}<button
+										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}
 											aria-label={`Edit ${item.name}`}
+											use:focusHandoff={{
+												within: '.shopping-row',
+												target: 'input.shopping-name'
+											}}
 											onclick={() => void startEditingShoppingItem(item)}>Edit</button
 										></span
 									>
@@ -6183,6 +6287,11 @@
 									type="button"
 									class="icon-button"
 									aria-label={`Remove ${item.name}`}
+									use:focusHandoff={{
+										row: '.shopping-row',
+										target: ':scope > .icon-button',
+										fallback: '.inline-add input'
+									}}
 									onclick={() => removeShoppingItem(item)}><X size={15} /></button
 								>
 							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
@@ -6197,12 +6306,22 @@
 									<Check size={16} />All {checkedCount}
 									{checkedCount === 1 ? 'item' : 'items'} purchased.
 								</p>
-								<button class="text-button" onclick={movePurchasedToPantry}
+								<button
+									class="text-button"
+									use:focusHandoff={{
+										target: '.empty-state button',
+										fallback: '.inline-add input'
+									}}
+									onclick={movePurchasedToPantry}
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
 								>
 							</div>{/if}
 						{#if visibleShopping.length}<button
 								class="text-button shopping-transfer"
+								use:focusHandoff={{
+									target: '.empty-state button',
+									fallback: '.inline-add input'
+								}}
 								onclick={movePurchasedToPantry}
 								>Put purchased items in my pantry <ArrowRight size={16} /></button
 							>{/if}
@@ -6220,14 +6339,19 @@
 		use:trackToastClearance={toast}
 		transition:revealMotion|global={{ y: 25, duration: 250 }}
 	>
-		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
-				>{toastActionLabel}</button
-			>{/if}<button onclick={() => dismissToast()} aria-label="Dismiss notification"
-			><X size={16} /></button
+		<span>✳</span>{toast}{#if toastUndo}<button
+				class="toast-undo"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={toastUndo}>{toastActionLabel}</button
+			>{/if}<button
+			use:focusHandoff={{ fallback: '#kitchen-content' }}
+			onclick={() => dismissToast()}
+			aria-label="Dismiss notification"><X size={16} /></button
 		>
 	</div>{/if}
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
+		preferences={kitchen.preferences}
 		initialServings={selectedMealServings ?? selected.servings}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
@@ -6351,24 +6475,20 @@
 							>{/each}
 					</div>
 				</fieldset>
-				<details class="quiz-dietary">
+				<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
 					<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 					<FormField id="onboarding-diet" label="Dietary style">
 						{#snippet children(field)}
 							<select bind:value={quizDiet} {...field}
-								><option value="none">No dietary restriction</option><option value="vegetarian"
-									>Vegetarian</option
-								><option value="vegan">Vegan</option><option value="pescatarian">Pescatarian</option
-								><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-									>Dairy-free</option
-								></select
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
 					<FormField
 						id="onboarding-allergies"
 						label="Allergies or ingredients to avoid"
-						help="These guide generation. Check ingredients and labels before cooking."
+						help="Culinary guidance for discovery and generation (checks ingredients and tags only, not steps or notes). Check package labels before cooking."
 					>
 						{#snippet children(field)}
 							<input
@@ -6392,7 +6512,15 @@
 			<h2>Add ingredients</h2>
 			{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
 					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-					<button class="secondary" type="button" onclick={() => cancelScan()}>Cancel</button>
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{
+							target: '.dialog-actions button:nth-child(2)',
+							fallback: 'textarea'
+						}}
+						onclick={() => cancelScan()}>Cancel</button
+					>
 				</div>{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={addIngredients}>
 				<FormField
@@ -6418,14 +6546,27 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								disabled={scanBusy || busy || voiceBusy}
-								onclick={() => stagedScanFile && scanPantryPhoto(stagedScanFile)}
-								>{scanIngredientsLabel(scanBusy)}</button
+								use:busyAction={scanBusy || busy || voiceBusy}
+								use:focusHandoff={{
+									target: '#pantry-ingredients',
+									fallback: '.dialog-actions button'
+								}}
+								onclick={() => {
+									if (!scanBusy && !busy && !voiceBusy && stagedScanFile) {
+										void scanPantryPhoto(stagedScanFile);
+									}
+								}}>{scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="text-button"
 								type="button"
-								disabled={scanBusy || busy || voiceBusy}
-								onclick={() => (stagedScanFile = null)}>Remove</button
+								use:busyAction={scanBusy || busy || voiceBusy}
+								use:focusHandoff={{
+									target: '#pantry-ingredients',
+									fallback: '.dialog-actions button'
+								}}
+								onclick={() => {
+									if (!scanBusy && !busy && !voiceBusy) stagedScanFile = null;
+								}}>Remove</button
 							>
 						</div>
 					</div>{/if}
@@ -6434,17 +6575,17 @@
 						bind:this={pantryVoiceButton}
 						type="button"
 						class="secondary"
-						disabled={voiceBusy || busy}
+						use:busyAction={voiceBusy || busy}
 						onclick={dictate}
 						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
 						type="button"
 						class="secondary"
 						aria-busy={scanBusy}
+						use:busyAction={scanBusy || busy || voiceBusy}
 						onclick={openPantryPhotoScan}
-						disabled={scanBusy || busy || voiceBusy}
 						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-					><button type="submit" class="primary" disabled={voiceBusy || busy}
+					><button type="submit" class="primary" use:busyAction={voiceBusy || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
@@ -6507,6 +6648,10 @@
 				{#if authMode === 'login'}<button
 						type="button"
 						class="text-button"
+						use:focusHandoff={{
+							target: '#recover-email, #cli-recover-email',
+							fallback: '.dialog-close'
+						}}
 						onclick={() => {
 							modal = 'recover';
 							formSubmitted = false;
@@ -6521,7 +6666,7 @@
 						role="alert"
 					>
 						{error || authValidationSummary}
-					</p>{/if}<button type="submit" class="primary full" disabled={busy}
+					</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 					>{busy
 						? 'Opening your kitchen…'
 						: authMode === 'register'
@@ -6577,11 +6722,14 @@
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select bind:value={kitchen.preferences.diet} {...field}
-								><option value="none">A bit of everything</option><option>Vegetarian</option><option
-									>Vegan</option
-								><option>Pescatarian</option><option>Gluten-free</option><option>Low-carb</option
-								></select
+							<select
+								bind:value={
+									() => normalizeDiet(kitchen.preferences.diet),
+									(value) => (kitchen.preferences.diet = normalizeDiet(value))
+								}
+								{...field}
+								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
@@ -6589,7 +6737,7 @@
 				<FormField
 					id="generate-allergies"
 					label="Allergies & ingredients to avoid"
-					help="Check all ingredients and substitutions against your allergies before cooking."
+					help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
 				>
 					{#snippet children(field)}
 						<input
@@ -6615,10 +6763,11 @@
 					{#if busy}<button
 							class="secondary"
 							type="button"
+							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Request cancelled. Your prompt is still here.')}
 							>Cancel</button
 						>{/if}
-					<button type="submit" class="primary full" disabled={busy}
+					<button type="submit" class="primary full" use:busyAction={busy}
 						><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(busy)}</button
 					>
 				</div>
@@ -6677,7 +6826,9 @@
 								aria-describedby={!capabilities.emailDelivery
 									? 'settings-email-delivery-help'
 									: undefined}
-								disabled={!capabilities.emailDelivery || verificationBusy}
+								disabled={!capabilities.emailDelivery}
+								use:busyAction={verificationBusy}
+								use:focusHandoff={{ fallback: '.dialog-close' }}
 								onclick={sendEmailVerification}
 								>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
 							>{#if !capabilities.emailDelivery}<p
@@ -6747,7 +6898,11 @@
 							{#if profileError}<p class="error" id="profile-form-error" role="alert">
 									{profileError}
 								</p>{/if}
-							<button type="submit" class="secondary" disabled={profileBusy || !profileDirty}
+							<button
+								type="submit"
+								class="secondary"
+								disabled={!profileDirty}
+								use:busyAction={profileBusy}
 								>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
 							>
 						</form>
@@ -6821,7 +6976,7 @@
 							{#if passwordError}<p class="error" id="password-form-error" role="alert">
 									{passwordError}
 								</p>{/if}
-							<button type="submit" class="secondary" disabled={passwordBusy}
+							<button type="submit" class="secondary" use:busyAction={passwordBusy}
 								>{passwordBusy ? 'Updating password…' : 'Update password'}</button
 							>
 						</form>
@@ -6871,7 +7026,11 @@
 						keeping everything you added or edited.
 					</p>
 					<div class="dialog-actions">
-						<button class="secondary" onclick={freshKitchen}>Clear sample data</button>
+						<button
+							class="secondary"
+							use:focusHandoff={{ fallback: '.dialog-close' }}
+							onclick={freshKitchen}>Clear sample data</button
+						>
 					</div>
 				</div>{/if}
 			<div class="settings-section">
@@ -6938,7 +7097,7 @@
 						>
 						{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 								class="text-button danger member-remove"
-								disabled={householdBusy}
+								use:busyAction={householdBusy}
 								onclick={() => askRemoveMember(member)}>Remove</button
 							>{/if}
 					</div>{/each}
@@ -6954,12 +7113,18 @@
 										})}</span
 									><button
 										class="text-button danger"
-										disabled={householdBusy}
+										use:busyAction={householdBusy}
+										use:focusHandoff={{
+											row: '.invite-row',
+											target: 'button',
+											within: '.household-invites',
+											fallback: 'button.primary'
+										}}
 										onclick={() => revokeInvite(invite.inviteId)}>Revoke</button
 									>
 								</div>{/each}
 						</div>{:else}<p class="muted">No active invitations.</p>{/if}
-					<button class="primary full" disabled={householdBusy} onclick={invite}
+					<button class="primary full" use:busyAction={householdBusy} onclick={invite}
 						><Plus size={17} /> Create invitation</button
 					>
 					{#if inviteCode}<div class="invite-code">
@@ -7003,7 +7168,7 @@
 						/>
 					{/snippet}
 				</FormField>
-				<button type="submit" class="secondary full" disabled={householdBusy}
+				<button type="submit" class="secondary full" use:busyAction={householdBusy}
 					>Join household <ArrowRight size={17} /></button
 				>
 			</form>
@@ -7011,8 +7176,9 @@
 			{#if members.length > 1}
 				<button
 					class="text-button danger full"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						modal = 'leave';
 						error = '';
 					}}>Leave this household</button
@@ -7030,20 +7196,28 @@
 				recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup
 				first if you want to keep a copy.
 			</p>
-			<button class="secondary full" disabled={householdBusy} onclick={exportKitchen}
-				><Download size={17} /> Export backup</button
+			<button
+				class="secondary full"
+				use:busyAction={householdBusy}
+				onclick={() => {
+					if (householdBusy) return;
+					void exportKitchen();
+				}}><Download size={17} /> Export backup</button
 			>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						error = '';
 						modal = 'household';
 					}}>Cancel</button
-				><button class="primary danger-action" disabled={householdBusy} onclick={() => join(true)}
-					>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
+				><button
+					class="primary danger-action"
+					use:busyAction={householdBusy}
+					onclick={() => join(true)}>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
 				>
 			</div>
 		{:else if modal === 'removeMember'}
@@ -7055,15 +7229,16 @@
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={() => {
+						if (householdBusy) return;
 						memberToRemove = null;
 						error = '';
 						modal = 'household';
 					}}>Keep member</button
 				><button
 					class="primary danger-action"
-					disabled={householdBusy}
+					use:busyAction={householdBusy}
 					onclick={confirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
 				>
 			</div>
@@ -7085,15 +7260,16 @@
 			<div class="dialog-actions">
 				<button
 					class="secondary"
-					disabled={busy || householdBusy}
+					use:busyAction={busy || householdBusy}
 					onclick={() => {
+						if (busy || householdBusy) return;
 						error = '';
 						modal = 'household';
 					}}>Stay in household</button
 				><button
 					class="primary danger-action"
 					aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-					disabled={busy || householdBusy}
+					use:busyAction={busy || householdBusy}
 					onclick={leaveHousehold}>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
 				>
 			</div>
@@ -7124,7 +7300,7 @@
 					{/snippet}
 				</FormField>{#if error}<p class="error" id="delete-form-error" role="alert">
 						{error}
-					</p>{/if}<button type="submit" class="primary danger-button full" disabled={busy}
+					</p>{/if}<button type="submit" class="primary danger-button full" use:busyAction={busy}
 					>Permanently delete my account</button
 				>
 			</form>
@@ -7171,7 +7347,7 @@
 							{/snippet}
 						</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
 							{error}
-						</p>{/if}<button type="submit" class="primary full" disabled={busy}
+						</p>{/if}<button type="submit" class="primary full" use:busyAction={busy}
 						>{busy
 							? 'One moment…'
 							: modal === 'reset'
@@ -7183,6 +7359,7 @@
 					<button
 						type="button"
 						class="text-button full"
+						use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
 						onclick={() => {
 							modal = 'auth';
 							authMode = 'login';
@@ -7233,6 +7410,7 @@
 				<button
 					type="button"
 					class="secondary full"
+					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
 					onclick={() => {
 						modal = 'auth';
 						authMode = 'login';
@@ -7324,7 +7502,10 @@
 		{:else if modal === 'pickRecipe'}
 			<h2>Choose a recipe</h2>
 			<div class="pick-list">
-				{#each kitchen.recipes as recipe}<button
+				{#each kitchen.recipes as recipe}{@const conflict = evaluateRecipeConflicts(
+						recipe,
+						kitchen.preferences
+					)}<button
 						type="button"
 						use:recipeCover={recipe}
 						onclick={() => choosePickedRecipe(recipe)}
@@ -7335,7 +7516,12 @@
 							height="60"
 							loading="lazy"
 							decoding="async"
-						/><span><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+						/><span
+							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+									><span class="conflict-pill">{conflict.badge}</span>
+									{conflict.summary} · Check labels</small
+								>{/if}</span
 						><Plus size={17} /></button
 					>{/each}
 			</div>
@@ -7378,10 +7564,15 @@
 					{#if busy}<button
 							class="secondary"
 							type="button"
+							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Search cancelled. Your query is still here.')}
 							>Cancel</button
 						>{/if}
-					<button type="submit" class="primary full" disabled={busy || !capabilities.recipeSearch}
+					<button
+						type="submit"
+						class="primary full"
+						disabled={!capabilities.recipeSearch}
+						use:busyAction={busy}
 						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
 					>
 				</div>
@@ -7395,8 +7586,12 @@
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} /></b>
 							<p>{result.description}</p></a
-						><button class="secondary" disabled={busy} onclick={() => importRecipe(result.url)}
-							><Plus size={16} /> Import recipe</button
+						><button
+							class="secondary"
+							use:busyAction={busy}
+							onclick={() => {
+								if (!busy) importRecipe(result.url);
+							}}><Plus size={16} /> Import recipe</button
 						>
 					</div>{/each}
 			</div>
@@ -7505,12 +7700,6 @@
 		min-width: 44px;
 		min-height: 44px;
 	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
-	}
 	.pantry-summary-meta {
 		display: flex;
 		align-items: center;
@@ -7611,6 +7800,15 @@
 		background: var(--wash);
 		border: 1px solid var(--line);
 		font-size: 14px;
+	}
+	.discover-scope-note {
+		padding: 10px 14px;
+		margin: 0 0 18px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		color: var(--ink);
+		font-size: 13px;
+		line-height: 1.5;
 	}
 	.discover-pantry-actions {
 		display: flex;
@@ -8087,6 +8285,38 @@
 		min-height: 44px;
 		padding-inline: 6px;
 	}
+	.card-conflict-warning {
+		margin-top: 8px;
+		padding: 7px 9px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 13px;
+		line-height: 1.5;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+	}
+	.conflict-pill {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+	}
+	.pick-list small.picker-conflict-warning {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		margin-top: 6px;
+		color: var(--danger-ink);
+		font-size: 12px;
+		line-height: 1.45;
+	}
 	.staged-scan {
 		display: flex;
 		align-items: center;
@@ -8111,5 +8341,11 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		min-width: 0;
+	}
+	@media (forced-colors: active) {
+		.card-conflict-warning,
+		.conflict-pill {
+			border: 1px solid CanvasText;
+		}
 	}
 </style>
