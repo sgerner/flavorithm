@@ -236,6 +236,19 @@ function injectPlannerHook(svelteSource: string): string {
 		set shoppingText(value: string) { shoppingText = value; },
 		addShoppingQuickItem,
 		movePurchasedToPantry,
+		shareRecipe,
+		openDuplicateRecipe,
+		openRecipeEditor,
+		saveEditedRecipe,
+		refreshNutrition,
+		applyButler,
+		get busy() { return busy; },
+		set hostAIModel(model: string | null) {
+			chatGPT = {
+				...chatGPT,
+				host: model ? { model } : null
+			};
+		},
 		exportList,
 		openButlerControl,
 		get shoppingFilter() { return shoppingFilter; },
@@ -454,6 +467,14 @@ type PlannerHarnessApi = {
 	shoppingText: string;
 	addShoppingQuickItem: (event?: SubmitEvent) => void;
 	movePurchasedToPantry: () => void;
+	shareRecipe: (recipe: Recipe, servings?: number) => Promise<void>;
+	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe) => void;
+	refreshNutrition: () => Promise<void>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	readonly busy: boolean;
+	hostAIModel: string | null;
 	exportList: () => Promise<void>;
 	openButlerControl: (target: string) => void;
 	shoppingFilter: 'all' | 'unpurchased';
@@ -563,6 +584,7 @@ function createModuleMap() {
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
 		'#lib/components/StatusRegion.svelte': noopComponentModule,
+		'./StatusRegion.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
@@ -715,7 +737,12 @@ function createReactivePlanner(options?: {
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
-	const navigatorState: Record<string, unknown> & { onLine: boolean } = {
+	const navigatorState: Record<string, unknown> & {
+		onLine: boolean;
+		share?: (data: { title?: string; text?: string }) => Promise<void>;
+		canShare?: (data?: { title?: string; text?: string }) => boolean;
+		clipboard?: { writeText?: (text: string) => Promise<void> };
+	} = {
 		onLine: options?.onLine ?? true
 	};
 	let mobileViewport = Boolean(options?.mobileViewport);
@@ -2797,6 +2824,292 @@ test('Quick & easy filters by hands-on effort and cards, planner slots, and meal
 	assert.match(pickerHtml, /25 min · Mediterranean/);
 });
 
+test('+page.svelte duplicates saved and unsaved recipes non-destructively, enforces 250-recipe limit, marks stale nutrition, and executes share/Butler flows', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		const cloneRecipe = (value: Recipe): Recipe => JSON.parse(JSON.stringify(value)) as Recipe;
+		const coverHash = 'c'.repeat(64);
+		const originalSaved: Recipe = {
+			...makeRecipe('tonight-chicken'),
+			title: 'Herb Chicken',
+			image: `/api/recipe-covers/${coverHash}`,
+			source: 'https://example.com/herb-chicken',
+			servings: 2,
+			ingredients: [
+				{ name: 'Chicken thighs', quantity: 12, unit: 'oz' },
+				{ name: 'Olive oil', quantity: 1, unit: 'tbsp' }
+			],
+			steps: ['Roast chicken until golden.'],
+			rating: 5,
+			hidden: true,
+			saved: true,
+			nutritionStale: false
+		};
+		const unsavedDiscovery: Recipe = {
+			...makeRecipe('unsaved-starter'),
+			title: 'Sesame Bowls',
+			servings: 2,
+			ingredients: [{ name: 'Salmon', quantity: 10, unit: 'oz' }],
+			steps: ['Broil salmon and serve over rice.'],
+			saved: false,
+			nutritionStale: false
+		};
+		const scheduledMeal: Meal = {
+			id: 'meal-tonight',
+			date: '2026-11-28',
+			slot: 'Dinner',
+			recipeId: originalSaved.id,
+			servings: 2
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [originalSaved, unsavedDiscovery],
+			meals: [scheduledMeal],
+			preferences: {
+				...dataMod.defaultPreferences,
+				ratings: { [originalSaved.id]: 5 }
+			}
+		};
+
+		// 1. Duplicate saved recipe at scaled servings (4): fresh ID, (Copy), scaled ingredients, cleared rating/hidden, preserved cover & source
+		api.openDuplicateRecipe(originalSaved, 4);
+		assert.equal(api.editingRecipeMode, 'create');
+		assert.ok(api.editingRecipe);
+		assert.notEqual(api.editingRecipe.id, originalSaved.id);
+		assert.equal(api.editingRecipe.title, 'Herb Chicken (Copy)');
+		assert.equal(api.editingRecipe.servings, 4);
+		assert.equal(api.editingRecipe.ingredients[0].quantity, 24);
+		assert.equal(api.editingRecipe.ingredients[1].quantity, 2);
+		assert.equal(api.editingRecipe.image, `/api/recipe-covers/${coverHash}`);
+		assert.equal(api.editingRecipe.source, 'https://example.com/herb-chicken');
+		assert.equal('rating' in api.editingRecipe, false);
+		assert.equal('hidden' in api.editingRecipe, false);
+
+		// Save without changing draft ingredients/servings -> nutritionStale stays false, original recipe & scheduled meal untouched
+		const duplicateId = api.editingRecipe.id;
+		api.saveEditedRecipe(cloneRecipe(api.editingRecipe));
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.page, 'saved');
+		const savedDuplicate = api.kitchen.recipes.find((item) => item.id === duplicateId)!;
+		assert.ok(savedDuplicate);
+		assert.equal(savedDuplicate.saved, true);
+		assert.equal(savedDuplicate.provenance, 'manual');
+		assert.equal(savedDuplicate.nutritionStale, false);
+		assert.equal(savedDuplicate.image, `/api/recipe-covers/${coverHash}`);
+		assert.deepEqual(
+			cloneRecipe(api.kitchen.recipes.find((item) => item.id === originalSaved.id)!),
+			originalSaved
+		);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.kitchen.meals)), [scheduledMeal]);
+		assert.equal(api.kitchen.preferences.ratings?.[duplicateId], undefined);
+		assert.equal(api.kitchen.preferences.ratings?.[originalSaved.id], 5);
+
+		// 2. Duplicate unsaved recipe and edit an ingredient without editing nutrition -> nutritionStale becomes true
+		api.openDuplicateRecipe(unsavedDiscovery, 2);
+		const openedUnsavedCopy = api.editingRecipe as Recipe | null;
+		assert.ok(openedUnsavedCopy);
+		const unsavedCopyDraft = cloneRecipe(openedUnsavedCopy);
+		unsavedCopyDraft.title = 'Spicy Sesame Bowls';
+		unsavedCopyDraft.ingredients.push({ name: 'Chili crisp', quantity: 1, unit: 'tbsp' });
+		api.saveEditedRecipe(unsavedCopyDraft);
+		const savedVariation = api.kitchen.recipes.find((item) => item.id === unsavedCopyDraft.id)!;
+		assert.equal(savedVariation.saved, true);
+		assert.equal(savedVariation.provenance, 'manual');
+		assert.equal(savedVariation.nutritionStale, true);
+		assert.match(api.toast, /refresh its nutrition estimate/i);
+		assert.equal(api.kitchen.recipes.find((item) => item.id === unsavedDiscovery.id)?.saved, false);
+
+		// 3. 250-recipe limit throws and keeps editingRecipe open
+		const fullRecipes = Array.from({ length: MAX_RECIPES }, (_, index) =>
+			makeRecipe(`full-${index}`)
+		);
+		api.kitchen = { ...api.kitchen, recipes: fullRecipes };
+		api.openDuplicateRecipe(fullRecipes[0], 4);
+		const openedBlockedDraft = api.editingRecipe as Recipe | null;
+		assert.ok(openedBlockedDraft);
+		const blockedDraft = cloneRecipe(openedBlockedDraft);
+		assert.throws(() => api.saveEditedRecipe(blockedDraft), /250 recipes/);
+		assert.ok(api.editingRecipe, 'editor remains open when 250-recipe storage limit is reached');
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		api.editingRecipe = null;
+
+		// 3b. Valid 1-serving source (600,000 g) duplicated to 2 servings (1,200,000 g) does not clip silently,
+		// rejects saving until the overflowing ingredient is reviewed, and marks nutritionStale on save
+		const highMassSource: Recipe = {
+			...makeRecipe('high-mass-source', 'Bulk Dough'),
+			servings: 1,
+			ingredients: [{ name: 'Bread flour', quantity: 600_000, unit: 'g' }],
+			nutritionStale: false,
+			saved: true
+		};
+		api.kitchen = { ...api.kitchen, recipes: [highMassSource] };
+		api.openDuplicateRecipe(highMassSource, 2);
+		const openedOverflowDraft = api.editingRecipe as Recipe | null;
+		assert.ok(openedOverflowDraft);
+		assert.equal(openedOverflowDraft.servings, 2);
+		assert.equal(openedOverflowDraft.ingredients[0].quantity, 1_200_000);
+		assert.throws(
+			() => api.saveEditedRecipe(cloneRecipe(openedOverflowDraft)),
+			/1,200,000 g.*exceeds the 1,000,000 limit/
+		);
+		assert.ok(api.editingRecipe, 'editor remains open when scaled ingredient exceeds editor limit');
+		assert.equal(api.kitchen.recipes.length, 1);
+
+		const reviewedOverflowDraft = cloneRecipe(openedOverflowDraft);
+		reviewedOverflowDraft.ingredients[0].quantity = 1_000_000;
+		api.saveEditedRecipe(reviewedOverflowDraft);
+		assert.equal(api.editingRecipe, null);
+		const savedReviewedCopy = api.kitchen.recipes.find(
+			(item) => item.id === reviewedOverflowDraft.id
+		)!;
+		assert.ok(savedReviewedCopy);
+		assert.equal(savedReviewedCopy.ingredients[0].quantity, 1_000_000);
+		assert.equal(savedReviewedCopy.nutritionStale, true);
+		assert.match(api.toast, /refresh its nutrition estimate/i);
+		assert.equal(
+			api.kitchen.recipes.find((item) => item.id === highMassSource.id)?.ingredients[0].quantity,
+			600_000
+		);
+
+		// 4. Plain-text sharing: Web Share -> AbortError -> Clipboard toast -> .txt download
+		api.kitchen = { ...api.kitchen, recipes: [originalSaved, unsavedDiscovery] };
+		const webShared: Array<{ title?: string; text?: string }> = [];
+		navigatorState.canShare = () => true;
+		navigatorState.share = async (payload) => {
+			webShared.push(payload);
+		};
+		await api.shareRecipe(originalSaved, 6);
+		assert.equal(webShared.length, 1);
+		assert.equal(webShared[0].title, 'Herb Chicken');
+		assert.match(webShared[0].text ?? '', /6 servings/);
+		assert.match(webShared[0].text ?? '', /- 36 oz Chicken thighs/);
+		assert.equal(downloads.length, 0);
+
+		let clipboardCopied = '';
+		navigatorState.share = async () => {
+			const abort = new Error('Cancelled');
+			abort.name = 'AbortError';
+			throw abort;
+		};
+		navigatorState.clipboard = {
+			writeText: async (text) => {
+				clipboardCopied = text;
+			}
+		};
+		await api.shareRecipe(originalSaved, 6);
+		assert.equal(clipboardCopied, '');
+		assert.equal(downloads.length, 0);
+
+		delete navigatorState.share;
+		delete navigatorState.canShare;
+		await api.shareRecipe(unsavedDiscovery, 4);
+		assert.match(clipboardCopied, /Sesame Bowls/);
+		assert.match(clipboardCopied, /- 20 oz Salmon/);
+		assert.equal(api.toast, 'Recipe copied.');
+		assert.equal(downloads.length, 0);
+
+		navigatorState.clipboard = {
+			writeText: async () => {
+				throw new Error('Clipboard blocked');
+			}
+		};
+		await api.shareRecipe(originalSaved, 4);
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0].filename, 'flavorithm-herb-chicken.txt');
+		assert.equal(downloads[0].type, 'text/plain');
+		assert.match(downloads[0].content, /- 24 oz Chicken thighs/);
+
+		// 5. Basil applyButler executes recipe.duplicate and recipe.share effects after confirmation
+		const snapshotBeforeButler = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[{ type: 'recipe.duplicate', id: unsavedDiscovery.id, servings: 6 }],
+			snapshotBeforeButler
+		);
+		const butlerDuplicate = api.editingRecipe as Recipe | null;
+		assert.ok(butlerDuplicate);
+		assert.equal(butlerDuplicate.title, 'Sesame Bowls (Copy)');
+		assert.equal(butlerDuplicate.servings, 6);
+		assert.equal(butlerDuplicate.ingredients[0].quantity, 30);
+		api.editingRecipe = null;
+
+		const snapshotBeforeButlerShare = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[{ type: 'recipe.share', id: unsavedDiscovery.id, servings: 4 }],
+			snapshotBeforeButlerShare
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(downloads.length, 2);
+		assert.equal(downloads[1].filename, 'flavorithm-sesame-bowls.txt');
+		assert.match(downloads[1].content, /- 20 oz Salmon/);
+
+		// 6. Duplicating while an in-flight Host AI nutrition refresh is active cancels the request and protects the duplicate
+		const chefUser: User = {
+			id: 'user-1',
+			name: 'Chef',
+			email: 'chef@example.com',
+			householdId: 'household-1'
+		};
+		api.user = chefUser;
+		api.initKitchenSyncForTest(chefUser, api.kitchen, '"etag-dup"');
+		api.hostAIModel = 'gpt-5.4';
+		let abortedSignal = false;
+		let resolveNutritionFetch!: (response: Response) => void;
+		harness.setFetch((async (url, init) => {
+			if (String(url) === '/api/ai') {
+				init?.signal?.addEventListener('abort', () => {
+					abortedSignal = true;
+				});
+				return await new Promise<Response>((resolve) => {
+					resolveNutritionFetch = resolve;
+				});
+			}
+			return new Response(JSON.stringify({ etag: '"etag-dup-2"' }), {
+				status: 200,
+				headers: { 'content-type': 'application/json', etag: '"etag-dup-2"' }
+			});
+		}) as typeof fetch);
+
+		api.selected = originalSaved;
+		const pendingNutrition = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.busy, true);
+
+		api.openDuplicateRecipe(originalSaved, 4);
+		assert.equal(abortedSignal, true);
+		assert.equal(api.busy, false);
+		const guardedDraft = cloneRecipe(api.editingRecipe!);
+		guardedDraft.ingredients.push({ name: 'Lemon zest', quantity: 1, unit: 'tsp' });
+		api.saveEditedRecipe(guardedDraft);
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+
+		resolveNutritionFetch(
+			new Response(
+				JSON.stringify({
+					nutrition: {
+						calories: 999,
+						fat: 40,
+						saturatedFat: 10,
+						sodium: 800,
+						carbs: 20,
+						fiber: 2,
+						sugar: 3,
+						protein: 88
+					}
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await pendingNutrition;
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+		assert.notEqual(api.selected?.nutrition.calories, 999);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('+page.svelte formats pantry and shopping quantities, renders sub-cent shopping input bounds, and disables Share list when visibleShopping is empty', async () => {
 	const pantryRender = renderPlannerHtml((api) => {
 		api.ready = true;
@@ -3045,6 +3358,273 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		assert.deepEqual(api.pantryStockSummary, { total: 2, inStock: 1, depleted: 1 });
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/Duplicate and surface 250-recipe limit alerts inline', async () => {
+	// 1. Real RecipeDetail SSR for saved and unsaved recipes across valid and invalid servings
+	const detailServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'), {
+			filename: 'src/lib/components/RecipeDetail.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const dialogCloseServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
+			filename: 'src/lib/components/DialogCloseButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const modalDialogServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
+			filename: 'src/lib/components/ModalDialog.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const toggleServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/ToggleButton.svelte', 'utf8'), {
+			filename: 'src/lib/components/ToggleButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const baseModMap = createModuleMap();
+	const dialogCloseExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(dialogCloseServerJs, {
+		exports: dialogCloseExports,
+		Boolean,
+		require: (id: string) => baseModMap[id]
+	});
+	const modalDialogExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(modalDialogServerJs, {
+		exports: modalDialogExports,
+		Boolean,
+		require: (id: string) =>
+			id === '#lib/components/DialogCloseButton.svelte' ? dialogCloseExports : baseModMap[id]
+	});
+	const toggleExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(toggleServerJs, {
+		exports: toggleExports,
+		require: (id: string) => baseModMap[id]
+	});
+	const detailExports: { default?: any } = {};
+	runInNewContext(detailServerJs, {
+		exports: detailExports,
+		require: (id: string) => {
+			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
+			if (id === '#lib/components/ToggleButton.svelte') return toggleExports;
+			return baseModMap[id];
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		JSON
+	});
+
+	const unsavedRecipe = { ...makeRecipe('unsaved-card', 'Crispy Tofu'), saved: false };
+	const validDetailHtml = render(detailExports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			initialServings: 4,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			share: () => {},
+			duplicate: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(validDetailHtml, />\s*Share<\/button>/);
+	assert.match(validDetailHtml, />\s*Duplicate<\/button>/);
+	assert.doesNotMatch(validDetailHtml, />\s*Edit<\/button>/);
+
+	const invalidDetailHtml = render(detailExports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			initialServings: 0,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			share: () => {},
+			duplicate: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(
+		invalidDetailHtml,
+		/<button[^>]*disabled=""[^>]*aria-describedby="servings-help recipe-servings-error"[^>]*>[\s\S]*?Share<\/button>/
+	);
+	assert.match(
+		invalidDetailHtml,
+		/<button[^>]*disabled=""[^>]*aria-describedby="servings-help recipe-servings-error"[^>]*>[\s\S]*?Duplicate<\/button>/
+	);
+
+	// 2. Real RecipeEditor client VM + SSR verifying inline storage limit alert when save throws
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = rawEditor.replace(
+		'</script>',
+		`
+	(globalThis as any).__onEditorMount?.({
+		submit: (event: SubmitEvent) => saveDraft(event),
+		get uploadError() { return uploadError; }
+	});
+</script>`
+	);
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditor.slice(0, hookedEditor.indexOf('</script>') + '</script>'.length), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const editorExports: { default?: any } = {};
+	let editorApi!: { submit: (event: SubmitEvent) => Promise<void>; readonly uploadError: string };
+	const editorSandbox: Record<string, unknown> = {
+		exports: editorExports,
+		require: (id: string) =>
+			id === './FormField.svelte' ? { default: noopComponent } : baseModMap[id],
+		Error,
+		Set,
+		Array,
+		Object,
+		String,
+		Number,
+		Boolean,
+		URL
+	};
+	editorSandbox.globalThis = editorSandbox;
+	editorSandbox.__onEditorMount = (instance: typeof editorApi) => {
+		editorApi = instance;
+	};
+	runInNewContext(editorClientJs, editorSandbox);
+
+	const fullCollection = Array.from({ length: MAX_RECIPES }, (_, index) =>
+		makeRecipe(`existing-${index}`)
+	);
+	const duplicateDraft = recipeCollectionMod.createDuplicateRecipeDraft(fullCollection[0], {
+		id: 'overflow-copy',
+		servings: 4
+	});
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorExports.default(null, {
+			recipe: duplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: (draft: Recipe) => {
+				const finalized = recipeCollectionMod.finalizeManualRecipe(draft);
+				recipeCollectionMod.insertRecipes(fullCollection, [finalized]);
+			}
+		});
+	});
+	try {
+		await editorApi.submit({ preventDefault: () => {} } as SubmitEvent);
+		assert.match(editorApi.uploadError, /250 recipes/);
+	} finally {
+		disposeEditor();
+	}
+
+	// 3. Real RecipeEditor SSR + client VM immediately surfaces actionable validation for scaled >1,000,000 quantities and blocks submit
+	const editorServerJs = ts.transpileModule(
+		compile(rawEditor, {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/FormField.svelte', 'utf8'), {
+			filename: 'src/lib/components/FormField.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(formFieldServerJs, {
+		exports: formFieldExports,
+		Boolean,
+		require: (id: string) => baseModMap[id]
+	});
+	const editorServerExports: { default?: any } = {};
+	runInNewContext(editorServerJs, {
+		exports: editorServerExports,
+		require: (id: string) => {
+			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
+			if (id === './FormField.svelte') return formFieldExports;
+			return baseModMap[id];
+		},
+		Error,
+		Set,
+		Array,
+		Object,
+		String,
+		Number,
+		Boolean,
+		URL
+	});
+
+	const overflowSource: Recipe = {
+		...makeRecipe('overflow-source', 'Poolish Starter'),
+		servings: 1,
+		ingredients: [{ name: 'Water', quantity: 600_000, unit: 'g' }]
+	};
+	const overflowDuplicateDraft = recipeCollectionMod.createDuplicateRecipeDraft(overflowSource, {
+		id: 'overflow-scaled-draft',
+		servings: 2
+	});
+	const overflowEditorHtml = render(editorServerExports.default, {
+		props: {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assert.match(overflowEditorHtml, /id="editor-ingredient-0-quantity"[^>]*aria-invalid="true"/);
+	assert.match(
+		overflowEditorHtml,
+		/Ingredient 1 \(1,200,000 g\) exceeds the 1,000,000 limit\. Enter a quantity from 0\.000001 to 1,000,000/
+	);
+	assert.match(
+		overflowEditorHtml,
+		/<p class="error" role="alert">\s*Fix Quantity for ingredient 1 before saving\.\s*<\/p>/
+	);
+
+	let savedFromOverflowEditor = false;
+	const disposeOverflowEditor = svelteClient.effect_root(() => {
+		editorExports.default(null, {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {
+				savedFromOverflowEditor = true;
+			}
+		});
+	});
+	try {
+		await editorApi.submit({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedFromOverflowEditor, false);
+	} finally {
+		disposeOverflowEditor();
 	}
 });
 

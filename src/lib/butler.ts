@@ -227,6 +227,34 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 		id,
 		mode: z.enum(['detail', 'edit', 'cook']).optional()
 	}),
+	z
+		.object({
+			type: z.literal('recipe.duplicate'),
+			id: id.describe('ID of the recipe in kitchen.recipes to duplicate into the recipe editor.'),
+			servings: z
+				.number()
+				.int()
+				.min(1)
+				.max(10000)
+				.optional()
+				.describe('Optional target whole serving count (1–10,000) to scale the duplicated draft.')
+		})
+		.describe(
+			'Open a prefilled copy of an existing recipe in the recipe editor without saving yet.'
+		),
+	z
+		.object({
+			type: z.literal('recipe.share'),
+			id: id.describe('ID of the recipe in kitchen.recipes to share as plain text.'),
+			servings: z
+				.number()
+				.int()
+				.min(1)
+				.max(10000)
+				.optional()
+				.describe('Optional target whole serving count (1–10,000) to scale shared ingredients.')
+		})
+		.describe('Share, copy, or download a single recipe as plain text.'),
 	z.object({
 		type: z.literal('ui'),
 		action: z.enum([
@@ -261,7 +289,10 @@ export const ButlerResponseSchema = z.object({
 });
 export type ButlerCommand = z.infer<typeof ButlerCommandSchema>;
 export type ButlerResponse = z.infer<typeof ButlerResponseSchema>;
-export type ButlerEffect = Extract<ButlerCommand, { type: 'navigate' | 'recipe.open' | 'ui' }>;
+export type ButlerEffect = Extract<
+	ButlerCommand,
+	{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }
+>;
 
 function upsert<T extends { id: string }>(items: T[], item: T): T[] {
 	return items.some((value) => value.id === item.id)
@@ -478,7 +509,7 @@ export function applyButlerCommands(
 			case 'meal.delete': {
 				requireId(state.meals, command.id);
 				const removed = state.meals.find((item) => item.id === command.id);
-				if (removed) touchedWeeks.add(weekStartForDate(removed.date));
+				if (removed && !removed.completedAt) touchedWeeks.add(weekStartForDate(removed.date));
 				state = deleteMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -586,6 +617,8 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'recipe.open':
+			case 'recipe.duplicate':
+			case 'recipe.share':
 				requireId(state.recipes, command.id);
 				effects.push(command);
 				break;

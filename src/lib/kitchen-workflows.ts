@@ -2025,10 +2025,24 @@ export function upsertMeal(
 export function deleteMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const removed = state.meals.find((meal) => meal.id === mealId);
 	if (!removed) return state;
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
+	if (removed.completedAt) return { ...state, meals };
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const weeksToRefresh = affectedWeekStarts(state.shopping, [removed.date]);
 	return refreshWeeks({ ...state, meals }, weeksToRefresh, safeNow);
+}
+
+/** Restore a removed meal without reapplying any deductions from its original completion. */
+export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		state.meals.length >= MAX_MEALS ||
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	if (meal.completedAt) return { ...state, meals: [...state.meals, meal] };
+	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
 /**
