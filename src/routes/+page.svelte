@@ -146,11 +146,13 @@
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
 		refreshWeekShopping,
+		resolvePantryRestockBaseline,
 		resolveShoppingFilter,
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
+		setShoppingItemChecked,
 		shopForScope,
 		snapshotShoppingItem,
 		unitInfo,
@@ -170,6 +172,7 @@
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
+		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
 		mergeGeneratePreferences,
@@ -260,9 +263,9 @@
 		reconcileModelPreferences,
 		resolveConnectionModel,
 		startConnectionPoll,
+		type CatalogProvider,
 		type ConnectionModel,
-		type ConnectionPollHandle,
-		type ConnectionProvider
+		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
 		clearSessionResetToken,
@@ -332,10 +335,20 @@
 	let query = $state('');
 	let showHiddenRecipes = $state(false);
 	let hasSearchedOnline = $state(false);
-	let lastActivePill = $state<'filter' | 'hidden'>('filter');
+	let hideConflictingRecipes = $state(false);
+	let lastActivePill = $state<'filter' | 'hidden' | 'hide-conflicts'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
-	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
+	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
+	let activeRecipeFilters = $derived(
+		hasActiveRecipeFilters({
+			filter,
+			query,
+			showHiddenRecipes,
+			hideConflictingRecipes:
+				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
+		})
+	);
 	function syncFilterOverflow() {
 		filterOverflow = measureFilterTabsOverflow(filterTabs);
 	}
@@ -387,6 +400,7 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		announceRecipeFilter(false);
 	}
 	bindFilterTabsStrip({
@@ -395,15 +409,21 @@
 			const currentPage = page;
 			const currentFilter = filter;
 			const currentHidden = showHiddenRecipes;
+			const currentHideConflicts =
+				currentPage === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
 			const preferred = lastActivePill;
 			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
-			return preferred === 'hidden' && currentHidden
-				? 'hidden'
-				: currentFilter !== DEFAULT_RECIPE_FILTER
-					? currentFilter
-					: currentHidden
-						? 'hidden'
-						: DEFAULT_RECIPE_FILTER;
+			return preferred === 'hide-conflicts' && currentHideConflicts
+				? 'hide-conflicts'
+				: preferred === 'hidden' && currentHidden
+					? 'hidden'
+					: currentFilter !== DEFAULT_RECIPE_FILTER
+						? currentFilter
+						: currentHideConflicts
+							? 'hide-conflicts'
+							: currentHidden
+								? 'hidden'
+								: DEFAULT_RECIPE_FILTER;
 		},
 		datasetKey: 'filter',
 		syncOverflow: syncFilterOverflow,
@@ -580,6 +600,7 @@
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		shoppingFilter = 'all';
+		hideConflictingRecipes = false;
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		pendingSyncEchoJson = null;
 		unmodifiedSyncEchoJson = null;
@@ -641,8 +662,11 @@
 		runtimeLogoutUrl = typeof data.logoutUrl === 'string' ? data.logoutUrl : null;
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
-	function dismissOnboarding() {
+	function dismissPreferencePrompt() {
 		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
+	}
+	function dismissOnboarding() {
+		dismissPreferencePrompt();
 		completePostSetupSurface();
 	}
 	function finishOnboarding(event: SubmitEvent) {
@@ -655,6 +679,9 @@
 			allergies: normalizeAllergies(quizAllergies).trim(),
 			onboardingStatus: 'completed'
 		});
+		if (!hasActiveDietaryRestrictions(kitchen.preferences)) {
+			hideConflictingRecipes = false;
+		}
 		completePostSetupSurface();
 		notify('Preferences saved.');
 	}
@@ -867,11 +894,12 @@
 		}
 	});
 
-	let providers = $state<ConnectionProvider[]>([]);
+	let providers = $state<CatalogProvider[]>([]);
 	let accountModels = $state<ConnectionModel[]>([]);
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
+	let publicCatalogPromise: Promise<{ providers: CatalogProvider[] }> | null = null;
 	let catalogPromise: Promise<void> | null = null;
 	let connectionModel = $derived(
 		resolveConnectionModel(kitchen.preferences, providers, accountModels)
@@ -1235,11 +1263,19 @@
 				)
 			: []
 	);
+	let rankedPickerRecipes = $derived(
+		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences, new Date(), {
+			includeConflicts: true
+		})
+	);
 	let recipes = $derived.by(() => {
+		const shouldHideConflicts =
+			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
 		const matches = kitchen.recipes.filter(
 			(r) =>
 				(page !== 'saved' || r.saved) &&
 				(showHiddenRecipes || !r.hidden) &&
+				(!shouldHideConflicts || !evaluateRecipeConflicts(r, kitchen.preferences).hasConflict) &&
 				(!query ||
 					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
 						.toLowerCase()
@@ -1257,13 +1293,9 @@
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
 		}
-		if (filter === 'For you') {
-			const includeConflicts = page === 'saved' || Boolean(query.trim());
-			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
-				includeConflicts
-			});
-		}
-		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+		return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+			includeConflicts: true
+		});
 	});
 	let recipeCardLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
@@ -1397,8 +1429,10 @@
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
 				currentExpires !== normalized.expires;
+			if (!changed) return item;
+			const restockQuantity = resolvePantryRestockBaseline(normalized, item);
 			const updated: AppState['pantry'][number] = {
-				...(changed ? promoteSampleIngredient(item) : item),
+				...promoteSampleIngredient(item),
 				id: item.id,
 				name: normalized.name,
 				quantity: normalized.quantity,
@@ -1407,6 +1441,8 @@
 			};
 			if (normalized.expires) updated.expires = normalized.expires;
 			else delete updated.expires;
+			if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+			else delete updated.restockQuantity;
 			return updated;
 		});
 		const editedId = draft.id;
@@ -1726,7 +1762,13 @@
 			}
 		});
 	}
-	async function request(url: string, body?: unknown, method = 'POST', signal?: AbortSignal) {
+	async function request(
+		url: string,
+		body?: unknown,
+		method = 'POST',
+		signal?: AbortSignal,
+		cache?: RequestCache
+	) {
 		const headers: Record<string, string> =
 			body === undefined ? {} : { 'Content-Type': 'application/json' };
 		if (url === '/api/state' && method === 'PUT') {
@@ -1737,7 +1779,8 @@
 			signal,
 			method: body === undefined ? 'GET' : method,
 			headers,
-			body: body === undefined ? undefined : JSON.stringify(body)
+			body: body === undefined ? undefined : JSON.stringify(body),
+			...(cache ? { cache } : {})
 		});
 		if (managedAuth && response.redirected) {
 			clearManagedIdentity();
@@ -1788,6 +1831,9 @@
 	}
 
 	let syncing = $state(false);
+	let showPreferenceSetupPrompt = $derived(
+		Boolean(user) && kitchenLoaded && !syncing && !kitchen.preferences.onboardingStatus
+	);
 	$effect(() => {
 		page;
 		if (ready) window.scrollTo({ top: 0, behavior: 'instant' });
@@ -2032,7 +2078,7 @@
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
-								chatGPT = result;
+								chatGPT = normalizeChatGPTStatus(result);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
@@ -2472,7 +2518,6 @@
 				modal = target;
 			} else {
 				modal = '';
-				if (isRegister && stateLoaded && !kitchen.preferences.onboardingStatus) openOnboarding();
 			}
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
@@ -2651,25 +2696,56 @@
 		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
+		publicCatalogPromise = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
-	async function loadModelCatalog(connectionsTask?: Promise<void>) {
+	function normalizeChatGPTStatus(value: unknown): typeof chatGPT {
+		const record = value && typeof value === 'object' ? (value as Partial<typeof chatGPT>) : {};
+		return {
+			...record,
+			configured: Boolean(record.configured),
+			mode: typeof record.mode === 'string' ? record.mode : 'unavailable',
+			accounts: Array.isArray(record.accounts) ? record.accounts : []
+		};
+	}
+	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
+		connectionsTask?.catch(() => {});
 		if (!user) return;
+		if (force) publicCatalogPromise = null;
+		const skipPublicCatalog = !force && providers.length > 0;
+		const initialAccountId = entitledChatGPTAccountId(
+			kitchen.preferences,
+			chatGPT.accounts,
+			chatGPT.host
+		);
 		const version = ++catalogVersion;
 		const owner = user.id;
-		catalogLoading = true;
+		catalogLoading =
+			!skipPublicCatalog ||
+			Boolean(initialAccountId) ||
+			Boolean(connectionsTask && kitchen.preferences.provider === 'chatgpt');
 		catalogError = '';
 		const run = runConcurrentModelCatalog({
 			connectionsTask,
+			skipPublicCatalog,
 			isCurrent: () => version === catalogVersion && user?.id === owner,
 			getEntitledAccountId: () =>
 				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
-			fetchPublicCatalog: () => request('/api/models'),
+			fetchPublicCatalog: () => {
+				if (force) return request('/api/models', undefined, 'GET', undefined, 'no-cache');
+				publicCatalogPromise ??= request('/api/models').finally(() => {
+					publicCatalogPromise = null;
+				});
+				return publicCatalogPromise;
+			},
 			fetchAccountCatalog: (accountId) =>
 				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
-				if (catalog.status === 'fulfilled') providers = catalog.value.providers;
-				else {
+				if (catalog.status === 'fulfilled') {
+					if (catalog.value) {
+						providers = Array.isArray(catalog.value.providers) ? catalog.value.providers : [];
+					}
+				} else {
 					providers = [];
 					catalogError =
 						(catalog.reason as Error)?.message || 'The provider catalog could not be loaded.';
@@ -2761,14 +2837,14 @@
 		const attempt = connectionAttempt;
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
-		chatGPT = result;
+		chatGPT = normalizeChatGPTStatus(result);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
 	async function refreshAISettings() {
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(refreshConnections(), true);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -2831,7 +2907,7 @@
 		accountModels = [];
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(providerId === 'chatgpt' ? refreshConnections() : undefined);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -3791,7 +3867,17 @@
 						.replace(/[\[\]\r\n]+/g, ' ')
 						.replace(/\s+/g, ' ')
 						.trim();
-					const displayUnit = unitInfo(String(i.unit ?? '')).display;
+					const resolvedUnit = unitInfo(String(i.unit ?? ''));
+					const cleanCustomUnit = resolvedUnit.display
+						.replace(/[(),;\[\]\r\n]+/g, ' ')
+						.replace(/\s+/g, ' ')
+						.trim();
+					const displayUnit =
+						resolvedUnit.system === 'custom' &&
+						cleanCustomUnit &&
+						unitInfo(cleanCustomUnit).system === 'custom'
+							? `(${cleanCustomUnit})`
+							: resolvedUnit.display;
 					return cleanCategory
 						? `${i.quantity} ${displayUnit} ${cleanName} [${cleanCategory}]`
 						: `${i.quantity} ${displayUnit} ${cleanName}`;
@@ -5267,9 +5353,15 @@
 			e.preventDefault?.();
 			closeDialog();
 		} else if (editingRecipe) {
-			e.preventDefault?.();
-			if (recipeEditor) void recipeEditor.requestCancel();
-			else closeRecipeEditor();
+			if (recipeEditor?.handleEscape) {
+				recipeEditor.handleEscape(e);
+			} else if (recipeEditor) {
+				e.preventDefault?.();
+				void recipeEditor.requestCancel();
+			} else {
+				e.preventDefault?.();
+				closeRecipeEditor();
+			}
 		} else if (selected) {
 			e.preventDefault?.();
 			closeRecipeDetail();
@@ -6158,6 +6250,29 @@
 					>
 				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
+				{#if page === 'discover' && showPreferenceSetupPrompt}<div
+						class="preference-setup-prompt"
+						role="region"
+						aria-label="Set up recipe preferences"
+					>
+						<div class="preference-setup-copy">
+							<strong>Personalize your kitchen</strong>
+							<span
+								>Save your cooking time, favorite cuisines, dietary style, or ingredients to avoid.</span
+							>
+						</div>
+						<div class="preference-setup-actions">
+							<button type="button" class="secondary" onclick={openOnboarding}
+								><SlidersHorizontal size={15} aria-hidden="true" /> Set preferences</button
+							><button
+								type="button"
+								class="text-button"
+								aria-label={prefixSafeLabel('Dismiss', 'recipe preferences prompt')}
+								use:focusHandoff={{ fallback: '#kitchen-content' }}
+								onclick={dismissPreferencePrompt}>Dismiss</button
+							>
+						</div>
+					</div>{/if}
 				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
 					<div>
 						<h1>
@@ -6291,6 +6406,15 @@
 												aria-hidden="true"
 											/>{/if}{item}</ToggleButton
 									>{/each}
+								{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+										data-filter="hide-conflicts"
+										class={{ active: hideConflictingRecipes }}
+										pressed={hideConflictingRecipes}
+										onclick={() => {
+											lastActivePill = 'hide-conflicts';
+											hideConflictingRecipes = !hideConflictingRecipes;
+										}}>Hide conflicts</ToggleButton
+									>{/if}
 								<ToggleButton
 									data-filter="hidden"
 									class={{ active: showHiddenRecipes }}
@@ -6348,7 +6472,7 @@
 							</div>
 						</div>
 					{/if}
-					{#if normalizeDiet(kitchen.preferences.diet) !== 'none' || Boolean(kitchen.preferences.allergies.trim())}
+					{#if hasDietaryRestrictions}
 						<p class="discover-scope-note">
 							Dietary and allergy filtering scans ingredients and tags only — recipe steps and notes
 							are not scanned. Always check package labels before cooking.
@@ -6561,7 +6685,7 @@
 								>{/if}
 						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
-							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
+							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
 									onclick={() => {
@@ -6649,7 +6773,7 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(pantryDraft.name || item.name)}</span
+														>{ingredientEmoji(pantryDraft.name?.trim() || item.name)}</span
 													><span class="ingredient-title-line"
 														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
 															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
@@ -7183,7 +7307,7 @@
 										fallback: '.shopping-complete button'
 									}}
 									onclick={() => {
-										item.checked = !item.checked;
+										setShoppingItemChecked(item);
 										if (
 											shoppingFilter === 'unpurchased' &&
 											item.checked &&
@@ -7250,7 +7374,7 @@
 											type="button"
 											tabindex="-1"
 											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
+											onclick={() => setShoppingItemChecked(item)}>{item.name}</button
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
@@ -7397,6 +7521,7 @@
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
 				{voiceBusy}
+				canUploadCover={Boolean(user) && online}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -7783,9 +7908,7 @@
 			<div class="settings-section">
 				<h3>Recipe preferences</h3>
 				<p class="muted">
-					{kitchen.preferences.maxTime} minutes · {kitchen.preferences.complexity} · {kitchen.preferences.cuisines?.join(
-						', '
-					) || 'Open to every cuisine'}
+					{formatSavedPreferencesSummary(kitchen.preferences)}
 				</p>
 				{#if hasActiveDietaryRestrictions(kitchen.preferences)}<p class="muted">
 						{#if hasActiveDiet(kitchen.preferences.diet)}Dietary style: {dietLabel(
@@ -8002,8 +8125,8 @@
 					ondisconnect={disconnectChatGPT}
 					onrefresh={refreshAISettings}
 					onsignin={openAuthentication}
-					onoverride={() => {
-						void loadModelCatalog();
+					onoverride={(enabled) => {
+						if (enabled) void loadModelCatalog();
 					}}
 				/>
 			</div>
@@ -8670,7 +8793,7 @@
 		{:else if modal === 'pickRecipe'}
 			<h2>Choose a recipe</h2>
 			<div class="pick-list">
-				{#each kitchen.recipes as recipe}{@const conflict = evaluateRecipeConflicts(
+				{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
 						recipe,
 						kitchen.preferences
 					)}<button
@@ -8696,10 +8819,15 @@
 		{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted">
-				Rate recipes after cooking. Your favorite cuisines, cooking times, and complexity are
-				included in the prompt for your next AI recipe.
+				Rate recipes after cooking. Your favorite cuisines, cooking times, dietary style, and
+				avoided ingredients guide ranking and your next AI recipe.
 			</p>
-			<div class="taste-summary">{String(preferenceSummary(kitchen.recipes))}</div>
+			<div class="taste-summary">
+				<div class="taste-saved-preferences">
+					{formatSavedPreferencesSummary(kitchen.preferences)}
+				</div>
+				<div>{String(preferenceSummary(kitchen.recipes))}</div>
+			</div>
 			<button class="primary full" type="button" onclick={openOnboarding}
 				>{ACTION_LABELS.editRecipePreferences}
 				<ArrowRight size={17} aria-hidden="true" /></button
@@ -9396,6 +9524,7 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-name-input,
 		.pantry-field input {
 			min-height: 44px;
 			padding: 8px;
