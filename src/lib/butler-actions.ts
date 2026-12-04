@@ -440,10 +440,6 @@ function dependentPantryIndicesForCompletion(
 	const baselineDeductions = deductedPantryAmounts(baseline.pantry, targetRecipe, servings, now);
 	const dependent: number[] = [];
 	for (const [pantryId, indices] of candidatesByPantryId) {
-		if (baselineDeductions.has(pantryId)) {
-			dependent.push(...indices);
-			continue;
-		}
 		const withoutItem = simulateBefore(new Set(indices));
 		const withoutDeductions = deductedPantryAmounts(
 			withoutItem.pantry,

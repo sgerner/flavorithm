@@ -1325,3 +1325,33 @@ test('mixed batches where scheduled completion or shopping refresh joins the coo
 	).state;
 	assert.deepEqual(afterOptOutRefresh.pantry, refreshKitchen.pantry);
 });
+
+test('cooking does not approve a surplus increase to an existing consumed pantry lot', () => {
+	const kitchen = createInitialState();
+	const existingBeans = {
+		id: 'existing-beans',
+		name: 'cannellini beans',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Canned goods'
+	};
+	kitchen.pantry.push(existingBeans);
+	const stockIncrease = {
+		type: 'pantry.upsert' as const,
+		item: { ...existingBeans, quantity: 2 }
+	};
+	const completion = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+
+	const actions = buildButlerActions([stockIncrease, completion], kitchen);
+	assert.deepEqual(
+		actions.map((action) => action.commands),
+		[[stockIncrease], [completion]]
+	);
+	const afterCook = applyButlerCommands(kitchen, actions[1].commands).state;
+	assert.equal(afterCook.pantry.find((item) => item.id === existingBeans.id)?.quantity, 0);
+});
