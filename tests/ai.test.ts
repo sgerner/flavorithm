@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { beforeEach, test } from 'node:test';
+import { buildAIPayload } from '../src/lib/ai-connections.ts';
+import { createInitialState } from '../src/lib/data.ts';
+import { normalizeDiet } from '../src/lib/discovery.ts';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
@@ -9,6 +12,7 @@ import {
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
 	parseModelJson,
+	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -2413,6 +2417,494 @@ test('model endpoint fetch uses the public models.dev catalog URL', async () => 
 	]);
 });
 
+test('provider catalog validates HTTPS documentation URLs, supported flags, and apiKeyHint metadata', () => {
+	const catalog = {
+		openai: {
+			name: 'OpenAI',
+			doc: 'https://platform.openai.com/docs',
+			env: ['OPENAI_ORG_ID', 'OPENAI_API_KEY'],
+			models: {
+				'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text', 'image'] } }
+			}
+		},
+		anthropic: {
+			name: 'Anthropic',
+			doc: 'http://insecure.example/docs',
+			models: { 'claude-sonnet': { modalities: { input: ['text', 'image'] } } }
+		},
+		google: {
+			name: 'Google',
+			doc: 12345,
+			models: { gemini: { modalities: { input: ['text', 'image'] } } }
+		},
+		groq: {
+			name: 'Groq',
+			doc: 'https://user:pass@console.groq.com/docs',
+			models: { llama: { modalities: { input: ['text'] } } }
+		},
+		'uncurated-provider': {
+			name: 'Uncurated Provider',
+			doc: 'https://docs.uncurated.example/v1',
+			env: ['UNCURATED_TOKEN'],
+			models: { 'custom-model': { name: 'Custom Model', modalities: { input: ['text'] } } }
+		}
+	};
+	assert.deepEqual(transformModelCatalog(catalog), {
+		providers: [
+			{
+				id: 'openai',
+				name: 'OpenAI',
+				supported: true,
+				apiKeyHint: 'OPENAI_API_KEY',
+				documentation: 'https://platform.openai.com/docs',
+				models: [{ id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true }]
+			},
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				models: [{ id: 'claude-sonnet', name: 'claude-sonnet', vision: true }]
+			},
+			{
+				id: 'google',
+				name: 'Google',
+				supported: true,
+				models: [{ id: 'gemini', name: 'gemini', vision: true }]
+			},
+			{
+				id: 'groq',
+				name: 'Groq',
+				supported: true,
+				models: [{ id: 'llama', name: 'llama', vision: false }]
+			},
+			{
+				id: 'uncurated-provider',
+				name: 'Uncurated Provider',
+				supported: false,
+				apiKeyHint: 'UNCURATED_TOKEN',
+				documentation: 'https://docs.uncurated.example/v1',
+				models: [{ id: 'custom-model', name: 'Custom Model', vision: false }]
+			}
+		]
+	});
+});
+
+test('shared JSON fetches preserve timeouts, request signals, error mappings, and credential destinations', async (t) => {
+	const observedTimeouts: number[] = [];
+	const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+	t.mock.method(AbortSignal, 'timeout', ((ms: number) => {
+		observedTimeouts.push(ms);
+		return originalTimeout(ms);
+	}) as typeof AbortSignal.timeout);
+
+	type ObservedCall = {
+		url: string;
+		method?: string;
+		redirect?: RequestRedirect;
+		headers: Headers;
+		signal?: AbortSignal | null;
+	};
+	const observedCalls: ObservedCall[] = [];
+	const recordCall = (input: RequestInfo | URL, init?: RequestInit) => {
+		observedCalls.push({
+			url: String(input),
+			method: init?.method,
+			redirect: init?.redirect,
+			headers: new Headers(init?.headers),
+			signal: init?.signal
+		});
+	};
+
+	// 1. Credential destinations, redirect: 'error', and exact timeouts (30s standard vs 90s active reasoning, 15s search/catalog).
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'key-openai',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.openai.com/v1/chat/completions');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), 'Bearer key-openai');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'o3-mini',
+			apiKey: 'key-openai',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'groq',
+			model: 'llama-3.3-70b',
+			apiKey: 'key-groq',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.groq.com/openai/v1/chat/completions');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), 'Bearer key-groq');
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'google',
+			model: 'gemini-2.0-flash',
+			apiKey: 'key-google',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				candidates: [
+					{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(nutrition) }] } }
+				]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(
+		observedCalls.at(-1)?.url,
+		'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent'
+	);
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), 'key-google');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'google',
+			model: 'gemini-2.5-pro',
+			apiKey: 'key-google',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				candidates: [
+					{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(nutrition) }] } }
+				]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'key-anth',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(nutrition) }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.anthropic.com/v1/messages');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), 'key-anth');
+	assert.equal(observedCalls.at(-1)?.headers.get('anthropic-version'), '2023-06-01');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'key-anth',
+			reasoning: {},
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(nutrition) }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	// Unmapped or prototype provider keys never trigger an outbound credential fetch.
+	let unmappedCalls = 0;
+	for (const unsupportedProvider of ['azure', 'toString']) {
+		await assert.rejects(
+			runAIRequest(
+				{
+					action: 'nutrition',
+					provider: unsupportedProvider,
+					model: 'custom-model',
+					apiKey: 'key-unused',
+					recipe: generatedRecipe
+				},
+				async () => {
+					unmappedCalls += 1;
+					return jsonResponse({});
+				}
+			),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	}
+	assert.equal(unmappedCalls, 0);
+
+	// 2. Search and model catalog timeouts (15s), headers, credential isolation, and service-specific error mappings.
+	const previousBraveKey = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'key-brave';
+	try {
+		observedTimeouts.length = 0;
+		await runAIRequest({ action: 'search', prompt: 'pasta' }, async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				web: {
+					results: [
+						{ title: 'Lemon Pasta', url: 'https://recipes.example.test/pasta', description: 'Yum' }
+					]
+				}
+			});
+		});
+		assert.deepEqual(observedTimeouts, [15_000]);
+		assert.match(
+			observedCalls.at(-1)?.url ?? '',
+			/^https:\/\/api\.search\.brave\.com\/res\/v1\/web\/search\?/
+		);
+		assert.equal(observedCalls.at(-1)?.redirect, 'error');
+		assert.equal(observedCalls.at(-1)?.headers.get('x-subscription-token'), 'key-brave');
+		assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
+				throw new DOMException('Timed out', 'TimeoutError');
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 504 &&
+				error.code === 'timeout' &&
+				error.message === 'recipe search request timed out.'
+		);
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
+				throw new TypeError('socket hang up');
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 502 &&
+				error.code === 'upstream_error' &&
+				error.message === 'recipe search request could not be completed.'
+		);
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => new Response('not-json')),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 502 &&
+				error.message === 'recipe search returned an invalid response.'
+		);
+		await assert.rejects(
+			runAIRequest(
+				{ action: 'search', prompt: 'pasta' },
+				async () => new Response('bad request', { status: 400 })
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.code === 'invalid_input' &&
+				error.message === 'Recipe search rejected this request. Check your query and try again.'
+		);
+		await assert.rejects(
+			runAIRequest(
+				{ action: 'search', prompt: 'pasta' },
+				async () => new Response('{}', { status: 429, headers: { 'retry-after': '30' } })
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 429 &&
+				error.code === 'rate_limited' &&
+				error.retryAfter === 30 &&
+				error.message.startsWith('Recipe search rate limit reached.')
+		);
+
+		const searchAbort = new AbortController();
+		let searchStarted!: () => void;
+		const searchInFlight = new Promise<void>((resolve) => (searchStarted = resolve));
+		const pendingSearch = runAIRequest(
+			{ action: 'search', prompt: 'pasta' },
+			async (_input, init) =>
+				new Promise((_resolve, reject) => {
+					searchStarted();
+					init?.signal?.addEventListener(
+						'abort',
+						() => reject(new DOMException('Aborted', 'AbortError')),
+						{ once: true }
+					);
+				}),
+			undefined,
+			undefined,
+			searchAbort.signal
+		);
+		await searchInFlight;
+		searchAbort.abort();
+		await assert.rejects(
+			pendingSearch,
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 499 &&
+				error.code === 'request_cancelled'
+		);
+	} finally {
+		if (previousBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previousBraveKey;
+	}
+
+	observedTimeouts.length = 0;
+	await getSupportedModels(async (input, init) => {
+		recordCall(input, init);
+		return jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: { 'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text'] } } }
+			}
+		});
+	});
+	assert.deepEqual(observedTimeouts, [15_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://models.dev/api.json');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('accept'), 'application/json');
+	assert.equal(observedCalls.at(-1)?.headers.get('user-agent'), 'Flavorithm/1.0');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-subscription-token'), null);
+
+	await assert.rejects(
+		getSupportedModels(async () => {
+			throw new DOMException('Timed out', 'TimeoutError');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 504 &&
+			error.code === 'timeout' &&
+			error.message === 'Model catalog request timed out.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => {
+			throw new TypeError('network down');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 502 &&
+			error.code === 'upstream_error' &&
+			error.message === 'Model catalog request could not be completed.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('not-json')),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 502 &&
+			error.message === 'Model catalog returned an invalid response.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('{}', { status: 400 })),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.code === 'invalid_input' &&
+			error.message === 'Model catalog rejected this request. Check your query and try again.'
+	);
+
+	// 3. Direct getSupportedModels requestSignal cancellation (both pre-aborted and in-flight) and mid-body abort.
+	const preAbortedCatalog = new AbortController();
+	preAbortedCatalog.abort();
+	let preAbortedCalls = 0;
+	await assert.rejects(
+		getSupportedModels(async () => {
+			preAbortedCalls += 1;
+			return jsonResponse({});
+		}, preAbortedCatalog.signal),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(preAbortedCalls, 0);
+
+	const inFlightCatalogAbort = new AbortController();
+	let catalogStarted!: () => void;
+	const catalogInFlight = new Promise<void>((resolve) => (catalogStarted = resolve));
+	const pendingCatalog = getSupportedModels(
+		async (_input, init) =>
+			new Promise((_resolve, reject) => {
+				assert.ok(init?.signal);
+				assert.notEqual(init.signal, inFlightCatalogAbort.signal);
+				catalogStarted();
+				init?.signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Aborted', 'AbortError')),
+					{ once: true }
+				);
+			}),
+		inFlightCatalogAbort.signal
+	);
+	await catalogInFlight;
+	inFlightCatalogAbort.abort();
+	await assert.rejects(
+		pendingCatalog,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+
+	const bodyAbort = new AbortController();
+	await assert.rejects(
+		getSupportedModels(async () => {
+			const response = new Response('{truncated');
+			bodyAbort.abort();
+			return response;
+		}, bodyAbort.signal),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+});
+
 test('upstream 400, 401, 403, 404, and 429 responses return distinct statuses and Retry-After wait times instead of 502', async () => {
 	for (const provider of ['openai', 'anthropic', 'google'] as const) {
 		for (const status of [400, 401, 403, 404, 429] as const) {
@@ -2509,6 +3001,136 @@ test('length and max_tokens cutoffs return 422 output_truncated with clear recov
 				error.code === 'output_truncated' &&
 				/token limit|shorter|Reasoning/i.test(error.message)
 		);
+	}
+});
+
+test('client AI payloads carry full untruncated 2,000-char allergies across supported actions and reject over-limit inputs', async () => {
+	const previousBrave = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	try {
+		const kitchen = createInitialState();
+		const prefix = 'soy, sesame, ';
+		const tail = 'severe peanut allergy';
+		const storedAllergies =
+			`${prefix.repeat(Math.floor((2_000 - tail.length) / prefix.length))}`.padEnd(
+				2_000 - tail.length,
+				' '
+			) + tail;
+		assert.equal(storedAllergies.length, 2_000);
+		kitchen.preferences.diet = 'Low-Carb';
+		kitchen.preferences.allergies = storedAllergies;
+		kitchen.preferences.complexity = 'Moderate'.padEnd(95, ' ');
+		kitchen.preferences.theme = 'nosh';
+		kitchen.preferences.provider = 'openai';
+		kitchen.preferences.model = 'gpt-4o-mini';
+		kitchen.recipes[0].rating = 5;
+
+		let activeAction: 'generate' | 'vision' | 'nutrition' | 'search' | 'capture' | 'chat' =
+			'generate';
+		const capturedProviderBodies: string[] = [];
+		const providerFetcher: typeof fetch = async (input, init) => {
+			if (new URL(String(input)).origin === 'https://api.search.brave.com') {
+				return jsonResponse({
+					web: {
+						results: [
+							{
+								title: 'Tofu Bowl',
+								url: 'https://recipes.example/tofu',
+								description: 'Quick bowl.'
+							}
+						]
+					}
+				});
+			}
+			if (typeof init?.body === 'string') {
+				capturedProviderBodies.push(init.body);
+			}
+			const mockContent =
+				activeAction === 'vision'
+					? { ingredients: [{ name: 'broccoli', quantity: 1, unit: 'head', category: 'Produce' }] }
+					: activeAction === 'nutrition'
+						? nutrition
+						: activeAction === 'capture'
+							? { ...generatedRecipe, assumptions: [] }
+							: activeAction === 'chat'
+								? { reply: 'Noted.', commands: [] }
+								: { recipes: [generatedRecipe] };
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify(mockContent)
+						}
+					}
+				]
+			});
+		};
+
+		const chatContext = JSON.stringify({
+			preferences: {
+				diet: normalizeDiet(kitchen.preferences.diet),
+				allergies: kitchen.preferences.allergies
+			}
+		});
+
+		for (const [action, extra] of [
+			['generate', {}],
+			['vision', { image: 'data:image/png;base64,aGVsbG8=' }],
+			['nutrition', { recipe: kitchen.recipes[0] }],
+			['search', { prompt: 'weeknight bowls' }],
+			['capture', { prompt: 'Chickpea Tomato Skillet: 1 can chickpeas, 2 cups tomatoes.' }],
+			[
+				'chat',
+				{
+					messages: [{ role: 'user', content: 'What can I cook?' }],
+					context: chatContext
+				}
+			]
+		] as const) {
+			activeAction = action;
+			const payload = buildAIPayload(action, {
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
+				apiKey: 'temporary-test-key',
+				pantry: kitchen.pantry,
+				recipes: kitchen.recipes,
+				prompt: 'quick dinner',
+				extra
+			});
+			assert.equal(kitchen.preferences.allergies, storedAllergies);
+			if (action === 'generate') {
+				const aiPreferences = payload.preferences as { diet: string; allergies: string };
+				assert.equal(aiPreferences.diet, 'low-carb');
+				assert.equal(aiPreferences.allergies, storedAllergies);
+				assert.equal(aiPreferences.allergies.length, 2_000);
+			}
+			await assert.doesNotReject(() => runAIRequest(payload, providerFetcher));
+		}
+
+		assert.equal(
+			capturedProviderBodies.filter((body) => body.includes(storedAllergies)).length,
+			2,
+			'expected generate and chat outbound AI provider prompts to carry full untruncated 2,000-character allergies text'
+		);
+
+		await assert.rejects(
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'temporary-test-key',
+					preferences: { ...preferences, allergies: 'x'.repeat(2_001) }
+				},
+				providerFetcher
+			),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	} finally {
+		if (previousBrave === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previousBrave;
 	}
 });
 
@@ -2684,13 +3306,19 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 			}
 		});
 	});
+	// SvelteKit server_fetch and unnamed create_fetch wrappers must normalize to globalThis.fetch
+	// and execute globalThis.fetch directly rather than calling the per-request wrapper closure.
 	const makeServerFetch = (): typeof fetch => {
-		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		const server_fetch: typeof fetch = async () => {
+			throw new Error('getPublicModelCatalog must call globalThis.fetch instead of server_fetch');
+		};
 		return server_fetch;
 	};
 	const makeAnonymousEventFetch = (): typeof fetch => {
 		const noop = () => {};
-		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		const server_fetch: typeof fetch = async () => {
+			throw new Error('getPublicModelCatalog must call globalThis.fetch instead of event.fetch');
+		};
 		return ((input, init) => {
 			const response = server_fetch(input, init);
 			response.catch(noop);
@@ -2704,6 +3332,137 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+
+	// Full and compact catalog variants on PublicCatalogCacheEntry share one in-flight request,
+	// and cancelled callers detach with 499 without rejecting or poisoning either variant.
+	resetPublicModelCatalogCache();
+	let gatedCalls = 0;
+	let observedCatalogSignal: AbortSignal | null | undefined;
+	let releaseGatedCatalog!: (response: Response) => void;
+	let gatedCatalogStarted!: () => void;
+	let waitCatalogStarted = new Promise<void>((resolve) => {
+		gatedCatalogStarted = resolve;
+	});
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
+		gatedCalls += 1;
+		observedCatalogSignal = init?.signal;
+		gatedCatalogStarted();
+		return new Promise<Response>((resolve) => {
+			releaseGatedCatalog = resolve;
+		});
+	});
+
+	const preAborted = new AbortController();
+	preAborted.abort();
+	const preAbortedPromise = getPublicModelCatalog(makeAnonymousEventFetch(), preAborted.signal);
+	await assert.rejects(
+		preAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(gatedCalls, 0);
+
+	const readCompactVariant = (fetcher: typeof fetch, signal?: AbortSignal) =>
+		readPublicModelCatalogVariant(
+			fetcher,
+			(entry) =>
+				(entry.compactJson ??= entry.pending.then((catalog) =>
+					JSON.stringify({
+						providers: catalog.providers.map((provider) => ({
+							id: provider.id,
+							supported: provider.supported
+						}))
+					})
+				)),
+			signal
+		);
+
+	// 1. All callers (full + compact) cancel before an upstream 503: no unhandled rejection, cache entry evicted.
+	const detachedCompactAbort = new AbortController();
+	const detachedFullAbort = new AbortController();
+	const detachedCompact = readCompactVariant(
+		makeAnonymousEventFetch(),
+		detachedCompactAbort.signal
+	);
+	const detachedFull = getPublicModelCatalog(makeServerFetch(), detachedFullAbort.signal);
+	await waitCatalogStarted;
+	assert.equal(gatedCalls, 1);
+	detachedCompactAbort.abort();
+	detachedFullAbort.abort();
+	await assert.rejects(
+		detachedCompact,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	await assert.rejects(
+		detachedFull,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+	releaseGatedCatalog(new Response('upstream outage', { status: 503 }));
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	// 2. Concurrent full and compact callers share one cold request; cancelling one compact and one full caller
+	// cannot reject the shared request or poison entry.compactJson for surviving and warm callers.
+	waitCatalogStarted = new Promise<void>((resolve) => {
+		gatedCatalogStarted = resolve;
+	});
+	const cancelledCompact = new AbortController();
+	const cancelledFull = new AbortController();
+	const survivingCompact = new AbortController();
+	const survivingFull = new AbortController();
+
+	const compactAbortedPromise = readCompactVariant(
+		makeAnonymousEventFetch(),
+		cancelledCompact.signal
+	);
+	const fullAbortedPromise = getPublicModelCatalog(makeAnonymousEventFetch(), cancelledFull.signal);
+	const compactSurvivingPromise = readCompactVariant(
+		makeAnonymousEventFetch(),
+		survivingCompact.signal
+	);
+	const fullSurvivingPromise = getPublicModelCatalog(makeServerFetch(), survivingFull.signal);
+
+	await waitCatalogStarted;
+	assert.equal(gatedCalls, 2);
+	cancelledCompact.abort();
+	cancelledFull.abort();
+	await assert.rejects(
+		compactAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	await assert.rejects(
+		fullAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+
+	releaseGatedCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: { 'gpt-shared': { name: 'GPT Shared', modalities: { input: ['text'] } } }
+			}
+		})
+	);
+
+	const [compactPayload, fullPayload] = await Promise.all([
+		compactSurvivingPromise,
+		fullSurvivingPromise
+	]);
+	assert.deepEqual(JSON.parse(compactPayload), {
+		providers: [{ id: 'openai', supported: true }]
+	});
+	assert.equal(fullPayload.providers[0]?.id, 'openai');
+
+	// Warm compact and full reads reuse the same PublicCatalogCacheEntry without refetching.
+	assert.equal(await readCompactVariant(makeAnonymousEventFetch()), compactPayload);
+	assert.equal((await getPublicModelCatalog(makeAnonymousEventFetch())).providers[0]?.id, 'openai');
+	assert.equal(gatedCalls, 2);
 
 	// Aborting one caller during a cold reasoning catalog fetch returns 499 for that caller without poisoning concurrent callers.
 	let sharedCatalogCalls = 0;

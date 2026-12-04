@@ -1,4 +1,4 @@
-import { parseIngredientLines } from './domain.ts';
+import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -101,7 +101,7 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 	return target;
 }
 
-export function validateMealDate(value: string): string {
+export function validateMealDate(value: string, minDate?: string): string {
 	const trimmed = value.trim();
 	if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
 		return 'Choose a date for this meal.';
@@ -109,6 +109,9 @@ export function validateMealDate(value: string): string {
 	const parsed = new Date(`${trimmed}T12:00:00`);
 	if (Number.isNaN(parsed.getTime())) {
 		return 'Choose a valid calendar date.';
+	}
+	if (minDate && /^\d{4}-\d{2}-\d{2}$/.test(minDate) && trimmed < minDate) {
+		return 'Choose today or a later date for this meal.';
 	}
 	return '';
 }
@@ -190,13 +193,16 @@ export function validatePassword(
 
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
-	if (!/[^\s,;]+/.test(bounded)) {
-		return 'Enter at least one ingredient to add to your pantry.';
+	let hasToken = false;
+	for (const segment of splitIngredientSegments(bounded)) {
+		const trimmed = segment.trim();
+		if (!trimmed) continue;
+		hasToken = true;
+		if (parseIngredientLine(trimmed)) return '';
 	}
-	if (!parseIngredientLines(bounded).length) {
-		return 'Enter at least one valid ingredient with a quantity above zero.';
-	}
-	return '';
+	return hasToken
+		? 'Enter at least one valid ingredient with a quantity above zero.'
+		: 'Enter at least one ingredient to add to your pantry.';
 }
 
 export function validateInviteCode(value: string): string {

@@ -251,6 +251,61 @@ test('Basil can revise an unsaved recipe card in the same conversation', async (
 	assert.equal(updated.recipes.find((recipe) => recipe.id === draft.id)?.servings, 6);
 });
 
+test('Basil can propose recipe.complete with explicit deductPantry and rejects omitted deductPantry', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const result = (await runAIRequest(
+		{
+			...request,
+			messages: [
+				{
+					role: 'user',
+					content: 'I just cooked the tomato butter beans for four without using pantry stock.'
+				}
+			],
+			context: JSON.stringify(kitchen)
+		},
+		provider(
+			{
+				reply: 'Logged and ready for your review.',
+				commands: [
+					{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 4, deductPantry: false }
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /recipe\.complete/);
+				assert.match(system, /always setting deductPantry explicitly/);
+				assert.match(system, /recipe\.open with mode set to cook/);
+			}
+		)
+	)) as { reply: string; commands: unknown[] };
+	const updated = applyButlerCommands(kitchen, result.commands).state;
+	assert.ok(
+		updated.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.servings === 4
+		)
+	);
+	assert.deepEqual(updated.pantry, kitchen.pantry);
+
+	const missingRecipeDeductFlag = await runAIRequest(
+		request,
+		provider({
+			reply: 'Missing deduction flag on recipe.',
+			commands: [{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 4 }]
+		})
+	);
+	assert.deepEqual(missingRecipeDeductFlag, {
+		reply: 'Missing deduction flag on recipe.',
+		commands: [],
+		droppedCommands: 1
+	});
+});
+
 test('butler chat prompt and schema require explicit deductPantry and forbid duplicate deductions', async () => {
 	await runAIRequest(
 		request,
@@ -288,6 +343,10 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
+	kitchen.recipes.push(
+		{ ...kitchen.recipes[0], id: 'risotto-1', title: 'Saffron Risotto' },
+		{ ...kitchen.recipes[1], id: 'broth-2', title: 'Ginger Broth' }
+	);
 
 	let observedSchema: any;
 	const anthropicChat = (await runAIRequest(
@@ -335,7 +394,13 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 14);
+	assert.equal(commandVariants.length, 15);
+	const recipeCompleteVariant = commandVariants.find(
+		(variant) => variant.properties?.type?.const === 'recipe.complete'
+	);
+	assert.ok(recipeCompleteVariant);
+	assert.equal(recipeCompleteVariant.additionalProperties, false);
+	assert.deepEqual(recipeCompleteVariant.required, ['type', 'id', 'deductPantry']);
 	const prefVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'preferences.update'
 	);
@@ -365,4 +430,153 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 		'risotto-1': 5,
 		'broth-2': 2
 	});
+	assert.equal(applied.state.recipes.find((item) => item.id === 'risotto-1')?.rating, 5);
+	assert.equal(applied.state.recipes.find((item) => item.id === 'broth-2')?.rating, 2);
+});
+
+test('Basil prompt guides saved defaults and metadata preservation, and OpenAI/Anthropic rating proposals update stars, clear zero ratings, and ignore unknown recipes', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const { applyRecipeRating } = await import('../src/lib/recipe-detail.ts');
+	const { preferenceSummary } = await import('../src/lib/domain.ts');
+
+	const kitchen = createInitialState();
+	const first = kitchen.recipes[0];
+	const second = kitchen.recipes[1];
+	kitchen.preferences.ratings = applyRecipeRating(first, kitchen.preferences.ratings, 4);
+
+	const openaiChat = (await runAIRequest(
+		request,
+		provider(
+			{
+				reply: 'I have given the second dish five stars.',
+				commands: [
+					{
+						type: 'preferences.update',
+						preferences: {
+							ratings: {
+								[second.id]: 5,
+								'nonexistent-recipe': 3
+							}
+						}
+					}
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(
+					system,
+					/Set saved to true and provenance to ai-generated on newly created recipes/
+				);
+				assert.match(
+					system,
+					/including saved, rating, source, importNotes, hidden, and provenance unless the user asks to change them/
+				);
+				assert.match(system, /use rating 0 to clear an existing star rating/);
+				assert.match(system, /only rate existing kitchen recipe IDs/);
+			}
+		)
+	)) as { reply: string; commands: unknown[] };
+
+	const afterOpenAI = applyButlerCommands(kitchen, openaiChat.commands).state;
+	assert.equal(afterOpenAI.recipes.find((item) => item.id === first.id)?.rating, 4);
+	assert.equal(afterOpenAI.recipes.find((item) => item.id === second.id)?.rating, 5);
+	assert.deepEqual(afterOpenAI.preferences.ratings, {
+		[first.id]: 4,
+		[second.id]: 5
+	});
+	const summaryAfterOpenAI = preferenceSummary(afterOpenAI.recipes);
+	assert.match(summaryAfterOpenAI, /Ratings from 2 recipes so far/);
+	assert.ok(summaryAfterOpenAI.includes(`Well-liked: ${first.title}, ${second.title}`));
+
+	const anthropicClear = (await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-butler-key'
+		},
+		async () =>
+			new Response(
+				JSON.stringify({
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								reply: 'Cleared the first dish rating.',
+								commands: [
+									{
+										type: 'preferences.update',
+										preferences: {
+											ratings: [
+												{ recipeId: first.id, rating: 0 },
+												{ recipeId: 'missing-id', rating: 5 }
+											]
+										}
+									}
+								]
+							})
+						}
+					]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			)
+	)) as { reply: string; commands: unknown[] };
+
+	const afterAnthropicClear = applyButlerCommands(afterOpenAI, anthropicClear.commands).state;
+	const clearedFirst = afterAnthropicClear.recipes.find((item) => item.id === first.id)!;
+	assert.equal(clearedFirst.rating, undefined);
+	assert.equal('rating' in clearedFirst, false);
+	assert.deepEqual(afterAnthropicClear.preferences.ratings, { [second.id]: 5 });
+});
+
+test('butler chat prompt resolves selectedRecipeId references and preserves recipe ID on adaptations', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const pinned = structuredClone(kitchen.recipes[0]);
+	const adapted = {
+		...pinned,
+		tags: [...pinned.tags, 'Vegan', 'Spicy'],
+		ingredients: [...pinned.ingredients, { name: 'crushed red pepper', quantity: 0.5, unit: 'tsp' }]
+	};
+
+	const result = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Make this recipe vegan and spicier.' }],
+			context: JSON.stringify({
+				...kitchen,
+				selectedRecipeId: pinned.id,
+				today: '2026-10-23'
+			})
+		},
+		provider(
+			{
+				reply: 'I have prepared a vegan, briskly spiced revision for your review.',
+				commands: [{ type: 'recipe.upsert', recipe: adapted }]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /When selectedRecipeId is set in context/);
+				assert.match(system, /"this recipe"/);
+				assert.match(system, /"step 2"/);
+				assert.match(
+					system,
+					/preserve selectedRecipeId as recipe\.id along with unchanged fields on recipe\.upsert adaptations/
+				);
+				assert.match(
+					String(body.messages[1].content),
+					new RegExp(`"selectedRecipeId":"${pinned.id}"`)
+				);
+			}
+		)
+	)) as { reply: string; commands: unknown[] };
+
+	const applied = applyButlerCommands(kitchen, result.commands).state;
+	const updated = applied.recipes.find((recipe) => recipe.id === pinned.id);
+	assert.ok(updated);
+	assert.equal(applied.recipes.length, kitchen.recipes.length);
+	assert.ok(updated.tags.includes('Vegan'));
+	assert.ok(updated.ingredients.some((item) => item.name === 'crushed red pepper'));
 });
