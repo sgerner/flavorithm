@@ -428,3 +428,245 @@ test('GET /api/models, POST /api/ai, and POST /api/recipe-import share ChatGPT r
 	// Base event.fetch reused publicCatalogCache across /api/models, /api/ai, and /api/recipe-import.
 	assert.equal(publicCatalogFetches, 1);
 });
+
+test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit create_fetch wrappers, fail fast on unowned accountId, and isolate caller aborts', async (t) => {
+	ai.resetPublicModelCatalogCache();
+	t.after(() => ai.resetPublicModelCatalogCache());
+
+	const { seedRecipes } = await import('../src/lib/data.ts');
+	const owner = await db.registerUser(
+		'Catalog Abort Owner',
+		'catalog-abort-owner@example.com',
+		'correct horse battery'
+	);
+	const other = await db.registerUser(
+		'Catalog Abort Other',
+		'catalog-abort-other@example.com',
+		'correct horse battery'
+	);
+	const ownerGrant = storage.saveChatGPTAccount({
+		userId: owner.user.id,
+		mode: 'local',
+		clientId: 'client-owner',
+		subject: 'sub-owner',
+		email: 'owner@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'owner-access-token',
+			refreshToken: 'owner-refresh-token',
+			idToken: 'owner-id-token'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	const otherGrant = storage.saveChatGPTAccount({
+		userId: other.user.id,
+		mode: 'local',
+		clientId: 'client-other',
+		subject: 'sub-other',
+		email: 'other@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'other-access-token',
+			refreshToken: 'other-refresh-token',
+			idToken: 'other-id-token'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	// Simulate SvelteKit's create_fetch closure (`server_fetch(input, init)` + `.catch(noop)`).
+	const makeSvelteKitEventFetch = (upstream: typeof fetch): typeof fetch => {
+		const noop = () => {};
+		const server_fetch: typeof fetch = (input, init) => upstream(input, init);
+		return ((input, init) => {
+			const response = server_fetch(input, init);
+			response.catch(noop);
+			return response;
+		}) as typeof fetch;
+	};
+
+	const catalogGate = deferred<Response>();
+	let catalogCalls = 0;
+	let catalogSignalAborted = false;
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
+		catalogCalls += 1;
+		init?.signal?.addEventListener('abort', () => {
+			catalogSignalAborted = true;
+		});
+		return catalogGate.promise;
+	});
+
+	// 1. Pre-aborted request and unowned ChatGPT accountId fail fast without starting models.dev fetches.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	const preAbortedRes = await modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: makeSvelteKitEventFetch(async () => {
+			throw new Error('event.fetch must not be called on pre-aborted /api/models');
+		}),
+		request: new Request('https://flavorithm.example/api/models', { signal: preAborted.signal })
+	} as never);
+	assert.equal(preAbortedRes.status, 499);
+	assert.deepEqual(await preAbortedRes.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+	assert.equal(catalogCalls, 0);
+
+	const unownedRes = await modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(otherGrant.id)}`
+		),
+		fetch: makeSvelteKitEventFetch(async () => {
+			throw new Error('OpenAI models must not be queried for unowned accountId');
+		}),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(otherGrant.id)}`
+		)
+	} as never);
+	assert.equal(unownedRes.status, 404);
+	assert.deepEqual(await unownedRes.json(), {
+		error: 'ChatGPT account was not found.',
+		code: 'chatgpt_account_not_found'
+	});
+	assert.equal(catalogCalls, 0);
+
+	// 2. Concurrent GET /api/models and GET /api/models?connection=chatgpt with distinct SvelteKit event.fetch
+	// closures share one globalThis.fetch catalog request; aborting callers returns 499 without rejecting the shared request.
+	const abortPublic = new AbortController();
+	const abortChatGPT = new AbortController();
+	const openAIModelsGate = deferred<Response>();
+	let openAIModelsSignalAborted = false;
+
+	const abortedPublicCall = modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: makeSvelteKitEventFetch(async (input) => {
+			throw new Error(`Public catalog must bypass event.fetch, got ${String(input)}`);
+		}),
+		request: new Request('https://flavorithm.example/api/models', { signal: abortPublic.signal })
+	} as never);
+
+	const abortedChatGPTCall = modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`
+		),
+		fetch: makeSvelteKitEventFetch(async (input, init) => {
+			assert.equal(String(input), 'https://api.openai.com/v1/models');
+			init?.signal?.addEventListener('abort', () => {
+				openAIModelsSignalAborted = true;
+			});
+			return openAIModelsGate.promise;
+		}),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`,
+			{ signal: abortChatGPT.signal }
+		)
+	} as never);
+
+	const survivingPublicCall = modelsRoute.GET({
+		locals: { user: other.user },
+		url: new URL('https://flavorithm.example/api/models'),
+		fetch: makeSvelteKitEventFetch(async (input) => {
+			throw new Error(`Public catalog must bypass event.fetch, got ${String(input)}`);
+		}),
+		request: new Request('https://flavorithm.example/api/models')
+	} as never);
+
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(catalogCalls, 1);
+
+	abortPublic.abort();
+	abortChatGPT.abort();
+
+	const [abortedPublicRes, abortedChatGPTRes] = await Promise.all([
+		abortedPublicCall,
+		abortedChatGPTCall
+	]);
+	assert.equal(abortedPublicRes.status, 499);
+	assert.deepEqual(await abortedPublicRes.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+	assert.equal(abortedChatGPTRes.status, 499);
+	assert.deepEqual(await abortedChatGPTRes.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+	assert.equal(openAIModelsSignalAborted, true);
+	assert.equal(catalogSignalAborted, false);
+
+	catalogGate.resolve(
+		Response.json({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-5': {
+						name: 'GPT-5',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+
+	const survivingPublicRes = await survivingPublicCall;
+	assert.equal(survivingPublicRes.status, 200);
+	assert.equal(survivingPublicRes.headers.get('cache-control'), 'private, max-age=3600');
+	assert.equal(catalogCalls, 1);
+
+	// 3. Subsequent POST /api/ai with another fresh SvelteKit event.fetch reuses the warm globalThis.fetch catalog entry.
+	let providerInferenceCalls = 0;
+	const aiRes = await aiRoute.POST({
+		locals: { user: owner.user },
+		fetch: makeSvelteKitEventFetch(async (input, init) => {
+			const url = String(input);
+			if (url === 'https://models.dev/api.json') {
+				throw new Error('POST /api/ai catalog validation must reuse globalThis.fetch cache');
+			}
+			assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+			providerInferenceCalls += 1;
+			assert.equal(JSON.parse(String(init?.body)).reasoning_effort, 'high');
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								calories: 300,
+								fat: 10,
+								saturatedFat: 2,
+								sodium: 350,
+								carbs: 40,
+								fiber: 6,
+								sugar: 4,
+								protein: 12
+							})
+						}
+					}
+				]
+			});
+		}),
+		request: new Request('https://flavorithm.example/api/ai', {
+			method: 'POST',
+			headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+			body: JSON.stringify({
+				action: 'nutrition',
+				provider: 'openai',
+				model: 'gpt-5',
+				apiKey: 'sk-test',
+				reasoning: { effort: 'high' },
+				recipe: seedRecipes[0]
+			})
+		})
+	} as never);
+	assert.equal(aiRes.status, 200);
+	assert.equal(providerInferenceCalls, 1);
+	assert.equal(catalogCalls, 1);
+});
