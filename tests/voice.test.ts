@@ -31,6 +31,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -1691,6 +1692,7 @@ function createVoicePageHarness(options: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -1716,6 +1718,7 @@ function createVoicePageHarness(options: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,

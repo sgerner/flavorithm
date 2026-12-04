@@ -34,6 +34,7 @@ export type ButlerOpenViewState = {
 	editingRecipeId?: string | null;
 	editingRecipeMode?: 'create' | 'edit';
 	recipeToDeleteId?: string | null;
+	plannedRecipeId?: string | null;
 	modal?: string;
 	cookingMealId?: string;
 	cookingRecipeId?: string;
@@ -74,6 +75,7 @@ export type ButlerUndoViewCleanup = {
 	clearCookingRecipe: boolean;
 	clearEditingMeal: boolean;
 	clearRecipeToDelete: boolean;
+	clearPlannedRecipe: boolean;
 	clearEditingPantry: boolean;
 	clearEditingShopping: boolean;
 };
@@ -302,6 +304,12 @@ export function reconcileButlerUndoViews(
 		appliedRecipes,
 		revertedRecipeIds
 	);
+	const clearPlannedRecipe = isStaleId(
+		view.plannedRecipeId,
+		prevRecipes,
+		appliedRecipes,
+		revertedRecipeIds
+	);
 	const isMealStale = (mealId?: string) => {
 		if (!mealId) return false;
 		const prevMeal = prevMeals.get(mealId);
@@ -331,7 +339,10 @@ export function reconcileButlerUndoViews(
 		revertedShoppingIds
 	);
 	const closeModal = Boolean(
-		(view.modal === 'plan' && closeSelected) ||
+		(view.modal === 'plan' &&
+			(closeSelected ||
+				clearPlannedRecipe ||
+				(view.plannedRecipeId !== undefined && !view.plannedRecipeId && !view.selectedId))) ||
 		(view.modal === 'deleteRecipe' && (clearRecipeToDelete || !view.recipeToDeleteId)) ||
 		(view.modal === 'cookMeal' &&
 			(clearCookingMeal || clearCookingRecipe || (!view.cookingMealId && !view.cookingRecipeId))) ||
@@ -348,6 +359,7 @@ export function reconcileButlerUndoViews(
 		clearCookingRecipe,
 		clearEditingMeal,
 		clearRecipeToDelete,
+		clearPlannedRecipe,
 		clearEditingPantry,
 		clearEditingShopping
 	};
@@ -1054,6 +1066,20 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'shopping.generate') {
+		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
+		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
+		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
+		const rangeDetail =
+			startDate && endDate
+				? startDate === endDate
+					? `Dates: ${startDate}`
+					: `Dates: ${startDate} to ${endDate}`
+				: weekStart
+					? `Week of: ${weekStart}`
+					: 'Refresh from your meal plan and pantry';
+		return ['Shopping list', rangeDetail].join('\n');
+	}
 
 	const target = typeof record?.id === 'string' ? record.id : undefined;
 	const mealTarget = findBatchMeal(target);
@@ -1315,8 +1341,15 @@ function formatCommandDetail(
 				return `Remove shopping item: ${cleanInline(item.name)} · ${cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`)}`;
 			}
 			case 'shopping.generate': {
-				const weekLabel = command.weekStart ? `Week of ${command.weekStart}` : 'Current week';
-				return `Update shopping list: ${weekLabel} · refresh from meal plan and pantry`;
+				const rangeLabel =
+					command.startDate && command.endDate
+						? command.startDate === command.endDate
+							? `Meals on ${command.startDate}`
+							: `${command.startDate} to ${command.endDate}`
+						: command.weekStart
+							? `Week of ${command.weekStart}`
+							: 'Current week';
+				return `Update shopping list: ${rangeLabel} · refresh from meal plan and pantry`;
 			}
 			case 'preferences.update':
 				return `Update preferences: ${formatPreferencesSummary(command.preferences, lookup)}`;
@@ -1481,9 +1514,14 @@ function describe(
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
-				summary: command.weekStart
-					? `Week of ${command.weekStart}`
-					: 'Refresh from your meal plan and pantry.'
+				summary:
+					command.startDate && command.endDate
+						? command.startDate === command.endDate
+							? `Meals on ${command.startDate}`
+							: `${command.startDate} to ${command.endDate}`
+						: command.weekStart
+							? `Week of ${command.weekStart}`
+							: 'Refresh from your meal plan and pantry.'
 			};
 		case 'preferences.update':
 			return {

@@ -30,6 +30,8 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -398,6 +400,7 @@ const coreModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
@@ -651,6 +654,61 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		pressedButtons.map((btn) => accessibleName(btn, pressedIds)),
 		expectedNames
 	);
+
+	// Cuisine and tag badges render accessible buttons with aria-pressed and active state while Hidden stays static
+	const inactiveCuisineBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(inactiveCuisineBtn, 'expected .cuisine-badge button in RecipeDetail');
+	assert.equal(inactiveCuisineBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveCuisineBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveCuisineBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveCuisineBtn, unpressedIds), 'Italian');
+
+	const inactiveTagBtn = queryAll(
+		unpressedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(inactiveTagBtn, 'expected .recipe-badge tag button in RecipeDetail');
+	assert.equal(inactiveTagBtn.attrs.get('type'), 'button');
+	assert.equal(inactiveTagBtn.attrs.get('aria-pressed'), 'false');
+	assert.equal(hasClass(inactiveTagBtn, 'active'), false);
+	assert.equal(accessibleName(inactiveTagBtn, unpressedIds), 'Bread');
+
+	const activeBadgesDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				...baseProps,
+				recipe: { ...recipe, hidden: true },
+				activeCuisine: '  italian ',
+				activeTags: ['BREAD']
+			}
+		}).body
+	);
+	const activeBadgesIds = assertUniqueIds(activeBadgesDoc);
+	const activeCuisineBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0]!;
+	assert.equal(activeCuisineBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeCuisineBtn, 'active'), true);
+	assert.equal(accessibleName(activeCuisineBtn, activeBadgesIds), 'Italian');
+
+	const activeTagBtn = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	)[0]!;
+	assert.equal(activeTagBtn.attrs.get('aria-pressed'), 'true');
+	assert.equal(hasClass(activeTagBtn, 'active'), true);
+	assert.equal(accessibleName(activeTagBtn, activeBadgesIds), 'Bread');
+
+	const staticHiddenBadge = queryAll(
+		activeBadgesDoc,
+		(el) => el.tag === 'li' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(staticHiddenBadge, 'expected static <li class="recipe-badge">Hidden</li>');
+	assert.equal(visibleText(staticHiddenBadge), 'Hidden');
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
@@ -804,6 +862,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
+				'#lib/search-picker.ts': searchPickerMod,
+				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/butler.ts': butlerMod,
 				'#lib/butler-actions.ts': butlerActionsMod,
 				'#lib/butler-chat.ts': butlerChatMod,
@@ -815,6 +875,16 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,
 				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+				'#lib/components/SearchPicker.svelte': {
+					__esModule: true,
+					default: loadServerComponent(
+						compileServerComponent(
+							readRepoFile('src/lib/components/SearchPicker.svelte'),
+							'SearchPicker.svelte'
+						),
+						{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
+					)
+				},
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
@@ -866,6 +936,14 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		assert.ok(hiddenBtn, 'expected Hidden recipes ToggleButton');
 		assert.equal(accessibleName(hiddenBtn, settingsIds), 'Hidden recipes');
 		assert.equal(hiddenBtn.attrs.get('aria-pressed'), String(dark));
+
+		const sortSelect = settingsIds.get('recipe-sort-select');
+		assert.ok(sortSelect, 'expected #recipe-sort-select in recipe toolbar');
+		const toolbarCombobox = queryAll(
+			settingsDoc,
+			(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+		)[0];
+		assert.ok(toolbarCombobox, 'expected SearchPicker combobox in recipe toolbar');
 
 		const themeGroup = queryAll(
 			settingsDoc,
