@@ -28,12 +28,12 @@
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
 		insertDraftItem,
-		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
+		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import type { Recipe } from '#lib/types.ts';
@@ -64,9 +64,12 @@
 	let error = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	if (untrack(() => session.draft !== null && session.baseline === null)) {
+		session.baseline = untrack(() => createDraftBaseline(session.draft!));
+	}
 	let moreDetailsOpen = $state(false);
 	let nutritionOpen = $state(
-		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
+		untrack(() => shouldOpenDraftNutrition(session.draft, session.baseline))
 	);
 	let visionBlocked = $state(false);
 	const visionBlockedMessage =
@@ -96,9 +99,6 @@
 			(session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim()))
 		)
 	);
-	if (untrack(() => session.draft !== null && session.baseline === null)) {
-		session.baseline = untrack(() => createDraftBaseline(session.draft!));
-	}
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
 		control?.scrollIntoView({ block: 'nearest' });
@@ -215,6 +215,9 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	$effect(() => {
+		if (session.draft !== null && session.baseline === null) {
+			session.baseline = createDraftBaseline(session.draft);
+		}
 		if (session !== observedSession) {
 			observedSession = session;
 			captureGeneration++;
@@ -224,12 +227,9 @@
 			captureSubmitted = false;
 			draftSubmitted = false;
 			moreDetailsOpen = false;
-			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 			error = '';
 			retryAvailable = false;
-		}
-		if (session.draft !== null && session.baseline === null) {
-			session.baseline = createDraftBaseline(session.draft);
 		}
 	});
 	onDestroy(() => {
@@ -361,7 +361,7 @@
 				targetSession.reviewingDraft = true;
 				draftSubmitted = false;
 				moreDetailsOpen = false;
-				nutritionOpen = !isValidNutrition(result.recipe.nutrition);
+				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
 				await tick();
 				if (alive && generation === captureGeneration && session === targetSession)
 					heading?.focus();
@@ -532,7 +532,7 @@
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 							retryAvailable = false;
 							if (photoInput) photoInput.value = '';
 						}}>Clear</button
@@ -594,6 +594,7 @@
 					if (voiceBusy) return;
 					error = '';
 					captureSubmitted = false;
+					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
 			>{/if}
