@@ -28,7 +28,6 @@ function deferred<T>() {
 function createHarness(options: {
 	owner?: string;
 	timeoutMs?: number;
-	beforeSend?: () => boolean;
 	request: (
 		prompt: string,
 		history: ButlerTurn[],
@@ -73,7 +72,6 @@ function createHarness(options: {
 			failedPrompt = value;
 		},
 		request: options.request,
-		beforeSend: options.beforeSend,
 		timeoutMs: options.timeoutMs
 	});
 
@@ -423,54 +421,4 @@ test('null request result from AI setup detour rolls back unanswered turn, resto
 	assert.equal(harness.draft, 'Plan dinners for the week using my pantry.');
 	assert.equal(harness.messages.length, 2);
 	assert.equal(harness.messages[1].actions?.[0]?.status, 'pending');
-});
-
-test('beforeSend aborts on invalid inline drafts and commits valid drafts before snapshot capture', async () => {
-	let allowSend = false;
-	let requestCalls = 0;
-	const harness = createHarness({
-		beforeSend: () => {
-			if (!allowSend) return false;
-			const target = harness.kitchen.pantry.find((item) => item.id === 'pantry-olive-oil');
-			if (target) target.quantity = 3;
-			return true;
-		},
-		request: async () => {
-			requestCalls += 1;
-			return {
-				reply: 'Updated your olive oil.',
-				commands: [
-					{
-						type: 'pantry.upsert',
-						item: {
-							id: 'pantry-olive-oil',
-							name: 'olive oil',
-							quantity: 5,
-							unit: 'cup',
-							category: 'Oils & condiments'
-						}
-					}
-				]
-			};
-		}
-	});
-
-	// 1. Invalid pantry draft blocks send before mutating draft, messages, or calling request
-	harness.draft = 'Double my olive oil';
-	await harness.chat.send();
-	assert.equal(requestCalls, 0);
-	assert.equal(harness.draft, 'Double my olive oil');
-	assert.equal(harness.messages.length, 0);
-	assert.equal(harness.busy, false);
-
-	// 2. Valid pantry draft commits synchronously in beforeSend BEFORE createButlerChat snapshots kitchen
-	allowSend = true;
-	await harness.chat.send();
-	assert.equal(requestCalls, 1);
-	assert.equal(harness.draft, '');
-	assert.equal(harness.messages.length, 2);
-	assert.equal(harness.kitchen.pantry.find((item) => item.id === 'pantry-olive-oil')?.quantity, 3);
-	assert.equal(harness.messages[1].snapshot, JSON.stringify(harness.kitchen));
-	const capturedSnapshot = JSON.parse(harness.messages[1].snapshot ?? '{}') as AppState;
-	assert.equal(capturedSnapshot.pantry.find((item) => item.id === 'pantry-olive-oil')?.quantity, 3);
 });

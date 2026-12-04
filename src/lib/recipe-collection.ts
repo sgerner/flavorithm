@@ -1,13 +1,34 @@
+import { COVER_PATH } from '#lib/cover-upload.ts';
+import { formatRecipeQuantity } from '#lib/domain.ts';
+import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
+import {
+	formatScaledIngredientQuantity,
+	isValidServings,
+	resolveServingsFallback,
+	scaleIngredientQuantity
+} from '#lib/recipe-detail.ts';
+import {
+	isDraftNutritionStale,
+	MAX_COOKING_TIME,
+	MAX_DRAFT_INGREDIENTS,
+	MAX_DRAFT_STEPS,
+	MAX_INGREDIENT_QUANTITY,
+	MIN_INGREDIENT_QUANTITY,
+	type RecipeDraftBaseline
+} from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
 
 export const MAX_RECIPES = 250;
 export const DEFAULT_RECIPE_FILTER = 'For you';
+export const COPY_RECIPE_SUFFIX = ' (Copy)';
+const MAX_RECIPE_TITLE_LENGTH = 200;
 
 export type RecipeFilterState = {
 	filter: string;
 	query: string;
 	showHiddenRecipes: boolean;
+	hideConflictingRecipes?: boolean;
 };
 
 export type FilterTabsOverflowState = {
@@ -41,7 +62,10 @@ export type FilterTabsObserverEnvironment = {
 
 export function hasActiveRecipeFilters(state: RecipeFilterState): boolean {
 	return (
-		state.filter !== DEFAULT_RECIPE_FILTER || state.query.length > 0 || state.showHiddenRecipes
+		state.filter !== DEFAULT_RECIPE_FILTER ||
+		state.query.length > 0 ||
+		state.showHiddenRecipes ||
+		Boolean(state.hideConflictingRecipes)
 	);
 }
 
@@ -207,13 +231,297 @@ export function createBlankRecipe(id: string = crypto.randomUUID()): Recipe {
 	};
 }
 
-export function finalizeManualRecipe(draft: Recipe): Recipe {
+function isPublicHttpsLink(value: string | undefined): value is string {
+	if (!value || value.length > 4_000) return false;
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+	} catch {
+		return false;
+	}
+}
+
+export function formatDuplicateRecipeTitle(title: string): string {
+	const base = title.trim() || 'Recipe';
+	const maxBaseLength = MAX_RECIPE_TITLE_LENGTH - COPY_RECIPE_SUFFIX.length;
+	const clampedBase =
+		base.length > maxBaseLength ? base.slice(0, maxBaseLength).trimEnd() || 'Recipe' : base;
+	return `${clampedBase}${COPY_RECIPE_SUFFIX}`;
+}
+
+export function isRepresentableIngredientQuantity(quantity: unknown): quantity is number {
+	return (
+		typeof quantity === 'number' &&
+		Number.isFinite(quantity) &&
+		quantity >= MIN_INGREDIENT_QUANTITY &&
+		quantity <= MAX_INGREDIENT_QUANTITY
+	);
+}
+
+export function validateDuplicateRecipeScaling(recipe: Recipe, servings?: number): string {
+	const targetServings = isValidServings(servings)
+		? servings
+		: resolveServingsFallback(servings, recipe.servings);
+	if (targetServings === recipe.servings) return '';
+	const servingsLabel = `${targetServings.toLocaleString('en-US')} ${targetServings === 1 ? 'serving' : 'servings'}`;
+	for (let index = 0; index < recipe.ingredients.length; index++) {
+		const item = recipe.ingredients[index];
+		if (
+			typeof item.quantity !== 'number' ||
+			!Number.isFinite(item.quantity) ||
+			item.quantity <= 0
+		) {
+			continue;
+		}
+		const scaled = scaleIngredientQuantity(item.quantity, recipe.servings, targetServings);
+		const label = item.name.trim() || `ingredient ${index + 1}`;
+		const unit = item.unit.trim();
+		const unitLabel = unit ? ` ${unit}` : '';
+		if (!Number.isFinite(scaled) || scaled > MAX_INGREDIENT_QUANTITY) {
+			const formattedQty = Number.isFinite(scaled)
+				? scaled.toLocaleString('en-US', { maximumFractionDigits: 2 })
+				: 'an out-of-range value';
+			return `Scaling "${label}" to ${servingsLabel} produces ${formattedQty}${unitLabel}, above the 1,000,000 editor limit. Convert to a larger unit in the editor or lower servings.`;
+		}
+		if (scaled < MIN_INGREDIENT_QUANTITY) {
+			const formattedQty = formatRecipeQuantity(scaled);
+			return `Scaling "${label}" to ${servingsLabel} produces ${formattedQty}${unitLabel}, below the 0.000001 editor minimum. Convert to a smaller unit in the editor or increase servings.`;
+		}
+	}
+	return '';
+}
+
+export function createDuplicateRecipeDraft(
+	recipe: Recipe,
+	options?: { id?: string; servings?: number }
+): Recipe {
+	const id = options?.id ?? crypto.randomUUID();
+	const targetServings = isValidServings(options?.servings)
+		? options.servings
+		: resolveServingsFallback(options?.servings, recipe.servings);
+	const shouldScale = targetServings !== recipe.servings;
+	const truncatedIngredients = recipe.ingredients.length > MAX_DRAFT_INGREDIENTS;
+	let hasUnrepresentableQuantity = false;
+	const mappedIngredients = recipe.ingredients.slice(0, MAX_DRAFT_INGREDIENTS).map((item) => {
+		const rawQuantity = shouldScale
+			? scaleIngredientQuantity(item.quantity, recipe.servings, targetServings)
+			: item.quantity;
+		const quantity =
+			typeof rawQuantity === 'number' && Number.isFinite(rawQuantity) && rawQuantity >= 0
+				? rawQuantity
+				: 0;
+		if (!isRepresentableIngredientQuantity(quantity)) {
+			hasUnrepresentableQuantity = true;
+		}
+		return {
+			name: item.name.trim().slice(0, 100),
+			quantity,
+			unit: item.unit.trim().slice(0, 40)
+		};
+	});
+	const ingredients = mappedIngredients.length
+		? mappedIngredients
+		: [{ name: '', quantity: 1, unit: 'piece' }];
+	const nutritionStale =
+		truncatedIngredients || hasUnrepresentableQuantity || !mappedIngredients.length
+			? true
+			: recipe.nutritionStale;
+	const clampedSteps = recipe.steps
+		.map((step) => step.trim().slice(0, 10_000))
+		.filter(Boolean)
+		.slice(0, MAX_DRAFT_STEPS);
+	const steps = clampedSteps.length ? clampedSteps : [''];
+	const tags = [
+		...new Set(recipe.tags.map((tag) => tag.trim().slice(0, 100)).filter(Boolean))
+	].slice(0, 30);
+	const trimmedImage = recipe.image.trim();
+	const image =
+		COVER_PATH.test(trimmedImage) || isPublicHttpsLink(trimmedImage) ? trimmedImage : '';
+	const trimmedSource = recipe.source?.trim();
+	const source = isPublicHttpsLink(trimmedSource) ? trimmedSource : undefined;
+	const importNotes = recipe.importNotes
+		?.map((note) => note.trim().slice(0, 300))
+		.filter(Boolean)
+		.slice(0, 30);
+	const time =
+		typeof recipe.time === 'number' && Number.isFinite(recipe.time) && recipe.time >= 1
+			? Math.min(MAX_COOKING_TIME, Math.round(recipe.time))
+			: 30;
 	return {
-		...draft,
+		id,
+		title: formatDuplicateRecipeTitle(recipe.title),
+		description: recipe.description.trim().slice(0, 10_000),
+		image,
+		time,
+		servings: targetServings,
+		difficulty: recipe.difficulty.trim().slice(0, 80),
+		cuisine: recipe.cuisine.trim().slice(0, 100),
+		tags,
+		ingredients,
+		steps,
+		nutrition: { ...recipe.nutrition },
+		...(source ? { source } : {}),
+		...(importNotes?.length ? { importNotes } : {}),
+		...(nutritionStale !== undefined ? { nutritionStale } : {}),
+		provenance: 'manual',
+		saved: false
+	};
+}
+
+export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseline | null): Recipe {
+	const check = validateRecipeDraftFields(draft, {
+		checkImage: true,
+		coverPathPattern: COVER_PATH
+	});
+	if (check.hasErrors) {
+		const ingredientError = check.ingredients
+			.map((row) => row.quantity || row.name || row.unit)
+			.find(Boolean);
+		throw new Error(ingredientError || check.summary);
+	}
+	const { rating: _rating, hidden: _hidden, sampleSaved: _sampleSaved, ...clean } = draft;
+	const ingredients = draft.ingredients.map((item) => ({
+		...item,
+		name: item.name.trim(),
+		unit: item.unit.trim()
+	}));
+	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
+	return {
+		...clean,
+		title: draft.title.trim(),
+		description: draft.description.trim().slice(0, 10_000),
+		image: draft.image.trim(),
+		cuisine: draft.cuisine.trim().slice(0, 100),
+		difficulty: draft.difficulty.trim().slice(0, 80),
+		ingredients,
+		steps,
 		saved: true,
 		provenance: 'manual',
-		nutritionStale: hasZeroNutrition(draft.nutrition)
+		nutritionStale:
+			hasZeroNutrition(draft.nutrition) ||
+			isDraftNutritionStale({ ...draft, ingredients }, baseline)
 	};
+}
+
+export function formatRecipeShareText(recipe: Recipe, servings?: number): string {
+	const title = recipe.title.trim() || 'Recipe';
+	const targetServings = isValidServings(servings)
+		? servings
+		: resolveServingsFallback(servings, recipe.servings);
+	const sections: string[] = [title];
+	const description = recipe.description.trim();
+	if (description) sections.push(description);
+
+	const metaParts = [
+		Number.isFinite(recipe.time) && recipe.time > 0 ? `${Math.round(recipe.time)} min` : '',
+		`${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}`,
+		recipe.cuisine.trim(),
+		recipe.difficulty.trim()
+	].filter(Boolean);
+	const tags = recipe.tags.map((tag) => tag.trim()).filter(Boolean);
+	const metaLines = [metaParts.join(' · '), tags.length ? `Tags: ${tags.join(', ')}` : ''].filter(
+		Boolean
+	);
+	if (metaLines.length) sections.push(metaLines.join('\n'));
+
+	const ingredientLines = recipe.ingredients
+		.map((item) => {
+			const name = item.name.trim();
+			if (!name) return '';
+			const quantity = formatScaledIngredientQuantity(
+				item.quantity,
+				recipe.servings,
+				targetServings
+			);
+			const unit = item.unit.trim();
+			return `- ${[quantity, unit, name].filter(Boolean).join(' ')}`;
+		})
+		.filter(Boolean);
+	if (ingredientLines.length) {
+		sections.push(`Ingredients\n${ingredientLines.join('\n')}`);
+	}
+
+	const stepLines = recipe.steps
+		.map((step) => step.trim())
+		.filter(Boolean)
+		.map((step, index) => `${index + 1}. ${step}`);
+	if (stepLines.length) {
+		sections.push(`Steps\n${stepLines.join('\n')}`);
+	}
+
+	const trimmedSource = recipe.source?.trim();
+	if (isPublicHttpsLink(trimmedSource)) {
+		sections.push(`Source: ${trimmedSource}`);
+	}
+
+	return sections.join('\n\n');
+}
+
+export function recipeShareFilename(title: string): string {
+	const words = title
+		.trim()
+		.slice(0, 120)
+		.toLowerCase()
+		.match(/[a-z0-9]+/g);
+	let slug = '';
+	for (const word of words ?? []) {
+		const next = slug ? `${slug}-${word}` : word;
+		if (next.length > 80) {
+			if (!slug) slug = word.slice(0, 80);
+			break;
+		}
+		slug = next;
+	}
+	return `flavorithm-${slug || 'recipe'}.txt`;
+}
+
+export type SharePlainTextOutcome = 'shared' | 'aborted' | 'copied' | 'downloaded';
+
+export type SharePlainTextPayload = {
+	title?: string;
+	text?: string;
+};
+
+export type SharePlainTextNavigator = {
+	share?: (data: SharePlainTextPayload) => Promise<void>;
+	canShare?: (data?: SharePlainTextPayload) => boolean;
+	clipboard?: {
+		writeText?: (data: string) => Promise<void>;
+	};
+};
+
+export async function sharePlainText(
+	payload: { title: string; text: string; filename: string },
+	deps: {
+		navigator?: SharePlainTextNavigator;
+		download: (content: string, filename: string, type: string) => void;
+	}
+): Promise<SharePlainTextOutcome> {
+	const nav =
+		deps.navigator ??
+		(typeof navigator !== 'undefined' ? (navigator as SharePlainTextNavigator) : undefined);
+	const shareData: SharePlainTextPayload = { title: payload.title, text: payload.text };
+	if (
+		typeof nav?.share === 'function' &&
+		(typeof nav.canShare !== 'function' || nav.canShare(shareData))
+	) {
+		try {
+			await nav.share(shareData);
+			return 'shared';
+		} catch (error) {
+			if ((error as { name?: string })?.name === 'AbortError') return 'aborted';
+		}
+	}
+	if (typeof nav?.clipboard?.writeText === 'function') {
+		try {
+			await nav.clipboard.writeText(payload.text);
+			return 'copied';
+		} catch {
+			/* Fall back to file download when clipboard access is unavailable. */
+		}
+	}
+	deps.download(payload.text, payload.filename, 'text/plain');
+	return 'downloaded';
 }
 
 /** Apply a batch atomically, preserving existing recipes when it cannot fit. */

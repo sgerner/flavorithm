@@ -32,6 +32,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -104,7 +105,7 @@ type PantryTestApi = {
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	cancelPantryEdit: () => Promise<void>;
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
 };
@@ -162,6 +163,7 @@ function createPantryHarness() {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -309,14 +311,14 @@ test('switching pantry edit rows auto-saves name and fields, promotes sample sta
 		assert.equal(api.availablePantryNames.has(domainMod.normalizeName('black beans')), false);
 		assert.equal(api.recipes.length, 0);
 
-		// Open row A, rename to 'black beans', and switch directly to row B (auto-saves valid draft)
+		// Open row A, rename to 'black beans', clear quantity (should retain 2), and switch directly to row B
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		assert.equal(api.pantryDraft?.id, 'beans-row');
 		assert.equal(api.pantryDraft?.name, '15-oz cans black beans');
 		assert.ok(focusedSelectors.includes('.pantry-row.editing .pantry-name-input'));
 
 		api.pantryDraft!.name = '  black beans  ';
-		api.pantryDraft!.quantity = 2;
+		api.pantryDraft!.quantity = '';
 		api.pantryDraft!.unit = 'cans';
 		api.pantryDraft!.category = 'Legumes';
 		api.pantryDraft!.expires = '2027-03-15';
@@ -361,18 +363,17 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		api.kitchen = base;
 		api.page = 'pantry';
 
-		// 1. Blank quantity + blank name block savePantryEdit, keeping draft open while preserving prior stock ('Greek yogurt', 3)
-		const getDraft = () => api.pantryDraft;
+		// 1. Blank quantity falls back to existing stock; the name remains required.
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		api.pantryDraft!.name = '   ';
 		api.pantryDraft!.quantity = null;
-		const savedBlank = await api.savePantryEdit();
-		assert.equal(savedBlank, false);
-		assert.equal(getDraft()?.id, 'yogurt');
+		await api.savePantryEdit();
+		assert.ok(api.pantryDraft);
+		api.pantryDraft!.name = 'Greek yogurt';
+		await api.savePantryEdit();
+		assert.equal(api.pantryDraft, null);
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
-		await api.cancelPantryEdit();
-		assert.equal(getDraft(), null);
 
 		// 2. Cancel rolls back unsaved edits on active row
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
@@ -404,11 +405,34 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
-		// 4. Explicit '0' saves 0 so the row is marked Depleted
+		// 4. Explicit '0' saves 0 so the row is marked Depleted while preserving the prior positive 3-cup baseline
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		api.pantryDraft!.quantity = '0';
 		await api.savePantryEdit();
 		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 3);
+
+		// 5. Updating quantity to a new positive value updates restockQuantity, and incompatible unit on 0 clears stale baseline
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '500';
+		api.pantryDraft!.unit = 'g';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 500);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 500);
+
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '0';
+		api.pantryDraft!.unit = 'kg';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal(api.kitchen.pantry[0]!.restockQuantity, 0.5);
+
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = '0';
+		api.pantryDraft!.unit = 'tub';
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0]!.quantity, 0);
+		assert.equal('restockQuantity' in api.kitchen.pantry[0]!, false);
 	} finally {
 		harness.dispose();
 	}

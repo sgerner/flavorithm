@@ -33,6 +33,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -42,6 +43,7 @@ const { MAX_RECIPES } = recipeCollectionMod;
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	flush: () => void;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -144,13 +146,21 @@ function injectPlannerHook(svelteSource: string): string {
 		getPlannerVisitedForTest: () => plannerVisited,
 		get editingShoppingId() { return editingShoppingId; },
 		set editingShoppingId(value: string) { editingShoppingId = value; },
-		get toastUndo() { return toastUndo; },
+		get toastUndo() {
+			return statusStore.state.toast?.undo
+				? () => {
+						statusStore.runToastUndo(statusOwner);
+					}
+				: null;
+		},
 		useLeftovers: (meal: Meal) => { meal.leftoverServings = 0; },
 		rateRecipe: (recipe: Recipe, rating: number) => {
 			recipe.rating = rating;
 			kitchen.preferences.ratings = { ...(kitchen.preferences.ratings ?? {}), [recipe.id]: rating };
 			kitchen.recipes = [...kitchen.recipes];
 		},
+		get statusOwner() { return statusOwner; },
+		notify,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -196,6 +206,46 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		exportKitchen,
 		exportPendingChanges,
+		savePantryEdit,
+		cancelPantryEdit,
+		setPantryDraftFields: (patch: Record<string, unknown>) => {
+			if (pantryDraft) Object.assign(pantryDraft, patch);
+		},
+		get pantryQuery() {
+			return pantryQuery;
+		},
+		set pantryQuery(value: string) { pantryQuery = value; },
+		get pantryCategory() { return pantryCategory; },
+		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryFilter() { return pantryFilter; },
+		set pantryFilter(value: 'all' | 'soon' | 'expired') { pantryFilter = value; },
+		get pantryStock() { return pantryStock; },
+		set pantryStock(value: 'all' | 'in-stock' | 'out-of-stock') { pantryStock = value; },
+		get pantrySort() { return pantrySort; },
+		set pantrySort(value: 'category' | 'expires' | 'name' | 'added') { pantrySort = value; },
+		get collapsedPantryCategories() { return collapsedPantryCategories; },
+		get visiblePantry() { return visiblePantry; },
+		get groupedPantry() { return groupedPantry; },
+		get shouldGroupPantry() { return shouldGroupPantry; },
+		get pantryStockSummary() { return pantryStockSummary; },
+		togglePantryCategorySection,
+		resetPantryFilters,
+		set shoppingText(value: string) { shoppingText = value; },
+		addShoppingQuickItem,
+		movePurchasedToPantry,
+		shareRecipe,
+		openDuplicateRecipe,
+		openRecipeEditor,
+		saveEditedRecipe,
+		refreshNutrition,
+		applyButler,
+		get busy() { return busy; },
+		set hostAIModel(model: string | null) {
+			chatGPT = {
+				...chatGPT,
+				host: model ? { model } : null
+			};
+		},
 		exportList,
 		openButlerControl,
 		get shoppingFilter() { return shoppingFilter; },
@@ -222,35 +272,8 @@ function injectPlannerHook(svelteSource: string): string {
 			};
 		},
 		startPantryEdit,
-		savePantryEdit,
-		cancelPantryEdit,
-		handlePantryInputKeydown,
-		commitInlineEdits,
-		clearDepletedPantryItemsForTest: () => {
-			if (!commitInlineEdits()) return;
-			kitchen.pantry = kitchen.pantry.filter(
-				(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
-			);
-		},
-		restockPantryItems,
-		freshKitchen,
-		flushKitchen,
-		askButler,
-		applyButler,
-		generate,
-		scanPantryPhoto,
-		ai,
-		get pantryDraftSubmitted() { return pantryDraftSubmitted; },
-		get pantryDraftErrors() { return pantryDraftErrors; },
-		set apiKey(value: string) { apiKey = value; },
-		set prompt(value: string) { prompt = value; },
-		set guestPersistenceReady(value: boolean) { guestPersistenceReady = value; },
-		triggerToastUndo: () => { toastUndo?.(); },
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
-		},
-		setPantryDraftName: (value: string) => {
-			if (pantryDraft) pantryDraft.name = value;
 		},
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
@@ -258,9 +281,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
 		addIngredients,
 		movePurchasedToPantry,
-		get toast() { return toast; },
-		get toastActionLabel() { return toastActionLabel; },
-		get syncing() { return syncing; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -272,7 +294,7 @@ function injectPlannerHook(svelteSource: string): string {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
 				getUser: () => user,
-				getState: () => persistedKitchenSnapshot(),
+				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
 				setState: (state) => {
 					kitchen = sanitizeKitchenState(state);
 				},
@@ -376,6 +398,12 @@ type PlannerHarnessApi = {
 	readonly toastUndo: (() => void) | null;
 	useLeftovers: (meal: Meal) => void;
 	rateRecipe: (recipe: Recipe, rating: number) => void;
+	readonly statusOwner: string;
+	notify: (
+		message: string,
+		undo?: () => void,
+		actionLabelOrOptions?: string | { actionLabel?: string; owner?: string }
+	) => void;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -407,6 +435,41 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	cancelPantryEdit: () => Promise<void>;
+	setPantryDraftFields: (patch: Record<string, unknown>) => void;
+	pantryQuery: string;
+	pantryCategory: string;
+	pantryFilter: 'all' | 'soon' | 'expired';
+	pantryStock: 'all' | 'in-stock' | 'out-of-stock';
+	pantrySort: 'category' | 'expires' | 'name' | 'added';
+	readonly collapsedPantryCategories: Record<string, boolean>;
+	readonly visiblePantry: AppState['pantry'];
+	readonly groupedPantry: Array<{
+		key: string;
+		label: string;
+		count: number;
+		items: AppState['pantry'];
+	}>;
+	readonly shouldGroupPantry: boolean;
+	readonly pantryStockSummary: {
+		total: number;
+		inStock: number;
+		depleted: number;
+	};
+	togglePantryCategorySection: (key: string) => void;
+	resetPantryFilters: () => void;
+	shoppingText: string;
+	addShoppingQuickItem: (event?: SubmitEvent) => void;
+	movePurchasedToPantry: () => void;
+	shareRecipe: (recipe: Recipe, servings?: number) => Promise<void>;
+	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe) => void;
+	refreshNutrition: () => Promise<void>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	readonly busy: boolean;
+	hostAIModel: string | null;
 	exportList: () => Promise<void>;
 	openButlerControl: (target: string) => void;
 	shoppingFilter: 'all' | 'unpurchased';
@@ -427,39 +490,12 @@ type PlannerHarnessApi = {
 	setShoppingDraftQuantity: (value: number | null) => void;
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
-	cancelPantryEdit: () => Promise<void>;
-	handlePantryInputKeydown: (event: KeyboardEvent) => void;
-	commitInlineEdits: () => boolean;
-	clearDepletedPantryItemsForTest: () => void;
-	restockPantryItems: (selectedIds?: string[]) => void;
-	freshKitchen: () => void;
-	flushKitchen: () => Promise<void>;
-	askButler: (
-		message: string,
-		history: { role: 'user' | 'assistant'; content: string }[],
-		signal?: AbortSignal,
-		recipeDrafts?: Recipe[]
-	) => Promise<butlerChatMod.ButlerChatResult | null>;
-	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
-	generate: (event?: SubmitEvent) => Promise<void>;
-	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
-	ai: (action: string, extra?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>;
-	readonly pantryDraftSubmitted: boolean;
-	readonly pantryDraftErrors: formValidationMod.PantryDraftValidation | null;
-	apiKey: string;
-	prompt: string;
-	guestPersistenceReady: boolean;
-	triggerToastUndo: () => void;
 	setPantryDraftQuantity: (value: string) => void;
-	setPantryDraftName: (value: string) => void;
 	pantryInput: string;
 	stagedScanFile: File | null;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
-	movePurchasedToPantry: () => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
-	readonly syncing: boolean;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -515,6 +551,7 @@ function createModuleMap() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -528,6 +565,8 @@ function createModuleMap() {
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
+		'#lib/components/StatusRegion.svelte': noopComponentModule,
+		'./StatusRegion.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
@@ -542,7 +581,7 @@ function createModuleMap() {
 	} as Record<string, unknown>;
 }
 
-function makeMemoryStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'clear'> {
+function makeMemoryStorage() {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
@@ -562,7 +601,7 @@ function makeMemoryStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'
 			}
 			return undefined;
 		}
-	}) as unknown as Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'clear'>;
+	});
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -670,29 +709,22 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 function createReactivePlanner(options?: {
 	fetch?: typeof fetch;
 	onLine?: boolean;
-	mount?: boolean;
 	mobileViewport?: boolean;
+	querySelector?: (selector: string) => unknown;
 }) {
 	const modMap = createModuleMap();
-	const mountCleanups: Array<() => void> = [];
-	if (options?.mount) {
-		modMap.svelte = {
-			...svelte,
-			onMount: (fn: () => void | (() => void)) => {
-				const cleanup = fn();
-				if (typeof cleanup === 'function') mountCleanups.push(cleanup);
-			}
-		};
-	}
 	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
 	const assignedUrls: string[] = [];
-	const focusedSelectors: string[] = [];
-	const windowListeners = new Map<string, Set<(...args: unknown[]) => void>>();
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
-	const navigatorState: Record<string, unknown> & { onLine: boolean } = {
+	const navigatorState: Record<string, unknown> & {
+		onLine: boolean;
+		share?: (data: { title?: string; text?: string }) => Promise<void>;
+		canShare?: (data?: { title?: string; text?: string }) => boolean;
+		clipboard?: { writeText?: (text: string) => Promise<void> };
+	} = {
 		onLine: options?.onLine ?? true
 	};
 	let mobileViewport = Boolean(options?.mobileViewport);
@@ -777,46 +809,17 @@ function createReactivePlanner(options?: {
 		console,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
 		clearTimeout,
-		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+		setInterval,
 		clearInterval,
 		localStorage: storage,
 		navigator: navigatorState,
 		document: {
-			visibilityState: 'visible',
 			documentElement: {
 				dataset: {},
 				classList: { toggle: () => {} }
 			},
-			addEventListener: () => {},
-			removeEventListener: () => {},
+			querySelector: (selector: string) => options?.querySelector?.(selector) ?? null,
 			getElementById: () => null,
-			querySelector: (selector: string) => {
-				if (
-					selector.includes('[data-pantry-edit=') ||
-					selector === '.pantry-row.editing .pantry-name-input' ||
-					selector === '.pantry-row.editing input[type="number"]'
-				) {
-					return {
-						focus: () => {
-							focusedSelectors.push(selector);
-						}
-					};
-				}
-				if (selector === '.pantry-edit-form') {
-					return {
-						querySelector: (inner: string) =>
-							api?.pantryDraftSubmitted
-								? {
-										closest: () => null,
-										focus: () => {
-											focusedSelectors.push(`.pantry-edit-form -> ${inner}`);
-										}
-									}
-								: null
-					};
-				}
-				return null;
-			},
 			createElement: (tag: string) => {
 				const anchor = {
 					tag,
@@ -835,17 +838,9 @@ function createReactivePlanner(options?: {
 			}
 		},
 		window: {
-			localStorage: storage,
 			location: {
-				href: 'https://flavorithm.example/',
-				pathname: '/',
-				search: '',
-				hash: '',
 				assign: (url: string) => assignedUrls.push(url),
 				reload: () => {}
-			},
-			history: {
-				replaceState: () => {}
 			},
 			scrollTo: () => {},
 			matchMedia: (query: string) => ({
@@ -857,17 +852,7 @@ function createReactivePlanner(options?: {
 			getComputedStyle: () => ({
 				scrollPaddingInlineStart: '16px',
 				scrollPaddingLeft: '16px'
-			}),
-			setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
-			clearInterval,
-			addEventListener: (type: string, handler: (...args: unknown[]) => void) => {
-				const set = windowListeners.get(type) ?? new Set();
-				set.add(handler);
-				windowListeners.set(type, set);
-			},
-			removeEventListener: (type: string, handler: (...args: unknown[]) => void) => {
-				windowListeners.get(type)?.delete(handler);
-			}
+			})
 		},
 		fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args)
 	};
@@ -875,20 +860,18 @@ function createReactivePlanner(options?: {
 	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
 	runInNewContext(clientScriptJs, sandbox);
-	const disposeEffects = svelteClient.effect_root(() => {
+	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
 	return {
 		api,
 		assignedUrls,
-		focusedSelectors,
-		dispatchWindowEvent: (type: string, event: unknown = {}) => {
-			for (const handler of windowListeners.get(type) ?? []) {
-				handler(event);
-			}
-		},
-		hasWindowListener: (type: string) => (windowListeners.get(type)?.size ?? 0) > 0,
 		downloads,
 		navigatorState,
 		setFetch: (next: typeof fetch) => {
@@ -898,10 +881,7 @@ function createReactivePlanner(options?: {
 			mobileViewport = next;
 		},
 		storage,
-		dispose: () => {
-			for (const cleanup of mountCleanups.splice(0)) cleanup();
-			disposeEffects();
-		}
+		dispose
 	};
 }
 
@@ -2043,6 +2023,106 @@ test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at
 	);
 });
 
+test('page notify scopes undo toasts to userId:householdId and suppresses undo across account, household, logout, and deleteAccount changes', async () => {
+	statusMod.resetStatus();
+	const currentToast = () => statusMod.statusStore.state.toast;
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.user = {
+			id: 'u-alpha',
+			name: 'Alpha',
+			email: 'alpha@example.test',
+			householdId: 'house-1'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-alpha:house-1');
+
+		let alphaUndoCalls = 0;
+		api.notify(
+			'Device storage is full. Export your kitchen before leaving.',
+			() => {
+				alphaUndoCalls += 1;
+			},
+			'Export now'
+		);
+		assert.equal(currentToast()?.owner, 'u-alpha:house-1');
+		assert.equal(api.toastActionLabel, 'Export now');
+
+		// Household change clears/hides the previous household toast and blocks old undo callbacks.
+		api.user = {
+			...api.user,
+			householdId: 'house-2'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-alpha:house-2');
+		assert.equal(currentToast(), null);
+		assert.equal(api.toastActionLabel, 'Undo');
+		assert.equal(statusMod.runToastUndo('u-alpha:house-1'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(alphaUndoCalls, 0);
+
+		// Account switch clears/hides the previous account toast and blocks old undo callbacks.
+		let house2UndoCalls = 0;
+		api.notify('Removed tomatoes', () => {
+			house2UndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-alpha:house-2');
+
+		api.user = {
+			id: 'u-beta',
+			name: 'Beta',
+			email: 'beta@example.test',
+			householdId: 'house-2'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-beta:house-2');
+		assert.equal(currentToast(), null);
+		assert.equal(statusMod.runToastUndo('u-alpha:house-2'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(house2UndoCalls, 0);
+
+		// Logout clears untimed undo toast and blocks old undo callbacks.
+		let betaUndoCalls = 0;
+		api.notify('Removed olive oil', () => {
+			betaUndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-beta:house-2');
+		await api.logout();
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'guest:');
+		assert.equal(currentToast()?.undo ?? null, null);
+		assert.equal(statusMod.runToastUndo('u-beta:house-2'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(betaUndoCalls, 0);
+
+		// deleteAccount clears untimed undo toast and blocks old undo callbacks.
+		api.user = {
+			id: 'u-gamma',
+			name: 'Gamma',
+			email: 'gamma@example.test',
+			householdId: 'house-3'
+		};
+		svelteClient.flush();
+		api.deletePassword = 'valid-delete-password';
+		let gammaUndoCalls = 0;
+		api.notify('Removed garlic', () => {
+			gammaUndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-gamma:house-3');
+		await api.deleteAccount({ preventDefault: () => {} } as SubmitEvent);
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'guest:');
+		assert.equal(currentToast()?.undo ?? null, null);
+		assert.equal(statusMod.runToastUndo('u-gamma:house-3'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(gammaUndoCalls, 0);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
 test('closeRecipeDetail and closeRecipeEditor isolate state from modal closeDialog branches', () => {
 	assert.match(rawPageSource, /<RecipeDetail[\s\S]*?\bclose=\{closeRecipeDetail\}/);
 	assert.match(rawPageSource, /<RecipeEditor[\s\S]*?\bcancel=\{closeRecipeEditor\}/);
@@ -2290,10 +2370,12 @@ test('handleWindowKeydown dismisses one Escape layer at a time in strict precede
 		assert.equal(modalVoiceFocusCalls, 1);
 	} finally {
 		dispose();
+		statusMod.resetStatus();
 	}
 });
 
 test('+page.svelte exportKitchen commits inline edits, merges account state, and distinguishes 401 expiry and offline modes', async () => {
+	statusMod.resetStatus();
 	let fetchCalls = 0;
 	const harness = createReactivePlanner({
 		fetch: (async () => {
@@ -2420,500 +2502,531 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();
+		statusMod.resetStatus();
 	}
 });
 
-test('+page.svelte startPantryEdit and savePantryEdit commit valid row switches, merge undated lots, keep explicit 0 depleted, and block or cancel invalid drafts', async () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api, focusedSelectors } = harness;
-		api.page = 'pantry';
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: [
-				{
-					id: 'oil-base',
-					name: 'Olive Oil',
-					quantity: 8,
-					unit: 'tbsp',
-					category: 'Pantry'
-				},
-				{
-					id: 'oil-dup',
-					name: 'olive oil',
-					quantity: 0.5,
-					unit: 'cup',
-					category: 'Oils & condiments',
-					sample: true
-				},
-				{
-					id: 'milk-dated',
-					name: 'Whole milk',
-					quantity: 2,
-					unit: 'cups',
-					category: 'Dairy',
-					expires: '2026-12-20'
-				}
-			]
-		};
-
-		// 1. Editing oil-dup (sample -> 1 cup = 16 tbsp) and switching to milk-dated commits & merges into oil-base (24 tbsp).
-		await api.startPantryEdit(api.kitchen.pantry[1]);
-		api.setPantryDraftQuantity('1');
-		await api.startPantryEdit(api.kitchen.pantry[2]);
-
-		assert.equal(api.pantryDraft?.id, 'milk-dated');
-		assert.equal(api.kitchen.pantry.length, 2);
-		assert.deepEqual(api.kitchen.pantry[0], {
-			id: 'oil-base',
-			name: 'Olive Oil',
-			quantity: 24,
-			unit: 'tbsp',
-			category: 'Oils & condiments'
-		});
-
-		// 2. Blank quantity blocks switching rows, keeps active draft open, and focuses invalid input.
-		api.setPantryDraftQuantity('');
-		focusedSelectors.length = 0;
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		assert.equal(api.pantryDraft?.id, 'milk-dated');
-		assert.equal(api.pantryDraftSubmitted, true);
-		assert.equal(api.pantryDraftErrors?.quantity, 'Enter an amount from 0 to 1,000,000.');
-		assert.equal(
-			focusedSelectors.some((sel) => sel.startsWith('.pantry-edit-form ->')),
-			true
-		);
-
-		// 3. Escape / Cancel discards invalid draft and clears error state without changing kitchen.pantry.
-		focusedSelectors.length = 0;
-		api.handlePantryInputKeydown({
-			key: 'Escape',
-			preventDefault: () => {},
-			stopPropagation: () => {}
-		} as unknown as KeyboardEvent);
-		await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.pantryDraftSubmitted, false);
-		assert.equal(api.pantryDraftErrors, null);
-		assert.equal(api.kitchen.pantry[1]?.quantity, 2);
-		assert.ok(
-			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-edit="milk-dated"]')
-		);
-
-		// 4. Explicit 0 saves cleanly as depleted without merging, and savePantryEdit restores focus to surviving row on merge.
-		await api.startPantryEdit(api.kitchen.pantry[1]);
-		api.setPantryDraftQuantity('0');
-		const savedZero = await api.savePantryEdit(true);
-		assert.equal(savedZero, true);
-		assert.equal(api.kitchen.pantry[1]?.quantity, 0);
-
-		api.kitchen.pantry.push({
-			id: 'oil-extra',
-			name: 'olive oil',
-			quantity: 0.25,
-			unit: 'cup',
-			category: 'Oils & condiments'
-		});
-		focusedSelectors.length = 0;
-		await api.startPantryEdit(api.kitchen.pantry[2]);
-		const savedMerge = await api.savePantryEdit(true);
-		assert.equal(savedMerge, true);
-		assert.equal(api.kitchen.pantry.length, 2);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 28);
-		assert.ok(focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-edit="oil-base"]'));
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte workflows abort on blank pantryDraft and commit valid drafts before sample cleanup Undo', async () => {
-	let fetchCalls = 0;
-	const harness = createReactivePlanner({
-		fetch: (async () => {
-			fetchCalls += 1;
-			return Response.json({ ok: true });
-		}) as typeof fetch
-	});
-	try {
-		const { api, downloads } = harness;
-		api.page = 'pantry';
-		api.kitchen = dataMod.createInitialState();
-		api.kitchen.pantry.push({
-			id: 'depleted-pepper',
-			name: 'black pepper',
-			quantity: 0,
-			unit: 'tsp',
-			category: 'Spices'
-		});
-
-		const eggs = api.kitchen.pantry.find((item) => item.id === 'pantry-eggs')!;
-		await api.startPantryEdit(eggs);
-		api.setPantryDraftQuantity('');
-
-		// Blank draft aborts Clear depleted items, restockPantryItems, freshKitchen, exportKitchen, flushKitchen, navigate, generate, scanPantryPhoto, and askButler
-		api.clearDepletedPantryItemsForTest();
-		assert.equal(
-			api.kitchen.pantry.some((item) => item.id === 'depleted-pepper'),
-			true
-		);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'pantry-eggs')?.quantity, 4);
-
-		api.restockPantryItems();
-		assert.equal(api.kitchen.shopping.length, 0);
-
-		api.freshKitchen();
-		assert.equal(workflowsMod.hasSampleData(api.kitchen), true);
-
-		await api.exportKitchen();
-		assert.equal(downloads.length, 0);
-
-		await assert.rejects(
-			() => api.flushKitchen(),
-			/Fix the highlighted pantry item before continuing/
-		);
-
-		api.navigate('discover');
-		assert.equal(api.page, 'pantry');
-
-		await api.generate();
-		await api.scanPantryPhoto({ type: 'image/png', size: 128 } as File);
-		const butlerAborted = await api.askButler('Plan dinner', []);
-		assert.equal(butlerAborted, null);
-		assert.equal(fetchCalls, 0);
-
-		// Valid edit on sample eggs (4 -> 12) commits and promotes before freshKitchen, and Undo restores both promoted eggs and cleared samples
-		api.setPantryDraftQuantity('12');
-		api.freshKitchen();
-		assert.equal(api.pantryDraft, null);
-		assert.equal(workflowsMod.hasSampleData(api.kitchen), false);
-		assert.deepEqual(
-			api.kitchen.pantry.map((item) => ({ id: item.id, quantity: item.quantity })),
-			[
-				{ id: 'pantry-eggs', quantity: 12 },
-				{ id: 'depleted-pepper', quantity: 0 }
-			]
-		);
-
-		api.triggerToastUndo();
-		assert.equal(workflowsMod.hasSampleData(api.kitchen), true);
-		const restoredEggs = api.kitchen.pantry.find((item) => item.id === 'pantry-eggs');
-		assert.equal(restoredEggs?.quantity, 12);
-		assert.equal(restoredEggs?.sample, undefined);
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte overlays valid pantryDraft during guest persistence and pagehide while ignoring invalid drafts on reload', async () => {
-	const harness = createReactivePlanner({
-		mount: true,
-		fetch: (async (input) => {
-			if (input === '/api/auth') {
-				return Response.json({ user: null, authMode: 'local', loginUrl: null, logoutUrl: null });
-			}
-			return Response.json({ providers: [] });
-		}) as typeof fetch
-	});
-	try {
-		const { api, storage, dispatchWindowEvent, hasWindowListener } = harness;
-		await new Promise((resolve) => setImmediate(resolve));
-		await new Promise((resolve) => setImmediate(resolve));
-
-		assert.equal(hasWindowListener('pagehide'), true);
-		api.user = null;
-		api.ready = true;
-		api.guestPersistenceReady = true;
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: [
-				{ id: 'rice-1', name: 'Jasmine rice', quantity: 2, unit: 'cups', category: 'Grains' },
-				{ id: 'rice-2', name: 'jasmine rice', quantity: 1, unit: 'cup', category: 'Grains' }
-			]
-		};
-		svelte.flushSync();
-
-		// 1. Typing a valid draft (without saving) overlays merged pantry into guest storage & pagehide while keeping pantryDraft open
-		await api.startPantryEdit(api.kitchen.pantry[1]);
-		api.setPantryDraftQuantity('3');
-		svelte.flushSync();
-		dispatchWindowEvent('pagehide');
-
-		assert.equal(api.pantryDraft?.id, 'rice-2');
-		assert.equal(api.kitchen.pantry.length, 2, 'live rows stay unmerged while editing');
-		const persistedValid = JSON.parse(storage.getItem('flavorithm-guest-kitchen') ?? 'null');
-		assert.equal(persistedValid?.pantry?.length, 1);
-		assert.equal(persistedValid?.pantry?.[0]?.id, 'rice-1');
-		assert.equal(persistedValid?.pantry?.[0]?.quantity, 5);
-
-		// 2. Clearing draft to blank (invalid) ignores invalid draft on reload / pagehide and persists baseline kitchen
-		api.setPantryDraftQuantity('');
-		svelte.flushSync();
-		dispatchWindowEvent('pagehide');
-
-		const persistedInvalid = JSON.parse(storage.getItem('flavorithm-guest-kitchen') ?? 'null');
-		assert.equal(persistedInvalid?.pantry?.length, 2);
-		assert.equal(persistedInvalid?.pantry?.[0]?.quantity, 2);
-		assert.equal(persistedInvalid?.pantry?.[1]?.quantity, 1);
-	} finally {
-		harness.dispose();
-	}
-	assert.equal(harness.hasWindowListener('pagehide'), false);
-});
-
-test('+page.svelte stages valid signed-in pantryDraft on pagehide before releasing the sync writer lease', async () => {
-	const initialState = {
-		...dataMod.createNewUserState(),
-		pantry: [{ id: 'oats-1', name: 'Rolled oats', quantity: 2, unit: 'cups', category: 'Grains' }]
-	};
-	const harness = createReactivePlanner({
-		mount: true,
-		fetch: (async (input) => {
-			if (input === '/api/auth') {
-				return Response.json({
-					user: {
-						id: 'chef-1',
-						name: 'Chef',
-						email: 'chef@example.test',
-						householdId: 'home-1',
-						emailVerified: true
-					},
-					authMode: 'local',
-					loginUrl: null,
-					logoutUrl: null
-				});
-			}
-			if (input === '/api/state') {
-				return new Response(
-					JSON.stringify({
-						state: initialState,
-						userId: 'chef-1',
-						householdId: 'home-1'
-					}),
-					{
-						status: 200,
-						headers: { 'Content-Type': 'application/json', etag: '"etag-1"' }
-					}
-				);
-			}
-			if (input === '/api/connections/chatgpt') {
-				return Response.json({ connected: false, accounts: [] });
-			}
-			return Response.json({ providers: [] });
-		}) as typeof fetch
-	});
-	try {
-		const { api, storage, dispatchWindowEvent, navigatorState } = harness;
-		for (let i = 0; i < 6; i += 1) {
-			await new Promise((resolve) => setImmediate(resolve));
-		}
-		svelte.flushSync();
-
-		const leaseKeys = () =>
-			Object.keys(storage).filter((key) => key.startsWith('flavorithm-writer-lease:v1:'));
-		assert.equal(leaseKeys().length, 1, 'active writer lease held after hydration');
-		assert.equal(storage.getItem('flavorithm-pending:chef-1:home-1'), null);
-
-		// Unmodified signed-in pagehide treats state as sync echo and releases the writer lease
-		dispatchWindowEvent('pagehide');
-		assert.equal(storage.getItem('flavorithm-pending:chef-1:home-1'), null);
-		assert.equal(leaseKeys().length, 0, 'writer lease released on pagehide');
-
-		// Restoring tab and editing a valid pantryDraft stages the draft on pagehide and still releases lease
-		dispatchWindowEvent('pageshow');
-		assert.equal(leaseKeys().length, 1);
-		navigatorState.onLine = false;
-		dispatchWindowEvent('offline');
-
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('4.5');
-		dispatchWindowEvent('pagehide');
-
-		const pending = JSON.parse(storage.getItem('flavorithm-pending:chef-1:home-1') ?? 'null');
-		assert.equal(pending?.local?.pantry?.[0]?.quantity, 4.5);
-		assert.equal(leaseKeys().length, 0, 'writer lease released after staging draft on pagehide');
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte commits valid pantryDraft before askButler and reconciles open pantryDraft across applyButler and Undo', async () => {
-	const aiBodies: Array<Record<string, any>> = [];
+test('+page.svelte pantry grouping, sorting, stock filters, and collapse controls remain client-only and render flat lists for single-category or non-grouped sorts', () => {
+	let syncWrites = 0;
 	const harness = createReactivePlanner({
 		fetch: (async (input, init) => {
-			if (input === '/api/ai') {
-				const parsed = JSON.parse(String(init?.body));
-				aiBodies.push(parsed);
-				return Response.json({ reply: 'Done.', commands: [] });
+			if (input === '/api/state' && init?.method === 'PUT') {
+				syncWrites += 1;
 			}
 			return Response.json({ ok: true });
 		}) as typeof fetch
 	});
+
 	try {
 		const { api } = harness;
-		api.user = {
-			id: 'chef-1',
-			name: 'Chef',
-			email: 'chef@example.test',
-			householdId: 'home-1'
+		const signedInUser: User = {
+			id: 'pantry-cook',
+			name: 'Pantry Cook',
+			email: 'pantry@example.test',
+			householdId: 'pantry-home'
 		};
-		api.apiKey = 'sk-test';
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: [
-				{ id: 'oil', name: 'olive oil', quantity: 1, unit: 'cup', category: 'Oils' },
-				{ id: 'garlic', name: 'garlic', quantity: 3, unit: 'cloves', category: 'Produce' }
-			]
-		};
+		const baseline = dataMod.createNewUserState();
+		baseline.pantry = [
+			{ id: 'rice', name: 'Jasmine rice', quantity: 2, unit: 'cups', category: 'Grains' },
+			{
+				id: 'milk',
+				name: 'Whole milk',
+				quantity: 1,
+				unit: 'qt',
+				category: 'Dairy & eggs',
+				expires: '2026-10-18'
+			},
+			{
+				id: 'spinach',
+				name: 'Baby spinach',
+				quantity: 2,
+				unit: 'cups',
+				category: 'Produce',
+				expires: '2026-10-22'
+			},
+			{ id: 'beans', name: 'Chickpeas', quantity: 0, unit: 'can', category: 'Canned goods' }
+		];
+		api.user = signedInUser;
+		api.kitchen = structuredClone(baseline);
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(signedInUser, baseline, 'etag-pantry-1');
+		api.ready = true;
+		api.page = 'pantry';
 
-		// 1. askButler commits valid inline pantryDraft before capturing kitchen context
-		const getDraft = () => api.pantryDraft;
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('2.5');
-		await api.askButler('What can I cook?', []);
-		assert.equal(getDraft(), null);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 2.5);
-		const butlerContext = JSON.parse(aiBodies[0]!.context);
-		assert.equal(butlerContext.pantry[0]?.quantity, 2.5);
-
-		// 2. If user opens pantryDraft after Basil replies and Basil updates that row, applyButler syncs pantryDraft and Undo restores pre-apply draft
-		const snapshotBeforeUpdate = JSON.stringify(api.kitchen);
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('4');
-		api.applyButler(
-			[
-				{
-					type: 'pantry.upsert',
-					item: { id: 'oil', name: 'olive oil', quantity: 6, unit: 'cup', category: 'Oils' }
-				}
-			],
-			snapshotBeforeUpdate
-		);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 6);
-		assert.equal(getDraft()?.id, 'oil');
-		assert.equal(getDraft()?.quantity, 6);
-
-		api.triggerToastUndo();
-		assert.equal(api.kitchen.pantry[0]?.quantity, 2.5);
-		assert.equal(getDraft()?.id, 'oil');
-		assert.equal(getDraft()?.quantity, '4');
-
-		// 3. If Basil deletes the row currently in pantryDraft, applyButler clears pantryDraft and Undo restores both
-		const snapshotBeforeDelete = JSON.stringify(api.kitchen);
-		api.applyButler([{ type: 'pantry.delete', id: 'oil' }], snapshotBeforeDelete);
-		assert.equal(getDraft(), null);
-		assert.equal(
-			api.kitchen.pantry.some((item) => item.id === 'oil'),
-			false
+		assert.equal(api.pantrySort, 'category');
+		assert.equal(api.pantryStock, 'all');
+		assert.equal(api.shouldGroupPantry, true);
+		assert.deepEqual(api.pantryStockSummary, {
+			total: 4,
+			inStock: 3,
+			depleted: 1
+		});
+		assert.deepEqual(
+			api.groupedPantry.map((group) => `${group.label} (${group.count})`),
+			['Canned goods (1)', 'Dairy & eggs (1)', 'Grains (1)', 'Produce (1)']
 		);
 
-		api.triggerToastUndo();
-		assert.equal(api.kitchen.pantry[0]?.id, 'oil');
-		assert.equal(getDraft()?.id, 'oil');
-		assert.equal(getDraft()?.quantity, '4');
+		// Collapsing a category section and switching stock/sort modes never mutates kitchen.pantry or sends PUT /api/state.
+		api.togglePantryCategorySection('grains');
+		assert.equal(Boolean(api.collapsedPantryCategories.grains), true);
+		api.togglePantryCategorySection('grains');
+		assert.equal(Boolean(api.collapsedPantryCategories.grains), false);
+
+		// Single category pill switches to flat list.
+		api.pantryCategory = 'Produce';
+		assert.equal(api.shouldGroupPantry, false);
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['spinach']
+		);
+
+		// Best before sort under All categories switches to flat list with expired/soonest dates first and undated last.
+		api.pantryCategory = 'all';
+		api.pantrySort = 'expires';
+		assert.equal(api.shouldGroupPantry, false);
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['milk', 'spinach', 'beans', 'rice']
+		);
+
+		// Stock-status filters isolate active and depleted zero-quantity rows.
+		api.pantrySort = 'added';
+		api.pantryStock = 'in-stock';
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['rice', 'milk', 'spinach']
+		);
+		api.pantryStock = 'out-of-stock';
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['beans']
+		);
+
+		// resetPantryFilters restores defaults cleanly.
+		api.pantryQuery = 'bean';
+		api.togglePantryCategorySection('produce');
+		api.resetPantryFilters();
+		assert.equal(api.pantryQuery, '');
+		assert.equal(api.pantryCategory, 'all');
+		assert.equal(api.pantryFilter, 'all');
+		assert.equal(api.pantryStock, 'all');
+		assert.equal(api.pantrySort, 'category');
+		assert.equal(Object.keys(api.collapsedPantryCategories).length, 0);
+		assert.equal(syncWrites, 0);
+
+		// SSR renders separate active and depleted summary counts plus Sort by and Filter pantry by stock status controls.
+		const { html } = renderPlannerHtml((ssrApi) => {
+			ssrApi.page = 'pantry';
+			ssrApi.kitchen = structuredClone(baseline);
+		});
+		assert.match(html, /<b>3<\/b>\s*in stock/);
+		assert.match(html, /<b>1<\/b>\s*depleted/);
+		assert.match(html, /Clear depleted items/);
+		assert.match(html, /Filter pantry by stock status/);
+		assert.match(html, /Category sections/);
+		assert.match(html, /Best before/);
+		assert.match(html, /Name A to Z/);
+		assert.match(html, /Date added/);
 	} finally {
 		harness.dispose();
 	}
 });
 
-test('+page.svelte integrates pantryDraft validation and commit across #84 direct recipe cook, #162 precision, #226 intake, movePurchasedToPantry, and 100-char categories', async () => {
-	const harness = createReactivePlanner();
+test('+page.svelte inline pantry edit keeps invalid drafts open, preserves id, and restores trigger focus', async () => {
+	const focusedSelectors: string[] = [];
+	const harness = createReactivePlanner({
+		querySelector: (selector) => ({
+			focus: () => {
+				focusedSelectors.push(selector);
+			}
+		})
+	});
+
 	try {
 		const { api } = harness;
-		const risotto: Recipe = {
-			...makeRecipe('risotto', 'Saffron Risotto'),
+		const initial = dataMod.createNewUserState();
+		initial.pantry = [
+			{ id: 'lot-paprika', name: 'Paprika', quantity: 1, unit: 'jar', category: 'Spices' }
+		];
+		api.kitchen = initial;
+		api.page = 'pantry';
+
+		// 1. Rename + move to a collapsed category -> auto-expands category, preserves id, focuses edit trigger.
+		api.togglePantryCategorySection('herbs');
+		assert.equal(Boolean(api.collapsedPantryCategories.herbs), true);
+		focusedSelectors.length = 0;
+
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.equal(api.pantryDraft?.name, 'Paprika');
+		api.setPantryDraftFields({
+			name: `  Smoked paprika ${'x'.repeat(210)}  `,
+			category: 'Herbs'
+		});
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0].name, 'Paprika');
+		assert.ok(api.pantryDraft);
+
+		api.setPantryDraftFields({ name: `Smoked paprika ${'x'.repeat(185)}` });
+		await api.savePantryEdit();
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].id, 'lot-paprika');
+		assert.equal(api.kitchen.pantry[0].name.length, 200);
+		assert.match(api.kitchen.pantry[0].name, /^Smoked paprika x+$/);
+		assert.equal(api.kitchen.pantry[0].category, 'Herbs');
+		assert.equal(Boolean(api.collapsedPantryCategories.herbs), false);
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
+
+		// 2. A blank name keeps the editor open without overwriting the item.
+		const previousName = api.kitchen.pantry[0].name;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftFields({ name: '   ' });
+		await api.savePantryEdit();
+		assert.ok(api.pantryDraft);
+		assert.equal(api.kitchen.pantry[0].name, previousName);
+
+		// 3. Cancel restores focus to the row edit trigger without mutating the item.
+		focusedSelectors.length = 0;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftFields({ name: 'Temporary draft name' });
+		await api.cancelPantryEdit();
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].name, previousName);
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte shopping quick-add and movePurchasedToPantry infer pantry categories from existing lots, names, and [Category] tags', () => {
+	const harness = createReactivePlanner();
+
+	try {
+		const { api } = harness;
+		const initial = dataMod.createNewUserState();
+		initial.pantry = [
+			{ id: 'depleted-kimchi', name: 'Kimchi', quantity: 0, unit: 'jar', category: 'Ferments' }
+		];
+		api.kitchen = initial;
+		api.page = 'shopping';
+
+		api.shoppingText = '2 jars kimchi';
+		api.addShoppingQuickItem();
+		api.shoppingText = '1 qt whole milk';
+		api.addShoppingQuickItem();
+		api.shoppingText = 'nutritional yeast [Spices]';
+		api.addShoppingQuickItem();
+
+		assert.equal(api.kitchen.shopping.length, 3);
+		assert.equal(api.kitchen.shopping[2].name, 'nutritional yeast');
+		assert.equal(api.kitchen.shopping[2].category, 'Spices');
+
+		for (const item of api.kitchen.shopping) {
+			item.checked = true;
+		}
+		api.movePurchasedToPantry();
+
+		assert.equal(api.kitchen.shopping.length, 0);
+		const activeLots = api.kitchen.pantry.filter((item) => item.quantity > 0);
+		assert.deepEqual(
+			activeLots.map((item) => ({ name: item.name, category: item.category })),
+			[
+				{ name: 'Kimchi', category: 'Ferments' },
+				{ name: 'whole milk', category: 'Dairy & eggs' },
+				{ name: 'nutritional yeast', category: 'Spices' }
+			]
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte duplicates saved and unsaved recipes non-destructively, enforces 250-recipe limit, marks stale nutrition, and executes share/Butler flows', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		const cloneRecipe = (value: Recipe): Recipe => JSON.parse(JSON.stringify(value)) as Recipe;
+		const coverHash = 'c'.repeat(64);
+		const originalSaved: Recipe = {
+			...makeRecipe('tonight-chicken'),
+			title: 'Herb Chicken',
+			image: `/api/recipe-covers/${coverHash}`,
+			source: 'https://example.com/herb-chicken',
 			servings: 2,
-			ingredients: [{ name: 'saffron', quantity: 0.25, unit: 'tsp' }]
+			ingredients: [
+				{ name: 'Chicken thighs', quantity: 12, unit: 'oz' },
+				{ name: 'Olive oil', quantity: 1, unit: 'tbsp' }
+			],
+			steps: ['Roast chicken until golden.'],
+			rating: 5,
+			hidden: true,
+			saved: true,
+			nutritionStale: false
 		};
-		const longCategory = 'C'.repeat(100);
+		const unsavedDiscovery: Recipe = {
+			...makeRecipe('unsaved-starter'),
+			title: 'Sesame Bowls',
+			servings: 2,
+			ingredients: [{ name: 'Salmon', quantity: 10, unit: 'oz' }],
+			steps: ['Broil salmon and serve over rice.'],
+			saved: false,
+			nutritionStale: false
+		};
+		const scheduledMeal: Meal = {
+			id: 'meal-tonight',
+			date: '2026-11-28',
+			slot: 'Dinner',
+			recipeId: originalSaved.id,
+			servings: 2
+		};
 		api.kitchen = {
 			...dataMod.createNewUserState(),
-			recipes: [risotto],
-			pantry: [
-				{
-					id: 'saffron-lot',
-					name: 'saffron',
-					quantity: 0.333333,
-					unit: 'tsp',
-					category: longCategory
-				}
-			],
-			shopping: [
-				{
-					id: 'bought-broth',
-					name: 'vegetable broth',
-					quantity: 4,
-					unit: 'cup',
-					checked: true
-				}
-			]
+			recipes: [originalSaved, unsavedDiscovery],
+			meals: [scheduledMeal],
+			preferences: {
+				...dataMod.defaultPreferences,
+				ratings: { [originalSaved.id]: 5 }
+			}
 		};
 
-		// 1. #162 + 100-char persisted category: opening & saving a row with a 100-char category and 6-decimal quantity succeeds without truncation or validation error.
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		assert.equal(api.pantryDraft?.quantity, 0.333333);
-		assert.equal(api.pantryDraft?.category.length, 100);
-		const savedHundredChar = await api.savePantryEdit(false);
-		assert.equal(savedHundredChar, true);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 0.333333);
-		assert.equal(api.kitchen.pantry[0]?.category, longCategory);
+		// 1. Duplicate saved recipe at scaled servings (4): fresh ID, (Copy), scaled ingredients, cleared rating/hidden, preserved cover & source
+		api.openDuplicateRecipe(originalSaved, 4);
+		assert.equal(api.editingRecipeMode, 'create');
+		assert.ok(api.editingRecipe);
+		assert.notEqual(api.editingRecipe.id, originalSaved.id);
+		assert.equal(api.editingRecipe.title, 'Herb Chicken (Copy)');
+		assert.equal(api.editingRecipe.servings, 4);
+		assert.equal(api.editingRecipe.ingredients[0].quantity, 24);
+		assert.equal(api.editingRecipe.ingredients[1].quantity, 2);
+		assert.equal(api.editingRecipe.image, `/api/recipe-covers/${coverHash}`);
+		assert.equal(api.editingRecipe.source, 'https://example.com/herb-chicken');
+		assert.equal('rating' in api.editingRecipe, false);
+		assert.equal('hidden' in api.editingRecipe, false);
 
-		// 2. #226 addIngredients & movePurchasedToPantry block on invalid pantryDraft and commit valid pantryDraft.
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('');
-		api.pantryInput = '2 lemons [Produce, Citrus]';
-		await api.addIngredients();
-		assert.equal(api.kitchen.pantry.length, 1, 'invalid pantryDraft blocks addIngredients');
-		assert.equal(api.pantryDraftSubmitted, true);
+		// Save without changing draft ingredients/servings -> nutritionStale stays false, original recipe & scheduled meal untouched
+		const duplicateId = api.editingRecipe.id;
+		api.saveEditedRecipe(cloneRecipe(api.editingRecipe));
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.page, 'saved');
+		const savedDuplicate = api.kitchen.recipes.find((item) => item.id === duplicateId)!;
+		assert.ok(savedDuplicate);
+		assert.equal(savedDuplicate.saved, true);
+		assert.equal(savedDuplicate.provenance, 'manual');
+		assert.equal(savedDuplicate.nutritionStale, false);
+		assert.equal(savedDuplicate.image, `/api/recipe-covers/${coverHash}`);
+		assert.deepEqual(
+			cloneRecipe(api.kitchen.recipes.find((item) => item.id === originalSaved.id)!),
+			originalSaved
+		);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.kitchen.meals)), [scheduledMeal]);
+		assert.equal(api.kitchen.preferences.ratings?.[duplicateId], undefined);
+		assert.equal(api.kitchen.preferences.ratings?.[originalSaved.id], 5);
 
-		api.movePurchasedToPantry();
+		// 2. Duplicate unsaved recipe and edit an ingredient without editing nutrition -> nutritionStale becomes true
+		api.openDuplicateRecipe(unsavedDiscovery, 2);
+		const openedUnsavedCopy = api.editingRecipe as Recipe | null;
+		assert.ok(openedUnsavedCopy);
+		const unsavedCopyDraft = cloneRecipe(openedUnsavedCopy);
+		unsavedCopyDraft.title = 'Spicy Sesame Bowls';
+		unsavedCopyDraft.ingredients.push({ name: 'Chili crisp', quantity: 1, unit: 'tbsp' });
+		api.saveEditedRecipe(unsavedCopyDraft);
+		const savedVariation = api.kitchen.recipes.find((item) => item.id === unsavedCopyDraft.id)!;
+		assert.equal(savedVariation.saved, true);
+		assert.equal(savedVariation.provenance, 'manual');
+		assert.equal(savedVariation.nutritionStale, true);
+		assert.match(api.toast, /refresh its nutrition estimate/i);
+		assert.equal(api.kitchen.recipes.find((item) => item.id === unsavedDiscovery.id)?.saved, false);
+
+		// 3. 250-recipe limit throws and keeps editingRecipe open
+		const fullRecipes = Array.from({ length: MAX_RECIPES }, (_, index) =>
+			makeRecipe(`full-${index}`)
+		);
+		api.kitchen = { ...api.kitchen, recipes: fullRecipes };
+		api.openDuplicateRecipe(fullRecipes[0], 4);
+		const openedBlockedDraft = api.editingRecipe as Recipe | null;
+		assert.ok(openedBlockedDraft);
+		const blockedDraft = cloneRecipe(openedBlockedDraft);
+		assert.throws(() => api.saveEditedRecipe(blockedDraft), /250 recipes/);
+		assert.ok(api.editingRecipe, 'editor remains open when 250-recipe storage limit is reached');
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		api.editingRecipe = null;
+
+		// 3b. Valid 1-serving source (600,000 g) duplicated to 2 servings (1,200,000 g) does not clip silently,
+		// rejects saving until the overflowing ingredient is reviewed, and marks nutritionStale on save
+		const highMassSource: Recipe = {
+			...makeRecipe('high-mass-source', 'Bulk Dough'),
+			servings: 1,
+			ingredients: [{ name: 'Bread flour', quantity: 600_000, unit: 'g' }],
+			nutritionStale: false,
+			saved: true
+		};
+		api.kitchen = { ...api.kitchen, recipes: [highMassSource] };
+		api.openDuplicateRecipe(highMassSource, 2);
+		const openedOverflowDraft = api.editingRecipe as Recipe | null;
+		assert.ok(openedOverflowDraft);
+		assert.equal(openedOverflowDraft.servings, 2);
+		assert.equal(openedOverflowDraft.ingredients[0].quantity, 1_200_000);
+		assert.throws(
+			() => api.saveEditedRecipe(cloneRecipe(openedOverflowDraft)),
+			/1,200,000 g.*exceeds the 1,000,000 limit/
+		);
+		assert.ok(api.editingRecipe, 'editor remains open when scaled ingredient exceeds editor limit');
+		assert.equal(api.kitchen.recipes.length, 1);
+
+		const reviewedOverflowDraft = cloneRecipe(openedOverflowDraft);
+		reviewedOverflowDraft.ingredients[0].quantity = 1_000_000;
+		api.saveEditedRecipe(reviewedOverflowDraft);
+		assert.equal(api.editingRecipe, null);
+		const savedReviewedCopy = api.kitchen.recipes.find(
+			(item) => item.id === reviewedOverflowDraft.id
+		)!;
+		assert.ok(savedReviewedCopy);
+		assert.equal(savedReviewedCopy.ingredients[0].quantity, 1_000_000);
+		assert.equal(savedReviewedCopy.nutritionStale, true);
+		assert.match(api.toast, /refresh its nutrition estimate/i);
 		assert.equal(
-			api.kitchen.shopping.length,
-			1,
-			'invalid pantryDraft blocks movePurchasedToPantry'
+			api.kitchen.recipes.find((item) => item.id === highMassSource.id)?.ingredients[0].quantity,
+			600_000
 		);
 
-		api.setPantryDraftQuantity('0.5');
-		await api.addIngredients();
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'saffron-lot')?.quantity, 0.5);
-		assert.equal(
-			api.kitchen.pantry.find((item) => domainMod.normalizeName(item.name) === 'lemon')?.category,
-			'Produce, Citrus'
+		// 4. Plain-text sharing: Web Share -> AbortError -> Clipboard toast -> .txt download
+		api.kitchen = { ...api.kitchen, recipes: [originalSaved, unsavedDiscovery] };
+		const webShared: Array<{ title?: string; text?: string }> = [];
+		navigatorState.canShare = () => true;
+		navigatorState.share = async (payload) => {
+			webShared.push(payload);
+		};
+		await api.shareRecipe(originalSaved, 6);
+		assert.equal(webShared.length, 1);
+		assert.equal(webShared[0].title, 'Herb Chicken');
+		assert.match(webShared[0].text ?? '', /6 servings/);
+		assert.match(webShared[0].text ?? '', /- 36 oz Chicken thighs/);
+		assert.equal(downloads.length, 0);
+
+		let clipboardCopied = '';
+		navigatorState.share = async () => {
+			const abort = new Error('Cancelled');
+			abort.name = 'AbortError';
+			throw abort;
+		};
+		navigatorState.clipboard = {
+			writeText: async (text) => {
+				clipboardCopied = text;
+			}
+		};
+		await api.shareRecipe(originalSaved, 6);
+		assert.equal(clipboardCopied, '');
+		assert.equal(downloads.length, 0);
+
+		delete navigatorState.share;
+		delete navigatorState.canShare;
+		await api.shareRecipe(unsavedDiscovery, 4);
+		assert.match(clipboardCopied, /Sesame Bowls/);
+		assert.match(clipboardCopied, /- 20 oz Salmon/);
+		assert.equal(api.toast, 'Recipe copied.');
+		assert.equal(downloads.length, 0);
+
+		navigatorState.clipboard = {
+			writeText: async () => {
+				throw new Error('Clipboard blocked');
+			}
+		};
+		await api.shareRecipe(originalSaved, 4);
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0].filename, 'flavorithm-herb-chicken.txt');
+		assert.equal(downloads[0].type, 'text/plain');
+		assert.match(downloads[0].content, /- 24 oz Chicken thighs/);
+
+		// 5. Basil applyButler executes recipe.duplicate and recipe.share effects after confirmation
+		const snapshotBeforeButler = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[{ type: 'recipe.duplicate', id: unsavedDiscovery.id, servings: 6 }],
+			snapshotBeforeButler
 		);
+		const butlerDuplicate = api.editingRecipe as Recipe | null;
+		assert.ok(butlerDuplicate);
+		assert.equal(butlerDuplicate.title, 'Sesame Bowls (Copy)');
+		assert.equal(butlerDuplicate.servings, 6);
+		assert.equal(butlerDuplicate.ingredients[0].quantity, 30);
+		api.editingRecipe = null;
 
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('0.75');
-		api.movePurchasedToPantry();
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'saffron-lot')?.quantity, 0.75);
-		assert.equal(api.kitchen.shopping.length, 0);
+		const snapshotBeforeButlerShare = JSON.stringify(api.kitchen);
+		api.applyButler(
+			[{ type: 'recipe.share', id: unsavedDiscovery.id, servings: 4 }],
+			snapshotBeforeButlerShare
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(downloads.length, 2);
+		assert.equal(downloads[1].filename, 'flavorithm-sesame-bowls.txt');
+		assert.match(downloads[1].content, /- 20 oz Salmon/);
 
-		// 3. #84 openRecipeCookDialog defaults deductPantry to false, blocks on invalid pantryDraft, commits valid pantryDraft, and respects opt-in deductPantry=true.
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('');
-		api.openRecipeCookDialog(risotto, 2);
-		assert.equal(api.deductPantry, false, 'openRecipeCookDialog defaults deductPantry to false');
-		await api.markMealCooked();
-		assert.equal(api.kitchen.meals.length, 0, 'invalid pantryDraft blocks direct recipe cook');
-		assert.equal(api.pantryDraftSubmitted, true);
-		await api.cancelPantryEdit();
+		// 6. Duplicating while an in-flight Host AI nutrition refresh is active cancels the request and protects the duplicate
+		const chefUser: User = {
+			id: 'user-1',
+			name: 'Chef',
+			email: 'chef@example.com',
+			householdId: 'household-1'
+		};
+		api.user = chefUser;
+		api.initKitchenSyncForTest(chefUser, api.kitchen, '"etag-dup"');
+		api.hostAIModel = 'gpt-5.4';
+		let abortedSignal = false;
+		let resolveNutritionFetch!: (response: Response) => void;
+		harness.setFetch((async (url, init) => {
+			if (String(url) === '/api/ai') {
+				init?.signal?.addEventListener('abort', () => {
+					abortedSignal = true;
+				});
+				return await new Promise<Response>((resolve) => {
+					resolveNutritionFetch = resolve;
+				});
+			}
+			return new Response(JSON.stringify({ etag: '"etag-dup-2"' }), {
+				status: 200,
+				headers: { 'content-type': 'application/json', etag: '"etag-dup-2"' }
+			});
+		}) as typeof fetch);
 
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('1');
-		api.openRecipeCookDialog(risotto, 2);
-		assert.equal(api.deductPantry, false);
-		await api.markMealCooked();
-		assert.equal(api.kitchen.meals.length, 1);
-		assert.ok(api.kitchen.meals[0]?.completedAt);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'saffron-lot')?.quantity, 1);
+		api.selected = originalSaved;
+		const pendingNutrition = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.busy, true);
 
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('0.6');
-		api.openRecipeCookDialog(risotto, 2);
-		api.deductPantry = true;
-		await api.markMealCooked();
-		assert.equal(api.kitchen.meals.length, 2);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'saffron-lot')?.quantity, 0.35);
+		api.openDuplicateRecipe(originalSaved, 4);
+		assert.equal(abortedSignal, true);
+		assert.equal(api.busy, false);
+		const guardedDraft = cloneRecipe(api.editingRecipe!);
+		guardedDraft.ingredients.push({ name: 'Lemon zest', quantity: 1, unit: 'tsp' });
+		api.saveEditedRecipe(guardedDraft);
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+
+		resolveNutritionFetch(
+			new Response(
+				JSON.stringify({
+					nutrition: {
+						calories: 999,
+						fat: 40,
+						saturatedFat: 10,
+						sodium: 800,
+						carbs: 20,
+						fiber: 2,
+						sugar: 3,
+						protein: 88
+					}
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await pendingNutrition;
+		assert.equal(api.selected?.id, guardedDraft.id);
+		assert.equal(api.selected?.nutritionStale, true);
+		assert.notEqual(api.selected?.nutrition.calories, 999);
 	} finally {
 		harness.dispose();
 	}
@@ -3136,144 +3249,304 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		await api.finishEditingShoppingItem(api.kitchen.shopping[0]);
 		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
 
-		// exportList commits an open shopping draft first and blocks on an invalid pantryDraft
-		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
-		api.setShoppingDraftQuantity(1.25);
-		await api.exportList();
-		assert.equal(downloads.length, 2);
-		assert.equal(downloads[1].content, '☐ 1.25 cup milk\n✓ 0.005 tsp saffron');
+		// Moving checked sub-0.01 / 6-decimal purchases into pantry preserves 6-decimal precision,
+		// infers canonical categories, and preserves #173 blank-quantity fallback & row-switch auto-save in grouped view.
+		api.kitchen.shopping[0].checked = true;
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 0);
 
-		api.kitchen = {
-			...api.kitchen,
-			pantry: [{ id: 'salt-1', name: 'kosher salt', quantity: 2, unit: 'tbsp', category: 'Spices' }]
-		};
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('');
-		await api.exportList();
-		assert.equal(downloads.length, 2, 'invalid pantryDraft blocks exportList');
-		assert.equal(api.page, 'pantry');
-		assert.equal(api.pantryDraftSubmitted, true);
+		api.page = 'pantry';
+		const milkLot = api.kitchen.pantry.find((item) => item.name === 'milk')!;
+		const saffronLot = api.kitchen.pantry.find((item) => item.name === 'saffron')!;
+		assert.equal(milkLot.quantity, 0.577325);
+		assert.equal(milkLot.category, 'Dairy & eggs');
+		assert.equal(saffronLot.quantity, 0.005);
+		assert.equal(saffronLot.category, 'Spices');
+
+		// Clearing quantity while renaming and switching rows auto-saves without zeroing 0.005 tsp stock;
+		// explicit '0' depletes the second row and updates stock filter counts.
+		await api.startPantryEdit(saffronLot);
+		api.setPantryDraftFields({ name: 'Spanish saffron', quantity: '' });
+		await api.startPantryEdit(milkLot);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.name,
+			'Spanish saffron'
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.quantity, 0.005);
+
+		api.setPantryDraftQuantity('0');
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === milkLot.id)?.quantity, 0);
+		assert.deepEqual(api.pantryStockSummary, { total: 2, inStock: 1, depleted: 1 });
 	} finally {
 		harness.dispose();
 	}
 });
 
-test('+page.svelte guards cooking, meal scheduling, and logout with commitInlineEdits while preserving opt-in deductPantry, #160 culinary units, and #173 inline renames', async () => {
-	const harness = createReactivePlanner({
-		fetch: (async (input) => {
-			if (input === '/api/auth') {
-				return Response.json({ ok: true });
+test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/Duplicate and surface 250-recipe limit alerts inline', async () => {
+	// 1. Real RecipeDetail SSR for saved and unsaved recipes across valid and invalid servings
+	const detailServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'), {
+			filename: 'src/lib/components/RecipeDetail.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const dialogCloseServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
+			filename: 'src/lib/components/DialogCloseButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const modalDialogServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
+			filename: 'src/lib/components/ModalDialog.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const toggleServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/ToggleButton.svelte', 'utf8'), {
+			filename: 'src/lib/components/ToggleButton.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const baseModMap = createModuleMap();
+	const dialogCloseExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(dialogCloseServerJs, {
+		exports: dialogCloseExports,
+		Boolean,
+		require: (id: string) => baseModMap[id]
+	});
+	const modalDialogExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(modalDialogServerJs, {
+		exports: modalDialogExports,
+		Boolean,
+		require: (id: string) =>
+			id === '#lib/components/DialogCloseButton.svelte' ? dialogCloseExports : baseModMap[id]
+	});
+	const toggleExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(toggleServerJs, {
+		exports: toggleExports,
+		require: (id: string) => baseModMap[id]
+	});
+	const detailExports: { default?: any } = {};
+	runInNewContext(detailServerJs, {
+		exports: detailExports,
+		require: (id: string) => {
+			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
+			if (id === '#lib/components/ToggleButton.svelte') return toggleExports;
+			return baseModMap[id];
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		JSON
+	});
+
+	const unsavedRecipe = { ...makeRecipe('unsaved-card', 'Crispy Tofu'), saved: false };
+	const validDetailHtml = render(detailExports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			initialServings: 4,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			share: () => {},
+			duplicate: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(validDetailHtml, />\s*Share<\/button>/);
+	assert.match(validDetailHtml, />\s*Duplicate<\/button>/);
+	assert.doesNotMatch(validDetailHtml, />\s*Edit<\/button>/);
+
+	const invalidDetailHtml = render(detailExports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			initialServings: 0,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			share: () => {},
+			duplicate: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(
+		invalidDetailHtml,
+		/<button[^>]*disabled=""[^>]*aria-describedby="servings-help recipe-servings-error"[^>]*>[\s\S]*?Share<\/button>/
+	);
+	assert.match(
+		invalidDetailHtml,
+		/<button[^>]*disabled=""[^>]*aria-describedby="servings-help recipe-servings-error"[^>]*>[\s\S]*?Duplicate<\/button>/
+	);
+
+	// 2. Real RecipeEditor client VM + SSR verifying inline storage limit alert when save throws
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = rawEditor.replace(
+		'</script>',
+		`
+	(globalThis as any).__onEditorMount?.({
+		submit: (event: SubmitEvent) => saveDraft(event),
+		get uploadError() { return uploadError; }
+	});
+</script>`
+	);
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditor.slice(0, hookedEditor.indexOf('</script>') + '</script>'.length), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const editorExports: { default?: any } = {};
+	let editorApi!: { submit: (event: SubmitEvent) => Promise<void>; readonly uploadError: string };
+	const editorSandbox: Record<string, unknown> = {
+		exports: editorExports,
+		require: (id: string) =>
+			id === './FormField.svelte' ? { default: noopComponent } : baseModMap[id],
+		Error,
+		Set,
+		Array,
+		Object,
+		String,
+		Number,
+		Boolean,
+		URL
+	};
+	editorSandbox.globalThis = editorSandbox;
+	editorSandbox.__onEditorMount = (instance: typeof editorApi) => {
+		editorApi = instance;
+	};
+	runInNewContext(editorClientJs, editorSandbox);
+
+	const fullCollection = Array.from({ length: MAX_RECIPES }, (_, index) =>
+		makeRecipe(`existing-${index}`)
+	);
+	const duplicateDraft = recipeCollectionMod.createDuplicateRecipeDraft(fullCollection[0], {
+		id: 'overflow-copy',
+		servings: 4
+	});
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorExports.default(null, {
+			recipe: duplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: (draft: Recipe) => {
+				const finalized = recipeCollectionMod.finalizeManualRecipe(draft);
+				recipeCollectionMod.insertRecipes(fullCollection, [finalized]);
 			}
-			return Response.json({ ok: true });
-		}) as typeof fetch
+		});
 	});
 	try {
-		const { api } = harness;
-		api.stepWeek(1);
-		const mondayKey = api.dateKey(api.week[0]);
-		const tuesdayKey = api.dateKey(api.week[1]);
-		const wednesdayKey = api.dateKey(api.week[2]);
-		api.showCurrentWeek();
-		const recipe: Recipe = {
-			...makeRecipe('crepes', 'Weeknight Crepes'),
-			servings: 2,
-			ingredients: [{ name: 'milk', quantity: 2, unit: 'cup' }]
-		};
-
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			recipes: [recipe],
-			pantry: [
-				{
-					id: 'milk-sample',
-					name: 'oat milk',
-					quantity: 8,
-					unit: 'tbsp',
-					category: 'Dairy',
-					sample: true
-				}
-			]
-		};
-
-		// 1. Meal scheduling commits #173 inline pantry rename + quantity edit before computing #160 culinary unit shopping remainder
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftName('milk');
-		api.setPantryDraftQuantity('8'); // 8 tbsp = 0.5 cup -> 2 cup recipe leaves 1.5 cup shortage
-		api.openRecipePicker({ date: mondayKey, slot: 'Dinner' });
-		api.choosePickedRecipe(recipe);
-
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry[0]?.name, 'milk');
-		assert.equal(api.kitchen.pantry[0]?.sample, undefined);
-		assert.equal(api.kitchen.meals.length, 1);
-		assert.equal(api.kitchen.shopping.length, 1);
-		assert.equal(api.kitchen.shopping[0]?.unit, 'cup');
-		assert.equal(api.kitchen.shopping[0]?.quantity, 1.5);
-
-		// Invalid pantryDraft blocks addMeal without adding a meal
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('');
-		api.planRecipe(recipe, 2);
-		api.setPlannedDraft(tuesdayKey, 'Dinner', 2);
-		await api.addMeal();
-		assert.equal(api.kitchen.meals.length, 1);
-		assert.equal(api.pantryDraftSubmitted, true);
-		await api.cancelPantryEdit();
-
-		// 2. openCookDialog defaults deductPantry to false; invalid pantryDraft blocks markMealCooked
-		const firstMeal = api.kitchen.meals[0]!;
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftName('   ');
-		api.openCookDialog(firstMeal);
-		assert.equal(api.deductPantry, false, 'ordinary UI opens cook dialog with deductPantry=false');
-		await api.markMealCooked();
-		assert.equal(api.kitchen.meals[0]?.completedAt, undefined);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 8);
-		assert.equal(api.pantryDraftSubmitted, true);
-		await api.cancelPantryEdit();
-
-		// 3. Valid pantryDraft commits before markMealCooked; default deductPantry=false preserves pantry stock
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('24'); // 24 tbsp = 1.5 cup
-		api.openCookDialog(api.kitchen.meals[0]!);
-		assert.equal(api.deductPantry, false);
-		await api.markMealCooked();
-		assert.ok(api.kitchen.meals[0]?.completedAt);
-		assert.equal(api.pantryDraft, null);
-		assert.equal(
-			api.kitchen.pantry[0]?.quantity,
-			24,
-			'deductPantry=false leaves committed stock intact'
-		);
-
-		// 4. Explicit opt-in deductPantry=true deducts against newly committed pantryDraft stock
-		api.openRecipePicker({ date: wednesdayKey, slot: 'Dinner' });
-		api.choosePickedRecipe(recipe);
-		const secondMeal = api.kitchen.meals.find((entry) => entry.date === wednesdayKey)!;
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('40'); // 40 tbsp = 2.5 cup; cooking 2 cup deducts 32 tbsp -> 8 tbsp left
-		api.openCookDialog(secondMeal);
-		assert.equal(api.deductPantry, false);
-		api.deductPantry = true;
-		await api.markMealCooked();
-		assert.ok(api.kitchen.meals.find((entry) => entry.id === secondMeal.id)?.completedAt);
-		assert.equal(api.kitchen.pantry[0]?.quantity, 8);
-
-		// 5. logout resets syncing to false when flushKitchen aborts on invalid pantryDraft
-		api.user = {
-			id: 'chef-logout',
-			name: 'Chef',
-			email: 'chef@example.test',
-			householdId: 'home-logout'
-		};
-		await api.startPantryEdit(api.kitchen.pantry[0]);
-		api.setPantryDraftQuantity('-1');
-		await api.logout();
-		assert.equal(api.syncing, false);
-		assert.equal(api.user?.id, 'chef-logout');
-		assert.equal(api.toast, 'Fix the highlighted pantry item before continuing.');
+		await editorApi.submit({ preventDefault: () => {} } as SubmitEvent);
+		assert.match(editorApi.uploadError, /250 recipes/);
 	} finally {
-		harness.dispose();
+		disposeEditor();
+	}
+
+	// 3. Real RecipeEditor SSR + client VM immediately surfaces actionable validation for scaled >1,000,000 quantities and blocks submit
+	const editorServerJs = ts.transpileModule(
+		compile(rawEditor, {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldServerJs = ts.transpileModule(
+		compile(readFileSync('src/lib/components/FormField.svelte', 'utf8'), {
+			filename: 'src/lib/components/FormField.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const formFieldExports: { __esModule?: boolean; default?: any } = { __esModule: true };
+	runInNewContext(formFieldServerJs, {
+		exports: formFieldExports,
+		Boolean,
+		require: (id: string) => baseModMap[id]
+	});
+	const editorServerExports: { default?: any } = {};
+	runInNewContext(editorServerJs, {
+		exports: editorServerExports,
+		require: (id: string) => {
+			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
+			if (id === './FormField.svelte') return formFieldExports;
+			return baseModMap[id];
+		},
+		Error,
+		Set,
+		Array,
+		Object,
+		String,
+		Number,
+		Boolean,
+		URL
+	});
+
+	const overflowSource: Recipe = {
+		...makeRecipe('overflow-source', 'Poolish Starter'),
+		servings: 1,
+		ingredients: [{ name: 'Water', quantity: 600_000, unit: 'g' }]
+	};
+	const overflowDuplicateDraft = recipeCollectionMod.createDuplicateRecipeDraft(overflowSource, {
+		id: 'overflow-scaled-draft',
+		servings: 2
+	});
+	const overflowEditorHtml = render(editorServerExports.default, {
+		props: {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assert.match(overflowEditorHtml, /id="editor-ingredient-0-quantity"[^>]*aria-invalid="true"/);
+	assert.match(
+		overflowEditorHtml,
+		/Ingredient 1 \(1,200,000 g\) exceeds the 1,000,000 limit\. Enter a quantity from 0\.000001 to 1,000,000/
+	);
+	assert.match(
+		overflowEditorHtml,
+		/<p class="error" role="alert">\s*Fix Quantity for ingredient 1 before saving\.\s*<\/p>/
+	);
+
+	let savedFromOverflowEditor = false;
+	const disposeOverflowEditor = svelteClient.effect_root(() => {
+		editorExports.default(null, {
+			recipe: overflowDuplicateDraft,
+			mode: 'create',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {
+				savedFromOverflowEditor = true;
+			}
+		});
+	});
+	try {
+		await editorApi.submit({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedFromOverflowEditor, false);
+	} finally {
+		disposeOverflowEditor();
 	}
 });
 
@@ -3842,34 +4115,6 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 			api.kitchen.shopping.map((item) => item.id),
 			['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 		);
-
-		// 4. Inline pantryDraft commits before gatePantryIntake: invalid draft aborts without capacity toast,
-		// while valid edit promoting a sample lot at 1,000 lots lets addIngredients merge into it.
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: makeFullPantry(),
-			shopping: [{ id: 'buy-oil', name: 'olive oil', quantity: 8, unit: 'tbsp', checked: true }]
-		};
-		api.pantryInput = '8 tbsp extra virgin olive oil';
-		const sampleOilLot = api.kitchen.pantry.find((item) => item.id === 'lot-sample')!;
-		await api.startPantryEdit(sampleOilLot);
-		api.setPantryDraftQuantity('-1');
-		await api.addIngredients();
-		assert.equal(api.pantryDraftSubmitted, true);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-sample')?.sample, true);
-		assert.equal(api.pantryInput, '8 tbsp extra virgin olive oil');
-		api.movePurchasedToPantry();
-		assert.equal(api.kitchen.shopping.length, 1);
-
-		api.setPantryDraftQuantity('2'); // promotes lot-sample to 2 cup user-owned undated stock
-		await api.addIngredients();
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry.length, 1_000);
-		const promotedOil = api.kitchen.pantry.find((item) => item.id === 'lot-sample');
-		assert.ok(promotedOil);
-		assert.equal(promotedOil.sample, undefined);
-		assert.equal(promotedOil.quantity, 2.5);
-		assert.equal(api.kitchen.shopping.length, 0);
 	} finally {
 		harness.dispose();
 	}

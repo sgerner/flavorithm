@@ -1232,6 +1232,7 @@ main {
 	transition: width 0.35s;
 }
 .shopping-filters,
+.stock-filters,
 .expiry-filters {
 	display: flex;
 	gap: 8px;
@@ -1240,12 +1241,15 @@ main {
 .shopping-filters {
 	margin: 0 0 6px;
 }
+.stock-filters,
 .expiry-filters {
 	margin: 0;
 }
 .shopping-filters button,
+.stock-filters button,
 .expiry-filters button {
 	min-height: 44px;
+	min-width: 44px;
 	display: inline-flex;
 	align-items: center;
 	gap: 9px;
@@ -1255,6 +1259,7 @@ main {
 	font-size: 14px;
 }
 .shopping-filters button.active,
+.stock-filters button.active,
 .expiry-filters button.active {
 	padding: 7px 11px;
 	background: var(--chip-active-bg);
@@ -1263,6 +1268,7 @@ main {
 	font-weight: 700;
 }
 .shopping-filters .filter-count,
+.stock-filters .filter-count,
 .expiry-filters .filter-count,
 .pantry-categories .filter-count {
 	min-width: 22px;
@@ -1408,6 +1414,7 @@ main {
 .field input,
 .field select,
 .field textarea {
+	min-height: 44px;
 	padding: 12px;
 	font-size: 14px;
 	width: 100%;
@@ -1437,9 +1444,7 @@ main {
 	vertical-align: -0.125em;
 }
 .field .field-help,
-.field .error,
-.pantry-edit-header .error,
-.pantry-field .error {
+.field .error {
 	margin: 0;
 	font-weight: 400;
 }
@@ -1486,6 +1491,7 @@ textarea[aria-invalid='true'] {
 .settings-section > p {
 	font-size: 14px;
 	margin-top: 8px;
+	overflow-wrap: anywhere;
 }
 .theme-grid {
 	display: grid;
@@ -1530,6 +1536,7 @@ textarea[aria-invalid='true'] {
 .invite-code {
 	display: flex;
 	justify-content: space-between;
+	gap: 12px;
 	background: var(--wash);
 	padding: 12px;
 	margin-top: 15px;
@@ -1537,7 +1544,14 @@ textarea[aria-invalid='true'] {
 	overflow-wrap: anywhere;
 }
 .invite-code code {
+	flex: 1;
+	min-width: 0;
 	font-size: 14px;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.invite-code > button {
+	flex-shrink: 0;
 }
 .pick-list {
 	margin-top: 25px;
@@ -1556,6 +1570,7 @@ textarea[aria-invalid='true'] {
 .pick-list img {
 	height: 60px;
 	width: 75px;
+	flex: 0 0 75px;
 	object-fit: cover;
 }
 .pick-list b {
@@ -1570,6 +1585,7 @@ textarea[aria-invalid='true'] {
 	color: var(--muted);
 }
 .pick-list svg {
+	flex: 0 0 auto;
 	margin-left: auto;
 }
 .taste-summary {
@@ -1578,6 +1594,10 @@ textarea[aria-invalid='true'] {
 	font-size: 14px;
 	line-height: 1.9;
 	margin: 20px 0;
+}
+.taste-saved-preferences {
+	font-weight: 500;
+	margin-bottom: 6px;
 }
 .web-results a {
 	display: block;
@@ -1616,15 +1636,28 @@ textarea[aria-invalid='true'] {
 	color: var(--paper);
 	font-size: 23px;
 }
+.toast.modal-toast {
+	left: 50%;
+}
 .toast button {
 	display: grid;
 	place-items: center;
 	margin-left: 10px;
 }
-.toast .toast-undo {
+.toast button.toast-undo {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 6px 10px;
 	font-weight: 600;
 	text-decoration: underline;
 	text-underline-offset: 3px;
+	white-space: nowrap;
+}
+.toast button:focus-visible {
+	outline-color: var(--focus-inner);
+	outline-offset: 2px;
+	box-shadow: 0 0 0 2px var(--focus-outer);
 }
 .recipe-dialog {
 	max-width: 980px;
@@ -1675,8 +1708,46 @@ textarea[aria-invalid='true'] {
 .detail-body > .recipe-tags {
 	margin-top: 14px;
 }
+.preference-setup-prompt {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px 16px;
+	margin-bottom: 18px;
+	padding: 14px 16px;
+	background: var(--wash);
+	border: 1px solid var(--line);
+}
+.preference-setup-copy {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: min(100%, 240px);
+	flex: 1 1 280px;
+}
+.preference-setup-copy strong {
+	font-size: 15px;
+	font-weight: 600;
+	color: var(--ink);
+}
+.preference-setup-copy span {
+	font-size: 14px;
+	line-height: 1.45;
+	color: var(--muted);
+}
+.preference-setup-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+.preference-setup-actions button {
+	min-height: 44px;
+}
 .detail-actions {
 	display: flex;
+	flex-wrap: wrap;
 	gap: 10px;
 	margin: 25px 0;
 }
@@ -2540,7 +2611,7 @@ textarea[aria-invalid='true'] {
 }
 
 .quiz-options.quiz-time {
-	grid-template-columns: repeat(4, minmax(0, 1fr));
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .quiz-options.quiz-cuisines {
@@ -3027,6 +3098,7 @@ textarea[aria-invalid='true'] {
 	}
 
 	.shopping-filters,
+	.stock-filters,
 	.expiry-filters {
 		display: grid;
 	}
@@ -3036,14 +3108,17 @@ textarea[aria-invalid='true'] {
 		margin: 0 0 4px;
 	}
 
+	.stock-filters,
 	.expiry-filters {
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		width: 100%;
 	}
 
 	.shopping-filters button,
+	.stock-filters button,
 	.expiry-filters button {
 		min-height: 44px;
+		min-width: 44px;
 		justify-content: center;
 	}
 
@@ -3053,6 +3128,7 @@ textarea[aria-invalid='true'] {
 		font-size: 13px;
 	}
 
+	.stock-filters button,
 	.expiry-filters button {
 		gap: 5px;
 		padding-inline: 6px;
@@ -3063,6 +3139,7 @@ textarea[aria-invalid='true'] {
 		padding-inline: 7px;
 	}
 
+	.stock-filters button.active,
 	.expiry-filters button.active {
 		padding-inline: 5px;
 	}
@@ -3188,11 +3265,6 @@ textarea[aria-invalid='true'] {
 		flex-wrap: wrap;
 	}
 
-	.invite-code code {
-		min-width: 0;
-		overflow-wrap: anywhere;
-	}
-
 	.recipe-dialog {
 		max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 	}
@@ -3266,6 +3338,10 @@ textarea[aria-invalid='true'] {
 		min-width: 44px;
 		min-height: 44px;
 		flex: 0 0 auto;
+	}
+	.toast button.toast-undo {
+		flex: 0 0 auto;
+		width: auto;
 	}
 
 	.onboarding-intro {
@@ -3829,6 +3905,14 @@ textarea[aria-invalid='true'] {
 
 	.recipe-info > p {
 		display: none;
+	}
+
+	.preference-setup-prompt {
+		align-items: stretch;
+	}
+
+	.preference-setup-actions {
+		width: 100%;
 	}
 
 	.recipe-meta {
@@ -4985,6 +5069,7 @@ textarea[aria-invalid='true'] {
 	textarea:focus,
 	select:focus,
 	.skip-link:focus,
+	.toast button:focus-visible,
 	.recipe-image:has(.image-open:focus-visible),
 	.image-open:focus-visible,
 	.quiz-options.quiz-time .quiz-option:focus-within,
@@ -4999,6 +5084,7 @@ textarea[aria-invalid='true'] {
 	.filter-tabs button.active,
 	.theme-grid button.active,
 	.shopping-filters button.active,
+	.stock-filters button.active,
 	.expiry-filters button.active,
 	.calendar-toolbar .text-button.active,
 	.steps-list li button.done,
@@ -5010,6 +5096,7 @@ textarea[aria-invalid='true'] {
 		forced-color-adjust: none;
 	}
 	.expiry-badge,
+	.preference-setup-prompt,
 	.member-role,
 	.toast,
 	.flavor-dialog,
@@ -5048,4 +5135,24 @@ textarea[aria-invalid='true'] {
 }
 .cli-recovery-box .invite-code {
 	margin: 12px 0;
+}
+.reset-reopen-banner,
+.unsynced-exit-confirm {
+	margin: 14px 0;
+	padding: 12px 14px;
+	background: var(--wash);
+	border: 1px solid var(--line);
+	border-radius: 10px;
+}
+.reset-reopen-banner p,
+.unsynced-exit-confirm p {
+	margin: 0 0 10px;
+	font-size: 14px;
+}
+.reset-reopen-actions,
+.unsynced-exit-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
 }
