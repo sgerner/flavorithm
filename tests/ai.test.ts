@@ -386,7 +386,250 @@ test('capture fetches url while applying prompt as user notes and preserves web-
 	assert.doesNotMatch(observedPrompt, /Recipe text supplied by the user:/);
 	assert.equal(result.recipe.source, 'https://recipes.example.test/chickpea-skillet');
 	assert.equal(result.recipe.provenance, 'web-import');
+	assert.deepEqual(result.recipe.nutrition, capturedRecipe.nutrition);
 	assert.deepEqual(result.assumptions, capturedRecipe.assumptions);
+});
+
+test('capture preserves adapted nutrition on notes or image, skips ambiguous container-yield source macros, merges explicit slice counts, and flags all-zero nutrition stale', async () => {
+	const adaptedNutrition = {
+		calories: 510,
+		fat: 18,
+		saturatedFat: 3,
+		sodium: 490,
+		carbs: 44,
+		fiber: 10,
+		sugar: 6,
+		protein: 34
+	};
+	const zeroNutrition = {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	};
+	const perServingSourceHtml = structuredRecipeHtml({
+		servingSize: '1 serving',
+		calories: '290 kcal',
+		fatContent: '6 g',
+		saturatedFatContent: '1 g',
+		sodiumContent: '310 mg',
+		carbohydrateContent: '41 g',
+		fiberContent: '5 g',
+		sugarContent: '4 g',
+		proteinContent: '9 g'
+	});
+	const ambiguousLoafCompleteHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Whole Loaf Banana Bread',
+		recipeYield: '1 loaf',
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '2200 kcal',
+			fatContent: '68 g',
+			saturatedFatContent: '36 g',
+			sodiumContent: '1850 mg',
+			carbohydrateContent: '340 g',
+			fiberContent: '14 g',
+			sugarContent: '180 g',
+			proteinContent: '38 g'
+		}
+	})}</script>`;
+	const explicitSliceLoafHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sliced Banana Bread',
+		recipeYield: ['1 loaf', '12 slices'],
+		totalTime: 'PT55M',
+		recipeIngredient: ['2 cups flour', '3 bananas'],
+		recipeInstructions: ['Mix, bake, and slice into 12 pieces.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '185 kcal',
+			fatContent: '5.5 g',
+			saturatedFatContent: '3 g',
+			sodiumContent: '155 mg',
+			carbohydrateContent: '28 g',
+			fiberContent: '1.2 g',
+			sugarContent: '15 g',
+			proteinContent: '3.2 g'
+		}
+	})}</script>`;
+	const unsupportedBasisHtml = structuredRecipeHtml({
+		servingSize: '100 g',
+		calories: '180 kcal',
+		proteinContent: '6 g'
+	});
+
+	for (const sourcePageHtml of [
+		perServingSourceHtml,
+		explicitSliceLoafHtml,
+		ambiguousLoafCompleteHtml
+	]) {
+		const withNotes = (await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/tofu-bowl',
+				prompt: 'Add 8 oz extra-firm tofu and double the edamame.'
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									...capturedRecipe,
+									nutrition: adaptedNutrition,
+									assumptions: ['Added extra-firm tofu and doubled edamame.']
+								})
+							}
+						}
+					]
+				}),
+			async () => new Response(sourcePageHtml, { headers: { 'content-type': 'text/html' } })
+		)) as any;
+
+		assert.deepEqual(withNotes.recipe.nutrition, adaptedNutrition);
+		assert.equal(withNotes.recipe.nutritionStale, undefined);
+		assert.deepEqual(withNotes.assumptions, ['Added extra-firm tofu and doubled edamame.']);
+	}
+
+	const withPhotoOnUnsupportedBasis = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/annotated-card',
+			image: 'data:image/png;base64,aGVsbG8='
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								nutrition: adaptedNutrition,
+								assumptions: ['Applied handwritten substitutions from photo.']
+							})
+						}
+					}
+				]
+			}),
+		async () => new Response(unsupportedBasisHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.deepEqual(withPhotoOnUnsupportedBasis.recipe.nutrition, adaptedNutrition);
+	assert.equal(
+		withPhotoOnUnsupportedBasis.assumptions.some((note: string) =>
+			/Skipped page nutrition/i.test(note)
+		),
+		false
+	);
+	assert.deepEqual(withPhotoOnUnsupportedBasis.assumptions, [
+		'Applied handwritten substitutions from photo.'
+	]);
+
+	const unadaptedAmbiguousLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/whole-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			}),
+		async () =>
+			new Response(ambiguousLoafCompleteHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.deepEqual(unadaptedAmbiguousLoaf.recipe.nutrition, capturedRecipe.nutrition);
+	assert.ok(
+		unadaptedAmbiguousLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition.*1 loaf/i.test(note)
+		)
+	);
+
+	const unadaptedExplicitSliceLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/sliced-loaf'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({ ...capturedRecipe, servings: 12 })
+						}
+					}
+				]
+			}),
+		async () => new Response(explicitSliceLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.servings, 12);
+	assert.deepEqual(unadaptedExplicitSliceLoaf.recipe.nutrition, {
+		calories: 185,
+		fat: 5.5,
+		saturatedFat: 3,
+		sodium: 155,
+		carbs: 28,
+		fiber: 1.2,
+		sugar: 15,
+		protein: 3.2
+	});
+	assert.equal(unadaptedExplicitSliceLoaf.recipe.nutritionStale, undefined);
+	assert.equal(
+		unadaptedExplicitSliceLoaf.assumptions.some((note: string) =>
+			/Skipped page nutrition/i.test(note)
+		),
+		false
+	);
+
+	const zeroMacroCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			prompt: 'Quick cucumber salad with rice vinegar.'
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								nutrition: zeroNutrition
+							})
+						}
+					}
+				]
+			})
+	)) as any;
+
+	assert.equal(zeroMacroCapture.recipe.nutritionStale, true);
 });
 
 test('capture skips fetching links accompanied by notes in prompt and bounds assumptions warnings', async () => {
@@ -746,6 +989,80 @@ test('capture uses article content when the page has no main element', async () 
 	assert.match(observedPrompt, /3 potatoes/);
 	assert.match(observedPrompt, /Roast the potatoes until tender/);
 	assert.doesNotMatch(observedPrompt, /Site navigation|Legal links/);
+});
+
+test('capture collapses raw HTML indentation incrementally before applying the 20,000-character limit', async () => {
+	let observedPrompt = '';
+	const indentedWrappers = `${' '.repeat(40)}<div>\n${' '.repeat(40)}</div>\n`.repeat(600);
+	const pageHtml = `<!doctype html><html><body>
+		${indentedWrappers}
+		<div class="recipe-body">
+			${' '.repeat(32)}<h1>Indented Saffron Risotto</h1>
+			${' '.repeat(32)}<p>Ingredients: 1.5 cups arborio rice, 4 cups warm stock, pinch of saffron.</p>
+			${' '.repeat(32)}<p>Stir stock ladle by ladle until creamy and al dente.</p>
+		</div>
+	</body></html>`;
+	assert.ok(
+		pageHtml.indexOf('Indented Saffron Risotto') > 40_000,
+		'raw HTML indentation before recipe should exceed 20,000 raw characters'
+	);
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/indented-risotto'
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(pageHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedPrompt, /Indented Saffron Risotto/);
+	assert.match(observedPrompt, /1\.5 cups arborio rice/);
+	assert.match(observedPrompt, /Stir stock ladle by ladle/);
+});
+
+test('capture falls back to documentText when article or main holds only minor widget text', async () => {
+	for (const widgetHtml of [
+		'<article class="author-card"><p>By Chef Elena • Updated today</p></article>',
+		'<main class="promo-strip"><p>Weekly newsletter</p></main><article class="share-box"><p>Pin this dish</p></article>'
+	]) {
+		let observedPrompt = '';
+		const pageHtml = `<!doctype html><html><body>
+			<div class="entry-content">
+				<h1>Braised White Beans &amp; Greens</h1>
+				<p>Ingredients: 2 cans cannellini beans, 4 cloves garlic, 1 bunch Tuscan kale, 2 cups vegetable broth.</p>
+				<p>Simmer the beans with garlic and broth for 20 minutes, then fold in chopped kale until tender.</p>
+			</div>
+			${widgetHtml}
+		</body></html>`;
+
+		await runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://recipes.example.test/widget-page'
+			},
+			async (_input, init) => {
+				observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+				return jsonResponse({
+					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+				});
+			},
+			async () => new Response(pageHtml, { headers: { 'content-type': 'text/html' } })
+		);
+
+		assert.match(observedPrompt, /Braised White Beans & Greens/);
+		assert.match(observedPrompt, /2 cans cannellini beans/);
+		assert.match(observedPrompt, /fold in chopped kale until tender/);
+	}
 });
 
 test('malformed HTML token scans stay linear for repeated unclosed tags and angle brackets', () => {

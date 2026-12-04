@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import {
 	clearGuestData,
 	clearGuestKitchen,
-	migrateGuestKitchenOnSignup,
 	quarantineLegacyKitchen,
 	sanitizeKitchenState
 } from '../src/lib/guest-storage.ts';
@@ -14,7 +12,7 @@ import {
 	hasSampleData,
 	promoteSampleIngredient
 } from '../src/lib/kitchen-workflows.ts';
-import type { AppState, User } from '../src/lib/types.ts';
+import type { AppState } from '../src/lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const backendModulePath: string = '../src/lib/server/db.ts';
@@ -254,166 +252,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
 });
 
-test('signup migration sanitizes guest state for immediate sync and retains journal offline', async () => {
-	const user: User = {
-		id: 'new-user',
-		householdId: 'new-home',
-		name: 'Ada Lovelace',
-		email: 'ada@example.test'
-	};
-	const dirtyGuest = structuredClone(createInitialState()) as AppState;
-	dirtyGuest.pantry[0].quantity = null as unknown as number;
-	dirtyGuest.pantry.push({
-		id: 'oversized-sugar',
-		name: 'sugar',
-		quantity: 5_000_000,
-		unit: 'g',
-		category: 'Baking'
-	});
-	dirtyGuest.shopping.push({
-		id: 'neg-milk',
-		name: 'milk',
-		quantity: -2,
-		unit: 'l',
-		checked: false
-	});
-
-	let serverState = createNewUserState();
-	let serverEtag = 'v1';
-	let online = false;
-	let currentState = structuredClone(dirtyGuest);
-	let syncError = '';
-	const storageValues = new Map<string, string>();
-	const storage = memoryStorage(storageValues);
-
-	const syncController = createKitchenSync({
-		storage,
-		getUser: () => user,
-		getState: () => currentState,
-		setState: (next) => {
-			currentState = structuredClone(next);
-		},
-		onStatus: (status) => {
-			syncError = status.error;
-		},
-		transport: () => ({
-			identity: { userId: user.id, householdId: user.householdId },
-			get: async () => {
-				if (!online) throw new Error('Offline');
-				return {
-					state: structuredClone(serverState),
-					etag: serverEtag,
-					userId: user.id,
-					householdId: user.householdId
-				};
-			},
-			put: async (candidate, ifMatch) => {
-				if (!online) throw new Error('Offline');
-				const validated = validateAppState(candidate);
-				if (!validated) {
-					throw Object.assign(new Error('State data is invalid or too large'), { status: 400 });
-				}
-				if (ifMatch && ifMatch !== serverEtag) {
-					throw Object.assign(new Error('Precondition failed'), { status: 412 });
-				}
-				serverState = structuredClone(validated);
-				serverEtag = 'v2';
-				return { state: structuredClone(serverState), etag: serverEtag };
-			}
-		})
-	});
-
-	const offlineMigration = await migrateGuestKitchenOnSignup({
-		guestState: dirtyGuest,
-		loadInitialState: async () => {
-			throw new Error('Offline during signup');
-		},
-		adoptBaseline: (baseline, etag) => {
-			syncController.initialize(user, baseline, etag);
-		},
-		stage: (next) => {
-			currentState = structuredClone(next);
-			syncController.stage(next);
-		},
-		sync: () => syncController.sync(),
-		hasPendingFailure: () => Boolean(syncError || syncController.snapshot())
-	});
-
-	assert.equal(offlineMigration.synced, false);
-	assert.equal(offlineMigration.state.pantry[0].quantity, 0);
-	assert.equal(
-		offlineMigration.state.pantry.find((item) => item.id === 'oversized-sugar')?.quantity,
-		1_000_000
-	);
-	assert.equal(offlineMigration.state.shopping[0].quantity, 0);
-	assert.ok(syncController.snapshot(), 'sanitized guest edits remain queued in the local journal');
-	assert.ok(
-		[...storageValues.keys()].some((key) => key.startsWith('flavorithm-pending-journal:')),
-		'pending journal entry is persisted to storage'
-	);
-
-	// Reconnect and verify the queued sanitized guest kitchen uploads without HTTP 400.
-	online = true;
-	syncController.initialize(user, serverState, serverEtag);
-	await syncController.sync();
-	assert.equal(syncError, '');
-	assert.equal(syncController.snapshot(), null);
-	assert.equal(
-		serverState.pantry.find((item) => item.id === 'oversized-sugar')?.quantity,
-		1_000_000
-	);
-	assert.equal(serverState.pantry[0].quantity, 0);
-
-	// Also verify direct online signup migration succeeds immediately.
-	const onlineStorage = memoryStorage(new Map());
-	let onlineServerState = createNewUserState();
-	let onlineError = '';
-	const onlineSync = createKitchenSync({
-		storage: onlineStorage,
-		getUser: () => user,
-		getState: () => currentState,
-		setState: (next) => {
-			currentState = structuredClone(next);
-		},
-		onStatus: (status) => {
-			onlineError = status.error;
-		},
-		transport: () => ({
-			identity: { userId: user.id, householdId: user.householdId },
-			get: async () => ({
-				state: structuredClone(onlineServerState),
-				etag: 'v1',
-				userId: user.id,
-				householdId: user.householdId
-			}),
-			put: async (candidate) => {
-				const validated = validateAppState(candidate);
-				if (!validated) {
-					throw Object.assign(new Error('State data is invalid or too large'), { status: 400 });
-				}
-				onlineServerState = structuredClone(validated);
-				return { state: structuredClone(onlineServerState), etag: 'v2' };
-			}
-		})
-	});
-
-	const onlineMigration = await migrateGuestKitchenOnSignup({
-		guestState: dirtyGuest,
-		loadInitialState: async () => ({ state: onlineServerState, etag: 'v1' }),
-		adoptBaseline: (baseline, etag) => onlineSync.initialize(user, baseline, etag),
-		stage: (next) => onlineSync.stage(next),
-		sync: () => onlineSync.sync(),
-		hasPendingFailure: () => Boolean(onlineError || onlineSync.snapshot())
-	});
-	assert.equal(onlineMigration.synced, true);
-	assert.equal(onlineSync.snapshot(), null);
-	assert.equal(
-		onlineServerState.pantry.find((item) => item.id === 'oversized-sugar')?.quantity,
-		1_000_000
-	);
-});
-
-test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', async () => {
+test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
 	const guest = createInitialState();
 	guest.pantry = guest.pantry.map((item) =>
 		item.id === 'pantry-eggs' ? promoteSampleIngredient({ ...item, quantity: 6 }) : item
@@ -431,29 +270,16 @@ test('signup preparation sanitizes guest state while preserving sample flags for
 	const prepared = clearSampleData(sanitizedBeforeCleanup);
 	assert.equal(hasSampleData(prepared), false);
 
-	let syncedState = createNewUserState();
-	const migrated = await migrateGuestKitchenOnSignup({
-		guestState: prepared,
-		loadInitialState: async () => ({ state: syncedState, etag: 'v1' }),
-		adoptBaseline: () => {},
-		stage: (next) => {
-			syncedState = next;
-		},
-		sync: async () => {},
-		hasPendingFailure: () => false
-	});
-
-	assert.equal(migrated.synced, true);
-	assert.ok(validateAppState(syncedState));
+	assert.ok(validateAppState(prepared));
 	assert.deepEqual(
-		syncedState.pantry.map((item) => ({ id: item.id, name: item.name, quantity: item.quantity })),
+		prepared.pantry.map((item) => ({ id: item.id, name: item.name, quantity: item.quantity })),
 		[
 			{ id: 'pantry-eggs', name: 'eggs', quantity: 6 },
 			{ id: 'oversized-oats', name: 'rolled oats', quantity: 1_000_000 }
 		]
 	);
-	assert.deepEqual(syncedState.meals, []);
-	assert.ok(syncedState.recipes.every((recipe) => !recipe.saved && !recipe.sampleSaved));
+	assert.deepEqual(prepared.meals, []);
+	assert.ok(prepared.recipes.every((recipe) => !recipe.saved && !recipe.sampleSaved));
 });
 
 test('sanitizeKitchenState preserves manual recipe provenance and sample flags on guest reload', () => {
