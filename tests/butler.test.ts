@@ -2324,6 +2324,11 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.pinnedButlerRecipeId, undefined);
 	} finally {
 		dispose();
+		(
+			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
+				resetStatus: () => void;
+			}
+		).resetStatus();
 	}
 });
 
