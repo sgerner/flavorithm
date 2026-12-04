@@ -11,6 +11,7 @@ import {
 	getPublicModelCatalog,
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
+	normalizeRecipeSearchQuery,
 	parseModelJson,
 	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
@@ -2045,6 +2046,56 @@ test('search returns only real Brave results with HTTPS URLs', async () => {
 				}
 			]
 		});
+	} finally {
+		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previous;
+	}
+});
+
+test('normalizeRecipeSearchQuery strips AI and pantry instructions before querying Brave Search', async () => {
+	assert.equal(normalizeRecipeSearchQuery(''), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('   '), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('mac and cheese'), 'mac and cheese recipe');
+	assert.equal(normalizeRecipeSearchQuery('no-cook gazpacho'), 'no-cook gazpacho recipe');
+	assert.equal(normalizeRecipeSearchQuery('麻婆豆腐'), '麻婆豆腐 recipe');
+	assert.equal(
+		normalizeRecipeSearchQuery('seasonal weeknight recipes'),
+		'seasonal weeknight recipes'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Use these ingredients first, prioritizing them because they are expiring: spinach, chickpeas, feta. Build a practical recipe that uses as much of them as possible while following my preferences.'
+		),
+		'spinach, chickpeas, feta recipe'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Build practical recipes around what is currently in my pantry: black beans, sweet potato, lime.'
+		),
+		'black beans, sweet potato, lime recipe'
+	);
+	assert.equal(normalizeRecipeSearchQuery('pantry pasta'), 'pantry pasta recipe');
+	assert.equal(normalizeRecipeSearchQuery('İzmir köfte'), 'İzmir köfte recipe');
+
+	const previous = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	let observedQuery = '';
+	try {
+		await runAIRequest(
+			{
+				action: 'search',
+				prompt:
+					'Use these ingredients first, prioritizing them because they are expiring: mushrooms, thyme. Build a practical recipe that uses as much of them as possible while following my preferences.',
+				provider: 'openai',
+				model: '',
+				apiKey: ''
+			},
+			async (input) => {
+				observedQuery = new URL(String(input)).searchParams.get('q') ?? '';
+				return jsonResponse({ web: { results: [] } });
+			}
+		);
+		assert.equal(observedQuery, 'mushrooms, thyme recipe');
 	} finally {
 		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
 		else process.env.BRAVE_SEARCH_API_KEY = previous;

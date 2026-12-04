@@ -1923,6 +1923,21 @@ function invalidProviderResult() {
 	);
 }
 
+export function normalizeRecipeSearchQuery(rawPrompt: string): string {
+	const terms = rawPrompt
+		.slice(0, 2000)
+		.trim()
+		.replace(/^use these ingredients first, prioritizing them because they are expiring:\s*/i, '')
+		.replace(/^build practical recipes around what is currently in my pantry:\s*(.*?)\.?$/is, '$1')
+		.replace(
+			/\.\s*build a practical recipe that uses as much of them as possible while following my preferences\.?$/i,
+			''
+		)
+		.trim();
+	if (!terms) return 'seasonal weeknight recipes';
+	return /\brecipes?\b/i.test(terms) ? terms : `${terms} recipe`;
+}
+
 async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: AbortSignal) {
 	const searchKey = typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
 	if (!searchKey) {
@@ -1932,7 +1947,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 		);
 	}
 	const url = new URL('https://api.search.brave.com/res/v1/web/search');
-	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
+	url.searchParams.set('q', normalizeRecipeSearchQuery(prompt));
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
 	const body = await fetchJsonUpstream(

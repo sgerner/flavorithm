@@ -69,7 +69,10 @@
 		openSettings,
 		voiceBusy = false,
 		scanBusy = false,
-		canUploadCover = false
+		canUploadCover = false,
+		autoCapture = false,
+		onconsumeautocapture,
+		onbacktosearch
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -83,6 +86,9 @@
 		voiceBusy?: boolean;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		autoCapture?: boolean;
+		onconsumeautocapture?: () => void;
+		onbacktosearch?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -399,6 +405,7 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
+	let autoCapturedSession: ImportSession | null = null;
 	$effect(() => {
 		if (session.draft !== null && session.baseline === null) {
 			session.baseline = createDraftBaseline(session.draft);
@@ -406,6 +413,7 @@
 		if (session !== observedSession) {
 			observedSession = session;
 			observedDraft = session.draft;
+			autoCapturedSession = null;
 			captureGeneration++;
 			controller?.abort();
 			controller = undefined;
@@ -423,6 +431,15 @@
 			observedDraft = session.draft;
 			syncDraftInputs(session.draft);
 			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		}
+		if (!autoCapture) {
+			autoCapturedSession = null;
+		} else if (autoCapturedSession !== session && !isReviewingImportDraft(session)) {
+			autoCapturedSession = session;
+			untrack(() => {
+				onconsumeautocapture?.();
+				void runCapture();
+			});
 		}
 	});
 	onDestroy(() => {
@@ -520,6 +537,9 @@
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
+		await runCapture();
+	}
+	async function runCapture() {
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
@@ -609,6 +629,16 @@
 		needsAISettings = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
+	}
+	function returnToSearch() {
+		if (busy) {
+			captureGeneration++;
+			controller?.abort();
+			controller = undefined;
+			busy = false;
+		}
+		needsAISettings = false;
+		onbacktosearch?.();
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
@@ -870,6 +900,9 @@
 					class="secondary full"
 					type="button"
 					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
+				>{/if}
+			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}
+					><ChevronLeft size={18} aria-hidden="true" />Back to search results</button
 				>{/if}
 			<button
 				class="primary full"
