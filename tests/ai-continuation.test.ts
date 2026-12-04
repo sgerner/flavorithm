@@ -45,6 +45,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -402,7 +403,7 @@ function injectContinuationHook(svelteSource: string): string {
 		get resumeDialog() { return resumeDialog; },
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
 		get selected() { return selected; },
-		set selected(value: Recipe | null) { selected = value; },
+		set selected(value: Recipe | null) { selectedId = value?.id ?? null; },
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(value: number | undefined) { selectedMealServings = value; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -752,6 +753,7 @@ function createReactivePage(options?: {
 		},
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -778,6 +780,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -3249,6 +3252,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -3523,6 +3527,7 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 
 		// 1. Scan finishes behind RecipeEditor: keeps editor open, preserves #211 Escape delegation, and surfaces Review ingredients
 		const draftRecipe = makeRecipe('ramen', 'Miso Mushroom Ramen');
+		api.kitchen.recipes = [...api.kitchen.recipes, draftRecipe];
 		api.editingRecipe = draftRecipe;
 		let editorEscapeCount = 0;
 		api.setRecipeEditor({
