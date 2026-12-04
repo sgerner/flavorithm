@@ -11,7 +11,7 @@ services:
       - voice
 
   flavorithm-whisper:
-    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:a02c5bcd922e6d3c3372b23ab84f87a64756efb7cd547372f8033e91fdfbe822
+    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:e8efa05d90ac439158992c7c73e625f54ba45c850cadfad1993b34891fcef641
     container_name: flavorithm-whisper
     restart: unless-stopped
     entrypoint: ['whisper-server']
@@ -51,9 +51,13 @@ services:
       diun.enable: 'false'
 
   flavorithm-updater:
-    image: docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
+    image: flavorithm-updater:local
+    build:
+      context: ./deploy/skynet
+      dockerfile: Dockerfile.updater
     container_name: flavorithm-updater
     restart: unless-stopped
+    init: true
     working_dir: /app
     command: ['/bin/sh', '/app/deploy/skynet/update.sh']
     environment:
@@ -67,6 +71,20 @@ services:
       - .:/app
       - /var/run/docker.sock:/var/run/docker.sock
       - /home/skynet/opt/appdata/flavorithm-updater:/state
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /root/.docker:rw,noexec,nosuid,size=32m,mode=0700
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 2
+    mem_limit: 512m
     labels:
       com.centurylinklabs.watchtower.enable: 'false'
       diun.enable: 'false'

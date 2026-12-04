@@ -11,6 +11,7 @@ import * as svelte from 'svelte';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
+const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
@@ -34,8 +35,17 @@ const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unk
 const noopComponent = () => {};
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
+const rawSyncStatusSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
+const syncStatusScriptEnd = rawSyncStatusSource.indexOf(
+	'</script>',
+	rawSyncStatusSource.indexOf('<script lang="ts">')
+);
+const hookedSyncStatusSource =
+	rawSyncStatusSource.slice(0, syncStatusScriptEnd) +
+	`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
+	rawSyncStatusSource.slice(syncStatusScriptEnd);
 const syncStatusServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/SyncStatus.svelte', 'utf8'), {
+	compile(hookedSyncStatusSource, {
 		filename: 'src/lib/components/SyncStatus.svelte',
 		generate: 'server'
 	}).js.code,
@@ -50,6 +60,7 @@ function renderSyncStatusHtml(props: {
 	syncing: boolean;
 	conflicts: SyncConflict[];
 	error?: string;
+	review?: boolean;
 }): string {
 	const exports: { default?: any } = {};
 	const modMap: Record<string, unknown> = {
@@ -60,7 +71,7 @@ function renderSyncStatusHtml(props: {
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
-	runInNewContext(syncStatusServerJs, {
+	const sandbox: Record<string, unknown> = {
 		exports,
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
@@ -71,11 +82,17 @@ function renderSyncStatusHtml(props: {
 		Array,
 		String,
 		Boolean,
-		RegExp
-	});
+		RegExp,
+		__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
+			if (props.review) api.setReview(true);
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(syncStatusServerJs, sandbox);
+	const { review: _review, ...componentProps } = props;
 	return render(exports.default, {
 		props: {
-			...props,
+			...componentProps,
 			retry: () => {},
 			resolve: () => {},
 			exportPending: () => {}
@@ -845,41 +862,6 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 });
 
 test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits distinctly from preferences.maxTime', () => {
-	const rawSyncSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
-	const scriptEnd = rawSyncSource.indexOf('</script>');
-	const openReviewSource =
-		rawSyncSource.slice(0, scriptEnd) + `\n\treview = true;\n` + rawSyncSource.slice(scriptEnd);
-	const openReviewJs = ts.transpileModule(
-		compile(openReviewSource, {
-			filename: 'src/lib/components/SyncStatus.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	const exports: { default?: any } = {};
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'#lib/components/DisclosureButton.svelte': noopComponent
-	};
-	runInNewContext(openReviewJs, {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected SyncStatus dependency ${id}`);
-		},
-		Map,
-		Object,
-		Array,
-		String,
-		Boolean,
-		RegExp
-	});
-
 	const kitchen = createNewUserState();
 	kitchen.recipes = [
 		{
@@ -910,27 +892,127 @@ test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits dis
 		}
 	];
 
-	const html = render(exports.default, {
-		props: {
-			kitchen,
-			online: true,
-			ready: true,
-			pending: true,
-			syncing: false,
-			conflicts: [
-				{ path: 'kitchen.recipes[oats].time', local: 490, remote: 500 },
-				{ path: 'kitchen.recipes[oats].prepTime', local: 10, remote: 15 },
-				{ path: 'kitchen.recipes[oats].cookTime', local: 0, remote: 5 },
-				{ path: 'kitchen.preferences.maxTime', local: 30, remote: 45 }
-			],
-			retry: () => {},
-			resolve: () => {},
-			exportPending: () => {}
-		}
-	}).body;
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{ path: 'kitchen.recipes[oats].time', local: 490, remote: 500 },
+			{ path: 'kitchen.recipes[oats].prepTime', local: 10, remote: 15 },
+			{ path: 'kitchen.recipes[oats].cookTime', local: 0, remote: 5 },
+			{ path: 'kitchen.preferences.maxTime', local: 30, remote: 45 }
+		]
+	});
 
 	assert.match(html, /Overnight Oats · Total time/);
 	assert.match(html, /Overnight Oats · Prep time/);
 	assert.match(html, /Overnight Oats · Cook time/);
 	assert.match(html, />Cooking time</);
+});
+
+test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
+	assert.equal(formatRecipeQuantity(1.001), '1');
+	assert.equal(formatRecipeQuantity(1.004), '1');
+	assert.equal(formatRecipeQuantity(0.00251), '0.0025');
+	assert.equal(formatRecipeQuantity(0.00254), '0.0025');
+
+	const kitchen = createNewUserState();
+	kitchen.pantry = [
+		{ id: 'oil', name: 'Olive oil', quantity: 1.001, unit: 'cup', category: 'Pantry' },
+		{ id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' }
+	];
+	kitchen.shopping = [
+		{ id: 'saffron', name: 'Saffron', quantity: 0.00251, unit: 'tsp', checked: false }
+	];
+	kitchen.recipes = [
+		{
+			...createInitialState().recipes[0],
+			id: 'r1',
+			title: 'Saffron Risotto'
+		}
+	];
+	kitchen.meals = [
+		{ id: 'dinner', date: '2026-11-28', slot: 'Dinner', recipeId: 'r1', servings: 4 }
+	];
+
+	const longPaddedName = `Artisanal Cold-Pressed Extra Virgin Olive Oil (${'A'.repeat(150)})`;
+	const reviewHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{ path: 'kitchen.pantry[oil].quantity', local: 1.001, remote: 1.004 },
+			{ path: 'kitchen.shopping[saffron].quantity', local: 0.00251, remote: 0.00254 },
+			{
+				path: 'kitchen.pantry[eggs]',
+				local: { id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' },
+				remote: { id: 'eggs', name: 'Eggs', quantity: 1.004, unit: '', category: 'Dairy' }
+			},
+			{
+				path: 'kitchen.pantry[oil]',
+				local: {
+					id: 'oil',
+					name: 'Olive oil',
+					quantity: 1.001,
+					unit: 'cup',
+					category: 'Pantry'
+				},
+				remote: {
+					id: 'oil',
+					name: 'Olive oil',
+					quantity: 1.004,
+					unit: 'cup',
+					category: 'Pantry'
+				}
+			},
+			{
+				path: 'kitchen.recipes[r1].ingredients',
+				local: [{ name: 'Saffron', quantity: 0.00251, unit: 'tsp' }],
+				remote: [{ name: 'Saffron', quantity: 0.00254, unit: 'tsp' }]
+			},
+			{
+				path: 'kitchen.shopping[saffron]',
+				local: {
+					id: 'saffron',
+					name: longPaddedName,
+					quantity: 1.001,
+					unit: 'tsp',
+					checked: false
+				},
+				remote: {
+					id: 'saffron',
+					name: longPaddedName,
+					quantity: 1.004,
+					unit: 'tsp',
+					checked: false
+				}
+			},
+			{ path: 'kitchen.meals[dinner].servings', local: 4, remote: 2 }
+		]
+	});
+
+	assert.match(reviewHtml, /Your value: 1\.001<\/div>/);
+	assert.match(reviewHtml, /Household value: 1\.004<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Your value: 1<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Household value: 1<\/div>/);
+	assert.match(reviewHtml, /Your value: 0\.00251<\/div>/);
+	assert.match(reviewHtml, /Household value: 0\.00254<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Your value: 0\.0025<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Household value: 0\.0025<\/div>/);
+	assert.match(reviewHtml, /Your value: Eggs · 1\.001<\/div>/);
+	assert.match(reviewHtml, /Household value: Eggs · 1\.004<\/div>/);
+	assert.doesNotMatch(reviewHtml, /Eggs · 1\.00[14] /);
+	assert.match(reviewHtml, /Your value: Olive oil · 1\.001 cup<\/div>/);
+	assert.match(reviewHtml, /Household value: Olive oil · 1\.004 cup<\/div>/);
+	assert.match(reviewHtml, /Your value: Saffron · 0\.00251 tsp<\/div>/);
+	assert.match(reviewHtml, /Household value: Saffron · 0\.00254 tsp<\/div>/);
+	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
+	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
+	assert.match(reviewHtml, /Your value: 4<\/div>/);
 });
