@@ -325,11 +325,12 @@ export function normalizeShoppingItem(
 		item.quantity <= MAX_SHOPPING_QUANTITY
 			? roundShoppingQuantity(item.quantity)
 			: 1;
-	const quantity = Number.isFinite(parsed)
-		? roundShoppingQuantity(
-				Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
-			)
-		: fallbackQuantity;
+	const quantity =
+		Number.isFinite(parsed) && parsed > 0
+			? roundShoppingQuantity(
+					Math.max(MIN_SHOPPING_QUANTITY, Math.min(parsed, MAX_SHOPPING_QUANTITY))
+				)
+			: fallbackQuantity;
 	item.name = name;
 	item.unit = unit;
 	item.quantity = quantity;
@@ -397,7 +398,7 @@ export function formatShoppingExportText(
 	return items
 		.map(
 			(item) =>
-				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)} ${item.unit} ${item.name}`
+				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''} ${item.name}`
 		)
 		.join('\n');
 }
