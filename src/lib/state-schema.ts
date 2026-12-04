@@ -120,6 +120,11 @@ const rawRecipeSchema = z.object({
 	steps: z.array(z.string().max(10_000)).max(200),
 	nutrition: rawNutritionSchema,
 	source: rawPublicUrlSchema.optional(),
+	sourceName: z
+		.string()
+		.max(1_000)
+		.refine((value) => value.trim().length <= 200)
+		.optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
@@ -131,6 +136,7 @@ const rawRecipeSchema = z.object({
 
 function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 	const source = raw.source?.trim() || undefined;
+	const sourceName = raw.sourceName?.trim() || undefined;
 	return {
 		id: raw.id,
 		title: raw.title.trim(),
@@ -145,6 +151,7 @@ function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 		steps: raw.steps,
 		nutrition: normalizeNutrition(raw.nutrition),
 		...(source !== undefined ? { source } : {}),
+		...(sourceName !== undefined ? { sourceName } : {}),
 		...(raw.provenance !== undefined ? { provenance: raw.provenance } : {}),
 		...(raw.importNotes !== undefined
 			? { importNotes: raw.importNotes.map((note) => note.trim()) }
