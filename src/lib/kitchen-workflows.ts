@@ -209,10 +209,10 @@ export function normalizePantryDraft(
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
 	const hasName = draft.name !== undefined || fallback?.name !== undefined;
-	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200);
-	const name = hasName
-		? (draft.name ?? '').trim().slice(0, 200) || fallbackName || 'Ingredient'
-		: undefined;
+	const fallbackName = (fallback?.name ?? '').trim().slice(0, 200).trim();
+	const trimmedDraftName =
+		typeof draft.name === 'string' ? draft.name.trim().slice(0, 200).trim() : '';
+	const name = hasName ? trimmedDraftName || fallbackName || 'Ingredient' : undefined;
 	return {
 		...(name !== undefined ? { name } : {}),
 		quantity,

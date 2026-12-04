@@ -3703,7 +3703,17 @@
 						.replace(/[\[\]\r\n]+/g, ' ')
 						.replace(/\s+/g, ' ')
 						.trim();
-					const displayUnit = unitInfo(String(i.unit ?? '')).display;
+					const resolvedUnit = unitInfo(String(i.unit ?? ''));
+					const cleanCustomUnit = resolvedUnit.display
+						.replace(/[(),;\[\]\r\n]+/g, ' ')
+						.replace(/\s+/g, ' ')
+						.trim();
+					const displayUnit =
+						resolvedUnit.system === 'custom' &&
+						cleanCustomUnit &&
+						unitInfo(cleanCustomUnit).system === 'custom'
+							? `(${cleanCustomUnit})`
+							: resolvedUnit.display;
 					return cleanCategory
 						? `${i.quantity} ${displayUnit} ${cleanName} [${cleanCategory}]`
 						: `${i.quantity} ${displayUnit} ${cleanName}`;
@@ -6490,7 +6500,7 @@
 											<div class="pantry-edit-header">
 												<span class="pantry-ingredient">
 													<span class="ingredient-symbol" aria-hidden="true"
-														>{ingredientEmoji(pantryDraft.name || item.name)}</span
+														>{ingredientEmoji(pantryDraft.name?.trim() || item.name)}</span
 													><span class="ingredient-title-line"
 														><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
 															>Ingredient name for <span id={`pantry-item-${itemDomId}`}
@@ -9106,6 +9116,7 @@
 			height: 44px;
 			min-height: 44px;
 		}
+		.pantry-name-input,
 		.pantry-field input {
 			min-height: 44px;
 			padding: 8px;

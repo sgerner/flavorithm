@@ -481,6 +481,8 @@ function injectContinuationHook(svelteSource: string): string {
 		scanPantryPhoto,
 		cancelScan,
 		addIngredients,
+		startPantryEdit,
+		savePantryEdit,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -606,6 +608,8 @@ type PageContinuationApi = {
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -3016,6 +3020,103 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 		}
 		const chatPayload = aiPayloads.at(-1)!;
 		assert.equal(JSON.parse(chatPayload.context).preferences.allergies, fullSavedAllergies);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('scanPantryPhoto wraps custom units, addIngredients counts rejected segments accurately, and savePantryEdit updates or falls back names', async () => {
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			if (String(input).endsWith('/api/ai')) {
+				return new Response(
+					JSON.stringify({
+						ingredients: [
+							{ name: 'strawberries', quantity: 2, unit: 'punnet', category: 'Produce' },
+							{ name: 'marinara sauce', quantity: 3, unit: 'jars', category: 'Pantry' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		api.kitchen.pantry = [
+			{
+				id: 'sample-oil',
+				name: 'olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				sample: true
+			}
+		];
+
+		// 1. Vision scan wraps custom unit in parentheses while keeping registered units unwrapped
+		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.png', { type: 'image/png' });
+		await api.scanPantryPhoto(photo);
+		assert.equal(
+			api.pantryInput,
+			'2 (punnet) strawberries [Produce]\n3 jar marinara sauce [Pantry]'
+		);
+		await api.addIngredients();
+		const berries = api.kitchen.pantry.find((item) => item.name === 'strawberries');
+		const marinara = api.kitchen.pantry.find((item) => item.name === 'marinara sauce');
+		assert.ok(berries);
+		assert.equal(berries.quantity, 2);
+		assert.equal(berries.unit, 'punnet');
+		assert.equal(berries.category, 'Produce');
+		assert.ok(marinara);
+		assert.equal(marinara.quantity, 3);
+		assert.equal(marinara.unit, 'jar');
+
+		// 2. addIngredients keeps thousands commas and prep clauses without counting them as invalid entries
+		api.pantryInput = '1,500 g chicken breast, finely diced\n1,000 ml whole milk\n0 g flour';
+		await api.addIngredients();
+		const chicken = api.kitchen.pantry.find((item) => item.name === 'chicken breast');
+		const milk = api.kitchen.pantry.find((item) => item.name === 'whole milk');
+		assert.ok(chicken);
+		assert.equal(chicken.quantity, 1500);
+		assert.equal(chicken.unit, 'g');
+		assert.ok(milk);
+		assert.equal(milk.quantity, 1000);
+		assert.equal(milk.unit, 'ml');
+		assert.match(api.toastMessage, /\(1 invalid entry skipped\)/);
+
+		// 3. Inline pantry name edit promotes sample items on rename and falls back when cleared
+		const sampleOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		await api.startPantryEdit(sampleOil);
+		assert.equal(api.pantryDraft?.name, 'olive oil');
+		api.pantryDraft = { ...api.pantryDraft!, name: '  Extra-virgin olive oil  ' };
+		await api.savePantryEdit(false);
+		const renamedOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		assert.equal(renamedOil.name, 'Extra-virgin olive oil');
+		assert.equal(renamedOil.sample, undefined);
+
+		await api.startPantryEdit(renamedOil);
+		api.pantryDraft = { ...api.pantryDraft!, name: '   ' };
+		await api.savePantryEdit(false);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === 'sample-oil')?.name,
+			'Extra-virgin olive oil'
+		);
 	} finally {
 		harness.dispose();
 	}

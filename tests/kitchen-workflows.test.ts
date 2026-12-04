@@ -62,6 +62,7 @@ import {
 	movePurchasesToPantry,
 	normalizeIngredientName,
 	normalizePantryDraft,
+	parseIngredientLines,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
 	promoteSampleMeal,
@@ -2749,6 +2750,28 @@ test('normalizePantryDraft clamps quantities, trims unit to 40 chars, and normal
 	assert.equal(longUnit.quantity, 1.5);
 	assert.equal(longUnit.unit.length, 40);
 	assert.equal(longUnit.category.length, 100);
+	assert.equal('name' in longUnit, false);
+	assert.equal(
+		normalizePantryDraft({
+			name: '   ',
+			quantity: 1,
+			unit: 'each',
+			category: 'Pantry',
+			expires: ''
+		}).name,
+		'Ingredient'
+	);
+	const clampedTrailingSpace = normalizePantryDraft(
+		{
+			name: `${'n'.repeat(199)}   extra`,
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry',
+			expires: ''
+		},
+		{ name: 'Marinara', quantity: 1 }
+	);
+	assert.equal(clampedTrailingSpace.name, 'n'.repeat(199));
 });
 
 test('normalizePantryDraft preserves fallbackQuantity on blank inputs, keeps explicit 0, and normalizes editable names', () => {
@@ -3542,6 +3565,99 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 		).shopping.map((item) => item.id),
 		['unchecked-1', 'checked-1']
 	);
+});
+
+test('parsed pantry lines with thousands commas, prep clauses, multipliers, and container units match explicit deductPantry', () => {
+	const now = new Date('2026-10-20T18:00:00Z');
+	const parsed = parseIngredientLines(
+		[
+			'1,500 g boneless chicken thighs, trimmed [Meat]',
+			'2 cans chickpeas, drained and rinsed [Pantry]',
+			'2x jars marinara sauce [Pantry]',
+			'2 large heads of broccoli, cut into florets [Produce]',
+			'3-4 medium stalks of celery, finely diced [Produce]'
+		].join('\n')
+	);
+	let counter = 0;
+	const stocked = addPantryItems(
+		state({ pantry: [] }),
+		parsed.map((entry, idx) => ({
+			id: `add-${idx + 1}`,
+			name: entry.name,
+			quantity: entry.quantity,
+			unit: entry.unit,
+			category: entry.category,
+			checked: true
+		})),
+		now,
+		() => `lot-${++counter}`
+	).pantry;
+
+	const supper = recipe({
+		id: 'traybake',
+		title: 'Chicken & Chickpea Traybake',
+		servings: 4,
+		ingredients: [
+			{ name: 'chicken thighs', quantity: 0.5, unit: 'kg' },
+			{ name: 'chickpeas', quantity: 1, unit: 'can' },
+			{ name: 'marinara sauce', quantity: 1, unit: 'jars' },
+			{ name: 'broccoli', quantity: 1, unit: 'head' },
+			{ name: 'celery', quantity: 2, unit: 'stalks' }
+		]
+	});
+
+	const base = state({
+		pantry: stocked,
+		recipes: [supper],
+		meals: [
+			{ id: 'dinner-1', date: '2026-10-20', slot: 'Dinner', recipeId: 'traybake', servings: 4 }
+		]
+	});
+
+	// Explicit deductPantry: false leaves every parsed pantry lot untouched
+	const withoutDeduction = completeMeal(
+		base,
+		'dinner-1',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.deepEqual(withoutDeduction.pantry, stocked);
+
+	// Explicit deductPantry: true matches cleaned names and compatible units across mass and count dimensions
+	const withDeduction = completeMeal(
+		base,
+		'dinner-1',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	const byId = new Map(withDeduction.pantry.map((item) => [item.id, item]));
+	assert.equal(byId.get('lot-1')?.quantity, 1000);
+	assert.equal(byId.get('lot-1')?.unit, 'g');
+	assert.equal(byId.get('lot-2')?.quantity, 1);
+	assert.equal(byId.get('lot-2')?.unit, 'can');
+	assert.equal(byId.get('lot-3')?.quantity, 1);
+	assert.equal(byId.get('lot-3')?.unit, 'jar');
+	assert.equal(byId.get('lot-4')?.quantity, 1);
+	assert.equal(byId.get('lot-4')?.unit, 'head');
+	assert.equal(byId.get('lot-5')?.quantity, 1);
+	assert.equal(byId.get('lot-5')?.unit, 'stalk');
+
+	// Direct unscheduled recipe completion (#84) respects explicit deductPantry on parsed lots too
+	const directWithoutDeduction = completeRecipe(
+		state({ pantry: stocked, recipes: [supper], meals: [] }),
+		'traybake',
+		{ servings: 4, deductPantry: false, leftoverServings: 0, createId: () => 'direct-1' },
+		now
+	);
+	assert.deepEqual(directWithoutDeduction.pantry, stocked);
+
+	const directWithDeduction = completeRecipe(
+		state({ pantry: stocked, recipes: [supper], meals: [] }),
+		'traybake',
+		{ servings: 4, deductPantry: true, leftoverServings: 0, createId: () => 'direct-2' },
+		now
+	);
+	assert.deepEqual(directWithDeduction.pantry, withDeduction.pantry);
 });
 
 test('pure shopping helpers compute remaining counts, filter rows, format exports, and reset empty filters', () => {

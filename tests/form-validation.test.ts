@@ -183,10 +183,15 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('1,000 ml milk'), '');
+	assert.equal(validatePantryInput('1,500 g flour, sifted [Baking]'), '');
 	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
 	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('0,000 ml milk'), /quantity above zero/);
+	assert.match(validatePantryInput('0-2 eggs'), /quantity above zero/);
+	assert.match(validatePantryInput('0 g flour, finely chopped'), /quantity above zero/);
 	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
 	assert.match(validatePantryInput('[,]'), /quantity above zero/);
 
