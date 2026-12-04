@@ -161,6 +161,8 @@ test('butler chat cascade-drops dependent commands while counting only per-comma
 					recipe: { id: 'broken-soup', title: 'Broken Soup', servings: 0 }
 				},
 				{ type: 'recipe.open', id: 'broken-soup', mode: 'detail' },
+				{ type: 'recipe.duplicate', id: 'broken-soup', servings: 4 },
+				{ type: 'recipe.share', id: 'broken-soup', servings: 4 },
 				{ type: 'recipe.delete', id: 'broken-soup' },
 				{ type: 'meal.complete', id: 'dinner-1', deductPantry: true },
 				validPantryCommand
@@ -412,7 +414,7 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 
 test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
 	const { createInitialState } = await import('../src/lib/data.ts');
-	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const { ButlerCommandSchema, applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
 	kitchen.recipes.push(
 		{ ...kitchen.recipes[0], id: 'risotto-1', title: 'Saffron Risotto' },
@@ -465,13 +467,19 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 15);
+	assert.equal(commandVariants.length, 17);
+	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
 	const recipeCompleteVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'recipe.complete'
 	);
 	assert.ok(recipeCompleteVariant);
 	assert.equal(recipeCompleteVariant.additionalProperties, false);
 	assert.deepEqual(recipeCompleteVariant.required, ['type', 'id', 'deductPantry']);
+	for (const expectedType of ['recipe.duplicate', 'recipe.share']) {
+		const variant = commandVariants.find((entry) => entry.properties?.type?.const === expectedType);
+		assert.ok(variant);
+		assert.equal(variant.additionalProperties, false);
+	}
 	const prefVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'preferences.update'
 	);

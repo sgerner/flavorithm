@@ -354,7 +354,11 @@ export function focusTrap(node: HTMLElement, param?: FocusTrapOptions | boolean)
 			) {
 				return true;
 			}
-			(focusableControls(node)[0] || node).focus({ preventScroll: true });
+			const controls = focusableControls(node);
+			const preferred = controls.find((control) =>
+				control.hasAttribute('data-dialog-initial-focus')
+			);
+			(preferred || controls[0] || node).focus({ preventScroll: !preferred });
 			return node.contains(document.activeElement);
 		};
 		queueMicrotask(() => {
