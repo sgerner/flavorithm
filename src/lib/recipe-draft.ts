@@ -1,10 +1,12 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
+import { COVER_PATH } from '#lib/cover-upload.ts';
+import { parseIngredientLines } from '#lib/domain.ts';
+import { isSectionHeaderLine, isStepsSectionHeading, normalizeSteps } from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
-import { formatQuantityText, parseQuantityText, roundRecipeQuantity } from './domain.ts';
-import { isSectionHeaderLine, isStepsSectionHeading, normalizeSteps } from './recipe-scraper.ts';
 
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
+export const MIN_INGREDIENT_QUANTITY = 0.000001;
 export const MAX_INGREDIENT_QUANTITY = 1_000_000;
 export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
@@ -27,92 +29,126 @@ export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = 
 	['protein', 'Protein (g)']
 ];
 
-export function insertDraftItem<T>(
-	items: readonly T[],
-	afterIndex: number,
-	item: T,
-	limit: number
-): { items: T[]; index: number } | null {
-	if (items.length >= limit) return null;
-	const index = Math.max(0, Math.min(items.length, afterIndex + 1));
-	const next = [...items];
-	next.splice(index, 0, item);
-	return { items: next, index };
-}
-
-export function moveDraftItem<T>(
-	items: readonly T[],
-	index: number,
-	direction: -1 | 1
-): { items: T[]; index: number } | null {
-	const targetIndex = index + direction;
-	if (index < 0 || index >= items.length || targetIndex < 0 || targetIndex >= items.length) {
-		return null;
+export function isPublicHttpsUrl(value: string): boolean {
+	if (!value || value.length > 4_000) return false;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
 	}
-	const next = [...items];
-	[next[index], next[targetIndex]] = [next[targetIndex], next[index]];
-	return { items: next, index: targetIndex };
 }
 
-export type RecipeEditorSnapshot = {
-	draft: Recipe;
-	tagsText: string;
-	quantityInputs?: readonly string[];
-	pasteStepsText?: string;
-};
+export function parseDraftTags(tagsText: string): string[] {
+	return [
+		...new Set(
+			tagsText
+				.split(',')
+				.map((tag) => tag.trim())
+				.filter(Boolean)
+		)
+	];
+}
 
-export function parseIngredientQuantity(value: unknown): number | null {
-	if (typeof value === 'number') {
-		if (!Number.isFinite(value) || value <= 0 || value > MAX_INGREDIENT_QUANTITY) return null;
-		const rounded = roundRecipeQuantity(value);
-		return rounded > 0 && rounded <= MAX_INGREDIENT_QUANTITY ? rounded : null;
+const QUANTITY_INPUT_CHARS = /^[\d\s./⁄\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/;
+const QUANTITY_SENTINEL = '__qty__';
+
+export function parseDraftIngredientQuantity(
+	raw: string | number | null | undefined
+): number | undefined {
+	if (typeof raw === 'number') {
+		return Number.isFinite(raw) && raw > 0 ? raw : undefined;
 	}
-	if (typeof value === 'string') {
-		const parsed = parseQuantityText(value);
-		if (parsed === null || parsed <= 0 || parsed > MAX_INGREDIENT_QUANTITY) return null;
-		return parsed;
+	if (typeof raw !== 'string') return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed || !QUANTITY_INPUT_CHARS.test(trimmed)) return undefined;
+	const parsed = parseIngredientLines(`${trimmed} ${QUANTITY_SENTINEL}`);
+	if (
+		parsed.length !== 1 ||
+		parsed[0].name !== QUANTITY_SENTINEL ||
+		parsed[0].unit !== 'each' ||
+		!Number.isFinite(parsed[0].quantity) ||
+		parsed[0].quantity <= 0
+	) {
+		return undefined;
 	}
-	return null;
+	return parsed[0].quantity;
 }
 
-export function formatIngredientQuantity(value: unknown): string {
-	if (typeof value === 'string') {
-		const parsed = parseIngredientQuantity(value);
-		return parsed !== null ? formatQuantityText(parsed) : value;
+export function formatDraftQuantityInput(quantity: number | null | undefined): string {
+	return typeof quantity === 'number' && Number.isFinite(quantity) ? String(quantity) : '';
+}
+
+export function parseDraftIngredientLines(input: string): RecipeIngredient[] {
+	return parseIngredientLines(input.slice(0, 20_000)).map((item) => ({
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit
+	}));
+}
+
+function isBlankDefaultIngredient(item: RecipeIngredient): boolean {
+	const unit = item.unit.trim();
+	return (
+		item.name.trim() === '' &&
+		item.quantity === 1 &&
+		(unit === 'piece' || unit === 'each' || unit === '')
+	);
+}
+
+export type PasteIngredientsResult =
+	| { ok: true; ingredients: RecipeIngredient[]; firstInsertedIndex: number }
+	| { ok: false; error: string };
+
+export function applyPastedIngredientLines(
+	existing: readonly RecipeIngredient[],
+	rawInput: string,
+	options?: { replaceIndex?: number }
+): PasteIngredientsResult {
+	const bounded = rawInput.slice(0, 20_000);
+	if (!/[^\s,;]+/.test(bounded)) {
+		return { ok: false, error: 'Enter at least one ingredient line to add.' };
 	}
-	if (typeof value !== 'number' || !Number.isFinite(value)) return '';
-	if (value <= 0) return String(value);
-	return formatQuantityText(value);
-}
-
-export function quantitiesEqual(left: number, right: number): boolean {
-	return Math.abs(left - right) <= 5e-7;
-}
-
-export function formatDraftQuantityInputs(ingredients: readonly RecipeIngredient[]): string[] {
-	return ingredients.map((item) => formatIngredientQuantity(item.quantity));
-}
-
-export function displayDraftQuantityInput(raw: string | undefined, quantity: number): string {
-	if (raw !== undefined) {
-		const parsed = parseIngredientQuantity(raw);
-		if (parsed !== null && Number.isFinite(quantity) && quantitiesEqual(parsed, quantity)) {
-			return raw;
+	const parsed = parseDraftIngredientLines(bounded);
+	if (!parsed.length) {
+		return {
+			ok: false,
+			error: 'Enter at least one valid ingredient with a quantity above zero.'
+		};
+	}
+	if (options?.replaceIndex !== undefined) {
+		const idx = options.replaceIndex;
+		if (idx >= 0 && idx < existing.length) {
+			const replaceTarget = existing[idx].name.trim() === '';
+			const before = existing.slice(0, replaceTarget ? idx : idx + 1);
+			const after = existing.slice(idx + 1);
+			const combined = [...before, ...parsed, ...after];
+			if (combined.length > MAX_DRAFT_INGREDIENTS) {
+				return {
+					ok: false,
+					error: `Use ${MAX_DRAFT_INGREDIENTS} ingredients or fewer.`
+				};
+			}
+			return {
+				ok: true,
+				ingredients: combined,
+				firstInsertedIndex: before.length
+			};
 		}
-		if (parsed === null && !Number.isFinite(quantity)) {
-			return raw;
-		}
 	}
-	return formatIngredientQuantity(quantity);
-}
-
-export function normalizeDraftQuantityInput(
-	raw: string | undefined
-): { quantity: number; text: string } | null {
-	if (raw === undefined) return null;
-	const parsed = parseIngredientQuantity(raw);
-	if (parsed === null) return null;
-	return { quantity: parsed, text: raw.trim() };
+	const kept = existing.filter((item) => !isBlankDefaultIngredient(item));
+	const combined = [...kept, ...parsed];
+	if (combined.length > MAX_DRAFT_INGREDIENTS) {
+		return {
+			ok: false,
+			error: `Use ${MAX_DRAFT_INGREDIENTS} ingredients or fewer.`
+		};
+	}
+	return {
+		ok: true,
+		ingredients: combined,
+		firstInsertedIndex: kept.length
+	};
 }
 
 export type PasteStepsResult =
@@ -171,6 +207,40 @@ export function applyPastedSteps(
 	};
 }
 
+export function insertDraftItem<T>(
+	items: readonly T[],
+	afterIndex: number,
+	item: T,
+	limit: number
+): { items: T[]; index: number } | null {
+	if (items.length >= limit) return null;
+	const index = Math.max(0, Math.min(items.length, afterIndex + 1));
+	const next = [...items];
+	next.splice(index, 0, item);
+	return { items: next, index };
+}
+
+export function moveDraftItem<T>(
+	items: readonly T[],
+	index: number,
+	direction: -1 | 1
+): { items: T[]; index: number } | null {
+	const targetIndex = index + direction;
+	if (index < 0 || index >= items.length || targetIndex < 0 || targetIndex >= items.length) {
+		return null;
+	}
+	const next = [...items];
+	[next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+	return { items: next, index: targetIndex };
+}
+
+export type RecipeEditorSnapshot = {
+	draft: Recipe;
+	tagsText: string;
+	pasteText?: string;
+	pasteStepsText?: string;
+};
+
 export function hasRecipeEditorChanges(
 	initial: RecipeEditorSnapshot,
 	current: RecipeEditorSnapshot
@@ -185,7 +255,9 @@ export function hasRecipeEditorChanges(
 		a.difficulty !== b.difficulty ||
 		a.description !== b.description ||
 		a.image !== b.image ||
+		(a.source ?? '') !== (b.source ?? '') ||
 		initial.tagsText !== current.tagsText ||
+		(initial.pasteText ?? '').trim() !== (current.pasteText ?? '').trim() ||
 		(initial.pasteStepsText ?? '').trim() !== (current.pasteStepsText ?? '').trim() ||
 		a.ingredients.length !== b.ingredients.length ||
 		a.steps.length !== b.steps.length
@@ -195,20 +267,11 @@ export function hasRecipeEditorChanges(
 	for (let i = 0; i < a.ingredients.length; i++) {
 		const left = a.ingredients[i];
 		const right = b.ingredients[i];
-		const leftQty = parseIngredientQuantity(left.quantity);
-		const rightQty = parseIngredientQuantity(right.quantity);
-		const qtyChanged =
-			leftQty !== null && rightQty !== null
-				? !quantitiesEqual(leftQty, rightQty)
-				: leftQty !== rightQty ||
-					(initial.quantityInputs !== undefined &&
-						current.quantityInputs !== undefined &&
-						(initial.quantityInputs[i] ?? '').trim() !==
-							(current.quantityInputs[i] ?? '').trim()) ||
-					(initial.quantityInputs === undefined &&
-						current.quantityInputs === undefined &&
-						!Object.is(left.quantity, right.quantity));
-		if (left.name !== right.name || qtyChanged || left.unit !== right.unit) {
+		if (
+			left.name !== right.name ||
+			!Object.is(left.quantity, right.quantity) ||
+			left.unit !== right.unit
+		) {
 			return true;
 		}
 	}
@@ -272,8 +335,6 @@ export function describeInvalidControl(control: {
 	type?: string;
 	min?: string;
 	max?: string;
-	value?: string;
-	className?: string;
 	validationMessage?: string;
 	validity?: {
 		valueMissing?: boolean;
@@ -285,12 +346,6 @@ export function describeInvalidControl(control: {
 	closest(selector: string): unknown;
 }): string {
 	const name = controlLabelText(control);
-	const classes = (control.className ?? control.getAttribute('class') ?? '').split(/\s+/);
-	if (classes.includes('ingredient-quantity') || control.getAttribute('inputmode') === 'decimal') {
-		if (control.value === undefined || parseIngredientQuantity(control.value) === null) {
-			return `Enter a quantity greater than 0 and up to ${MAX_INGREDIENT_QUANTITY.toLocaleString('en-US')} for ${name}.`;
-		}
-	}
 	if (control.type === 'number') {
 		const min = control.min !== undefined && control.min !== '' ? Number(control.min) : null;
 		const max = control.max !== undefined && control.max !== '' ? Number(control.max) : null;
@@ -346,18 +401,12 @@ export function isValidNutrition(nutrition: Recipe['nutrition'] | null | undefin
 
 function sameIngredients(a: RecipeIngredient[], b: RecipeIngredient[]): boolean {
 	if (a.length !== b.length) return false;
-	return a.every((item, index) => {
-		const other = b[index];
-		const leftQty = parseIngredientQuantity(item.quantity);
-		const rightQty = parseIngredientQuantity(other.quantity);
-		const sameQty =
-			leftQty !== null && rightQty !== null
-				? quantitiesEqual(leftQty, rightQty)
-				: Object.is(item.quantity, other.quantity);
-		return (
-			item.name.trim() === other.name.trim() && sameQty && item.unit.trim() === other.unit.trim()
-		);
-	});
+	return a.every(
+		(item, index) =>
+			item.name.trim() === b[index].name.trim() &&
+			item.quantity === b[index].quantity &&
+			item.unit.trim() === b[index].unit.trim()
+	);
 }
 
 export function hasIngredientsOrServingsChanged(
@@ -411,24 +460,39 @@ export type DraftValidationResult =
 
 export function validateRecipeDraft(
 	draft: Recipe,
-	options?: { baseline?: RecipeDraftBaseline | null; assumptions?: string[] }
+	options?: {
+		baseline?: RecipeDraftBaseline | null;
+		assumptions?: string[];
+		tagsText?: string;
+	}
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
-	const resolvedIngredients = Array.isArray(draft.ingredients)
-		? draft.ingredients.map((item) => {
-				const parsedQuantity = parseIngredientQuantity(item.quantity);
-				return {
-					...item,
-					name: typeof item.name === 'string' ? item.name.trim() : '',
-					quantity: parsedQuantity ?? Number.NaN,
-					unit: typeof item.unit === 'string' ? item.unit.trim() : ''
-				};
-			})
+	const image = typeof draft.image === 'string' ? draft.image.trim() : '';
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	const tags =
+		options?.tagsText !== undefined
+			? parseDraftTags(options.tagsText)
+			: Array.isArray(draft.tags)
+				? [
+						...new Set(
+							draft.tags.map((tag) => (typeof tag === 'string' ? tag.trim() : '')).filter(Boolean)
+						)
+					]
+				: [];
+	const ingredients = Array.isArray(draft.ingredients)
+		? draft.ingredients.map((item) => ({
+				...item,
+				name: typeof item.name === 'string' ? item.name.trim() : '',
+				unit: typeof item.unit === 'string' ? item.unit.trim() : ''
+			}))
 		: [];
 	const steps = Array.isArray(draft.steps)
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
 		: [];
 	const nutritionValid = isValidNutrition(draft.nutrition);
+	const imageValid = !image || COVER_PATH.test(image) || isPublicHttpsUrl(image);
+	const sourceValid = !source || isPublicHttpsUrl(source);
+	const tagsValid = tags.length <= 30 && tags.every((tag) => tag.length <= 100);
 	const coreValid =
 		title.length >= 1 &&
 		title.length <= 200 &&
@@ -438,21 +502,25 @@ export function validateRecipeDraft(
 		draft.cuisine.length <= 100 &&
 		typeof draft.difficulty === 'string' &&
 		draft.difficulty.length <= 80 &&
+		imageValid &&
+		sourceValid &&
+		tagsValid &&
 		typeof draft.time === 'number' &&
 		Number.isInteger(draft.time) &&
 		draft.time >= 1 &&
 		draft.time <= MAX_COOKING_TIME &&
 		isValidServings(draft.servings) &&
-		resolvedIngredients.length >= 1 &&
-		resolvedIngredients.length <= MAX_DRAFT_INGREDIENTS &&
-		resolvedIngredients.every(
+		ingredients.length >= 1 &&
+		ingredients.length <= MAX_DRAFT_INGREDIENTS &&
+		ingredients.every(
 			(item) =>
 				item.name.length >= 1 &&
 				item.name.length <= 100 &&
 				item.unit.length >= 1 &&
 				item.unit.length <= 40 &&
+				typeof item.quantity === 'number' &&
 				Number.isFinite(item.quantity) &&
-				item.quantity > 0 &&
+				item.quantity >= MIN_INGREDIENT_QUANTITY &&
 				item.quantity <= MAX_INGREDIENT_QUANTITY
 		) &&
 		steps.length >= 1 &&
@@ -462,10 +530,10 @@ export function validateRecipeDraft(
 	if (!coreValid || !nutritionValid) {
 		const error =
 			!coreValid && !nutritionValid
-				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
+				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities (0.000001–1,000,000), cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,
@@ -473,16 +541,19 @@ export function validateRecipeDraft(
 		};
 	}
 
-	const ingredients = resolvedIngredients;
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const { source: _rawSource, ...restDraft } = draft;
 	return {
 		ok: true,
 		recipe: {
-			...draft,
+			...restDraft,
+			...(source ? { source } : {}),
 			title,
 			description: draft.description.trim().slice(0, 10_000),
+			image,
 			cuisine: draft.cuisine.trim().slice(0, 100),
 			difficulty: draft.difficulty.trim().slice(0, 80),
+			tags,
 			ingredients,
 			steps,
 			nutrition: { ...draft.nutrition },

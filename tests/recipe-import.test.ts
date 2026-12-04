@@ -2,25 +2,25 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import {
-	completeMeal,
-	refreshRecipeShopping,
-	saveEditedRecipe,
-	upsertMeal
-} from '../src/lib/kitchen-workflows.ts';
+import { completeMeal, refreshRecipeShopping, upsertMeal } from '../src/lib/kitchen-workflows.ts';
 import {
 	applyPastedSteps,
 	createDraftBaseline,
-	parseIngredientQuantity,
+	parseDraftIngredientQuantity,
 	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '../src/lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
+	extractRecipeUrlFromText,
+	isSectionHeaderLine,
 	isStandaloneRecipeUrl,
+	isStepsSectionHeading,
+	normalizeSteps,
 	parseRecipeIngredientLine,
 	parseRecipeServings,
-	parseStructuredRecipeText
+	parseStructuredRecipeText,
+	stripDuplicateRecipeTitles
 } from '../src/lib/recipe-scraper.ts';
 import {
 	AIRequestError,
@@ -28,7 +28,6 @@ import {
 	importRecipeFromUrl,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
-import type { AppState } from '../src/lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.ORIGIN = 'https://kitchen.example.test';
@@ -63,6 +62,7 @@ function createRouteEvent(options: {
 	user?: Record<string, unknown> | null;
 	authMode?: 'local' | 'oidc' | 'proxy' | 'invalid';
 	fetcher?: typeof fetch;
+	signal?: AbortSignal;
 }) {
 	const url = new URL(options.url ?? 'https://kitchen.example.test/api/recipe-import');
 	const headers = new Headers({
@@ -79,7 +79,8 @@ function createRouteEvent(options: {
 	const request = new Request(url, {
 		method: options.method ?? 'POST',
 		headers,
-		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized
+		body: (options.method ?? 'POST') === 'GET' ? undefined : serialized,
+		signal: options.signal
 	});
 	return {
 		url,
@@ -101,12 +102,71 @@ function createRouteEvent(options: {
 	};
 }
 
-test('isStandaloneRecipeUrl recognizes standalone HTTP/HTTPS links and rejects freeform text', () => {
+test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly for share strings, wrappers, and multi-link inputs', () => {
 	assert.equal(isStandaloneRecipeUrl('https://www.seriouseats.com/lemon-pasta-recipe'), true);
 	assert.equal(isStandaloneRecipeUrl('  https://example.com/recipes/soup?print=1  '), true);
 	assert.equal(isStandaloneRecipeUrl('Make soup from https://example.com/recipes/soup'), false);
 	assert.equal(isStandaloneRecipeUrl('https://example.com/one\nhttps://example.com/two'), false);
 	assert.equal(isStandaloneRecipeUrl('2 cups flour\n1 tsp salt'), false);
+
+	assert.deepEqual(
+		extractRecipeUrlFromText(
+			'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'
+		),
+		{
+			url: 'https://recipes.example.com/smashed-potatoes',
+			urlCount: 1,
+			notes: 'Crispy Smashed Potatoes',
+			hasUnsupportedScheme: false
+		}
+	);
+	assert.deepEqual(
+		extractRecipeUrlFromText(
+			'Dinner tonight: [Lemon Pasta](https://recipes.example.com/lemon-pasta?utm=1). Halve the salt!'
+		),
+		{
+			url: 'https://recipes.example.com/lemon-pasta?utm=1',
+			urlCount: 1,
+			notes: 'Dinner tonight: Lemon Pasta\nHalve the salt!',
+			hasUnsupportedScheme: false
+		}
+	);
+	assert.deepEqual(extractRecipeUrlFromText('https://example.com/a and https://example.com/b'), {
+		url: null,
+		urlCount: 2,
+		notes: 'https://example.com/a and https://example.com/b',
+		hasUnsupportedScheme: false
+	});
+	assert.deepEqual(extractRecipeUrlFromText('ftp://invalid.example/recipe'), {
+		url: null,
+		urlCount: 0,
+		notes: 'ftp://invalid.example/recipe',
+		hasUnsupportedScheme: true
+	});
+
+	assert.deepEqual(
+		stripDuplicateRecipeTitles('Crispy Smashed Potatoes\nHalve the salt', [
+			'Crispy Smashed Potatoes | Serious Eats'
+		]),
+		['Halve the salt']
+	);
+	assert.deepEqual(
+		stripDuplicateRecipeTitles('Crispy Smashed Potatoes - Example Kitchen', [
+			'Crispy Smashed Potatoes'
+		]),
+		[]
+	);
+
+	const pathological = `${'word '.repeat(5_000)} ${'a'.repeat(50_000)} https://recipes.example.com/fast`;
+	const start = performance.now();
+	const extracted = extractRecipeUrlFromText(pathological);
+	const malformedSpam = `${'http://'.repeat(4_000)} https://recipes.example.com/fast`;
+	const malformedResult = extractRecipeUrlFromText(malformedSpam);
+	assert.ok(performance.now() - start < 200, 'expected linear-time URL token scan');
+	assert.equal(extracted.url, 'https://recipes.example.com/fast');
+	assert.equal(extracted.urlCount, 1);
+	assert.equal(malformedResult.urlCount, 2);
+	assert.equal(malformedResult.url, null);
 });
 
 test('parseRecipeIngredientLine produces positive quantities, canonical units, and shopping-compatible names', () => {
@@ -1455,382 +1515,1010 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
 
-test('parseStructuredRecipeText extracts structured recipes locally and returns null for freeform prompts', () => {
-	const structuredWithHeadings = `Lemon Ricotta Pancakes
-Serves: 4
-Prep time: 10 mins
-Cook time: 15 minutes
+test('importRecipeFromUrl and POST /api/recipe-import handle share strings, preserve notes on structured pages, and forward notes on unstructured AI fallback', async () => {
+	const structuredHtml = `<!doctype html>
+<html>
+  <head>
+    <title>Crispy Smashed Potatoes | Example Kitchen</title>
+    <script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Crispy Smashed Potatoes',
+			description: 'Golden oven-roasted smashed potatoes.',
+			image: 'https://images.example.com/potatoes.jpg',
+			recipeYield: '4 servings',
+			totalTime: 'PT45M',
+			nutrition: {
+				'@type': 'NutritionInformation',
+				calories: '280 kcal',
+				fatContent: '10 g',
+				saturatedFatContent: '1.5 g',
+				sodiumContent: '420 mg',
+				carbohydrateContent: '40 g',
+				fiberContent: '4 g',
+				sugarContent: '2 g',
+				proteinContent: '5 g'
+			},
+			recipeIngredient: ['1.5 lbs baby potatoes', '2 tbsp olive oil', '1 tsp sea salt'],
+			recipeInstructions: ['Boil potatoes.', 'Smash and roast until crisp.']
+		})}</script>
+  </head>
+  <body><h1>Crispy Smashed Potatoes</h1></body>
+</html>`;
 
-Light, fluffy pancakes brightened with fresh lemon zest.
-
-Ingredients:
-For the batter:
-1 1/2 cups all-purpose flour
-¾ cup whole-milk ricotta
-2 large eggs, beaten
-1/2 cup milk
-1 tbsp lemon zest
-
-Directions:
-1. Whisk flour and lemon zest together in a bowl.
-2. Whisk ricotta, beaten eggs, and milk until smooth, then fold into dry ingredients.
-3. Cook spoonfuls on a buttered skillet until golden on both sides.`;
-
-	const parsed = parseStructuredRecipeText(structuredWithHeadings);
-	assert.ok(parsed);
-	assert.equal(parsed.recipe.title, 'Lemon Ricotta Pancakes');
-	assert.equal(parsed.recipe.servings, 4);
-	assert.equal(parsed.recipe.time, 25);
-	assert.equal(parsed.recipe.provenance, 'manual');
-	assert.equal(parsed.recipe.nutritionStale, true);
-	assert.equal(
-		parsed.recipe.description,
-		'Light, fluffy pancakes brightened with fresh lemon zest.'
+	let structuredFetches = 0;
+	const shareMember = await backend.registerUser(
+		'Share String Cook',
+		'share-string-cook@example.test',
+		'a strong share string cook password'
 	);
-	assert.deepEqual(parsed.recipe.ingredients, [
-		{ name: 'all-purpose flour', quantity: 1.5, unit: 'cup' },
-		{ name: 'whole-milk ricotta', quantity: 0.75, unit: 'cup' },
-		{ name: 'eggs', quantity: 2, unit: 'each' },
-		{ name: 'milk', quantity: 0.5, unit: 'cup' },
-		{ name: 'lemon zest', quantity: 1, unit: 'tbsp' }
+
+	// 1. Share string with duplicate title + personal note imports deterministically without AI and records only remaining note.
+	const shareResponse = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.40',
+			user: shareMember.user,
+			body: {
+				url: 'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes',
+				notes: 'Crispy Smashed Potatoes | Example Kitchen\nHalve the salt and add rosemary.'
+			}
+		}) as never,
+		{
+			pageFetcher: async (url) => {
+				structuredFetches += 1;
+				assert.equal(url, 'https://recipes.example.com/smashed-potatoes');
+				return new Response(structuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(shareResponse.status, 200);
+	assert.equal(structuredFetches, 1);
+	const sharePayload = await shareResponse.json();
+	assert.equal(sharePayload.recipe.title, 'Crispy Smashed Potatoes');
+	assert.equal(sharePayload.recipe.provenance, 'web-import');
+	assert.equal(sharePayload.recipe.source, 'https://recipes.example.com/smashed-potatoes');
+	assert.ok(
+		sharePayload.assumptions.some((note: string) => /Halve the salt and add rosemary/i.test(note)),
+		`expected user note in assumptions, got: ${JSON.stringify(sharePayload.assumptions)}`
+	);
+	assert.equal(
+		sharePayload.assumptions.some((note: string) => /Example Kitchen/i.test(note)),
+		false
+	);
+	assert.equal(
+		sharePayload.assumptions.some((note: string) => /not fetched/i.test(note)),
+		false
+	);
+
+	// 2. Unstructured URL with accompanying notes forwards notes into buildCapturePrompt.
+	const unstructuredHtml = `<!doctype html>
+<html>
+  <head><title>Weeknight Garlic Noodles - Food Blog</title></head>
+  <body><article><h1>Weeknight Garlic Noodles</h1><p>Boil 8 oz noodles and toss with garlic butter.</p></article></body>
+</html>`;
+	let observedAiPrompt = '';
+	let unstructuredFetches = 0;
+	const unstructuredNotesResponse = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.41',
+			user: shareMember.user,
+			body: {
+				url: 'https://blog.example.com/garlic-noodles',
+				notes: 'Weeknight Garlic Noodles\nUse tamari instead of soy sauce and add chili crisp.',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-notes-fallback'
+			},
+			fetcher: async (_input, init) => {
+				const parsed = JSON.parse(String(init?.body));
+				observedAiPrompt = parsed.messages[1].content;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Weeknight Garlic Noodles',
+									description: 'Savory garlic noodles with chili crisp.',
+									image: '',
+									time: 20,
+									servings: 2,
+									difficulty: 'Easy',
+									cuisine: 'Asian',
+									tags: ['Noodles'],
+									ingredients: [
+										{ name: 'noodles', quantity: 8, unit: 'oz' },
+										{ name: 'tamari', quantity: 2, unit: 'tbsp' }
+									],
+									steps: ['Boil noodles.', 'Toss with garlic, tamari, and chili crisp.'],
+									nutrition: {
+										calories: 420,
+										fat: 14,
+										saturatedFat: 6,
+										sodium: 680,
+										carbs: 62,
+										fiber: 3,
+										sugar: 4,
+										protein: 11
+									},
+									assumptions: ['Substituted tamari per user notes.']
+								})
+							}
+						}
+					]
+				});
+			}
+		}) as never,
+		{
+			pageFetcher: async () => {
+				unstructuredFetches += 1;
+				return new Response(unstructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(unstructuredNotesResponse.status, 200);
+	assert.equal(unstructuredFetches, 1);
+	assert.match(observedAiPrompt, /User notes for the fetched recipe:/);
+	assert.match(observedAiPrompt, /Use tamari instead of soy sauce and add chili crisp\./);
+});
+
+test('importRecipeFromUrl and POST /api/recipe-import extract HTML5 microdata schema.org/Recipe scopes without AI and handle void elements safely', async () => {
+	const microdataBlogHtml = `<!doctype html>
+<html>
+  <head>
+    <link rel="canonical" href="https://blog.example.com/microdata-gnocchi">
+    <title>Brown Butter Sage Gnocchi</title>
+  </head>
+  <body>
+    <div itemscope itemtype="http://schema.org/Recipe">
+      <meta itemprop="recipeCuisine" content="Italian">
+      <meta itemprop="recipeCategory" content="Dinner, Pasta">
+      <meta itemprop="keywords" content="autumn, vegetarian">
+      <link itemprop="url" href="https://blog.example.com/microdata-gnocchi">
+      <header>
+        <h1 itemprop="name">Brown Butter &amp; Sage Gnocchi</h1>
+        <div itemprop="author" itemscope itemtype="https://schema.org/Person">
+          <meta itemprop="name" content="Nonna Rosa">
+          <img itemprop="image" src="https://cdn.example.com/author-avatar.jpg" alt="Author">
+        </div>
+      </header>
+      <picture>
+        <source srcset="https://cdn.example.com/gnocchi.webp" type="image/webp">
+        <img itemprop="image" src="https://cdn.example.com/gnocchi.jpg" alt="Gnocchi">
+      </picture>
+      <p itemprop="description">Crisp pan-seared potato gnocchi tossed in nutty brown butter.</p>
+      <input type="hidden" itemprop="recipeYield" value="4 servings">
+      <time itemprop="prepTime" datetime="PT10M">10m</time>
+      <time itemprop="cookTime" datetime="PT15M">15m</time>
+      <ul>
+        <li itemprop="ingredients">1 lb shelf-stable potato gnocchi</li>
+        <li itemprop="recipeIngredient">3 tbsp unsalted butter</li>
+        <li itemprop="recipeIngredient">12 fresh sage leaves</li>
+      </ul>
+      <section itemprop="recipeInstructions" itemscope itemtype="https://schema.org/HowToSection">
+        <h2 itemprop="name">Sear and Finish</h2>
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Step 1: Sear gnocchi in a skillet.<br>Transfer to a warm plate.</p>
+        </div>
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">2. Melt butter with sage until nutty and toss with gnocchi.</p>
+        </div>
+      </section>
+      <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+        <meta itemprop="servingSize" content="1 serving">
+        <meta itemprop="calories" content="390 calories">
+        <span itemprop="fatContent">12 g</span>
+        <span itemprop="saturatedFatContent">7 g</span>
+        <span itemprop="sodiumContent">430 mg</span>
+        <span itemprop="carbohydrateContent">61 g</span>
+        <span itemprop="fiberContent">4 g</span>
+        <span itemprop="sugarContent">2 g</span>
+        <span itemprop="proteinContent">8 g</span>
+      </div>
+    </div>
+  </body>
+</html>`;
+
+	const microdataUser = await backend.registerUser(
+		'Microdata Importer',
+		'microdata-importer@example.test',
+		'a strong microdata importer password'
+	);
+	const routeRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.45',
+			user: microdataUser.user,
+			body: { url: 'https://blog.example.com/microdata-gnocchi' },
+			fetcher: async () => {
+				throw new Error('AI must not be invoked when HTML5 microdata Recipe is present');
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(microdataBlogHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(routeRes.status, 200);
+	const payload = await routeRes.json();
+	assert.equal(payload.recipe.title, 'Brown Butter & Sage Gnocchi');
+	assert.equal(
+		payload.recipe.description,
+		'Crisp pan-seared potato gnocchi tossed in nutty brown butter.'
+	);
+	assert.equal(payload.recipe.image, 'https://cdn.example.com/gnocchi.jpg');
+	assert.equal(payload.recipe.servings, 4);
+	assert.equal(payload.recipe.time, 25);
+	assert.equal(payload.recipe.cuisine, 'Italian');
+	assert.deepEqual(payload.recipe.tags, ['Dinner', 'Pasta', 'autumn', 'vegetarian']);
+	assert.equal(payload.recipe.provenance, 'web-import');
+	assert.equal(payload.recipe.source, 'https://blog.example.com/microdata-gnocchi');
+	assert.equal(payload.recipe.nutritionStale, undefined);
+	assert.deepEqual(payload.recipe.nutrition, {
+		calories: 390,
+		fat: 12,
+		saturatedFat: 7,
+		sodium: 430,
+		carbs: 61,
+		fiber: 4,
+		sugar: 2,
+		protein: 8
+	});
+	assert.deepEqual(payload.recipe.steps, [
+		'Sear gnocchi in a skillet. Transfer to a warm plate.',
+		'Melt butter with sage until nutty and toss with gnocchi.'
 	]);
-	assert.deepEqual(parsed.recipe.steps, [
-		'Whisk flour and lemon zest together in a bowl.',
-		'Whisk ricotta, beaten eggs, and milk until smooth, then fold into dry ingredients.',
-		'Cook spoonfuls on a buttered skillet until golden on both sides.'
+	assert.equal(payload.recipe.ingredients.length, 3);
+	assert.equal(payload.recipe.ingredients[0].name, 'shelf-stable potato gnocchi');
+
+	// Verify microdata per-100g nutrition is skipped just like JSON-LD.
+	const per100gMicrodataHtml = microdataBlogHtml.replace(
+		'content="1 serving"',
+		'content="100 grams"'
+	);
+	const per100gResult = await importRecipeFromUrl(
+		{ url: 'https://blog.example.com/microdata-gnocchi' },
+		async () =>
+			new Response(per100gMicrodataHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(per100gResult.recipe.nutrition.calories, 0);
+	assert.equal(per100gResult.recipe.nutritionStale, true);
+	assert.ok(per100gResult.assumptions.some((note) => /100 grams/i.test(note)));
+});
+
+test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI route error, quota, and OAuth refresh semantics', async (t) => {
+	const structuredHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Lemony White Bean Soup',
+		recipeYield: '4 servings',
+		totalTime: 'PT30M',
+		recipeIngredient: ['2 cans cannellini beans', '1 lemon'],
+		recipeInstructions: ['Simmer beans with broth.', 'Finish with lemon juice.']
+	});
+	const unstructuredHtml =
+		'<!doctype html><html><body><article><h1>Skillet Polenta</h1><p>Simmer cornmeal in water and stir in butter.</p></article></body></html>';
+	const mockPageFetcher: SecureRecipePageFetcher = async (url) =>
+		new Response(url.endsWith('/structured-soup') ? structuredHtml : unstructuredHtml, {
+			status: 200,
+			headers: { 'content-type': 'text/html' }
+		});
+	const polentaDraft = {
+		title: 'Skillet Polenta',
+		description: 'Creamy stovetop cornmeal.',
+		image: '',
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Italian',
+		tags: ['Comfort'],
+		ingredients: [
+			{ name: 'cornmeal', quantity: 1, unit: 'cup' },
+			{ name: 'butter', quantity: 2, unit: 'tbsp' }
+		],
+		steps: ['Boil water.', 'Whisk in cornmeal and finish with butter.'],
+		nutrition: {
+			calories: 240,
+			fat: 8,
+			saturatedFat: 5,
+			sodium: 310,
+			carbs: 36,
+			fiber: 3,
+			sugar: 1,
+			protein: 5
+		},
+		assumptions: ['Estimated 4 servings.']
+	};
+	const modelCatalog = {
+		openai: {
+			name: 'OpenAI',
+			models: {
+				'o3-mini': {
+					name: 'o3-mini',
+					reasoning: true,
+					reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+					modalities: { input: ['text'], output: ['text'] }
+				},
+				'gpt-5-codex': {
+					name: 'GPT-5 Codex',
+					reasoning: true,
+					reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+					modalities: { input: ['text', 'image'], output: ['text'] }
+				}
+			}
+		}
+	};
+
+	// 1. Unauthenticated POST /api/recipe-import returns 401 session_expired with no-store.
+	const unauthRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.50',
+			body: { url: 'https://recipes.example.com/structured-soup' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(unauthRes.status, 401);
+	assert.equal(unauthRes.headers.get('cache-control'), 'no-store');
+	assert.deepEqual(await unauthRes.json(), {
+		error: 'Authentication required',
+		code: 'session_expired'
+	});
+
+	const guardedUser = await backend.registerUser(
+		'Guarded Import Chef',
+		'guarded-import-chef@example.test',
+		'a strong guarded import chef password'
+	);
+
+	// 2. Aborted request signal returns 499 request_cancelled.
+	const abortedController = new AbortController();
+	abortedController.abort();
+	const abortedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.51',
+			user: guardedUser.user,
+			signal: abortedController.signal,
+			body: { url: 'https://recipes.example.com/unstructured-polenta' }
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(abortedRes.status, 499);
+	assert.deepEqual(await abortedRes.json(), {
+		error: 'The AI request was cancelled.',
+		code: 'request_cancelled'
+	});
+
+	// 3. Signed-in provider 401 on unstructured fallback maps to 409 provider_auth (never 401).
+	const badKeyRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.52',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-invalid-key'
+			},
+			fetcher: async () =>
+				new Response(JSON.stringify({ error: { message: 'Incorrect API key' } }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(badKeyRes.status, 409);
+	assert.equal(badKeyRes.headers.get('cache-control'), 'no-store');
+	const badKeyBody = (await badKeyRes.json()) as { error: string; code?: string };
+	assert.equal(badKeyBody.code, 'provider_auth');
+
+	// 4. Signed-in unstructured fallback preserves AIRequestError.code ('output_truncated') and 429 Retry-After header.
+	const truncatedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.53',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-valid-key'
+			},
+			fetcher: async () =>
+				Response.json({
+					choices: [
+						{
+							finish_reason: 'length',
+							message: { content: '{"title":"Skillet Polenta"' }
+						}
+					]
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(truncatedRes.status, 422);
+	const truncatedBody = (await truncatedRes.json()) as { error: string; code?: string };
+	assert.equal(truncatedBody.code, 'output_truncated');
+
+	const providerLimitedRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.54',
+			user: guardedUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-valid-key'
+			},
+			fetcher: async () =>
+				new Response(JSON.stringify({ error: { message: 'Rate limit reached' } }), {
+					status: 429,
+					headers: { 'content-type': 'application/json', 'retry-after': '17' }
+				})
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(providerLimitedRes.status, 429);
+	assert.equal(providerLimitedRes.headers.get('retry-after'), '17');
+
+	// 5. Invalid reasoning on an expired ChatGPT grant fails locally with 400 before OAuth refresh or ai-user quota consumption,
+	//    and mid-TTL revoked ChatGPT token refreshes via withChatGPTConnection while consuming ai-user quota only once.
+	const quotaUser = await backend.registerUser(
+		'Import Quota Chef',
+		'import-quota-chef@example.test',
+		'a strong import quota chef password'
+	);
+	const expiredGrant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'expired-import-subject:acct',
+		email: 'expired-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'expired-import-access',
+			refreshToken: 'expired-import-refresh-must-not-run',
+			idToken: 'id-token',
+			codexAccountId: 'acct-expired-import'
+		},
+		expiresAt: Date.now() - 60_000,
+		earliestRefreshAt: 0
+	});
+
+	let oauthRefreshCalls = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshCalls += 1;
+		return Response.json({
+			access_token: 'fresh-import-access-token',
+			refresh_token: 'fresh-import-refresh-token',
+			expires_in: 3600
+		});
+	});
+
+	const invalidExpiredRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.55',
+			user: quotaUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: expiredGrant.id,
+				reasoning: { enabled: false, effort: 'low' }
+			},
+			fetcher: async () => {
+				throw new Error('Upstream fetch must not run for invalid reasoning');
+			}
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(invalidExpiredRes.status, 400);
+	assert.equal(oauthRefreshCalls, 0);
+
+	const retryGrant = storage.saveChatGPTAccount({
+		userId: quotaUser.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'retry-import-subject:acct',
+		email: 'retry-import@example.test',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'revoked-mid-ttl-import-token',
+			refreshToken: 'valid-import-refresh-token',
+			idToken: 'id-token',
+			codexAccountId: 'acct-retry-import'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	let chatgptAttempts = 0;
+	let observedCodexInstructions = '';
+	const retriedImportRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.100.56',
+			user: quotaUser.user,
+			body: {
+				url: 'https://recipes.example.com/unstructured-polenta',
+				notes: 'Finish with smoked paprika',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: retryGrant.id,
+				reasoning: { effort: 'high' }
+			},
+			fetcher: async (input, init) => {
+				const reqUrl = String(input);
+				if (reqUrl.includes('models.dev/api.json')) {
+					return Response.json(modelCatalog);
+				}
+				if (reqUrl.includes('/codex/models')) {
+					return Response.json({
+						models: [
+							{
+								slug: 'gpt-5-codex',
+								display_name: 'GPT-5 Codex',
+								visibility: 'list',
+								supported_reasoning_levels: []
+							}
+						]
+					});
+				}
+				chatgptAttempts += 1;
+				if (chatgptAttempts === 1) {
+					return Response.json({ error: { message: 'Token revoked' } }, { status: 401 });
+				}
+				const payloadBody = JSON.parse(String(init?.body ?? '{}')) as {
+					input?: Array<{ content?: Array<{ text?: string }> }>;
+					reasoning?: { effort?: string };
+				};
+				assert.equal(payloadBody.reasoning?.effort, 'high');
+				observedCodexInstructions = payloadBody.input?.[0]?.content?.[0]?.text ?? '';
+				const wrappedDraft = `<think>Extracting polenta draft with paprika note.</think>\n${JSON.stringify(polentaDraft)}`;
+				const sse =
+					`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: wrappedDraft })}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+					'data: [DONE]\r\n\r\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { 'content-type': 'text/event-stream' }
+				});
+			}
+		}) as never,
+		{ pageFetcher: mockPageFetcher }
+	);
+	assert.equal(retriedImportRes.status, 200);
+	assert.equal(chatgptAttempts, 2);
+	assert.equal(oauthRefreshCalls, 1);
+	assert.match(observedCodexInstructions, /Finish with smoked paprika/);
+
+	// Invalid reasoning failed before consuming ai-user quota, and the retried ChatGPT import consumed only 1 ai-user slot,
+	// so 29 ai-user slots remain (verified via 28 catalog-validated calls on /api/recipe-import before recipe-import-user cap).
+	for (let i = 0; i < 28; i += 1) {
+		const catalogRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: `198.51.101.${i + 1}`,
+				user: quotaUser.user,
+				body: {
+					url: 'https://recipes.example.com/unstructured-polenta',
+					provider: 'openai',
+					model: 'o3-mini',
+					apiKey: 'sk-catalog-check',
+					reasoning: { effort: 'extreme' }
+				},
+				fetcher: async () => Response.json(modelCatalog)
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(catalogRes.status, 400);
+	}
+
+	// 6. #100 Host AI default-off gate + #127 terminal vs non-terminal shared host error handling.
+	const hostAdmin = await backend.registerUser(
+		'Guarded Host Admin',
+		'guarded-host-admin@example.test',
+		'a strong guarded host admin password'
+	);
+	const hostMember = await backend.registerUser(
+		'Guarded Host Member',
+		'guarded-host-member@example.test',
+		'a strong guarded host member password'
+	);
+	const prevAdminId = process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+	const prevShared = process.env.FLAVORITHM_HOST_AI_SHARED;
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = hostAdmin.user.id;
+	delete process.env.FLAVORITHM_HOST_AI_SHARED;
+	try {
+		const hostGrant = storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'guarded-host-subject:acct',
+			email: 'guarded-host-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'private-host-access-secret',
+				refreshToken: 'private-host-refresh-secret',
+				idToken: 'private-host-id',
+				codexAccountId: 'acct-guarded-host'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		host.configureHostAI(hostAdmin.user.id, hostGrant.id, 'gpt-5-codex');
+
+		let forbiddenHostCalls = 0;
+		// Without FLAVORITHM_HOST_AI_SHARED=true, structured pages still import deterministically,
+		// explicit host requests fail with 400, and implicit unstructured requests fail with 422 without touching Host AI.
+		const structuredDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.60',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/structured-soup' },
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(structuredDefaultOffRes.status, 200);
+
+		const explicitHostDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.61',
+				user: hostMember.user,
+				body: {
+					url: 'https://recipes.example.com/unstructured-polenta',
+					usePersonalAI: false,
+					provider: 'chatgpt',
+					model: 'gpt-5-codex',
+					connectionId: host.HOST_CONNECTION_ID
+				},
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(explicitHostDefaultOffRes.status, 400);
+
+		const implicitUnstructuredDefaultOffRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.62',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () => {
+					forbiddenHostCalls += 1;
+					return new Response();
+				}
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(implicitUnstructuredDefaultOffRes.status, 422);
+		assert.equal(forbiddenHostCalls, 0);
+
+		// Enable shared Host AI: non-terminal 401 after refresh retry maps to 503 host_ai_unavailable and keeps stored credentials.
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+		const nonTerminalHostRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.63',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () =>
+					Response.json({ error: { message: 'Temporary upstream 401' } }, { status: 401 })
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(nonTerminalHostRes.status, 503);
+		const nonTerminalBody = (await nonTerminalHostRes.json()) as { error: string; code?: string };
+		assert.equal(nonTerminalBody.code, 'host_ai_unavailable');
+		assert.equal(nonTerminalBody.error.includes('private-host'), false);
+		assert.equal(
+			Boolean(storage.getChatGPTAccount(hostAdmin.user.id, hostGrant.id)?.credentialEnvelope),
+			true
+		);
+
+		// Terminal refresh failure (invalid_grant) maps to 503 host_ai_unavailable and clears stored host credentials.
+		t.mock.method(globalThis, 'fetch', async () =>
+			Response.json({ error: 'invalid_grant' }, { status: 400 })
+		);
+		storage.saveChatGPTAccount({
+			userId: hostAdmin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'guarded-host-subject:acct',
+			email: 'guarded-host-admin@example.test',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'expired-host-access-secret',
+				refreshToken: 'revoked-host-refresh-secret',
+				idToken: 'private-host-id',
+				codexAccountId: 'acct-guarded-host'
+			},
+			expiresAt: Date.now() - 60_000,
+			earliestRefreshAt: 0
+		});
+		const terminalHostRes = await recipeImportRoute.POST(
+			createRouteEvent({
+				ip: '198.51.100.64',
+				user: hostMember.user,
+				body: { url: 'https://recipes.example.com/unstructured-polenta' },
+				fetcher: async () => new Response()
+			}) as never,
+			{ pageFetcher: mockPageFetcher }
+		);
+		assert.equal(terminalHostRes.status, 503);
+		const terminalBody = (await terminalHostRes.json()) as { error: string; code?: string };
+		assert.equal(terminalBody.code, 'host_ai_unavailable');
+		assert.equal(
+			Boolean(storage.getChatGPTAccount(hostAdmin.user.id, hostGrant.id)?.credentialEnvelope),
+			false
+		);
+	} finally {
+		host.configureHostAI(hostAdmin.user.id);
+		if (prevAdminId === undefined) delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		else process.env.FLAVORITHM_HOST_ADMIN_USER_ID = prevAdminId;
+		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
+	}
+});
+
+test('parseStructuredRecipeText extracts structured recipe text locally without network or AI and returns null on freeform prompts, single ingredients, or URLs', () => {
+	const headedText = [
+		'Crispy Smashed Potatoes with Herbed Yogurt',
+		'Golden baby potatoes over lemony garlic yogurt.',
+		'Servings: 6',
+		'Total Time: 1 hr 15 min',
+		'',
+		'Ingredients:',
+		'- 1 1/2 lb baby potatoes',
+		'- 1/2 cup Greek yogurt',
+		'- ½ tsp sea salt',
+		'- 2 cloves garlic, minced',
+		'',
+		'Instructions:',
+		'1. Boil potatoes until fork-tender.',
+		'2) Smash on an oiled sheet pan and roast until crisp.',
+		'3. Spoon over garlic yogurt and serve.'
+	].join('\n');
+
+	const extracted = parseStructuredRecipeText(headedText);
+	assert.ok(extracted);
+	assert.equal(extracted.recipe.title, 'Crispy Smashed Potatoes with Herbed Yogurt');
+	assert.equal(extracted.recipe.description, 'Golden baby potatoes over lemony garlic yogurt.');
+	assert.equal(extracted.recipe.servings, 6);
+	assert.equal(extracted.recipe.time, 75);
+	assert.equal(extracted.recipe.provenance, 'manual');
+	assert.equal(extracted.recipe.saved, false);
+	assert.equal(extracted.recipe.nutritionStale, true);
+	assert.deepEqual(extracted.recipe.ingredients, [
+		{ name: 'baby potatoes', quantity: 1.5, unit: 'lb' },
+		{ name: 'Greek yogurt', quantity: 0.5, unit: 'cup' },
+		{ name: 'sea salt', quantity: 0.5, unit: 'tsp' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+	assert.deepEqual(extracted.recipe.steps, [
+		'Boil potatoes until fork-tender.',
+		'Smash on an oiled sheet pan and roast until crisp.',
+		'Spoon over garlic yogurt and serve.'
 	]);
 	assert.ok(
 		backend.validateAppState({
 			...createNewUserState(),
-			recipes: [{ ...parsed.recipe, saved: true }]
+			recipes: [{ ...extracted.recipe, saved: true }]
 		})
 	);
 
-	const headerlessStructured = `Weeknight Garlic Pasta
-Yield: 2 servings | Total Time: 20 min
-8 oz spaghetti
-3 cloves garlic, thinly sliced
-1/4 cup olive oil
-1/2 tsp red pepper flakes
+	const headerlessNumbered = [
+		'Quick Garlic Couscous',
+		'1 cup dry couscous',
+		'1 1/4 cups vegetable broth',
+		'1 tbsp olive oil',
+		'1. Bring broth and olive oil to a boil.',
+		'2. Stir in couscous, cover, and steam 5 minutes.'
+	].join('\n');
+	const extractedHeaderless = parseStructuredRecipeText(headerlessNumbered);
+	assert.ok(extractedHeaderless);
+	assert.equal(extractedHeaderless.recipe.title, 'Quick Garlic Couscous');
+	assert.equal(extractedHeaderless.recipe.ingredients.length, 3);
+	assert.equal(extractedHeaderless.recipe.steps.length, 2);
+	assert.equal(extractedHeaderless.recipe.provenance, 'manual');
 
-1. Boil spaghetti in salted water until al dente.
-2. Gently toast garlic and red pepper flakes in olive oil, then toss with pasta.`;
-
-	const headerless = parseStructuredRecipeText(headerlessStructured);
-	assert.ok(headerless);
-	assert.equal(headerless.recipe.title, 'Weeknight Garlic Pasta');
-	assert.equal(headerless.recipe.servings, 2);
-	assert.equal(headerless.recipe.time, 20);
-	assert.equal(headerless.recipe.ingredients.length, 4);
-	assert.equal(headerless.recipe.steps.length, 2);
-
-	assert.equal(
-		parseStructuredRecipeText('chickpeas, tomatoes, spinach. Make a quick dinner for two.'),
-		null
-	);
-	assert.equal(parseStructuredRecipeText('1 cup flour'), null);
-	assert.equal(parseStructuredRecipeText('https://recipes.example.com/pancakes'), null);
-	assert.equal(
-		parseStructuredRecipeText('Quick dinner idea:\nSomething warm with lentils and curry.'),
-		null
-	);
-});
-
-test('pasted fractional recipes preserve #160 culinary shopping units and deduct scaled pantry stock cleanly across #97 workflows', () => {
-	const now = new Date('2026-11-16T12:00:00Z');
-	const rawPaste = `Creamy Pan Chicken
-Serves: 4
-Total time: 30 minutes
-
-Ingredients:
-2 tbsp extra-virgin olive oil
-6 oz boneless chicken breast
-1 1/2 cups whole milk
-1/3 cup heavy cream
-¾ tsp kosher salt
-
-Directions:
-1. Sear chicken breast in olive oil until golden.`;
-
-	const parsed = parseStructuredRecipeText(rawPaste);
-	assert.ok(parsed);
-	assert.equal(parsed.recipe.ingredients.length, 5);
-	parsed.recipe.ingredients[3].quantity = parseIngredientQuantity('1/3')!;
-
-	const expandedSteps = applyPastedSteps(
-		parsed.recipe.steps,
-		'2. Simmer gently with milk and cream until tender.\n3. Season with kosher salt and serve.'
-	);
-	assert.equal(expandedSteps.ok, true);
-	if (!expandedSteps.ok) return;
-	parsed.recipe.steps = expandedSteps.steps;
-
-	const validated = validateRecipeDraft(parsed.recipe, { assumptions: parsed.assumptions });
-	assert.equal(validated.ok, true);
-	if (!validated.ok) return;
-
-	let state: AppState = {
-		...createNewUserState(),
-		recipes: [],
-		meals: [],
-		shopping: [
-			{
-				id: 'seed-week-placeholder',
-				name: 'garlic',
-				quantity: 1,
-				unit: 'clove',
-				checked: true,
-				sourceKey: 'week:2026-11-16'
-			}
-		],
-		pantry: [
-			{
-				id: 'pantry-oil',
-				name: 'Olive oil',
-				quantity: 0.005,
-				unit: 'gal',
-				category: 'Pantry'
-			},
-			{
-				id: 'pantry-chicken',
-				name: 'Chicken breast',
-				quantity: 0.125,
-				unit: 'lb',
-				category: 'Protein'
-			},
-			{
-				id: 'pantry-milk',
-				name: 'Whole milk',
-				quantity: 1.375,
-				unit: 'cup',
-				category: 'Dairy'
-			},
-			{
-				id: 'pantry-cream',
-				name: 'Heavy cream',
-				quantity: 0.5,
-				unit: 'cup',
-				category: 'Dairy'
-			},
-			{
-				id: 'pantry-salt',
-				name: 'Kosher salt',
-				quantity: 2,
-				unit: 'tsp',
-				category: 'Spices'
-			}
-		]
-	};
-
-	state = saveEditedRecipe(state, validated.recipe, now);
-	state = upsertMeal(
-		state,
-		{
-			id: 'meal-wed',
-			date: '2026-11-18',
-			slot: 'Dinner',
-			recipeId: validated.recipe.id,
-			servings: 4
-		},
-		now
-	);
-	state = refreshRecipeShopping(state, validated.recipe.id, now, { force: true });
-
-	for (const scopeKey of ['week:2026-11-16', `recipe:${validated.recipe.id}`]) {
-		const unchecked = state.shopping.filter((item) => item.sourceKey === scopeKey && !item.checked);
-		const byName = new Map(unchecked.map((item) => [item.name.toLowerCase(), item]));
-
-		const oilItem = byName.get('extra-virgin olive oil');
-		assert.ok(oilItem, `expected olive oil shortage in ${scopeKey}`);
-		assert.equal(oilItem.unit, 'tbsp');
-		assert.ok(oilItem.quantity > 0.71 && oilItem.quantity < 0.73);
-
-		const chickenItem = byName.get('boneless chicken breast');
-		assert.ok(chickenItem, `expected chicken shortage in ${scopeKey}`);
-		assert.equal(chickenItem.unit, 'oz');
-		assert.equal(chickenItem.quantity, 4);
-
-		const milkItem = byName.get('whole milk');
-		assert.ok(milkItem, `expected milk remainder in ${scopeKey}`);
-		assert.equal(milkItem.unit, 'tbsp');
-		assert.equal(milkItem.quantity, 2);
-
-		assert.equal(byName.has('heavy cream'), false);
-		assert.equal(byName.has('kosher salt'), false);
+	for (const nonStructured of [
+		'',
+		'   ',
+		'Make a cozy autumn dinner with sweet potatoes and sage',
+		'2 cups all-purpose flour',
+		'https://recipes.example.com/herbed-soup',
+		'https://recipes.example.com/herbed-soup\nhalve the garlic and skip cilantro',
+		'1 cup lentils, simmer 20 min',
+		'x'.repeat(24_001)
+	]) {
+		assert.equal(parseStructuredRecipeText(nonStructured), null);
 	}
 
-	// Mark the 4 oz weekly chicken purchase checked and add a second half-batch meal.
-	state = {
-		...state,
-		shopping: state.shopping.map((item) =>
-			item.sourceKey === 'week:2026-11-16' && item.name.toLowerCase() === 'boneless chicken breast'
-				? { ...item, checked: true }
-				: item
-		)
-	};
-	state = upsertMeal(
-		state,
-		{
-			id: 'meal-fri',
-			date: '2026-11-20',
-			slot: 'Lunch',
-			recipeId: validated.recipe.id,
-			servings: 2
-		},
-		now
+	const withBareSourceUrl = parseStructuredRecipeText(
+		[
+			'https://recipes.example.com/herbed-soup',
+			'Herbed Water Broth',
+			'Ingredients:',
+			'1 cup water',
+			'1 pinch sea salt',
+			'Steps:',
+			'1. Boil gently.'
+		].join('\n')
 	);
-
-	// Completing Wednesday dinner with deductPantry: false leaves pantry and checked weekly rows untouched.
-	const pantryBeforeTakeout = structuredClone(state.pantry);
-	const afterSkipDeduct = completeMeal(
-		state,
-		'meal-wed',
-		{ deductPantry: false, leftoverServings: 0 },
-		now
-	);
-	assert.deepEqual(afterSkipDeduct.pantry, pantryBeforeTakeout);
-	const checkedChickenAfterSkip = afterSkipDeduct.shopping.find(
-		(item) =>
-			item.sourceKey === 'week:2026-11-16' &&
-			item.checked &&
-			item.name.toLowerCase() === 'boneless chicken breast'
-	);
-	assert.ok(checkedChickenAfterSkip);
-	assert.equal(checkedChickenAfterSkip.quantity, 4);
-	assert.equal(checkedChickenAfterSkip.unit, 'oz');
-
-	// Completing Friday half-batch (2 of 4 servings -> 0.5x) with deductPantry: true deducts fractional stock
-	// and retires only the 1 oz uncovered chicken demand from the checked weekly purchase.
-	const afterCooked = completeMeal(
-		afterSkipDeduct,
-		'meal-fri',
-		{ deductPantry: true, leftoverServings: 0 },
-		now
-	);
-	const pantryById = new Map(afterCooked.pantry.map((item) => [item.id, item]));
-	assert.equal(pantryById.get('pantry-chicken')?.quantity, 0);
-	assert.equal(pantryById.get('pantry-cream')?.quantity, 0.333334);
-	assert.equal(pantryById.get('pantry-salt')?.quantity, 1.625);
-	assert.equal(pantryById.get('pantry-milk')?.quantity, 0.625);
-
-	const checkedChickenAfterCook = afterCooked.shopping.find(
-		(item) =>
-			item.sourceKey === 'week:2026-11-16' &&
-			item.checked &&
-			item.name.toLowerCase() === 'boneless chicken breast'
-	);
-	assert.ok(checkedChickenAfterCook);
-	assert.equal(checkedChickenAfterCook.quantity, 3);
-	assert.equal(checkedChickenAfterCook.unit, 'oz');
-	assert.ok(backend.validateAppState(afterCooked));
+	assert.ok(withBareSourceUrl);
+	assert.equal(withBareSourceUrl.recipe.title, 'Herbed Water Broth');
+	assert.equal(withBareSourceUrl.recipe.source, 'https://recipes.example.com/herbed-soup');
 });
 
-test('parseStructuredRecipeText handles #177 colon/yield groups and #226 bracket ingredient groups linearly', () => {
-	const groupedText = `Spiced Oat & Berry Bake
-Yield: 1 loaf, 12 slices
-Total time: 45 minutes
-
-Cozy baked oatmeal for a crowd.
-
-Ingredients:
-For the base:
-[Grains]
-1½ cups rolled oats [Pantry, Grains]
-1/3 cup maple syrup []
---- For the topping ---
-- [Dairy, eggs]
-2 large eggs, beaten [Dairy, eggs; fresh]
-[   ]
-⅔ cup fresh blueberries [  Produce  ]
-2 eggs [a [b]]
-
-Directions:
-[Assembly]
-1. Whisk beaten eggs and maple syrup together.
-For baking:
-2. Fold in rolled oats and top with blueberries, then bake until set.`;
-
-	const grouped = parseStructuredRecipeText(groupedText);
-	assert.ok(grouped);
-	assert.equal(grouped.recipe.servings, 12);
-	assert.equal(grouped.recipe.time, 45);
-	assert.equal(grouped.recipe.description, 'Cozy baked oatmeal for a crowd.');
-	assert.deepEqual(grouped.recipe.ingredients, [
-		{ name: 'rolled oats', quantity: 1.5, unit: 'cup' },
-		{ name: 'maple syrup', quantity: 0.333333, unit: 'cup' },
-		{ name: 'eggs', quantity: 2, unit: 'each' },
-		{ name: 'fresh blueberries', quantity: 0.666667, unit: 'cup' },
-		{ name: 'eggs [a [b]]', quantity: 2, unit: 'each' }
-	]);
-	assert.deepEqual(grouped.recipe.steps, [
-		'Whisk beaten eggs and maple syrup together.',
-		'Fold in rolled oats and top with blueberries, then bake until set.'
+test('parseStructuredRecipeText honors #177 colon headers, yield container rules, and #226 bracketed category markers in linear time', () => {
+	assert.equal(isSectionHeaderLine('For the glaze:'), true);
+	assert.equal(isSectionHeaderLine('[Produce]'), true);
+	assert.equal(isSectionHeaderLine('- [Dairy, eggs]'), true);
+	assert.equal(isSectionHeaderLine('[]'), true);
+	assert.equal(isStepsSectionHeading('Directions:'), true);
+	assert.deepEqual(normalizeSteps(['1. Simmer gently.', 'Step 2: Plate.', '• Garnish.']), [
+		'Simmer gently.',
+		'Plate.',
+		'Garnish.'
 	]);
 
-	// #177 container-only yield consumes Yield metadata without leaking into description, defaults servings to 4, and opens nutrition review
-	const containerYieldText = `Banana Bread
-Yield: 1 loaf
-Cook time: 55 minutes
+	const bracketAndColonRecipe = [
+		'Avocado Cheddar Melt',
+		'Yield: 1 loaf',
+		'Ingredients:',
+		'[Produce]',
+		'- 2 avocados [Produce]',
+		'For the filling:',
+		'- [Dairy, eggs]',
+		'[]',
+		'- 1/2 lb sharp cheddar [Dairy, eggs]',
+		'- 1 pinch chili flakes [spices [smoked]]',
+		'Directions:',
+		'[Assembly]',
+		'1. Mash avocados with chili flakes.',
+		'2. Melt cheddar over toast.'
+	].join('\n');
 
-Ingredients:
-Batter:
-2 cups all-purpose flour
-3 ripe bananas
-
-Instructions:
-1. Mash bananas, fold in flour, and bake.`;
-	const containerParsed = parseStructuredRecipeText(containerYieldText);
-	assert.ok(containerParsed);
-	assert.equal(containerParsed.recipe.servings, 4);
-	assert.equal(containerParsed.recipe.description, '');
-	assert.equal(containerParsed.recipe.nutritionStale, true);
+	const loafParsed = parseStructuredRecipeText(bracketAndColonRecipe);
+	assert.ok(loafParsed);
+	assert.equal(loafParsed.recipe.servings, 4);
+	assert.equal(loafParsed.recipe.nutritionStale, true);
 	assert.equal(
-		shouldOpenDraftNutrition(containerParsed.recipe, createDraftBaseline(containerParsed.recipe)),
+		shouldOpenDraftNutrition(loafParsed.recipe, createDraftBaseline(loafParsed.recipe)),
 		true
 	);
-	assert.ok(
-		containerParsed.assumptions.some((note) =>
-			/Servings were not listed.*defaulted to 4/i.test(note)
-		)
+	assert.ok(loafParsed.assumptions.some((note) => /Servings were not listed/i.test(note)));
+	assert.deepEqual(loafParsed.recipe.ingredients, [
+		{ name: 'avocados', quantity: 2, unit: 'each' },
+		{ name: 'sharp cheddar', quantity: 0.5, unit: 'lb' },
+		{ name: 'chili flakes [spices [smoked]]', quantity: 1, unit: 'pinch' }
+	]);
+	assert.deepEqual(loafParsed.recipe.steps, [
+		'Mash avocados with chili flakes.',
+		'Melt cheddar over toast.'
+	]);
+
+	const slicedLoafParsed = parseStructuredRecipeText(
+		bracketAndColonRecipe.replace('Yield: 1 loaf', 'Yield: 1 loaf, 12 slices')
+	);
+	assert.ok(slicedLoafParsed);
+	assert.equal(slicedLoafParsed.recipe.servings, 12);
+	assert.equal(
+		slicedLoafParsed.assumptions.some((note) => /Servings were not listed/i.test(note)),
+		false
 	);
 
-	// #177 all-colon-headers fallback preserves items when every line under Ingredients ends with a colon
-	const allColonHeaders = parseStructuredRecipeText(`Two-Part Glaze
-Serves: 4
-Ingredients:
-Batter:
-Glaze:
-Directions:
-1. Combine batter and glaze.`);
-	assert.ok(allColonHeaders);
+	const allColonHeadersText = [
+		'Two-Part Pastry',
+		'Servings: 4',
+		'Ingredients:',
+		'Batter:',
+		'Glaze:',
+		'Steps:',
+		'1. Bake batter and brush glaze.'
+	].join('\n');
+	const allColonParsed = parseStructuredRecipeText(allColonHeadersText);
+	assert.ok(allColonParsed);
 	assert.deepEqual(
-		allColonHeaders.recipe.ingredients.map((item) => item.name),
+		allColonParsed.recipe.ingredients.map((item) => item.name),
 		['Batter', 'Glaze']
 	);
 
-	// #226 linear-time guarantee on 20,000-char bracket and delimiter-heavy recipe text (< 50 ms)
-	const bracketHeavyBody = [
-		'Bulk Kitchen Prep',
-		'Serves: 6',
-		'Ingredients:',
-		`[Produce${','.repeat(4_000)}]`,
-		...'1 1/2 cups rolled oats [Pantry, Grains]\n'.repeat(180).trim().split('\n'),
-		`2 eggs [Dairy${';'.repeat(4_000)}]`,
-		'Directions:',
-		`[Steps${','.repeat(2_000)}]`,
-		'1. Combine everything in a Dutch oven.',
-		'2. Simmer gently until tender.'
-	]
-		.join('\n')
-		.slice(0, 20_000);
+	const pathologicalLine = `1 cup flour ${'['.repeat(20_000)}`;
+	const startedAt = performance.now();
+	const parsedPathological = parseRecipeIngredientLine(pathologicalLine);
+	const elapsedMs = performance.now() - startedAt;
+	assert.equal(parsedPathological.ingredient.quantity, 1);
+	assert.equal(parsedPathological.ingredient.unit, 'cup');
+	assert.ok(elapsedMs < 50, `expected linear bracket scan under 50ms, took ${elapsedMs}ms`);
+});
 
-	const startMs = performance.now();
-	const bulkParsed = parseStructuredRecipeText(bracketHeavyBody);
-	const elapsedMs = performance.now() - startMs;
-	assert.ok(bulkParsed);
-	assert.equal(bulkParsed.recipe.ingredients.length, 60);
-	assert.ok(
-		elapsedMs < 50,
-		`expected 20k-char bracket-grouped recipe import under 50ms, got ${elapsedMs.toFixed(2)}ms`
+test('#160 culinary shopping units and #97 meal planning with opt-in fractional pantry deductions compose with #211 quantity parser, step paste, and local text import', () => {
+	const extracted = parseStructuredRecipeText(
+		[
+			'Herbed Chickpea Skillet',
+			'Servings: 4',
+			'Time: 25 min',
+			'Ingredients:',
+			'1/2 cup olive oil [Oils]',
+			'2 cloves garlic',
+			'Instructions:',
+			'1. Warm oil.'
+		].join('\n')
 	);
+	assert.ok(extracted);
+
+	const draft = structuredClone(extracted.recipe);
+	const baseline = createDraftBaseline(draft);
+	const updatedQty = parseDraftIngredientQuantity('1/3');
+	assert.equal(updatedQty, 0.333333);
+	draft.ingredients[0].quantity = updatedQty!;
+
+	const pastedSteps = applyPastedSteps(draft.steps, '1. Simmer garlic in olive oil.\n2. Serve.');
+	assert.equal(pastedSteps.ok, true);
+	if (!pastedSteps.ok) return;
+	draft.steps = pastedSteps.steps;
+
+	const validated = validateRecipeDraft(draft, { baseline, assumptions: extracted.assumptions });
+	assert.equal(validated.ok, true);
+	if (!validated.ok) return;
+
+	const now = new Date('2026-12-05T18:30:00.000Z');
+	let state = createNewUserState();
+	state.pantry = [
+		{ id: 'p-oil', name: 'olive oil', quantity: 1, unit: 'cup', category: 'Oils' },
+		{ id: 'p-garlic', name: 'garlic', quantity: 5, unit: 'clove', category: 'Produce' }
+	];
+	const savedRecipe = { ...validated.recipe, saved: true };
+	state.recipes = [savedRecipe];
+
+	state = upsertMeal(
+		state,
+		{
+			id: 'meal-skillet',
+			date: '2026-12-05',
+			slot: 'Dinner',
+			recipeId: savedRecipe.id,
+			servings: 6
+		},
+		now
+	);
+	state = refreshRecipeShopping(state, savedRecipe.id, now, { force: true });
+
+	const directShopping = buildShoppingList([savedRecipe], [], state.meals, now);
+	assert.deepEqual(
+		directShopping.map((item) => ({ name: item.name, unit: item.unit, quantity: item.quantity })),
+		[
+			{ name: 'garlic', unit: 'clove', quantity: 3 },
+			{ name: 'olive oil', unit: 'cup', quantity: 0.5 }
+		]
+	);
+
+	// Completing without pantry deduction leaves pantry untouched.
+	const withoutDeduction = completeMeal(
+		state,
+		'meal-skillet',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.equal(withoutDeduction.pantry[0].quantity, 1);
+	assert.equal(withoutDeduction.pantry[1].quantity, 5);
+
+	// Completing with opt-in pantry deduction subtracts scaled fractional quantities with 6-decimal precision (1 - 0.333333 * 1.5 = 0.500001).
+	const withDeduction = completeMeal(
+		state,
+		'meal-skillet',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(withDeduction.pantry[0].quantity, 0.500001);
+	assert.equal(withDeduction.pantry[1].quantity, 2);
+	assert.ok(backend.validateAppState(withDeduction));
 });

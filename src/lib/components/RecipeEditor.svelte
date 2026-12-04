@@ -13,21 +13,21 @@
 	} from '#lib/form-validation.ts';
 	import StatusRegion from './StatusRegion.svelte';
 	import {
-		applyPastedSteps,
-		displayDraftQuantityInput,
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
-		formatDraftQuantityInputs,
+		applyPastedIngredientLines,
+		applyPastedSteps,
+		formatDraftQuantityInput,
 		hasRecipeEditorChanges,
 		insertDraftItem,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		moveDraftItem,
-		normalizeDraftQuantityInput,
-		parseIngredientQuantity
+		parseDraftIngredientQuantity,
+		parseDraftTags
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
@@ -51,39 +51,61 @@
 	} = $props();
 	const initialDraft = untrack(() => ({
 		...recipe,
+		source: recipe.source ?? '',
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
 		nutrition: { ...recipe.nutrition }
 	}));
 	const initialTagsText = initialDraft.tags.join(', ');
-	const initialQuantityInputs = formatDraftQuantityInputs(initialDraft.ingredients);
 	let draft = $state<Recipe>({
 		...initialDraft,
+		source: initialDraft.source ?? '',
 		tags: [...initialDraft.tags],
 		ingredients: initialDraft.ingredients.map((item) => ({ ...item })),
 		steps: [...initialDraft.steps],
 		nutrition: { ...initialDraft.nutrition }
 	});
 	let tagsText = $state(initialTagsText);
-	let quantityInputs = $state<string[]>([...initialQuantityInputs]);
+	let quantityInputs = $state(
+		untrack(() => initialDraft.ingredients.map((item) => formatDraftQuantityInput(item.quantity)))
+	);
+	let pasteIngredientsOpen = $state(false);
+	let pasteIngredientsText = $state('');
+	let pasteIngredientsError = $state('');
 	let pasteStepsOpen = $state(false);
 	let pasteStepsText = $state('');
 	let pasteStepsError = $state('');
-	let submitted = $state(false);
+	const isBlankNewDraft = untrack(
+		() =>
+			mode === 'create' &&
+			!initialDraft.title.trim() &&
+			initialDraft.ingredients.length === 1 &&
+			!initialDraft.ingredients[0].name.trim() &&
+			initialDraft.steps.length === 1 &&
+			!initialDraft.steps[0].trim()
+	);
+	let submitted = $state(
+		untrack(
+			() =>
+				!isBlankNewDraft &&
+				validateRecipeDraftFields(initialDraft, {
+					tagsText: initialTagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				}).hasErrors
+		)
+	);
 	let uploadError = $state('');
 	let uploading = $state(false);
 	let confirmingDiscard = $state(false);
 	let nutritionOpen = $state(untrack(() => !isValidNutrition(draft.nutrition)));
 	let photoInput = $state<HTMLInputElement>();
+	let pasteIngredientsEl = $state<HTMLTextAreaElement>();
+	let pasteStepsEl = $state<HTMLTextAreaElement>();
 	let formEl = $state<HTMLFormElement>();
 	let cancelButton = $state<HTMLButtonElement>();
 	let keepEditingButton = $state<HTMLButtonElement>();
-	let pasteStepsTextarea = $state<HTMLTextAreaElement>();
-	let canPasteSteps = $derived(
-		draft.steps.length < MAX_DRAFT_STEPS ||
-			(draft.steps.length === 1 && draft.steps[0].trim() === '')
-	);
 	let validation = $derived(
 		submitted
 			? validateRecipeDraftFields(draft, {
@@ -100,69 +122,92 @@
 	}
 	function updateIngredientQuantity(index: number, raw: string) {
 		quantityInputs[index] = raw;
-		draft.ingredients[index].quantity = parseIngredientQuantity(raw) ?? Number.NaN;
+		const parsed = parseDraftIngredientQuantity(raw);
+		draft.ingredients[index].quantity = parsed ?? Number.NaN;
 	}
-	function normalizeIngredientQuantityOnBlur(index: number) {
-		const normalized = normalizeDraftQuantityInput(quantityInputs[index]);
-		if (!normalized) return;
-		draft.ingredients[index].quantity = normalized.quantity;
-		quantityInputs[index] = normalized.text;
+	function normalizeIngredientQuantity(index: number) {
+		const parsed = parseDraftIngredientQuantity(quantityInputs[index]);
+		if (parsed !== undefined) {
+			quantityInputs[index] = String(parsed);
+		}
+	}
+	async function addPastedIngredients() {
+		confirmingDiscard = false;
+		const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
+		if (!applied.ok) {
+			pasteIngredientsError = applied.error;
+			pasteIngredientsOpen = true;
+			await tick();
+			pasteIngredientsEl?.focus({ preventScroll: true });
+			return;
+		}
+		draft.ingredients = applied.ingredients;
+		quantityInputs = applied.ingredients.map((item) => formatDraftQuantityInput(item.quantity));
+		pasteIngredientsText = '';
+		pasteIngredientsError = '';
+		pasteIngredientsOpen = false;
+		await tick();
+		const row =
+			formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
+	}
+	async function handleIngredientNamePaste(event: ClipboardEvent, index: number) {
+		const text = event.clipboardData?.getData('text/plain') ?? '';
+		if (!/[\r\n]/.test(text)) return;
+		const applied = applyPastedIngredientLines(draft.ingredients, text, { replaceIndex: index });
+		if (!applied.ok) return;
+		event.preventDefault();
+		confirmingDiscard = false;
+		draft.ingredients = applied.ingredients;
+		quantityInputs = applied.ingredients.map((item) => formatDraftQuantityInput(item.quantity));
+		await tick();
+		const row =
+			formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
 	}
 	async function commitPastedSteps() {
+		confirmingDiscard = false;
 		const applied = applyPastedSteps(draft.steps, pasteStepsText);
 		if (!applied.ok) {
 			pasteStepsError = applied.error;
 			pasteStepsOpen = true;
 			await tick();
-			scrollAndFocus(undefined, pasteStepsTextarea);
+			pasteStepsEl?.focus({ preventScroll: true });
 			return;
 		}
-		confirmingDiscard = false;
 		draft.steps = applied.steps;
-		pasteStepsOpen = false;
 		pasteStepsText = '';
 		pasteStepsError = '';
+		pasteStepsOpen = false;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
 	}
 	async function handleStepPaste(event: ClipboardEvent, index: number) {
-		if (draft.steps[index]?.trim() !== '') return;
 		const text = event.clipboardData?.getData('text/plain') ?? '';
 		if (!/[\r\n]/.test(text)) return;
 		const applied = applyPastedSteps(draft.steps, text, { replaceIndex: index });
-		if (!applied.ok) {
-			if (applied.error === `Use ${MAX_DRAFT_STEPS} steps or fewer.`) {
-				event.preventDefault();
-				confirmingDiscard = false;
-				pasteStepsText = text.slice(0, 20_000);
-				pasteStepsError = applied.error;
-				pasteStepsOpen = true;
-				await tick();
-				scrollAndFocus(undefined, pasteStepsTextarea);
-			}
-			return;
-		}
+		if (!applied.ok) return;
 		event.preventDefault();
 		confirmingDiscard = false;
 		draft.steps = applied.steps;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
-		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('.step-text'));
 	}
 	async function addIngredient(afterIndex?: number) {
-		const targetAfter = afterIndex ?? draft.ingredients.length - 1;
+		const after = afterIndex ?? draft.ingredients.length - 1;
 		const inserted = insertDraftItem(
 			draft.ingredients,
-			targetAfter,
+			after,
 			{ name: '', quantity: 1, unit: 'piece' },
 			MAX_DRAFT_INGREDIENTS
 		);
 		if (!inserted) return;
-		const insertedQty = insertDraftItem(quantityInputs, targetAfter, '1', MAX_DRAFT_INGREDIENTS);
+		const insertedQuantities = insertDraftItem(quantityInputs, after, '1', MAX_DRAFT_INGREDIENTS);
 		confirmingDiscard = false;
 		draft.ingredients = inserted.items;
-		quantityInputs = insertedQty ? insertedQty.items : formatDraftQuantityInputs(inserted.items);
+		if (insertedQuantities) quantityInputs = insertedQuantities.items;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[inserted.index];
 		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
@@ -170,10 +215,10 @@
 	async function moveIngredient(index: number, direction: -1 | 1) {
 		const moved = moveDraftItem(draft.ingredients, index, direction);
 		if (!moved) return;
-		const movedQty = moveDraftItem(quantityInputs, index, direction);
+		const movedQuantities = moveDraftItem(quantityInputs, index, direction);
 		confirmingDiscard = false;
 		draft.ingredients = moved.items;
-		if (movedQty) quantityInputs = movedQty.items;
+		if (movedQuantities) quantityInputs = movedQuantities.items;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[moved.index];
 		const buttons = row?.querySelectorAll<HTMLButtonElement>('.draft-row-actions > button');
@@ -253,13 +298,8 @@
 	export async function requestCancel() {
 		if (
 			!hasRecipeEditorChanges(
-				{
-					draft: initialDraft,
-					tagsText: initialTagsText,
-					quantityInputs: initialQuantityInputs,
-					pasteStepsText: ''
-				},
-				{ draft, tagsText, quantityInputs, pasteStepsText }
+				{ draft: initialDraft, tagsText: initialTagsText, pasteText: '', pasteStepsText: '' },
+				{ draft, tagsText, pasteText: pasteIngredientsText, pasteStepsText }
 			)
 		) {
 			cancel();
@@ -269,6 +309,16 @@
 		await tick();
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
+	}
+	export function handleEscape(event?: KeyboardEvent) {
+		if (event?.defaultPrevented) return;
+		event?.preventDefault?.();
+		if (event?.repeat) return;
+		if (confirmingDiscard) {
+			cancel();
+			return;
+		}
+		void requestCancel();
 	}
 	async function keepEditing() {
 		confirmingDiscard = false;
@@ -304,21 +354,45 @@
 		if (uploading) return;
 		uploadError = '';
 		confirmingDiscard = false;
-		if (pasteStepsText.trim()) {
-			const applied = applyPastedSteps(draft.steps, pasteStepsText);
+		if (pasteIngredientsText.trim()) {
+			const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
 			if (!applied.ok) {
-				pasteStepsError = applied.error;
-				pasteStepsOpen = true;
-				submitted = true;
-				const precheck = validateRecipeDraftFields(draft, {
+				const check = validateRecipeDraftFields(draft, {
 					tagsText,
 					checkImage: true,
 					coverPathPattern: COVER_PATH
 				});
-				if (precheck.hasNutritionErrors) nutritionOpen = true;
+				pasteIngredientsError = applied.error;
+				pasteIngredientsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
+				submitted = true;
 				await tick();
 				if (!focusFirstInvalid(formEl)) {
-					scrollAndFocus(undefined, pasteStepsTextarea);
+					pasteIngredientsEl?.focus({ preventScroll: true });
+				}
+				return;
+			}
+			draft.ingredients = applied.ingredients;
+			quantityInputs = applied.ingredients.map((item) => formatDraftQuantityInput(item.quantity));
+			pasteIngredientsText = '';
+			pasteIngredientsError = '';
+			pasteIngredientsOpen = false;
+		}
+		if (pasteStepsText.trim()) {
+			const applied = applyPastedSteps(draft.steps, pasteStepsText);
+			if (!applied.ok) {
+				const check = validateRecipeDraftFields(draft, {
+					tagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				});
+				pasteStepsError = applied.error;
+				pasteStepsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
+				submitted = true;
+				await tick();
+				if (!focusFirstInvalid(formEl)) {
+					scrollAndFocus(undefined, pasteStepsEl);
 				}
 				return;
 			}
@@ -345,25 +419,20 @@
 		}
 		submitted = false;
 		const title = draft.title.trim();
-		const tags = [
-			...new Set(
-				tagsText
-					.split(',')
-					.map((tag) => tag.trim())
-					.filter(Boolean)
-			)
-		];
+		const tags = parseDraftTags(tagsText);
 		const ingredients = draft.ingredients.map((item) => ({
 			...item,
 			name: item.name.trim(),
-			quantity: parseIngredientQuantity(item.quantity)!,
 			unit: item.unit.trim()
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
+		const { source: rawSource, ...restDraft } = draft;
+		const source = (rawSource ?? '').trim();
 		try {
 			save({
-				...draft,
+				...restDraft,
+				...(source ? { source } : {}),
 				title,
 				description: draft.description.trim().slice(0, 10000),
 				image,
@@ -385,6 +454,7 @@
 	{returnFocus}
 	{fallbackFocus}
 	onclose={() => void requestCancel()}
+	onescape={handleEscape}
 >
 	<h2 id="recipe-editor-title">
 		{mode === 'create' ? 'New recipe' : recipe.saved ? 'Edit saved recipe' : 'Edit recipe'}
@@ -510,6 +580,23 @@
 					{/snippet}
 				</FormField>{/if}
 			<FormField
+				id="editor-source"
+				class="full-field"
+				label="Source link"
+				help="Optional public HTTPS link to the original recipe."
+				error={validation.source}
+			>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.source}
+						maxlength="4000"
+						type="text"
+						placeholder="https://… (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField
 				id="editor-tags"
 				class="full-field"
 				label="Tags"
@@ -536,6 +623,34 @@
 				onclick={() => void addIngredient()}><Plus size={17} />Add</button
 			>
 		</div>
+		<details class="import-notes" bind:open={pasteIngredientsOpen}>
+			<summary>Paste ingredient lines</summary>
+			<FormField
+				id="editor-paste-ingredients"
+				label="Ingredient lines"
+				help="One per line or comma-separated, such as 1/2 cup olive oil."
+				error={pasteIngredientsError}
+			>
+				{#snippet children(field)}
+					<textarea
+						bind:this={pasteIngredientsEl}
+						bind:value={pasteIngredientsText}
+						oninput={() => (pasteIngredientsError = '')}
+						maxlength="20000"
+						rows="3"
+						placeholder={'1/2 cup olive oil\n2 cloves garlic'}
+						{...field}></textarea>
+				{/snippet}
+			</FormField>
+			<div class="paste-ingredients-actions">
+				<button
+					class="secondary"
+					type="button"
+					disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
+					onclick={() => void addPastedIngredients()}>Add ingredients</button
+				>
+			</div>
+		</details>
 		{#if validation.ingredientsList}<p class="error" id="editor-ingredients-error">
 				{validation.ingredientsList}
 			</p>{/if}
@@ -553,6 +668,7 @@
 						class="ingredient-name"
 						aria-label={`Ingredient ${i + 1}`}
 						bind:value={item.name}
+						onpaste={(event) => void handleIngredientNamePaste(event, i)}
 						maxlength="100"
 						placeholder="Ingredient"
 						{...nameAria.props}
@@ -561,12 +677,10 @@
 						class="ingredient-quantity"
 						aria-label={`Quantity for ingredient ${i + 1}`}
 						type="text"
-						inputmode="decimal"
-						maxlength="32"
-						placeholder="Qty"
-						value={displayDraftQuantityInput(quantityInputs[i], item.quantity)}
+						value={quantityInputs[i] ?? ''}
 						oninput={(event) => updateIngredientQuantity(i, event.currentTarget.value)}
-						onblur={() => normalizeIngredientQuantityOnBlur(i)}
+						onblur={() => normalizeIngredientQuantity(i)}
+						placeholder="Qty"
 						{...qtyAria.props}
 					/>
 					<input
@@ -642,11 +756,9 @@
 			>
 				{#snippet children(field)}
 					<textarea
-						bind:this={pasteStepsTextarea}
+						bind:this={pasteStepsEl}
 						bind:value={pasteStepsText}
-						oninput={() => {
-							if (pasteStepsError) pasteStepsError = '';
-						}}
+						oninput={() => (pasteStepsError = '')}
 						maxlength="20000"
 						rows="4"
 						placeholder={'1. Whisk dry ingredients together.\n2. Fold in wet ingredients until smooth.'}
@@ -657,7 +769,7 @@
 				<button
 					class="secondary"
 					type="button"
-					disabled={!canPasteSteps}
+					disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 					onclick={() => void commitPastedSteps()}>Add steps</button
 				>
 			</div>
@@ -742,8 +854,11 @@
 					</FormField>{/each}
 			</div>
 		</details>
-		{#if uploadError || pasteStepsError || validation.summary}<p class="error" role="alert">
-				{uploadError || pasteStepsError || validation.summary}
+		{#if uploadError || pasteIngredientsError || pasteStepsError || validation.summary}<p
+				class="error"
+				role="alert"
+			>
+				{uploadError || pasteIngredientsError || pasteStepsError || validation.summary}
 			</p>{/if}
 		<div class="draft-footer" class:confirming-discard={confirmingDiscard}>
 			{#if confirmingDiscard}
@@ -787,17 +902,18 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
-	#recipe-editor-title {
-		margin-right: 44px;
-	}
-	.draft-summary :global(.full-field) {
-		grid-column: 1 / -1;
-	}
+	.paste-ingredients-actions,
 	.paste-steps-actions {
 		margin-bottom: 16px;
 	}
 	.import-notes :global(p.error) {
 		color: var(--danger-ink);
+	}
+	#recipe-editor-title {
+		margin-right: 44px;
+	}
+	.draft-summary :global(.full-field) {
+		grid-column: 1 / -1;
 	}
 	@media (max-width: 650px) {
 		:global(.flavor-dialog.wide.recipe-editor-dialog) {

@@ -384,6 +384,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set prompt(value: string) { prompt = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: any) { chatGPT = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
@@ -447,6 +449,7 @@ function injectContinuationHook(svelteSource: string): string {
 		set currentInviteId(value: string) { currentInviteId = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
+		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
 		setDialogFormEl(value: any) { dialogFormEl = value; },
 		setKitchenSync(value: any) { kitchenSync = value; },
 		notify,
@@ -471,15 +474,16 @@ function injectContinuationHook(svelteSource: string): string {
 		generate,
 		internetSearch,
 		askButler,
-		openImport,
+		openSettings,
+		openImportAISettings,
 		captureImport,
-		openRecipeEditor,
-		saveEditedRecipe,
 		refreshNutrition,
 		scan,
 		scanPantryPhoto,
 		cancelScan,
 		addIngredients,
+		startPantryEdit,
+		savePantryEdit,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -521,19 +525,19 @@ type PageContinuationApi = {
 	mobileNav: boolean;
 	prompt: string;
 	apiKey: string;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: unknown[];
+	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
-	importSession: {
-		url: string;
-		text: string;
-		photo: string;
-		photoName: string;
-		draft: Recipe | null;
-		baseline: Recipe | null;
-		assumptions: string[];
-	};
+	importSession: importSessionMod.ImportSession;
 	resumeDialog: ResumeDialog;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
@@ -566,6 +570,10 @@ type PageContinuationApi = {
 	inviteCode: string;
 	currentInviteId: string;
 	joinCode: string;
+	readonly pendingUnsyncedExit: null | {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	};
 	setDialogFormEl: (value: unknown) => void;
 	setKitchenSync: (value: unknown) => void;
 	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
@@ -594,18 +602,19 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
-	openImport: (text?: string) => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openImportAISettings: () => void;
 	captureImport: (
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) => Promise<unknown>;
-	openRecipeEditor: (recipe: Recipe) => void;
-	saveEditedRecipe: (updated: Recipe) => void;
 	refreshNutrition: () => Promise<void>;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -765,6 +774,7 @@ function createReactivePage(options?: {
 	let api!: PageContinuationApi;
 	const assignedUrls: string[] = [];
 	const reopenedPrompts: string[] = [];
+	const focusedElementIds: string[] = [];
 	let butlerCloseCalls = 0;
 	const imageInputStub = { value: '', files: [] as File[] };
 	const storage = makeMemoryStorage();
@@ -844,7 +854,11 @@ function createReactivePage(options?: {
 		localStorage: storage,
 		navigator: { onLine: true },
 		document: options?.documentImpl ?? {
-			getElementById: () => null,
+			getElementById: (id: string) => ({
+				focus: () => {
+					focusedElementIds.push(id);
+				}
+			}),
 			querySelector: () => null
 		},
 		window: options?.windowImpl ?? {
@@ -889,6 +903,7 @@ function createReactivePage(options?: {
 		api,
 		assignedUrls,
 		reopenedPrompts,
+		focusedElementIds,
 		getButlerCloseCalls: () => butlerCloseCalls,
 		imageInputStub,
 		storage,
@@ -1532,6 +1547,441 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 	}
 });
 
+test('captureImport routes URLs with notes and share strings to /api/recipe-import, and RecipeImport HTTP 422 Open Settings recovers via { kind: "import" }', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const instanceStart = rawImportSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawImportSource.indexOf('</script>', instanceStart);
+	const hookedImportSource =
+		rawImportSource.slice(0, instanceEnd) +
+		`\n(globalThis as any).__onRecipeImportInit?.({
+			get error() { return error; },
+			get showSettingsRecovery() { return showSettingsRecovery; },
+			get retryAvailable() { return retryAvailable; },
+			prepare,
+			triggerOpenSettings() { openSettings?.(); }
+		});\n` +
+		rawImportSource.slice(instanceEnd);
+	const importModuleEnd = rawImportSource.indexOf('</script>') + '</script>'.length;
+	const importInstanceOnly = hookedImportSource.slice(
+		importModuleEnd,
+		hookedImportSource.indexOf('</script>', importModuleEnd) + '</script>'.length
+	);
+	const compiledImportJs = ts.transpileModule(
+		compile(importInstanceOnly, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const recipeImportBodies: Record<string, unknown>[] = [];
+	let importErrorResponse: { status: number; body: Record<string, unknown> } | null = null;
+	let hostReportedByConnections: { model: string } | null = null;
+	const structuredRecipe = makeRecipe('smashed-potatoes', 'Crispy Smashed Potatoes');
+	structuredRecipe.saved = false;
+	structuredRecipe.provenance = 'web-import';
+	structuredRecipe.source = 'https://recipes.example.test/smashed-potatoes';
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: userA,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: Boolean(hostReportedByConnections),
+						mode: 'local',
+						host: hostReportedByConnections,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				recipeImportBodies.push(body);
+				if (importErrorResponse) {
+					const nextError = importErrorResponse;
+					importErrorResponse = null;
+					return new Response(JSON.stringify(nextError.body), {
+						status: nextError.status,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						recipe: structuredRecipe,
+						assumptions: body.notes ? [`User note: ${body.notes}`] : []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				throw new Error(
+					'/api/ai must not be called when photo-free URL import routes to /api/recipe-import'
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								models: [
+									{
+										id: 'gpt-4o-mini',
+										name: 'GPT-4o mini',
+										reasoning: { efforts: [], toggle: false }
+									},
+									{
+										id: 'o3-mini',
+										name: 'o3-mini',
+										reasoning: { efforts: ['low', 'medium', 'high'], toggle: false }
+									}
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	let importApi!: {
+		readonly error: string;
+		readonly showSettingsRecovery: boolean;
+		readonly retryAvailable: boolean;
+		prepare: (event: SubmitEvent) => Promise<void>;
+		triggerOpenSettings: () => void;
+	};
+	const importDestroyers: Array<() => void> = [];
+	const importExports: { default?: any } = {};
+	const importModMap: Record<string, unknown> = {
+		svelte: {
+			...svelte,
+			onDestroy: (fn: () => void) => {
+				importDestroyers.push(fn);
+			}
+		},
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'./FormField.svelte': { default: noopComponent }
+	};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in importModMap) return importModMap[id];
+			throw new Error(`Unexpected RecipeImport dependency ${id}`);
+		},
+		AbortController,
+		Boolean,
+		Error,
+		Number,
+		Object,
+		Promise,
+		RegExp,
+		String,
+		URL,
+		console
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onRecipeImportInit = (instance: typeof importApi) => {
+		importApi = instance;
+	};
+	runInNewContext(compiledImportJs, importSandbox);
+
+	let disposeImport = () => {};
+	try {
+		const { api, focusedElementIds } = harness;
+		api.user = { ...userA };
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+
+		// 1. Structured URL + user notes routes to /api/recipe-import without AI and records notes in assumptions.
+		api.modal = 'import';
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://recipes.example.test/smashed-potatoes',
+			text: 'Halve the salt'
+		};
+
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, 1);
+		assert.deepEqual(recipeImportBodies[0], {
+			url: 'https://recipes.example.test/smashed-potatoes',
+			notes: 'Halve the salt',
+			usePersonalAI: true
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Smashed Potatoes');
+		assert.deepEqual(api.importSession.assumptions, ['User note: Halve the salt']);
+
+		// 2. Mobile share string in Recipe text or notes routes to /api/recipe-import without AI.
+		disposeImport();
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: '',
+			text: 'Crispy Smashed Potatoes https://recipes.example.test/smashed-potatoes'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, 2);
+		assert.deepEqual(recipeImportBodies[1], {
+			url: 'https://recipes.example.test/smashed-potatoes',
+			notes: 'Crispy Smashed Potatoes',
+			usePersonalAI: true
+		});
+
+		// 3. HTTP 422 on unstructured page shows Open Settings, invokes openSettings('ai') + { kind: 'import' },
+		//    and closing Settings (both unready and ready) reopens Import a recipe with url and text intact.
+		disposeImport();
+		const unstructured422 = {
+			status: 422,
+			body: {
+				error:
+					'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
+			}
+		};
+		importErrorResponse = unstructured422;
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: 'Make it vegetarian'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, true);
+		assert.equal(importApi.retryAvailable, true);
+		assert.match(importApi.error, /Connect a model in Settings/i);
+
+		focusedElementIds.length = 0;
+		importApi.triggerOpenSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.ok(
+			focusedElementIds.includes('ai-connection-heading'),
+			`expected openSettings('ai') to focus #ai-connection-heading, got: ${JSON.stringify(focusedElementIds)}`
+		);
+
+		// Closing Settings via Close dialog without connecting AI still restores Import with inputs intact
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.importSession.text, 'Make it vegetarian');
+
+		// Clicking Open Settings again, connecting AI, and clicking Done restores Import with inputs intact
+		importApi.triggerOpenSettings();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-connected-after-422';
+		assert.equal(api.isAIReady(), true);
+
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
+		assert.equal(api.importSession.text, 'Make it vegetarian');
+
+		// 4. Stale Host AI (host_ai_unavailable after host was disabled) refreshes connections and retries with personal AI.
+		disposeImport();
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		hostReportedByConnections = null;
+		importErrorResponse = {
+			status: 503,
+			body: {
+				error: 'Host AI is temporarily unavailable. Try again or use a personal model in Settings.',
+				code: 'host_ai_unavailable'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: 'Make it vegetarian'
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		const beforeStaleRetryCount = recipeImportBodies.length;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, beforeStaleRetryCount + 2);
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: false,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: aiConnectionsMod.HOST_CONNECTION_ID
+		});
+		assert.deepEqual(recipeImportBodies[beforeStaleRetryCount + 1], {
+			url: 'https://blog.example.test/unstructured-chili',
+			notes: 'Make it vegetarian',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'sk-connected-after-422'
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Smashed Potatoes');
+
+		// 5. 422 output_truncated does NOT falsely trigger Open Settings, whereas 409 provider_auth DOES offer Open Settings.
+		disposeImport();
+		importErrorResponse = {
+			status: 422,
+			body: {
+				error: 'The model stopped before finishing its response. Try again or shorten the request.',
+				code: 'output_truncated'
+			}
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			url: 'https://blog.example.test/unstructured-chili',
+			text: ''
+		};
+		disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value) {
+					api.importSession = value;
+				},
+				capture: api.captureImport,
+				save: () => {},
+				dictate: () => {},
+				openSettings: api.openImportAISettings
+			});
+		});
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, false);
+
+		importErrorResponse = {
+			status: 409,
+			body: {
+				error: 'OpenAI rejected the API key or model access.',
+				code: 'provider_auth'
+			}
+		};
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(importApi.showSettingsRecovery, true);
+
+		// 6. Reasoning-capable models under Model default attach reasoning: {}, whereas empty-controls models omit reasoning.
+		api.kitchen.preferences.model = 'o3-mini';
+		api.kitchen.preferences.reasoning = undefined;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.deepEqual(recipeImportBodies.at(-1), {
+			url: 'https://blog.example.test/unstructured-chili',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'o3-mini',
+			apiKey: 'sk-connected-after-422',
+			reasoning: {}
+		});
+	} finally {
+		disposeImport();
+		harness.dispose();
+	}
+});
+
 test('Escape toast dismissal preserves active focus, restores non-inert focus from inside .toast, and measures wrapped toast clearance', async () => {
 	type MockFocusable = {
 		id: string;
@@ -1938,7 +2388,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		assert.equal(invalidFocusCalls, 2);
 		assert.deepEqual(events, []);
 
-		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and focuses household input
+		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and opens inline unsynced-exit confirmation
 		const localRecipe = makeRecipe('local-soup', 'Local Soup');
 		api.kitchen.recipes = [localRecipe];
 		api.joinCode = '  INV-SHARED-CODE  ';
@@ -1946,15 +2396,14 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush']);
-		assert.equal(
-			api.error,
-			'Sync or back up your pending kitchen changes before switching accounts or households.'
-		);
+		assert.equal(api.pendingUnsyncedExit?.kind, 'join');
+		assert.equal(api.pendingUnsyncedExit?.confirmJoinReplace, false);
+		assert.equal(api.error, '');
 		assert.equal(api.modal, 'household');
 		assert.equal(api.householdBusy, false);
 		assert.equal(api.syncing, false);
 		assert.equal(api.kitchen.recipes[0]?.id, 'local-soup');
-		assert.equal(invalidFocusCalls, 3);
+		assert.equal(invalidFocusCalls, 2);
 		pendingSyncSnapshot = null;
 
 		// 3. First unconfirmed join hits 409 confirm_replace -> opens confirmJoin without setting error or clearing state
@@ -1967,6 +2416,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush', 'POST /api/household:join']);
+		assert.equal(api.pendingUnsyncedExit, null);
 		assert.equal(api.modal, 'confirmJoin');
 		assert.equal(api.error, '');
 		assert.equal(api.joinCode, '  INV-SHARED-CODE  ');
@@ -2580,117 +3030,245 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 	}
 });
 
-test('captureImport parses structured recipe text locally for guests and non-AI households while preserving needAI for freeform prompts and nutritionStale on 1/2 edits', async () => {
-	let aiCalls = 0;
+test('scanPantryPhoto wraps custom units, addIngredients counts rejected segments accurately, and savePantryEdit updates or falls back names', async () => {
 	const harness = createReactivePage({
 		fetchImpl: async (input) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				aiCalls += 1;
-				return Response.json({
-					recipe: makeRecipe('ai-dinner', 'Quick Chickpea Skillet'),
-					assumptions: ['Generated from idea prompt.']
-				});
+			if (String(input).endsWith('/api/ai')) {
+				return new Response(
+					JSON.stringify({
+						ingredients: [
+							{ name: 'strawberries', quantity: 2, unit: 'punnet', category: 'Produce' },
+							{ name: 'marinara sauce', quantity: 3, unit: 'jars', category: 'Pantry' }
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
 			}
-			return Response.json({
-				ok: true,
-				providers: [],
-				accounts: [],
-				configured: false,
-				mode: 'unavailable'
-			});
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
 		}
 	});
 
 	try {
 		const { api } = harness;
-		const structuredText = `Herbed Flatbread
-Serves 4
-Prep: 10 min | Cook: 15 min
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready';
+		api.kitchen.pantry = [
+			{
+				id: 'sample-oil',
+				name: 'olive oil',
+				quantity: 2,
+				unit: 'tbsp',
+				category: 'Oils',
+				sample: true
+			}
+		];
 
-Ingredients:
-1 1/2 cups bread flour
-¾ tsp kosher salt
-1/2 cup warm water
-1 tbsp olive oil
+		// 1. Vision scan wraps custom unit in parentheses while keeping registered units unwrapped
+		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.png', { type: 'image/png' });
+		await api.scanPantryPhoto(photo);
+		assert.equal(
+			api.pantryInput,
+			'2 (punnet) strawberries [Produce]\n3 jar marinara sauce [Pantry]'
+		);
+		await api.addIngredients();
+		const berries = api.kitchen.pantry.find((item) => item.name === 'strawberries');
+		const marinara = api.kitchen.pantry.find((item) => item.name === 'marinara sauce');
+		assert.ok(berries);
+		assert.equal(berries.quantity, 2);
+		assert.equal(berries.unit, 'punnet');
+		assert.equal(berries.category, 'Produce');
+		assert.ok(marinara);
+		assert.equal(marinara.quantity, 3);
+		assert.equal(marinara.unit, 'jar');
 
-Directions:
-1. Mix flour, salt, water, and olive oil into a smooth dough.
-2. Roll thin and cook in a hot cast-iron skillet until blistered.`;
+		// 2. addIngredients keeps thousands commas and prep clauses without counting them as invalid entries
+		api.pantryInput = '1,500 g chicken breast, finely diced\n1,000 ml whole milk\n0 g flour';
+		await api.addIngredients();
+		const chicken = api.kitchen.pantry.find((item) => item.name === 'chicken breast');
+		const milk = api.kitchen.pantry.find((item) => item.name === 'whole milk');
+		assert.ok(chicken);
+		assert.equal(chicken.quantity, 1500);
+		assert.equal(chicken.unit, 'g');
+		assert.ok(milk);
+		assert.equal(milk.quantity, 1000);
+		assert.equal(milk.unit, 'ml');
+		assert.match(api.toastMessage, /\(1 invalid entry skipped\)/);
 
-		// 1. Guest without sign-in imports structured recipe text locally without needAI()
+		// 3. Inline pantry name edit promotes sample items on rename and falls back when cleared
+		const sampleOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		await api.startPantryEdit(sampleOil);
+		assert.equal(api.pantryDraft?.name, 'olive oil');
+		api.pantryDraft = { ...api.pantryDraft!, name: '  Extra-virgin olive oil  ' };
+		await api.savePantryEdit(false);
+		const renamedOil = api.kitchen.pantry.find((item) => item.id === 'sample-oil')!;
+		assert.equal(renamedOil.name, 'Extra-virgin olive oil');
+		assert.equal(renamedOil.sample, undefined);
+
+		await api.startPantryEdit(renamedOil);
+		api.pantryDraft = { ...api.pantryDraft!, name: '   ' };
+		await api.savePantryEdit(false);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === 'sample-oil')?.name,
+			'Extra-virgin olive oil'
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('captureImport keeps #204 link-and-notes route ahead of local text extraction, extracts photo-free structured recipe text locally without AI, and gates freeform prompts on needAI()', async () => {
+	const recipeImportCalls: Array<{ url: string; notes?: string }> = [];
+	let aiEndpointCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { url: string; notes?: string };
+				recipeImportCalls.push(body);
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							...makeRecipe('web-imported', 'Web Imported Soup'),
+							saved: false,
+							provenance: 'web-import'
+						},
+						assumptions: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				aiEndpointCalls += 1;
+				return new Response(JSON.stringify({ error: 'Unexpected /api/ai call' }), {
+					status: 500,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const structuredNotesText = [
+			'Weeknight Garlic Noodles',
+			'Servings: 2',
+			'Ingredients:',
+			'- 1/2 lb spaghetti',
+			'- 3 cloves garlic',
+			'- 2 tbsp butter',
+			'Steps:',
+			'1. Boil pasta until al dente.',
+			'2. Toss with garlic butter and pasta water.'
+		].join('\n');
+
+		// 1. #204 link-and-notes priority: when input.url or an embedded share URL is present alongside structured notes,
+		//    captureImport takes the #204 URL route first (prompting auth for guests and calling /api/recipe-import for signed-in users)
+		//    instead of intercepting with local text extraction.
 		api.user = null;
-		api.openImport(structuredText);
-		assert.equal(api.modal, 'import');
-		const guestDraft = (await api.captureImport(
-			{ prompt: structuredText },
+		api.modal = 'import';
+		const guestUrlPlusNotes = await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
 			new AbortController().signal
-		)) as { recipe: Recipe; assumptions: string[] } | null;
-		assert.ok(guestDraft);
-		assert.equal(api.modal, 'import');
-		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(aiCalls, 0);
-		assert.equal(guestDraft.recipe.title, 'Herbed Flatbread');
-		assert.equal(guestDraft.recipe.servings, 4);
-		assert.equal(guestDraft.recipe.time, 25);
-		assert.equal(guestDraft.recipe.provenance, 'manual');
-		assert.equal(guestDraft.recipe.ingredients.length, 4);
-		assert.equal(guestDraft.recipe.steps.length, 2);
+		);
+		assert.equal(guestUrlPlusNotes, null);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(recipeImportCalls.length, 0);
 
-		// 2. Signed-in household without AI connected also imports structured text locally without Settings redirect
 		api.user = { ...userA };
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = '';
 		assert.equal(api.isAIReady(), false);
-		api.openImport(structuredText);
-		const householdDraft = (await api.captureImport(
-			{ prompt: structuredText },
+		api.modal = 'import';
+
+		const urlPlusNotes = (await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(urlPlusNotes);
+		assert.equal(urlPlusNotes.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 1);
+		assert.equal(recipeImportCalls[0].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[0].notes, structuredNotesText);
+
+		// Share string with embedded URL inside prompt also takes #204's link-and-notes route first.
+		const shareStringResult = (await api.captureImport(
+			{
+				prompt: `https://recipes.example.com/garlic-noodles\n${structuredNotesText}`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(shareStringResult);
+		assert.equal(shareStringResult.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(recipeImportCalls[1].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[1].notes, structuredNotesText);
+
+		// 2. Guest (api.user = null) pasting photo-free, link-free structured recipe text extracts locally without auth or network.
+		api.user = null;
+		api.modal = 'import';
+		const guestLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
 			new AbortController().signal
 		)) as { recipe: Recipe; assumptions: string[] } | null;
-		assert.ok(householdDraft);
+		assert.ok(guestLocal);
+		assert.equal(guestLocal.recipe.title, 'Weeknight Garlic Noodles');
+		assert.equal(guestLocal.recipe.provenance, 'manual');
+		assert.equal(guestLocal.recipe.servings, 2);
 		assert.equal(api.modal, 'import');
 		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(aiCalls, 0);
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(aiEndpointCalls, 0);
 
-		// 3. Freeform idea prompt still invokes needAI() when unconfigured, and calls AI capture when connected
-		const freeformPrompt = 'chickpeas, tomatoes, spinach. Make a quick dinner for two.';
-		api.openImport(freeformPrompt);
-		const gatedResult = await api.captureImport(
-			{ prompt: freeformPrompt },
+		// 3. Signed-in household without AI extracts structured recipe text locally, while freeform prompts still gate on needAI().
+		api.user = { ...userA };
+		assert.equal(api.isAIReady(), false);
+
+		const nonAiLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(nonAiLocal);
+		assert.equal(nonAiLocal.recipe.provenance, 'manual');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+
+		const freeformBlocked = await api.captureImport(
+			{ prompt: 'Invent a smoky chipotle bean soup for four' },
 			new AbortController().signal
 		);
-		assert.equal(gatedResult, null);
+		assert.equal(freeformBlocked, null);
 		assert.equal(api.modal, 'settings');
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
-		assert.equal(aiCalls, 0);
-
-		api.apiKey = 'sk-connected-key';
-		assert.equal(api.isAIReady(), true);
-		api.openImport(freeformPrompt);
-		const aiResult = (await api.captureImport(
-			{ prompt: freeformPrompt },
-			new AbortController().signal
-		)) as { recipe: Recipe; assumptions: string[] } | null;
-		assert.ok(aiResult);
-		assert.equal(aiCalls, 1);
-		assert.equal(aiResult.recipe.id, 'ai-dinner');
-
-		// 4. Saving an edited recipe where 1/2 replaces 0.5 preserves baseline nutritionStale in +page.svelte
-		const existing = makeRecipe('butter-biscuits', 'Butter Biscuits');
-		existing.saved = true;
-		existing.nutritionStale = false;
-		existing.ingredients = [{ name: 'Unsalted butter', quantity: 0.5, unit: 'cup' }];
-		api.kitchen.recipes = [existing];
-		api.openRecipeEditor(existing);
-		assert.ok(api.editingRecipe);
-		const updated = JSON.parse(JSON.stringify(api.editingRecipe)) as Recipe;
-		updated.ingredients[0].quantity = recipeDraftMod.parseIngredientQuantity('1/2')!;
-		api.saveEditedRecipe(updated);
-		const saved = api.kitchen.recipes.find((item) => item.id === 'butter-biscuits')!;
-		assert.equal(saved.ingredients[0].quantity, 0.5);
-		assert.equal(saved.nutritionStale, false);
-		assert.equal(api.toastMessage, 'Recipe updated.');
+		assert.equal(aiEndpointCalls, 0);
 	} finally {
 		harness.dispose();
 	}

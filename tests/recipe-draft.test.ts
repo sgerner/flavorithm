@@ -1,30 +1,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
-import {
-	buildShoppingList,
-	formatQuantityText as domainFormatQuantityText,
-	parseQuantityText as domainParseQuantityText
-} from '#lib/domain.ts';
+import { buildShoppingList } from '#lib/domain.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { recipeNeedsNutritionRefresh, reconcileShoppingList } from '#lib/kitchen-workflows.ts';
-import { createBlankRecipe } from '#lib/recipe-collection.ts';
 import {
 	applyImportedRecipeSave,
 	emptyImportSession,
 	type ImportSession
 } from '#lib/import-session.ts';
 import {
+	applyPastedIngredientLines,
 	applyPastedSteps,
 	createDraftBaseline,
 	describeInvalidControl,
-	displayDraftQuantityInput,
-	formatDraftQuantityInputs,
-	formatIngredientQuantity,
+	formatDraftQuantityInput,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
 	insertDraftItem,
 	isDraftNutritionStale,
+	isPublicHttpsUrl,
 	isValidNutrition,
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
@@ -32,15 +28,14 @@ import {
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
-	normalizeDraftQuantityInput,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
-	parseIngredientQuantity,
+	parseDraftIngredientLines,
+	parseDraftIngredientQuantity,
 	parsePastedSteps,
 	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
-import { formatQuantityText, parseQuantityText } from '#lib/recipe-scraper.ts';
 import type { Recipe } from '#lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -468,295 +463,285 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 	);
 });
 
-test('fraction parsing and formatting share one domain parser across edit and import forms and reject out-of-range values', () => {
-	assert.equal(parseQuantityText, domainParseQuantityText);
-	assert.equal(formatQuantityText, domainFormatQuantityText);
+test('parseDraftIngredientQuantity parses common fractions, mixed numbers, unicode fractions, and decimals while rejecting invalid inputs', () => {
+	assert.equal(parseDraftIngredientQuantity('1/2'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('3/4'), 0.75);
+	assert.equal(parseDraftIngredientQuantity('1 1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('1-1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('½'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('1½'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('2/3'), 0.666667);
+	assert.equal(parseDraftIngredientQuantity('.5'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('2.25'), 2.25);
+	assert.equal(parseDraftIngredientQuantity(4), 4);
+	assert.equal(formatDraftQuantityInput(0.5), '0.5');
+	assert.equal(formatDraftQuantityInput(Number.NaN), '');
 
-	const validCases: readonly [string, number, string][] = [
-		['1/2', 0.5, '1/2'],
-		['1 1/2', 1.5, '1 1/2'],
-		['¾', 0.75, '3/4'],
-		['2 1/4', 2.25, '2 1/4'],
-		['1/3', 0.333333, '1/3'],
-		['⅔', 0.666667, '2/3'],
-		['0.5', 0.5, '1/2'],
-		['1-3/8', 1.375, '1 3/8'],
-		['⅛', 0.125, '1/8'],
-		['0.3', 0.3, '0.3'],
-		['1000000', 1_000_000, '1000000']
-	];
-	for (const [raw, expectedNumeric, expectedFormatted] of validCases) {
-		assert.equal(parseQuantityText(raw), expectedNumeric, `parseQuantityText(${raw})`);
-		assert.equal(parseIngredientQuantity(raw), expectedNumeric, `parseIngredientQuantity(${raw})`);
-		assert.equal(formatQuantityText(expectedNumeric), expectedFormatted);
-		assert.equal(formatIngredientQuantity(expectedNumeric), expectedFormatted);
-		assert.equal(displayDraftQuantityInput(`  ${raw}  `, expectedNumeric), `  ${raw}  `);
-		assert.deepEqual(normalizeDraftQuantityInput(`  ${raw}  `), {
-			quantity: expectedNumeric,
-			text: raw
-		});
-
-		const draft = sampleDraft({
-			ingredients: [{ name: 'Flour', quantity: raw as unknown as number, unit: 'cup' }]
-		});
-		const validated = validateRecipeDraft(draft);
-		assert.equal(validated.ok, true, `validateRecipeDraft should accept ${raw}`);
-		if (validated.ok) {
-			assert.equal(validated.recipe.ingredients[0].quantity, expectedNumeric);
-			assert.ok(validateAppState({ ...createNewUserState(), recipes: [validated.recipe] }));
-		}
-	}
-
-	for (const invalid of ['0', '-2', '1/0', 'abc', '1000001', '', '1 2/0']) {
-		assert.equal(
-			parseIngredientQuantity(invalid),
-			null,
-			`expected null for invalid quantity "${invalid}"`
-		);
-		const draft = sampleDraft({
-			ingredients: [{ name: 'Flour', quantity: invalid as unknown as number, unit: 'cup' }]
-		});
-		const validated = validateRecipeDraft(draft);
-		assert.equal(validated.ok, false);
-
-		const invalidControl = {
-			type: 'text',
-			value: invalid,
-			className: 'ingredient-quantity',
-			getAttribute: (name: string) => {
-				if (name === 'aria-label') return 'Quantity for ingredient 1';
-				if (name === 'inputmode') return 'decimal';
-				if (name === 'class') return 'ingredient-quantity';
-				return null;
-			},
-			closest: () => null
-		};
-		assert.equal(
-			describeInvalidControl(invalidControl),
-			'Enter a quantity greater than 0 and up to 1,000,000 for Quantity for ingredient 1.'
-		);
+	for (const bad of ['', '   ', '0', '-1', '1/0', '1/', '/2', '2 cups', 'abc', 0, -2, Number.NaN]) {
+		assert.equal(parseDraftIngredientQuantity(bad), undefined);
 	}
 });
 
-test('typing 1/2 over 0.5 keeps hasRecipeEditorChanges false and preserves baseline nutritionStale state', () => {
-	const base = sampleDraft({
+test('parseDraftIngredientLines and applyPastedIngredientLines parse multi-line pastes, replace untouched blank rows, and enforce limits', () => {
+	const raw = '1/2 cup olive oil\n2 cloves garlic';
+	assert.deepEqual(parseDraftIngredientLines(raw), [
+		{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+
+	const fromBlank = applyPastedIngredientLines([{ name: '', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(fromBlank, {
+		ok: true,
 		ingredients: [
-			{ name: 'Butter', quantity: 0.5, unit: 'cup' },
-			{ name: 'Milk', quantity: 1 / 3, unit: 'cup' }
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
 		],
-		nutritionStale: false
+		firstInsertedIndex: 0
 	});
-	const baseline = createDraftBaseline(base);
-	const initialSnapshot = {
-		draft: structuredClone(base),
-		tagsText: base.tags.join(', '),
-		quantityInputs: ['0.5', '1/3']
-	};
 
-	const editedEquivalent = structuredClone(base);
-	editedEquivalent.ingredients[0].quantity = parseIngredientQuantity('1/2')!;
-	editedEquivalent.ingredients[1].quantity = parseIngredientQuantity('1/3')!;
+	const appended = applyPastedIngredientLines([{ name: 'lemon', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(appended, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		],
+		firstInsertedIndex: 1
+	});
 
+	const replacedEmptyRow = applyPastedIngredientLines(
+		[
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: '', quantity: 1, unit: 'piece' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		raw,
+		{ replaceIndex: 1 }
+	);
+	assert.deepEqual(replacedEmptyRow, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		firstInsertedIndex: 1
+	});
+
+	const emptyPaste = applyPastedIngredientLines([], '   \n , ; ');
+	assert.equal(emptyPaste.ok, false);
+
+	const zeroPaste = applyPastedIngredientLines([], '0 g salt');
+	assert.equal(zeroPaste.ok, false);
+
+	const fullExisting = Array.from({ length: MAX_DRAFT_INGREDIENTS - 1 }, (_, i) => ({
+		name: `item-${i}`,
+		quantity: 1,
+		unit: 'piece'
+	}));
+	const overLimit = applyPastedIngredientLines(fullExisting, raw);
+	assert.equal(overLimit.ok, false);
+	if (!overLimit.ok) assert.match(overLimit.error, /60 ingredients/);
+});
+
+test('isPublicHttpsUrl, hasRecipeEditorChanges, and validateRecipeDraft enforce HTTPS source, cover/URL images, and tag parity with persistence', () => {
+	assert.equal(isPublicHttpsUrl('https://example.com/recipes/soup'), true);
+	assert.equal(isPublicHttpsUrl('http://example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl('javascript:alert(1)'), false);
+	assert.equal(isPublicHttpsUrl('https://user:pass@example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl(''), false);
+
+	const base = sampleDraft({ source: undefined });
+	const initial = { draft: structuredClone(base), tagsText: base.tags.join(', '), pasteText: '' };
 	assert.equal(
-		hasRecipeEditorChanges(initialSnapshot, {
-			draft: editedEquivalent,
-			tagsText: base.tags.join(', '),
-			quantityInputs: ['1/2', '1/3']
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: '' },
+			tagsText: initial.tagsText,
+			pasteText: '   '
 		}),
 		false
 	);
-	assert.equal(isDraftNutritionStale(editedEquivalent, baseline), false);
-	assert.equal(recipeNeedsNutritionRefresh(base, editedEquivalent), false);
-
-	const staleBase = { ...structuredClone(base), nutritionStale: true };
-	const staleEdited = { ...structuredClone(editedEquivalent), nutritionStale: true };
-	assert.equal(isDraftNutritionStale(staleEdited, createDraftBaseline(staleBase)), true);
-
-	const invalidSnapshotDraft = structuredClone(base);
-	invalidSnapshotDraft.ingredients[0].quantity = Number.NaN;
 	assert.equal(
-		hasRecipeEditorChanges(initialSnapshot, {
-			draft: invalidSnapshotDraft,
-			tagsText: base.tags.join(', '),
-			quantityInputs: ['abc', '1/3']
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: 'https://example.com/original' },
+			tagsText: initial.tagsText
 		}),
 		true
 	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: structuredClone(base),
+			tagsText: initial.tagsText,
+			pasteText: '1/2 cup olive oil'
+		}),
+		true
+	);
+
+	const coverPath = `/api/recipe-covers/${'a'.repeat(64)}`;
+	const edited = sampleDraft({
+		image: coverPath,
+		source: '  https://example.com/family-recipe  '
+	});
+	const saved = validateRecipeDraft(edited, {
+		baseline: createDraftBaseline(edited),
+		tagsText: ' weeknight, vegetarian, weeknight '
+	});
+	assert.equal(saved.ok, true);
+	if (!saved.ok) return;
+	assert.deepEqual(saved.recipe.tags, ['weeknight', 'vegetarian']);
+	assert.equal(saved.recipe.image, coverPath);
+	assert.equal(saved.recipe.source, 'https://example.com/family-recipe');
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [saved.recipe] }));
+	assert.equal(
+		sanitizeKitchenState({ ...createNewUserState(), recipes: [saved.recipe] }).recipes[0]?.source,
+		'https://example.com/family-recipe'
+	);
+
+	const clearedSource = sampleDraft({ source: '   ' });
+	const clearedResult = validateRecipeDraft(clearedSource, {
+		baseline: createDraftBaseline(clearedSource)
+	});
+	assert.equal(clearedResult.ok, true);
+	if (!clearedResult.ok) return;
+	assert.equal('source' in clearedResult.recipe, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [clearedResult.recipe] }));
+
+	const insecureSource = sampleDraft({ source: 'http://example.com/insecure' });
+	assert.equal(validateRecipeDraft(insecureSource).ok, false);
 });
 
-test('parsePastedSteps and applyPastedSteps parse multi-line steps, skip #177/#226 group headers, replace blank rows, and enforce the 40-step limit without silent truncation', () => {
-	const blank = createBlankRecipe();
-	const sixStepPaste = [
-		'Directions:',
-		'For the batter:',
-		'[Dry mix]',
-		'1. Whisk the flour, baking powder, salt, and sugar in a large bowl.',
-		'2) Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.',
-		'Step 3: Whisk until the batter is mostly smooth with a few small lumps.',
-		'--- For cooking ---',
-		'[Griddle]',
-		'4. Heat a lightly oiled griddle over medium-high heat.',
-		'5 - Pour 1/4 cup batter per pancake onto the griddle.',
-		'6. Cook until bubbles form and flip until golden brown on both sides.'
+test('parseDraftIngredientQuantity and formatDraftQuantityInput round-trip six-decimal quantities, slash variants, and unicode fractions without dirtying drafts or marking nutrition stale', () => {
+	assert.equal(parseDraftIngredientQuantity('1/8'), 0.125);
+	assert.equal(parseDraftIngredientQuantity('1/4'), 0.25);
+	assert.equal(parseDraftIngredientQuantity('1/3'), 0.333333);
+	assert.equal(parseDraftIngredientQuantity('3/8'), 0.375);
+	assert.equal(parseDraftIngredientQuantity('5/8'), 0.625);
+	assert.equal(parseDraftIngredientQuantity('7/8'), 0.875);
+	assert.equal(parseDraftIngredientQuantity('1\u20442'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('⅐'), 0.142857);
+	assert.equal(parseDraftIngredientQuantity('⅑'), 0.111111);
+	assert.equal(parseDraftIngredientQuantity('⅒'), 0.1);
+
+	const preciseQuantities = [0.333, 0.1254, 0.577325, 0.005, 0.000001, 0.5];
+	const preciseRecipe = sampleDraft({
+		ingredients: preciseQuantities.map((quantity, idx) => ({
+			name: `spice-${idx + 1}`,
+			quantity,
+			unit: 'tsp'
+		}))
+	});
+	const baseline = createDraftBaseline(preciseRecipe);
+	const roundTripped = structuredClone(preciseRecipe);
+	roundTripped.ingredients = roundTripped.ingredients.map((item, idx) => {
+		const formatted = idx === 5 ? '1/2' : formatDraftQuantityInput(item.quantity);
+		const parsed = parseDraftIngredientQuantity(formatted);
+		assert.equal(parsed, preciseQuantities[idx]);
+		return { ...item, quantity: parsed! };
+	});
+
+	assert.equal(
+		hasRecipeEditorChanges(
+			{ draft: preciseRecipe, tagsText: preciseRecipe.tags.join(', ') },
+			{ draft: roundTripped, tagsText: roundTripped.tags.join(', ') }
+		),
+		false
+	);
+	assert.equal(isDraftNutritionStale(roundTripped, baseline), false);
+	const validated = validateRecipeDraft(roundTripped, { baseline });
+	assert.equal(validated.ok, true);
+	if (!validated.ok) return;
+	assert.equal(validated.recipe.nutritionStale, false);
+	assert.equal(recipeNeedsNutritionRefresh(preciseRecipe, validated.recipe), false);
+	assert.deepEqual(
+		validated.recipe.ingredients.map((item) => item.quantity),
+		preciseQuantities
+	);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [validated.recipe] }));
+});
+
+test('parsePastedSteps and applyPastedSteps split numbered and bulleted steps, strip section headers, replace starter blanks, and enforce the 40-step cap', () => {
+	const raw = [
+		'Instructions:',
+		'[For the tofu]',
+		'1. Press tofu for 15 minutes.',
+		'2) Toss cubes with cornstarch and roast.',
+		'---',
+		'## Sauce',
+		'For the glaze:',
+		'- [Glaze]',
+		'[]',
+		'Step 3: Whisk tamari, ginger, and maple syrup.',
+		'• Toss roasted tofu in warm glaze.'
 	].join('\n');
 
-	assert.equal(parsePastedSteps(sixStepPaste).length, 6);
-	const pastedSteps = applyPastedSteps(blank.steps, sixStepPaste);
-	assert.equal(pastedSteps.ok, true);
-	if (!pastedSteps.ok) return;
-	assert.equal(pastedSteps.firstInsertedIndex, 0);
-	assert.equal(pastedSteps.steps.length, 6);
-	assert.equal(
-		pastedSteps.steps[0],
-		'Whisk the flour, baking powder, salt, and sugar in a large bowl.'
-	);
-	assert.equal(
-		pastedSteps.steps[1],
-		'Make a well in the center and pour in milk, beaten eggs, melted butter, and vanilla.'
-	);
-	assert.equal(
-		pastedSteps.steps[2],
-		'Whisk until the batter is mostly smooth with a few small lumps.'
-	);
+	assert.deepEqual(parsePastedSteps(raw), [
+		'Press tofu for 15 minutes.',
+		'Toss cubes with cornstarch and roast.',
+		'Whisk tamari, ginger, and maple syrup.',
+		'Toss roasted tofu in warm glaze.'
+	]);
 
-	// Direct row paste replaces a blank middle step or inserts after a non-blank step
-	const replacedBlankMid = applyPastedSteps(
-		['Preheat oven.', '   ', 'Serve warm.'],
-		'1. Mix.\n2. Bake.',
-		{
-			replaceIndex: 1
-		}
-	);
-	assert.deepEqual(replacedBlankMid, {
+	const fromStarter = applyPastedSteps([''], '1. Boil water.\n2. Cook noodles.');
+	assert.deepEqual(fromStarter, {
 		ok: true,
-		steps: ['Preheat oven.', 'Mix.', 'Bake.', 'Serve warm.'],
+		steps: ['Boil water.', 'Cook noodles.'],
+		firstInsertedIndex: 0
+	});
+
+	const appended = applyPastedSteps(['Prep greens.'], '1. Boil water.\n2. Cook noodles.');
+	assert.deepEqual(appended, {
+		ok: true,
+		steps: ['Prep greens.', 'Boil water.', 'Cook noodles.'],
 		firstInsertedIndex: 1
 	});
 
-	const insertedAfterNonBlank = applyPastedSteps(
-		['Preheat oven.', 'Serve warm.'],
-		'1. Mix.\n2. Bake.',
-		{
-			replaceIndex: 0
-		}
+	const replacedMiddle = applyPastedSteps(
+		['Prep greens.', '   ', 'Serve warm.'],
+		'1. Boil water.\n2. Cook noodles.',
+		{ replaceIndex: 1 }
 	);
-	assert.deepEqual(insertedAfterNonBlank, {
+	assert.deepEqual(replacedMiddle, {
 		ok: true,
-		steps: ['Preheat oven.', 'Mix.', 'Bake.', 'Serve warm.'],
+		steps: ['Prep greens.', 'Boil water.', 'Cook noodles.', 'Serve warm.'],
 		firstInsertedIndex: 1
 	});
 
-	// Empty or header-only paste returns an explicit error
-	assert.deepEqual(applyPastedSteps(blank.steps, '   \nDirections:\n[Sauce]\nFor garnish:'), {
+	const headersOnly = applyPastedSteps([''], 'Instructions:\n[Sauce]\n---\n   ');
+	assert.deepEqual(headersOnly, {
 		ok: false,
 		error: 'Enter at least one cooking step to add.'
 	});
 
-	// Exceeding MAX_DRAFT_STEPS returns an explicit error instead of silently truncating
-	const nearStepCap = Array.from({ length: MAX_DRAFT_STEPS - 1 }, (_, idx) => `Step ${idx + 1}`);
-	assert.deepEqual(applyPastedSteps(nearStepCap, '1. Finish dish.'), {
-		ok: true,
-		steps: [...nearStepCap, 'Finish dish.'],
-		firstInsertedIndex: MAX_DRAFT_STEPS - 1
-	});
-	assert.deepEqual(applyPastedSteps(nearStepCap, '1. Finish dish.\n2. Overflow step.'), {
+	const fullSteps = Array.from({ length: MAX_DRAFT_STEPS - 1 }, (_, i) => `Step ${i + 1}`);
+	const overCap = applyPastedSteps(fullSteps, '1. Extra one.\n2. Extra two.');
+	assert.deepEqual(overCap, {
 		ok: false,
 		error: `Use ${MAX_DRAFT_STEPS} steps or fewer.`
 	});
 
-	const extendedHeadingSteps = applyPastedSteps(
-		blank.steps,
-		'Cooking directions:\n1. Toast spices.\n### Step-by-step instructions\n2. Simmer sauce.'
-	);
-	assert.deepEqual(extendedHeadingSteps, {
-		ok: true,
-		steps: ['Toast spices.', 'Simmer sauce.'],
-		firstInsertedIndex: 0
-	});
-
-	// Uncommitted pasteStepsText marks RecipeEditor dirty
-	const baseSnap = {
-		draft: structuredClone(seedRecipes[0]),
-		tagsText: seedRecipes[0].tags.join(', '),
+	const base = sampleDraft();
+	const initial = {
+		draft: structuredClone(base),
+		tagsText: base.tags.join(', '),
+		pasteText: '',
 		pasteStepsText: ''
 	};
 	assert.equal(
-		hasRecipeEditorChanges(baseSnap, { ...baseSnap, pasteStepsText: '1. Garnish with herbs.' }),
-		true
-	);
-	assert.equal(hasRecipeEditorChanges(baseSnap, { ...baseSnap, pasteStepsText: '   ' }), false);
-});
-
-test('formatQuantityText preserves exact 6-decimal quantities without snapping to nearby fractions or dirtying drafts', () => {
-	const exactDecimals: readonly [number, string][] = [
-		[0.333, '0.333'],
-		[0.1254, '0.1254'],
-		[0.577325, '0.577325'],
-		[0.005, '0.005'],
-		[0.000001, '0.000001'],
-		[1.667, '1.667'],
-		[0.8754, '0.8754']
-	];
-	for (const [quantity, expectedText] of exactDecimals) {
-		assert.equal(formatQuantityText(quantity), expectedText);
-		assert.equal(formatIngredientQuantity(quantity), expectedText);
-		assert.equal(parseIngredientQuantity(expectedText), quantity);
-	}
-
-	const standardFractions: readonly [number, string][] = [
-		[0.125, '1/8'],
-		[0.166667, '1/6'],
-		[0.25, '1/4'],
-		[0.333333, '1/3'],
-		[0.375, '3/8'],
-		[0.5, '1/2'],
-		[0.625, '5/8'],
-		[0.666667, '2/3'],
-		[0.75, '3/4'],
-		[0.833333, '5/6'],
-		[0.875, '7/8']
-	];
-	for (const [quantity, expectedFraction] of standardFractions) {
-		assert.equal(formatIngredientQuantity(quantity), expectedFraction);
-		assert.equal(parseIngredientQuantity(expectedFraction), quantity);
-	}
-
-	const preciseRecipe = sampleDraft({
-		ingredients: [
-			{ name: 'Yeast', quantity: 0.333, unit: 'tsp' },
-			{ name: 'Saffron', quantity: 0.1254, unit: 'g' },
-			{ name: 'Cream', quantity: 0.333333, unit: 'cup' }
-		],
-		nutritionStale: false
-	});
-	const baseline = createDraftBaseline(preciseRecipe);
-	const initialInputs = formatDraftQuantityInputs(preciseRecipe.ingredients);
-	assert.deepEqual(initialInputs, ['0.333', '0.1254', '1/3']);
-
-	const blurredDraft = structuredClone(preciseRecipe);
-	const blurredInputs = initialInputs.map((raw, idx) => {
-		const displayed = displayDraftQuantityInput(raw, blurredDraft.ingredients[idx].quantity);
-		const normalized = normalizeDraftQuantityInput(displayed)!;
-		blurredDraft.ingredients[idx].quantity = normalized.quantity;
-		return normalized.text;
-	});
-	assert.deepEqual(blurredInputs, ['0.333', '0.1254', '1/3']);
-
-	assert.equal(
-		hasRecipeEditorChanges(
-			{
-				draft: structuredClone(preciseRecipe),
-				tagsText: preciseRecipe.tags.join(', '),
-				quantityInputs: initialInputs
-			},
-			{
-				draft: blurredDraft,
-				tagsText: preciseRecipe.tags.join(', '),
-				quantityInputs: blurredInputs
-			}
-		),
+		hasRecipeEditorChanges(initial, {
+			draft: structuredClone(base),
+			tagsText: initial.tagsText,
+			pasteStepsText: '   '
+		}),
 		false
 	);
-	assert.equal(isDraftNutritionStale(blurredDraft, baseline), false);
-	assert.equal(recipeNeedsNutritionRefresh(preciseRecipe, blurredDraft), false);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: structuredClone(base),
+			tagsText: initial.tagsText,
+			pasteStepsText: '1. Whisk dressing.'
+		}),
+		true
+	);
 });
