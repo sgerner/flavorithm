@@ -1900,7 +1900,9 @@
 			pruneEditingShoppingState();
 		});
 	}
+	let identityMismatchSeq = 0;
 	function handleIdentityMismatch(showNotice = true) {
+		identityMismatchSeq += 1;
 		syncing = false;
 		clearTimeout(saveTimer);
 		void reconnectKitchen();
@@ -2483,6 +2485,8 @@
 		clearTimeout(saveTimer);
 		await writeChain;
 		if (user && kitchenSync) {
+			const expectedUser = $state.snapshot(user) as User;
+			const mismatchBefore = identityMismatchSeq;
 			const sanitized = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
 			const sanitizedJson = JSON.stringify(sanitized);
 			const isSyncEcho =
@@ -2492,6 +2496,20 @@
 			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
 			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
 			if (online) await kitchenSync.sync();
+			if (
+				identityMismatchSeq !== mismatchBefore ||
+				!user ||
+				user.id !== expectedUser.id ||
+				user.householdId !== expectedUser.householdId
+			) {
+				if (identityMismatchSeq !== mismatchBefore) {
+					notify('Your household changed in another tab. Checking for updates.');
+				}
+				throw Object.assign(new Error(IDENTITY_MISMATCH_MESSAGE), {
+					status: 409,
+					code: IDENTITY_MISMATCH_CODE
+				});
+			}
 			if (kitchenSync.snapshot() && !options?.allowUnsynced && !kitchenSync.hasMatchingBackup?.()) {
 				throw Object.assign(
 					new Error(
@@ -2760,7 +2778,15 @@
 			if (!providerLogoutUrl) return;
 			try {
 				await flushKitchen();
-			} catch {
+			} catch (e) {
+				if (
+					isIdentityMismatch(
+						(e as { status?: number })?.status ?? 0,
+						(e as { code?: unknown })?.code
+					)
+				) {
+					return;
+				}
 				notify('Signing out. The latest edits may still be syncing.');
 			}
 			clearManagedIdentity();
@@ -2778,7 +2804,10 @@
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen({ allowUnsynced: discardUnsynced });
-			if (departingUser && (!user || user.id !== departingUser.id)) {
+			if (
+				departingUser &&
+				(!user || user.id !== departingUser.id || user.householdId !== departingUser.householdId)
+			) {
 				return;
 			}
 			const hadBackedUpPending = Boolean(!discardUnsynced && kitchenSync?.snapshot());
@@ -2799,6 +2828,9 @@
 						: 'Reconnect to finish signing out; you remain signed in until the server confirms.';
 				modal = 'settings';
 				scheduleAutoSyncIfReady();
+				return;
+			}
+			if (departingUser && user && user.id !== departingUser.id) {
 				return;
 			}
 			if (discardUnsynced && departingUser) {
@@ -2824,14 +2856,13 @@
 				return;
 			}
 			if (
-				!isIdentityMismatch(
-					(e as { status?: number })?.status ?? 0,
-					(e as { code?: unknown })?.code
-				)
+				isIdentityMismatch((e as { status?: number })?.status ?? 0, (e as { code?: unknown })?.code)
 			) {
-				scheduleAutoSyncIfReady();
-				notify((e as Error).message);
+				pendingUnsyncedExit = null;
+				return;
 			}
+			scheduleAutoSyncIfReady();
+			notify((e as Error).message);
 		} finally {
 			syncing = false;
 		}
@@ -5484,6 +5515,9 @@
 				return;
 			}
 			joinDiscardConfirmed = false;
+			if (isIdentityMismatch(err.status ?? 0, err.code)) {
+				pendingUnsyncedExit = null;
+			}
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
@@ -5900,22 +5934,27 @@
 			return;
 		}
 		formSubmitted = false;
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		busy = true;
 		try {
 			syncing = true;
 			clearTimeout(saveTimer);
 			await writeChain;
 			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
+			if (departingUser && (!user || user.id !== departingUser.id)) {
+				syncing = false;
+				return;
+			}
 			cancelScan(true);
-			if (user) {
+			if (departingUser) {
 				try {
 					const store = safeBrowserStorage('localStorage');
 					if (store) {
-						const encodedId = encodeURIComponent(user.id);
+						const encodedId = encodeURIComponent(departingUser.id);
 						for (const key of Object.keys(store)) {
 							if (
 								key.startsWith('flavorithm-') &&
-								(key.includes(`:${user.id}:`) || key.includes(`:${encodedId}:`))
+								(key.includes(`:${departingUser.id}:`) || key.includes(`:${encodedId}:`))
 							)
 								store.removeItem(key);
 						}
@@ -5962,6 +6001,14 @@
 		} catch (e) {
 			error = (e as Error).message;
 			syncing = false;
+			if (
+				!isIdentityMismatch(
+					(e as { status?: number })?.status ?? 0,
+					(e as { code?: unknown })?.code
+				)
+			) {
+				scheduleAutoSyncIfReady();
+			}
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
@@ -6156,6 +6203,11 @@
 				error = '';
 				scheduleAutoSyncIfReady();
 				return;
+			}
+			if (
+				isIdentityMismatch((e as { status?: number })?.status ?? 0, (e as { code?: unknown })?.code)
+			) {
+				pendingUnsyncedExit = null;
 			}
 			error = (e as Error).message;
 		} finally {

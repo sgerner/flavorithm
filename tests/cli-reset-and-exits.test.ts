@@ -1187,6 +1187,10 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 		email: 'ada@example.test',
 		emailVerified: true
 	};
+	const userAInSharedHome: User = {
+		...userA,
+		householdId: 'home-shared-a'
+	};
 	const userB: User = {
 		id: 'chef-active-b',
 		householdId: 'home-active-b',
@@ -1195,6 +1199,10 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 		emailVerified: true
 	};
 	const stateA = createNewUserState();
+	const stateAShared = createNewUserState();
+	stateAShared.pantry = [
+		{ id: 'shared-olive-oil', name: 'Olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
+	];
 	const stateB = createNewUserState();
 	stateB.pantry = [
 		{ id: 'user-b-beans', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' }
@@ -1205,6 +1213,7 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 	let holdAuthDiscovery = false;
 	let releaseAuthDiscovery: () => void = () => {};
 	const logoutAttempts: Array<{ userId: string | null }> = [];
+	const householdPostAttempts: Array<{ userId: string | null; householdId: string | null }> = [];
 
 	const tab = mountClientPage({
 		localStorage,
@@ -1243,7 +1252,19 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 					headers: { 'Content-Type': 'application/json' }
 				});
 			}
-			if (url === '/api/state' && method === 'GET') {
+			if (url === '/api/household' && method === 'POST') {
+				const reqUserId = headers.get('X-Flavorithm-User-Id');
+				const reqHouseholdId = headers.get('X-Flavorithm-Household-Id');
+				householdPostAttempts.push({ userId: reqUserId, householdId: reqHouseholdId });
+				return new Response(
+					JSON.stringify({
+						error: identityHeadersMod.IDENTITY_MISMATCH_MESSAGE,
+						code: identityHeadersMod.IDENTITY_MISMATCH_CODE
+					}),
+					{ status: 409, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/state' && (method === 'GET' || method === 'PUT')) {
 				const reqUserId = headers.get('X-Flavorithm-User-Id');
 				const reqHouseholdId = headers.get('X-Flavorithm-Household-Id');
 				if (
@@ -1258,7 +1279,12 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 						{ status: 409, headers: { 'Content-Type': 'application/json' } }
 					);
 				}
-				const currentState = activeServerUser.id === userB.id ? stateB : stateA;
+				const currentState =
+					activeServerUser.id === userB.id
+						? stateB
+						: activeServerUser.householdId === userAInSharedHome.householdId
+							? stateAShared
+							: stateA;
 				return new Response(
 					JSON.stringify({
 						state: currentState,
@@ -1279,36 +1305,111 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 		await flushAsync();
 		assert.equal(tab.api.user?.id, userA.id);
 
-		// Stage offline local edits for User A and verify they persist in User A's pending journal.
+		// Stage offline local edits for User A in home-stale-a and verify they persist in User A's pending journal.
 		tab.setOnline(false);
 		tab.api.kitchen.pantry = [
 			{ id: 'unsynced-saffron', name: 'Saffron', quantity: 2, unit: 'g', category: 'Spices' }
 		];
 		await flushAsync();
-		const hasUserAPendingInStorage = () =>
+		const hasPendingInStorage = (userId: string, householdId: string) =>
 			[...localStorage.valuesMap.keys()].some(
-				(key) => key.startsWith('flavorithm-pending-journal:v1:') && key.includes(userA.id)
+				(key) =>
+					key.startsWith('flavorithm-pending-journal:v1:') &&
+					key.includes(userId) &&
+					key.includes(householdId)
 			);
-		assert.equal(hasUserAPendingInStorage(), true);
+		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
 
-		// Another tab switches the server session to User B while Tab A comes back online and attempts
-		// "Discard changes and sign out". Hold GET /api/auth so we can inspect pre-confirmation state.
+		// 1) Same user moved to another household in Tab B while Tab A tries regular logout() AND
+		//    logout({ discardUnsynced: true }). Neither attempt may misclassify 409 identity_mismatch
+		//    as unsynced_changes, revoke User A's active session via POST /api/auth, or discard home-stale-a edits.
+		activeServerUser = userAInSharedHome;
+		holdAuthDiscovery = true;
+		tab.setOnline(true);
+
+		await tab.api.logout();
+		assert.equal(tab.api.pendingUnsyncedExit, null);
+		assert.equal(logoutAttempts.length, 0);
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(tab.api.user?.householdId, userA.householdId);
+		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
+
+		holdAuthDiscovery = false;
+		releaseAuthDiscovery?.();
+		await flushAsync();
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(tab.api.user?.householdId, userAInSharedHome.householdId);
+		assert.equal(tab.api.kitchen.pantry[0]?.id, 'shared-olive-oil');
+		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
+
+		// Stage offline local edits in home-shared-a, then switch the server back to home-stale-a in Tab B
+		// while Tab A clicks "Discard changes and sign out".
+		tab.setOnline(false);
+		tab.api.kitchen.pantry = [
+			...tab.api.kitchen.pantry,
+			{ id: 'unsynced-capers', name: 'Capers', quantity: 1, unit: 'jar', category: 'Pantry' }
+		];
+		await flushAsync();
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
+
+		activeServerUser = userA;
+		holdAuthDiscovery = true;
+		tab.setOnline(true);
+
+		await tab.api.logout({ discardUnsynced: true });
+		assert.equal(logoutAttempts.length, 0);
+		assert.equal(tab.api.pendingUnsyncedExit, null);
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(tab.api.user?.householdId, userAInSharedHome.householdId);
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
+
+		// 2) Cross-account switch to User B while Tab A attempts leaveHousehold({ discardUnsynced: true })
+		//    and logout({ discardUnsynced: true }). Hold GET /api/auth to inspect pre-confirmation state.
+		activeServerUser = userB;
+		holdAuthDiscovery = false;
+		releaseAuthDiscovery?.();
+		await flushAsync();
+		assert.equal(tab.api.user?.id, userB.id);
+
+		// Re-seat Tab A as User A with offline pending edits, then switch server to User B.
+		activeServerUser = userAInSharedHome;
+		await tab.api.kitchenSync?.sync();
+		// Trigger reconnect to User A in shared home
+		tab.setOnline(false);
+		tab.setOnline(true);
+		await flushAsync();
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(tab.api.user?.householdId, userAInSharedHome.householdId);
+
+		tab.setOnline(false);
+		tab.api.kitchen.pantry = [
+			...tab.api.kitchen.pantry,
+			{ id: 'unsynced-sumac', name: 'Sumac', quantity: 1, unit: 'jar', category: 'Spices' }
+		];
+		await flushAsync();
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
+
 		activeServerUser = userB;
 		holdAuthDiscovery = true;
 		tab.setOnline(true);
+
+		await tab.api.leaveHousehold({ discardUnsynced: true });
+		assert.equal(householdPostAttempts.length, 0);
+		assert.equal(tab.api.pendingUnsyncedExit, null);
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
 
 		await tab.api.logout({ discardUnsynced: true });
 
 		// Before GET /api/auth confirms the server transition:
 		// 1) Tab A still holds User A's signed-in tab identity (not prematurely cleared to null).
-		// 2) User A's local pending edits were NOT discarded because the server rejected the stale exit.
-		// 3) User B was never targeted by a logout POST if flushKitchen already detected the mismatch.
+		// 2) User A's local pending edits were NOT discarded because flushKitchen detected 409 identity_mismatch.
+		// 3) Zero POST /api/auth or POST /api/household mutations were sent after flushKitchen hit 409.
 		assert.equal(tab.api.user?.id, userA.id);
-		assert.equal(hasUserAPendingInStorage(), true);
-		assert.equal(
-			logoutAttempts.some((attempt) => attempt.userId === userB.id),
-			false
-		);
+		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
+		assert.equal(logoutAttempts.length, 0);
+		assert.equal(householdPostAttempts.length, 0);
 
 		// Once GET /api/auth responds with User B, Tab A transitions to User B's kitchen while still
 		// preserving User A's pending edits in localStorage for later sign-in.
@@ -1318,7 +1419,8 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 
 		assert.equal(tab.api.user?.id, userB.id);
 		assert.equal(tab.api.kitchen.pantry[0]?.id, 'user-b-beans');
-		assert.equal(hasUserAPendingInStorage(), true);
+		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
+		assert.equal(hasPendingInStorage(userA.id, userAInSharedHome.householdId), true);
 		assert.equal(tab.api.syncing, false);
 	} finally {
 		releaseAuthDiscovery?.();
