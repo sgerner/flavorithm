@@ -8,7 +8,6 @@ import {
 import { ChatGPTInferenceError } from './chatgpt-inference.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
-import type { CompanionConfig } from './chatgpt-companion.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from 'jose';
 import { ApiError, consumeRateLimit } from '#lib/server/db.ts';
@@ -16,8 +15,6 @@ import {
 	claimChatGPTRefreshLease,
 	clearChatGPTCredentials,
 	consumeHostedOAuthTransaction,
-	consumeChatGPTPairing,
-	decipherOAuthEnvelope,
 	decodeHostedEncryptionKey,
 	decryptChatGPTCredentials,
 	deferChatGPTRefresh,
@@ -561,92 +558,6 @@ export async function startChatGPTOAuth(input: {
 	return { authorizationUrl: authorizationUrl.toString() };
 }
 
-export async function finishChatGPTCompanion(input: {
-	userId: string;
-	sessionBinding: string;
-	appUrl: URL;
-	bundle: { version: 1; pairingId: string; iv: string; tag: string; data: string };
-}): Promise<{ connected: true; accountId: string; planEnabled: boolean }> {
-	const value = consumeChatGPTPairing(input.userId, input.bundle.pairingId);
-	if (!value)
-		throw new ChatGPTOAuthError(
-			400,
-			'This connection file expired or was already used. Download a new connector.',
-			'chatgpt_pairing_expired'
-		);
-	const setup = JSON.parse(value) as CompanionConfig & {
-		sessionBinding: string;
-		accountId?: string;
-	};
-	if (
-		setup.sessionBinding !== input.sessionBinding ||
-		setup.origin !== input.appUrl.origin ||
-		!isSessionBindingActive(input.userId, input.sessionBinding)
-	)
-		throw new ChatGPTOAuthError(
-			403,
-			'Import the connection in the Flavorithm session that downloaded its connector.',
-			'chatgpt_pairing_session_mismatch'
-		);
-	let imported: { clientId: string; token: Record<string, unknown>; receivedAt: number };
-	try {
-		imported = JSON.parse(
-			decipherOAuthEnvelope(
-				input.bundle,
-				Buffer.from(setup.pairingKey, 'base64url'),
-				Buffer.from(`flavorithm:companion:${setup.origin}:${setup.pairingId}`)
-			)
-		);
-	} catch {
-		throw new ChatGPTOAuthError(
-			400,
-			'The encrypted connection file could not be verified.',
-			'chatgpt_pairing_invalid'
-		);
-	}
-	if (
-		!imported ||
-		typeof imported.clientId !== 'string' ||
-		!imported.clientId ||
-		imported.clientId.length > 200 ||
-		imported.clientId === INITIAL_CLIENT_ID ||
-		(!setup.newRegistration && imported.clientId !== setup.clientId) ||
-		!Number.isFinite(imported.receivedAt) ||
-		imported.receivedAt > Date.now() + 5_000 ||
-		Date.now() - imported.receivedAt > TRANSACTION_TTL_MS ||
-		!imported.token ||
-		typeof imported.token !== 'object'
-	)
-		throw new ChatGPTOAuthError(
-			400,
-			'The connection file is invalid. Authorize again.',
-			'chatgpt_pairing_invalid'
-		);
-	const parsed = validateTokenResponse(imported.token);
-	parsed.expiresAt -= Math.max(0, Date.now() - imported.receivedAt);
-	if (parsed.expiresAt <= Date.now())
-		throw new ChatGPTOAuthError(
-			400,
-			'The imported ChatGPT token expired. Authorize again.',
-			'chatgpt_pairing_expired'
-		);
-	const saved = await verifyAndSaveChatGPTAccount({
-		userId: input.userId,
-		sessionBinding: input.sessionBinding,
-		accountId: setup.accountId,
-		mode: 'local',
-		enforceAccountMode: true,
-		clientId: imported.clientId,
-		nonce: setup.nonce,
-		parsed
-	});
-	return {
-		connected: true,
-		accountId: saved.id,
-		planEnabled: parsed.scopes.includes('chatgpt.tokens.use.direct')
-	};
-}
-
 function setLoopbackCallbackConfiguration(
 	server: LoopbackCallbackServer,
 	expectedHost: string,
@@ -968,7 +879,6 @@ async function verifyAndSaveChatGPTAccount(input: {
 	sessionBinding: string;
 	accountId?: string;
 	mode: OAuthMode;
-	enforceAccountMode: boolean;
 	clientId: string;
 	nonce: string;
 	parsed: ReturnType<typeof validateTokenResponse>;
@@ -980,12 +890,7 @@ async function verifyAndSaveChatGPTAccount(input: {
 	);
 	if (input.accountId) {
 		const previous = getChatGPTAccount(input.userId, input.accountId);
-		if (
-			!previous ||
-			(input.enforceAccountMode && previous.mode !== input.mode) ||
-			previous.clientId !== input.clientId ||
-			previous.subject !== identity.sub
-		) {
+		if (!previous || previous.clientId !== input.clientId || previous.subject !== identity.sub) {
 			throw new ChatGPTOAuthError(
 				401,
 				'Authorize the same ChatGPT account, or add a new account.',
@@ -1115,7 +1020,6 @@ async function finishCallback(
 			sessionBinding: pending.sessionBinding,
 			accountId: pending.accountId,
 			mode: pending.mode,
-			enforceAccountMode: false,
 			clientId,
 			nonce: pending.nonce,
 			parsed
