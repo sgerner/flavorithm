@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -196,10 +196,204 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
 			`
  const account = storage.getChatGPTAccount(input.userId,input.accountId);
  assert.throws(() => storage.decryptChatGPTCredentials(input.userId,account.id,account.mode,account.credentialEnvelope));
+ assert.equal(storage.canDecryptChatGPTCredentials(account),false);
  console.log('{}');`,
 			{ ...started, accountId: connected.accountId },
 			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: wrongKey }
 		);
+
+		// A pending device attempt and saved credentials encrypted with FLAVORITHM_OAUTH_ENCRYPTION_KEY
+		// survive a stale 32-byte oauth.key, local decryption falls back over an invalid-length oauth.key,
+		// and an unreadable attempt is deleted and returns HTTP 404 instead of 500.
+		const fallbackAttempt = runStep(
+			dir,
+			now,
+			`
+ const login = await device.startCodexDevice(input,fetcher);
+ console.log(JSON.stringify({...input,loginId:login.loginId}));`,
+			started,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+
+		writeFileSync(join(dir, 'oauth.key'), Buffer.from('short'), { mode: 0o600 });
+		runStep(
+			dir,
+			now,
+			`
+ const account = storage.getChatGPTAccount(input.userId,input.accountId);
+ assert.equal(storage.canDecryptChatGPTCredentials(account),true);
+ const credentials = storage.decryptChatGPTCredentials(input.userId,account.id,account.mode,account.credentialEnvelope);
+ assert.equal(credentials.refreshToken,'private-refresh');
+ assert.ok(storage.getCodexDeviceAttempt(input.loginId));
+ console.log('{}');`,
+			{ ...fallbackAttempt, accountId: connected.accountId },
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+
+		const staleFileKey = randomBytes(32);
+		writeFileSync(join(dir, 'oauth.key'), staleFileKey, { mode: 0o600 });
+		now += 6000;
+		const completedOverStaleFileKey = runStep(
+			dir,
+			now,
+			`
+ const account = storage.getChatGPTAccount(input.userId,input.accountId);
+ assert.equal(storage.canDecryptChatGPTCredentials(account),true);
+ console.log(JSON.stringify(await device.pollCodexDevice(input,fetcher)));`,
+			{ ...fallbackAttempt, accountId: connected.accountId },
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		assert.equal(completedOverStaleFileKey.connected, true);
+
+		// Fallback-decrypted expired attempts check session and origin binding before returning 410 or deleting.
+		rmSync(join(dir, 'oauth.key'), { force: true });
+		const expiringFallback = runStep(
+			dir,
+			now,
+			`
+ const login = await device.startCodexDevice(input,fetcher);
+ console.log(JSON.stringify({...input,loginId:login.loginId,expiresAt:login.expiresAt}));`,
+			started,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		writeFileSync(join(dir, 'oauth.key'), staleFileKey, { mode: 0o600 });
+		now = expiringFallback.expiresAt + 1;
+		runStep(
+			dir,
+			now,
+			`
+ const secondLogin = await db.loginUser('hosted-codex@example.com','correct horse battery');
+ const wrongSession = {...input,sessionBinding:db.getSessionBinding(secondLogin.token)};
+ await assert.rejects(device.pollCodexDevice(wrongSession,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(wrongSession),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ const wrongOrigin = {...input,appUrl:new URL('https://other.flavorithm.example')};
+ await assert.rejects(device.pollCodexDevice(wrongOrigin,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(wrongOrigin),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ await assert.rejects(device.pollCodexDevice(input,fetcher),{status:410});
+ assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId),null);
+ console.log('{}');`,
+			expiringFallback,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+
+		// Start an attempt under staleFileKey, then remove oauth.key so neither oauth.key nor configuredKey can decrypt it.
+		const unreadableAttempt = runStep(
+			dir,
+			now,
+			`
+ const login = await device.startCodexDevice(input,fetcher);
+ console.log(JSON.stringify({...input,loginId:login.loginId}));`,
+			started,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		rmSync(join(dir, 'oauth.key'), { force: true });
+		now += 6000;
+		// Another user or an active worker lease cannot delete the unreadable attempt across poll or cancel; once unleased/expired, the owner's poll cleans it up with 404.
+		runStep(
+			dir,
+			now,
+			`
+ const stranger = await db.registerUser('Stranger','stranger@example.com','correct horse battery');
+ const strangerInput = {userId:stranger.user.id,sessionBinding:db.getSessionBinding(stranger.token),appUrl:new URL('https://flavorithm.example'),loginId:input.loginId};
+ await assert.rejects(device.pollCodexDevice(strangerInput,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(strangerInput),{status:404});
+ assert.ok(storage.getCodexDeviceAttemptMeta(input.loginId));
+ assert.equal(storage.claimCodexDeviceAttempt(input.loginId,'active-worker',Date.now()+5000),true);
+ await assert.rejects(device.pollCodexDevice(input,fetcher),{status:404});
+ assert.throws(() => device.cancelCodexDevice(input),{status:404});
+ assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId)?.leaseToken,'active-worker');
+ console.log('{}');`,
+			unreadableAttempt,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		now += 91_000;
+		runStep(
+			dir,
+			now,
+			`
+ await assert.rejects(device.pollCodexDevice(input,fetcher),{status:404});
+ assert.equal(
+  db.getDatabase().prepare('SELECT 1 FROM codex_device_attempts WHERE id=?').get(input.loginId),
+  undefined
+ );
+ console.log('{}');`,
+			unreadableAttempt,
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+		assert.equal(existsSync(join(dir, 'oauth.key')), false);
+
+		// Read-only checks when neither oauth.key nor FLAVORITHM_OAUTH_ENCRYPTION_KEY is present never create oauth.key on disk.
+		runStep(
+			dir,
+			now,
+			`
+ const oauth = await import('./src/lib/server/chatgpt-oauth.ts');
+ const account = storage.getChatGPTAccount(input.userId,input.accountId);
+ assert.equal(storage.canDecryptChatGPTCredentials(account),false);
+ assert.equal(oauth.listChatGPTAccounts(input.userId)[0].connected,false);
+ assert.throws(() => storage.decryptChatGPTCredentials(input.userId,account.id,account.mode,account.credentialEnvelope),/Local OAuth encryption is unavailable/);
+ console.log('{}');`,
+			{ ...started, accountId: connected.accountId },
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: undefined }
+		);
+		assert.equal(existsSync(join(dir, 'oauth.key')), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('in-memory local decryption tries memoryLocalKey and FLAVORITHM_OAUTH_ENCRYPTION_KEY without generating a random key on read', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'flavorithm-memory-key-'));
+	const configuredKey = randomBytes(32).toString('base64');
+	try {
+		const fixture = runStep(
+			dir,
+			Date.now(),
+			`
+ const user = await db.registerUser('Env Writer','env-writer@example.com','correct horse battery');
+ const saved = storage.saveChatGPTAccount({
+  userId:user.user.id,
+  mode:'local',
+  clientId:device.CODEX_CLIENT_ID,
+  subject:'sub:acct',
+  email:'env-writer@example.com',
+  scopes:[device.CODEX_SCOPE],
+  credentials:{accessToken:'env-access',refreshToken:'env-refresh',idToken:'env-id',codexAccountId:'acct'},
+  expiresAt:Date.now()+3600_000,
+  earliestRefreshAt:0
+ });
+ console.log(JSON.stringify({userId:user.user.id,accountId:saved.id,envelope:saved.credentialEnvelope}));`,
+			{},
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+		);
+
+		const memoryScript = `
+ import assert from 'node:assert/strict';
+ const storage = await import('./src/lib/server/oauth-storage.ts');
+ const item = ${JSON.stringify(fixture)};
+ delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+ assert.equal(storage.canDecryptChatGPTCredentials(item.userId, item.accountId, 'local', item.envelope), false);
+ assert.throws(
+  () => storage.decryptChatGPTCredentials(item.userId, item.accountId, 'local', item.envelope),
+  /Local OAuth encryption is unavailable\\./
+ );
+ process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = ${JSON.stringify(configuredKey)};
+ assert.equal(storage.canDecryptChatGPTCredentials(item.userId, item.accountId, 'local', item.envelope), true);
+ assert.equal(
+  storage.decryptChatGPTCredentials(item.userId, item.accountId, 'local', item.envelope).accessToken,
+  'env-access'
+ );
+ console.log('{}');
+`;
+		const memoryRun = spawnSync(process.execPath, ['--input-type=module'], {
+			cwd: new URL('..', import.meta.url),
+			input: memoryScript,
+			encoding: 'utf8',
+			env: { ...process.env, FLAVORITHM_DB_PATH: ':memory:' }
+		});
+		assert.equal(memoryRun.status, 0, memoryRun.stderr);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -101,17 +101,21 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 	return target;
 }
 
-export function validateMealDate(value: string): string {
-	if (!value.trim()) {
+export function validateMealDate(value: string, minDate?: string): string {
+	const trimmed = value.trim();
+	if (!trimmed) {
 		return 'Choose a date for this meal.';
 	}
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-		return !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())
+		return !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)
 			? 'Choose a date for this meal.'
 			: 'Choose a valid calendar date.';
 	}
 	if (!parseCalendarDate(value)) {
 		return 'Choose a valid calendar date.';
+	}
+	if (minDate && /^\d{4}-\d{2}-\d{2}$/.test(minDate) && value < minDate) {
+		return 'Choose today or a later date for this meal.';
 	}
 	return '';
 }

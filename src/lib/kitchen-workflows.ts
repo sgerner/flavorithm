@@ -1,4 +1,4 @@
-import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types';
+import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types';
 import {
 	buildShoppingList,
 	dateOrdinal,
@@ -12,6 +12,7 @@ import {
 } from './domain.ts';
 import { isValidServings, MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
 	normalizeName,
@@ -1251,6 +1252,30 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 	'protein'
 ];
 
+function withPreferencesRatings(
+	preferences: Preferences,
+	ratings: Record<string, number> | undefined
+): Preferences {
+	const { ratings: _prevRatings, ...rest } = preferences;
+	return ratings && Object.keys(ratings).length > 0 ? { ...rest, ratings } : rest;
+}
+
+function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
+	for (const key of [
+		'source',
+		'provenance',
+		'importNotes',
+		'nutritionStale',
+		'rating',
+		'saved',
+		'sampleSaved',
+		'hidden'
+	] as const) {
+		if (recipe[key] === undefined) delete recipe[key];
+	}
+	return recipe;
+}
+
 /**
  * Sync personal recipe rating preferences and refresh any scheduled weekly or existing
  * single-recipe shopping scopes affected by saving `updated` into `recipes`.
@@ -1262,16 +1287,15 @@ export function reconcileSavedRecipe(
 	now: Date = new Date()
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const preferences =
-		updated.rating !== undefined
-			? {
-					...state.preferences,
-					ratings: {
-						...state.preferences.ratings,
-						[updated.id]: updated.rating
-					}
-				}
-			: state.preferences;
+	let preferences = state.preferences;
+	if (updated.rating !== undefined) {
+		const nextRatings = applyRecipeRating(
+			updated,
+			state.preferences.ratings,
+			updated.rating > 0 ? updated.rating : undefined
+		);
+		preferences = withPreferencesRatings(state.preferences, nextRatings);
+	}
 
 	let next: AppState = { ...state, recipes, preferences };
 	const plannedMealDates = next.meals
@@ -1289,7 +1313,21 @@ export function reconcileSavedRecipe(
 export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Date()): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
-	const updated = promoteSampleBookmark(cloneRecipe(recipe));
+	const updated = stripUndefinedRecipeOptionals(promoteSampleBookmark(cloneRecipe(recipe)));
+	if (previous) {
+		if (recipe.saved === undefined && previous.saved !== undefined) {
+			updated.saved = previous.saved;
+		}
+		if (recipe.source === undefined && previous.source !== undefined) {
+			updated.source = previous.source;
+		}
+		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
+			updated.importNotes = [...previous.importNotes];
+		}
+		if (recipe.hidden === undefined && previous.hidden !== undefined) {
+			updated.hidden = previous.hidden;
+		}
+	}
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
@@ -1308,10 +1346,29 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	} else if (previous?.nutritionStale) {
 		updated.nutritionStale = true;
 	}
+	let preferences = state.preferences;
+	if (recipe.rating !== undefined) {
+		const nextRatings = applyRecipeRating(
+			updated,
+			state.preferences.ratings,
+			recipe.rating > 0 ? recipe.rating : undefined
+		);
+		preferences = withPreferencesRatings(state.preferences, nextRatings);
+	} else if (previous) {
+		const existingRating = previous.rating ?? state.preferences.ratings?.[updated.id];
+		if (existingRating !== undefined && existingRating > 0) {
+			const nextRatings = applyRecipeRating(updated, state.preferences.ratings, existingRating);
+			preferences = withPreferencesRatings(state.preferences, nextRatings);
+		} else {
+			delete updated.rating;
+		}
+	} else {
+		delete updated.rating;
+	}
 	const recipes = previous
 		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
 		: [...state.recipes, updated];
-	return reconcileSavedRecipe(state, recipes, updated, safeNow);
+	return reconcileSavedRecipe({ ...state, preferences }, recipes, updated, safeNow);
 }
 
 /** Save an edited recipe (whether previously saved or unsaved) into the recipe collection. */
@@ -1341,7 +1398,7 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 	if (state.preferences.ratings && recipeId in state.preferences.ratings) {
 		const ratings = { ...state.preferences.ratings };
 		delete ratings[recipeId];
-		preferences = { ...state.preferences, ratings };
+		preferences = withPreferencesRatings(state.preferences, ratings);
 	}
 	return refreshWeeks({ ...state, recipes, meals, shopping, preferences }, weeksToRefresh, safeNow);
 }
@@ -1502,6 +1559,7 @@ export function savePlannedMealChanges(
 	state: AppState,
 	input: {
 		mealId: string;
+		recipeId?: string;
 		date: string;
 		slot: string;
 		servings: number;
@@ -1511,12 +1569,18 @@ export function savePlannedMealChanges(
 	| { status: 'updated'; state: AppState }
 	| { status: 'missing'; state: AppState }
 	| { status: 'completed'; state: AppState }
+	| { status: 'missing-recipe'; state: AppState }
 	| { status: 'invalid-date'; state: AppState }
 	| { status: 'invalid-slot'; state: AppState }
 	| { status: 'invalid-servings'; state: AppState } {
 	const meal = state.meals.find((item) => item.id === input.mealId);
 	if (!meal) return { status: 'missing', state };
 	if (meal.completedAt) return { status: 'completed', state };
+	const nextRecipeId =
+		input.recipeId !== undefined ? input.recipeId || meal.recipeId : meal.recipeId;
+	if (input.recipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
+		return { status: 'missing-recipe', state };
+	}
 	const date = typeof input.date === 'string' ? input.date : '';
 	const nextWeek = weekStartForDate(date);
 	if (!nextWeek) {
@@ -1532,6 +1596,7 @@ export function savePlannedMealChanges(
 		state,
 		{
 			...meal,
+			recipeId: nextRecipeId,
 			date,
 			slot: input.slot,
 			servings: Math.round(input.servings)
