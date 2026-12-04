@@ -28,7 +28,6 @@
 		formatDraftQuantityInput,
 		insertDraftItem,
 		isPublicHttpsUrl,
-		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
@@ -36,6 +35,7 @@
 		NUTRITION_FIELDS,
 		parseDraftIngredientQuantity,
 		parseDraftTags,
+		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import type { Recipe } from '#lib/types.ts';
@@ -69,6 +69,9 @@
 	let error = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	if (untrack(() => session.draft !== null && session.baseline === null)) {
+		session.baseline = untrack(() => createDraftBaseline(session.draft!));
+	}
 	let moreDetailsOpen = $state(false);
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
@@ -82,7 +85,7 @@
 		)
 	);
 	let nutritionOpen = $state(
-		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
+		untrack(() => shouldOpenDraftNutrition(session.draft, session.baseline))
 	);
 	let visionBlocked = $state(false);
 	const visionBlockedMessage =
@@ -118,9 +121,6 @@
 			(session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim()))
 		)
 	);
-	if (untrack(() => session.draft !== null && session.baseline === null)) {
-		session.baseline = untrack(() => createDraftBaseline(session.draft!));
-	}
 	function syncDraftInputs(nextDraft: Recipe | null) {
 		tagsText = nextDraft ? nextDraft.tags.join(', ') : '';
 		quantityInputs = nextDraft
@@ -343,6 +343,9 @@
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
 	$effect(() => {
+		if (session.draft !== null && session.baseline === null) {
+			session.baseline = createDraftBaseline(session.draft);
+		}
 		if (session !== observedSession) {
 			observedSession = session;
 			observedDraft = session.draft;
@@ -355,16 +358,13 @@
 			draftSubmitted = false;
 			moreDetailsOpen = false;
 			syncDraftInputs(session.draft);
-			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 			error = '';
 			retryAvailable = false;
 		} else if (session.draft !== observedDraft) {
 			observedDraft = session.draft;
 			syncDraftInputs(session.draft);
-			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
-		}
-		if (session.draft !== null && session.baseline === null) {
-			session.baseline = createDraftBaseline(session.draft);
+			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 		}
 	});
 	onDestroy(() => {
@@ -498,7 +498,7 @@
 				draftSubmitted = false;
 				moreDetailsOpen = false;
 				syncDraftInputs(targetSession.draft);
-				nutritionOpen = !isValidNutrition(result.recipe.nutrition);
+				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
 				await tick();
 				if (alive && generation === captureGeneration && session === targetSession)
 					heading?.focus();
@@ -699,7 +699,7 @@
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 							retryAvailable = false;
 							if (photoInput) photoInput.value = '';
 						}}>Clear</button
@@ -761,6 +761,7 @@
 					if (voiceBusy) return;
 					error = '';
 					captureSubmitted = false;
+					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
 			>{/if}

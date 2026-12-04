@@ -5,6 +5,11 @@ import { buildShoppingList } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import {
+	applyImportedRecipeSave,
+	emptyImportSession,
+	type ImportSession
+} from '#lib/import-session.ts';
+import {
 	applyPastedIngredientLines,
 	createDraftBaseline,
 	describeInvalidControl,
@@ -26,6 +31,7 @@ import {
 	openClosedImportNotes,
 	parseDraftIngredientLines,
 	parseDraftIngredientQuantity,
+	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -299,6 +305,72 @@ test('manual nutrition overrides keep nutritionStale false even when quantities 
 	assert.equal(result.recipe.nutritionStale, false);
 	assert.equal(result.recipe.nutrition.calories, 380);
 	assert.equal(result.recipe.nutrition.protein, 22);
+});
+
+test('shouldOpenDraftNutrition opens disclosure for stale or invalid drafts and preserves partial-macro staleness until manually edited', () => {
+	assert.equal(shouldOpenDraftNutrition(null, null), false);
+	assert.equal(shouldOpenDraftNutrition(undefined, undefined), false);
+
+	const completeDraft = sampleDraft();
+	const completeBaseline = createDraftBaseline(completeDraft);
+	assert.equal(shouldOpenDraftNutrition(completeDraft, completeBaseline), false);
+
+	const servingsChanged = structuredClone(completeDraft);
+	servingsChanged.servings = 6;
+	assert.equal(shouldOpenDraftNutrition(servingsChanged, completeBaseline), true);
+
+	const partialMacroImport = sampleDraft({
+		nutrition: {
+			calories: 280,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 32
+		},
+		nutritionStale: true
+	});
+	const partialBaseline = createDraftBaseline(partialMacroImport);
+	assert.equal(shouldOpenDraftNutrition(partialMacroImport, partialBaseline), true);
+
+	const uneditedValidation = validateRecipeDraft(partialMacroImport, {
+		baseline: partialBaseline
+	});
+	assert.equal(uneditedValidation.ok, true);
+	if (!uneditedValidation.ok) return;
+	assert.equal(uneditedValidation.recipe.nutritionStale, true);
+
+	const session: ImportSession = {
+		...emptyImportSession(),
+		draft: structuredClone(partialMacroImport),
+		baseline: partialBaseline,
+		reviewingDraft: true
+	};
+	const savedUnedited = applyImportedRecipeSave(
+		createNewUserState(),
+		session,
+		uneditedValidation.recipe
+	);
+	assert.equal(savedUnedited.saved.nutritionStale, true);
+	assert.equal(
+		!savedUnedited.saved.nutritionStale && savedUnedited.saved.nutrition.protein >= 25,
+		false
+	);
+
+	const manuallyCompleted = structuredClone(partialMacroImport);
+	manuallyCompleted.nutrition.fat = 7;
+	manuallyCompleted.nutrition.carbs = 24;
+	assert.equal(shouldOpenDraftNutrition(manuallyCompleted, partialBaseline), false);
+	const editedValidation = validateRecipeDraft(manuallyCompleted, { baseline: partialBaseline });
+	assert.equal(editedValidation.ok, true);
+	if (!editedValidation.ok) return;
+	assert.equal(editedValidation.recipe.nutritionStale, false);
+
+	const invalidMacroDraft = sampleDraft();
+	invalidMacroDraft.nutrition.calories = -5;
+	assert.equal(shouldOpenDraftNutrition(invalidMacroDraft, completeBaseline), true);
 });
 
 test('invalid nutrition values fail validation and flag nutritionInvalid to open details', () => {

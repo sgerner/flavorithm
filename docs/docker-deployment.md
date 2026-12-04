@@ -132,8 +132,8 @@ existing services:
   GitHub source updater.
 - [`deploy/skynet/setup-whisper.sh`](../deploy/skynet/setup-whisper.sh)
   downloads `ggml-base.bin` into `/home/skynet/opt/appdata/flavorithm-whisper`,
-  pulls and starts `flavorithm-whisper` alongside `flavorithm`, and waits for
-  its `/health` check to pass.
+  pulls and starts `flavorithm-whisper` alongside `flavorithm`, and waits until
+  both containers report `healthy`.
 
 Generate a random shared secret with `openssl rand -hex 32` and store the same
 value in the app's `.env` and the Caddy-only environment file. Keep both files
@@ -185,10 +185,10 @@ docker compose -p flavorithm -f compose.yml -f deploy/skynet/compose.override.ym
 
 `setup-whisper.sh` downloads `ggml-base.bin` once under
 `/home/skynet/opt/appdata/flavorithm-whisper`, starts `flavorithm-whisper` and
-`flavorithm`, and waits until `flavorithm-whisper` reports healthy. If you start
-`flavorithm` without `flavorithm-whisper`, `/api/voice` detects that Whisper is
-unreachable and keeps `Automatic` voice input on browser dictation until
-`setup-whisper.sh` completes.
+`flavorithm`, and waits until both `flavorithm-whisper` and `flavorithm` report
+`healthy`. If you start `flavorithm` without `flavorithm-whisper`, `/api/voice`
+detects that Whisper is unreachable and keeps `Automatic` voice input on browser
+dictation until `setup-whisper.sh` completes.
 
 The updater copies itself into an isolated `0700` temporary directory
 (`mktemp -d`) at startup and checks the public `main` branch every 15 minutes
