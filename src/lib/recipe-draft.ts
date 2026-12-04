@@ -356,6 +356,17 @@ export function isDraftNutritionStale(
 	return Boolean(draft.nutritionStale);
 }
 
+export function shouldOpenDraftNutrition(
+	draft:
+		| (Pick<Recipe, 'servings' | 'ingredients' | 'nutrition'> & { nutritionStale?: boolean })
+		| null
+		| undefined,
+	baseline?: RecipeDraftBaseline | null
+): boolean {
+	if (!draft) return false;
+	return !isValidNutrition(draft.nutrition) || isDraftNutritionStale(draft, baseline);
+}
+
 export type DraftValidationResult =
 	| {
 			ok: true;

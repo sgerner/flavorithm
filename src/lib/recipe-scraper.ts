@@ -871,6 +871,111 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 	};
 }
 
+const YIELD_CONTAINER_OR_BATCH_UNITS = new Set([
+	'recipe',
+	'recipes',
+	'batch',
+	'batches',
+	'can',
+	'cans',
+	'jar',
+	'jars',
+	'bottle',
+	'bottles',
+	'pot',
+	'pots',
+	'pan',
+	'pans',
+	'skillet',
+	'skillets',
+	'wok',
+	'woks',
+	'casserole',
+	'casseroles',
+	'tray',
+	'trays',
+	'sheet',
+	'sheets',
+	'dish',
+	'dishes',
+	'container',
+	'containers',
+	'package',
+	'packages',
+	'pkg',
+	'pkgs',
+	'packet',
+	'packets',
+	'pouch',
+	'pouches',
+	'box',
+	'boxes',
+	'bag',
+	'bags',
+	'tub',
+	'tubs',
+	'tin',
+	'tins',
+	'carton',
+	'cartons',
+	'pitcher',
+	'pitchers',
+	'jug',
+	'jugs',
+	'carafe',
+	'carafes',
+	'loaf',
+	'loaves',
+	'cake',
+	'cakes',
+	'pie',
+	'pies',
+	'tart',
+	'tarts',
+	'pizza',
+	'pizzas',
+	'quiche',
+	'quiches',
+	'cheesecake',
+	'cheesecakes',
+	'galette',
+	'galettes',
+	'bundt',
+	'bundts'
+]);
+
+const YIELD_MEASUREMENT_UNIT =
+	/^(?:g|grm|grams?|kg|kgm|kilos?|kilograms?|mg|mgm|milligrams?|ug|µg|μg|mc|mcg|micrograms?|oz|onz|ounces?|lb|lbs|lbr|pounds?|ml|mlt|millilit(?:er|re)s?|l|ltr|lit(?:er|re)s?|cl|clt|dl|dlt|tsp|g25|teaspoons?|tbsp|g24|tablespoons?|cups?|g21|fl\s*oz|oza|fluid\s+ounces?|pt|pti|pints?|qt|qti|quarts?|gal|gll|gallons?)$/i;
+
+const YIELD_DIMENSION_UNIT = /^(?:inch(?:es)?|in|cm|centimet(?:er|re)s?|mm|millimet(?:er|re)s?)$/i;
+
+function isNonPieceYieldUnit(rawUnit: string): boolean {
+	const normalized = rawUnit
+		.toLowerCase()
+		.replace(/[.]+/g, '')
+		.replace(/[-_]+/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+	if (!normalized) return true;
+	if (YIELD_MEASUREMENT_UNIT.test(normalized) || YIELD_DIMENSION_UNIT.test(normalized)) {
+		return true;
+	}
+	const words = normalized.split(' ');
+	if (YIELD_MEASUREMENT_UNIT.test(words[0]) || YIELD_DIMENSION_UNIT.test(words[0])) {
+		return true;
+	}
+	if (words.length >= 2 && YIELD_MEASUREMENT_UNIT.test(`${words[0]} ${words[1]}`)) {
+		return true;
+	}
+	return words.some((word) => YIELD_CONTAINER_OR_BATCH_UNITS.has(word));
+}
+
+function clampParsedServings(rawValue: number): number | undefined {
+	const parsed = Math.round(rawValue);
+	if (!Number.isFinite(parsed) || parsed < 1) return undefined;
+	return Math.min(10_000, parsed);
+}
+
 export function parseRecipeServings(rawYield: string): { servings: number; inferred: boolean } {
 	const cleaned = decodeRecipeText(rawYield).trim();
 	if (!cleaned) return { servings: DEFAULT_SERVINGS, inferred: true };
@@ -878,20 +983,72 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 	const explicitMatch =
 		/(\d+(?:\.\d+)?)\s*(?:[-–—to]+\s*\d+(?:\.\d+)?\s*)?(?:servings?|portions?|people|persons)\b/i.exec(
 			cleaned
-		) ?? /\bserves?\s+(\d+(?:\.\d+)?)/i.exec(cleaned);
-	const fallbackMatch = /(\d+(?:\.\d+)?)/.exec(cleaned);
-	const rawNumber = explicitMatch?.[1] ?? fallbackMatch?.[1];
-	if (!rawNumber) return { servings: DEFAULT_SERVINGS, inferred: true };
-
-	const parsed = Math.round(Number(rawNumber));
-	if (!Number.isFinite(parsed) || parsed < 1) {
-		return { servings: DEFAULT_SERVINGS, inferred: true };
+		) ?? /\bserves?\s*:?\s*(\d+(?:\.\d+)?)/i.exec(cleaned);
+	if (explicitMatch?.[1]) {
+		const explicitServings = clampParsedServings(Number(explicitMatch[1]));
+		if (explicitServings !== undefined) {
+			return { servings: explicitServings, inferred: false };
+		}
 	}
-	return {
-		servings: Math.min(10_000, parsed),
-		inferred: false
-	};
+
+	const withoutDimensions = normalizeFractions(cleaned)
+		.replace(
+			/\(\s*\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?)?\s*(?:-|\s)?(?:inch(?:es)?|in\.?|cm|mm)\b[^()]*\)/gi,
+			' '
+		)
+		.replace(
+			/\b\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?)?\s*(?:-|\s)\s*(?:inch(?:es)?|in\b|cm\b|mm\b)\.?\s*(?=[a-z])/gi,
+			''
+		);
+
+	const segments = withoutDimensions
+		.split(
+			/[,;()]|\s+\/\s+|(?<=[a-z])\s+(?:or|and)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?\d)/i
+		)
+		.map((segment) =>
+			segment
+				.replace(/^(?:makes|yields?|yield|for)\s*:?\s*/i, '')
+				.replace(/\s+/g, ' ')
+				.trim()
+		)
+		.filter(Boolean);
+
+	let bareServings: number | undefined;
+	for (const segment of segments) {
+		const leading = parseLeadingNumber(segment);
+		if (!leading) continue;
+		const rest = leading.rest.replace(/^[.,;:!?\-–—\s]+|[.,;:!?\-–—\s]+$/g, '').trim();
+		if (!rest) {
+			if (bareServings === undefined) {
+				bareServings = clampParsedServings(leading.value);
+			}
+			continue;
+		}
+		if (!/[a-z]/i.test(rest) || isNonPieceYieldUnit(rest)) continue;
+		const pieceServings = clampParsedServings(leading.value);
+		if (pieceServings !== undefined) {
+			return { servings: pieceServings, inferred: false };
+		}
+	}
+
+	if (bareServings !== undefined) {
+		return { servings: bareServings, inferred: false };
+	}
+	return { servings: DEFAULT_SERVINGS, inferred: true };
 }
+
+const SECTION_EXCLUDED_UNITS = new Set([
+	'pinch',
+	'dash',
+	'handful',
+	'bunch',
+	'sprig',
+	'can',
+	'clove',
+	'head',
+	'slice',
+	'package'
+]);
 
 function isDividerOnly(value: string): boolean {
 	const dividers = '-–—*=_ ';
@@ -901,37 +1058,46 @@ function isDividerOnly(value: string): boolean {
 	return true;
 }
 
-function containsLetter(value: string): boolean {
+function containsDigit(value: string): boolean {
 	for (let i = 0; i < value.length; i += 1) {
 		const ch = value[i];
-		if (ch.toLowerCase() !== ch.toUpperCase()) return true;
+		if (ch >= '0' && ch <= '9') return true;
 	}
 	return false;
 }
 
-function startsWithNumericGlyph(value: string): boolean {
-	if (!value) return false;
-	const ch = value[0];
-	return (ch >= '0' && ch <= '9') || Object.hasOwn(VULGAR_FRACTIONS, ch);
+function isLeadingUnitIngredientHeading(heading: string): boolean {
+	if (/^(?:a|an) /i.test(heading)) {
+		const afterArticle = heading.slice(heading.indexOf(' ') + 1);
+		if (matchLeadingUnit(afterArticle, false)) return true;
+	}
+	const unitOnlyMatch = matchLeadingUnit(heading, false);
+	return Boolean(unitOnlyMatch && SECTION_EXCLUDED_UNITS.has(unitOnlyMatch.unit));
 }
 
 function classifyIngredientSourceLine(
 	rawLine: string
-): { kind: 'skip' } | { kind: 'section'; section: string } | { kind: 'ingredient'; line: string } {
+):
+	| { kind: 'skip' }
+	| { kind: 'section'; section: string; fallbackLine: string }
+	| { kind: 'ingredient'; line: string } {
 	const decoded = collapseWhitespace(decodeRecipeText(rawLine));
 	if (!decoded || isDividerOnly(decoded)) return { kind: 'skip' };
 	const stripped = stripLeadingBullets(decoded);
 	if (!stripped || isDividerOnly(stripped)) return { kind: 'skip' };
 	if (stripped.endsWith(':')) {
 		const candidate = trimEdgePunctuation(stripped.slice(0, -1));
+		const normalizedHeading = collapseWhitespace(normalizeFractions(stripped.slice(0, -1)));
 		if (
 			candidate.length >= 1 &&
 			candidate.length <= MAX_SECTION_CHARS &&
-			!candidate.includes('://') &&
-			containsLetter(candidate) &&
-			!startsWithNumericGlyph(candidate)
+			!candidate.includes(':') &&
+			/\p{L}/u.test(candidate) &&
+			!containsDigit(normalizedHeading) &&
+			!/\bto taste\b/i.test(normalizedHeading) &&
+			!isLeadingUnitIngredientHeading(normalizedHeading)
 		) {
-			return { kind: 'section', section: candidate };
+			return { kind: 'section', section: candidate, fallbackLine: stripped };
 		}
 	}
 	return { kind: 'ingredient', line: stripped };
@@ -1013,6 +1179,7 @@ export function buildStructuredRecipeDraft(
 	const { steps, stepSections } = normalizeStepsAndSections(source.steps, source.stepSections);
 
 	const parsedIngredients: ParsedIngredientLine[] = [];
+	const fallbackHeaderLines: string[] = [];
 	let currentSection = '';
 	for (const rawLine of source.ingredients) {
 		if (parsedIngredients.length >= 60) break;
@@ -1020,6 +1187,9 @@ export function buildStructuredRecipeDraft(
 		if (classified.kind === 'skip') continue;
 		if (classified.kind === 'section') {
 			currentSection = classified.section;
+			if (fallbackHeaderLines.length < 60) {
+				fallbackHeaderLines.push(classified.fallbackLine);
+			}
 			continue;
 		}
 		const parsed = parseRecipeIngredientLine(classified.line);
@@ -1030,6 +1200,11 @@ export function buildStructuredRecipeDraft(
 				...(currentSection ? { section: currentSection } : {})
 			}
 		});
+	}
+	if (parsedIngredients.length === 0 && fallbackHeaderLines.length > 0) {
+		for (const line of fallbackHeaderLines) {
+			parsedIngredients.push(parseRecipeIngredientLine(line));
+		}
 	}
 
 	const ingredients = parsedIngredients.map((entry) => entry.ingredient);
@@ -1063,18 +1238,30 @@ export function buildStructuredRecipeDraft(
 		protein: 0
 	};
 	let providedNutritionCount = 0;
+	let hasSourceNutrition = false;
 	if (source.nutrition) {
 		for (const key of NUTRITION_KEYS) {
 			const val = source.nutrition[key];
 			if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 1_000_000) {
-				nutrition[key] = val;
-				providedNutritionCount += 1;
+				hasSourceNutrition = true;
+				if (!inferredServings) {
+					nutrition[key] = val;
+					providedNutritionCount += 1;
+				}
 			}
 		}
 	}
 	if (providedNutritionCount === 0) {
+		const trimmedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
+		const ambiguousYieldNote =
+			inferredServings && hasSourceNutrition
+				? trimmedYield
+					? `Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
+					: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.'
+				: undefined;
 		notes.push(
 			source.nutritionNote ??
+				ambiguousYieldNote ??
 				'Per-serving nutrition was not listed on the page; values defaulted to 0 for review.'
 		);
 	} else if (providedNutritionCount < NUTRITION_KEYS.length) {
@@ -1112,6 +1299,10 @@ export function buildStructuredRecipeDraft(
 		.filter(Boolean)
 		.slice(0, MAX_ASSUMPTIONS);
 
+	const allZeroNutrition = NUTRITION_KEYS.every((key) => nutrition[key] === 0);
+	const nutritionStale =
+		inferredServings || providedNutritionCount < NUTRITION_KEYS.length || allZeroNutrition;
+
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
@@ -1127,7 +1318,7 @@ export function buildStructuredRecipeDraft(
 			steps,
 			...(stepSections ? { stepSections } : {}),
 			nutrition,
-			...(providedNutritionCount === 0 ? { nutritionStale: true } : {}),
+			...(nutritionStale ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'
