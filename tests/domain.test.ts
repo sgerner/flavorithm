@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
-import { rankRecipes } from '../src/lib/discovery.ts';
+import {
+	cuisineMatchWeight,
+	evaluateRecipeConflicts,
+	formatSavedPreferencesSummary,
+	hasActiveDietaryRestrictions,
+	rankPantryRecipes,
+	rankRecipes
+} from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
 	formatRecipeQuantity,
@@ -1163,6 +1170,376 @@ test('quick-add, dictated, and scanned lines match in rankRecipes, buildShopping
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'avocado')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'olive oil')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'parsley')?.quantity, 1);
+});
+
+test('starter recipes include qualifying pescatarian, vegetarian, gluten-free, and dairy-free tags', () => {
+	const byId = new Map(seedRecipes.map((item) => [item.id, item]));
+	assert.equal(seedRecipes.length, 8);
+
+	assert.ok(byId.get('lemon-herb-chicken')?.tags.includes('gluten-free'));
+	assert.equal(byId.get('lemon-herb-chicken')?.tags.includes('dairy-free'), false);
+
+	assert.ok(byId.get('sesame-salmon-bowls')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('sesame-salmon-bowls')?.tags.includes('dairy-free'));
+	assert.equal(byId.get('sesame-salmon-bowls')?.tags.includes('gluten-free'), false);
+
+	assert.ok(byId.get('tomato-butter-beans')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('tomato-butter-beans')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('lemon-chickpea-orzo')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('lemon-chickpea-orzo')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('vegan'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('maple-chili-tofu')?.tags.includes('dairy-free'));
+
+	assert.ok(byId.get('roasted-veg-farro')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('roasted-veg-farro')?.tags.includes('pescatarian'));
+
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('vegan'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('vegetarian'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('pescatarian'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('gluten-free'));
+	assert.ok(byId.get('coconut-red-lentil-dal')?.tags.includes('dairy-free'));
+});
+
+test('cuisine matching supports *-inspired and regional labels and Adventurous maps to hard difficulty', () => {
+	assert.equal(cuisineMatchWeight('Italian', 'Italian-inspired'), 1);
+	assert.equal(cuisineMatchWeight('Japanese', 'Japanese-inspired'), 1);
+	assert.equal(cuisineMatchWeight('Middle Eastern', 'Middle Eastern-inspired'), 1);
+	assert.ok(cuisineMatchWeight('Mediterranean', 'Greek-inspired') >= 0.9);
+	assert.ok(cuisineMatchWeight('Indian', 'South Asian-inspired') >= 0.95);
+	assert.ok(cuisineMatchWeight('Japanese', 'Asian-inspired') > 0);
+	assert.ok(cuisineMatchWeight('Thai', 'Asian-inspired') > 0);
+	assert.ok(
+		cuisineMatchWeight('Japanese', 'Japanese-inspired') >
+			cuisineMatchWeight('Japanese', 'Asian-inspired')
+	);
+
+	const initial = createInitialState();
+	const easyDish = recipe({ id: 'easy-dish', difficulty: 'Easy', cuisine: 'French' });
+	const challengingDish = recipe({
+		id: 'challenging-dish',
+		difficulty: 'Hard',
+		cuisine: 'French'
+	});
+	const rankedAdventurous = rankRecipes([easyDish, challengingDish], [], {
+		...initial.preferences,
+		complexity: 'Adventurous',
+		cuisines: [],
+		diet: 'none',
+		maxTime: 60
+	});
+	assert.equal(rankedAdventurous[0].id, 'challenging-dish');
+});
+
+test('vegan diet with soy and sesame allergies ranks coconut-red-lentil-dal ahead of tofu and dairy dishes', () => {
+	const initial = createInitialState();
+	const veganNoSoySesame = {
+		...initial.preferences,
+		diet: 'vegan',
+		allergies: 'soy, sesame',
+		cuisines: []
+	};
+
+	const ranked = rankRecipes(initial.recipes, initial.pantry, veganNoSoySesame, new Date(), {
+		includeConflicts: true
+	});
+	assert.equal(ranked.length, initial.recipes.length);
+	assert.equal(ranked[0].id, 'coconut-red-lentil-dal');
+
+	const dalReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!,
+		veganNoSoySesame
+	);
+	assert.equal(dalReport.hasConflict, false);
+
+	const tofuReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'maple-chili-tofu')!,
+		veganNoSoySesame
+	);
+	assert.equal(tofuReport.hasConflict, true);
+	assert.deepEqual(tofuReport.allergenMatches, ['soy', 'sesame']);
+	assert.deepEqual(tofuReport.matchingIngredientIndices, [0, 4, 8]);
+	assert.deepEqual(tofuReport.ingredientReasons[0], ['avoided: soy']);
+	assert.deepEqual(tofuReport.ingredientReasons[4], ['avoided: soy']);
+	assert.deepEqual(tofuReport.ingredientReasons[8], ['avoided: sesame']);
+	assert.equal(tofuReport.badge, 'Allergen alert');
+	assert.equal(tofuReport.summary, 'Contains avoided soy, sesame');
+
+	// Even when tofu and feta are heavily stocked in pantry, rankPantryRecipes keeps compliant dal first.
+	const pantryRanked = rankPantryRecipes(
+		initial.recipes,
+		[
+			pantry('red lentils', 1, 'cup'),
+			pantry('extra-firm tofu', 24, 'oz'),
+			pantry('low-sodium soy sauce', 1, 'cup'),
+			pantry('feta', 8, 'oz'),
+			pantry('orzo', 2, 'cups')
+		],
+		veganNoSoySesame
+	);
+	assert.equal(pantryRanked[0].id, 'coconut-red-lentil-dal');
+});
+
+test('pescatarian diet with Japanese + Italian cuisines and chicken allergy ranks salmon and beans ahead of chicken', () => {
+	const initial = createInitialState();
+	const pescatarianPrefs = {
+		...initial.preferences,
+		diet: 'pescatarian',
+		cuisines: ['Japanese', 'Italian'],
+		allergies: 'chicken'
+	};
+
+	const ranked = rankRecipes(initial.recipes, initial.pantry, pescatarianPrefs, new Date(), {
+		includeConflicts: true
+	});
+	const topTwo = ranked.slice(0, 2).map((item) => item.id);
+	assert.ok(topTwo.includes('sesame-salmon-bowls'));
+	assert.ok(topTwo.includes('tomato-butter-beans'));
+
+	const chickenIndex = ranked.findIndex((item) => item.id === 'lemon-herb-chicken');
+	const shawarmaIndex = ranked.findIndex((item) => item.id === 'chicken-shawarma-wraps');
+	assert.ok(chickenIndex >= 6);
+	assert.ok(shawarmaIndex >= 6);
+
+	const chickenReport = evaluateRecipeConflicts(
+		initial.recipes.find((r) => r.id === 'lemon-herb-chicken')!,
+		pescatarianPrefs
+	);
+	assert.equal(chickenReport.hasConflict, true);
+	assert.deepEqual(chickenReport.allergenMatches, ['chicken']);
+	assert.deepEqual(chickenReport.dietCategories, ['poultry']);
+	assert.equal(chickenReport.badge, 'Diet & allergen alert');
+	assert.equal(
+		chickenReport.summary,
+		'Conflicts with Pescatarian (poultry) · Contains avoided chicken'
+	);
+});
+
+test('culinary compound ingredient names, uncertain-match handling, and preference summaries stay consistent with #96', () => {
+	const initial = createInitialState();
+	const trickRecipe = recipe({
+		id: 'compound-safe',
+		tags: ['vegan', 'gluten-free', 'dairy-free'],
+		ingredients: [
+			{ name: 'butter beans', quantity: 1, unit: 'can' },
+			{ name: 'butternut squash', quantity: 10, unit: 'oz' },
+			{ name: 'light coconut milk', quantity: 1, unit: 'cup' },
+			{ name: 'chickpeas', quantity: 1, unit: 'can' },
+			{ name: 'eggplant', quantity: 1, unit: 'whole' },
+			{ name: 'gluten-free buckwheat groats', quantity: 1, unit: 'cup' },
+			{ name: 'nutmeg', quantity: 0.25, unit: 'tsp' }
+		]
+	});
+
+	const safeReport = evaluateRecipeConflicts(trickRecipe, {
+		diet: 'vegan',
+		allergies: 'dairy, milk, eggs, chicken, wheat, gluten, tree nuts'
+	});
+	assert.equal(safeReport.hasConflict, false);
+	assert.deepEqual(safeReport.matchingIngredientIndices, []);
+
+	// Uncertain gluten cross-contact ingredients (unlabeled buckwheat / oats) surface #96's Check labels guidance.
+	const unlabeledBuckwheat = recipe({
+		id: 'unlabeled-buckwheat',
+		ingredients: [{ name: 'buckwheat groats', quantity: 1, unit: 'cup' }]
+	});
+	const buckwheatReport = evaluateRecipeConflicts(unlabeledBuckwheat, {
+		diet: 'gluten-free',
+		allergies: ''
+	});
+	assert.equal(buckwheatReport.hasConflict, true);
+	assert.deepEqual(buckwheatReport.labelCheckItems, ['buckwheat']);
+	assert.equal(buckwheatReport.badge, 'Check labels');
+	assert.equal(buckwheatReport.summary, 'Check label for gluten (buckwheat)');
+
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: '' }), false);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'none' }), false);
+	assert.equal(
+		hasActiveDietaryRestrictions({ diet: 'none', allergies: 'No known food allergies' }),
+		false
+	);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'Vegan', allergies: '' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'soy' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'peantus' }), true);
+	assert.equal(hasActiveDietaryRestrictions({ diet: 'none', allergies: 'severe allergy' }), true);
+	assert.equal(
+		formatSavedPreferencesSummary({
+			...initial.preferences,
+			maxTime: 30,
+			complexity: 'Adventurous',
+			cuisines: ['Japanese', 'Italian'],
+			diet: 'Pescatarian',
+			allergies: 'chicken, peanuts'
+		}),
+		'30 minutes · Adventurous · Japanese, Italian · Pescatarian · Avoids: chicken, peanut'
+	);
+	assert.equal(
+		formatSavedPreferencesSummary({
+			...initial.preferences,
+			maxTime: 45,
+			complexity: 'Easy',
+			cuisines: [],
+			diet: 'none',
+			allergies: 'severe allergy'
+		}),
+		'45 minutes · Easy · Open to every cuisine · No dietary restriction · Avoids: severe allergy'
+	);
+});
+
+test('ranking and conflict evaluation keep existing recipe records non-destructive including legacy tag sets', () => {
+	const initial = createInitialState();
+	const legacyRecipes = structuredClone(initial.recipes).map((item) => {
+		if (item.id === 'sesame-salmon-bowls') {
+			return { ...item, tags: ['high-protein', 'quick', 'dairy-free'], saved: true };
+		}
+		if (item.id === 'tomato-butter-beans') {
+			return { ...item, tags: ['vegetarian', 'quick', 'comfort-food'], saved: true };
+		}
+		if (item.id === 'coconut-red-lentil-dal') {
+			return { ...item, tags: ['vegan', 'comfort-food', 'meal-prep'] };
+		}
+		return item;
+	});
+	const snapshotBefore = structuredClone(legacyRecipes);
+
+	const rankedPescatarian = rankRecipes(
+		legacyRecipes,
+		[],
+		{
+			...initial.preferences,
+			diet: 'pescatarian',
+			cuisines: ['Japanese', 'Italian'],
+			allergies: 'chicken'
+		},
+		new Date(),
+		{ includeConflicts: true }
+	);
+	assert.deepEqual(
+		rankedPescatarian
+			.slice(0, 2)
+			.map((item) => item.id)
+			.sort(),
+		['sesame-salmon-bowls', 'tomato-butter-beans']
+	);
+
+	const rankedGlutenFree = rankPantryRecipes(
+		legacyRecipes,
+		[pantry('red lentils', 1, 'cup'), pantry('orzo', 2, 'cups')],
+		{
+			...initial.preferences,
+			diet: 'gluten-free',
+			allergies: 'dairy',
+			cuisines: []
+		}
+	);
+	assert.equal(rankedGlutenFree[0].id, 'coconut-red-lentil-dal');
+	assert.deepEqual(legacyRecipes, snapshotBefore);
+});
+
+test('matches caseinate milk derivatives despite nondairy qualifiers and demotes them in ranking', () => {
+	const initial = createInitialState();
+
+	for (const dairyItem of [
+		'non-dairy creamer (sodium caseinate)',
+		'nondairy creamer (sodium caseinate)',
+		'non-dairy sodium caseinate',
+		'sodium caseinate (non-dairy)',
+		'nondairy creamer - sodium caseinate',
+		'caseinate',
+		'sodium caseinate',
+		'calcium caseinate',
+		'crème fraîche'
+	]) {
+		const dish = recipe({
+			id: `caseinate-${dairyItem}`,
+			tags: ['dairy-free', 'quick'],
+			ingredients: [{ name: dairyItem, quantity: 2, unit: 'tbsp' }]
+		});
+
+		const milkReport = evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'milk' });
+		assert.equal(milkReport.hasConflict, true, `expected milk allergy to flag "${dairyItem}"`);
+		assert.deepEqual(milkReport.allergenMatches, ['dairy']);
+		assert.deepEqual(milkReport.matchingIngredientIndices, [0]);
+		assert.deepEqual(milkReport.ingredientReasons[0], ['avoided: dairy']);
+		assert.equal(milkReport.badge, 'Allergen alert');
+		assert.equal(milkReport.summary, 'Contains avoided dairy');
+
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'none', allergies: 'dairy' }).hasConflict,
+			true,
+			`expected dairy allergy to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'dairy-free', allergies: '' }).hasConflict,
+			true,
+			`expected dairy-free diet to flag "${dairyItem}"`
+		);
+		assert.equal(
+			evaluateRecipeConflicts(dish, { diet: 'vegan', allergies: '' }).hasConflict,
+			true,
+			`expected vegan diet to flag "${dairyItem}"`
+		);
+	}
+
+	for (const safeCreamer of ['non-dairy creamer', 'caseinate-free non-dairy creamer']) {
+		const safeDish = recipe({
+			id: `safe-${safeCreamer}`,
+			ingredients: [{ name: safeCreamer, quantity: 2, unit: 'tbsp' }]
+		});
+		const safeReport = evaluateRecipeConflicts(safeDish, {
+			diet: 'dairy-free',
+			allergies: 'milk'
+		});
+		assert.equal(safeReport.hasConflict, false, `expected "${safeCreamer}" to stay safe`);
+	}
+
+	const caseinateLatte = recipe({
+		id: 'caseinate-latte',
+		title: 'Spiced creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 5,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const safeOatLatte = recipe({
+		id: 'safe-oat-latte',
+		title: 'Oat creamer coffee',
+		tags: ['quick', 'dairy-free'],
+		rating: 3,
+		ingredients: [
+			{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+			{ name: 'non-dairy creamer', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const dal = initial.recipes.find((item) => item.id === 'coconut-red-lentil-dal')!;
+	const milkPrefs = {
+		...initial.preferences,
+		diet: 'none',
+		allergies: 'milk',
+		cuisines: []
+	};
+
+	const ranked = rankRecipes([caseinateLatte, safeOatLatte, dal], [], milkPrefs, new Date(), {
+		includeConflicts: true
+	});
+	assert.equal(ranked[ranked.length - 1]?.id, 'caseinate-latte');
+	assert.ok(ranked.findIndex((item) => item.id === 'safe-oat-latte') < ranked.length - 1);
+	assert.ok(ranked.findIndex((item) => item.id === 'coconut-red-lentil-dal') < ranked.length - 1);
+
+	const pantryRanked = rankPantryRecipes(
+		[caseinateLatte, safeOatLatte],
+		[pantry('brewed coffee', 2, 'cups'), pantry('non-dairy creamer (sodium caseinate)', 8, 'tbsp')],
+		milkPrefs
+	);
+	assert.deepEqual(
+		pantryRanked.map((item) => item.id),
+		['safe-oat-latte', 'caseinate-latte']
+	);
 });
 
 test('parseIngredientBatch preserves #97 meal-deduction quantities and #160 culinary shopping units', () => {
