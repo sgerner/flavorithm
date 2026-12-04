@@ -12,6 +12,10 @@
 		validateRecipeDraftFields
 	} from '#lib/form-validation.ts';
 	import {
+		DRAFT_ADD_INGREDIENT_LABEL,
+		DRAFT_ADD_INGREDIENT_ROW_LABEL,
+		DRAFT_ADD_STEP_LABEL,
+		DRAFT_ADD_STEP_ROW_LABEL,
 		hasRecipeEditorChanges,
 		insertDraftItem,
 		isValidNutrition,
@@ -463,6 +467,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_INGREDIENT_LABEL}
 				disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 				onclick={() => void addIngredient()}><Plus size={17} />Add</button
 			>
@@ -547,6 +552,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_INGREDIENT_ROW_LABEL}
 			disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 			onclick={() => void addIngredient()}><Plus size={17} />Add ingredient</button
 		>
@@ -555,6 +561,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_STEP_LABEL}
 				disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 				onclick={() => void addStep()}><Plus size={17} />Add</button
 			>
@@ -609,6 +616,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_STEP_ROW_LABEL}
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 			onclick={() => void addStep()}><Plus size={17} />Add step</button
 		>
