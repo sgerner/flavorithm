@@ -19,8 +19,10 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const updaterScriptPath = resolve('deploy/skynet/update.sh');
+const updaterDockerfilePath = resolve('deploy/skynet/Dockerfile.updater');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
+const dependabotPath = resolve('.github/dependabot.yml');
 
 interface WorkflowRunFixture {
 	id?: number;
@@ -105,6 +107,7 @@ interface Harness {
 	runUpdater: (options?: {
 		env?: Record<string, string | undefined>;
 		useIsolatedTools?: boolean;
+		omitTools?: ReadonlyArray<'git' | 'docker' | 'curl' | 'jq'>;
 		omitRuntimeScriptEnv?: boolean;
 	}) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 	cleanup: () => Promise<void>;
@@ -169,6 +172,7 @@ async function createHarness(): Promise<Harness> {
 	mkdirSync(join(workRepoDir, 'deploy', 'skynet'), { recursive: true });
 	copyFileSync(realComposePath, join(workRepoDir, 'compose.yml'));
 	copyFileSync(realOverridePath, join(workRepoDir, 'deploy', 'skynet', 'compose.override.yml'));
+	copyFileSync(updaterDockerfilePath, join(workRepoDir, 'deploy', 'skynet', 'Dockerfile.updater'));
 	copyFileSync(updaterScriptPath, join(workRepoDir, 'deploy', 'skynet', 'update.sh'));
 	chmodSync(join(workRepoDir, 'deploy', 'skynet', 'update.sh'), 0o755);
 	writeFileSync(join(workRepoDir, 'version.txt'), 'v1\n');
@@ -463,11 +467,13 @@ process.exit(1);
 	async function runUpdater(options?: {
 		env?: Record<string, string | undefined>;
 		useIsolatedTools?: boolean;
+		omitTools?: ReadonlyArray<'git' | 'docker' | 'curl' | 'jq'>;
 		omitRuntimeScriptEnv?: boolean;
 	}) {
 		let pathEnv = `${binDir}:${process.env.PATH ?? ''}`;
 		let isolatedDir: string | undefined;
-		if (options?.useIsolatedTools) {
+		const omittedTools = new Set(options?.omitTools ?? []);
+		if (options?.useIsolatedTools || omittedTools.size > 0) {
 			isolatedDir = mkdtempSync(join(rootDir, 'isolated-bin-'));
 			for (const cmd of [
 				'sh',
@@ -487,21 +493,23 @@ process.exit(1);
 				'timeout',
 				'base64',
 				'git',
-				'curl'
-			]) {
+				'curl',
+				'jq'
+			] as const) {
+				if ((cmd === 'git' || cmd === 'curl' || cmd === 'jq') && omittedTools.has(cmd)) {
+					continue;
+				}
 				symlinkSync(findCommand(cmd), join(isolatedDir, cmd));
 			}
-			symlinkSync(mockDockerSh, join(isolatedDir, 'docker'));
-			const realJq = findCommand('jq');
-			const mockApk = join(isolatedDir, 'apk');
+			if (!omittedTools.has('docker')) {
+				symlinkSync(mockDockerSh, join(isolatedDir, 'docker'));
+			}
+			const poisonApk = join(isolatedDir, 'apk');
 			writeFileSync(
-				mockApk,
-				`#!/bin/sh
-printf '%s\\n' "$*" >> "${join(rootDir, 'apk.log')}"
-ln -sf "${realJq}" "${join(isolatedDir, 'jq')}"
-`
+				poisonApk,
+				`#!/bin/sh\nprintf '%s\\n' "unexpected apk invocation: $*" >&2\nexit 99\n`
 			);
-			chmodSync(mockApk, 0o755);
+			chmodSync(poisonApk, 0o755);
 			pathEnv = isolatedDir;
 		}
 
@@ -591,7 +599,7 @@ ln -sf "${realJq}" "${join(isolatedDir, 'jq')}"
 	};
 }
 
-test('creates 0700 mktemp -d runtime copy by default, installs missing apk tools, skips GitHub API on deployed/failed SHA, and migrates legacy deployed-sha', async () => {
+test('creates 0700 mktemp -d runtime copy by default without live apk installs, skips GitHub API on deployed/failed SHA, and migrates legacy deployed-sha', async () => {
 	const h = await createHarness();
 	try {
 		const upToDate = await h.runUpdater({ useIsolatedTools: true, omitRuntimeScriptEnv: true });
@@ -620,10 +628,7 @@ test('creates 0700 mktemp -d runtime copy by default, installs missing apk tools
 			'Must not leave temporary staging files behind'
 		);
 
-		assert.equal(
-			readFileSync(join(h.rootDir, 'apk.log'), 'utf8').trim(),
-			'add --no-cache git curl jq'
-		);
+		assert.doesNotMatch(upToDate.stderr, /unexpected apk invocation/);
 		assert.match(upToDate.stdout, /No update detected/);
 		assert.equal(
 			h.requests.length,
@@ -1516,4 +1521,223 @@ test('isolates active mktemp -d runtime script from corrupted update.sh during r
 	} finally {
 		await h.cleanup();
 	}
+});
+
+test('recovers pending local rollbacks and skips deployed or failed SHAs offline without curl or jq', async () => {
+	const h = await createHarness();
+	try {
+		const { sha: initialSha, image: initialImage } = h.readDeployedState();
+		const brokenSha = h.commitAndPush({ 'version.txt': 'v2-offline-rollback\n' }, 'Broken deploy');
+		const brokenImage = 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+		git(h.appDir, ['fetch', '--no-tags', h.bareRepoDir, brokenSha]);
+		git(h.appDir, ['checkout', '--force', brokenSha]);
+		h.writeDockerState({
+			containerImage: brokenImage,
+			containerHealth: 'unhealthy',
+			tags: {
+				'flavorithm:local': brokenImage,
+				'flavorithm:rollback': initialImage
+			}
+		});
+		writeFileSync(join(h.stateDir, 'rollback-pending'), `${brokenSha}\n`);
+
+		const rollbackOffline = await h.runUpdater({
+			useIsolatedTools: true,
+			omitTools: ['curl', 'jq'],
+			omitRuntimeScriptEnv: true
+		});
+		assert.equal(rollbackOffline.code, 0, rollbackOffline.stderr);
+		assert.match(rollbackOffline.stdout, /Retrying pending rollback/);
+		assert.match(rollbackOffline.stdout, new RegExp(`Rollback to ${initialSha} succeeded`));
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.equal(h.readDockerState().containerImage, initialImage);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		assert.equal(readFileSync(join(h.stateDir, 'failed-sha'), 'utf8').trim(), brokenSha);
+		assert.equal(h.requests.length, 0);
+
+		const skipFailedOffline = await h.runUpdater({
+			useIsolatedTools: true,
+			omitTools: ['curl', 'jq']
+		});
+		assert.equal(skipFailedOffline.code, 0, skipFailedOffline.stderr);
+		assert.match(skipFailedOffline.stdout, /Skipping previously failed commit/);
+		assert.equal(h.requests.length, 0);
+
+		git(h.workRepoDir, ['reset', '--hard', initialSha]);
+		git(h.workRepoDir, ['push', '--force', h.bareRepoDir, 'HEAD:refs/heads/main']);
+		const noUpdateOffline = await h.runUpdater({
+			useIsolatedTools: true,
+			omitTools: ['curl', 'jq']
+		});
+		assert.equal(noUpdateOffline.code, 0, noUpdateOffline.stderr);
+		assert.match(noUpdateOffline.stdout, /No update detected/);
+		assert.equal(h.requests.length, 0);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('fails closed by skipping candidate deploys when curl or jq is missing without recording failed-sha', async () => {
+	const h = await createHarness();
+	try {
+		const initialState = h.readDeployedState();
+		const nextImage = 'sha256:abababababababababababababababababababababababababababababababab';
+		h.writeDockerState({
+			nextBuildImage: nextImage,
+			imageHealthMap: {
+				...h.readDockerState().imageHealthMap,
+				[nextImage]: 'healthy'
+			}
+		});
+
+		const candidateSha = h.commitAndPush({ 'version.txt': 'v2-needs-gates\n' }, 'Candidate');
+		h.passWorkflowGates(candidateSha);
+
+		for (const missingTool of ['curl', 'jq'] as const) {
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				omitTools: [missingTool]
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.equal(res.stderr, '');
+			assert.match(
+				res.stdout,
+				new RegExp(
+					`Skipping ${candidateSha}: curl and jq are required to verify GitHub Actions push gates\\.`
+				)
+			);
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialState.sha);
+			assert.deepEqual(h.readDeployedState(), initialState);
+			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+			assert.equal(h.requests.length, 0);
+		}
+
+		const deployed = await h.runUpdater({ useIsolatedTools: true });
+		assert.equal(deployed.code, 0, deployed.stderr);
+		assert.match(deployed.stdout, /Flavorithm updated successfully/);
+		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('verifies git and docker at startup and cleans up auto-created runtime_dir across exec on non-zero exit', async () => {
+	const h = await createHarness();
+	try {
+		for (const missingRequired of ['git', 'docker'] as const) {
+			const failedStartup = await h.runUpdater({
+				useIsolatedTools: true,
+				omitTools: [missingRequired],
+				omitRuntimeScriptEnv: true
+			});
+			assert.equal(failedStartup.code, 1);
+			assert.match(
+				failedStartup.stderr,
+				new RegExp(`\\[flavorithm-updater\\] Missing required command: ${missingRequired}`)
+			);
+			const lingeringDirs = readdirSync(h.tmpRuntimeBaseDir).filter((name) =>
+				name.startsWith('flavorithm-updater.')
+			);
+			assert.deepEqual(
+				lingeringDirs,
+				[],
+				`Auto-created runtime_dir must be deleted when ${missingRequired} is missing`
+			);
+		}
+
+		// Caller-supplied FLAVORITHM_UPDATER_RUNTIME_SCRIPT directory must never be deleted on failure
+		const callerRuntimeFailure = await h.runUpdater({
+			useIsolatedTools: true,
+			omitTools: ['git'],
+			omitRuntimeScriptEnv: false
+		});
+		assert.equal(callerRuntimeFailure.code, 1);
+		assert.equal(
+			existsSync(dirname(h.runtimeScriptPath)),
+			true,
+			'Caller-supplied runtime script directory must be preserved on non-zero exit'
+		);
+
+		// Auto-created runtime_dir is also cleaned up when a self-updated script exits non-zero after exec
+		const crashingUpdateScript = readFileSync(updaterScriptPath, 'utf8').replace(
+			'completed_polls=0',
+			'exit 7\ncompleted_polls=0'
+		);
+		writeFileSync(join(h.workRepoDir, 'deploy', 'skynet', 'update.sh'), crashingUpdateScript);
+		chmodSync(join(h.workRepoDir, 'deploy', 'skynet', 'update.sh'), 0o755);
+		git(h.workRepoDir, ['add', 'deploy/skynet/update.sh']);
+		git(h.workRepoDir, ['commit', '-m', 'Self-update that fails after re-exec']);
+		const selfUpdateSha = git(h.workRepoDir, ['rev-parse', 'HEAD']);
+		git(h.workRepoDir, ['push', h.bareRepoDir, 'HEAD:refs/heads/main']);
+		h.passWorkflowGates(selfUpdateSha);
+
+		const selfUpdateCrash = await h.runUpdater({
+			useIsolatedTools: true,
+			omitRuntimeScriptEnv: true
+		});
+		assert.equal(selfUpdateCrash.code, 7);
+		const lingeringAfterCrash = readdirSync(h.tmpRuntimeBaseDir).filter((name) =>
+			name.startsWith('flavorithm-updater.')
+		);
+		assert.deepEqual(
+			lingeringAfterCrash,
+			[],
+			'Auto-created runtime_dir must be deleted on non-zero exit even across self-update exec'
+		);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hardens flavorithm-updater in compose.override.yml', () => {
+	const dockerfileUpdater = readFileSync(updaterDockerfilePath, 'utf8');
+	assert.match(
+		dockerfileUpdater,
+		/^FROM docker:[^\s@]+@sha256:[0-9a-f]{64}\b/m,
+		'Dockerfile.updater must pin the base docker CLI image by sha256 digest'
+	);
+	assert.match(
+		dockerfileUpdater,
+		/\bapk add --no-cache\b[^\n]*\bgit\b[^\n]*\bcurl\b[^\n]*\bjq\b/,
+		'Dockerfile.updater must install git, curl, and jq at build time'
+	);
+	assert.match(dockerfileUpdater, /mkdir -p \/root\/\.docker/);
+	assert.match(dockerfileUpdater, /chmod 0?700 \/root\/\.docker/);
+
+	const updaterScript = readFileSync(updaterScriptPath, 'utf8');
+	assert.doesNotMatch(updaterScript, /\bapk\s+add\b/, 'update.sh must not run live apk add');
+
+	const dependabotYaml = readFileSync(dependabotPath, 'utf8');
+	assert.match(
+		dependabotYaml,
+		/- package-ecosystem:\s*docker\s*\n\s*directory:\s*\/deploy\/skynet\s*\n\s*schedule:\s*\n\s*interval:\s*weekly/,
+		'dependabot.yml must check /deploy/skynet docker ecosystem weekly'
+	);
+	assert.match(
+		dependabotYaml,
+		/- package-ecosystem:\s*docker-compose\s*\n\s*directory:\s*\/deploy\/skynet\s*\n\s*schedule:\s*\n\s*interval:\s*weekly/,
+		'dependabot.yml must retain /deploy/skynet docker-compose ecosystem weekly'
+	);
+
+	const composeOverride = readFileSync(realOverridePath, 'utf8');
+	const updaterSectionMatch = composeOverride.match(/^  flavorithm-updater:\n((?:    .*\n|\n)*)/m);
+	assert.ok(updaterSectionMatch, 'Expected flavorithm-updater service in compose.override.yml');
+	const updaterBlock = updaterSectionMatch[1];
+
+	assert.match(updaterBlock, /^\s*image:\s*flavorithm-updater:local\s*$/m);
+	assert.match(
+		updaterBlock,
+		/^\s*build:\s*\n\s*context:\s*\.\/deploy\/skynet\s*\n\s*dockerfile:\s*Dockerfile\.updater\s*$/m
+	);
+	assert.match(updaterBlock, /^\s*init:\s*true\s*$/m);
+	assert.match(updaterBlock, /^\s*read_only:\s*true\s*$/m);
+	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m\s*$/m);
+	assert.match(updaterBlock, /^\s*-\s*\/root\/\.docker:rw,noexec,nosuid,size=32m,mode=0700\s*$/m);
+	assert.match(updaterBlock, /^\s*cap_drop:\s*\n\s*-\s*ALL\s*$/m);
+	assert.match(updaterBlock, /^\s*cap_add:\s*\n\s*-\s*DAC_OVERRIDE\s*\n\s*-\s*FOWNER\s*$/m);
+	assert.match(updaterBlock, /^\s*security_opt:\s*\n\s*-\s*no-new-privileges:true\s*$/m);
+	assert.match(updaterBlock, /^\s*pids_limit:\s*128\s*$/m);
+	assert.match(updaterBlock, /^\s*cpus:\s*2\s*$/m);
+	assert.match(updaterBlock, /^\s*mem_limit:\s*512m\s*$/m);
 });

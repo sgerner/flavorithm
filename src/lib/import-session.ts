@@ -92,6 +92,49 @@ export function clearImportLinkInPlace(session: ImportSession): void {
 	delete session.failedUrl;
 }
 
+const NON_UNAVAILABLE_PAGE_ERROR_CODES = new Set([
+	'request_cancelled',
+	'invalid_input',
+	'session_expired',
+	'chatgpt_reauth_required',
+	'provider_auth',
+	'provider_permission_error',
+	'model_not_found',
+	'host_ai_unavailable',
+	'chatgpt_account_not_found',
+	'ai_connection_required',
+	'output_truncated',
+	'upstream_error',
+	'payload_too_large',
+	'rate_limited',
+	'timeout'
+]);
+
+export function isUnavailableImportPageError(error: unknown, aborted = false): boolean {
+	if (aborted || !error) return false;
+	if (error instanceof Error && error.name === 'AbortError') return false;
+	const record = typeof error === 'object' ? (error as Record<string, unknown>) : undefined;
+	const status = typeof record?.status === 'number' ? record.status : undefined;
+	const code = typeof record?.code === 'string' ? record.code : undefined;
+	const message =
+		error instanceof Error ? error.message : typeof record?.error === 'string' ? record.error : '';
+	if (status === 499 || status === 400 || (code && NON_UNAVAILABLE_PAGE_ERROR_CODES.has(code))) {
+		return false;
+	}
+	if (status !== undefined) {
+		if (status === 415 || status === 502 || status === 504) return true;
+		if (status === 413) return /^Recipe page\b/i.test(message);
+		if (status === 422) {
+			return (
+				code === 'page_unavailable_ai_required' ||
+				/readable recipe content|Could not read the linked webpage/i.test(message)
+			);
+		}
+		return false;
+	}
+	return !/\bcancel(?:led|ed)\b/i.test(message);
+}
+
 export function recordImportUrlFailure(session: ImportSession, attemptedUrl?: string): void {
 	const normalized = attemptedUrl?.trim() || '';
 	if (normalized) {

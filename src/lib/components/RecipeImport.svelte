@@ -32,20 +32,25 @@
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
+		isUnavailableImportPageError,
 		recordImportUrlFailure,
 		type ImportSession
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import {
 		createDraftBaseline,
+		DRAFT_ADD_INGREDIENT_LABEL,
+		DRAFT_ADD_INGREDIENT_ROW_LABEL,
+		DRAFT_ADD_STEP_LABEL,
+		DRAFT_ADD_STEP_ROW_LABEL,
 		insertDraftItem,
-		isValidNutrition,
 		isValidRecipeSourceUrl,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
+		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
@@ -77,11 +82,15 @@
 	let reading = $state(false);
 	let retryAvailable = $state(false);
 	let error = $state('');
+	let hideLinkFallbackHelp = $state(false);
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	if (untrack(() => session.draft !== null && session.baseline === null)) {
+		session.baseline = untrack(() => createDraftBaseline(session.draft!));
+	}
 	let moreDetailsOpen = $state(false);
 	let nutritionOpen = $state(
-		untrack(() => (session.draft ? !isValidNutrition(session.draft.nutrition) : false))
+		untrack(() => shouldOpenDraftNutrition(session.draft, session.baseline))
 	);
 	let visionBlocked = $state(false);
 	const visionBlockedMessage =
@@ -106,14 +115,12 @@
 	let showLinkFallbackHelp = $derived(
 		Boolean(
 			error &&
+			!hideLinkFallbackHelp &&
 			visionSupported &&
 			!visionBlocked &&
 			(session.url.trim() || isStandaloneRecipeUrl(session.text))
 		)
 	);
-	if (untrack(() => session.draft !== null && session.baseline === null)) {
-		session.baseline = untrack(() => createDraftBaseline(session.draft!));
-	}
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
 		control?.scrollIntoView({ block: 'nearest' });
@@ -230,6 +237,9 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	$effect(() => {
+		if (session.draft !== null && session.baseline === null) {
+			session.baseline = createDraftBaseline(session.draft);
+		}
 		if (session !== observedSession) {
 			observedSession = session;
 			captureGeneration++;
@@ -239,12 +249,10 @@
 			captureSubmitted = false;
 			draftSubmitted = false;
 			moreDetailsOpen = false;
-			nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 			error = '';
+			hideLinkFallbackHelp = false;
 			retryAvailable = false;
-		}
-		if (session.draft !== null && session.baseline === null) {
-			session.baseline = createDraftBaseline(session.draft);
 		}
 	});
 	onDestroy(() => {
@@ -333,6 +341,7 @@
 		}
 		const invalidCandidate = firstUriListCandidate(uriList);
 		if (invalidCandidate) {
+			hideLinkFallbackHelp = true;
 			error =
 				validateRecipeLink(invalidCandidate) ||
 				'Enter a public https:// recipe link without credentials or a custom port, or leave it blank.';
@@ -352,6 +361,7 @@
 			return;
 		}
 		error = '';
+		hideLinkFallbackHelp = false;
 		if (validateRecipeLink(session.url)) {
 			captureSubmitted = true;
 			await tick();
@@ -376,17 +386,26 @@
 				targetSession.reviewingDraft = true;
 				draftSubmitted = false;
 				moreDetailsOpen = false;
-				nutritionOpen = !isValidNutrition(result.recipe.nutrition);
+				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
 				await tick();
 				if (alive && generation === captureGeneration && session === targetSession)
 					heading?.focus();
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
-				if (!currentController.signal.aborted && attemptedUrl) {
-					recordImportUrlFailure(targetSession, attemptedUrl);
+				const errStatus = (e as { status?: unknown })?.status;
+				const errCode = (e as { code?: unknown })?.code;
+				const wasCancelled =
+					currentController.signal.aborted || errStatus === 499 || errCode === 'request_cancelled';
+				hideLinkFallbackHelp = wasCancelled || errStatus === 400;
+				if (attemptedUrl) {
+					if (isUnavailableImportPageError(e, currentController.signal.aborted)) {
+						recordImportUrlFailure(targetSession, attemptedUrl);
+					} else if (errStatus === 400 && targetSession.failedUrl === attemptedUrl) {
+						delete targetSession.failedUrl;
+					}
 				}
-				error = currentController.signal.aborted
+				error = wasCancelled
 					? 'Request cancelled. Your input is still here; try again when you’re ready.'
 					: e instanceof Error
 						? e.message
@@ -410,6 +429,7 @@
 		controller?.abort();
 		controller = undefined;
 		busy = false;
+		hideLinkFallbackHelp = true;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
 	}
@@ -573,7 +593,7 @@
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
-							nutritionOpen = session.draft ? !isValidNutrition(session.draft.nutrition) : false;
+							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 							retryAvailable = false;
 							if (photoInput) photoInput.value = '';
 							if (previous) onclear?.(previous);
@@ -636,6 +656,7 @@
 					if (voiceBusy) return;
 					error = '';
 					captureSubmitted = false;
+					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
 			>{/if}
@@ -696,6 +717,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_INGREDIENT_LABEL}
 				disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 				onclick={() => void addIngredient()}><Plus size={17} />Add</button
 			>
@@ -783,6 +805,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_INGREDIENT_ROW_LABEL}
 			disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
 			onclick={() => void addIngredient()}><Plus size={17} />Add ingredient</button
 		>
@@ -791,6 +814,7 @@
 			<button
 				class="text-button"
 				type="button"
+				aria-label={DRAFT_ADD_STEP_LABEL}
 				disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 				onclick={() => void addStep()}><Plus size={17} />Add</button
 			>
@@ -847,6 +871,7 @@
 		<button
 			class="secondary draft-list-add"
 			type="button"
+			aria-label={DRAFT_ADD_STEP_ROW_LABEL}
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 			onclick={() => void addStep()}><Plus size={17} />Add step</button
 		>

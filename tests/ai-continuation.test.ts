@@ -10,6 +10,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -357,6 +358,9 @@ const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
 };
+const svelteClientIndex = nodeRequire(
+	'../node_modules/svelte/src/index-client.js'
+) as typeof import('svelte');
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
@@ -418,6 +422,33 @@ function injectContinuationHook(svelteSource: string): string {
 		get toastUndo() { return toastUndo; },
 		get toastActionLabel() { return toastActionLabel; },
 		get editingShoppingId() { return editingShoppingId; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
+		get busy() { return busy; },
+		set busy(value: boolean) { busy = value; },
+		get householdBusy() { return householdBusy; },
+		set householdBusy(value: boolean) { householdBusy = value; },
+		get syncing() { return syncing; },
+		get formSubmitted() { return formSubmitted; },
+		set formSubmitted(value: boolean) { formSubmitted = value; },
+		get stateEtag() { return stateEtag; },
+		set stateEtag(value: string | null) { stateEtag = value; },
+		get members() { return members; },
+		set members(value: HouseholdMember[]) { members = value; },
+		get householdInvites() { return householdInvites; },
+		set householdInvites(value: HouseholdInvite[]) { householdInvites = value; },
+		get canManageHousehold() { return canManageHousehold; },
+		set canManageHousehold(value: boolean) { canManageHousehold = value; },
+		get memberToRemove() { return memberToRemove; },
+		set memberToRemove(value: HouseholdMember | null) { memberToRemove = value; },
+		get inviteCode() { return inviteCode; },
+		set inviteCode(value: string) { inviteCode = value; },
+		get currentInviteId() { return currentInviteId; },
+		set currentInviteId(value: string) { currentInviteId = value; },
+		get joinCode() { return joinCode; },
+		set joinCode(value: string) { joinCode = value; },
+		setDialogFormEl(value: any) { dialogFormEl = value; },
+		setKitchenSync(value: any) { kitchenSync = value; },
 		notify,
 		dismissToast,
 		trackToastClearance,
@@ -430,6 +461,7 @@ function injectContinuationHook(svelteSource: string): string {
 		generate,
 		askButler,
 		captureImport,
+		saveImportedRecipe,
 		refreshNutrition,
 		scan,
 		scanPantryPhoto,
@@ -440,7 +472,17 @@ function injectContinuationHook(svelteSource: string): string {
 		deleteAccount,
 		clearManagedIdentity,
 		refreshAuth,
-		handleWindowKeydown
+		handleWindowKeydown,
+		applyHouseholdRoster,
+		refreshHousehold,
+		household,
+		invite,
+		revokeInvite,
+		askRemoveMember,
+		confirmRemoveMember,
+		openLeaveHousehold,
+		join,
+		leaveHousehold
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -470,15 +512,7 @@ type PageContinuationApi = {
 	stagedScanFile: File | null;
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
-	importSession: {
-		url: string;
-		text: string;
-		photo: string;
-		photoName: string;
-		draft: Recipe | null;
-		baseline: Recipe | null;
-		assumptions: string[];
-	};
+	importSession: importSessionMod.ImportSession;
 	resumeDialog: ResumeDialog;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
@@ -498,6 +532,21 @@ type PageContinuationApi = {
 	readonly toastUndo: (() => void) | null;
 	readonly toastActionLabel: string;
 	readonly editingShoppingId: string;
+	error: string;
+	busy: boolean;
+	householdBusy: boolean;
+	readonly syncing: boolean;
+	formSubmitted: boolean;
+	stateEtag: string | null;
+	members: { id: string; name: string; email: string; role: string }[];
+	householdInvites: { inviteId: string; expiresAt: number }[];
+	canManageHousehold: boolean;
+	memberToRemove: { id: string; name: string; email: string; role: string } | null;
+	inviteCode: string;
+	currentInviteId: string;
+	joinCode: string;
+	setDialogFormEl: (value: unknown) => void;
+	setKitchenSync: (value: unknown) => void;
 	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
 	dismissToast: (forceRestoreFocus?: boolean, restoreFromBody?: boolean) => void;
 	trackToastClearance: (
@@ -518,9 +567,10 @@ type PageContinuationApi = {
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
 	captureImport: (
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; sourceUrl?: string; prompt: string; image?: string },
 		signal: AbortSignal
-	) => Promise<unknown>;
+	) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
+	saveImportedRecipe: (recipe: Recipe) => void;
 	refreshNutrition: () => Promise<void>;
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
@@ -532,6 +582,20 @@ type PageContinuationApi = {
 	clearManagedIdentity: () => void;
 	refreshAuth: () => Promise<unknown>;
 	handleWindowKeydown: (event: KeyboardEvent) => void;
+	applyHouseholdRoster: (data: {
+		members?: { id: string; name: string; email: string; role: string }[];
+		invites?: { inviteId: string; expiresAt: number }[];
+		canManage?: boolean;
+	}) => void;
+	refreshHousehold: () => Promise<unknown>;
+	household: () => Promise<void>;
+	invite: () => Promise<void>;
+	revokeInvite: (inviteId: string) => Promise<void>;
+	askRemoveMember: (member: { id: string; name: string; email: string; role: string }) => void;
+	confirmRemoveMember: () => Promise<void>;
+	openLeaveHousehold: () => Promise<void>;
+	join: (eventOrConfirm?: SubmitEvent | boolean) => Promise<void>;
+	leaveHousehold: () => Promise<void>;
 };
 
 const noopComponent = () => {};
@@ -605,6 +669,7 @@ function createReactivePage(options?: {
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': {
@@ -627,6 +692,7 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -1644,6 +1710,1046 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 		assert.equal(resizeDisconnected, 1);
 		assert.equal(docElementStyleProps.has('--toast-clearance'), false);
 	} finally {
+		harness.dispose();
+	}
+});
+
+test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-flight sync, and partial-failure modal recovery', async () => {
+	const events: string[] = [];
+	let currentAuthUser: User | null = { ...userA };
+	let remoteKitchenState: AppState = dataMod.createNewUserState();
+	let remoteStateEtag = '"etag-shared-1"';
+	let failAuthError: string | null = null;
+	let failStateError: string | null = null;
+	let failJoinPreMutation: { status: number; error: string; code?: string } | null = null;
+	let failLeavePreMutation: string | null = null;
+	let pendingSyncSnapshot: AppState | null = null;
+
+	const sharedRoster = {
+		members: [
+			{ id: userB.id, name: userB.name, email: userB.email, role: 'owner' },
+			{ id: userA.id, name: userA.name, email: userA.email, role: 'member' }
+		],
+		invites: [{ inviteId: 'inv-other-active-0123456789abcdef', expiresAt: 1_900_000_000_000 }],
+		canManage: false
+	};
+	const personalRoster = {
+		members: [{ id: userA.id, name: userA.name, email: userA.email, role: 'owner' }],
+		invites: [],
+		canManage: true
+	};
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/api/household') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				events.push(`POST /api/household:${body.action}${body.confirmReplace ? ':confirmed' : ''}`);
+				if (body.action === 'join') {
+					if (failJoinPreMutation) {
+						return new Response(
+							JSON.stringify({
+								error: failJoinPreMutation.error,
+								...(failJoinPreMutation.code ? { code: failJoinPreMutation.code } : {})
+							}),
+							{
+								status: failJoinPreMutation.status,
+								headers: { 'content-type': 'application/json' }
+							}
+						);
+					}
+					if (!body.confirmReplace) {
+						return new Response(
+							JSON.stringify({
+								error: 'Confirm replacing your personal kitchen.',
+								code: 'confirm_replace'
+							}),
+							{ status: 409, headers: { 'content-type': 'application/json' } }
+						);
+					}
+					currentAuthUser = { ...userA, householdId: 'house-shared' };
+					return new Response(JSON.stringify(sharedRoster), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'leave') {
+					if (failLeavePreMutation) {
+						return new Response(JSON.stringify({ error: failLeavePreMutation }), {
+							status: 400,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					currentAuthUser = { ...userA, householdId: 'house-personal-new' };
+					return new Response(JSON.stringify(personalRoster), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+			}
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				events.push('GET /api/auth');
+				if (failAuthError) {
+					return new Response(JSON.stringify({ error: failAuthError }), {
+						status: 503,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						user: currentAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state') && method === 'GET') {
+				events.push('GET /api/state');
+				if (failStateError) {
+					return new Response(JSON.stringify({ error: failStateError }), {
+						status: 502,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({ state: remoteKitchenState }), {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						etag: remoteStateEtag
+					}
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let invalidFocusCalls = 0;
+		const invalidInputStub = {
+			focus: () => {
+				invalidFocusCalls++;
+			},
+			closest: () => null,
+			scrollIntoView: () => {}
+		};
+		api.setDialogFormEl({
+			querySelector: () => invalidInputStub
+		});
+
+		const syncStub = {
+			stage: () => {
+				events.push('sync:stage');
+			},
+			sync: async () => {
+				events.push('sync:flush');
+			},
+			snapshot: () => pendingSyncSnapshot,
+			clearContext: () => {
+				events.push('sync:clearContext');
+			},
+			prepare: (nextUser: User) => {
+				events.push(`sync:prepare:${nextUser.householdId}`);
+			},
+			initialize: (nextUser: User, nextState: AppState, etag: string) => {
+				events.push(`sync:initialize:${nextUser.householdId}:${etag}`);
+				api.kitchen = nextState;
+			},
+			failLoad: (msg: string) => {
+				events.push(`sync:failLoad:${msg}`);
+			}
+		};
+		api.setKitchenSync(syncStub);
+
+		// 1. Blank invite code fails validation, sets modal = 'household', and focuses invalid field without network calls
+		api.user = { ...userA };
+		api.modal = '';
+		api.joinCode = '   ';
+		let prevented = false;
+		await api.join({
+			preventDefault: () => {
+				prevented = true;
+			}
+		} as unknown as SubmitEvent);
+		assert.equal(prevented, true);
+		assert.equal(api.modal, 'household');
+		assert.equal(invalidFocusCalls, 1);
+		assert.deepEqual(events, []);
+
+		// Submitting blank code when already on modal === 'household' keeps formSubmitted = true across tick()
+		await api.join();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.formSubmitted, true);
+		assert.equal(invalidFocusCalls, 2);
+		assert.deepEqual(events, []);
+
+		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and focuses household input
+		const localRecipe = makeRecipe('local-soup', 'Local Soup');
+		api.kitchen.recipes = [localRecipe];
+		api.joinCode = '  INV-SHARED-CODE  ';
+		pendingSyncSnapshot = api.kitchen;
+		events.length = 0;
+		await api.join();
+		assert.deepEqual(events, ['sync:stage', 'sync:flush']);
+		assert.equal(
+			api.error,
+			'Sync or back up your pending kitchen changes before switching accounts or households.'
+		);
+		assert.equal(api.modal, 'household');
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+		assert.equal(api.kitchen.recipes[0]?.id, 'local-soup');
+		assert.equal(invalidFocusCalls, 3);
+		pendingSyncSnapshot = null;
+
+		// 3. First unconfirmed join hits 409 confirm_replace -> opens confirmJoin without setting error or clearing state
+		api.apiKey = 'sk-personal-key';
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Personal prompt' };
+		api.selected = localRecipe;
+		api.inviteCode = 'PERSONAL-INV';
+		api.currentInviteId = 'inv-personal-123';
+		api.stateEtag = '"etag-old"';
+		events.length = 0;
+		await api.join();
+		assert.deepEqual(events, ['sync:stage', 'sync:flush', 'POST /api/household:join']);
+		assert.equal(api.modal, 'confirmJoin');
+		assert.equal(api.error, '');
+		assert.equal(api.joinCode, '  INV-SHARED-CODE  ');
+		assert.equal(api.inviteCode, 'PERSONAL-INV');
+		assert.equal(api.currentInviteId, 'inv-personal-123');
+		assert.equal(api.apiKey, 'sk-personal-key');
+		assert.equal(api.selected?.id, 'local-soup');
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+
+		// 4. Pre-mutation error during confirmed join(true) from confirmJoin stays on confirmJoin without focusing household form
+		failJoinPreMutation = { status: 400, error: 'Invitation expired.' };
+		events.length = 0;
+		const focusBeforeConfirmErr = invalidFocusCalls;
+		await api.join(true);
+		assert.deepEqual(events, ['sync:stage', 'sync:flush', 'POST /api/household:join:confirmed']);
+		assert.equal(api.modal, 'confirmJoin');
+		assert.equal(api.error, 'Invitation expired.');
+		assert.equal(invalidFocusCalls, focusBeforeConfirmErr);
+		assert.equal(api.selected?.id, 'local-soup');
+		failJoinPreMutation = null;
+
+		// 5. Confirmed join(true) succeeds: clears context/AI/view/invite/joinCode, applies roster, adopts shared kitchen, notifies
+		const sharedRecipe = makeRecipe('shared-paella', 'Shared Paella');
+		remoteKitchenState = { ...dataMod.createNewUserState(), recipes: [sharedRecipe] };
+		remoteStateEtag = '"etag-shared-2"';
+		events.length = 0;
+		await api.join(true);
+		assert.deepEqual(events, [
+			'sync:stage',
+			'sync:flush',
+			'POST /api/household:join:confirmed',
+			'sync:clearContext',
+			'GET /api/auth',
+			'sync:clearContext',
+			'sync:prepare:house-shared',
+			'GET /api/state',
+			'sync:initialize:house-shared:"etag-shared-2"'
+		]);
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, '');
+		assert.equal(api.toastMessage, 'Welcome to your shared kitchen.');
+		assert.equal(api.user?.householdId, 'house-shared');
+		assert.equal(api.kitchen.recipes[0]?.id, 'shared-paella');
+		assert.equal(api.joinCode, '');
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.apiKey, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(api.selected, null);
+		assert.equal(api.canManageHousehold, false);
+		assert.equal(api.members.length, 2);
+		assert.equal(api.householdInvites.length, 1);
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+
+		// 6. Partial failure on join(true) AFTER server mutation recovers modal = 'household' and focuses invalid field
+		currentAuthUser = { ...userA };
+		api.user = { ...userA };
+		api.modal = 'confirmJoin';
+		api.joinCode = 'INV-PARTIAL-FAIL';
+		api.inviteCode = 'OLD-INV';
+		api.currentInviteId = 'inv-old';
+		failAuthError = 'Temporary auth outage.';
+		events.length = 0;
+		const focusBeforePartialJoin = invalidFocusCalls;
+		await api.join(true);
+		assert.deepEqual(events, [
+			'sync:stage',
+			'sync:flush',
+			'POST /api/household:join:confirmed',
+			'sync:clearContext',
+			'GET /api/auth'
+		]);
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, 'Temporary auth outage.');
+		assert.equal(api.joinCode, '');
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+		assert.equal(invalidFocusCalls, focusBeforePartialJoin + 1);
+		failAuthError = null;
+
+		// 7. leaveHousehold guards busy || householdBusy and keeps modal = 'leave' on pre-mutation error
+		api.user = { ...userA, householdId: 'house-shared' };
+		api.modal = 'leave';
+		api.memberToRemove = { id: userB.id, name: userB.name, email: userB.email, role: 'member' };
+		api.busy = true;
+		events.length = 0;
+		await api.leaveHousehold();
+		assert.deepEqual(events, []);
+		api.busy = false;
+
+		failLeavePreMutation = 'Cannot leave household right now.';
+		await api.leaveHousehold();
+		assert.equal(api.modal, 'leave');
+		assert.equal(api.error, 'Cannot leave household right now.');
+		assert.equal(api.memberToRemove?.id, userB.id);
+		assert.equal(api.busy, false);
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+		failLeavePreMutation = null;
+
+		// 8. Partial failure in leaveHousehold AFTER server mutation recovers modal = 'household' and clears memberToRemove + invites
+		api.modal = 'leave';
+		api.inviteCode = 'SHARED-INV';
+		api.currentInviteId = 'inv-shared';
+		api.joinCode = 'LEFTOVER-JOIN';
+		failStateError = 'Could not load new personal kitchen.';
+		events.length = 0;
+		await api.leaveHousehold();
+		assert.deepEqual(events, [
+			'sync:stage',
+			'sync:flush',
+			'POST /api/household:leave',
+			'sync:clearContext',
+			'GET /api/auth',
+			'sync:clearContext',
+			'sync:prepare:house-personal-new',
+			'GET /api/state',
+			'sync:failLoad:Could not load new personal kitchen.'
+		]);
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, 'Could not load new personal kitchen.');
+		assert.equal(api.memberToRemove, null);
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.joinCode, '');
+		assert.equal(api.canManageHousehold, true);
+		assert.equal(api.busy, false);
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+		failStateError = null;
+
+		// 9. Successful leaveHousehold adopts personal kitchen, resets busy + householdBusy, closes modal, and notifies
+		api.user = { ...userA, householdId: 'house-shared' };
+		api.modal = 'leave';
+		api.memberToRemove = { id: userB.id, name: userB.name, email: userB.email, role: 'member' };
+		api.inviteCode = 'ACTIVE-INV';
+		api.currentInviteId = 'inv-active';
+		const personalRecipe = makeRecipe('solo-omelet', 'Solo Omelet');
+		remoteKitchenState = { ...dataMod.createNewUserState(), recipes: [personalRecipe] };
+		remoteStateEtag = '"etag-personal-1"';
+		events.length = 0;
+		await api.leaveHousehold();
+		assert.deepEqual(events, [
+			'sync:stage',
+			'sync:flush',
+			'POST /api/household:leave',
+			'sync:clearContext',
+			'GET /api/auth',
+			'sync:clearContext',
+			'sync:prepare:house-personal-new',
+			'GET /api/state',
+			'sync:initialize:house-personal-new:"etag-personal-1"'
+		]);
+		assert.equal(api.modal, '');
+		assert.equal(api.error, '');
+		assert.equal(api.toastMessage, 'You now have your own kitchen.');
+		assert.equal(api.user?.householdId, 'house-personal-new');
+		assert.equal(api.kitchen.recipes[0]?.id, 'solo-omelet');
+		assert.equal(api.memberToRemove, null);
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.canManageHousehold, true);
+		assert.equal(api.members.length, 1);
+		assert.equal(api.busy, false);
+		assert.equal(api.householdBusy, false);
+		assert.equal(api.syncing, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('household roster mutations, openLeaveHousehold, and clearActiveInvite preserve busy, error, and invite reset behavior', async () => {
+	const ownerMember = { id: userA.id, name: userA.name, email: userA.email, role: 'owner' };
+	const guestMember = { id: userB.id, name: userB.name, email: userB.email, role: 'member' };
+	let rosterMembers = [ownerMember, guestMember];
+	let rosterInvites: { inviteId: string; expiresAt: number }[] = [];
+	let rosterCanManage = true;
+	let failGetHousehold: string | null = null;
+	let failPostAction: Record<string, string> = {};
+	let inviteCounter = 0;
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/api/household') && method === 'GET') {
+				if (failGetHousehold) {
+					return new Response(JSON.stringify({ error: failGetHousehold }), {
+						status: 500,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						members: rosterMembers,
+						invites: rosterInvites,
+						canManage: rosterCanManage
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/household') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				const errMessage = failPostAction[body.action];
+				if (errMessage) {
+					return new Response(JSON.stringify({ error: errMessage }), {
+						status: 400,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'createInvite') {
+					inviteCounter++;
+					const created = {
+						inviteId: `inv-created-${inviteCounter}-0123456789abcdef`,
+						inviteCode: `CODE-${inviteCounter}`
+					};
+					rosterInvites = [
+						...rosterInvites,
+						{ inviteId: created.inviteId, expiresAt: 1_900_000_000_000 + inviteCounter }
+					];
+					return new Response(JSON.stringify(created), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'revokeInvite') {
+					rosterInvites = rosterInvites.filter((item) => item.inviteId !== body.inviteId);
+					return new Response(
+						JSON.stringify({
+							members: rosterMembers,
+							invites: rosterInvites,
+							canManage: rosterCanManage
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (body.action === 'removeMember') {
+					rosterMembers = rosterMembers.filter((item) => item.id !== body.memberId);
+					return new Response(
+						JSON.stringify({
+							members: rosterMembers,
+							invites: rosterInvites,
+							canManage: rosterCanManage
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+
+		// 1. household() opens auth for guests and refreshes roster for signed-in users via runHouseholdMutation
+		api.user = null;
+		api.mobileNav = true;
+		await api.household();
+		assert.equal(api.mobileNav, false);
+		assert.equal(api.modal, 'auth');
+
+		api.user = { ...userA };
+		api.error = 'Stale error';
+		failGetHousehold = 'Household service unavailable.';
+		await api.household();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, 'Household service unavailable.');
+		assert.equal(api.householdBusy, false);
+
+		failGetHousehold = null;
+		await api.household();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, '');
+		assert.equal(api.canManageHousehold, true);
+		assert.equal(api.members.length, 2);
+		assert.equal(api.householdBusy, false);
+
+		// 2. invite() creates active invite, refreshes roster, and handles mutation errors cleanly
+		failPostAction = { createInvite: 'Invite limit reached.' };
+		await api.invite();
+		assert.equal(api.error, 'Invite limit reached.');
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.householdBusy, false);
+
+		failPostAction = {};
+		await api.invite();
+		const firstInviteId = api.currentInviteId;
+		assert.equal(api.inviteCode, 'CODE-1');
+		assert.match(firstInviteId, /^inv-created-1-/);
+		assert.equal(api.householdInvites.length, 1);
+		assert.equal(api.error, '');
+		assert.equal(api.toastMessage, 'Invite ready. Share it with someone you cook with.');
+
+		// Create a second invite so we can verify selective vs matching revoke resets
+		await api.invite();
+		const secondInviteId = api.currentInviteId;
+		assert.equal(api.inviteCode, 'CODE-2');
+		assert.equal(api.householdInvites.length, 2);
+
+		// 3. revokeInvite() preserves active invite when revoking another invite, and clears via clearActiveInvite when matching
+		await api.revokeInvite(firstInviteId);
+		assert.equal(api.inviteCode, 'CODE-2');
+		assert.equal(api.currentInviteId, secondInviteId);
+		assert.equal(api.householdInvites.length, 1);
+		assert.equal(api.toastMessage, 'Invitation revoked.');
+
+		await api.revokeInvite(secondInviteId);
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+		assert.equal(api.householdInvites.length, 0);
+
+		// 4. applyHouseholdRoster clears stale currentInviteId/inviteCode when server no longer lists it
+		await api.invite();
+		assert.equal(api.inviteCode, 'CODE-3');
+		api.applyHouseholdRoster({
+			members: rosterMembers,
+			invites: rosterInvites,
+			canManage: true
+		});
+		assert.equal(api.inviteCode, 'CODE-3');
+
+		api.applyHouseholdRoster({
+			members: rosterMembers,
+			invites: [],
+			canManage: true
+		});
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+
+		// 5. closeDialog() on modal === 'household' clears active invite via clearActiveInvite()
+		rosterInvites = [];
+		await api.invite();
+		assert.equal(api.inviteCode, 'CODE-4');
+		api.modal = 'household';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.inviteCode, '');
+		assert.equal(api.currentInviteId, '');
+
+		// 6. askRemoveMember and confirmRemoveMember guard owner/self, record errors on failure, and clear memberToRemove on success
+		api.askRemoveMember(ownerMember);
+		assert.equal(api.memberToRemove, null);
+		api.askRemoveMember(guestMember);
+		assert.equal(api.modal, 'removeMember');
+		assert.equal((api.memberToRemove as { id: string } | null)?.id, guestMember.id);
+
+		failPostAction = { removeMember: 'Could not remove member.' };
+		await api.confirmRemoveMember();
+		assert.equal(api.modal, 'removeMember');
+		assert.equal(api.error, 'Could not remove member.');
+		assert.equal((api.memberToRemove as { id: string } | null)?.id, guestMember.id);
+		assert.equal(api.householdBusy, false);
+
+		failPostAction = {};
+		await api.confirmRemoveMember();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, '');
+		assert.equal(api.memberToRemove, null);
+		assert.equal(api.members.length, 1);
+		assert.equal(api.toastMessage, 'Member removed from the household.');
+		assert.equal(api.householdBusy, false);
+
+		// 7. openLeaveHousehold stays separate: solo household opens 'household' with toast, multi-member opens 'leave', and catch opens 'household'
+		api.modal = '';
+		await api.openLeaveHousehold();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.toastMessage, 'You already have your own personal kitchen.');
+
+		rosterMembers = [ownerMember, guestMember];
+		api.modal = '';
+		await api.openLeaveHousehold();
+		assert.equal(api.modal, 'leave');
+		assert.equal(api.error, '');
+
+		api.modal = '';
+		failGetHousehold = 'Unable to check household members.';
+		await api.openLeaveHousehold();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.error, 'Unable to check household members.');
+		assert.equal(api.householdBusy, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('real RecipeImport.svelte + +page.svelte captureImport/saveImportedRecipe entry points integrate with POST /api/recipe-import and POST /api/ai across #177, #204, and #207', async () => {
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	process.env.ORIGIN = 'https://kitchen.example.test';
+	process.env.FLAVORITHM_OAUTH_SECRET = 'import-entry-point-secret-0123456789abcdef';
+
+	const dbMod = await import('../src/lib/server/db.ts');
+	const { fetchCaptureRecipePage } = await import('../src/lib/server/ai.ts');
+	const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
+	const aiRoute = await import('../src/routes/api/ai/+server.ts');
+
+	const registered = await dbMod.registerUser(
+		'Entry Point Chef',
+		'entry-point-chef@example.test',
+		'a strong entry point chef password'
+	);
+
+	// Compile real RecipeImport.svelte script in client reactive mode.
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const importInstStart = rawImportSource.indexOf('<script lang="ts">');
+	const importInstEnd = rawImportSource.indexOf('</script>', importInstStart);
+	assert.notEqual(importInstStart, -1);
+	assert.notEqual(importInstEnd, -1);
+	const hookedImportSource =
+		rawImportSource.slice(0, importInstEnd) +
+		`
+	(globalThis as any).__onRecipeImportInit?.({
+		get session() { return session; },
+		get busy() { return busy; },
+		get error() { return error; },
+		get nutritionOpen() { return nutritionOpen; },
+		get showLinkFallbackHelp() { return showLinkFallbackHelp; },
+		prepare,
+		cancelPrepare,
+		saveDraft
+	});
+` +
+		rawImportSource.slice(importInstEnd);
+	const importScriptEnd = importInstEnd + '</script>'.length + 400;
+	const importOnlyScripts = hookedImportSource.slice(
+		0,
+		hookedImportSource.indexOf('</script>', importInstStart) + '</script>'.length
+	);
+	void importScriptEnd;
+	const importClientJs = ts.transpileModule(
+		compile(importOnlyScripts, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let pageFetchCount = 0;
+	let aiProviderCalls = 0;
+	let slowPageGate: (() => void) | undefined;
+	const observedRoutes: string[] = [];
+
+	const structuredLoafHtml = `<!doctype html><html><head>
+		<title>Honey Oat Loaf | Example Bakery</title>
+		<meta name="twitter:image:src" content="https://images-cdn.example.com/honey-oat-loaf.jpg">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Honey Oat Loaf',
+			recipeYield: '1 loaf',
+			totalTime: 'PT50M',
+			recipeIngredient: ['3 cups bread flour', '2 tbsp honey', '1 cup rolled oats'],
+			recipeInstructions: ['Knead dough with honey and oats.', 'Bake until golden brown.'],
+			nutrition: {
+				'@type': 'NutritionInformation',
+				calories: '460 kcal',
+				fatContent: '8 g',
+				saturatedFatContent: '1 g',
+				sodiumContent: '410 mg',
+				carbohydrateContent: '82 g',
+				fiberContent: '6 g',
+				sugarContent: '11 g',
+				proteinContent: '13 g'
+			}
+		})}</script>
+	</head><body><h1>Honey Oat Loaf</h1></body></html>`;
+
+	const mockProviderFetch: typeof fetch = async (input) => {
+		const reqUrl = new URL(String(input));
+		if (reqUrl.hostname === 'api.openai.com') {
+			aiProviderCalls += 1;
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: 'Fallback Tomato Chickpea Stew',
+								description: 'Hearty chickpea stew from notes.',
+								image: '',
+								time: 30,
+								servings: 4,
+								difficulty: 'Easy',
+								cuisine: 'Mediterranean',
+								tags: ['Stew'],
+								ingredients: [
+									{ name: 'chickpeas', quantity: 2, unit: 'can' },
+									{ name: 'crushed tomatoes', quantity: 1, unit: 'can' }
+								],
+								steps: ['Simmer chickpeas and tomatoes for 25 minutes.'],
+								nutrition: {
+									calories: 0,
+									fat: 0,
+									saturatedFat: 0,
+									sodium: 0,
+									carbs: 0,
+									fiber: 0,
+									sugar: 0,
+									protein: 0
+								},
+								assumptions: ['Estimated 4 servings.']
+							})
+						}
+					}
+				]
+			});
+		}
+		throw new Error(`Unexpected external fetch to ${reqUrl.href}`);
+	};
+
+	const entryPageFetcher = async (url: string, signal?: AbortSignal) => {
+		pageFetchCount += 1;
+		const parsedTarget = new URL(url);
+		if (parsedTarget.hostname === 'rebind.example.test') {
+			return fetchCaptureRecipePage(url, {
+				signal,
+				resolveAddresses: async () => ['10.0.0.25'],
+				requestPinned: async () =>
+					new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
+			});
+		}
+		if (parsedTarget.hostname === 'slow.example.com') {
+			await new Promise<void>((resolve, reject) => {
+				slowPageGate = resolve;
+				signal?.addEventListener(
+					'abort',
+					() => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+					{ once: true }
+				);
+			});
+			return new Response(structuredLoafHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			});
+		}
+		if (parsedTarget.hostname === 'blocked.example.com') {
+			return new Response('Forbidden', { status: 403 });
+		}
+		return new Response(structuredLoafHtml, {
+			status: 200,
+			headers: { 'content-type': 'text/html' }
+		});
+	};
+
+	let requestIpSeq = 10;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const path = String(input);
+			if (path === '/api/recipe-import' || path === '/api/ai') {
+				observedRoutes.push(path);
+				const fullUrl = new URL(`https://kitchen.example.test${path}`);
+				const req = new Request(fullUrl, {
+					method: init?.method ?? 'POST',
+					headers: {
+						origin: 'https://kitchen.example.test',
+						'content-type': 'application/json',
+						...(init?.headers as Record<string, string> | undefined)
+					},
+					body: init?.body,
+					signal: init?.signal ?? undefined
+				});
+				const event = {
+					url: fullUrl,
+					request: req,
+					locals: { user: registered.user, authMode: 'local' as const },
+					getClientAddress: () => `198.51.104.${requestIpSeq++}`,
+					fetch: mockProviderFetch,
+					cookies: { get: () => undefined, set: () => undefined, delete: () => undefined }
+				};
+				return path === '/api/recipe-import'
+					? recipeImportRoute.POST(event as never, { pageFetcher: entryPageFetcher })
+					: aiRoute.POST(event as never, { pageFetcher: entryPageFetcher });
+			}
+			if (path.endsWith('/api/models')) {
+				return Response.json({
+					providers: [
+						{
+							id: 'openai',
+							name: 'OpenAI',
+							models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+						}
+					]
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	type RecipeImportVmApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly busy: boolean;
+		readonly error: string;
+		readonly nutritionOpen: boolean;
+		readonly showLinkFallbackHelp: boolean;
+		prepare: (event: SubmitEvent) => Promise<void>;
+		cancelPrepare: () => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const mountRecipeImport = () => {
+		const importExports: { default?: any } = {};
+		let importApi!: RecipeImportVmApi;
+		const importModMap: Record<string, unknown> = {
+			svelte: svelteClientIndex,
+			'svelte/internal/client': svelteClient,
+			'svelte/internal/disclose-version': {},
+			'svelte/internal/init-operations': {},
+			'svelte/internal/server': svelteServer,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/import-session.ts': importSessionMod,
+			'#lib/motion.ts': { revealMotion: () => ({}) },
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-scraper.ts': scraperMod,
+			'./FormField.svelte': { default: noopComponent }
+		};
+		const importSandbox: Record<string, unknown> = {
+			exports: importExports,
+			require: (id: string) => {
+				if (id in importModMap) return importModMap[id];
+				throw new Error(`Unexpected RecipeImport dependency ${id}`);
+			},
+			AbortController,
+			Error,
+			TypeError,
+			Object,
+			Boolean,
+			String,
+			Number,
+			Array,
+			Promise,
+			URL,
+			crypto,
+			console
+		};
+		importSandbox.globalThis = importSandbox;
+		importSandbox.__onRecipeImportInit = (instance: RecipeImportVmApi) => {
+			importApi = instance;
+		};
+		runInNewContext(importClientJs, importSandbox);
+		const disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return harness.api.importSession;
+				},
+				set session(value: importSessionMod.ImportSession) {
+					harness.api.importSession = value;
+				},
+				visionSupported: true,
+				capture: harness.api.captureImport,
+				save: harness.api.saveImportedRecipe,
+				dictate: () => {}
+			});
+		});
+		return { importApi, disposeImport };
+	};
+
+	const mounted = mountRecipeImport();
+	try {
+		const { api } = harness;
+		const { importApi } = mounted;
+		api.user = { ...registered.user };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.kitchen.preferences.usePersonalAI = true;
+		api.apiKey = 'sk-entry-point-key';
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+		// 1. Link-and-notes structured import (#204 + #177 + #207):
+		//    routes through /api/recipe-import, skips AI, extracts twitter:image:src, marks "1 loaf" nutrition stale,
+		//    opens nutrition disclosure, strips duplicate page title, keeps user note, and saves cleanly.
+		api.modal = 'import';
+		api.importSession.url = 'https://bakery.example.com/honey-oat-loaf';
+		api.importSession.text = 'Honey Oat Loaf | Example Bakery\nTop with rolled oats before baking.';
+		await importApi.prepare(submitEvent);
+
+		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
+		assert.equal(aiProviderCalls, 0);
+		assert.equal(api.importSession.draft?.title, 'Honey Oat Loaf');
+		assert.equal(
+			api.importSession.draft?.image,
+			'https://images-cdn.example.com/honey-oat-loaf.jpg'
+		);
+		assert.equal(api.importSession.draft?.servings, 4);
+		assert.equal((api.importSession.draft as Recipe | null)?.nutritionStale, true);
+		assert.equal(importApi.nutritionOpen, true);
+		assert.ok(
+			api.importSession.assumptions.some((note) => /Top with rolled oats before baking/i.test(note))
+		);
+		assert.ok(api.importSession.assumptions.some((note) => /Skipped page nutrition/i.test(note)));
+
+		await importApi.saveDraft(submitEvent);
+		assert.equal(api.kitchen.recipes[0]?.title, 'Honey Oat Loaf');
+		assert.equal(api.kitchen.recipes[0]?.nutritionStale, true);
+		assert.match(api.toastMessage, /Refresh its nutrition estimate/i);
+
+		// 2. Rejected URL (400 private DNS) with notes:
+		//    routes through /api/recipe-import, does NOT fall back to AI, does NOT record failedUrl, hides fallback help.
+		observedRoutes.length = 0;
+		api.modal = 'import';
+		api.importSession = importSessionMod.emptyImportSession();
+		svelteClientIndex.flushSync();
+		api.importSession.url = 'https://rebind.example.test/secret-stew';
+		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
+		await importApi.prepare(submitEvent);
+
+		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
+		assert.equal(aiProviderCalls, 0);
+		assert.equal((api.importSession as importSessionMod.ImportSession).failedUrl, undefined);
+		assert.equal(importApi.showLinkFallbackHelp, false);
+		assert.match(importApi.error, /public address/i);
+
+		// 3. Cancellation mid-flight (cancelPrepare -> AbortSignal):
+		//    aborts without calling AI, does NOT record failedUrl, hides fallback help, preserves input.
+		observedRoutes.length = 0;
+		api.importSession = importSessionMod.emptyImportSession();
+		svelteClientIndex.flushSync();
+		api.importSession.url = 'https://slow.example.com/stew';
+		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
+		const pendingCancel = importApi.prepare(submitEvent);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		importApi.cancelPrepare();
+		slowPageGate?.();
+		await pendingCancel;
+
+		assert.equal(aiProviderCalls, 0);
+		assert.equal((api.importSession as importSessionMod.ImportSession).failedUrl, undefined);
+		assert.equal(importApi.showLinkFallbackHelp, false);
+		assert.match(importApi.error, /Request cancelled/i);
+		assert.equal(api.importSession.url, 'https://slow.example.com/stew');
+
+		// 4. Standalone unavailable page (502) -> records failedUrl & shows fallback help -> retry with added notes
+		//    sends sourceUrl without re-fetching the dead URL and creates stale-nutrition AI fallback draft.
+		observedRoutes.length = 0;
+		const fetchesBeforeStandaloneFail = pageFetchCount;
+		api.importSession = importSessionMod.emptyImportSession();
+		svelteClientIndex.flushSync();
+		api.importSession.url = 'https://blocked.example.com/chickpea-stew';
+		await importApi.prepare(submitEvent);
+
+		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
+		assert.equal(pageFetchCount, fetchesBeforeStandaloneFail + 1);
+		assert.equal(aiProviderCalls, 0);
+		assert.equal(
+			(api.importSession as importSessionMod.ImportSession).failedUrl,
+			'https://blocked.example.com/chickpea-stew'
+		);
+		assert.equal(importApi.showLinkFallbackHelp, true);
+
+		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes. Simmer 25 minutes.';
+		await importApi.prepare(submitEvent);
+		assert.deepEqual(observedRoutes, ['/api/recipe-import', '/api/ai']);
+		assert.equal(
+			pageFetchCount,
+			fetchesBeforeStandaloneFail + 1,
+			'expected retry with sourceUrl to skip re-fetching failed webpage'
+		);
+		assert.equal(aiProviderCalls, 1);
+		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/chickpea-stew');
+		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
+		assert.equal(api.importSession.draft?.nutritionStale, true);
+		assert.equal(importApi.nutritionOpen, true);
+		assert.ok(
+			api.importSession.assumptions.some((note) => /Could not read the linked webpage/i.test(note))
+		);
+
+		// 5. Fresh link-and-notes on an unavailable page (502) falls back directly inside /api/recipe-import,
+		//    and link-and-photo on an unavailable page (502) falls back identically inside /api/ai.
+		observedRoutes.length = 0;
+		api.importSession = importSessionMod.emptyImportSession();
+		svelteClientIndex.flushSync();
+		api.importSession.url = 'https://blocked.example.com/direct-notes-stew';
+		api.importSession.text = '2 cans chickpeas, 1 can crushed tomatoes.';
+		await importApi.prepare(submitEvent);
+
+		assert.deepEqual(observedRoutes, ['/api/recipe-import']);
+		assert.equal(aiProviderCalls, 2);
+		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/direct-notes-stew');
+		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
+		assert.equal(api.importSession.draft?.nutritionStale, true);
+		assert.equal(importApi.nutritionOpen, true);
+
+		observedRoutes.length = 0;
+		api.importSession = importSessionMod.emptyImportSession();
+		svelteClientIndex.flushSync();
+		api.importSession.url = 'https://blocked.example.com/photo-stew';
+		api.importSession.photo =
+			'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==';
+		api.importSession.photoName = 'stew-card.png';
+		await importApi.prepare(submitEvent);
+
+		assert.deepEqual(observedRoutes, ['/api/ai']);
+		assert.equal(aiProviderCalls, 3);
+		assert.equal(api.importSession.draft?.source, 'https://blocked.example.com/photo-stew');
+		assert.equal(api.importSession.draft?.provenance, 'ai-generated');
+		assert.equal(api.importSession.draft?.nutritionStale, true);
+		assert.equal(importApi.nutritionOpen, true);
+	} finally {
+		mounted.disposeImport();
 		harness.dispose();
 	}
 });

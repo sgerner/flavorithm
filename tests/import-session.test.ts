@@ -13,6 +13,7 @@ import {
 	emptyImportSession,
 	hasUnsavedImportContent,
 	isReviewingImportDraft,
+	isUnavailableImportPageError,
 	MAX_IMPORT_TEXT_LENGTH,
 	recordImportUrlFailure,
 	replaceImportSessionWithUrl,
@@ -386,4 +387,122 @@ test('per-field link clear preserves text and photo, Clear returns an undoable s
 	assert.equal(restored.text, '1 lb beef, 2 cans beans, simmer 30 minutes.');
 	assert.equal(restored.photo, 'data:image/png;base64,iVBORw0KGgo=');
 	assert.equal(restored.photoName, 'chili-card.png');
+});
+
+test('isUnavailableImportPageError distinguishes unavailable pages from rejected URLs, cancellations, and auth/provider failures', () => {
+	// Genuine unavailable-page errors -> true
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Recipe page returned status 403.'), { status: 502 })
+		),
+		true
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Recipe page request timed out.'), { status: 504 })
+		),
+		true
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('The selected page did not return HTML.'), { status: 415 })
+		),
+		true
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Recipe page is larger than 1 MB.'), { status: 413 })
+		),
+		true
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('The selected page does not contain readable recipe content.'), {
+				status: 422
+			})
+		),
+		true
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(
+				new Error(
+					'Could not read the linked webpage. Connect a model in Settings to create a draft from your notes, or try another link.'
+				),
+				{ status: 422, code: 'page_unavailable_ai_required' }
+			)
+		),
+		true
+	);
+	assert.equal(isUnavailableImportPageError(new TypeError('fetch failed')), true);
+
+	// Cancelled requests -> false
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Recipe page returned status 502.'), { status: 502 }),
+			true
+		),
+		false
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('The AI request was cancelled.'), {
+				status: 499,
+				code: 'request_cancelled'
+			})
+		),
+		false
+	);
+	const abortErr = new Error('The operation was aborted.');
+	abortErr.name = 'AbortError';
+	assert.equal(isUnavailableImportPageError(abortErr), false);
+
+	// Rejected URLs (400) -> false
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Recipe page URL must resolve to a public address.'), { status: 400 })
+		),
+		false
+	);
+
+	// Readable unstructured page needing AI connection, auth, quota, or upstream provider errors -> false
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(
+				new Error(
+					'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
+				),
+				{ status: 422, code: 'ai_connection_required' }
+			)
+		),
+		false
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('Request is too large.'), { status: 413 })
+		),
+		false
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('OpenAI request failed with status 502.'), {
+				status: 502,
+				code: 'upstream_error'
+			})
+		),
+		false
+	);
+	assert.equal(
+		isUnavailableImportPageError(
+			Object.assign(new Error('OpenAI request timed out.'), { status: 504, code: 'timeout' })
+		),
+		false
+	);
+	for (const status of [401, 403, 404, 409, 429, 500, 503]) {
+		assert.equal(
+			isUnavailableImportPageError(Object.assign(new Error('Non-page failure'), { status })),
+			false,
+			`expected false for HTTP ${status}`
+		);
+	}
 });
