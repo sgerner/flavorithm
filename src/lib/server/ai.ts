@@ -1825,6 +1825,9 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 	const validMealIds = new Set<string>(existing.meals);
 	const validPantryIds = new Set<string>(existing.pantry);
 	const validShoppingIds = new Set<string>(existing.shopping);
+	const validBatchRecipeIds = new Set<string>();
+	const failedRecipeUpsertIds = new Set<string>();
+	const failedMealUpsertIds = new Set<string>();
 	const recipeIngredientsById = new Map<string, Set<string>>();
 	for (const [id, names] of existing.recipeIngredientsById) {
 		recipeIngredientsById.set(id, new Set(names));
@@ -1838,6 +1841,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 	const droppedPantryIds = new Set<string>();
 	const droppedShoppingIds = new Set<string>();
 	const droppedPantryNames = new Set<string>();
+	const pendingDroppedPantry: Array<{ id?: string; name: string } | { unknown: true }> = [];
 	let droppedUnknownPantry = false;
 	let droppedPlanInput = false;
 
@@ -1870,6 +1874,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 			parsedCommands.push(parsed.data);
 			if (parsed.data.type === 'recipe.upsert') {
 				validRecipeIds.add(parsed.data.recipe.id);
+				validBatchRecipeIds.add(parsed.data.recipe.id);
 				const merged = new Set(recipeIngredientsById.get(parsed.data.recipe.id) ?? []);
 				for (const name of collectRecipeIngredientNames(parsed.data.recipe.ingredients)) {
 					merged.add(name);
@@ -1896,6 +1901,8 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 			} else if (candidate?.type === 'recipe.delete') {
 				const id = rawStringId(candidate.id);
 				if (!id || existing.scheduledRecipeIds.has(id)) droppedPlanInput = true;
+			} else if (candidate?.type === 'recipe.complete') {
+				if (candidate.deductPantry !== false) droppedPlanInput = true;
 			} else {
 				droppedPlanInput = true;
 			}
@@ -1905,20 +1912,27 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 				const id = rawStringId(candidate.item?.id);
 				const name =
 					typeof candidate.item?.name === 'string' ? normalizeName(candidate.item.name) : '';
-				recordDroppedPantryById(id, name);
+				recordPantryNameForId(id, name);
+				pendingDroppedPantry.push({ id, name });
 			} else if (candidate.type === 'pantry.delete') {
-				recordDroppedPantryById(rawStringId(candidate.id));
+				pendingDroppedPantry.push({ id: rawStringId(candidate.id), name: '' });
 			} else {
-				droppedUnknownPantry = true;
+				pendingDroppedPantry.push({ unknown: true });
 			}
 		}
 		if (candidate) {
 			if (candidate.type === 'recipe.upsert') {
 				const id = rawStringId(candidate.recipe?.id);
-				if (id) droppedRecipeIds.add(id);
+				if (id) {
+					droppedRecipeIds.add(id);
+					failedRecipeUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'meal.upsert') {
 				const id = rawStringId(candidate.meal?.id);
-				if (id) droppedMealIds.add(id);
+				if (id) {
+					droppedMealIds.add(id);
+					failedMealUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'pantry.upsert') {
 				const id = rawStringId(candidate.item?.id);
 				if (id) droppedPantryIds.add(id);
@@ -1929,7 +1943,13 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 		}
 	}
 
+	for (const entry of pendingDroppedPantry) {
+		if ('unknown' in entry) droppedUnknownPantry = true;
+		else recordDroppedPantryById(entry.id, entry.name);
+	}
+
 	for (const id of validRecipeIds) droppedRecipeIds.delete(id);
+	for (const id of validBatchRecipeIds) failedRecipeUpsertIds.delete(id);
 	for (const id of validMealIds) droppedMealIds.delete(id);
 	for (const id of validPantryIds) droppedPantryIds.delete(id);
 	for (const id of validShoppingIds) droppedShoppingIds.delete(id);
@@ -1937,6 +1957,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 	const afterRecipeFilter = parsedCommands.filter((command) => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
 			droppedPlanInput = true;
+			failedMealUpsertIds.add(command.meal.id);
 			if (!existing.meals.has(command.meal.id)) {
 				validMealIds.delete(command.meal.id);
 				droppedMealIds.add(command.meal.id);
@@ -1953,11 +1974,31 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 		) {
 			if (
 				(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id)) ||
-				command.type === 'recipe.complete'
+				(command.type === 'recipe.complete' && command.deductPantry)
 			) {
 				droppedPlanInput = true;
 			}
 			return false;
+		}
+		if (
+			command.type === 'recipe.complete' &&
+			command.deductPantry &&
+			failedRecipeUpsertIds.has(command.id)
+		) {
+			droppedPlanInput = true;
+			return false;
+		}
+		if (command.type === 'preferences.update') {
+			const keys = Object.keys(command.preferences);
+			const ratings = command.preferences.ratings;
+			if (
+				keys.length === 1 &&
+				ratings !== undefined &&
+				Object.keys(ratings).length > 0 &&
+				Object.keys(ratings).every((id) => droppedRecipeIds.has(id))
+			) {
+				return false;
+			}
 		}
 		return true;
 	});
@@ -1968,6 +2009,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 	for (const command of afterRecipeFilter) {
 		if (command.type === 'meal.upsert') {
 			droppedMealIds.delete(command.meal.id);
+			failedMealUpsertIds.delete(command.meal.id);
 			const current = mealRecipeIdsById.get(command.meal.id);
 			if (current) current.add(command.meal.recipeId);
 			else mealRecipeIdsById.set(command.meal.id, new Set([command.meal.recipeId]));
@@ -1981,6 +2023,16 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 		) {
 			droppedPlanInput = true;
 			return false;
+		}
+		if (command.type === 'meal.complete' && command.deductPantry) {
+			const recipeIds = mealRecipeIdsById.get(command.id);
+			if (
+				failedMealUpsertIds.has(command.id) ||
+				(recipeIds && [...recipeIds].some((recipeId) => failedRecipeUpsertIds.has(recipeId)))
+			) {
+				droppedPlanInput = true;
+				return false;
+			}
 		}
 		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) {
 			recordDroppedPantryById(command.id);

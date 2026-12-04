@@ -164,6 +164,7 @@ test('butler chat cascade-drops dependent commands and counts every omitted acti
 				{ type: 'recipe.duplicate', id: 'broken-soup', servings: 4 },
 				{ type: 'recipe.share', id: 'broken-soup', servings: 4 },
 				{ type: 'recipe.delete', id: 'broken-soup' },
+				{ type: 'preferences.update', preferences: { ratings: { 'broken-soup': 5 } } },
 				{ type: 'meal.complete', id: 'dinner-1', deductPantry: true },
 				validPantryCommand
 			]
@@ -171,8 +172,8 @@ test('butler chat cascade-drops dependent commands and counts every omitted acti
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.equal(cascaded.reply, 'I have added the garlic; the soup card needed another pass.');
 	assert.deepEqual(cascaded.commands, [validPantryCommand]);
-	// 1 invalid command (`recipe.upsert`) + 6 cascade-dropped dependents -> droppedCommands counts all 7 omitted commands
-	assert.equal(cascaded.droppedCommands, 7);
+	// 1 invalid command (`recipe.upsert`) + 7 cascade-dropped dependents -> droppedCommands counts all 8 omitted commands
+	assert.equal(cascaded.droppedCommands, 8);
 	const applied = applyButlerCommands(kitchen, cascaded.commands);
 	assert.ok(applied.state.pantry.some((item) => item.id === 'garlic-1'));
 
@@ -398,6 +399,64 @@ test('context-aware isolation preserves valid siblings for existing kitchen enti
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.deepEqual(nonPlanUiEffectsPreserveShopping.commands, [refreshWeek]);
 	assert.equal(nonPlanUiEffectsPreserveShopping.droppedCommands, 2);
+
+	// 4. Failed recipe adaptation or meal update drops deducting completions on that target without dropping unaffected completions
+	const cookSalmon = {
+		type: 'recipe.complete',
+		id: 'sesame-salmon-bowls',
+		servings: 2,
+		deductPantry: true
+	};
+	const failedAdaptationAndMealUpdate = (await runAIRequest(
+		contextRequest,
+		provider({
+			reply: 'Tried to adapt dinner and mark both dishes cooked.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: { id: 'tomato-butter-beans', title: 'Adapted Beans', servings: 0 }
+				},
+				{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: true },
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: existingMeal.id,
+						date: '2026-02-31',
+						slot: 'Dinner',
+						recipeId: existingMeal.recipeId,
+						servings: 6
+					}
+				},
+				{ type: 'meal.complete', id: existingMeal.id, deductPantry: true },
+				{ type: 'pantry.upsert', item: { id: 'new-garlic-lot', quantity: -1 } },
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'new-garlic-lot',
+						name: 'Garlic',
+						quantity: 4,
+						unit: 'cloves',
+						category: 'Produce'
+					}
+				},
+				cookSalmon
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.deepEqual(failedAdaptationAndMealUpdate.commands, [
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'new-garlic-lot',
+				name: 'Garlic',
+				quantity: 4,
+				unit: 'cloves',
+				category: 'Produce'
+			}
+		},
+		cookSalmon
+	]);
+	assert.equal(failedAdaptationAndMealUpdate.droppedCommands, 5);
 });
 
 test('mixed-reply isolation keeps valid independent actions available without attaching unintended pantry writes to cooking consent', async () => {
@@ -444,6 +503,7 @@ test('mixed-reply isolation keeps valid independent actions available without at
 		servings: 2,
 		deductPantry: true
 	};
+	const deleteDepletedSpinach = { type: 'pantry.delete', id: 'pantry-spinach' };
 	const deleteEggs = { type: 'pantry.delete', id: 'pantry-eggs' };
 	const scheduleSalmon = {
 		type: 'meal.upsert',
@@ -498,6 +558,7 @@ test('mixed-reply isolation keeps valid independent actions available without at
 				stockCoffee,
 				surplusBeans,
 				cookBeans,
+				deleteDepletedSpinach,
 				deleteEggs,
 				scheduleSalmon
 			]
@@ -509,12 +570,13 @@ test('mixed-reply isolation keeps valid independent actions available without at
 		stockCoffee,
 		surplusBeans,
 		cookBeans,
+		deleteDepletedSpinach,
 		deleteEggs,
 		scheduleSalmon
 	]);
 
 	const actions = buildButlerActions(mixed.commands, kitchen, now);
-	assert.equal(actions.length, 5);
+	assert.equal(actions.length, 6);
 	const cookAction = actions.find((action) =>
 		action.commands.some((command) => command.type === 'recipe.complete')
 	);
@@ -566,6 +628,7 @@ test('mixed-reply isolation keeps valid independent actions available without at
 				stockCoffee,
 				surplusBeans,
 				cookBeans,
+				deleteDepletedSpinach,
 				deleteEggs,
 				scheduleSalmon,
 				refreshWeek
@@ -574,7 +637,7 @@ test('mixed-reply isolation keeps valid independent actions available without at
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
 	assert.equal(mixedWithRefresh.droppedCommands, 1);
 	const refreshedActions = buildButlerActions(mixedWithRefresh.commands, kitchen, now);
-	assert.equal(refreshedActions.length, 4);
+	assert.equal(refreshedActions.length, 5);
 	const refreshedCookAction = refreshedActions.find((action) =>
 		action.commands.some((command) => command.type === 'recipe.complete')
 	);
