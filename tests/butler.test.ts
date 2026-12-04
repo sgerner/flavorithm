@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { z } from 'zod';
 import { createInitialState } from '../src/lib/data.ts';
 import {
@@ -7,6 +10,8 @@ import {
 	ButlerCommandSchema,
 	ButlerResponseSchema
 } from '../src/lib/butler.ts';
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 test('butler proposals apply atomically and validate references', () => {
 	const current = createInitialState();
@@ -237,6 +242,13 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 		minimum: 1,
 		maximum: 10000
 	});
+	assert.deepEqual(mealUpsert.properties.meal.properties.leftoverServings, {
+		type: 'number',
+		minimum: 0,
+		maximum: 1000000,
+		description:
+			'Remaining leftover servings on an already-cooked meal (clamped between 0 and servings); ignored on uncompleted meals.'
+	});
 	const completedAtSchema = mealUpsert.properties.meal.properties.completedAt;
 	assert.equal(completedAtSchema.type, 'string');
 	assert.equal(completedAtSchema.format, 'date-time');
@@ -310,6 +322,41 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 			}).success,
 			false
 		);
+	}
+
+	const configPath = path.join(repoRoot, 'tsconfig.json');
+	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
+	const checkOptions: ts.CompilerOptions = { ...parsedConfig.options, types: [] };
+	const schemaFiles = [
+		path.join(repoRoot, 'src/lib/state-schema.ts'),
+		path.join(repoRoot, 'src/lib/butler.ts')
+	];
+	const languageService = ts.createLanguageService({
+		getScriptFileNames: () => schemaFiles,
+		getScriptVersion: () => '1',
+		getScriptSnapshot: (fileName) => {
+			const text = ts.sys.readFile(fileName);
+			return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+		},
+		getCurrentDirectory: () => repoRoot,
+		getCompilationSettings: () => checkOptions,
+		getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
+		fileExists: ts.sys.fileExists,
+		readFile: ts.sys.readFile,
+		readDirectory: ts.sys.readDirectory,
+		directoryExists: ts.sys.directoryExists,
+		getDirectories: ts.sys.getDirectories
+	});
+	try {
+		for (const filePath of schemaFiles) {
+			const deprecationDiagnostics = languageService
+				.getSuggestionDiagnostics(filePath)
+				.filter((diag) => diag.code === 6385 || diag.code === 6387);
+			assert.deepEqual(deprecationDiagnostics, []);
+		}
+	} finally {
+		languageService.dispose();
 	}
 });
 
