@@ -5,6 +5,7 @@
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
+	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
@@ -136,24 +137,7 @@
 	);
 	let recipeTabButton = $state<HTMLButtonElement | null>(null);
 	let nutritionTabButton = $state<HTMLButtonElement | null>(null);
-	let ratingBoxEl = $state<HTMLDivElement | null>(null);
 	let starButtons = $state<Array<HTMLButtonElement | null>>([]);
-	let previousFocusRatingKey = '';
-	$effect(() => {
-		const key = focusRating ? `${recipe.id}:rating` : '';
-		if (key && key !== previousFocusRatingKey) {
-			previousFocusRatingKey = key;
-			queueMicrotask(() => {
-				ratingBoxEl?.scrollIntoView?.({ block: 'nearest' });
-				const activeIndex = RATING_STARS.findIndex(
-					(star) => ratingTabIndex(recipe.rating, star) === 0
-				);
-				starButtons[activeIndex >= 0 ? activeIndex : 0]?.focus({ preventScroll: true });
-			});
-		} else if (!key) {
-			previousFocusRatingKey = '';
-		}
-	});
 
 	function adjustServings(delta: -1 | 1) {
 		const next = stepServings(servingCount, delta, lastValidServings);
@@ -175,7 +159,6 @@
 		event.preventDefault();
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
-		queueMicrotask(() => ratingBoxEl?.scrollIntoView?.({ block: 'nearest' }));
 	}
 </script>
 
@@ -475,31 +458,24 @@
 							: 'Refresh nutrition estimate with AI'}</button
 					>{/if}
 			</div>{/if}
-		<div class="rating-box" bind:this={ratingBoxEl}>
+		<div class="rating-box">
 			<div>
 				<h3 id="recipe-rating-heading">Rate this recipe</h3>
 				<p class="muted">Ratings personalize future recipes.</p>
 			</div>
 			<div class="rating-controls">
 				<div class="stars" role="radiogroup" aria-labelledby="recipe-rating-heading">
-					{#each RATING_STARS as n, index}{@const starTabIndex = ratingTabIndex(
-							recipe.rating,
-							n
-						)}<button
+					{#each RATING_STARS as n, index}<button
 							bind:this={starButtons[index]}
 							type="button"
 							role="radio"
-							tabindex={starTabIndex}
-							data-autofocus={focusRating && starTabIndex === 0 ? '' : undefined}
+							tabindex={ratingTabIndex(recipe.rating, n)}
+							data-dialog-initial-focus={focusRating && ratingTabIndex(recipe.rating, n) === 0
+								? ''
+								: undefined}
 							aria-checked={recipe.rating === n}
 							aria-label={starRatingLabel(n)}
-							onclick={() => {
-								const nextRating = toggleRecipeRating(recipe.rating, n);
-								rate(nextRating);
-								if (nextRating !== undefined) {
-									queueMicrotask(() => ratingBoxEl?.scrollIntoView?.({ block: 'nearest' }));
-								}
-							}}
+							onclick={() => rate(toggleRecipeRating(recipe.rating, n))}
 							onkeydown={(event) => handleRatingKeydown(event, n)}
 							><Star size={25} fill={(recipe.rating ?? 0) >= n ? 'currentColor' : 'none'} /></button
 						>{/each}
@@ -517,6 +493,7 @@
 		{#if recipe.source}<a class="source-link" href={recipe.source} target="_blank" rel="noreferrer"
 				>View original recipe <ArrowUpRight size={15} /></a
 			>{/if}
+		<StatusRegion modal />
 	</div>
 </ModalDialog>
 

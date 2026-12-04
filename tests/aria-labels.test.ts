@@ -25,6 +25,7 @@ import {
 	DRAFT_ADD_STEP_LABEL,
 	DRAFT_ADD_STEP_ROW_LABEL
 } from '../src/lib/recipe-draft.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 
 const nodeRequire = createRequire(import.meta.url);
@@ -461,6 +462,7 @@ const baseModMap: Record<string, unknown> = {
 	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
 	'./ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'./MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'./StatusRegion.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
@@ -609,8 +611,8 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		get showStarter() { return showStarter; },
 		set showStarter(v: boolean) { showStarter = v; },
 		get hasSampleRecords() { return hasSampleRecords; },
-		get toast() { return toast; },
-		get toastUndo() { return toastUndo; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get toastUndo() { return statusStore.state.toast?.undo ? () => runToastUndo(statusOwner) : null; },
 		set capabilities(v: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = v; },
 		set searchResults(v: Array<{ title: string; url: string; description: string }>) { searchResults = v; },
 		set members(v: Array<{ id: string; name: string; email: string; role: string }>) { members = v; },
@@ -1011,6 +1013,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		);
 	} finally {
 		disposeReactivePage();
+		statusMod.resetStatus();
 	}
 
 	// 2b. Pantry inline-editing row (#173 + #110) preserves unique button ordinals without counting hidden read-only buttons
@@ -1132,15 +1135,12 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		'Cooked history'
 	);
 	assert.deepEqual(historyNames, [
-		`Weeknight Chili ${expectedHistoryDate} · 4 servings · 2 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate}`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate}`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate}`,
-		`Weeknight Chili ${expectedHistoryDate} · 2 servings · 1 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate} (2)`,
-		`Mushroom Risotto ${expectedHistoryDate} · 2 servings`,
 		`View rating Mushroom Risotto, ${expectedHistoryDate}`
 	]);
 

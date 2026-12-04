@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import { MAX_SERVINGS } from './recipe-draft.ts';
 import {
 	activeWeeklyScopes,
@@ -15,6 +16,7 @@ import {
 	refreshRecipeShopping,
 	refreshWeekShopping,
 	refreshWeeks,
+	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	unitInfo,
 	upsertMeal,
@@ -35,6 +37,20 @@ const nutrition = z.object({
 	sugar: quantity,
 	protein: quantity
 });
+function isPublicHttpsSourceUrl(value: string): boolean {
+	if (!value) return true;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
+
+const sourceUrl = z
+	.string()
+	.max(4000)
+	.refine(isPublicHttpsSourceUrl, 'Only public HTTPS URLs are allowed');
 const recipe = z.object({
 	id,
 	title: z.string().trim().min(1).max(200),
@@ -62,9 +78,9 @@ const recipe = z.object({
 		.max(250),
 	steps: z.array(text).max(200),
 	nutrition,
-	source: z.string().max(4000).optional(),
+	source: sourceUrl.optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(z.string().max(1000)).max(50).optional(),
+	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
 	rating: z.number().min(0).max(5).optional(),
 	saved: z.boolean().optional(),
@@ -85,7 +101,8 @@ const pantry = z.object({
 	unit: z.string().max(40),
 	category: z.string().max(80),
 	expires: z.union([date, z.literal('')]).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional()
 });
 const meal = z.object({
 	id,
@@ -112,7 +129,12 @@ const shopping = z.object({
 	quantity,
 	unit: z.string().max(40),
 	checked: z.boolean(),
-	sourceKey: z.string().max(200).optional()
+	category: z.string().max(100).optional(),
+	sourceKey: z.string().max(200).optional(),
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional(),
+	restockUnit: z.string().max(40).optional(),
+	restockSample: z.boolean().optional()
 });
 const preferences = z
 	.object({
@@ -311,6 +333,7 @@ export function applyButlerCommands(
 	const pantryMutations: PantryMutation[] = [];
 	const deductedIngredientNames = new Set<string>();
 	const deductedPantryIds = new Set<string>();
+	const pendingBatchRatings = new Map<string, number>();
 
 	const recordShoppingScopes = (nextState: AppState) => {
 		for (const week of activeWeeklyScopes(nextState.shopping)) touchedWeeks.add(week);
@@ -333,7 +356,17 @@ export function applyButlerCommands(
 					}
 				}
 				touchedRecipes.add(command.recipe.id);
-				state = upsertRecipe(state, command.recipe, safeNow);
+				const exists = state.recipes.some((item) => item.id === command.recipe.id);
+				const pendingRating = pendingBatchRatings.get(command.recipe.id);
+				pendingBatchRatings.delete(command.recipe.id);
+				const nextRecipe = {
+					...command.recipe,
+					...(!exists && command.recipe.saved === undefined ? { saved: true } : {}),
+					...(command.recipe.rating === undefined && pendingRating !== undefined
+						? { rating: pendingRating }
+						: {})
+				};
+				state = upsertRecipe(state, nextRecipe, safeNow);
 				recordShoppingScopes(state);
 				break;
 			}
@@ -345,6 +378,7 @@ export function applyButlerCommands(
 				}
 				touchedRecipes.delete(command.id);
 				activeRecipeScopes.delete(command.id);
+				pendingBatchRatings.delete(command.id);
 				state = deleteRecipe(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -386,8 +420,14 @@ export function applyButlerCommands(
 			}
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
-				const promoted = promoteSampleIngredient(command.item);
-				const previous = state.pantry.find((item) => item.id === promoted.id);
+				const previous = state.pantry.find((item) => item.id === command.item.id);
+				const rawPromoted = promoteSampleIngredient(command.item);
+				const restockQuantity = resolvePantryRestockBaseline(rawPromoted, previous);
+				const { restockQuantity: _prevRestock, ...promotedBase } = rawPromoted;
+				const promoted: Ingredient = {
+					...promotedBase,
+					...(restockQuantity !== undefined ? { restockQuantity } : {})
+				};
 				const added = addedNonExpiredPantryItem(previous, promoted, safeNow);
 				pantryMutations.push({
 					kind: 'upsert',
@@ -429,7 +469,7 @@ export function applyButlerCommands(
 			case 'meal.delete': {
 				requireId(state.meals, command.id);
 				const removed = state.meals.find((item) => item.id === command.id);
-				if (removed && !removed.completedAt) touchedWeeks.add(weekStartForDate(removed.date));
+				if (removed) touchedWeeks.add(weekStartForDate(removed.date));
 				state = deleteMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -471,10 +511,12 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				break;
 			}
-			case 'shopping.upsert':
-				state = { ...state, shopping: upsert(state.shopping, command.item) };
+			case 'shopping.upsert': {
+				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
+				state = { ...state, shopping: upsert(state.shopping, cleanItem) };
 				recordShoppingScopes(state);
 				break;
+			}
 			case 'shopping.delete': {
 				requireId(state.shopping, command.id);
 				const removed = state.shopping.find((item) => item.id === command.id);
@@ -494,9 +536,46 @@ export function applyButlerCommands(
 				state = refreshWeekShopping(state, startKey, safeNow);
 				break;
 			}
-			case 'preferences.update':
-				state = { ...state, preferences: { ...state.preferences, ...command.preferences } };
+			case 'preferences.update': {
+				const { ratings: incomingRatings, ...otherPreferences } = command.preferences;
+				let nextPreferences: AppState['preferences'] = {
+					...state.preferences,
+					...otherPreferences
+				};
+				if (incomingRatings !== undefined) {
+					let nextRatings = nextPreferences.ratings ? { ...nextPreferences.ratings } : undefined;
+					let recipesCloned = false;
+					let nextRecipes = state.recipes;
+					for (const [recipeId, score] of Object.entries(incomingRatings)) {
+						const recipeIndex = nextRecipes.findIndex((item) => item.id === recipeId);
+						if (recipeIndex === -1) {
+							pendingBatchRatings.set(recipeId, score);
+							continue;
+						}
+						pendingBatchRatings.delete(recipeId);
+						if (!recipesCloned) {
+							nextRecipes = nextRecipes.map((item) => ({ ...item }));
+							recipesCloned = true;
+						}
+						nextRatings = applyRecipeRating(
+							nextRecipes[recipeIndex],
+							nextRatings,
+							score > 0 ? score : undefined
+						);
+					}
+					const { ratings: _prevRatings, ...preferencesWithoutRatings } = nextPreferences;
+					nextPreferences =
+						nextRatings && Object.keys(nextRatings).length > 0
+							? { ...preferencesWithoutRatings, ratings: nextRatings }
+							: preferencesWithoutRatings;
+					state = recipesCloned
+						? { ...state, recipes: nextRecipes, preferences: nextPreferences }
+						: { ...state, preferences: nextPreferences };
+				} else {
+					state = { ...state, preferences: nextPreferences };
+				}
 				break;
+			}
 			case 'recipe.open':
 				requireId(state.recipes, command.id);
 				effects.push(command);

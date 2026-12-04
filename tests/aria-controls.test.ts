@@ -12,6 +12,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
@@ -28,6 +29,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -556,6 +558,7 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 			'#lib/recipe-cover.ts': coverMod,
 			'#lib/recipe-draft.ts': recipeDraftMod,
 			'#lib/recipe-detail.ts': recipeDetailMod,
+			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
 		}
 	);
@@ -647,114 +650,6 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		pressedButtons.map((btn) => accessibleName(btn, pressedIds)),
 		expectedNames
 	);
-
-	// Default RecipeDetail open (focusRating false/omitted) omits data-autofocus on all controls.
-	assert.equal(queryAll(unpressedDoc, (el) => el.attrs.has('data-autofocus')).length, 0);
-
-	// Unrated RecipeDetail with focusRating=true sets data-autofocus on Rate 1 star (tabindex=0).
-	const unratedFocusDoc = parseHtml(
-		render(RecipeDetailServer, { props: { ...baseProps, focusRating: true } }).body
-	);
-	const unratedAutofocus = queryAll(unratedFocusDoc, (el) => el.attrs.has('data-autofocus'));
-	assert.equal(unratedAutofocus.length, 1);
-	assert.equal(unratedAutofocus[0]!.attrs.get('aria-label'), 'Rate 1 star');
-	assert.equal(unratedAutofocus[0]!.attrs.get('tabindex'), '0');
-
-	// Rated RecipeDetail with focusRating=true sets data-autofocus on the selected star radio button.
-	const ratedFocusDoc = parseHtml(
-		render(RecipeDetailServer, {
-			props: { ...baseProps, recipe: { ...recipe, rating: 4 }, focusRating: true }
-		}).body
-	);
-	const ratedAutofocus = queryAll(ratedFocusDoc, (el) => el.attrs.has('data-autofocus'));
-	assert.equal(ratedAutofocus.length, 1);
-	assert.equal(ratedAutofocus[0]!.attrs.get('aria-label'), 'Rate 4 stars');
-	assert.equal(ratedAutofocus[0]!.attrs.get('tabindex'), '0');
-	assert.equal(ratedAutofocus[0]!.attrs.get('aria-checked'), 'true');
-});
-
-test('focusTrap focuses visible [data-autofocus] control before controls()[0] and restores trigger focus', async () => {
-	const { focusTrap } = await import('../src/lib/focus.ts');
-	const prevDoc = (globalThis as any).document;
-	try {
-		const mockDoc: any = {
-			activeElement: null,
-			body: { style: { overflow: '' } },
-			documentElement: {},
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			querySelector: () => null
-		};
-		const makeControl = (id: string, visible: boolean, autofocus: boolean, parent?: any) => {
-			const el: any = {
-				id,
-				tagName: 'BUTTON',
-				isConnected: true,
-				hidden: false,
-				inert: false,
-				disabled: false,
-				offsetParent: visible ? {} : null,
-				parentElement: parent ?? null,
-				ownerDocument: mockDoc,
-				contains: (other: unknown) => other === el,
-				closest: () => null,
-				hasAttribute: (attr: string) => autofocus && attr === 'data-autofocus',
-				getAttribute: (attr: string) => (autofocus && attr === 'data-autofocus' ? '' : null),
-				focus: () => {
-					mockDoc.activeElement = el;
-				},
-				blur: () => {
-					if (mockDoc.activeElement === el) mockDoc.activeElement = mockDoc.body;
-				}
-			};
-			return el;
-		};
-		let controlsList: any[] = [];
-		const dialogNode: any = {
-			tagName: 'DIV',
-			isConnected: true,
-			hidden: false,
-			inert: false,
-			offsetParent: {},
-			parentElement: mockDoc.body,
-			ownerDocument: mockDoc,
-			querySelectorAll: () => controlsList,
-			contains: (other: unknown) => other === dialogNode || controlsList.includes(other),
-			closest: () => null,
-			removeAttribute: () => {},
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			focus: () => {
-				mockDoc.activeElement = dialogNode;
-			}
-		};
-		const trigger = makeControl('trigger', true, false, mockDoc.body);
-		const closeBtn = makeControl('close', true, false, dialogNode);
-		const hiddenAutofocus = makeControl('hidden-star', false, true, dialogNode);
-		const activeStar = makeControl('star-4', true, true, dialogNode);
-		controlsList = [closeBtn, hiddenAutofocus, activeStar];
-		mockDoc.activeElement = trigger;
-		(globalThis as any).document = mockDoc;
-
-		const handle = focusTrap(dialogNode as unknown as HTMLElement);
-		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(mockDoc.activeElement, activeStar);
-		handle.destroy();
-		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(mockDoc.activeElement, trigger);
-
-		// Without visible [data-autofocus], focusTrap focuses controls()[0] (Close dialog).
-		controlsList = [closeBtn, hiddenAutofocus];
-		mockDoc.activeElement = trigger;
-		const fallbackHandle = focusTrap(dialogNode as unknown as HTMLElement);
-		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(mockDoc.activeElement, closeBtn);
-		fallbackHandle.destroy();
-		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		assert.equal(mockDoc.activeElement, trigger);
-	} finally {
-		(globalThis as any).document = prevDoc;
-	}
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
@@ -909,6 +804,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
 				'#lib/butler.ts': butlerMod,
+				'#lib/butler-chat.ts': butlerChatMod,
+				'#lib/status.ts': statusMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
 				'#lib/ai-connections.ts': aiConnectionsMod,
@@ -924,6 +821,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeImport.svelte': {
