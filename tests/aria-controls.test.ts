@@ -10,6 +10,7 @@ import { render } from 'svelte/server';
 import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -786,6 +787,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,
@@ -1192,4 +1194,37 @@ test('RecipeDetail renders ingredient and HowToSection headings, secondary notes
 			{ name: 'Step 03', pressed: 'false', visible: '03' }
 		]
 	);
+
+	const conflictDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				recipe: sectionedRecipe,
+				initialServings: 8,
+				preferences: { diet: 'dairy-free', allergies: '' },
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body
+	);
+	const conflictLis = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'ul' && hasClass(el, 'ingredients-list')
+	).flatMap((list) => queryAll(list, (el) => el.tag === 'li'));
+	assert.deepEqual(
+		conflictLis.map((li) => hasClass(li, 'conflict-ingredient')),
+		[false, true, false]
+	);
+	const conflictTags = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'small' && hasClass(el, 'ingredient-conflict-tag')
+	).map((el) => visibleText(el));
+	assert.equal(conflictTags.length, 1);
 });

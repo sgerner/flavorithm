@@ -300,18 +300,25 @@ test('groupRecipeIngredients and groupRecipeSteps group consecutive sections and
 	assert.deepEqual(
 		ingredientGroups.map((g) => ({
 			heading: g.heading,
+			startIndex: g.startIndex,
 			names: g.items.map((item) => item.name),
 			notes: g.items.map((item) => item.note)
 		})),
 		[
-			{ heading: undefined, names: ['Salt'], notes: [undefined] },
+			{ heading: undefined, startIndex: 0, names: ['Salt'], notes: [undefined] },
 			{
 				heading: 'For the dough',
+				startIndex: 1,
 				names: ['Flour', 'Butter'],
 				notes: ['sifted', 'softened']
 			},
-			{ heading: 'For the filling', names: ['Cinnamon'], notes: [undefined] },
-			{ heading: 'Frosting', names: ['Cream cheese'], notes: ['room temperature'] }
+			{ heading: 'For the filling', startIndex: 3, names: ['Cinnamon'], notes: [undefined] },
+			{
+				heading: 'Frosting',
+				startIndex: 4,
+				names: ['Cream cheese'],
+				notes: ['room temperature']
+			}
 		]
 	);
 

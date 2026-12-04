@@ -172,6 +172,7 @@ export function applyRecipeRating(
 
 export type IngredientSectionGroup = {
 	heading?: string;
+	startIndex: number;
 	items: RecipeIngredient[];
 };
 
@@ -181,7 +182,8 @@ export function groupRecipeIngredients(
 	if (!ingredients.length) return [];
 	const groups: IngredientSectionGroup[] = [];
 	let activeHeading = '';
-	for (const item of ingredients) {
+	for (let index = 0; index < ingredients.length; index += 1) {
+		const item = ingredients[index];
 		const rawSection = item.section?.trim() ?? '';
 		const effectiveHeading = rawSection || activeHeading;
 		if (rawSection) activeHeading = rawSection;
@@ -189,6 +191,7 @@ export function groupRecipeIngredients(
 		if (!last || (last.heading ?? '') !== effectiveHeading) {
 			groups.push({
 				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
 				items: [item]
 			});
 		} else {

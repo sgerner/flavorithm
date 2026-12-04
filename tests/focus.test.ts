@@ -9,6 +9,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -1153,6 +1154,7 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({ duration: 0 }),
@@ -1201,6 +1203,7 @@ const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.sve
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
+	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,
@@ -2520,6 +2523,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': focusMod,

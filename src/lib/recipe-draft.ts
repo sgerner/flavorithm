@@ -1,3 +1,4 @@
+import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -9,6 +10,11 @@ export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
 export const MAX_INGREDIENT_NOTE_LENGTH = 200;
 export const MAX_RECIPE_SECTION_LENGTH = 100;
+
+export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');
+export const DRAFT_ADD_STEP_LABEL = prefixSafeLabel('Add', 'step');
+export const DRAFT_ADD_INGREDIENT_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_INGREDIENT_LABEL, 'row');
+export const DRAFT_ADD_STEP_ROW_LABEL = prefixSafeLabel(DRAFT_ADD_STEP_LABEL, 'row');
 
 export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = [
 	['calories', 'Calories (kcal)'],
