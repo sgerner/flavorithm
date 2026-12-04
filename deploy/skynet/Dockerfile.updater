@@ -1,0 +1,8 @@
+FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
+
+LABEL org.opencontainers.image.source="https://github.com/sgerner/flavorithm" \
+	org.opencontainers.image.description="Flavorithm — Skynet source updater"
+
+RUN apk add --no-cache git curl jq \
+	&& mkdir -p /root/.docker \
+	&& chmod 0700 /root/.docker

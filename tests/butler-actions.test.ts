@@ -841,3 +841,69 @@ test('checked shopping.delete cascades group atomically with matching pantry.ups
 	);
 	assert.equal(completeOptOutActions.length, 2);
 });
+
+test('pantry and shopping action summaries and previews format 6-decimal quantities while preserving stored values', () => {
+	const kitchen = createInitialState();
+	const actions = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-oil',
+					name: 'Olive oil',
+					quantity: 0.333333,
+					unit: 'cup',
+					category: 'Pantry',
+					expires: '2026-12-01'
+				}
+			},
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-eggs',
+					name: 'Eggs',
+					quantity: 1.666667,
+					unit: '',
+					category: 'Dairy'
+				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'shop-saffron',
+					name: 'Saffron',
+					quantity: 0.0025,
+					unit: 'tsp',
+					checked: false
+				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'shop-milk',
+					name: 'Milk',
+					quantity: 1.666667,
+					unit: 'L',
+					checked: false
+				}
+			}
+		],
+		kitchen
+	);
+
+	assert.equal(actions.length, 4);
+	assert.equal(actions[0].summary, 'Pantry · 0.33 cup · expires 2026-12-01');
+	assert.equal(actions[1].summary, 'Pantry · 1.67');
+	assert.equal(actions[2].summary, 'Shopping list · 0.0025 tsp');
+	assert.equal(actions[3].summary, 'Shopping list · 1.67 L');
+
+	assert.match(previewButlerCommand(actions[0].commands[0], kitchen), /quantity: 0\.33\b/);
+	assert.doesNotMatch(previewButlerCommand(actions[0].commands[0], kitchen), /0\.333333/);
+	assert.match(previewButlerCommand(actions[2].commands[0], kitchen), /quantity: 0\.0025\b/);
+
+	let updated = kitchen;
+	for (const action of actions) updated = applyButlerCommands(updated, action.commands).state;
+	assert.equal(updated.pantry.find((item) => item.id === 'pantry-oil')?.quantity, 0.333333);
+	assert.equal(updated.shopping.find((item) => item.id === 'shop-milk')?.quantity, 1.666667);
+	assert.equal(updated.shopping.find((item) => item.id === 'shop-saffron')?.quantity, 0.0025);
+});
