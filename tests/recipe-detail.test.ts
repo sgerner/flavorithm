@@ -285,4 +285,10 @@ test('clearing a rating deletes keys across recipe, preferences, discovery, offl
 	assert.equal(target.id in (afterClear.preferences.ratings ?? {}), false);
 	assert.equal(afterClear.recipes[1]?.rating, 3);
 	assert.equal(afterClear.preferences.ratings?.[secondary.id], 3);
+
+	// Clearing the last remaining rating omits ratings map (returns undefined) and treats <= 0 as clear
+	const finalTarget = structuredClone(afterClear.recipes[1]!);
+	const emptiedRatings = applyRecipeRating(finalTarget, afterClear.preferences.ratings, 0);
+	assert.equal('rating' in finalTarget, false);
+	assert.equal(emptiedRatings, undefined);
 });
