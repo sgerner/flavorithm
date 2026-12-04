@@ -116,6 +116,9 @@ test('fieldIds and fieldAria generate deterministic IDs and preserve helper IDs 
 
 test('meal, leftover, pantry, invite, and auth validators enforce exact bounds', () => {
 	assert.equal(validateMealDate('2026-11-22'), '');
+	assert.equal(validateMealDate('2026-11-28', '2026-11-28'), '');
+	assert.equal(validateMealDate('2026-12-01', '2026-11-28'), '');
+	assert.match(validateMealDate('2026-11-10', '2026-11-28'), /today or a later date/i);
 	assert.match(validateMealDate(''), /Choose a date/);
 	assert.match(validateMealDate('not-a-date'), /Choose a date/);
 
@@ -1373,6 +1376,8 @@ const pageHookCode = `
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealId() { return editingMealId; },
 		set editingMealId(value: string) { editingMealId = value; },
+		get editingMealRecipeId() { return editingMealRecipeId; },
+		set editingMealRecipeId(value: string) { editingMealRecipeId = value; },
 		get cookingMealId() { return cookingMealId; },
 		set cookingMealId(value: string) { cookingMealId = value; },
 		get cookingRecipeId() { return cookingRecipeId; },
@@ -1398,6 +1403,9 @@ const pageHookCode = `
 		get pantryFieldError() { return pantryFieldError; },
 		get toast() { return toast; },
 		addIngredients,
+		dateKey,
+		planRecipe,
+		editPlannedMeal,
 		authenticate,
 		recover,
 		openOnboarding,
@@ -1447,6 +1455,7 @@ type PageFormApi = {
 	mealSlot: string;
 	plannedServings: number | null;
 	editingMealId: string;
+	editingMealRecipeId: string;
 	cookingMealId: string;
 	cookingRecipeId: string;
 	cookingServings: number | null;
@@ -1466,6 +1475,9 @@ type PageFormApi = {
 	readonly pantryFieldError: string;
 	readonly toast: string;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	dateKey: (date: Date) => string;
+	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
+	editPlannedMeal: (meal: AppState['meals'][number]) => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -1539,14 +1551,17 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'pantry-ingredients-help pantry-ingredients-error'
 	);
 
+	let renderedTodayKey = '';
 	const planInvalidHtml = renderPageModal((api) => {
+		renderedTodayKey = api.dateKey(new Date());
 		api.modal = 'plan';
-		api.mealDate = '';
+		api.mealDate = '2026-11-10';
 		api.plannedServings = 0;
 		api.formSubmitted = true;
 	});
 	const planTags = assertValidRenderedAccessibility(planInvalidHtml, '+page plan invalid');
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(planTags, 'plan-date')?.attrs['min'], renderedTodayKey);
 	assert.equal(getTagById(planTags, 'plan-date')?.attrs['aria-describedby'], 'plan-date-error');
 	assert.equal(getTagById(planTags, 'plan-date-error')?.attrs.role, 'alert');
 	assert.equal(getTagById(planTags, 'plan-slot')?.attrs['aria-invalid'], 'false');
@@ -1587,7 +1602,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		const meal = api.kitchen.meals[0];
 		api.editingMealId = meal.id;
 		api.modal = 'editMeal';
-		api.mealDate = '2026-11-30';
+		api.mealDate = meal.date;
 		api.mealSlot = 'Breakfast';
 		api.plannedServings = 0;
 		api.formSubmitted = true;
@@ -1606,6 +1621,22 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'true'
 	);
 	assert.equal(getTagById(editMealServingsTags, 'edit-meal-servings-error')?.attrs.role, 'alert');
+
+	const historicalDate = '2026-11-15';
+	const editMealHtml = renderPageModal((api) => {
+		const meal = { ...api.kitchen.meals[0], date: historicalDate };
+		api.kitchen = { ...api.kitchen, meals: [meal] };
+		api.editPlannedMeal(meal);
+		api.mealDate = '2026-11-10';
+		api.formSubmitted = true;
+	});
+	const editMealHistoricalTags = assertValidRenderedAccessibility(
+		editMealHtml,
+		'+page editMeal historical min invalid'
+	);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-recipe')?.tag, 'select');
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['min'], historicalDate);
+	assert.equal(getTagById(editMealHistoricalTags, 'edit-meal-date')?.attrs['aria-invalid'], 'true');
 
 	const cookInvalidHtml = renderPageModal((api) => {
 		const meal = api.kitchen.meals[0];
