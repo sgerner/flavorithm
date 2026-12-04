@@ -266,7 +266,7 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	assert.match(cardMarkup, /class="cuisine-badge"/);
 	assert.match(
 		cardMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag(?:,\s*\w+)?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 });
 
