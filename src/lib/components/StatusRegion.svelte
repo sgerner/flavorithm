@@ -10,7 +10,8 @@
 		runToastUndo,
 		setToastFocused,
 		setToastHovered,
-		trackToastClearance
+		trackToastClearance,
+		type ToastItem
 	} from '#lib/status.ts';
 
 	let {
@@ -86,12 +87,20 @@
 	);
 	let slot0 = $derived(shouldAnnounce ? $statusStore.buffers[0] : '');
 	let slot1 = $derived(shouldAnnounce ? $statusStore.buffers[1] : '');
+	const fallbackToast: ToastItem = {
+		id: -1,
+		message: '',
+		owner: '',
+		undo: null,
+		actionLabel: 'Undo'
+	};
 	let effectiveOwner = $derived(owner ?? $statusStore.owner);
-	let visibleToast = $derived(
+	let activeToast = $derived(
 		isActive && isToastVisibleForOwner($statusStore.toast, effectiveOwner)
 			? $statusStore.toast
 			: null
 	);
+	let visibleToast = $derived(activeToast ?? $statusStore.toast ?? fallbackToast);
 
 	function trackToastNode(node: HTMLElement, toastId: number) {
 		const onEnter = () => setToastHovered(true);
@@ -141,7 +150,7 @@
 	{slot1}
 </div>
 
-{#if visibleToast}
+{#if activeToast}
 	{#key visibleToast.id}
 		<div
 			class="toast"

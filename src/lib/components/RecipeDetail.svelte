@@ -13,6 +13,7 @@
 		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
 		bookmarkLabel,
+		cleanRecipeSourceName,
 		formatNutritionDelta,
 		formatScaledIngredientQuantity,
 		isValidServings,
@@ -24,6 +25,7 @@
 		ratingTabIndex,
 		resolveActiveServings,
 		resolveServingsFallback,
+		safeRecipeSourceUrl,
 		scaleNutritionValue,
 		starRatingLabel,
 		stepServings,
@@ -145,6 +147,8 @@
 		fieldAria('recipe-servings', { helpIds: ['servings-help'], error: servingsError })
 	);
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
+	let sourceName = $derived(cleanRecipeSourceName(recipe.sourceName));
+	let sourceUrl = $derived(safeRecipeSourceUrl(recipe.source));
 	let nutritionMultiplier = $derived(
 		nutritionMultiplierFor(nutritionMode, recipe.servings, activeServings)
 	);
@@ -607,7 +611,8 @@
 					>{/if}
 			</div>
 		</div>
-		{#if recipe.source}<a class="source-link" href={recipe.source} target="_blank" rel="noreferrer"
+		{#if sourceName}<p class="muted recipe-source-credit">Source: {sourceName}</p>{/if}
+		{#if sourceUrl}<a class="source-link" href={sourceUrl} target="_blank" rel="noreferrer"
 				>View original recipe <ArrowUpRight size={15} /></a
 			>{/if}
 		<StatusRegion modal />
@@ -702,6 +707,14 @@
 	}
 	.nutrition-actions .full {
 		flex: 1 1 220px;
+	}
+	.recipe-source-credit {
+		margin: 20px 0 0;
+		font-size: 14px;
+		overflow-wrap: anywhere;
+	}
+	.recipe-source-credit + .source-link {
+		margin-top: 8px;
 	}
 	.conflict-banner {
 		padding: 14px 16px;
