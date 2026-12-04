@@ -32,6 +32,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -1608,7 +1609,9 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	baseMods['@lucide/svelte'] = new Proxy({}, { get: () => noopIcon });
 	baseMods['#lib/cover-upload.ts'] = coverUploadMod;
 	baseMods['#lib/import-session.ts'] = importSessionMod;
+	baseMods['#lib/recipe-cover.ts'] = coverMod;
 	baseMods['#lib/recipe-draft.ts'] = recipeDraftMod;
+	baseMods['#lib/recipe-scraper.ts'] = scraperMod;
 	const RecipeImportSsr = compileSsr('src/lib/components/RecipeImport.svelte', baseMods);
 
 	const liveDictationHtml = svelteServer.render(RecipeImportSsr, {
@@ -2015,6 +2018,7 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 			'#lib/recipe-draft.ts': recipeDraftMod,
 			'#lib/butler.ts': butlerMod,
 			'#lib/butler-chat.ts': butlerChatMod,
+			'#lib/status.ts': statusMod,
 			'#lib/voice-capture.ts': voiceCaptureMod,
 			'#lib/voice-config.ts': voiceConfigMod,
 			'#lib/ai-connections.ts': aiConnectionsMod,
@@ -2136,10 +2140,15 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 		sandbox.__onVoicePageInit = (instance: any) => {
 			api = instance;
 		};
+		statusMod.resetStatus();
 		runInNewContext(clientScriptJs, sandbox);
-		const dispose = svelteClient.effect_root(() => {
+		const disposeEffect = svelteClient.effect_root(() => {
 			exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 		});
+		const dispose = () => {
+			disposeEffect();
+			statusMod.resetStatus();
+		};
 		return { api, dispose, sandbox };
 	}
 
@@ -3914,7 +3923,7 @@ function injectVoicePageHook(svelteSource: string): string {
 		get importReviewingDraft() { return importSession.reviewingDraft; },
 		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
 		get localVoiceAvailable() { return localVoiceAvailable; },
-		get toastText() { return toast; },
+		get toastText() { return statusStore.state.toast?.message ?? ''; },
 		dictate,
 		dictateRecipe,
 		dictateShopping,
@@ -4008,6 +4017,7 @@ function createVoicePageHarness(options: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': {
 			...voiceCaptureMod,
 			VoiceCapture: options.VoiceCaptureImpl ?? class {}
@@ -4090,11 +4100,16 @@ function createVoicePageHarness(options: {
 	sandbox.__onVoicePageInit = (instance: VoicePageHarnessApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
 	runInNewContext(voicePageClientJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	svelteClient.flush();
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
 	return { api, storage, dispose };
 }
 
