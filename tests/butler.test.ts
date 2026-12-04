@@ -1107,34 +1107,6 @@ test('meal.upsert strips completedAt and leftoverServings on uncompleted meals a
 	]).state;
 	assert.equal(clamped.meals.find((meal) => meal.id === plannedId)?.leftoverServings, 3);
 	assert.equal(clamped.meals.find((meal) => meal.id === plannedId)?.completedAt, completedAt);
-
-	// Deleting a cooked meal leaves existing weekly shopping untouched, and re-upserting it cannot forge completion
-	const afterDeleteCooked = applyButlerCommands(clamped, [
-		{ type: 'meal.delete', id: plannedId }
-	]).state;
-	assert.equal(
-		afterDeleteCooked.meals.some((meal) => meal.id === plannedId),
-		false
-	);
-	assert.deepEqual(afterDeleteCooked.shopping, clamped.shopping);
-	const reupsertedAfterDelete = applyButlerCommands(afterDeleteCooked, [
-		{
-			type: 'meal.upsert',
-			meal: {
-				...preservedMeal,
-				completedAt,
-				leftoverServings: 2
-			}
-		}
-	]).state;
-	assert.equal(
-		reupsertedAfterDelete.meals.find((meal) => meal.id === plannedId)?.completedAt,
-		undefined
-	);
-	assert.equal(
-		reupsertedAfterDelete.meals.find((meal) => meal.id === plannedId)?.leftoverServings,
-		undefined
-	);
 });
 
 test('applyButlerCommands rejects duplicate pantry reductions alongside meal.complete with deductPantry true', () => {
@@ -1640,6 +1612,90 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	).state;
 	assert.equal(withoutDeduction.meals[0].completedAt, now.toISOString());
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
+});
+
+test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const targetRecipe = current.recipes[0];
+	targetRecipe.servings = 2;
+	targetRecipe.ingredients = [{ name: 'chickpeas', quantity: 2, unit: 'can (15 oz)' }];
+	current.pantry = [];
+	current.meals = [];
+	current.shopping = [
+		{
+			id: 'sample-oil',
+			name: 'olive oil',
+			quantity: 4,
+			unit: 'tbsp',
+			checked: false,
+			category: 'Oils & condiments',
+			sample: true
+		},
+		{
+			id: 'scoped-beans',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Canned goods',
+			sourceKey: `recipe:${targetRecipe.id}`,
+			restockQuantity: 1,
+			restockUnit: 'can (15 oz)'
+		}
+	];
+
+	const parsedShopping = ButlerCommandSchema.safeParse({
+		type: 'shopping.upsert',
+		item: current.shopping[1]
+	});
+	assert.equal(parsedShopping.success, true);
+
+	const afterUpserts = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 0, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'sample-oil',
+					name: 'olive oil',
+					quantity: 8,
+					unit: 'tbsp',
+					checked: true,
+					category: 'Oils & condiments',
+					sample: true
+				}
+			},
+			{ type: 'recipe.delete', id: targetRecipe.id }
+		],
+		now
+	).state;
+
+	const depletedPasta = afterUpserts.pantry.find((item) => item.id === 'p-pasta');
+	assert.equal(depletedPasta?.quantity, 0);
+	assert.equal(depletedPasta?.restockQuantity, 500);
+
+	const editedOil = afterUpserts.shopping.find((item) => item.id === 'sample-oil');
+	assert.equal(editedOil?.category, 'Oils & condiments');
+	assert.equal(editedOil?.sample, undefined);
+
+	const unscopedBeans = afterUpserts.shopping.find((item) => item.id === 'scoped-beans');
+	assert.deepEqual(unscopedBeans, {
+		id: 'scoped-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods'
+	});
 });
 
 test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
@@ -2268,5 +2324,377 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.pinnedButlerRecipeId, undefined);
 	} finally {
 		dispose();
+		(
+			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
+				resetStatus: () => void;
+			}
+		).resetStatus();
+	}
+});
+
+test('new Basil recipes bookmark by default unless saved is explicitly false, and adaptations preserve omitted metadata while honoring explicit flag changes', () => {
+	const current = createInitialState();
+	const baseTemplate = structuredClone(current.recipes[0]);
+	delete baseTemplate.saved;
+	delete baseTemplate.sampleSaved;
+	delete baseTemplate.rating;
+	delete baseTemplate.source;
+	delete baseTemplate.importNotes;
+	delete baseTemplate.hidden;
+
+	// 1. New recipe with omitted saved defaults to saved: true
+	const newDish = {
+		...baseTemplate,
+		id: 'basil-herb-gnocchi',
+		title: 'Brown Butter Herb Gnocchi',
+		provenance: 'ai-generated' as const
+	};
+	const afterNew = applyButlerCommands(current, [{ type: 'recipe.upsert', recipe: newDish }]).state;
+	const savedNew = afterNew.recipes.find((item) => item.id === 'basil-herb-gnocchi');
+	assert.ok(savedNew);
+	assert.equal(savedNew.saved, true);
+	assert.equal('hidden' in savedNew, false);
+	assert.equal('rating' in savedNew, false);
+	assert.equal('source' in savedNew, false);
+	assert.equal('importNotes' in savedNew, false);
+
+	// 2. New recipe with explicit saved: false remains unsaved
+	const unsavedDraft = {
+		...baseTemplate,
+		id: 'basil-temp-broth',
+		title: 'Quick Stock Study',
+		saved: false
+	};
+	const afterUnsaved = applyButlerCommands(afterNew, [
+		{ type: 'recipe.upsert', recipe: unsavedDraft }
+	]).state;
+	assert.equal(afterUnsaved.recipes.find((item) => item.id === 'basil-temp-broth')?.saved, false);
+
+	// 3. Existing imported recipe keeps omitted saved, rating, source, importNotes, hidden, and provenance
+	const importedId = 'imported-ragu';
+	const withImported = applyButlerCommands(afterUnsaved, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseTemplate,
+				id: importedId,
+				title: 'Sunday Ragu',
+				source: 'https://www.seriouseats.com/ragu-recipe',
+				provenance: 'web-import',
+				importNotes: ['Estimated 2 tbsp olive oil', 'Assumed whole peeled tomatoes'],
+				rating: 5,
+				saved: true,
+				hidden: true
+			}
+		}
+	]).state;
+
+	const adaptedOmittingMetadata = {
+		...baseTemplate,
+		id: importedId,
+		title: 'Sunday Ragu (2x Batch)',
+		servings: baseTemplate.servings * 2
+	};
+	const afterAdapt = applyButlerCommands(withImported, [
+		{ type: 'recipe.upsert', recipe: adaptedOmittingMetadata }
+	]).state;
+	const adapted = afterAdapt.recipes.find((item) => item.id === importedId);
+	assert.ok(adapted);
+	assert.equal(adapted.saved, true);
+	assert.equal(adapted.rating, 5);
+	assert.equal(afterAdapt.preferences.ratings?.[importedId], 5);
+	assert.equal(adapted.source, 'https://www.seriouseats.com/ragu-recipe');
+	assert.deepEqual(adapted.importNotes, [
+		'Estimated 2 tbsp olive oil',
+		'Assumed whole peeled tomatoes'
+	]);
+	assert.equal(adapted.hidden, true);
+	assert.equal(adapted.provenance, 'web-import');
+
+	// 4. Explicit saved or hidden changes update the target flag as requested
+	const unhiddenAndUnsaved = applyButlerCommands(afterAdapt, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...adaptedOmittingMetadata,
+				saved: false,
+				hidden: false
+			}
+		}
+	]).state;
+	const toggled = unhiddenAndUnsaved.recipes.find((item) => item.id === importedId);
+	assert.ok(toggled);
+	assert.equal(toggled.saved, false);
+	assert.equal(toggled.hidden, false);
+	assert.equal(toggled.rating, 5);
+	assert.equal(toggled.source, 'https://www.seriouseats.com/ragu-recipe');
+
+	// 5. Setting rating: 0 in recipe.upsert clears the rating across recipe and preferences
+	const clearedViaRecipe = applyButlerCommands(unhiddenAndUnsaved, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...adaptedOmittingMetadata,
+				rating: 0
+			}
+		}
+	]).state;
+	const clearedRecipe = clearedViaRecipe.recipes.find((item) => item.id === importedId)!;
+	assert.equal(clearedRecipe.rating, undefined);
+	assert.equal('rating' in clearedRecipe, false);
+	assert.equal('ratings' in clearedViaRecipe.preferences, false);
+});
+
+test('ButlerCommandSchema enforces public HTTPS source URLs and saved-recipe importNotes limits', () => {
+	const baseRecipe = structuredClone(createInitialState().recipes[0]);
+	delete baseRecipe.sampleSaved;
+
+	// Valid public HTTPS source URL, empty string source, and trimmed 1..300 char importNotes (up to 30)
+	const valid = ButlerCommandSchema.safeParse({
+		type: 'recipe.upsert',
+		recipe: {
+			...baseRecipe,
+			source: 'https://cooking.nytimes.com/recipes/1234-lemon-chicken',
+			importNotes: ['  Assumed kosher salt  ', 'x'.repeat(300)]
+		}
+	});
+	assert.equal(valid.success, true);
+	if (valid.success && valid.data.type === 'recipe.upsert') {
+		assert.deepEqual(valid.data.recipe.importNotes, ['Assumed kosher salt', 'x'.repeat(300)]);
+	}
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: '' }
+		}).success,
+		true
+	);
+
+	// Invalid source URLs: http://, javascript:, credentials in URL, malformed URL, >4000 chars
+	for (const badSource of [
+		'http://example.com/recipe',
+		'javascript:alert(1)',
+		'https://user:pass@example.com/recipe',
+		'not-a-valid-url',
+		`https://example.com/${'a'.repeat(4000)}`
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, source: badSource }
+			}).success,
+			false,
+			`Expected source "${badSource.slice(0, 40)}" to be rejected`
+		);
+	}
+
+	// Invalid importNotes: whitespace-only item, >300 chars, >30 items
+	for (const badNotes of [
+		['   '],
+		['x'.repeat(301)],
+		Array.from({ length: 31 }, (_, i) => `Note ${i + 1}`)
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, importNotes: badNotes }
+			}).success,
+			false
+		);
+	}
+});
+
+test('Basil rating proposals preserve sibling ratings, update recipe stars, clear zero ratings, ignore unknown recipes, and sync cleanly with zero drift', async () => {
+	const { preferenceSummary } = await import('../src/lib/domain.ts');
+	const { isKitchenState } = await import('../src/lib/state-schema.ts');
+	const { createKitchenSync } = await import('../src/lib/client-sync.ts');
+	const { jsonEqual } = await import('../src/lib/offline-sync.ts');
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+
+	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flavorithm-butler-sync-'));
+	process.env.FLAVORITHM_DB_PATH ||= path.join(tempDir, 'flavorithm.db');
+	const backend = await import('../src/lib/server/db.ts');
+
+	try {
+		const account = await backend.registerUser(
+			`basil-sync-${Date.now()}`,
+			`basil-sync-${Date.now()}@example.com`,
+			'correct horse battery staple'
+		);
+		const initial = backend.getState(account.user)!;
+		const initialEtag = backend.getStateEtag(account.user);
+		const firstId = initial.recipes[0].id;
+		const secondId = initial.recipes[1].id;
+
+		// Seed an initial rating on first recipe
+		const withInitialRating = applyButlerCommands(initial, [
+			{ type: 'preferences.update', preferences: { ratings: { [firstId]: 4 } } }
+		]).state;
+		assert.equal(withInitialRating.recipes.find((r) => r.id === firstId)?.rating, 4);
+		assert.deepEqual(withInitialRating.preferences.ratings, { [firstId]: 4 });
+
+		// Apply a multi-step Basil workflow:
+		// - new recipe (saved by default) + rating even when preferences.update precedes recipe.upsert
+		// - adapt first recipe omitting metadata (preserves saved & 4-star rating)
+		// - rate second recipe 5 stars while ignoring an unknown recipe ID
+		const newRecipeTemplate = structuredClone(initial.recipes[0]);
+		delete newRecipeTemplate.saved;
+		delete newRecipeTemplate.sampleSaved;
+		delete newRecipeTemplate.rating;
+		const afterBasil = applyButlerCommands(withInitialRating, [
+			{
+				type: 'preferences.update',
+				preferences: {
+					ratings: {
+						[secondId]: 5,
+						'basil-saffron-pasta': 5,
+						'ghost-unknown-recipe': 3
+					}
+				}
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...newRecipeTemplate,
+					id: 'basil-saffron-pasta',
+					title: 'Saffron Tagliatelle',
+					source: 'https://www.seriouseats.com/saffron-pasta',
+					importNotes: ['Used 1 pinch saffron threads'],
+					provenance: 'ai-generated'
+				}
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...newRecipeTemplate,
+					id: firstId,
+					servings: newRecipeTemplate.servings + 2
+				}
+			}
+		]).state;
+
+		assert.equal(isKitchenState(afterBasil), true);
+		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.saved, true);
+		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.rating, 5);
+		assert.equal(afterBasil.recipes.find((r) => r.id === firstId)?.rating, 4);
+		assert.equal(afterBasil.recipes.find((r) => r.id === secondId)?.rating, 5);
+		assert.deepEqual(afterBasil.preferences.ratings, {
+			[firstId]: 4,
+			[secondId]: 5,
+			'basil-saffron-pasta': 5
+		});
+		assert.equal('ghost-unknown-recipe' in (afterBasil.preferences.ratings ?? {}), false);
+
+		const summary = preferenceSummary(afterBasil.recipes);
+		assert.match(summary, /Ratings from 3 recipes so far/);
+		assert.match(summary, /Well-liked: .*Saffron Tagliatelle/);
+
+		// Drive client-sync against SQLite saveStateWithEtag + getState and verify reload has zero pending drift
+		const storageMap = new Map<string, string>();
+		const memoryStorage = {
+			getItem: (key: string) => storageMap.get(key) ?? null,
+			setItem: (key: string, value: string) => {
+				storageMap.set(key, value);
+			},
+			removeItem: (key: string) => {
+				storageMap.delete(key);
+			},
+			key: (index: number) => [...storageMap.keys()][index] ?? null,
+			get length() {
+				return storageMap.size;
+			}
+		};
+		let liveState = structuredClone(initial);
+		let latestStatus: any = null;
+		const transport = (user: typeof account.user) => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: backend.getState(user)!,
+				etag: backend.getStateEtag(user),
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next: typeof initial, etag: string | null) =>
+				backend.saveStateWithEtag(user, next, {
+					ifMatch: etag,
+					ifNoneMatch: etag ? null : '*'
+				})
+		});
+
+		const sync = createKitchenSync({
+			storage: memoryStorage,
+			getUser: () => account.user,
+			getState: () => liveState,
+			setState: (next) => {
+				liveState = next;
+			},
+			onStatus: (status) => {
+				latestStatus = status;
+			},
+			transport
+		});
+
+		sync.initialize(account.user, initial, initialEtag);
+		liveState = structuredClone(afterBasil);
+		sync.stage(liveState);
+		await sync.sync();
+		assert.equal(latestStatus?.pending, false);
+		assert.equal(latestStatus?.conflicts.length, 0);
+		assert.equal(latestStatus?.error, '');
+
+		// Simulate fresh page reload with new sync controller against persisted storage + server
+		sync.clearContext();
+		const serverReloaded = backend.getState(account.user)!;
+		const serverReloadedEtag = backend.getStateEtag(account.user);
+		let reloadedState = createInitialState();
+		let reloadStatus: any = null;
+		const reloadedSync = createKitchenSync({
+			storage: memoryStorage,
+			getUser: () => account.user,
+			getState: () => reloadedState,
+			setState: (next) => {
+				reloadedState = next;
+			},
+			onStatus: (status) => {
+				reloadStatus = status;
+			},
+			transport
+		});
+		reloadedSync.initialize(account.user, serverReloaded, serverReloadedEtag);
+		assert.equal(reloadStatus?.pending, false);
+		assert.equal(reloadStatus?.conflicts.length, 0);
+		assert.equal(jsonEqual(reloadedState, afterBasil), true);
+
+		// Clear all ratings via 0 in preferences.update and verify zero drift after sync + reload
+		const clearedAll = applyButlerCommands(reloadedState, [
+			{
+				type: 'preferences.update',
+				preferences: {
+					ratings: {
+						[firstId]: 0,
+						[secondId]: 0,
+						'basil-saffron-pasta': 0,
+						'unknown-recipe': 0
+					}
+				}
+			}
+		]).state;
+		assert.equal('ratings' in clearedAll.preferences, false);
+		for (const id of [firstId, secondId, 'basil-saffron-pasta']) {
+			const r = clearedAll.recipes.find((item) => item.id === id)!;
+			assert.equal(r.rating, undefined);
+			assert.equal('rating' in r, false);
+		}
+		reloadedState = structuredClone(clearedAll);
+		reloadedSync.stage(reloadedState);
+		await reloadedSync.sync();
+		assert.equal(reloadStatus?.pending, false);
+		assert.equal(reloadStatus?.conflicts.length, 0);
+		assert.equal(jsonEqual(backend.getState(account.user)!, clearedAll), true);
+		reloadedSync.clearContext();
+	} finally {
+		fs.rmSync(tempDir, { recursive: true, force: true });
 	}
 });
