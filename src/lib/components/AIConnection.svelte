@@ -10,11 +10,11 @@
 	import type { Preferences } from '#lib/types.ts';
 	import {
 		HOST_CONNECTION_ID,
+		buildConnectionOptions,
 		hasReasoningControls,
 		resolveConnectionModel,
-		searchConnections,
-		type ConnectionModel,
-		type ConnectionProvider
+		type CatalogProvider,
+		type ConnectionModel
 	} from '#lib/ai-connections.ts';
 	type Account = { id: string; label: string; connected: boolean; planEnabled: boolean };
 	let {
@@ -45,7 +45,7 @@
 	}: {
 		preferences: Preferences;
 		apiKey: string;
-		providers: ConnectionProvider[];
+		providers: CatalogProvider[];
 		accountModels: ConnectionModel[];
 		chatGPT: {
 			configured: boolean;
@@ -77,6 +77,10 @@
 	} = $props();
 	let hostError = $state('');
 	let hostBusy = $state(false);
+	let sawCatalogLoading = $state(false);
+	$effect(() => {
+		if (loading) sawCatalogLoading = true;
+	});
 	async function setHost(enabled: boolean) {
 		if (hostBusy || busy) return;
 		hostError = '';
@@ -122,21 +126,7 @@
 		preferences.usePersonalAI = enabled;
 		onoverride?.(enabled);
 	}
-	let options = $derived([
-		{
-			id: 'chatgpt',
-			label: 'ChatGPT subscription',
-			detail: 'Authorize your ChatGPT plan · no API key'
-		},
-		...searchConnections(providers, '').map((p) => ({
-			id: p.id,
-			label: p.name,
-			detail: p.supported ? `${p.models.length} models · API key` : 'Integration not yet supported',
-			searchText: `${p.id} ${p.models.map((m) => `${m.name} ${m.id}`).join(' ')}`,
-			disabled: !p.supported,
-			searchOnly: !p.supported
-		}))
-	]);
+	let options = $derived(buildConnectionOptions(providers));
 	function selectModel(id: string) {
 		preferences.model = id;
 		preferences.reasoning = undefined;
@@ -235,27 +225,65 @@
 				if (!loading) onrefresh();
 			}}><RefreshCw size={15} /> Retry model catalog</button
 		>{/if}
-	{#if loading}<p class="field-help" id="ai-catalog-loading-help" role="status">
-			Loading model catalog…
-		</p>{/if}
+{/if}
+<p
+	id="ai-catalog-loading-help"
+	class="field-help"
+	class:visually-hidden={usingHost || !loading}
+	role="status"
+	aria-live="polite"
+	aria-atomic="true"
+>
+	{usingHost
+		? ''
+		: loading
+			? 'Loading model catalog…'
+			: sawCatalogLoading && !catalogError
+				? 'Model catalog ready.'
+				: ''}
+</p>
 
+<div
+	class="plan-status"
+	class:visually-hidden={usingHost || !subscription}
+	role="status"
+	aria-live="polite"
+	aria-atomic="true"
+>
+	<span
+		class="connection-status"
+		class:connected={!usingHost &&
+			subscription &&
+			Boolean(activeAccount?.connected && activeAccount?.planEnabled && models.length > 0)}
+	>
+		{#if !usingHost}
+			{#if subscription}
+				{#if device}Waiting for approval<span class="visually-hidden">
+						· Enter code {device.userCode} in ChatGPT</span
+					>
+				{:else if busy}Connecting…
+				{:else if !chatGPT.configured && signedIn}Not connected<span class="visually-hidden">
+						· {chatGPT.safeReason ||
+							'Unable to load authorization options. Retry the connection settings.'}</span
+					>
+				{:else if activeAccount?.connected && activeAccount.planEnabled}
+					{#if models.length > 0}<Check size={16} aria-hidden="true" /> Connected
+					{:else if loading}Checking connection…
+					{:else}Model catalog unavailable{/if}
+				{:else if activeAccount?.connected}Plan access needed{:else}Not connected{/if}
+			{:else if provider?.supported}
+				{provider.name} selected. Enter an API key and model.
+			{:else if provider}
+				{provider.name} integration is not yet supported.
+			{/if}
+		{/if}
+	</span>
+</div>
+
+{#if !usingHost}
 	{#key preferences.provider}
 		<div class="connection-setup" in:revealMotion>
 			{#if subscription}
-				<div class="plan-status">
-					<span
-						class="connection-status"
-						class:connected={activeAccount?.connected &&
-							activeAccount?.planEnabled &&
-							models.length > 0}
-					>
-						{#if activeAccount?.connected && activeAccount.planEnabled}
-							{#if models.length > 0}<Check size={16} /> Connected
-							{:else if loading}Checking connection…
-							{:else}Model catalog unavailable{/if}
-						{:else if activeAccount?.connected}Plan access needed{:else}Not connected{/if}
-					</span>
-				</div>
 				{#if personalAccounts.length}
 					<FormField id="ai-chatgpt-account" label="ChatGPT account">
 						{#snippet children(field)}
@@ -281,6 +309,7 @@
 						<button
 							class="primary"
 							disabled={!signedIn || !chatGPT.configured}
+							aria-busy={busy}
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) onconnect(activeAccount?.id);
@@ -311,7 +340,7 @@
 					</div>
 				{/if}
 				{#if device}
-					<div class="device-login" in:revealMotion role="status">
+					<div class="device-login" in:revealMotion>
 						<p>Open ChatGPT and enter this code:</p>
 						<div class="device-code-row">
 							<code>{device.userCode}</code><button
@@ -345,11 +374,7 @@
 				{#if chatGPT.mode === 'local'}<p class="field-help" id="ai-local-mode-help">
 						Complete ChatGPT authorization in your browser. Flavorithm handles the connection.
 					</p>
-				{:else if !chatGPT.configured && signedIn}<p
-						class="field-help"
-						id="ai-unconfigured-help"
-						role="status"
-					>
+				{:else if !chatGPT.configured && signedIn}<p class="field-help" id="ai-unconfigured-help">
 						{chatGPT.safeReason ||
 							'Unable to load authorization options. Retry the connection settings.'}
 					</p>{/if}
@@ -456,6 +481,7 @@
 	{/if}
 	{#if subscription}<button
 			class="text-button"
+			aria-busy={loading}
 			use:busyAction={loading || busy}
 			onclick={() => {
 				if (!loading && !busy) onrefresh();
