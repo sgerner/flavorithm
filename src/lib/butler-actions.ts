@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formatRecipeQuantity } from '#lib/domain.ts';
 import { ButlerCommandSchema, type ButlerCommand } from './butler.ts';
 import {
 	consumePantry,
@@ -544,6 +545,8 @@ export function previewButlerCommand(
 				.map(([key, item]) => {
 					if (key === 'recipeId')
 						return `Recipe: ${findRecipe(String(item), kitchen, batch)?.title ?? String(item)}`;
+					if (key === 'quantity' && typeof item === 'number')
+						return `${words(key)}: ${formatRecipeQuantity(item)}`;
 					return `${words(key)}: ${typeof item === 'object' ? '\n' : ''}${format(item, depth + 1)}`;
 				})
 				.join('\n');
@@ -672,7 +675,7 @@ function describe(
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Pantry · ${item.quantity} ${item.unit}${item.expires ? ` · expires ${item.expires}` : ''}`
+				summary: `Pantry · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}${item.expires ? ` · expires ${item.expires}` : ''}`
 			};
 		}
 		case 'pantry.delete': {
@@ -721,7 +724,7 @@ function describe(
 			return {
 				label: kitchen.shopping.some((value) => value.id === item.id) ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Shopping list · ${item.quantity} ${item.unit}`
+				summary: `Shopping list · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`
 			};
 		}
 		case 'shopping.delete': {
