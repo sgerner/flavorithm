@@ -5,6 +5,7 @@ import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
+export const MIN_INGREDIENT_QUANTITY = 0.000001;
 export const MAX_INGREDIENT_QUANTITY = 1_000_000;
 export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
@@ -460,7 +461,7 @@ export function validateRecipeDraft(
 				item.unit.length <= 40 &&
 				typeof item.quantity === 'number' &&
 				Number.isFinite(item.quantity) &&
-				item.quantity > 0 &&
+				item.quantity >= MIN_INGREDIENT_QUANTITY &&
 				item.quantity <= MAX_INGREDIENT_QUANTITY
 		) &&
 		steps.length >= 1 &&
@@ -470,10 +471,10 @@ export function validateRecipeDraft(
 	if (!coreValid || !nutritionValid) {
 		const error =
 			!coreValid && !nutritionValid
-				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
+				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities (0.000001–1,000,000), cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.';
+					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,

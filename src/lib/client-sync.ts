@@ -332,6 +332,7 @@ export function createKitchenSync(options: {
 	const lineageMemory = new Map<string, CompactLineageEntry[]>();
 	const baselines = new Map<string, ConfirmedKitchen>();
 	const unpersistedBaselines = new Set<string>();
+	const sessionBackups = new Map<string, KitchenBackupPayload>();
 
 	function trimLineageEntries(entries: CompactLineageEntry[]): CompactLineageEntry[] {
 		const trimmed = [...entries];
@@ -2270,6 +2271,9 @@ export function createKitchenSync(options: {
 				context.conflicts = [];
 				context.viewState = clone(result.state);
 				context.error = afterSaveError || remaining.error;
+				if (!readQuarantinedJournal(options.storage, context.user).length) {
+					sessionBackups.delete(context.key);
+				}
 				setContextState(context, result.state);
 			}
 		} catch (error) {
@@ -2396,6 +2400,102 @@ export function createKitchenSync(options: {
 		return snap ? snap.local : null;
 	}
 
+	function markBackedUp(payloadOverride?: KitchenBackupPayload | null): boolean {
+		if (!active || !isActive(active)) return false;
+		const payload = payloadOverride !== undefined ? payloadOverride : exportBackup();
+		if (payload === null) {
+			sessionBackups.delete(active.key);
+			return false;
+		}
+		sessionBackups.set(active.key, clone(payload));
+		return true;
+	}
+
+	function hasMatchingBackup(): boolean {
+		if (!active || !isActive(active)) return false;
+		const recorded = sessionBackups.get(active.key);
+		if (!recorded) return false;
+		const current = exportBackup();
+		if (current === null) return false;
+		return equal(current, recorded);
+	}
+
+	function discardPending(targetUser?: Pick<User, 'id' | 'householdId'>): void {
+		const resolved = targetUser ?? active?.user;
+		if (!resolved?.id || !resolved.householdId) return;
+		const targetIdentity: Identity = {
+			userId: resolved.id,
+			householdId: resolved.householdId
+		};
+		const targetKey = identityKey(targetIdentity);
+		const legacyKey = `flavorithm-pending:${resolved.id}:${resolved.householdId}`;
+		const encodedUser = encodeURIComponent(resolved.id);
+		const encodedHousehold = encodeURIComponent(resolved.householdId);
+		const journalKeyPrefix = `flavorithm-pending-journal:v1:${encodedUser}:${encodedHousehold}:`;
+		const quarantineKeyPrefix = `flavorithm-quarantined-journal:v1:${encodedUser}:${encodedHousehold}:`;
+
+		const keysToRemove = new Set<string>([
+			legacyKey,
+			`${journalKeyPrefix}${encodeURIComponent(writerId)}`,
+			`${quarantineKeyPrefix}legacy-main`
+		]);
+		const inMemory = memoryRecords.get(targetKey);
+		if (inMemory) {
+			for (const entry of inMemory.values()) {
+				for (const captured of entry.record.keys) {
+					keysToRemove.add(captured.key);
+				}
+			}
+		}
+		if (enumerableStorage(options.storage)) {
+			try {
+				for (let index = 0; index < options.storage.length; index += 1) {
+					const storageKey = options.storage.key(index);
+					if (
+						storageKey &&
+						(storageKey === legacyKey ||
+							storageKey.startsWith(journalKeyPrefix) ||
+							storageKey.startsWith(quarantineKeyPrefix))
+					) {
+						keysToRemove.add(storageKey);
+					}
+				}
+			} catch {
+				// Ignore storage enumeration failures and remove known keys directly.
+			}
+		}
+		for (const storageKey of keysToRemove) {
+			try {
+				options.storage.removeItem(storageKey);
+			} catch {
+				// Ignore blocked or read-only storage errors during explicit discard.
+			}
+		}
+
+		memoryRecords.delete(targetKey);
+		sessionBackups.delete(targetKey);
+
+		if (active && active.key === targetKey) {
+			active.ownDurable = null;
+			active.retiredRecords = [];
+			active.captured = null;
+			active.pending = null;
+			active.pendingDurable = false;
+			active.blockedByStorage = false;
+			active.conflicts = [];
+			active.reviewedEtag = null;
+			active.reviewedState = null;
+			active.storageAlert = '';
+			active.validationError = false;
+			active.error = active.confirmed ? '' : active.loadError;
+			const baseline = refreshBaseline(active);
+			if (baseline) {
+				setContextState(active, baseline.state);
+			}
+			emitStatus(active);
+		}
+	}
+
 	return {
 		prepare,
 		failLoad,
@@ -2406,6 +2506,9 @@ export function createKitchenSync(options: {
 		snapshot,
 		quarantined,
 		exportBackup,
+		markBackedUp,
+		hasMatchingBackup,
+		discardPending,
 		clearContext,
 		refreshLease,
 		releaseLease

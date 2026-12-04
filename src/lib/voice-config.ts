@@ -1,3 +1,4 @@
+import { extractIngredientCategoryTag } from './domain.ts';
 import type { ShoppingItem } from './types.ts';
 
 export const voiceProviders = [
@@ -273,13 +274,16 @@ export function parseQuickShoppingItems(
 		typeof options === 'function' ? { createId: options } : (options ?? {});
 	const createId = resolvedOptions.createId ?? (() => globalThis.crypto.randomUUID());
 	const split = resolvedOptions.split ?? true;
-	const segments = (split ? input.split(/[,\n;]/) : [input])
+	const segments = (split ? input.split(/[,;\r\n]+(?![^\[\]]*\])/) : [input])
 		.map((segment) => segment.trim())
 		.filter(Boolean);
 	const items: ShoppingItem[] = [];
 	for (let i = 0; i < segments.length; i++) {
 		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
 		if (split && segments.length > 1 && i > 0) value = value.replace(/^and\s+/i, '').trim();
+		if (!value) continue;
+		const tagged = extractIngredientCategoryTag(value);
+		value = tagged.name;
 		if (!value) continue;
 		const match = value.match(QUICK_SHOPPING_ITEM_PATTERN);
 		if (match) {
@@ -299,7 +303,8 @@ export function parseQuickShoppingItems(
 				name: rawName,
 				quantity,
 				unit,
-				checked: false
+				checked: false,
+				...(tagged.category ? { category: tagged.category } : {})
 			});
 		} else {
 			const rawName = value.slice(0, 200);
@@ -309,7 +314,8 @@ export function parseQuickShoppingItems(
 				name: rawName,
 				quantity: 1,
 				unit: 'piece',
-				checked: false
+				checked: false,
+				...(tagged.category ? { category: tagged.category } : {})
 			});
 		}
 	}
