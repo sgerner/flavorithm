@@ -33,6 +33,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -43,6 +44,7 @@ const { MAX_RECIPES } = recipeCollectionMod;
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	flush: () => void;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -145,13 +147,21 @@ function injectPlannerHook(svelteSource: string): string {
 		getPlannerVisitedForTest: () => plannerVisited,
 		get editingShoppingId() { return editingShoppingId; },
 		set editingShoppingId(value: string) { editingShoppingId = value; },
-		get toastUndo() { return toastUndo; },
+		get toastUndo() {
+			return statusStore.state.toast?.undo
+				? () => {
+						statusStore.runToastUndo(statusOwner);
+					}
+				: null;
+		},
 		useLeftovers: (meal: Meal) => { meal.leftoverServings = 0; },
 		rateRecipe: (recipe: Recipe, rating: number) => {
 			recipe.rating = rating;
 			kitchen.preferences.ratings = { ...(kitchen.preferences.ratings ?? {}), [recipe.id]: rating };
 			kitchen.recipes = [...kitchen.recipes];
 		},
+		get statusOwner() { return statusOwner; },
+		notify,
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
@@ -234,8 +244,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
 		addIngredients,
 		movePurchasedToPantry,
-		get toast() { return toast; },
-		get toastActionLabel() { return toastActionLabel; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -351,6 +361,12 @@ type PlannerHarnessApi = {
 	readonly toastUndo: (() => void) | null;
 	useLeftovers: (meal: Meal) => void;
 	rateRecipe: (recipe: Recipe, rating: number) => void;
+	readonly statusOwner: string;
+	notify: (
+		message: string,
+		undo?: () => void,
+		actionLabelOrOptions?: string | { actionLabel?: string; owner?: string }
+	) => void;
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
@@ -464,6 +480,7 @@ function createModuleMap() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/voice-controller.ts': voiceControllerMod,
@@ -478,6 +495,7 @@ function createModuleMap() {
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
+		'#lib/components/StatusRegion.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
@@ -766,10 +784,15 @@ function createReactivePlanner(options?: {
 	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
 	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
 	return {
 		api,
 		assignedUrls,
@@ -1924,6 +1947,106 @@ test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at
 	);
 });
 
+test('page notify scopes undo toasts to userId:householdId and suppresses undo across account, household, logout, and deleteAccount changes', async () => {
+	statusMod.resetStatus();
+	const currentToast = () => statusMod.statusStore.state.toast;
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.user = {
+			id: 'u-alpha',
+			name: 'Alpha',
+			email: 'alpha@example.test',
+			householdId: 'house-1'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-alpha:house-1');
+
+		let alphaUndoCalls = 0;
+		api.notify(
+			'Device storage is full. Export your kitchen before leaving.',
+			() => {
+				alphaUndoCalls += 1;
+			},
+			'Export now'
+		);
+		assert.equal(currentToast()?.owner, 'u-alpha:house-1');
+		assert.equal(api.toastActionLabel, 'Export now');
+
+		// Household change clears/hides the previous household toast and blocks old undo callbacks.
+		api.user = {
+			...api.user,
+			householdId: 'house-2'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-alpha:house-2');
+		assert.equal(currentToast(), null);
+		assert.equal(api.toastActionLabel, 'Undo');
+		assert.equal(statusMod.runToastUndo('u-alpha:house-1'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(alphaUndoCalls, 0);
+
+		// Account switch clears/hides the previous account toast and blocks old undo callbacks.
+		let house2UndoCalls = 0;
+		api.notify('Removed tomatoes', () => {
+			house2UndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-alpha:house-2');
+
+		api.user = {
+			id: 'u-beta',
+			name: 'Beta',
+			email: 'beta@example.test',
+			householdId: 'house-2'
+		};
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'u-beta:house-2');
+		assert.equal(currentToast(), null);
+		assert.equal(statusMod.runToastUndo('u-alpha:house-2'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(house2UndoCalls, 0);
+
+		// Logout clears untimed undo toast and blocks old undo callbacks.
+		let betaUndoCalls = 0;
+		api.notify('Removed olive oil', () => {
+			betaUndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-beta:house-2');
+		await api.logout();
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'guest:');
+		assert.equal(currentToast()?.undo ?? null, null);
+		assert.equal(statusMod.runToastUndo('u-beta:house-2'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(betaUndoCalls, 0);
+
+		// deleteAccount clears untimed undo toast and blocks old undo callbacks.
+		api.user = {
+			id: 'u-gamma',
+			name: 'Gamma',
+			email: 'gamma@example.test',
+			householdId: 'house-3'
+		};
+		svelteClient.flush();
+		api.deletePassword = 'valid-delete-password';
+		let gammaUndoCalls = 0;
+		api.notify('Removed garlic', () => {
+			gammaUndoCalls += 1;
+		});
+		assert.equal(currentToast()?.owner, 'u-gamma:house-3');
+		await api.deleteAccount({ preventDefault: () => {} } as SubmitEvent);
+		svelteClient.flush();
+		assert.equal(api.statusOwner, 'guest:');
+		assert.equal(currentToast()?.undo ?? null, null);
+		assert.equal(statusMod.runToastUndo('u-gamma:house-3'), false);
+		assert.equal(statusMod.runToastUndo(), false);
+		assert.equal(gammaUndoCalls, 0);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
 test('closeRecipeDetail and closeRecipeEditor isolate state from modal closeDialog branches', () => {
 	assert.match(rawPageSource, /<RecipeDetail[\s\S]*?\bclose=\{closeRecipeDetail\}/);
 	assert.match(rawPageSource, /<RecipeEditor[\s\S]*?\bcancel=\{closeRecipeEditor\}/);
@@ -2171,10 +2294,12 @@ test('handleWindowKeydown dismisses one Escape layer at a time in strict precede
 		assert.equal(modalVoiceFocusCalls, 1);
 	} finally {
 		dispose();
+		statusMod.resetStatus();
 	}
 });
 
 test('+page.svelte exportKitchen commits inline edits, merges account state, and distinguishes 401 expiry and offline modes', async () => {
+	statusMod.resetStatus();
 	let fetchCalls = 0;
 	const harness = createReactivePlanner({
 		fetch: (async () => {
@@ -2301,6 +2426,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();
+		statusMod.resetStatus();
 	}
 });
 

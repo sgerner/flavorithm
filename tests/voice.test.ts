@@ -33,6 +33,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -556,7 +557,7 @@ test('parseQuickShoppingItems delegates to canonical domain units, supports mixe
 	// Fractions, fluid ounces, and container count aliases canonicalize and merge loaves on transfer
 	let containerSeq = 0;
 	const containers = parseQuickShoppingItems(
-		'1/2 loaf sourdough, 12 fluid ounces sparkling water, and 2 loaves sourdough, 2 bottles olive oil, 3 packs firm tofu, 2 bags spinach, 2 boxes pasta, 2 jars tahini.',
+		'1/2 loaf sourdough, 12 fluid ounces sparkling water, and 2 loaves sourdough, 2 bottles olive oil, 3 packets firm tofu, 2 bags spinach, 2 boxes pasta, 2 jars tahini.',
 		() => `c-${++containerSeq}`
 	);
 	assert.deepEqual(containers, {
@@ -585,7 +586,8 @@ test('parseQuickShoppingItems delegates to canonical domain units, supports mixe
 			name: 'sparkling water',
 			quantity: 12,
 			unit: 'fl oz',
-			category: 'Pantry'
+			category: 'Pantry',
+			restockQuantity: 12
 		}
 	);
 
@@ -1727,7 +1729,7 @@ const pageVoiceHook = `
 		get voiceApiKey() { return voice.apiKey; },
 		set voiceApiKey(value: string) { voiceController.setApiKey(value); },
 		get localVoiceAvailable() { return voice.localAvailable; },
-		get toast() { return toast; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
 		set authMode(value: string) { authMode = value; },
 		set email(value: string) { email = value; },
 		set password(value: string) { password = value; },
@@ -1983,6 +1985,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': {
 			...voiceCaptureMod,
 			VoiceCapture: ControlledVoiceCapture
@@ -2079,11 +2082,16 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 	sandbox.__onVoicePageInit = (instance: VoicePageApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
 	runInNewContext(compiledVoicePageCjs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	svelteClient.flush();
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
 
 	return { api, captures, storage, modMap, dispose };
 }
@@ -2469,7 +2477,7 @@ test('recipe import exits draft review before Settings redirect and clears retai
 		const importSandbox: Record<string, unknown> = {
 			exports: importExports,
 			require: (id: string) => {
-				if (id === './FormField.svelte') return { default: noopComponent };
+				if (id === './FormField.svelte') return { __esModule: true, default: noopComponent };
 				if (id in modMap) return modMap[id];
 				throw new Error(`Unexpected RecipeImport module ${id}`);
 			},
@@ -2627,12 +2635,14 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
 		assert.equal(voiceRequests.length, 1);
 		assert.equal(voiceRequests[0].signal?.aborted, false);
+		assert.equal(api.voice.localChecking, true);
 
 		// Closing Settings before settlement aborts in-flight /api/voice without marking owner probed.
 		svelteClient.flush(() => {
 			api.modal = '';
 		});
 		assert.equal(voiceRequests[0].signal?.aborted, true);
+		assert.equal(api.voice.localChecking, false);
 		voiceRequests[0].resolve(Response.json({ localAvailable: true }));
 		await flushMicrotasks();
 		assert.equal(api.localVoiceAvailable, false);
@@ -2643,9 +2653,11 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 			api.modal = 'settings';
 		});
 		assert.equal(voiceRequests.length, 2);
+		assert.equal(api.voice.localChecking, true);
 		voiceRequests[1].resolve(Response.json({ localAvailable: true }));
 		await flushMicrotasks();
 		assert.equal(api.localVoiceAvailable, true);
+		assert.equal(api.voice.localChecking, false);
 		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
 
 		// After non-aborted settlement, closing/reopening Settings or switching to local/auto does not re-probe.

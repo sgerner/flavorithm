@@ -57,6 +57,7 @@ export type VoiceControllerSnapshot = {
 	model: string;
 	apiKey: string;
 	localAvailable: boolean;
+	localChecking: boolean;
 	state: VoiceState;
 	starting: boolean;
 	retained: boolean;
@@ -112,6 +113,7 @@ export function createInitialVoiceSnapshot(): VoiceControllerSnapshot {
 		model: '',
 		apiKey: '',
 		localAvailable: false,
+		localChecking: false,
 		state: 'idle',
 		starting: false,
 		retained: false,
@@ -169,6 +171,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			model,
 			apiKey,
 			localAvailable,
+			localChecking: Boolean(activeProbeAbort),
 			state,
 			starting,
 			retained,
@@ -315,7 +318,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 			probedOwnerId !== ownerId &&
 			(provider === 'auto' || provider === 'local' || currentModal === 'settings');
 		if (!shouldProbe) {
-			if (activeProbeAbort) abortActiveProbe();
+			if (activeProbeAbort) {
+				abortActiveProbe();
+				emit();
+			}
 			return;
 		}
 		if (activeProbeAbort) {
@@ -342,6 +348,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			activeProbeAbort = null;
 			controller?.abort();
 		};
+		emit();
 		let requestPromise: Promise<Response>;
 		try {
 			requestPromise = Promise.resolve(
