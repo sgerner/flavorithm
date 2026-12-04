@@ -1614,6 +1614,90 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
+test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const targetRecipe = current.recipes[0];
+	targetRecipe.servings = 2;
+	targetRecipe.ingredients = [{ name: 'chickpeas', quantity: 2, unit: 'can (15 oz)' }];
+	current.pantry = [];
+	current.meals = [];
+	current.shopping = [
+		{
+			id: 'sample-oil',
+			name: 'olive oil',
+			quantity: 4,
+			unit: 'tbsp',
+			checked: false,
+			category: 'Oils & condiments',
+			sample: true
+		},
+		{
+			id: 'scoped-beans',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Canned goods',
+			sourceKey: `recipe:${targetRecipe.id}`,
+			restockQuantity: 1,
+			restockUnit: 'can (15 oz)'
+		}
+	];
+
+	const parsedShopping = ButlerCommandSchema.safeParse({
+		type: 'shopping.upsert',
+		item: current.shopping[1]
+	});
+	assert.equal(parsedShopping.success, true);
+
+	const afterUpserts = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 0, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'sample-oil',
+					name: 'olive oil',
+					quantity: 8,
+					unit: 'tbsp',
+					checked: true,
+					category: 'Oils & condiments',
+					sample: true
+				}
+			},
+			{ type: 'recipe.delete', id: targetRecipe.id }
+		],
+		now
+	).state;
+
+	const depletedPasta = afterUpserts.pantry.find((item) => item.id === 'p-pasta');
+	assert.equal(depletedPasta?.quantity, 0);
+	assert.equal(depletedPasta?.restockQuantity, 500);
+
+	const editedOil = afterUpserts.shopping.find((item) => item.id === 'sample-oil');
+	assert.equal(editedOil?.category, 'Oils & condiments');
+	assert.equal(editedOil?.sample, undefined);
+
+	const unscopedBeans = afterUpserts.shopping.find((item) => item.id === 'scoped-beans');
+	assert.deepEqual(unscopedBeans, {
+		id: 'scoped-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods'
+	});
+});
+
 test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
 	const { readFileSync } = await import('node:fs');
 	const { createRequire } = await import('node:module');
@@ -2240,6 +2324,11 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.pinnedButlerRecipeId, undefined);
 	} finally {
 		dispose();
+		(
+			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
+				resetStatus: () => void;
+			}
+		).resetStatus();
 	}
 });
 

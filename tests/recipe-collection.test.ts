@@ -34,6 +34,7 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 	assert.equal(hasActiveRecipeFilters({ ...defaults, filter: 'High protein' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, query: 'dal' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, showHiddenRecipes: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, hideConflictingRecipes: true }), true);
 });
 
 test('filter tab scroll target centers off-screen pills and clamps to scroll bounds', () => {

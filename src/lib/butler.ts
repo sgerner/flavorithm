@@ -16,6 +16,7 @@ import {
 	refreshRecipeShopping,
 	refreshWeekShopping,
 	refreshWeeks,
+	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	unitInfo,
 	upsertMeal,
@@ -109,7 +110,8 @@ const pantry = z.object({
 	unit: z.string().max(40),
 	category: z.string().max(80),
 	expires: z.union([date, z.literal('')]).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional()
 });
 const meal = z.object({
 	id,
@@ -136,7 +138,12 @@ const shopping = z.object({
 	quantity,
 	unit: z.string().max(40),
 	checked: z.boolean(),
-	sourceKey: z.string().max(200).optional()
+	category: z.string().max(100).optional(),
+	sourceKey: z.string().max(200).optional(),
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1000000).optional(),
+	restockUnit: z.string().max(40).optional(),
+	restockSample: z.boolean().optional()
 });
 const preferences = z
 	.object({
@@ -422,8 +429,14 @@ export function applyButlerCommands(
 			}
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
-				const promoted = promoteSampleIngredient(command.item);
-				const previous = state.pantry.find((item) => item.id === promoted.id);
+				const previous = state.pantry.find((item) => item.id === command.item.id);
+				const rawPromoted = promoteSampleIngredient(command.item);
+				const restockQuantity = resolvePantryRestockBaseline(rawPromoted, previous);
+				const { restockQuantity: _prevRestock, ...promotedBase } = rawPromoted;
+				const promoted: Ingredient = {
+					...promotedBase,
+					...(restockQuantity !== undefined ? { restockQuantity } : {})
+				};
 				const added = addedNonExpiredPantryItem(previous, promoted, safeNow);
 				pantryMutations.push({
 					kind: 'upsert',
@@ -507,10 +520,12 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				break;
 			}
-			case 'shopping.upsert':
-				state = { ...state, shopping: upsert(state.shopping, command.item) };
+			case 'shopping.upsert': {
+				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
+				state = { ...state, shopping: upsert(state.shopping, cleanItem) };
 				recordShoppingScopes(state);
 				break;
+			}
 			case 'shopping.delete': {
 				requireId(state.shopping, command.id);
 				const removed = state.shopping.find((item) => item.id === command.id);
