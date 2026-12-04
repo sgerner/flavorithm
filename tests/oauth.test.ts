@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createHash, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
@@ -1598,6 +1598,194 @@ test('in-process coalescing shares strictly one network refresh across N concurr
 	} finally {
 		refreshGate = null;
 		refreshStarted = null;
+	}
+});
+
+test('local fallback decryption and unreadable personal envelopes report disconnected, map to 401/409 without wiping SQLite rows, and preserve conditional clearing', async () => {
+	const storage = await import('../src/lib/server/oauth-storage.ts');
+	const modelsRoute = await import('../src/routes/api/models/+server.ts');
+	const aiRoute = await import('../src/routes/api/ai/+server.ts');
+	const { defaultPreferences } = await import('../src/lib/data.ts');
+	const user = await createLocalUser('oauth-unreadable-personal@example.com');
+
+	const emptyKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-empty-'));
+	const staleKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-stale-'));
+	const badLenKeyDir = await mkdtemp(join(tmpdir(), 'flavorithm-fallback-badlen-'));
+	const previousDbPath = process.env.FLAVORITHM_DB_PATH;
+	process.env.FLAVORITHM_DB_PATH = join(emptyKeyDir, 'test.sqlite');
+	try {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		const validShapeEnvelope = JSON.stringify({
+			iv: randomBytes(12).toString('base64url'),
+			tag: randomBytes(16).toString('base64url'),
+			data: randomBytes(24).toString('base64url')
+		});
+		assert.throws(
+			() =>
+				storage.decryptChatGPTCredentials(user.user.id, 'acct-local', 'local', validShapeEnvelope),
+			/Local OAuth encryption is unavailable\./
+		);
+		assert.equal(
+			storage.canDecryptChatGPTCredentials(user.user.id, 'acct-local', 'local', validShapeEnvelope),
+			false
+		);
+		await assert.rejects(stat(join(emptyKeyDir, 'oauth.key')), { code: 'ENOENT' });
+
+		const envFallbackKey = randomBytes(32);
+		process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = envFallbackKey.toString('base64');
+		const envEncrypted = storage.encryptChatGPTCredentials(user.user.id, 'acct-local', 'local', {
+			accessToken: 'env-local-access',
+			refreshToken: 'env-local-refresh',
+			idToken: 'env-local-id'
+		});
+		await assert.rejects(stat(join(emptyKeyDir, 'oauth.key')), { code: 'ENOENT' });
+
+		process.env.FLAVORITHM_DB_PATH = join(staleKeyDir, 'test.sqlite');
+		await writeFile(join(staleKeyDir, 'oauth.key'), randomBytes(32), { mode: 0o644 });
+		assert.equal(
+			storage.canDecryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted),
+			true
+		);
+		assert.equal(((await stat(join(staleKeyDir, 'oauth.key'))).mode & 0o777) === 0o600, true);
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted)
+				.accessToken,
+			'env-local-access'
+		);
+
+		process.env.FLAVORITHM_DB_PATH = join(badLenKeyDir, 'oauth.key-db.sqlite');
+		await writeFile(join(badLenKeyDir, 'oauth.key'), Buffer.from('bad-len'), { mode: 0o600 });
+		assert.equal(
+			storage.canDecryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted),
+			true
+		);
+		assert.equal(
+			storage.decryptChatGPTCredentials(user.user.id, 'acct-local', 'local', envEncrypted)
+				.refreshToken,
+			'env-local-refresh'
+		);
+	} finally {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		if (previousDbPath === undefined) delete process.env.FLAVORITHM_DB_PATH;
+		else process.env.FLAVORITHM_DB_PATH = previousDbPath;
+		await rm(emptyKeyDir, { recursive: true, force: true });
+		await rm(staleKeyDir, { recursive: true, force: true });
+		await rm(badLenKeyDir, { recursive: true, force: true });
+	}
+
+	const saved = storage.saveChatGPTAccount({
+		userId: user.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'unreadable-sub:codex-acct',
+		email: 'unreadable@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'readable-access',
+			refreshToken: 'readable-refresh',
+			idToken: 'readable-id',
+			codexAccountId: 'codex-acct'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	const originalEnvelope = saved.credentialEnvelope!;
+	assert.equal(oauth.listChatGPTAccounts(user.user.id)[0]?.connected, true);
+
+	// Replace credential_envelope with an envelope encrypted under a separate unconfigured key (simulating a restore without the matching key).
+	const missingKey = randomBytes(32);
+	const iv = randomBytes(12);
+	const cipher = createCipheriv('aes-256-gcm', missingKey, iv);
+	cipher.setAAD(Buffer.from(`flavorithm:chatgpt:local:${user.user.id}:${saved.id}`));
+	const ciphertext = Buffer.concat([
+		cipher.update(
+			JSON.stringify({
+				accessToken: 'missing-key-access',
+				refreshToken: 'missing-key-refresh',
+				idToken: 'missing-key-id',
+				codexAccountId: 'codex-acct'
+			}),
+			'utf8'
+		),
+		cipher.final()
+	]);
+	const unreadableEnvelope = JSON.stringify({
+		iv: iv.toString('base64url'),
+		tag: cipher.getAuthTag().toString('base64url'),
+		data: ciphertext.toString('base64url')
+	});
+	backend
+		.getDatabase()
+		.prepare('UPDATE chatgpt_oauth_accounts SET credential_envelope = ? WHERE id = ?')
+		.run(unreadableEnvelope, saved.id);
+
+	assert.equal(oauth.listChatGPTAccounts(user.user.id)[0]?.connected, false);
+	await assert.rejects(oauth.getChatGPTAccessToken(user.user.id, saved.id), {
+		status: 401,
+		code: 'chatgpt_account_reauth_required'
+	});
+	await assert.rejects(oauth.forceRefreshChatGPTAccessToken(user.user.id, saved.id), {
+		status: 401,
+		code: 'chatgpt_account_reauth_required'
+	});
+	await assert.rejects(oauth.getChatGPTConnection(user.user.id, saved.id, fetch), {
+		status: 401,
+		code: 'chatgpt_account_reauth_required'
+	});
+
+	// Conditional clearing helpers (#146) retain unreadable credentials on decryption errors or envelope mismatches.
+	oauth.clearUnusableChatGPTCredentials(user.user.id, saved.id, 'stale-token');
+	assert.equal(
+		oauth.clearTerminalChatGPTCredentials(user.user.id, saved.id, 'invalid_grant', 'other-env'),
+		false
+	);
+
+	// Signed-in routes map the 401 OAuth error to 409 chatgpt_reauth_required rather than 503, while keeping the SQLite envelope intact.
+	const modelsRes = await modelsRoute.GET({
+		locals: { user: user.user },
+		fetch: async () => Response.json({}),
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(saved.id)}`
+		)
+	} as any);
+	assert.equal(modelsRes.status, 409);
+	assert.equal((await modelsRes.json()).code, 'chatgpt_reauth_required');
+
+	const aiRes = await aiRoute.POST({
+		locals: { user: user.user },
+		fetch: async () => Response.json({}),
+		request: new Request('https://flavorithm.example/api/ai', {
+			method: 'POST',
+			headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+			body: JSON.stringify({
+				action: 'generate',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: saved.id,
+				preferences: defaultPreferences
+			})
+		})
+	} as any);
+	assert.equal(aiRes.status, 409);
+	assert.equal((await aiRes.json()).code, 'chatgpt_reauth_required');
+
+	assert.equal(
+		storage.getChatGPTAccount(user.user.id, saved.id)?.credentialEnvelope,
+		unreadableEnvelope,
+		'unreadable personal credential envelope is never cleared from SQLite'
+	);
+
+	// Supplying the matching key via FLAVORITHM_OAUTH_ENCRYPTION_KEY immediately recovers the retained credentials.
+	process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY = missingKey.toString('base64');
+	try {
+		assert.equal(oauth.listChatGPTAccounts(user.user.id)[0]?.connected, true);
+		assert.equal(await oauth.getChatGPTAccessToken(user.user.id, saved.id), 'missing-key-access');
+	} finally {
+		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		backend
+			.getDatabase()
+			.prepare('UPDATE chatgpt_oauth_accounts SET credential_envelope = ? WHERE id = ?')
+			.run(originalEnvelope, saved.id);
 	}
 });
 
