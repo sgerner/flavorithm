@@ -51,6 +51,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -61,6 +62,7 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
+	proxy: <T extends object>(value: T) => T;
 	user_effect: (fn: () => void | (() => void)) => void;
 	tick: () => Promise<void>;
 	untrack: <T>(fn: () => T) => T;
@@ -459,6 +461,7 @@ function compileServerModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -482,6 +485,7 @@ function compileServerModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
@@ -1095,11 +1099,29 @@ test('rendered components resolve every aria-describedby and label[for] without 
 			capture: async () => null,
 			save: () => {},
 			dictate: () => {},
-			openSettings: () => {}
+			openSettings: () => {},
+			onbacktosearch: () => {}
 		}
 	}).body;
 	assertValidRenderedAccessibility(missingAiHtml, 'RecipeImport HTTP 422 missing AI recovery');
 	assert.match(missingAiHtml, /class="secondary full"[^>]*>[\s\S]*Open Settings/);
+	assert.match(missingAiHtml, /Back to search results/);
+
+	importCompiled.sandbox.__onImportInit = undefined;
+	const importFromSearchHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://recipes.example/laksa'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			onbacktosearch: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(importFromSearchHtml, 'RecipeImport back to search results');
+	assert.match(importFromSearchHtml, /Back to search results/);
 
 	importCompiled.sandbox.__onImportInit = undefined;
 	const visionDisabledHtml = render(importCompiled.exports.default, {
@@ -1902,6 +1924,8 @@ const pageHookCode = `
 		set kitchen(value: AppState) { kitchen = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get query() { return query; },
+		set query(value: string) { query = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
 		get authMode() { return authMode; },
@@ -2048,6 +2072,7 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 type PageFormApi = {
 	kitchen: AppState;
 	user: User | null;
+	query: string;
 	modal: string;
 	authMode: string;
 	name: string;
@@ -2372,6 +2397,46 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'search-query-help search-unavailable-help search-form-error'
 	);
 
+	const guestEnabledSearchHtml = renderPageModal((api) => {
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+		api.user = null;
+		api.modal = 'search';
+	});
+	const guestEnabledSearchTags = assertValidRenderedAccessibility(
+		guestEnabledSearchHtml,
+		'+page guest search enabled'
+	);
+	assert.equal(
+		getTagById(guestEnabledSearchTags, 'search-query')?.attrs['aria-describedby'],
+		'search-query-help search-guest-help'
+	);
+	assert.doesNotMatch(guestEnabledSearchHtml, /BRAVE_SEARCH_API_KEY/);
+	assert.match(
+		findElementTextById(guestEnabledSearchHtml, 'search-guest-help') ?? '',
+		/Sign in or create an account to search recipes online/
+	);
+
+	for (const targetPage of ['discover', 'saved'] as const) {
+		const filteredEmptyHtml = renderPageModal((api) => {
+			api.capabilities = { emailDelivery: false, recipeSearch: true };
+			api.page = targetPage;
+			if (targetPage === 'saved') {
+				api.kitchen.recipes[0].saved = true;
+			}
+			api.query = 'nonexistent-laksa-query';
+			api.modal = '';
+		});
+		assertValidRenderedAccessibility(filteredEmptyHtml, `+page ${targetPage} filtered empty`);
+		assert.match(
+			filteredEmptyHtml,
+			/<div class="recipe-actions">[\s\S]*?recipe-search-action[\s\S]*?Find recipes online/
+		);
+		assert.match(
+			filteredEmptyHtml,
+			/filtered-recipe-empty[\s\S]*?empty-state-actions[\s\S]*?Find recipes online[\s\S]*?Reset filters/
+		);
+	}
+
 	const cliRecoverHtml = renderPageModal((api) => {
 		api.capabilities = { emailDelivery: false, recipeSearch: false };
 		api.modal = 'recover';
@@ -2467,6 +2532,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2490,6 +2556,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -2759,6 +2826,7 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2782,7 +2850,9 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -2802,6 +2872,7 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
@@ -3256,6 +3327,7 @@ test('AIConnection keeps invalid thinking budget text in local draft state and R
 			if (id in importModMap) return importModMap[id];
 			throw new Error(`Unexpected module ${id}`);
 		},
+		AbortController,
 		URL,
 		Number,
 		String,
@@ -3350,6 +3422,273 @@ test('AIConnection keeps invalid thinking budget text in local draft state and R
 	} finally {
 		disposeImport();
 	}
+});
+
+test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source URL, open collapsed details on focusFirstInvalid, and guard href/XSS rendering', async () => {
+	const sampleRecipe = structuredClone(createInitialState().recipes[0]);
+
+	// 1. validateRecipeDraftFields catches >200-char Source and invalid/credentialed/non-HTTPS Source URLs and sets hasDetailErrors
+	for (const badSource of [
+		'http://example.com/recipe',
+		'https://user:pass@example.com/recipe',
+		'javascript:alert(1)',
+		`https://example.com/${'x'.repeat(4_000)}`
+	]) {
+		const check = formValidationMod.validateRecipeDraftFields({
+			...sampleRecipe,
+			sourceName: 'S'.repeat(201),
+			source: badSource
+		});
+		assert.equal(check.hasErrors, true);
+		assert.equal(check.hasDetailErrors, true);
+		assert.match(check.sourceName, /200 characters/);
+		assert.ok(check.source.length > 0);
+	}
+
+	// 2. RecipeEditor exposes Source and Source URL, focuses invalid Source URL, and normalizes cleared fields to undefined
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditor = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorSourceInit?.({
+			markInvalidSource() {
+				draft.sourceName = 'G'.repeat(201);
+				draft.source = 'http://insecure.example/recipe';
+				submitted = true;
+			}
+		});`
+	);
+	const editorCompiled = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		hookedEditor,
+		{ './FormField.svelte': formFieldMod, ...dialogPrimitivesMap }
+	);
+	editorCompiled.sandbox.__onEditorSourceInit = (api: { markInvalidSource: () => void }) =>
+		api.markInvalidSource();
+	const editorHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: sampleRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorTags = assertValidRenderedAccessibility(editorHtml, 'RecipeEditor invalid source');
+	assert.equal(getTagById(editorTags, 'editor-source-name')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorTags, 'editor-source-name')?.attrs['aria-describedby'],
+		'editor-source-name-error'
+	);
+	assert.equal(getTagById(editorTags, 'editor-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(editorTags, 'editor-source')?.attrs['aria-describedby'],
+		'editor-source-help editor-source-error'
+	);
+
+	// 3. RecipeImport exposes Source & Source URL in collapsed details, opens details + focuses via focusFirstInvalid, and shows updated keep-link help
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImport = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportSourceInit?.({
+			setCaptureError() { error = 'Recipe page returned status 403.'; },
+			markDraftInvalid() { draftSubmitted = true; moreDetailsOpen = true; }
+		});`
+	);
+	const importCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		hookedImport,
+		{ './FormField.svelte': formFieldMod }
+	);
+
+	importCompiled.sandbox.__onImportSourceInit = (api: { setCaptureError: () => void }) =>
+		api.setCaptureError();
+	const captureErrorHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://blocked.example/recipe'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(captureErrorHtml, 'RecipeImport blocked link help');
+	assert.match(
+		findElementTextById(captureErrorHtml, 'import-link-help') ?? '',
+		/keep its HTTPS link in Recipe link.*paste the recipe text or attach a screenshot/i
+	);
+
+	const invalidDraft = {
+		...structuredClone(sampleRecipe),
+		sourceName: 'Grandma',
+		source: 'https://chef:secret@recipes.example/secret-sauce'
+	};
+	importCompiled.sandbox.__onImportSourceInit = (api: { markDraftInvalid: () => void }) =>
+		api.markDraftInvalid();
+	const importDraftHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: invalidDraft,
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importDraftTags = assertValidRenderedAccessibility(
+		importDraftHtml,
+		'RecipeImport draft source fields'
+	);
+	assert.equal(getTagById(importDraftTags, 'import-source')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(importDraftTags, 'import-source')?.attrs['aria-describedby'],
+		'import-source-help import-source-error'
+	);
+	assert.equal(
+		importDraftHtml.includes('href="https://chef:secret@recipes.example/secret-sauce"'),
+		false,
+		'credentialed draft.source must never render in an <a href>'
+	);
+
+	// Exercise live client saveDraft -> moreDetailsOpen + focusFirstInvalid opening collapsed <details>
+	const importScriptEnd =
+		rawImport.indexOf('</script>', rawImport.indexOf('<script lang="ts">')) + '</script>'.length;
+	const clientImportJs = ts.transpileModule(
+		compile(
+			injectScriptHook(
+				rawImport.slice(0, importScriptEnd),
+				`(globalThis as any).__onClientImportInit?.({
+					submitInvalidSourceDraft(el: ParentNode, event: SubmitEvent) {
+						draftFormEl = el as any;
+						return saveDraft(event);
+					},
+					getMoreDetailsOpen() { return moreDetailsOpen; }
+				});`
+			),
+			{ filename: 'src/lib/components/RecipeImport.svelte', generate: 'client' }
+		).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	let clientImportApi!: {
+		submitInvalidSourceDraft: (el: ParentNode, event: SubmitEvent) => Promise<void>;
+		getMoreDetailsOpen: () => boolean;
+	};
+	const clientImportExports: Record<string, any> = {};
+	const baseRequire = importCompiled.sandbox.require as (id: string) => unknown;
+	const clientImportSandbox: Record<string, unknown> = {
+		...importCompiled.sandbox,
+		exports: clientImportExports,
+		AbortController,
+		require: (id: string) => {
+			if (id === 'svelte') {
+				return { ...svelte, onMount: () => {}, onDestroy: () => {} };
+			}
+			if (id === './FormField.svelte') {
+				return { default: noopComponent };
+			}
+			return baseRequire(id);
+		},
+		__onClientImportInit: (captured: typeof clientImportApi) => {
+			clientImportApi = captured;
+		}
+	};
+	clientImportSandbox.globalThis = clientImportSandbox;
+	runInNewContext(clientImportJs, clientImportSandbox);
+	const disposeImport = svelteClient.effect_root(() => {
+		clientImportExports.default(
+			{},
+			{
+				session: {
+					...importCompiled.exports.emptyImportSession(),
+					draft: structuredClone(invalidDraft),
+					reviewingDraft: true
+				},
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		const collapsedDetails = { open: false, parentElement: null };
+		let focusedSourceUrl = false;
+		const sourceUrlInput = {
+			closest: (selector: string) => (selector === 'details' ? collapsedDetails : null),
+			scrollIntoView: () => {},
+			focus: () => {
+				focusedSourceUrl = true;
+			}
+		};
+		const fakeForm = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"') ? sourceUrlInput : null
+		} as unknown as ParentNode;
+		await clientImportApi.submitInvalidSourceDraft(fakeForm, {
+			preventDefault: () => {}
+		} as SubmitEvent);
+		assert.equal(clientImportApi.getMoreDetailsOpen(), true);
+		assert.equal(collapsedDetails.open, true);
+		assert.equal(focusedSourceUrl, true);
+	} finally {
+		disposeImport();
+	}
+
+	// 4. RecipeDetail escapes sourceName strictly as text and renders <a href> ONLY for validated https: URLs without credentials
+	const detailMod = compileServerModule(
+		'src/lib/components/RecipeDetail.svelte',
+		readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'),
+		dialogPrimitivesMap
+	).exports;
+	const makeDetailProps = (overrides: Partial<typeof sampleRecipe>) => ({
+		recipe: { ...structuredClone(sampleRecipe), ...overrides },
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		busy: false
+	});
+
+	for (const unsafeUrl of [
+		'javascript:alert(1)',
+		'data:text/html,<script>alert(1)</script>',
+		'http://insecure.example/recipe',
+		'https://user:pass@recipes.example/chili'
+	]) {
+		const unsafeHtml = render(detailMod.default, {
+			props: makeDetailProps({
+				sourceName: '<script>alert("xss")</script> Grandma’s Kitchen',
+				source: unsafeUrl
+			})
+		}).body;
+		assertValidRenderedAccessibility(unsafeHtml, `RecipeDetail unsafe ${unsafeUrl}`);
+		assert.equal(unsafeHtml.includes('<script'), false);
+		assert.match(
+			unsafeHtml,
+			/Source: &lt;script(?:>|&gt;)alert\((?:"|&quot;)xss(?:"|&quot;)\)&lt;\/script(?:>|&gt;) Grandma’s Kitchen/
+		);
+		assert.equal(/<a\b/i.test(unsafeHtml), false, `expected no <a> link for ${unsafeUrl}`);
+	}
+
+	const validDetailHtml = render(detailMod.default, {
+		props: makeDetailProps({
+			sourceName: 'The Food Lab, p. 412',
+			source: 'https://www.seriouseats.com/the-best-chili-recipe'
+		})
+	}).body;
+	assertValidRenderedAccessibility(validDetailHtml, 'RecipeDetail valid source + link');
+	assert.match(validDetailHtml, /Source: The Food Lab, p\. 412/);
+	assert.match(
+		validDetailHtml,
+		/<a[^>]+class="source-link[^"]*"[^>]+href="https:\/\/www\.seriouseats\.com\/the-best-chili-recipe"/
+	);
 });
 
 test('Recipe preferences, Generate recipes, and Settings share unified preference options, normalize legacy diets, and surface active restrictions', () => {
@@ -3522,6 +3861,7 @@ function compileClientScriptModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3546,6 +3886,7 @@ function compileClientScriptModule(
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -4376,6 +4717,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -4399,6 +4741,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -4728,5 +5071,666 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
 			);
 		}
+	}
+});
+
+test('RecipeImport promotes attached capture photos to covers on save, preserves draft photos without saving invalid URLs when promotion fails, and retains review/undo state', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const attachedPhotoDataUrl =
+		'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA=';
+	const promotedCoverPath = `/api/recipe-covers/${'c'.repeat(64)}`;
+
+	// 1. SSR review preview with attached capture photo auto-opens More recipe details and stays accessible.
+	const importSsrCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		{ './FormField.svelte': formFieldMod }
+	);
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.image = '';
+	baseDraft.saved = false;
+	const ssrHtml = render(importSsrCompiled.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: attachedPhotoDataUrl,
+				photoName: 'skillet-chickpeas.jpg',
+				draft: structuredClone(baseDraft),
+				baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(ssrHtml, 'RecipeImport promoted capture photo review');
+	assert.match(
+		ssrHtml,
+		/<details[^>]*class="[^"]*import-notes[^"]*"[^>]*\bopen\b[^>]*><summary>More recipe details<\/summary>/
+	);
+	assert.equal(ssrHtml.includes(`src="${attachedPhotoDataUrl}"`), true);
+	assert.match(ssrHtml, /Using your attached recipe photo as the cover\./);
+	assert.match(ssrHtml, />Remove cover<\/button>/);
+
+	// 2. Client promotion, failure preservation, retry recovery, opt-out, and Save Undo.
+	let prepareShouldFail = true;
+	let fetchShouldReject = false;
+	let nextUploadResponse: { status: number; body: Record<string, unknown> } = {
+		status: 500,
+		body: { error: 'Cover storage unavailable.' }
+	};
+	let coverUploadCalls = 0;
+
+	type ImportPromotionApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly promotingPhotoCover: boolean;
+		readonly moreDetailsOpen: boolean;
+		readonly error: string;
+		removeCover: () => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const importClientCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onImportPromotionMount?.({
+			get session() { return session; },
+			get promotingPhotoCover() { return promotingPhotoCover; },
+			get moreDetailsOpen() { return moreDetailsOpen; },
+			get error() { return error; },
+			removeCover,
+			saveDraft
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCoverFromDataUrl: async (dataUrl: string) => {
+					assert.equal(dataUrl, attachedPhotoDataUrl);
+					if (prepareShouldFail) {
+						throw new Error('This photo is too detailed. Try a smaller photo.');
+					}
+					return new Blob(['promoted-cover'], { type: 'image/jpeg' });
+				}
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					coverUploadCalls += 1;
+					if (fetchShouldReject) {
+						throw new TypeError('NetworkError when attempting to fetch resource.');
+					}
+					return new Response(JSON.stringify(nextUploadResponse.body), {
+						status: nextUploadResponse.status,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({}), { status: 200 });
+			}
+		}
+	);
+
+	const session = svelteClient.proxy<importSessionMod.ImportSession>({
+		...importSessionMod.emptyImportSession(),
+		photo: attachedPhotoDataUrl,
+		photoName: 'skillet-chickpeas.jpg',
+		draft: structuredClone(baseDraft),
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	});
+	const savedRecipes: Recipe[] = [];
+	let importApi!: ImportPromotionApi;
+	importClientCompiled.sandbox.__onImportPromotionMount = (captured: ImportPromotionApi) => {
+		importApi = captured;
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importClientCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: true,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.moreDetailsOpen, true);
+
+		// Failure A: image re-encode fails -> preserves session.photo, keeps draft.image empty, never saves.
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 0);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.photoName, 'skillet-chickpeas.jpg');
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'This photo is too detailed. Try a smaller photo.');
+
+		// Failure B: POST /api/recipe-covers HTTP 500 -> preserves session.photo, keeps draft.image empty, never saves.
+		prepareShouldFail = false;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 1);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'Cover storage unavailable.');
+
+		// Failure C: network error during POST /api/recipe-covers -> preserves session.photo, keeps draft.image empty, never saves.
+		fetchShouldReject = true;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 2);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.photo, attachedPhotoDataUrl);
+		assert.equal(session.draft?.image, '');
+		assert.equal(importApi.promotingPhotoCover, true);
+		assert.equal(importApi.error, 'NetworkError when attempting to fetch resource.');
+		fetchShouldReject = false;
+
+		// Failure D: malformed response returning data: or non-COVER_PATH URL -> rejected without saving invalid URL.
+		for (const invalidImage of [attachedPhotoDataUrl, 'http://127.0.0.1/bad-cover.jpg']) {
+			nextUploadResponse = { status: 200, body: { image: invalidImage } };
+			await importApi.saveDraft(submitEvent);
+			assert.equal(savedRecipes.length, 0, `must not save invalid promoted URL ${invalidImage}`);
+			assert.equal(session.photo, attachedPhotoDataUrl);
+			assert.equal(session.draft?.image, '');
+			assert.equal(importApi.promotingPhotoCover, true);
+			assert.equal(importApi.error, 'Could not upload the cover photo.');
+		}
+		assert.equal(coverUploadCalls, 4);
+
+		// If input changes during promotion, keep both the new input and the uploaded cover.
+		nextUploadResponse = { status: 200, body: { image: promotedCoverPath } };
+		const pendingSave = importApi.saveDraft(submitEvent);
+		session.draft!.title = 'Updated while uploading';
+		await pendingSave;
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.match(importApi.error, /draft changed while uploading/i);
+
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].title, 'Updated while uploading');
+		assert.equal(savedRecipes[0].image, promotedCoverPath);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.equal(importApi.promotingPhotoCover, false);
+
+		// Save + Undo restores session.photo and promoted cover path; Remove cover opts out cleanly.
+		let pageUndoApi!: PageFormApi;
+		const pageForImport = compileClientScriptModule(
+			'src/routes/+page.svelte',
+			rawPageSource,
+			pageHookCode
+		);
+		pageForImport.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+			pageUndoApi = captured;
+		};
+		const disposePageUndo = svelteClient.effect_root(() => {
+			pageForImport.exports.default(
+				{},
+				{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			);
+		});
+		try {
+			pageUndoApi.modal = 'import';
+			pageUndoApi.importSession = importSessionMod.cloneImportSession(session);
+			pageUndoApi.saveImportedRecipe(savedRecipes[0]);
+			assert.equal(pageUndoApi.modal, '');
+			assert.ok(pageUndoApi.toastUndo);
+
+			pageUndoApi.toastUndo();
+			assert.equal(pageUndoApi.modal, 'import');
+			assert.equal(pageUndoApi.importSession.reviewingDraft, true);
+			assert.equal(pageUndoApi.importSession.photo, attachedPhotoDataUrl);
+			assert.equal(pageUndoApi.importSession.photoName, 'skillet-chickpeas.jpg');
+			assert.equal(pageUndoApi.importSession.draft?.image, promotedCoverPath);
+		} finally {
+			disposePageUndo();
+			pageForImport.clearTimers();
+		}
+
+		// Opt-out via Remove cover clears draft.image, sets skipPhotoCover, and saves without re-uploading.
+		importApi.removeCover();
+		assert.equal(session.draft?.image, '');
+		assert.equal(session.skipPhotoCover, true);
+		assert.equal(importApi.promotingPhotoCover, false);
+		await importApi.saveDraft(submitEvent);
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 2);
+		assert.equal(savedRecipes[1].image, '');
+	} finally {
+		dispose();
+		importClientCompiled.clearTimers();
+	}
+});
+
+test('RecipeImport supports cancellable photo preparation and scopes draft replacement undo against later imports, current input, and household switches', async () => {
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+
+	// 1. SSR check: reading photo renders "Reading photo…" and an accessible "Cancel" button.
+	const readingSsr = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		injectScriptHook(
+			rawImportSource,
+			`(globalThis as any).__onImportReadingSsr?.({ setReading() { reading = true; } });`
+		),
+		{ './FormField.svelte': formFieldMod }
+	);
+	readingSsr.sandbox.__onImportReadingSsr = (api: { setReading: () => void }) => api.setReading();
+	const readingHtml = render(readingSsr.exports.default, {
+		props: {
+			session: importSessionMod.emptyImportSession(),
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(readingHtml, 'RecipeImport reading photo');
+	assert.match(readingHtml, /Reading photo…/);
+	assert.match(readingHtml, />Cancel<\/button>/);
+
+	// 2. Client-reactive lifecycle check for photo cancellation, #177 unresolved serving-basis nutrition,
+	//    #211 form controls, and scoped draft replacement undo.
+	type PendingPhotoCall = {
+		signal: AbortSignal | undefined;
+		resolve: (dataUrl: string) => void;
+		reject: (err: Error) => void;
+	};
+	const photoCalls: PendingPhotoCall[] = [];
+	const mockCoverUpload = {
+		...coverUploadMod,
+		prepareAIPhoto: (_file: File, options?: { signal?: AbortSignal }) =>
+			new Promise<string>((resolve, reject) => {
+				const signal = options?.signal;
+				if (signal?.aborted) {
+					reject(new DOMException('Photo preparation aborted.', 'AbortError'));
+					return;
+				}
+				signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Photo preparation aborted.', 'AbortError')),
+					{ once: true }
+				);
+				photoCalls.push({ signal, resolve, reject });
+			})
+	};
+
+	type ScopedImportApi = {
+		session: importSessionMod.ImportSession;
+		readonly reading: boolean;
+		readonly busy: boolean;
+		readonly error: string;
+		readonly tagsText: string;
+		readonly nutritionOpen: boolean;
+		pasteIngredientsText: string;
+		updateTagsText: (raw: string) => void;
+		attachPhoto: (file?: File) => Promise<void>;
+		cancelPrepare: () => void;
+		prepare: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const clientStateFns = svelteClient as unknown as {
+		state: <T>(initial: T) => unknown;
+		get: <T>(signal: unknown) => T;
+		set: <T>(signal: unknown, value: T) => T;
+		flush?: () => void;
+	};
+
+	const importCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onScopedImportInit?.({
+			get session() { return session; },
+			set session(v: ImportSession) { session = v; },
+			get reading() { return reading; },
+			get busy() { return busy; },
+			get error() { return error; },
+			get tagsText() { return tagsText; },
+			get nutritionOpen() { return nutritionOpen; },
+			get pasteIngredientsText() { return pasteIngredientsText; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			updateTagsText,
+			attachPhoto,
+			cancelPrepare,
+			prepare
+		});`,
+		{ '#lib/cover-upload.ts': mockCoverUpload },
+		{ AbortController, DOMException }
+	);
+
+	const initialSession = importSessionMod.emptyImportSession();
+	initialSession.text = '2 cups chickpeas, lemon';
+	const sessionSignal = clientStateFns.state(initialSession);
+	const ownerSignal = clientStateFns.state('u-1:hh-1');
+	let nextCaptureResult: { recipe: Recipe; assumptions: string[] } | null = null;
+	const notifications: Array<{ message: string; undo?: () => boolean | void }> = [];
+	let api!: ScopedImportApi;
+	importCompiled.sandbox.__onScopedImportInit = (captured: ScopedImportApi) => {
+		api = captured;
+	};
+
+	const propsObj: Record<string, unknown> = {
+		capture: async () => nextCaptureResult,
+		save: () => {},
+		dictate: () => {},
+		notify: (message: string, undo?: () => boolean | void) => {
+			notifications.push({ message, undo });
+		}
+	};
+	Object.defineProperties(propsObj, {
+		session: {
+			enumerable: true,
+			get: () => clientStateFns.get<importSessionMod.ImportSession>(sessionSignal),
+			set: (next: importSessionMod.ImportSession) => {
+				clientStateFns.set(sessionSignal, next);
+			}
+		},
+		owner: {
+			enumerable: true,
+			get: () => clientStateFns.get<string>(ownerSignal)
+		}
+	});
+
+	const flushAll = async () => {
+		clientStateFns.flush?.();
+		await svelteClient.tick();
+	};
+
+	const dispose = svelteClient.effect_root(() => {
+		importCompiled.exports.default({}, propsObj);
+	});
+
+	try {
+		await flushAll();
+		const baseRecipe = structuredClone(createInitialState().recipes[0]);
+
+		// Initial import on an empty session does not emit replacement undo and preserves #177's unresolved serving-basis disclosure.
+		const draft1 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-1',
+			title: 'Bright Chickpea Bowl',
+			tags: ['lunch'],
+			nutritionStale: true
+		};
+		nextCaptureResult = { recipe: draft1, assumptions: ['Serving yield estimated as 4'] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 0);
+		assert.equal(api.session.draft?.title, 'Bright Chickpea Bowl');
+		assert.equal(
+			api.nutritionOpen,
+			true,
+			'expected #177 unresolved serving-basis draft to open nutrition'
+		);
+
+		// Edit #211 tags control on Draft 1, navigate Back, and prepare Draft 2 (resolved nutrition).
+		api.updateTagsText('weeknight, plant-forward');
+		assert.deepEqual(api.session.draft?.tags, ['weeknight', 'plant-forward']);
+		api.session.reviewingDraft = false;
+		api.session.text = 'roasted tomato soup';
+
+		const draft2 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-2',
+			title: 'Roasted Tomato Soup',
+			tags: ['soup'],
+			nutritionStale: false
+		};
+		nextCaptureResult = { recipe: draft2, assumptions: ['Estimated 1 tbsp olive oil'] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 1);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		assert.equal(api.tagsText, 'soup');
+		assert.equal(api.nutritionOpen, false);
+
+		// Unapplied #211 pasteIngredientsText or unnormalized tagsText counts as current input and blocks stale undo.
+		api.pasteIngredientsText = '1/2 cup fresh basil';
+		assert.equal(notifications[0].undo?.(), false);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		api.pasteIngredientsText = '';
+
+		api.updateTagsText('soup, ');
+		assert.equal(notifications[0].undo?.(), false);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		api.updateTagsText('soup');
+
+		// Undo while Draft 2 is untouched restores Draft 1, its #211 tagsText, assumptions, and #177 nutritionOpen.
+		assert.equal(notifications[0].undo?.(), true);
+		await flushAll();
+		assert.equal(api.session.draft?.title, 'Bright Chickpea Bowl');
+		assert.deepEqual(api.session.draft?.tags, ['weeknight', 'plant-forward']);
+		assert.equal(api.tagsText, 'weeknight, plant-forward');
+		assert.deepEqual(api.session.assumptions, ['Serving yield estimated as 4']);
+		assert.equal(api.nutritionOpen, true);
+
+		// Later import (Draft 3 after Draft 2) invalidates Draft 2's undo so it cannot clobber Draft 3.
+		api.session.reviewingDraft = false;
+		nextCaptureResult = { recipe: draft2, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 2);
+		const undoDraft2 = notifications[1].undo!;
+
+		api.session.reviewingDraft = false;
+		const draft3 = {
+			...structuredClone(baseRecipe),
+			id: 'draft-3',
+			title: 'Charred Broccoli Pasta',
+			tags: ['pasta'],
+			nutritionStale: false
+		};
+		nextCaptureResult = { recipe: draft3, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		assert.equal(notifications.length, 3);
+		assert.equal(undoDraft2(), false, 'earlier undo must not overwrite later Draft 3');
+		assert.equal(api.session.draft?.title, 'Charred Broccoli Pasta');
+
+		// Draft 3's undo restores Draft 2 cleanly.
+		assert.equal(notifications[2].undo?.(), true);
+		await flushAll();
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+
+		// Household switch invalidates pending replacement undo so earlier household draft cannot overwrite current input.
+		api.session.reviewingDraft = false;
+		nextCaptureResult = { recipe: draft3, assumptions: [] };
+		await api.prepare({ preventDefault: () => {} } as SubmitEvent);
+		await flushAll();
+		const undoBeforeHouseholdSwitch = notifications.at(-1)!.undo!;
+		const newHouseholdSession = importSessionMod.emptyImportSession();
+		newHouseholdSession.text = 'new household focaccia notes';
+		clientStateFns.set(ownerSignal, 'u-1:hh-shared');
+		clientStateFns.set(sessionSignal, newHouseholdSession);
+		await flushAll();
+		assert.equal(undoBeforeHouseholdSwitch(), false);
+		assert.equal(api.session.draft, null);
+		assert.equal(api.session.text, 'new household focaccia notes');
+
+		// Cancellable photo preparation: manual cancel, session replacement, owner switch, and unmount.
+		const dummyFile = { name: 'card.jpg', type: 'image/jpeg', size: 2048 } as unknown as File;
+
+		// Manual Cancel aborts prepareAIPhoto signal and unlocks controls without setting an error.
+		const p1 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 1);
+		assert.equal(photoCalls[0].signal?.aborted, false);
+		api.cancelPrepare();
+		await p1;
+		assert.equal(photoCalls[0].signal?.aborted, true);
+		assert.equal(api.reading, false);
+		assert.equal(api.error, '');
+		assert.equal(api.session.photo, '');
+
+		// Session replacement while reading aborts prepareAIPhoto and resets reading.
+		const p2 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 2);
+		clientStateFns.set(sessionSignal, importSessionMod.emptyImportSession());
+		await flushAll();
+		await p2;
+		assert.equal(photoCalls[1].signal?.aborted, true);
+		assert.equal(api.reading, false);
+
+		// Household/owner change while reading aborts prepareAIPhoto and resets reading.
+		const p3 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 3);
+		clientStateFns.set(ownerSignal, 'u-1:hh-3');
+		await flushAll();
+		await p3;
+		assert.equal(photoCalls[2].signal?.aborted, true);
+		assert.equal(api.reading, false);
+
+		// Component unmount while reading aborts prepareAIPhoto and resets reading.
+		const p4 = api.attachPhoto(dummyFile);
+		assert.equal(api.reading, true);
+		assert.equal(photoCalls.length, 4);
+		dispose();
+		await p4;
+		assert.equal(photoCalls[3].signal?.aborted, true);
+		assert.equal(api.reading, false);
+	} finally {
+		dispose();
+		importCompiled.clearTimers();
+	}
+
+	// 3. +page.svelte importRecipe(url) scopes undo against later imports, Clear, unapplied RecipeImport input, and household switches.
+	type PageImportUndoApi = {
+		user: User | null;
+		importSession: importSessionMod.ImportSession;
+		recipeImport: { hasUnappliedInput: () => boolean } | undefined;
+		readonly toast: string;
+		readonly toastUndo: (() => void) | null;
+		importRecipe: (url: string) => void;
+	};
+	let pageApi!: PageImportUndoApi;
+	const pageCompiled = compileClientScriptModule(
+		'src/routes/+page.svelte',
+		rawPageSource,
+		`(globalThis as any).__onPageImportUndoInit?.({
+			get user() { return user; },
+			set user(v: User | null) { user = v; },
+			get importSession() { return importSession; },
+			set importSession(v: ImportSession) { importSession = v; },
+			get recipeImport() { return recipeImport; },
+			set recipeImport(v: any) { recipeImport = v; },
+			get toast() { return statusStore.state.toast?.message ?? ''; },
+			get toastUndo() { return statusStore.state.toast?.undo ?? null; },
+			importRecipe
+		});`
+	);
+	pageCompiled.sandbox.__onPageImportUndoInit = (captured: PageImportUndoApi) => {
+		pageApi = captured;
+	};
+	const disposePage = svelteClient.effect_root(() => {
+		pageCompiled.exports.default(
+			{},
+			{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		);
+	});
+	try {
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-1'
+		};
+		const priorDraft = {
+			...structuredClone(createInitialState().recipes[0]),
+			id: 'prior-draft',
+			title: 'Golden Lentil Soup'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'lentils, turmeric',
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			assumptions: ['Assumed red lentils'],
+			reviewingDraft: true
+		};
+
+		// Untouched replacement restores prior draft.
+		pageApi.importRecipe('https://example.com/pasta');
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.equal(pageApi.importSession.draft, null);
+		const firstUndo = pageApi.toastUndo!;
+		assert.ok(firstUndo);
+
+		// Unapplied RecipeImport input blocks stale undo and surfaces review notice.
+		pageApi.recipeImport = { hasUnappliedInput: () => true };
+		firstUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.match(pageApi.toast, /Your import changed again/);
+		pageApi.recipeImport = { hasUnappliedInput: () => false };
+
+		// Untouched undo succeeds once.
+		firstUndo();
+		const restoredAfterUrlUndo: importSessionMod.ImportSession = pageApi.importSession;
+		assert.equal(restoredAfterUrlUndo.draft?.title, 'Golden Lentil Soup');
+
+		// Later import invalidates earlier importRecipe undo.
+		pageApi.importRecipe('https://example.com/one');
+		const staleUrlUndo = pageApi.toastUndo!;
+		pageApi.importRecipe('https://example.com/two');
+		staleUrlUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/two');
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Clearing in place and re-entering the same URL still rejects stale undo via session registration.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/same');
+		const undoBeforeClear = pageApi.toastUndo!;
+		importSessionMod.clearImportSourceInPlace(pageApi.importSession);
+		pageApi.importSession.url = 'https://example.com/same';
+		undoBeforeClear();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Household switch clears prior owner's toast and rejects stale undo so earlier household draft never overwrites current input.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/before-switch');
+		const undoBeforeSwitch = pageApi.toastUndo!;
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-2'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'cabin pancake batter'
+		};
+		await flushAll();
+		assert.equal(pageApi.toastUndo, null);
+		undoBeforeSwitch();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.equal(pageApi.importSession.text, 'cabin pancake batter');
+		assert.equal(pageApi.toast, '');
+	} finally {
+		disposePage();
+		pageCompiled.clearTimers();
 	}
 });
