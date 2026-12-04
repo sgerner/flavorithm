@@ -41,7 +41,9 @@
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		describeBy,
+		fieldAria,
 		focusFirstInvalid,
+		validatePantryDraft,
 		validateEmail,
 		validateInviteCode,
 		validateLeftoverServings,
@@ -1011,6 +1013,13 @@
 	let pantryCategory = $state('all');
 	let collapsedPantryCategories = $state<Record<string, boolean>>({});
 	let pantryDraft = $state<PantryDraft | null>(null);
+	let pantryEditSubmitted = $state(false);
+	let pantryEditForm = $state<HTMLFormElement>();
+	let pantryEditErrors = $derived(
+		pantryEditSubmitted && pantryDraft
+			? validatePantryDraft({ ...pantryDraft, name: pantryDraft.name ?? '' })
+			: undefined
+	);
 	let shoppingFilter = $state<ShoppingFilter>('all');
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
@@ -1433,9 +1442,10 @@
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
 		if (pantryDraft && pantryDraft.id !== item.id) {
-			await savePantryEdit(false);
+			if (!(await savePantryEdit(false))) return;
 		}
 		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
+		pantryEditSubmitted = false;
 		pantryDraft = {
 			id: target.id,
 			name: target.name,
@@ -1453,7 +1463,14 @@
 	}
 	async function savePantryEdit(restoreFocus = true) {
 		const draft = pantryDraft;
-		if (!draft) return;
+		if (!draft) return true;
+		pantryEditSubmitted = true;
+		const errors = validatePantryDraft({ ...draft, name: draft.name ?? '' });
+		if (Object.values(errors).some(Boolean)) {
+			await tick();
+			focusFirstInvalid(pantryEditForm);
+			return false;
+		}
 		let savedCategoryKey = '';
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
@@ -1493,7 +1510,7 @@
 			delete next[savedCategoryKey];
 			collapsedPantryCategories = next;
 		}
-		if (!restoreFocus) return;
+		if (!restoreFocus) return true;
 		if (!visiblePantry.length) announcePantryFilter();
 		await tick();
 		document
@@ -1501,6 +1518,7 @@
 				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
 			)
 			?.focus();
+		return true;
 	}
 	async function cancelPantryEdit() {
 		const editedId = pantryDraft?.id;
@@ -6740,6 +6758,7 @@
 						pantryRowLabels.get(item.id)}
 					{#if pantryDraft?.id === item.id}<form
 							class="pantry-edit-form"
+							bind:this={pantryEditForm}
 							novalidate
 							onsubmit={(event) => {
 								event.preventDefault();
@@ -6757,7 +6776,7 @@
 												>{` for `}<span id={`pantry-item-${itemDomId}`}>{item.name}</span></span
 											></label
 										><input
-											id={`pantry-name-${itemDomId}`}
+											{...fieldAria(`pantry-name-${itemDomId}`, { error: pantryEditErrors?.name })}
 											class="pantry-name-input"
 											type="text"
 											maxlength="200"
@@ -6773,40 +6792,12 @@
 												fallback: pantryEditFallback
 											}}
 											onkeydown={handlePantryInputKeydown}
-										/>
+										/>{#if pantryEditErrors?.name}<small
+												class="field-error"
+												id={`pantry-name-${itemDomId}-error`}>{pantryEditErrors.name}</small
+											>{/if}
 									</div>
 									{#if item.sample}<small class="sample-badge">Sample</small>{/if}
-								</div>
-								<div class="pantry-edit-actions">
-									<button
-										type="submit"
-										class="primary pantry-done-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback: pantryEditFallback
-										}}>Done</button
-									><button
-										type="button"
-										class="secondary pantry-cancel-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback: pantryEditFallback
-										}}
-										onclick={() => cancelPantryEdit()}>Cancel</button
-									><button
-										type="button"
-										class="icon-button pantry-remove-button"
-										aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-remove-button',
-											fallback: pantryRemoveFallback
-										}}
-										onclick={() => removePantryItem(item)}
-										><X size={16} aria-hidden="true" /></button
-									>
 								</div>
 							</div>
 							<div
@@ -6819,7 +6810,9 @@
 										><span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span
 										></label
 									><input
-										id={`pantry-amount-${itemDomId}`}
+										{...fieldAria(`pantry-amount-${itemDomId}`, {
+											error: pantryEditErrors?.quantity
+										})}
 										type="number"
 										min="0"
 										max="1000000"
@@ -6831,14 +6824,17 @@
 											fallback: pantryEditFallback
 										}}
 										onkeydown={handlePantryInputKeydown}
-									/>
+									/>{#if pantryEditErrors?.quantity}<small
+											class="field-error"
+											id={`pantry-amount-${itemDomId}-error`}>{pantryEditErrors.quantity}</small
+										>{/if}
 								</div>
 								<div class="pantry-field">
 									<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
 										><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span
 										></label
 									><input
-										id={`pantry-unit-${itemDomId}`}
+										{...fieldAria(`pantry-unit-${itemDomId}`, { error: pantryEditErrors?.unit })}
 										type="text"
 										maxlength="40"
 										bind:value={pantryDraft.unit}
@@ -6848,14 +6844,19 @@
 											fallback: pantryEditFallback
 										}}
 										onkeydown={handlePantryInputKeydown}
-									/>
+									/>{#if pantryEditErrors?.unit}<small
+											class="field-error"
+											id={`pantry-unit-${itemDomId}-error`}>{pantryEditErrors.unit}</small
+										>{/if}
 								</div>
 								<div class="pantry-field">
 									<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
 										><span>Category</span><span class="visually-hidden">{` for ${item.name}`}</span
 										></label
 									><input
-										id={`pantry-category-${itemDomId}`}
+										{...fieldAria(`pantry-category-${itemDomId}`, {
+											error: pantryEditErrors?.category
+										})}
 										type="text"
 										maxlength="100"
 										list="pantry-category-suggestions"
@@ -6866,7 +6867,10 @@
 											fallback: pantryEditFallback
 										}}
 										onkeydown={handlePantryInputKeydown}
-									/>
+									/>{#if pantryEditErrors?.category}<small
+											class="field-error"
+											id={`pantry-category-${itemDomId}-error`}>{pantryEditErrors.category}</small
+										>{/if}
 								</div>
 								<div class="pantry-field">
 									<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
@@ -6874,7 +6878,9 @@
 											>{` for ${item.name}`}</span
 										></label
 									><input
-										id={`pantry-expiry-${itemDomId}`}
+										{...fieldAria(`pantry-expiry-${itemDomId}`, {
+											error: pantryEditErrors?.expires
+										})}
 										type="date"
 										bind:value={pantryDraft.expires}
 										use:focusHandoff={{
@@ -6883,8 +6889,41 @@
 											fallback: pantryEditFallback
 										}}
 										onkeydown={handlePantryInputKeydown}
-									/>
+									/>{#if pantryEditErrors?.expires}<small
+											class="field-error"
+											id={`pantry-expiry-${itemDomId}-error`}>{pantryEditErrors.expires}</small
+										>{/if}
 								</div>
+							</div>
+							<div class="pantry-edit-actions">
+								<button
+									type="submit"
+									class="primary pantry-done-button"
+									use:focusHandoff={{
+										row: '.pantry-row',
+										target: '.pantry-edit-button',
+										fallback: pantryEditFallback
+									}}>Done</button
+								><button
+									type="button"
+									class="secondary pantry-cancel-button"
+									use:focusHandoff={{
+										row: '.pantry-row',
+										target: '.pantry-edit-button',
+										fallback: pantryEditFallback
+									}}
+									onclick={() => cancelPantryEdit()}>Cancel</button
+								><button
+									type="button"
+									class="icon-button pantry-remove-button"
+									aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
+									use:focusHandoff={{
+										row: '.pantry-row',
+										target: '.pantry-remove-button',
+										fallback: pantryRemoveFallback
+									}}
+									onclick={() => removePantryItem(item)}><X size={16} aria-hidden="true" /></button
+								>
 							</div>
 						</form>{:else}<span class="pantry-ingredient">
 							<span class="ingredient-symbol" aria-hidden="true">{ingredientEmoji(item.name)}</span

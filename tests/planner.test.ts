@@ -2632,7 +2632,7 @@ test('+page.svelte pantry grouping, sorting, stock filters, and collapse control
 	}
 });
 
-test('+page.svelte inline pantry edit renames items with 200-char clamp and blank fallback, preserves id, and restores trigger focus', async () => {
+test('+page.svelte inline pantry edit keeps invalid drafts open, preserves id, and restores trigger focus', async () => {
 	const focusedSelectors: string[] = [];
 	const harness = createReactivePlanner({
 		querySelector: (selector) => ({
@@ -2663,7 +2663,11 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 			category: 'Herbs'
 		});
 		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0].name, 'Paprika');
+		assert.ok(api.pantryDraft);
 
+		api.setPantryDraftFields({ name: `Smoked paprika ${'x'.repeat(185)}` });
+		await api.savePantryEdit();
 		assert.equal(api.pantryDraft, null);
 		assert.equal(api.kitchen.pantry[0].id, 'lot-paprika');
 		assert.equal(api.kitchen.pantry[0].name.length, 200);
@@ -2675,11 +2679,12 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
 		);
 
-		// 2. Blank name falls back to previous item name.
+		// 2. A blank name keeps the editor open without overwriting the item.
 		const previousName = api.kitchen.pantry[0].name;
 		await api.startPantryEdit(api.kitchen.pantry[0]);
 		api.setPantryDraftFields({ name: '   ' });
 		await api.savePantryEdit();
+		assert.ok(api.pantryDraft);
 		assert.equal(api.kitchen.pantry[0].name, previousName);
 
 		// 3. Cancel restores focus to the row edit trigger without mutating the item.
