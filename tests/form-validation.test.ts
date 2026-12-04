@@ -3872,11 +3872,20 @@ test('RecipeImport promotes attached capture photos to covers on save, preserves
 		}
 		assert.equal(coverUploadCalls, 4);
 
-		// Recovery: valid COVER_PATH response promotes photo and saves in one pass.
+		// If input changes during promotion, keep both the new input and the uploaded cover.
 		nextUploadResponse = { status: 200, body: { image: promotedCoverPath } };
+		const pendingSave = importApi.saveDraft(submitEvent);
+		session.draft!.title = 'Updated while uploading';
+		await pendingSave;
+		assert.equal(coverUploadCalls, 5);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(session.draft?.image, promotedCoverPath);
+		assert.match(importApi.error, /draft changed while uploading/i);
+
 		await importApi.saveDraft(submitEvent);
 		assert.equal(coverUploadCalls, 5);
 		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].title, 'Updated while uploading');
 		assert.equal(savedRecipes[0].image, promotedCoverPath);
 		assert.equal(session.draft?.image, promotedCoverPath);
 		assert.equal(importApi.promotingPhotoCover, false);

@@ -673,12 +673,28 @@
 			targetSession.photo &&
 			!targetSession.skipPhotoCover
 		) {
+			const photo = targetSession.photo;
+			const draftInputs = () =>
+				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText]);
+			const submittedInputs = draftInputs();
 			uploadingCover = true;
 			try {
-				const body = await prepareCoverFromDataUrl(targetSession.photo);
+				const body = await prepareCoverFromDataUrl(photo);
 				const image = await postCoverBlob(body);
-				if (!alive || session !== targetSession || session.draft !== draft) return;
-				draft.image = image;
+				if (
+					!alive ||
+					session !== targetSession ||
+					session.draft !== draft ||
+					!isReviewingImportDraft(session) ||
+					session.photo !== photo
+				)
+					return;
+				const inputsChanged = draftInputs() !== submittedInputs;
+				if (!draft.image) draft.image = image;
+				if (inputsChanged) {
+					error = 'The draft changed while uploading the cover. Review your edits and save again.';
+					return;
+				}
 				validation.recipe.image = image;
 			} catch (cause) {
 				if (alive && session === targetSession && session.draft === draft) {
