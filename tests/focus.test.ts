@@ -1201,6 +1201,7 @@ const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.sve
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
+	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,
