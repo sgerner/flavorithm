@@ -322,6 +322,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/domain.ts': domainMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/list-editors.ts': listEditorsMod,
@@ -381,7 +382,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 
 	const pantry: Ingredient[] = [
 		{ id: 'beans-1', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' },
-		{ id: 'kale-1', name: 'Lacinato kale', quantity: 1, unit: 'bunch', category: 'Produce' }
+		{ id: 'kale-1', name: 'Lacinato kale', quantity: 0.333333, unit: 'bunch', category: 'Produce' }
 	];
 	const html = render(exports.default, {
 		props: {
@@ -395,7 +396,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 				category: 'Canned goods',
 				expires: ''
 			},
-			pantryQuery: 'beans',
+			pantryQuery: '',
 			pantryCategoryOverflow: { left: true, right: true },
 			hasSampleRecords: false,
 			scanBusy: false,
@@ -413,12 +414,34 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 		}
 	}).body;
 
-	assert.match(html, /class="[^"]*search-clear[^"]*"[^>]*aria-label="Clear search"/);
+	const searchClearHtml = render(exports.default, {
+		props: {
+			pantry,
+			pantryQuery: 'beans',
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onCancelScan: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(searchClearHtml, /class="[^"]*search-clear[^"]*"[^>]*aria-label="Clear search"/);
 	assert.match(
 		html,
 		/class="[^"]*filter-tabs-scroll[^"]*can-scroll-left[^"]*can-scroll-right[^"]*"/
 	);
-	assert.match(html, /class="[^"]*category-count[^"]*"/);
+	assert.match(html, /class="[^"]*filter-count[^"]*"/);
+	assert.match(html, /class="pantry-amount[^"]*">0\.33 bunch<\/span>/);
+	assert.doesNotMatch(html, /0\.333333/);
 	assert.match(html, /id="pantry-name-beans-1"[^>]*class="[^"]*pantry-name-input[^"]*"/);
 });
 
@@ -458,6 +481,7 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,

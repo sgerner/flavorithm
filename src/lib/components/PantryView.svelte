@@ -14,6 +14,7 @@
 	} from '@lucide/svelte';
 	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import { busyAction, focusFirstMatching, focusHandoff, hasLostFocus } from '#lib/focus.ts';
 	import {
 		expiryStatus,
@@ -32,7 +33,7 @@
 		switchPantryDraft
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
-	import { filterTabsOverflow } from '#lib/recipe-collection.ts';
+	import { measureFilterTabsOverflow } from '#lib/recipe-collection.ts';
 	import type { AppState } from '#lib/types.ts';
 
 	let {
@@ -42,7 +43,7 @@
 		pantryQuery = $bindable(''),
 		pantryCategory = $bindable('all'),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
-		pantryCategoryOverflow = $bindable({ left: false, right: false }),
+		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
 		hasSampleRecords,
 		scanBusy,
 		busy,
@@ -103,15 +104,7 @@
 			onSyncCategoryOverflow();
 			return;
 		}
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
 
 	function activeFocusDoc() {
@@ -340,7 +333,7 @@
 							(pantryCategory =
 								pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 						><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-							class="category-count"
+							class="filter-count"
 							>{category.count}<span class="visually-hidden"
 								>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 							></span
@@ -577,7 +570,7 @@
 								></span
 							>
 						</span><span class="pantry-amount"
-							>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 						><span class="pantry-expiry"
 							><small
 								class="expiry-badge"
@@ -717,12 +710,6 @@
 	.pantry-categories :global(button) {
 		min-width: 44px;
 		min-height: 44px;
-	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;

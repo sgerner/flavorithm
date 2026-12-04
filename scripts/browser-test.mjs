@@ -696,7 +696,9 @@ try {
 			row1Text: row1?.textContent ?? '',
 			row1HasSampleBadge: Boolean(row1?.querySelector('.sample-badge')),
 			activeId: document.activeElement?.id ?? '',
-			hasCategoryScroll: Boolean(document.querySelector('.filter-tabs-scroll .pantry-categories .category-count'))
+			hasCategoryScroll: Boolean(
+				document.querySelector('.filter-tabs-scroll .pantry-categories .filter-count')
+			)
 		};
 	})()`);
 	assert.match(rowSwitchState.row1Text, /Heirloom cherry tomatoes/);

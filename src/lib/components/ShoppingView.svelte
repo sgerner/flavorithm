@@ -374,8 +374,7 @@
 						><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 					</div>
 					<span class="shopping-quantity"
-						>{formatRecipeQuantity(item.quantity)}
-						{item.unit}<button
+						>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 							type="button"
 							class="text-button"
 							data-shopping-edit={item.id}
