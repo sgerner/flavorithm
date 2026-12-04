@@ -286,7 +286,7 @@ test('butler prompt contract enforces saved recipes, importNotes attribution, an
 		{ type: 'preferences.update', preferences: { usePersonalAI: true } },
 		{
 			type: 'recipe.upsert',
-			recipe: { ...kitchen.recipes[0], id: 'bad-source', source: 'Inspired by a local bistro' }
+			recipe: { ...kitchen.recipes[0], id: 'bad-source', source: 'http://insecure.example/recipe' }
 		},
 		{
 			type: 'recipe.upsert',
@@ -322,6 +322,23 @@ test('butler prompt contract enforces saved recipes, importNotes attribution, an
 			false
 		);
 	}
+
+	const plainAttribution = (await runAIRequest(
+		request,
+		provider({
+			reply: 'Ready.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: { ...kitchen.recipes[0], id: 'bistro-dish', source: 'Inspired by a local bistro' }
+				}
+			]
+		})
+	)) as { reply: string; commands: unknown[] };
+	const withPlainAttribution = applyButlerCommands(kitchen, plainAttribution.commands).state;
+	const bistroDish = withPlainAttribution.recipes.find((recipe) => recipe.id === 'bistro-dish');
+	assert.equal(bistroDish?.source, undefined);
+	assert.equal(bistroDish?.sourceName, 'Inspired by a local bistro');
 });
 
 test('Basil can propose recipe.complete with explicit deductPantry and rejects omitted deductPantry', async () => {

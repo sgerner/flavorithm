@@ -12,6 +12,7 @@
 	import {
 		RATING_STARS,
 		bookmarkLabel,
+		cleanRecipeSourceName,
 		formatScaledIngredientQuantity,
 		isValidServings,
 		nextRatingStarForKey,
@@ -22,6 +23,7 @@
 		ratingTabIndex,
 		resolveActiveServings,
 		resolveServingsFallback,
+		safeRecipeSourceUrl,
 		scaleNutritionValue,
 		starRatingLabel,
 		stepServings,
@@ -59,6 +61,10 @@
 		edit,
 		remove,
 		toggleHidden,
+		filterByTag,
+		filterByCuisine,
+		activeTags = [],
+		activeCuisine = '',
 		onaskbasil,
 		busy,
 		initialServings,
@@ -83,6 +89,10 @@
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		filterByTag?: (tag: string) => void;
+		filterByCuisine?: (cuisine: string) => void;
+		activeTags?: string[];
+		activeCuisine?: string;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
@@ -129,6 +139,8 @@
 		fieldAria('recipe-servings', { helpIds: ['servings-help'], error: servingsError })
 	);
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
+	let sourceName = $derived(cleanRecipeSourceName(recipe.sourceName));
+	let sourceUrl = $derived(safeRecipeSourceUrl(recipe.source));
 	let nutritionMultiplier = $derived(
 		nutritionMultiplierFor(nutritionMode, recipe.servings, activeServings)
 	);
@@ -166,6 +178,20 @@
 		rate(nextStar);
 		starButtons[nextStar - 1]?.focus();
 	}
+
+	function normalizeFacetKey(value: string): string {
+		return value.trim().replace(/\s+/g, ' ').toLowerCase();
+	}
+
+	function isCuisineActive(cuisine: string): boolean {
+		const target = normalizeFacetKey(cuisine);
+		return Boolean(target) && normalizeFacetKey(activeCuisine) === target;
+	}
+
+	function isTagActive(tag: string): boolean {
+		const target = normalizeFacetKey(tag);
+		return Boolean(target) && activeTags.some((entry) => normalizeFacetKey(entry) === target);
+	}
 </script>
 
 <ModalDialog
@@ -183,7 +209,14 @@
 	></div>
 	<div class="detail-body">
 		{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
-				{[recipe.cuisine, recipe.difficulty].filter(Boolean).join(' · ')}
+				{#if recipe.cuisine.trim()}<button
+						type="button"
+						class="cuisine-badge"
+						class:active={isCuisineActive(recipe.cuisine)}
+						aria-pressed={isCuisineActive(recipe.cuisine)}
+						onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
+					>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
+					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 			</div>{/if}
 		<h2>{recipe.title}</h2>
 		<p class="muted">{recipe.description}</p>
@@ -200,7 +233,15 @@
 		</div>
 		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 				{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-				{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+				{#each recipe.tags as tag}<li>
+						<button
+							type="button"
+							class="recipe-badge"
+							class:active={isTagActive(tag)}
+							aria-pressed={isTagActive(tag)}
+							onclick={() => filterByTag?.(tag)}>{tag}</button
+						>
+					</li>{/each}
 			</ul>{/if}
 		<div class="detail-actions">
 			<button
@@ -514,7 +555,8 @@
 					>{/if}
 			</div>
 		</div>
-		{#if recipe.source}<a class="source-link" href={recipe.source} target="_blank" rel="noreferrer"
+		{#if sourceName}<p class="muted recipe-source-credit">Source: {sourceName}</p>{/if}
+		{#if sourceUrl}<a class="source-link" href={sourceUrl} target="_blank" rel="noreferrer"
 				>View original recipe <ArrowUpRight size={15} /></a
 			>{/if}
 		<StatusRegion modal />
@@ -540,6 +582,14 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.recipe-source-credit {
+		margin: 20px 0 0;
+		font-size: 14px;
+		overflow-wrap: anywhere;
+	}
+	.recipe-source-credit + .source-link {
+		margin-top: 8px;
 	}
 	.conflict-banner {
 		padding: 14px 16px;
