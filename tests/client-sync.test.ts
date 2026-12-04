@@ -2097,9 +2097,25 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 			})
 		);
 	}
+	// First tick after sibling slots appear invalidates the fast path once and reconciles all 7 sibling writes;
+	// subsequent 66 idle ticks (even as foreign writer leases renew) run 0 safeParse and 0 structuredClone calls.
+	const initialMultiReconcile = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(initialMultiReconcile.safeParses > 0);
+	assert.equal(tabA.controller.snapshot()?.local.shopping.length, 8);
+
 	const multiIdle = measureRefreshWork(() => {
 		for (let tick = 0; tick < 66; tick += 1) {
 			clock += 30_000;
+			storage.setItem(
+				'flavorithm-writer-lease:v1:writer-peer-1',
+				JSON.stringify({
+					ownerId: 'foreign-owner-1',
+					updatedAt: clock,
+					expiresAt: clock + 10_000_000
+				})
+			);
 			tabA.controller.refreshLease();
 		}
 	});
@@ -2171,9 +2187,9 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	);
 
 	// Subsequent idle ticks on folded state run zero safeParse and zero structuredClone calls,
-	// even if an unrelated peer writer modifies its own non-carrier slot.
-	const unrelatedTemplate = structuredClone(base);
-	unrelatedTemplate.pantry.push({
+	// even when foreign leases renew or a different household writes to storage.
+	const otherHouseholdTemplate = structuredClone(base);
+	otherHouseholdTemplate.pantry.push({
 		id: 'unrel',
 		name: 'salt',
 		quantity: 1,
@@ -2183,19 +2199,19 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	const foldedIdle = measureRefreshWork(() => {
 		for (let tick = 0; tick < 66; tick += 1) {
 			foldClock += 30_000;
-			unrelatedTemplate.pantry[0].quantity = tick + 1;
+			otherHouseholdTemplate.pantry[0].quantity = tick + 1;
 			foldStorage.setItem(
-				`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:unrelated-peer`,
+				`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:other-household:peer`,
 				JSON.stringify({
 					userId: user.id,
-					householdId: user.householdId,
+					householdId: 'other-household',
 					base,
-					local: unrelatedTemplate,
+					local: otherHouseholdTemplate,
 					etag: 'v1',
 					createdAt: foldClock,
 					updatedAt: foldClock,
-					writerId: 'unrelated-peer',
-					writeId: `w-unrel-${tick}`
+					writerId: 'peer',
+					writeId: `w-other-${tick}`
 				})
 			);
 			tabFoldA.controller.refreshLease();
@@ -2203,6 +2219,40 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	});
 	assert.equal(foldedIdle.safeParses, 0);
 	assert.equal(foldedIdle.clones, 0);
+
+	// Conversely, when a same-household sibling writes a pending slot, storage invalidates the fast path,
+	// reconciles the pending sibling write alongside the folded carrier, and re-caches for subsequent idle ticks.
+	writePendingJournal(foldStorage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local: otherHouseholdTemplate,
+		etag: 'v1',
+		createdAt: foldClock + 5,
+		updatedAt: foldClock + 5,
+		writerId: 'same-household-sibling',
+		writeId: 'w-sib-1'
+	});
+	const siblingInvalidated = measureRefreshWork(() => {
+		tabFoldA.controller.refreshLease();
+	});
+	assert.ok(siblingInvalidated.safeParses > 0);
+	assert.deepEqual(
+		tabFoldA.controller
+			.snapshot()
+			?.local.shopping.map((item) => item.id)
+			.sort(),
+		['fa', 'fb', 'fc']
+	);
+	assert.equal(tabFoldA.controller.snapshot()?.local.pantry[0]?.id, 'unrel');
+	const postSiblingIdle = measureRefreshWork(() => {
+		for (let tick = 0; tick < 10; tick += 1) {
+			foldClock += 30_000;
+			tabFoldA.controller.refreshLease();
+		}
+	});
+	assert.equal(postSiblingIdle.safeParses, 0);
+	assert.equal(postSiblingIdle.clones, 0);
 
 	// Unflattened multi-hop foldedFrom chain (unflat-a <- unflat-b <- unflat-c where unflat-c only lists unflat-b)
 	// caches [unflat-b, unflat-c] and skips parsing on subsequent idle ticks.
@@ -2503,7 +2553,205 @@ test('guest isolation, hidden reconcileDurable false renewal, confirmedRaw ackno
 	);
 });
 
-test('+page.svelte onMount clears uncached offline guest sync context and gates lease listeners by user and visibility', async () => {
+test('visibility and storage changes invalidate the fast path and reconcile pending sibling writes', async () => {
+	let clock = 5_000;
+	const user = makeUser('sib-reconcile-u', 'sib-reconcile-h');
+	const base = createNewUserState();
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	let currentEtag = 'v1';
+	let putCount = 0;
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(server),
+			etag: currentEtag,
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (state: AppState) => {
+			putCount += 1;
+			server = requireValidState(state);
+			currentEtag = `v${putCount + 1}`;
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	// 1. Clean signed-in tab (ownDurable === null): hidden ticks skip reconciliation, then visibilitychange -> visible
+	//    invalidates the fast path when a sibling staged a pending write and reconciles it.
+	const tabA = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-a',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	const tabB = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-b',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	tabA.controller.initialize(user, base, 'v1');
+	tabB.controller.initialize(user, base, 'v1');
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	const cleanIdle = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.equal(cleanIdle.safeParses, 0);
+	assert.equal(cleanIdle.clones, 0);
+
+	// Sibling Tab B stages an offline write while Tab A is hidden.
+	clock += 10_000;
+	const editB = structuredClone(base);
+	editB.shopping.push({
+		id: 'sib-ginger',
+		name: 'ginger',
+		quantity: 1,
+		unit: 'root',
+		checked: false
+	});
+	tabB.state = editB;
+	tabB.controller.stage(editB);
+
+	const hiddenWhileSiblingPending = measureRefreshWork(() => {
+		tabA.controller.refreshLease({ reconcileDurable: false });
+	});
+	assert.equal(hiddenWhileSiblingPending.safeParses, 0);
+	assert.equal(hiddenWhileSiblingPending.clones, 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// Becoming visible invalidates the fast path and reconciles Tab B's pending write into Tab A's status.
+	const wakeReconcileClean = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(wakeReconcileClean.safeParses > 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
+
+	// Subsequent idle ticks with Tab B's pending slot unchanged run 0 safeParse / 0 structuredClone.
+	const postSiblingCleanIdle = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.equal(postSiblingCleanIdle.safeParses, 0);
+	assert.equal(postSiblingCleanIdle.clones, 0);
+
+	// When Tab B reverts its pending write, storage change invalidates the fast path and clears Tab A's pending status.
+	clock += 5_000;
+	tabB.state = structuredClone(base);
+	tabB.controller.stage(structuredClone(base));
+	tabA.controller.refreshLease();
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// 2. Active ownDurable tab + sibling write/update + baseline acknowledgement with surviving sibling write.
+	const editA = structuredClone(base);
+	editA.pantry.push({
+		id: 'sib-chickpeas',
+		name: 'chickpeas',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+
+	// Sibling Tab B stages a disjoint shopping item while Tab A is on the fast path.
+	clock += 5_000;
+	tabB.state = editB;
+	tabB.controller.stage(editB);
+	const storageChangedWithOwn = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(storageChangedWithOwn.safeParses > 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+	assert.equal(tabA.controller.snapshot()?.local.pantry[0]?.id, 'sib-chickpeas');
+	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
+
+	// Sync chickpeas + ginger via Tab B, then have Tab C stage a new offline sibling write ('sib-lime')
+	// BEFORE Tab A wakes from hidden: Tab A acknowledges its own write AND still reconciles 'sib-lime'!
+	await tabB.controller.sync();
+	assert.equal(currentEtag, 'v2');
+	clock += 5_000;
+	const tabC = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-c',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	assert.equal(tabC.controller.restore(user), true);
+	const editC = structuredClone(tabC.state);
+	editC.shopping.push({
+		id: 'sib-lime',
+		name: 'lime',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	tabA.controller.refreshLease({ reconcileDurable: false });
+	const ackWithSurvivingSibling = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(ackWithSurvivingSibling.safeParses > 0);
+	assert.equal(
+		tabA.statuses.at(-1)?.pending,
+		true,
+		'acknowledging ownDurable must still keep pending true when a sibling slot remains unsynced'
+	);
+	await tabA.controller.sync();
+	assert.deepEqual(server.shopping.map((item) => item.id).sort(), ['sib-ginger', 'sib-lime']);
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// 3. Evicted ownDurable slot while a sibling write is also pending reconciles both on wake.
+	tabB.controller.initialize(user, server, currentEtag);
+	const editA2 = structuredClone(server);
+	editA2.pantry.push({
+		id: 'sib-tahini',
+		name: 'tahini',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	tabA.state = editA2;
+	tabA.controller.stage(editA2);
+
+	clock += 5_000;
+	const editB2 = structuredClone(server);
+	editB2.shopping.push({
+		id: 'sib-parsley',
+		name: 'parsley',
+		quantity: 1,
+		unit: 'bunch',
+		checked: false
+	});
+	tabB.state = editB2;
+	tabB.controller.stage(editB2);
+
+	const slotAKey = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:sib-tab-a`;
+	storage.removeItem(slotAKey);
+	tabA.controller.refreshLease();
+	assert.ok(
+		storage.getItem(slotAKey),
+		'vanished ownDurable slot must be re-staged alongside sibling'
+	);
+	await tabA.controller.sync();
+	assert.deepEqual(server.pantry.map((item) => item.id).sort(), ['sib-chickpeas', 'sib-tahini']);
+	assert.deepEqual(server.shopping.map((item) => item.id).sort(), [
+		'sib-ginger',
+		'sib-lime',
+		'sib-parsley'
+	]);
+});
+
+test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recovery untouched, and reconciles sibling writes on visibility change', async () => {
 	const nodeRequire = createRequire(import.meta.url);
 	const svelteClient = nodeRequire('svelte/internal/client') as {
 		effect_root: (fn: () => void) => () => void;
@@ -2515,7 +2763,7 @@ test('+page.svelte onMount clears uncached offline guest sync context and gates 
 	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
 	const hookedScript =
 		rawPageSource.slice(0, instanceEnd) +
-		`\n;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });\n` +
+		`\n;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });\n` +
 		rawPageSource.slice(instanceEnd, scriptEnd);
 	const clientScriptJs = ts.transpileModule(
 		compile(hookedScript, {
@@ -2543,6 +2791,8 @@ test('+page.svelte onMount clears uncached offline guest sync context and gates 
 		let pageApi!: {
 			readonly user: User | null;
 			readonly syncReady: boolean;
+			readonly pendingSync: boolean;
+			seedVerifiedTab: (nextUser: User, nextState: AppState) => void;
 			stageOffline: (next: AppState) => void;
 		};
 
@@ -2777,9 +3027,29 @@ test('+page.svelte onMount clears uncached offline guest sync context and gates 
 		assert.equal(journalKeys.length, 1);
 		const slotKey = journalKeys[0];
 
-		// Remove slot while hidden: 30s timer renews lease with { reconcileDurable: false } and skips re-staging.
+		// Remove own slot and add a pending sibling slot while hidden: 30s timer renews lease with { reconcileDurable: false }
+		// and defers re-staging and sibling reconciliation until visible.
 		authedMount.setVisibility('hidden');
 		authedMount.storage.removeItem(slotKey);
+		const siblingState = structuredClone(base);
+		siblingState.pantry.push({
+			id: 'page-sib-p1',
+			name: 'oregano',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry'
+		});
+		writePendingJournal(authedMount.storage, {
+			userId: user.id,
+			householdId: user.householdId,
+			base,
+			local: siblingState,
+			etag: 'v1',
+			createdAt: Date.now() + 10,
+			updatedAt: Date.now() + 10,
+			writerId: 'page-sibling-writer',
+			writeId: 'w-page-sib-1'
+		});
 		const hiddenTimerWork = measureRefreshWork(() => {
 			authedMount.intervals[0]();
 		});
@@ -2787,15 +3057,44 @@ test('+page.svelte onMount clears uncached offline guest sync context and gates 
 		assert.equal(hiddenTimerWork.clones, 0);
 		assert.equal(authedMount.storage.getItem(slotKey), null);
 
-		// Visible 30s timer passes { reconcileDurable: true } and re-stages the vanished slot; subsequent visible tick is 0-parse/0-clone.
+		// visibilitychange -> visible invalidates the deferred fast path, re-stages the vanished slot,
+		// and reconciles the pending sibling write; subsequent visible timer tick is 0-parse/0-clone.
 		authedMount.setVisibility('visible');
-		authedMount.intervals[0]();
+		authedMount.emitDocument('visibilitychange');
 		assert.ok(authedMount.storage.getItem(slotKey));
+		assert.equal(authedMount.pageApi.pendingSync, true);
 		const visibleIdleWork = measureRefreshWork(() => {
 			authedMount.intervals[0]();
 		});
 		assert.equal(visibleIdleWork.safeParses, 0);
 		assert.equal(visibleIdleWork.clones, 0);
+
+		// Clear own slot cleanly, go hidden while only a sibling write appears, then verify visibilitychange
+		// reconciles the sibling write into pendingSync even when ownDurable is null.
+		authedMount.pageApi.stageOffline(structuredClone(base));
+		authedMount.storage.removeItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:page-sibling-writer`
+		);
+		authedMount.emitDocument('visibilitychange');
+		assert.equal(authedMount.pageApi.pendingSync, false);
+
+		authedMount.setVisibility('hidden');
+		writePendingJournal(authedMount.storage, {
+			userId: user.id,
+			householdId: user.householdId,
+			base,
+			local: siblingState,
+			etag: 'v1',
+			createdAt: Date.now() + 20,
+			updatedAt: Date.now() + 20,
+			writerId: 'page-sibling-writer-2',
+			writeId: 'w-page-sib-2'
+		});
+		authedMount.intervals[0]();
+		assert.equal(authedMount.pageApi.pendingSync, false);
+		authedMount.setVisibility('visible');
+		authedMount.emitDocument('visibilitychange');
+		assert.equal(authedMount.pageApi.pendingSync, true);
 
 		// pagehide releases lease and pageshow re-acquires it cleanly.
 		authedMount.emitWindow('pagehide');
@@ -2812,6 +3111,37 @@ test('+page.svelte onMount clears uncached offline guest sync context and gates 
 		);
 	} finally {
 		authedMount.cleanup();
+	}
+
+	// Case 3: A verified tab retains its user and sync context when a startup /api/auth request fails
+	// without flavorithm-last-account (startup auth recovery left untouched for #107/#203/#209).
+	const delayedAuth = deferred<Response>();
+	const verifiedMount = mountPageHarness({
+		onLine: true,
+		fetch: () => delayedAuth.promise
+	});
+	try {
+		verifiedMount.pageApi.seedVerifiedTab(user, structuredClone(base));
+		const verifiedEdit = structuredClone(base);
+		verifiedEdit.shopping.push({
+			id: 'verified-keep',
+			name: 'rosemary',
+			quantity: 1,
+			unit: 'sprig',
+			checked: false
+		});
+		verifiedMount.pageApi.stageOffline(verifiedEdit);
+		assert.equal(verifiedMount.pageApi.user?.id, user.id);
+		assert.equal(verifiedMount.pageApi.syncReady, true);
+		assert.equal(verifiedMount.pageApi.pendingSync, true);
+
+		delayedAuth.reject(new Error('Transient auth failure'));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(verifiedMount.pageApi.user?.id, user.id);
+		assert.equal(verifiedMount.pageApi.syncReady, true);
+		assert.equal(verifiedMount.pageApi.pendingSync, true);
+	} finally {
+		verifiedMount.cleanup();
 	}
 });
 

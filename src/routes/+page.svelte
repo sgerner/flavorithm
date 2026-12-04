@@ -1958,7 +1958,6 @@
 					clearManagedIdentity();
 					renewManagedSession(error);
 				} else {
-					let restoredCachedAccount = false;
 					try {
 						const cached = JSON.parse(localStorage.getItem('flavorithm-last-account') || 'null');
 						if (cached?.id && cached?.householdId) {
@@ -1969,13 +1968,8 @@
 							kitchenLoaded = true;
 							kitchenSync?.restore(cached);
 							if (online) kitchenSync?.failLoad((error as Error).message);
-							restoredCachedAccount = true;
 						}
 					} catch {}
-					if (!restoredCachedAccount) {
-						user = null;
-						kitchenSync?.clearContext();
-					}
 				}
 				syncing = false;
 				notify(
@@ -2023,15 +2017,13 @@
 			kitchenSync?.releaseLease();
 		};
 		const refreshSyncLease = () => {
-			if (user && document.visibilityState === 'visible') kitchenSync?.refreshLease();
+			if (document.visibilityState === 'visible') kitchenSync?.refreshLease();
 		};
 		const restoreSyncLease = () => {
-			if (user) kitchenSync?.refreshLease();
+			kitchenSync?.refreshLease();
 		};
 		const leaseRefreshTimer = window.setInterval(() => {
-			if (user) {
-				kitchenSync?.refreshLease({ reconcileDurable: document.visibilityState === 'visible' });
-			}
+			kitchenSync?.refreshLease({ reconcileDurable: document.visibilityState === 'visible' });
 		}, 30_000);
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
