@@ -160,13 +160,14 @@
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
-		filterTabScrollTarget,
-		filterTabsOverflow,
 		finalizeManualRecipe,
 		hasActiveRecipeFilters,
 		insertRecipes,
 		MAX_RECIPES,
-		resetRecipeFilterState
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		resetRecipeFilterState,
+		scrollActiveFilterTab
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -279,7 +280,9 @@
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
 	let kitchenSync = $state<ReturnType<typeof createKitchenSync> | undefined>(undefined);
-	let unhydratedReadOnly = $derived(Boolean(user && kitchenSync) && !syncEditable);
+	let unhydratedReadOnly = $derived(
+		Boolean(user && kitchenSync && typeof kitchenSync.canEdit === 'function') && !syncEditable
+	);
 	function guardKitchenMutation(): boolean {
 		if (!unhydratedReadOnly) return true;
 		notify('Your kitchen has not finished loading. Retry sync before making changes.');
@@ -290,11 +293,11 @@
 			hasDetachedRecovery = false;
 			return;
 		}
-		hasDetachedRecovery = Boolean(kitchenSync?.hasDetachedRecovery(owner));
+		hasDetachedRecovery = Boolean(kitchenSync?.hasDetachedRecovery?.(owner));
 	}
 	function detachFormerHousehold(previous: Pick<User, 'id' | 'householdId'> | null | undefined) {
 		if (!previous) return;
-		if (kitchenSync) {
+		if (typeof kitchenSync?.detachHousehold === 'function') {
 			kitchenSync.detachHousehold(previous);
 		} else {
 			const store = safeBrowserStorage('localStorage');
@@ -305,7 +308,7 @@
 	function discardRecoveryData() {
 		const currentUser = user ? ($state.snapshot(user) as User) : null;
 		if (!currentUser) return;
-		kitchenSync?.discardDetachedRecovery(undefined, currentUser);
+		kitchenSync?.discardDetachedRecovery?.(undefined, currentUser);
 		const store = safeBrowserStorage('localStorage');
 		if (store) clearDetachedHouseholdRecovery(store, currentUser);
 		refreshDetachedRecoveryFlag(currentUser);
@@ -319,17 +322,50 @@
 	let showHiddenRecipes = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
-	let filterOverflow = $state({ left: false, right: false });
+	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
 	function syncFilterOverflow() {
-		if (!filterTabs) {
-			filterOverflow = { left: false, right: false };
-			return;
-		}
-		filterOverflow = filterTabsOverflow({
-			scrollLeft: filterTabs.scrollLeft,
-			clientWidth: filterTabs.clientWidth,
-			scrollWidth: filterTabs.scrollWidth
+		filterOverflow = measureFilterTabsOverflow(filterTabs);
+	}
+	function bindFilterTabsStrip(options: {
+		getContainer: () => HTMLDivElement | null;
+		getTargetKey: () => string | null;
+		datasetKey: 'filter' | 'category';
+		syncOverflow: () => void;
+		resetOverflow: () => void;
+	}) {
+		$effect(() => {
+			const container = options.getContainer();
+			const targetKey = options.getTargetKey();
+			if (!container || targetKey === null) return;
+			let cancelled = false;
+			void tick().then(() => {
+				if (cancelled || options.getContainer() !== container) return;
+				scrollActiveFilterTab(container, {
+					datasetKey: options.datasetKey,
+					targetKey,
+					reducedMotion: prefersReducedMotion()
+				});
+				options.syncOverflow();
+			});
+			return () => {
+				cancelled = true;
+			};
+		});
+		$effect(() => {
+			const container = options.getContainer();
+			if (!container || typeof window === 'undefined') {
+				options.resetOverflow();
+				return;
+			}
+			return observeFilterTabsOverflow(container, options.syncOverflow, {
+				isCurrent: () => options.getContainer() === container,
+				env: {
+					window,
+					document: typeof document !== 'undefined' ? document : undefined,
+					ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+				}
+			});
 		});
 	}
 	function resetRecipeFilters() {
@@ -340,64 +376,27 @@
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentFilter = filter;
-		const currentHidden = showHiddenRecipes;
-		const preferred = lastActivePill;
-		const container = filterTabs;
-		if ((currentPage !== 'discover' && currentPage !== 'saved') || !container) return;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || filterTabs !== container) return;
-			const targetKey =
-				preferred === 'hidden' && currentHidden
-					? 'hidden'
-					: currentFilter !== DEFAULT_RECIPE_FILTER
-						? currentFilter
-						: currentHidden
-							? 'hidden'
-							: DEFAULT_RECIPE_FILTER;
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.filter === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncFilterOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = filterTabs;
-		if (!container || typeof window === 'undefined') return;
-		syncFilterOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncFilterOverflow()) : null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncFilterOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (filterTabs === container) syncFilterOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncFilterOverflow);
-		};
+	bindFilterTabsStrip({
+		getContainer: () => filterTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentFilter = filter;
+			const currentHidden = showHiddenRecipes;
+			const preferred = lastActivePill;
+			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
+			return preferred === 'hidden' && currentHidden
+				? 'hidden'
+				: currentFilter !== DEFAULT_RECIPE_FILTER
+					? currentFilter
+					: currentHidden
+						? 'hidden'
+						: DEFAULT_RECIPE_FILTER;
+		},
+		datasetKey: 'filter',
+		syncOverflow: syncFilterOverflow,
+		resetOverflow: () => {
+			filterOverflow = measureFilterTabsOverflow(null);
+		}
 	});
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
@@ -946,9 +945,8 @@
 				previousUser.householdId !== nextUser.householdId
 			) {
 				detachFormerHousehold(previousUser);
-			} else {
-				kitchenSync?.clearContext();
 			}
+			kitchenSync?.clearContext?.();
 			clearVoiceSession();
 			pantryInput = '';
 			importSession = emptyImportSession();
@@ -973,7 +971,7 @@
 				showStarter = false;
 				kitchenSync?.prepare(snapshotUser);
 				kitchenLoaded = true;
-				if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
+				if (kitchenSync?.hasConfirmedBaseline?.()) saveLastAccount(snapshotUser);
 				try {
 					const latest =
 						hydrate && 'state' in data
@@ -999,7 +997,7 @@
 			showStarter = false;
 			kitchenSync?.prepare(snapshotUser);
 			kitchenLoaded = true;
-			if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
+			if (kitchenSync?.hasConfirmedBaseline?.()) saveLastAccount(snapshotUser);
 			try {
 				const latest =
 					hydrate && 'state' in data
@@ -1111,74 +1109,25 @@
 		)
 	);
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
-	let pantryCategoryOverflow = $state({ left: false, right: false });
+	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 	function syncPantryCategoryOverflow() {
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentCategory = pantryCategory;
-		const _categories = pantryCategories;
-		const container = pantryCategoryTabs;
-		if (currentPage !== 'pantry' || !container) return;
-		void _categories;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || pantryCategoryTabs !== container) return;
-			const targetKey = currentCategory.trim().toLowerCase() || 'all';
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.category === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncPantryCategoryOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = pantryCategoryTabs;
-		if (!container || typeof window === 'undefined') {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
+	bindFilterTabsStrip({
+		getContainer: () => pantryCategoryTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentCategory = pantryCategory;
+			const categories = pantryCategories;
+			if (currentPage !== 'pantry') return null;
+			void categories.length;
+			return currentCategory.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'category',
+		syncOverflow: syncPantryCategoryOverflow,
+		resetOverflow: () => {
+			pantryCategoryOverflow = measureFilterTabsOverflow(null);
 		}
-		syncPantryCategoryOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined'
-				? new ResizeObserver(() => syncPantryCategoryOverflow())
-				: null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncPantryCategoryOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncPantryCategoryOverflow);
-		};
 	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
@@ -4306,6 +4255,10 @@
 		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.');
 	}
+	function clearActiveInvite() {
+		currentInviteId = '';
+		inviteCode = '';
+	}
 	function applyHouseholdRoster(data: {
 		members?: HouseholdMember[];
 		invites?: HouseholdInvite[];
@@ -4318,14 +4271,24 @@
 			currentInviteId &&
 			!householdInvites.some((invite) => invite.inviteId === currentInviteId)
 		) {
-			currentInviteId = '';
-			inviteCode = '';
+			clearActiveInvite();
 		}
 	}
 	async function refreshHousehold() {
 		const data = await request('/api/household');
 		applyHouseholdRoster(data);
 		return data;
+	}
+	async function runHouseholdMutation(action: () => Promise<unknown>) {
+		householdBusy = true;
+		error = '';
+		try {
+			await action();
+		} catch (e) {
+			error = (e as Error).message;
+		} finally {
+			householdBusy = false;
+		}
 	}
 	async function household() {
 		mobileNav = false;
@@ -4334,49 +4297,28 @@
 			return;
 		}
 		modal = 'household';
-		error = '';
-		householdBusy = true;
-		try {
-			await refreshHousehold();
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		await runHouseholdMutation(refreshHousehold);
 	}
 	async function invite() {
 		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
+		await runHouseholdMutation(async () => {
 			const result = await request('/api/household', { action: 'createInvite' });
 			inviteCode = result.inviteCode;
 			currentInviteId = result.inviteId;
 			await refreshHousehold();
 			notify('Invite ready. Share it with someone you cook with.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function revokeInvite(inviteId: string) {
 		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
+		await runHouseholdMutation(async () => {
 			await request('/api/household', { action: 'revokeInvite', inviteId });
 			if (currentInviteId === inviteId) {
-				currentInviteId = '';
-				inviteCode = '';
+				clearActiveInvite();
 			}
 			await refreshHousehold();
 			notify('Invitation revoked.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	function askRemoveMember(member: HouseholdMember) {
 		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
@@ -4387,22 +4329,17 @@
 	}
 	async function confirmRemoveMember() {
 		if (householdBusy || !canManageHousehold || !memberToRemove) return;
-		householdBusy = true;
-		error = '';
-		try {
+		const memberId = memberToRemove.id;
+		await runHouseholdMutation(async () => {
 			await request('/api/household', {
 				action: 'removeMember',
-				memberId: memberToRemove.id
+				memberId
 			});
 			await refreshHousehold();
 			modal = 'household';
 			memberToRemove = null;
 			notify('Member removed from the household.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
+		});
 	}
 	async function openLeaveHousehold() {
 		if (householdBusy) return;
@@ -4428,6 +4365,57 @@
 			householdBusy = false;
 		}
 	}
+	async function executeHouseholdTransition(
+		mutateHousehold: () => Promise<{
+			user?: User | null;
+			state?: AppState | null;
+			etag?: string | null;
+			members?: HouseholdMember[];
+			invites?: HouseholdInvite[];
+			canManage?: boolean;
+		}>,
+		afterMutated?: () => void
+	) {
+		let mutated = false;
+		syncing = true;
+		try {
+			clearTimeout(saveTimer);
+			await flushKitchen();
+			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
+			await runHouseholdTransition({
+				mutateHousehold,
+				onMutated: () => {
+					mutated = true;
+					detachFormerHousehold(previousHousehold);
+					kitchenSync?.clearContext?.();
+					clearPendingAIState();
+					clearAIConnectionState();
+					clearHouseholdViewState();
+					stateEtag = null;
+					kitchen = createUnhydratedState();
+					joinCode = '';
+					clearActiveInvite();
+					afterMutated?.();
+				},
+				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					user = nextUser;
+					showStarter = false;
+					kitchenLoaded = true;
+					adoptKitchen(state, etag);
+					refreshDetachedRecoveryFlag(nextUser);
+				},
+				refreshAuth,
+				fetchState: () => request('/api/state'),
+				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+				applyRoster: applyHouseholdRoster
+			});
+		} catch (e) {
+			if (mutated) modal = 'household';
+			throw e;
+		} finally {
+			syncing = false;
+		}
+	}
 	async function join(eventOrConfirm?: SubmitEvent | boolean) {
 		if (
 			eventOrConfirm &&
@@ -4448,61 +4436,29 @@
 		}
 		formSubmitted = false;
 		householdBusy = true;
-		let joinedHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
-			await runHouseholdTransition({
-				mutateHousehold: () =>
-					request('/api/household', {
-						action: 'join',
-						code: joinCode.trim(),
-						...(confirmed ? { confirmReplace: true } : {})
-					}),
-				onMutated: () => {
-					joinedHousehold = true;
-					detachFormerHousehold(previousHousehold);
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					kitchen = createUnhydratedState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
-				},
-				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
-					user = nextUser;
-					showStarter = false;
-					kitchenLoaded = true;
-					adoptKitchen(state, etag);
-				},
-				refreshAuth: () => refreshAuth({ hydrate: true }),
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
+			await executeHouseholdTransition(() =>
+				request('/api/household', {
+					action: 'join',
+					code: joinCode.trim(),
+					...(confirmed ? { confirmReplace: true } : {})
+				})
+			);
 			modal = 'household';
-			syncing = false;
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
-			syncing = false;
 			const err = e as Error & { status?: number; code?: string };
 			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
 				error = '';
 				modal = 'confirmJoin';
 				return;
 			}
-			if (joinedHousehold) modal = 'household';
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
 				focusFirstInvalid(dialogFormEl);
 			}
 		} finally {
-			syncing = false;
 			householdBusy = false;
 		}
 	}
@@ -4581,10 +4537,7 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
-		if (modal === 'household') {
-			inviteCode = '';
-			currentInviteId = '';
-		}
+		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
@@ -5097,47 +5050,18 @@
 		busy = true;
 		householdBusy = true;
 		error = '';
-		let leftHousehold = false;
 		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
-			await runHouseholdTransition({
-				mutateHousehold: () => request('/api/household', { action: 'leave' }),
-				onMutated: () => {
-					leftHousehold = true;
-					detachFormerHousehold(previousHousehold);
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					kitchen = createUnhydratedState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
+			await executeHouseholdTransition(
+				() => request('/api/household', { action: 'leave' }),
+				() => {
 					memberToRemove = null;
-				},
-				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
-					user = nextUser;
-					showStarter = false;
-					kitchenLoaded = true;
-					adoptKitchen(state, etag);
-				},
-				refreshAuth: () => refreshAuth({ hydrate: true }),
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
-			syncing = false;
+				}
+			);
 			modal = '';
 			notify('You now have your own kitchen.');
 		} catch (e) {
-			syncing = false;
-			if (leftHousehold) modal = 'household';
 			error = (e as Error).message;
 		} finally {
-			syncing = false;
 			busy = false;
 			householdBusy = false;
 		}
@@ -5948,7 +5872,7 @@
 											(pantryCategory =
 												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-											class="category-count"
+											class="filter-count"
 											>{category.count}<span class="visually-hidden"
 												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 											></span
@@ -8040,12 +7964,6 @@
 	.pantry-categories :global(button) {
 		min-width: 44px;
 		min-height: 44px;
-	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
