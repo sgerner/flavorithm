@@ -35,6 +35,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -122,8 +123,8 @@ function injectPageHook(svelteSource: string): string {
 		get pendingSync() { return pendingSync; },
 		get syncReady() { return syncReady; },
 		get syncErrors() { return syncErrors; },
-		get toast() { return toast; },
-		get toastVersion() { return toastVersion; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get toastVersion() { return statusStore.state.version; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
 		get selected() { return selected; },
@@ -166,6 +167,8 @@ function injectPageHook(svelteSource: string): string {
 		saveRecipe,
 		openNewRecipe,
 		openRecipeEditor,
+		openDuplicateRecipe,
+		shareRecipe,
 		openImport,
 		openPantryPhotoScan,
 		openButlerControl,
@@ -224,7 +227,7 @@ type SessionPageApi = {
 	readonly passwordError: string;
 	request: (url: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<any>;
 	ai: (action: string, extra?: Record<string, unknown>, signal?: AbortSignal) => Promise<any>;
-	loadModelCatalog: (connectionsTask?: Promise<void>) => Promise<void>;
+	loadModelCatalog: (connectionsTask?: Promise<void>, force?: boolean) => Promise<void>;
 	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
 	refreshAuth: () => Promise<any>;
 	reconnectKitchen: () => Promise<void>;
@@ -240,6 +243,8 @@ type SessionPageApi = {
 	saveRecipe: (id: string) => void;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: AppState['recipes'][number]) => void;
+	openDuplicateRecipe: (recipe: AppState['recipes'][number]) => void;
+	shareRecipe: (recipe: AppState['recipes'][number]) => Promise<void>;
 	openImport: () => void;
 	openPantryPhotoScan: () => void;
 	openButlerControl: () => void;
@@ -491,6 +496,7 @@ function createPageInstance(
 		}
 	);
 	let api!: SessionPageApi;
+	const instanceStatusStore = statusMod.createStatusStore();
 
 	const modMap: Record<string, unknown> = {
 		svelte: {
@@ -545,6 +551,24 @@ function createPageInstance(
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/status.ts': {
+			...statusMod,
+			statusStore: instanceStatusStore,
+			setStatusDomEnv: instanceStatusStore.setDomEnv,
+			announce: instanceStatusStore.announce,
+			announceDeferred: instanceStatusStore.announceDeferred,
+			setStatusOwner: instanceStatusStore.setOwner,
+			notifyStatus: instanceStatusStore.notify,
+			dismissToast: instanceStatusStore.dismissToast,
+			runToastUndo: instanceStatusStore.runToastUndo,
+			isFocusInToast: instanceStatusStore.isFocusInToast,
+			rememberToastReturnFocus: instanceStatusStore.rememberToastReturnFocus,
+			handleToastWindowFocusIn: instanceStatusStore.handleWindowFocusIn,
+			trackToastClearance: instanceStatusStore.trackToastClearance,
+			setToastHovered: instanceStatusStore.setToastHovered,
+			setToastFocused: instanceStatusStore.setToastFocused,
+			resetStatus: instanceStatusStore.reset
+		},
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -602,6 +626,7 @@ function createPageInstance(
 		decodeURIComponent,
 		crypto,
 		console,
+		queueMicrotask,
 		setTimeout: (_fn: () => void, ms?: number) => {
 			const id = nextTimerId++;
 			activeTimers.add(id);
@@ -686,9 +711,13 @@ function createPageInstance(
 	};
 
 	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffectRoot = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
+	const dispose = () => {
+		instanceStatusStore.reset();
+		disposeEffectRoot();
+	};
 	svelteClient.flush();
 
 	return {
@@ -867,6 +896,14 @@ function createPageInstance(
 			api.openRecipeEditor(recipe);
 			svelteClient.flush();
 		},
+		openDuplicateRecipe(recipe: AppState['recipes'][number]) {
+			api.openDuplicateRecipe(recipe);
+			svelteClient.flush();
+		},
+		async shareRecipe(recipe: AppState['recipes'][number]) {
+			await api.shareRecipe(recipe);
+			await settleAsyncWork();
+		},
 		openImport() {
 			api.openImport();
 			svelteClient.flush();
@@ -938,6 +975,7 @@ function createPageInstance(
 				}).body;
 			} finally {
 				delete (globalThis as any).__ssrSessionPageOverride;
+				statusMod.resetStatus();
 			}
 		},
 		async saveAccountProfile(args: { name: string; email: string; currentPassword?: string }) {
@@ -1270,6 +1308,17 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		app.openNewRecipe();
 		assert.equal(app.editingRecipe, null);
 		assert.equal(app.modal, 'auth');
+
+		app.modal = '';
+		app.openDuplicateRecipe(app.kitchen.recipes[0]);
+		assert.equal(app.editingRecipe, null);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+
+		app.modal = '';
+		await app.shareRecipe(app.kitchen.recipes[0]);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, 'Sign in again to share recipes.');
 
 		app.modal = '';
 		app.openImport();
