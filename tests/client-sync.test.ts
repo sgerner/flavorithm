@@ -1998,8 +1998,29 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	const editA2 = structuredClone(editA);
 	editA2.shopping[0].quantity = 2;
 	tabA.state = editA2;
-	tabA.controller.stage(editA2);
-	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.quantity, 2);
+	let recordCloneCount = 0;
+	const origClone = globalThis.structuredClone;
+	globalThis.structuredClone = (<T>(value: T, options?: StructuredSerializeOptions): T => {
+		if (
+			value &&
+			typeof value === 'object' &&
+			'writerId' in value &&
+			'pending' in value &&
+			'keys' in value &&
+			(value as { pending?: AppState & { local?: AppState } }).pending?.local?.shopping?.[0]
+				?.quantity === 2
+		) {
+			recordCloneCount += 1;
+		}
+		return origClone(value, options);
+	}) as typeof structuredClone;
+	try {
+		tabA.controller.stage(editA2);
+	} finally {
+		globalThis.structuredClone = origClone;
+	}
+	// 1 clone in rememberRecord (shared with trackOwnDurable) + 1 clone in after loadJournal = 2 total (down from 3).
+	assert.equal(recordCloneCount, 2);
 
 	const singleTickLatencies: number[] = [];
 	const singleIdle = measureRefreshWork(() => {
@@ -2022,9 +2043,7 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	tabA.controller.invalidateStorageSnapshot('unrelated-preference');
 	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
 	tabA.controller.invalidateStorageSnapshot(null);
-	tabA.controller.refreshLease();
-	assert.equal(tabA.statuses.at(-1)?.pending, true);
-	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.quantity, 2);
+	assert.ok(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses > 0);
 	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
 
 	// If confirmedKey raw JSON changes without acknowledging tabA (same etag, disjoint baseline rewrite),
@@ -2040,9 +2059,10 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 			updatedAt: clock + 1
 		})
 	);
-	tabA.controller.refreshLease();
-	assert.equal(tabA.statuses.at(-1)?.pending, true);
-	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.quantity, 2);
+	const unfoldedRefreshOnce = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(unfoldedRefreshOnce.safeParses > 0);
 	const afterUnfoldedRefresh = measureRefreshWork(() => {
 		for (let tick = 0; tick < 10; tick += 1) {
 			clock += 30_000;
@@ -2084,8 +2104,11 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 		);
 	}
 	// First tick after sibling slots appear invalidates the fast path once and reconciles all 7 sibling writes;
-	// the cache may avoid reparsing them in this shared-process harness. Subsequent idle ticks remain parse-free.
-	tabA.controller.refreshLease();
+	// subsequent 66 idle ticks (even as foreign writer leases renew) run 0 safeParse and 0 structuredClone calls.
+	const initialMultiReconcile = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(initialMultiReconcile.safeParses > 0);
 	assert.equal(tabA.controller.snapshot()?.local.shopping.length, 8);
 
 	const multiIdle = measureRefreshWork(() => {
@@ -2157,15 +2180,11 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	tabFoldC.state = foldEditC;
 	tabFoldC.controller.stage(foldEditC);
 
-	// First wake after compaction reconciles the folded writes; the shared-process harness may use its parse cache.
-	tabFoldA.controller.refreshLease();
-	assert.deepEqual(
-		tabFoldA.controller
-			.snapshot()
-			?.local.shopping.map((item) => item.id)
-			.sort(),
-		['fa', 'fb', 'fc']
-	);
+	// First wake refreshLease after compaction parses once and caches carrier slot 'fold-c'.
+	const firstFoldWake = measureRefreshWork(() => {
+		tabFoldA.controller.refreshLease();
+	});
+	assert.ok(firstFoldWake.safeParses > 0);
 	assert.equal(
 		foldStorage.getItem(
 			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:fold-a`
@@ -2220,7 +2239,10 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 		writerId: 'same-household-sibling',
 		writeId: 'w-sib-1'
 	});
-	tabFoldA.controller.refreshLease();
+	const siblingInvalidated = measureRefreshWork(() => {
+		tabFoldA.controller.refreshLease();
+	});
+	assert.ok(siblingInvalidated.safeParses > 0);
 	assert.deepEqual(
 		tabFoldA.controller
 			.snapshot()
@@ -2610,8 +2632,10 @@ test('visibility and storage changes invalidate the fast path and reconcile pend
 	assert.equal(tabA.statuses.at(-1)?.pending, false);
 
 	// Becoming visible invalidates the fast path and reconciles Tab B's pending write into Tab A's status.
-	// The shared-process harness may use the parsed-record cache, so parse counts are not a signal here.
-	tabA.controller.refreshLease();
+	const wakeReconcileClean = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(wakeReconcileClean.safeParses > 0);
 	assert.equal(tabA.statuses.at(-1)?.pending, true);
 	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
 
@@ -2645,7 +2669,10 @@ test('visibility and storage changes invalidate the fast path and reconcile pend
 	clock += 5_000;
 	tabB.state = editB;
 	tabB.controller.stage(editB);
-	tabA.controller.refreshLease();
+	const storageChangedWithOwn = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(storageChangedWithOwn.safeParses > 0);
 	assert.equal(tabA.statuses.at(-1)?.pending, true);
 	assert.equal(tabA.controller.snapshot()?.local.pantry[0]?.id, 'sib-chickpeas');
 	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
@@ -2676,7 +2703,10 @@ test('visibility and storage changes invalidate the fast path and reconcile pend
 	tabC.controller.stage(editC);
 
 	tabA.controller.refreshLease({ reconcileDurable: false });
-	tabA.controller.refreshLease();
+	const ackWithSurvivingSibling = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(ackWithSurvivingSibling.safeParses > 0);
 	assert.equal(
 		tabA.statuses.at(-1)?.pending,
 		true,

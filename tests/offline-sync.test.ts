@@ -1094,6 +1094,18 @@ test('isKitchenState shares the server appState schema without drift', async () 
 	assert.equal(isKitchenState(badNote), false);
 	assert.equal(validateAppState(badNote), null);
 
+	const validSourceName = structuredClone(valid);
+	validSourceName.recipes[0].sourceName = 'Grandma Rose';
+	assert.equal(isKitchenState(validSourceName), true);
+	assert.deepEqual(validateAppState(validSourceName), validSourceName);
+
+	for (const invalidSourceName of ['   ', 'a'.repeat(201)]) {
+		const badSourceName = structuredClone(valid);
+		badSourceName.recipes[0].sourceName = invalidSourceName;
+		assert.equal(isKitchenState(badSourceName), false);
+		assert.equal(validateAppState(badSourceName), null);
+	}
+
 	const badEffort = structuredClone(valid);
 	badEffort.preferences.reasoning = { effort: 'x-high' };
 	assert.equal(isKitchenState(badEffort), false);
