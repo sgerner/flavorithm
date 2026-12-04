@@ -155,13 +155,14 @@
 	import {
 		createBlankRecipe,
 		DEFAULT_RECIPE_FILTER,
-		filterTabScrollTarget,
-		filterTabsOverflow,
 		finalizeManualRecipe,
 		hasActiveRecipeFilters,
 		insertRecipes,
 		MAX_RECIPES,
-		resetRecipeFilterState
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		resetRecipeFilterState,
+		scrollActiveFilterTab
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -275,17 +276,50 @@
 	let showHiddenRecipes = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
-	let filterOverflow = $state({ left: false, right: false });
+	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let activeRecipeFilters = $derived(hasActiveRecipeFilters({ filter, query, showHiddenRecipes }));
 	function syncFilterOverflow() {
-		if (!filterTabs) {
-			filterOverflow = { left: false, right: false };
-			return;
-		}
-		filterOverflow = filterTabsOverflow({
-			scrollLeft: filterTabs.scrollLeft,
-			clientWidth: filterTabs.clientWidth,
-			scrollWidth: filterTabs.scrollWidth
+		filterOverflow = measureFilterTabsOverflow(filterTabs);
+	}
+	function bindFilterTabsStrip(options: {
+		getContainer: () => HTMLDivElement | null;
+		getTargetKey: () => string | null;
+		datasetKey: 'filter' | 'category';
+		syncOverflow: () => void;
+		resetOverflow: () => void;
+	}) {
+		$effect(() => {
+			const container = options.getContainer();
+			const targetKey = options.getTargetKey();
+			if (!container || targetKey === null) return;
+			let cancelled = false;
+			void tick().then(() => {
+				if (cancelled || options.getContainer() !== container) return;
+				scrollActiveFilterTab(container, {
+					datasetKey: options.datasetKey,
+					targetKey,
+					reducedMotion: prefersReducedMotion()
+				});
+				options.syncOverflow();
+			});
+			return () => {
+				cancelled = true;
+			};
+		});
+		$effect(() => {
+			const container = options.getContainer();
+			if (!container || typeof window === 'undefined') {
+				options.resetOverflow();
+				return;
+			}
+			return observeFilterTabsOverflow(container, options.syncOverflow, {
+				isCurrent: () => options.getContainer() === container,
+				env: {
+					window,
+					document: typeof document !== 'undefined' ? document : undefined,
+					ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+				}
+			});
 		});
 	}
 	function resetRecipeFilters() {
@@ -296,64 +330,27 @@
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentFilter = filter;
-		const currentHidden = showHiddenRecipes;
-		const preferred = lastActivePill;
-		const container = filterTabs;
-		if ((currentPage !== 'discover' && currentPage !== 'saved') || !container) return;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || filterTabs !== container) return;
-			const targetKey =
-				preferred === 'hidden' && currentHidden
-					? 'hidden'
-					: currentFilter !== DEFAULT_RECIPE_FILTER
-						? currentFilter
-						: currentHidden
-							? 'hidden'
-							: DEFAULT_RECIPE_FILTER;
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.filter === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncFilterOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = filterTabs;
-		if (!container || typeof window === 'undefined') return;
-		syncFilterOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncFilterOverflow()) : null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncFilterOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (filterTabs === container) syncFilterOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncFilterOverflow);
-		};
+	bindFilterTabsStrip({
+		getContainer: () => filterTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentFilter = filter;
+			const currentHidden = showHiddenRecipes;
+			const preferred = lastActivePill;
+			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
+			return preferred === 'hidden' && currentHidden
+				? 'hidden'
+				: currentFilter !== DEFAULT_RECIPE_FILTER
+					? currentFilter
+					: currentHidden
+						? 'hidden'
+						: DEFAULT_RECIPE_FILTER;
+		},
+		datasetKey: 'filter',
+		syncOverflow: syncFilterOverflow,
+		resetOverflow: () => {
+			filterOverflow = measureFilterTabsOverflow(null);
+		}
 	});
 	let toast = $state('');
 	let toastUndo = $state<(() => void) | null>(null);
@@ -1043,74 +1040,25 @@
 		)
 	);
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
-	let pantryCategoryOverflow = $state({ left: false, right: false });
+	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 	function syncPantryCategoryOverflow() {
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
-	$effect(() => {
-		const currentPage = page;
-		const currentCategory = pantryCategory;
-		const _categories = pantryCategories;
-		const container = pantryCategoryTabs;
-		if (currentPage !== 'pantry' || !container) return;
-		void _categories;
-		let cancelled = false;
-		void tick().then(() => {
-			if (cancelled || pantryCategoryTabs !== container) return;
-			const targetKey = currentCategory.trim().toLowerCase() || 'all';
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.category === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
-			syncPantryCategoryOverflow();
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
-	$effect(() => {
-		const container = pantryCategoryTabs;
-		if (!container || typeof window === 'undefined') {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
+	bindFilterTabsStrip({
+		getContainer: () => pantryCategoryTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentCategory = pantryCategory;
+			const categories = pantryCategories;
+			if (currentPage !== 'pantry') return null;
+			void categories.length;
+			return currentCategory.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'category',
+		syncOverflow: syncPantryCategoryOverflow,
+		resetOverflow: () => {
+			pantryCategoryOverflow = measureFilterTabsOverflow(null);
 		}
-		syncPantryCategoryOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined'
-				? new ResizeObserver(() => syncPantryCategoryOverflow())
-				: null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncPantryCategoryOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
-		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncPantryCategoryOverflow);
-		};
 	});
 	$effect(() => {
 		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
@@ -5688,7 +5636,7 @@
 											(pantryCategory =
 												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-											class="category-count"
+											class="filter-count"
 											>{category.count}<span class="visually-hidden"
 												>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 											></span
@@ -7738,12 +7686,6 @@
 	.pantry-categories :global(button) {
 		min-width: 44px;
 		min-height: 44px;
-	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;
