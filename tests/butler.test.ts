@@ -1614,6 +1614,635 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
+test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const { compile } = await import('svelte/compiler');
+	const { render } = await import('svelte/server');
+	const ts = (await import('typescript')).default;
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	function compileSsrComponent(filePath: string, modOverrides: Record<string, unknown> = {}) {
+		const source = readFileSync(filePath, 'utf8');
+		const compiled = compile(source, { filename: filePath, generate: 'server' });
+		assert.equal(compiled.warnings.length, 0);
+		const serverJs = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modOverrides) return modOverrides[id];
+				if (id === 'svelte') return svelte;
+				if (id === 'svelte/animate') return svelteAnimate;
+				if (id === 'svelte/internal/client') return svelteClient;
+				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+					return {};
+				if (id === 'svelte/internal/server') return svelteServer;
+				if (id === '@lucide/svelte') return iconProxy;
+				if (id === '#lib/focus.ts') {
+					return {
+						focusTrap: () => ({}),
+						busyAction: () => ({}),
+						focusHandoff: () => ({})
+					};
+				}
+				if (id === '#lib/motion.ts') {
+					return {
+						backdropMotion: () => ({}),
+						dialogMotion: () => ({}),
+						revealMotion: () => ({}),
+						fadeMotion: () => ({}),
+						motionDuration: () => 0,
+						prefersReducedMotion: () => true
+					};
+				}
+				if (id.startsWith('./') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				if (id.startsWith('#lib/')) {
+					return nodeRequire(
+						new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+					);
+				}
+				throw new Error(`Unexpected SSR dependency ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			localStorage: {
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {}
+			},
+			window: { matchMedia: () => ({ matches: true }), innerHeight: 800 }
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(serverJs, sandbox);
+		return { Component: exports.default, source };
+	}
+
+	const kitchen = createInitialState();
+	const recipe = structuredClone(kitchen.recipes[0]);
+	recipe.title = 'Lemony chickpea orzo with spinach';
+
+	const { Component: DialogCloseButtonServer } = compileSsrComponent(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	const { Component: ToggleButtonServer } = compileSsrComponent(
+		'src/lib/components/ToggleButton.svelte'
+	);
+	const { Component: ModalDialogServer } = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			}
+		}
+	);
+	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
+		'src/lib/components/RecipeDetail.svelte',
+		{
+			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer }
+		}
+	);
+	const detailHtml = render(RecipeDetailServer, {
+		props: {
+			recipe,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			onaskbasil: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false,
+			initialServings: 6
+		}
+	}).body;
+	assert.match(
+		detailHtml,
+		/<button[^>]*type="button"[^>]*class="secondary recipe-manage-button[^"]*"[^>]*>[\s\S]*?Ask Basil<\/button>/
+	);
+	assert.match(detailSource, /\.recipe-manage-button\s*\{[\s\S]*?min-height:\s*44px;/);
+
+	const { Component: ButlerChatServer, source: chatSource } = compileSsrComponent(
+		'src/lib/components/ButlerChat.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			},
+			'#lib/components/ToggleButton.svelte': {
+				__esModule: true,
+				default: ToggleButtonServer
+			}
+		}
+	);
+	const pinnedChatHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: recipe,
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => JSON.stringify(kitchen)
+		}
+	}).body;
+	assert.match(
+		pinnedChatHtml,
+		/class="butler-context-bar[^"]*"[^>]*role="region"[^>]*aria-label="Pinned recipe"/
+	);
+	assert.match(pinnedChatHtml, /Lemony chickpea orzo with spinach/);
+	assert.match(pinnedChatHtml, />Return to recipe<\/button>/);
+	assert.match(pinnedChatHtml, />Clear context<\/button>/);
+	assert.match(
+		chatSource,
+		/@media\s*\(max-width:\s*640px\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
+	);
+	assert.match(
+		chatSource,
+		/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
+	);
+
+	const unpinnedChatHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: null,
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => JSON.stringify(kitchen)
+		}
+	}).body;
+	assert.doesNotMatch(unpinnedChatHtml, /butler-context-bar/);
+});
+
+test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialog state, applies adaptations, and clears on lifecycle resets', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const { compile } = await import('svelte/compiler');
+	const ts = (await import('typescript')).default;
+	const importSessionMod = await import('../src/lib/import-session.ts');
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedPageSource =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+	(globalThis as any).__onButlerPageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: typeof kitchen) { kitchen = v; },
+		get user() { return user; },
+		set user(v: typeof user) { user = v; },
+		get modal() { return modal; },
+		set modal(v: string) { modal = v; },
+		get apiKey() { return apiKey; },
+		set apiKey(v: string) { apiKey = v; },
+		get selected() { return selected; },
+		set selected(v: typeof selected) { selected = v; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+		get selectedDetailTab() { return selectedDetailTab; },
+		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
+		get editingRecipe() { return editingRecipe; },
+		get busy() { return busy; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
+		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
+		get resumeSelectedServings() { return resumeSelectedServings; },
+		get activeButlerRecipe() { return activeButlerRecipe; },
+		get cookingSteps() { return cookingSteps; },
+		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
+		set recipeToDelete(v: typeof recipeToDelete) { recipeToDelete = v; },
+		set deletePassword(v: string) { deletePassword = v; },
+		setButlerChat(v: any) { butlerChat = v; },
+		askBasilFromRecipe,
+		restorePinnedButlerRecipe,
+		clearPinnedButlerRecipe,
+		refreshNutrition,
+		handleWindowKeydown,
+		askButler,
+		applyButler,
+		closeDialog,
+		clearHouseholdViewState,
+		confirmDeleteRecipe,
+		logout,
+		deleteAccount
+	});
+` +
+		rawPageSource.slice(instanceEnd);
+
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const aiPayloads: Array<Record<string, any>> = [];
+	let abortedSignals = 0;
+	let holdNextNutritionRequest = false;
+	let api: any;
+	const store = new Map<string, string>();
+	const storage = new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (typeof prop === 'string') return target.get(prop);
+			return undefined;
+		},
+		ownKeys(target) {
+			return [...target.keys()];
+		},
+		getOwnPropertyDescriptor(target, prop) {
+			if (typeof prop === 'string' && target.has(prop)) {
+				return { enumerable: true, configurable: true, value: target.get(prop) };
+			}
+			return undefined;
+		}
+	});
+
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id === 'svelte') return svelte;
+			if (id === 'svelte/animate') return svelteAnimate;
+			if (id === 'svelte/internal/client') return svelteClient;
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+				return {};
+			if (id === 'svelte/internal/server') return svelteServer;
+			if (id === '@lucide/svelte') return iconProxy;
+			if (id === '#lib/focus.ts') {
+				return {
+					focusTrap: () => ({}),
+					busyAction: () => ({}),
+					focusHandoff: () => ({})
+				};
+			}
+			if (id === '#lib/motion.ts') {
+				return {
+					backdropMotion: () => ({}),
+					dialogMotion: () => ({}),
+					revealMotion: () => ({}),
+					fadeMotion: () => ({}),
+					motionDuration: () => 0,
+					prefersReducedMotion: () => true
+				};
+			}
+			if (id === '#lib/voice-capture.ts') {
+				const voiceMod = nodeRequire(
+					new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
+				);
+				return { ...voiceMod, VoiceCapture: class {} };
+			}
+			if (id === '#lib/components/RecipeImport.svelte') {
+				return {
+					__esModule: true,
+					default: noopComponent,
+					emptyImportSession: importSessionMod.emptyImportSession
+				};
+			}
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/')) {
+				return nodeRequire(
+					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+				);
+			}
+			throw new Error(`Unexpected page dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		DOMException,
+		AbortController,
+		CSS: { escape: (value: string) => value },
+		File,
+		Blob,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: storage,
+		navigator: { onLine: true },
+		document: { getElementById: () => null, querySelector: () => null },
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			})
+		},
+		fetch: async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
+					holdNextNutritionRequest = false;
+					return await new Promise<Response>((_, reject) => {
+						init?.signal?.addEventListener(
+							'abort',
+							() => {
+								abortedSignals += 1;
+								reject(new DOMException('Aborted', 'AbortError'));
+							},
+							{ once: true }
+						);
+					});
+				}
+				aiPayloads.push(parsed);
+				return new Response(
+					JSON.stringify({
+						reply: 'Use oat cream in step 2, Master Ada.',
+						commands: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					}
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		},
+		__onButlerPageInit: (instance: any) => {
+			api = instance;
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(clientScriptJs, sandbox);
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		api.setButlerChat({
+			close: async (options?: { restoreRecipe?: boolean }) => {
+				api.butlerOpen = false;
+				if (options?.restoreRecipe !== false) api.restorePinnedButlerRecipe();
+			},
+			reopen: async () => {
+				api.butlerOpen = true;
+			}
+		});
+
+		const user = {
+			id: 'user-ada',
+			householdId: 'house-ada',
+			name: 'Ada',
+			email: 'ada@example.test'
+		};
+		api.user = user;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+
+		const initialPlain = createInitialState();
+		const baseRecipe = structuredClone(initialPlain.recipes[0]);
+		baseRecipe.id = 'lemony-chickpea-orzo';
+		baseRecipe.title = 'Lemony chickpea orzo with spinach';
+		baseRecipe.servings = 4;
+		baseRecipe.saved = true;
+		const secondRecipe = structuredClone(initialPlain.recipes[1]);
+		api.kitchen.recipes = [baseRecipe, secondRecipe];
+
+		// 1. Handoff from RecipeDetail -> ButlerChat with scaled servings and completed steps
+		const sessionKey = `${user.id}:${user.householdId}:${baseRecipe.id}`;
+		api.selected = baseRecipe;
+		api.selectedMealServings = undefined;
+		api.selectedDetailTab = 'recipe';
+		api.cookingSteps[sessionKey] = [0, 1];
+
+		api.askBasilFromRecipe(baseRecipe, 6);
+		await Promise.resolve();
+		assert.equal(api.selected, null, 'selected must clear so only ButlerChat focusTrap runs');
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		assert.equal(api.resumeSelectedServings, 6);
+		assert.equal(api.activeButlerRecipe?.title, 'Lemony chickpea orzo with spinach');
+
+		// askButler includes selectedRecipeId from pinned recipe
+		await api.askButler('What dairy-free substitute works in step 2?', []);
+		assert.equal(aiPayloads.length, 1);
+		const sentContext = JSON.parse(aiPayloads[0].context);
+		assert.equal(sentContext.selectedRecipeId, 'lemony-chickpea-orzo');
+
+		// Applying a recipe.upsert adaptation updates activeButlerRecipe and restores updated RecipeDetail on close
+		const snapshotBeforeApply = JSON.stringify(api.kitchen);
+		const adaptedRecipe = {
+			...baseRecipe,
+			tags: [...baseRecipe.tags, 'Vegan'],
+			ingredients: [
+				...baseRecipe.ingredients,
+				{ name: 'nutritional yeast', quantity: 2, unit: 'tbsp' }
+			]
+		};
+		api.applyButler([{ type: 'recipe.upsert', recipe: adaptedRecipe }], snapshotBeforeApply);
+		assert.ok(api.activeButlerRecipe?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
+
+		// Closing ButlerChat restores updated recipe, scaled servings (6), and completedSteps ([0, 1])
+		await sandbox.require; // no-op tick boundary
+		api.butlerOpen = false;
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.ok(api.selected?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
+		assert.equal(api.selectedMealServings, 6);
+		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
+
+		// 1b. In-flight RecipeDetail nutrition AI request (#127) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
+		holdNextNutritionRequest = true;
+		const pendingNutrition = api.refreshNutrition();
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(api.busy, true);
+		api.askBasilFromRecipe(api.selected, 6);
+		await pendingNutrition;
+		assert.equal(abortedSignals, 1);
+		assert.equal(api.busy, false);
+		assert.equal(api.selected, null);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+
+		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
+		await Promise.resolve();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		api.selectedDetailTab = 'recipe';
+
+		// 2. Clear context control unpins recipe so askButler omits selectedRecipeId and closing does not reopen RecipeDetail
+		api.askBasilFromRecipe(api.selected, 6);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		api.clearPinnedButlerRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.activeButlerRecipe, null);
+		await api.askButler('Suggest a quick dessert.', []);
+		assert.equal(JSON.parse(aiPayloads[1].context).selectedRecipeId, undefined);
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.selected, null);
+
+		// 3. needAI() failure on Ask Basil preserves restorable RecipeDetail across Settings dismissal and completion
+		api.apiKey = '';
+		api.selected = api.kitchen.recipes[0];
+		api.selectedDetailTab = 'nutrition';
+		api.askBasilFromRecipe(api.selected, 5);
+		const setupRedirect = await api.askButler('Scale this for a dinner party.', []);
+		assert.equal(setupRedirect, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected, null);
+
+		// Dismissing Settings without AI restores RecipeDetail with servings and tab intact
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// Completing Settings AI setup reopens ButlerChat with pinned recipe still restorable on close
+		api.askBasilFromRecipe(api.selected, 5);
+		await api.askButler('Make this spicier.', []);
+		assert.equal(api.modal, 'settings');
+		api.apiKey = 'sk-connected-now';
+		api.closeDialog();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+
+		// 4. confirmDeleteRecipe clears pinnedButlerRecipeId only when the referenced recipe is deleted
+		api.askBasilFromRecipe(api.kitchen.recipes[0], 4);
+		api.recipeToDelete = secondRecipe;
+		api.confirmDeleteRecipe();
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+
+		api.recipeToDelete = api.kitchen.recipes[0];
+		api.confirmDeleteRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		// 5. clearHouseholdViewState, logout, and deleteAccount clear pinnedButlerRecipeId
+		const freshRecipe = structuredClone(secondRecipe);
+		api.kitchen.recipes = [freshRecipe];
+		api.askBasilFromRecipe(freshRecipe, 2);
+		assert.equal(api.pinnedButlerRecipeId, freshRecipe.id);
+		api.clearHouseholdViewState();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		api.askBasilFromRecipe(freshRecipe, 2);
+		await api.logout();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		api.user = user;
+		api.kitchen.recipes = [freshRecipe];
+		api.askBasilFromRecipe(freshRecipe, 2);
+		api.deletePassword = 'correct horse battery staple';
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+	} finally {
+		dispose();
+	}
+});
+
 test('new Basil recipes bookmark by default unless saved is explicitly false, and adaptations preserve omitted metadata while honoring explicit flag changes', () => {
 	const current = createInitialState();
 	const baseTemplate = structuredClone(current.recipes[0]);
