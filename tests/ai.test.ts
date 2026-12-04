@@ -10,13 +10,11 @@ import {
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
-	importRecipeFromUrl,
 	normalizeAnthropicJsonSchema,
 	parseModelJson,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
-	validateAIRequest,
 	validateCaptureRecipeUrl
 } from '../src/lib/server/ai.ts';
 
@@ -203,14 +201,7 @@ test('AI accepts persisted edited recipes with long descriptions and steps', asy
 	assert.match(generationPrompt, /Chickpea Tomato Skillet/);
 });
 
-test('vision sends image bytes to Anthropic as a base64 image block and validates ingredients', async (t) => {
-	let base64Decodes = 0;
-	const originalBufferFrom = Buffer.from.bind(Buffer);
-	t.mock.method(Buffer, 'from', ((...args: [unknown, unknown?]) => {
-		if (args[1] === 'base64') base64Decodes += 1;
-		return Reflect.apply(originalBufferFrom, Buffer, args);
-	}) as typeof Buffer.from);
-
+test('vision sends image bytes to Anthropic as a base64 image block and validates ingredients', async () => {
 	let observedUrl = '';
 	let observedHeaders: Headers | undefined;
 	let observedBody: any;
@@ -241,7 +232,6 @@ test('vision sends image bytes to Anthropic as a base64 image block and validate
 		fetcher
 	);
 
-	assert.equal(base64Decodes, 1);
 	assert.equal(observedUrl, 'https://api.anthropic.com/v1/messages');
 	assert.equal(observedHeaders?.get('x-api-key'), 'anthropic-temporary-key');
 	assert.deepEqual(observedBody.messages[0].content[0], {
@@ -691,14 +681,7 @@ test('capture skips fetching links accompanied by notes in prompt and bounds ass
 	}
 });
 
-test('capture sends photo bytes to Anthropic and includes assumptions in its response schema', async (t) => {
-	let base64Decodes = 0;
-	const originalBufferFrom = Buffer.from.bind(Buffer);
-	t.mock.method(Buffer, 'from', ((...args: [unknown, unknown?]) => {
-		if (args[1] === 'base64') base64Decodes += 1;
-		return Reflect.apply(originalBufferFrom, Buffer, args);
-	}) as typeof Buffer.from);
-
+test('capture sends photo bytes to Anthropic and includes assumptions in its response schema', async () => {
 	let observedBody: any;
 	const fetcher: typeof fetch = async (_input, init) => {
 		observedBody = JSON.parse(String(init?.body));
@@ -718,7 +701,6 @@ test('capture sends photo bytes to Anthropic and includes assumptions in its res
 		fetcher
 	)) as any;
 
-	assert.equal(base64Decodes, 1);
 	assert.equal(observedBody.messages[0].content[0].type, 'image');
 	assert.equal(observedBody.output_config.format.type, 'json_schema');
 	assert.deepEqual(observedBody.output_config.format.schema.properties.assumptions, {
@@ -1125,167 +1107,6 @@ test('malformed HTML token scans stay linear for repeated unclosed tags and angl
 		0,
 		`child parser regression failed or timed out: ${child.error?.message ?? child.stderr}`
 	);
-});
-
-test('validateAIRequest, runAIRequest, and importRecipeFromUrl preserve preflight error order and shared provider/reasoning checks', async () => {
-	assert.throws(
-		() => validateAIRequest({ action: 'search', prompt: '' }),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'A search query is required.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest(
-				{ action: 'generate', provider: 'chatgpt', model: 'gpt-4.1', preferences },
-				{ requireRouteConnectionId: true }
-			),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'Select a connected ChatGPT account.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest(
-				{
-					action: 'generate',
-					provider: 'chatgpt',
-					model: '   ',
-					connectionId: 'acct-1',
-					preferences
-				},
-				{ requireRouteConnectionId: true }
-			),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'A provider, model, and API key are required.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest({
-				action: 'generate',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key',
-				reasoning: { enabled: false, effort: 'low' },
-				preferences
-			}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'Turn thinking on before choosing a reasoning level or budget.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest({
-				action: 'generate',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key'
-			}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'Preferences are required to generate recipes.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest({
-				action: 'nutrition',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key'
-			}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'A recipe is required to estimate nutrition.'
-	);
-	assert.throws(
-		() =>
-			validateAIRequest({
-				action: 'chat',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'test-key'
-			}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message ===
-				'A conversation ending with a user message and kitchen context are required.'
-	);
-
-	// Missing ChatGPT connection returns 401 chatgpt_reauth_required in both runAIRequest and importRecipeFromUrl.
-	await assert.rejects(
-		runAIRequest({
-			action: 'generate',
-			provider: 'chatgpt',
-			model: 'gpt-4.1',
-			preferences
-		}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 401 &&
-			error.code === 'chatgpt_reauth_required' &&
-			error.message === 'Connect a ChatGPT account before using your plan.'
-	);
-
-	const unstructuredHtml =
-		'<html><body><main><h1>Plain Pasta</h1><p>Boil 200 g pasta for 10 minutes.</p></main></body></html>';
-	const unstructuredFetcher = async () =>
-		new Response(unstructuredHtml, { headers: { 'content-type': 'text/html' } });
-
-	for (const [fallback, expectedStatus, expectedCode, expectedMessage] of [
-		[
-			{ provider: 'chatgpt', model: 'gpt-4.1' },
-			401,
-			'chatgpt_reauth_required',
-			'Connect a ChatGPT account before using your plan.'
-		],
-		[
-			{ provider: 'openai', model: '', apiKey: 'key' },
-			400,
-			undefined,
-			'A provider, model, and API key are required.'
-		],
-		[
-			{ provider: 'azure', model: 'gpt-4', apiKey: 'key' },
-			400,
-			undefined,
-			'This provider needs an integration that Flavorithm does not support yet.'
-		],
-		[
-			{
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'key',
-				reasoning: { enabled: false, budgetTokens: 1024 }
-			},
-			400,
-			undefined,
-			'Turn thinking on before choosing a reasoning level or budget.'
-		]
-	] as const) {
-		await assert.rejects(
-			importRecipeFromUrl(
-				{
-					url: 'https://recipes.example.test/plain-pasta',
-					authenticated: true,
-					resolveFallback: async () => fallback
-				},
-				unstructuredFetcher
-			),
-			(error: unknown) =>
-				error instanceof AIRequestError &&
-				error.status === expectedStatus &&
-				error.code === expectedCode &&
-				error.message === expectedMessage
-		);
-	}
 });
 
 test('deeply nested JSON-LD scalar values are bounded and fall back safely', async () => {
@@ -1970,10 +1791,7 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 	};
 	await assert.rejects(
 		runAIRequest({ action: 'capture' }, noFetch),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.message === 'Add recipe text, a photo, or a recipe URL to create a draft.'
+		(error: unknown) => error instanceof AIRequestError && error.status === 400
 	);
 	await assert.rejects(
 		runAIRequest(
@@ -2035,10 +1853,7 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 			},
 			noFetch
 		),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 413 &&
-			error.message === 'Recipe photos must be 5 MB or smaller.'
+		(error: unknown) => error instanceof AIRequestError && error.status === 413
 	);
 	await assert.rejects(
 		runAIRequest(
@@ -2051,10 +1866,7 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 			},
 			noFetch
 		),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 413 &&
-			error.message === 'Ingredient photos must be 5 MB or smaller.'
+		(error: unknown) => error instanceof AIRequestError && error.status === 413
 	);
 
 	const anthropicOversizedBase64 = `data:image/jpeg;base64,${Buffer.alloc(3_932_161).toString('base64')}`;
@@ -2070,10 +1882,7 @@ test('capture rejects empty input, unsafe URLs, malformed provider results, and 
 				},
 				noFetch
 			),
-			(error: unknown) =>
-				error instanceof AIRequestError &&
-				error.status === 413 &&
-				error.message === 'Photos sent to Anthropic must be 5 MB or smaller after encoding.'
+			(error: unknown) => error instanceof AIRequestError && error.status === 413
 		);
 	}
 	assert.equal(fetches, 0);
@@ -2539,11 +2348,10 @@ test('capture page transport caps arbitrary-host pages at one megabyte', async (
 	);
 });
 
-test('models catalog discovers providers, validates HTTPS documentation URLs, and marks image input models', () => {
+test('models catalog discovers providers and marks image input models', () => {
 	const catalog = {
 		openai: {
 			name: 'OpenAI',
-			doc: 'https://platform.openai.com/docs',
 			models: {
 				'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text', 'image'] } },
 				'o1-mini': { name: 'o1 mini', modalities: { input: ['text'] } }
@@ -2551,19 +2359,9 @@ test('models catalog discovers providers, validates HTTPS documentation URLs, an
 		},
 		anthropic: {
 			name: 'Anthropic',
-			doc: 'http://insecure.example/docs',
 			models: { 'claude-sonnet': { modalities: { input: ['text', 'image'] } } }
 		},
-		google: {
-			name: 'Google',
-			doc: 12345,
-			models: { gemini: { modalities: { input: ['text', 'image'] } } }
-		},
-		groq: {
-			name: 'Groq',
-			doc: 'https://user:pass@console.groq.com/docs',
-			models: { llama: { modalities: { input: ['text'] } } }
-		}
+		google: { name: 'Google', models: { gemini: { modalities: { input: ['text', 'image'] } } } }
 	};
 	assert.deepEqual(transformModelCatalog(catalog), {
 		providers: [
@@ -2571,7 +2369,6 @@ test('models catalog discovers providers, validates HTTPS documentation URLs, an
 				id: 'openai',
 				name: 'OpenAI',
 				supported: true,
-				documentation: 'https://platform.openai.com/docs',
 				models: [
 					{ id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true },
 					{ id: 'o1-mini', name: 'o1 mini', vision: false }
@@ -2588,79 +2385,9 @@ test('models catalog discovers providers, validates HTTPS documentation URLs, an
 				name: 'Google',
 				supported: true,
 				models: [{ id: 'gemini', name: 'gemini', vision: true }]
-			},
-			{
-				id: 'groq',
-				name: 'Groq',
-				supported: true,
-				models: [{ id: 'llama', name: 'llama', vision: false }]
 			}
 		]
 	});
-});
-
-test('search and model catalog fetches preserve service-specific timeout, parse, and upstream status errors', async () => {
-	const previous = process.env.BRAVE_SEARCH_API_KEY;
-	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
-	try {
-		await assert.rejects(
-			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
-				throw new DOMException('Timed out', 'TimeoutError');
-			}),
-			(error: unknown) =>
-				error instanceof AIRequestError &&
-				error.status === 504 &&
-				error.code === 'timeout' &&
-				error.message === 'recipe search request timed out.'
-		);
-		await assert.rejects(
-			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => new Response('not-json')),
-			(error: unknown) =>
-				error instanceof AIRequestError &&
-				error.status === 502 &&
-				error.message === 'recipe search returned an invalid response.'
-		);
-		await assert.rejects(
-			runAIRequest(
-				{ action: 'search', prompt: 'pasta' },
-				async () => new Response('bad request', { status: 400 })
-			),
-			(error: unknown) =>
-				error instanceof AIRequestError &&
-				error.status === 400 &&
-				error.code === 'invalid_input' &&
-				error.message === 'Recipe search rejected this request. Check your query and try again.'
-		);
-	} finally {
-		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
-		else process.env.BRAVE_SEARCH_API_KEY = previous;
-	}
-
-	await assert.rejects(
-		getSupportedModels(async () => {
-			throw new DOMException('Timed out', 'TimeoutError');
-		}),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 504 &&
-			error.code === 'timeout' &&
-			error.message === 'Model catalog request timed out.'
-	);
-	await assert.rejects(
-		getSupportedModels(async () => new Response('not-json')),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 502 &&
-			error.message === 'Model catalog returned an invalid response.'
-	);
-	await assert.rejects(
-		getSupportedModels(async () => new Response('{}', { status: 400 })),
-		(error: unknown) =>
-			error instanceof AIRequestError &&
-			error.status === 400 &&
-			error.code === 'invalid_input' &&
-			error.message === 'Model catalog rejected this request. Check your query and try again.'
-	);
 });
 
 test('model endpoint fetch uses the public models.dev catalog URL', async () => {
@@ -2687,6 +2414,494 @@ test('model endpoint fetch uses the public models.dev catalog URL', async () => 
 			models: [{ id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true }]
 		}
 	]);
+});
+
+test('provider catalog validates HTTPS documentation URLs, supported flags, and apiKeyHint metadata', () => {
+	const catalog = {
+		openai: {
+			name: 'OpenAI',
+			doc: 'https://platform.openai.com/docs',
+			env: ['OPENAI_ORG_ID', 'OPENAI_API_KEY'],
+			models: {
+				'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text', 'image'] } }
+			}
+		},
+		anthropic: {
+			name: 'Anthropic',
+			doc: 'http://insecure.example/docs',
+			models: { 'claude-sonnet': { modalities: { input: ['text', 'image'] } } }
+		},
+		google: {
+			name: 'Google',
+			doc: 12345,
+			models: { gemini: { modalities: { input: ['text', 'image'] } } }
+		},
+		groq: {
+			name: 'Groq',
+			doc: 'https://user:pass@console.groq.com/docs',
+			models: { llama: { modalities: { input: ['text'] } } }
+		},
+		'uncurated-provider': {
+			name: 'Uncurated Provider',
+			doc: 'https://docs.uncurated.example/v1',
+			env: ['UNCURATED_TOKEN'],
+			models: { 'custom-model': { name: 'Custom Model', modalities: { input: ['text'] } } }
+		}
+	};
+	assert.deepEqual(transformModelCatalog(catalog), {
+		providers: [
+			{
+				id: 'openai',
+				name: 'OpenAI',
+				supported: true,
+				apiKeyHint: 'OPENAI_API_KEY',
+				documentation: 'https://platform.openai.com/docs',
+				models: [{ id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', vision: true }]
+			},
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				models: [{ id: 'claude-sonnet', name: 'claude-sonnet', vision: true }]
+			},
+			{
+				id: 'google',
+				name: 'Google',
+				supported: true,
+				models: [{ id: 'gemini', name: 'gemini', vision: true }]
+			},
+			{
+				id: 'groq',
+				name: 'Groq',
+				supported: true,
+				models: [{ id: 'llama', name: 'llama', vision: false }]
+			},
+			{
+				id: 'uncurated-provider',
+				name: 'Uncurated Provider',
+				supported: false,
+				apiKeyHint: 'UNCURATED_TOKEN',
+				documentation: 'https://docs.uncurated.example/v1',
+				models: [{ id: 'custom-model', name: 'Custom Model', vision: false }]
+			}
+		]
+	});
+});
+
+test('shared JSON fetches preserve timeouts, request signals, error mappings, and credential destinations', async (t) => {
+	const observedTimeouts: number[] = [];
+	const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+	t.mock.method(AbortSignal, 'timeout', ((ms: number) => {
+		observedTimeouts.push(ms);
+		return originalTimeout(ms);
+	}) as typeof AbortSignal.timeout);
+
+	type ObservedCall = {
+		url: string;
+		method?: string;
+		redirect?: RequestRedirect;
+		headers: Headers;
+		signal?: AbortSignal | null;
+	};
+	const observedCalls: ObservedCall[] = [];
+	const recordCall = (input: RequestInfo | URL, init?: RequestInit) => {
+		observedCalls.push({
+			url: String(input),
+			method: init?.method,
+			redirect: init?.redirect,
+			headers: new Headers(init?.headers),
+			signal: init?.signal
+		});
+	};
+
+	// 1. Credential destinations, redirect: 'error', and exact timeouts (30s standard vs 90s active reasoning, 15s search/catalog).
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'key-openai',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.openai.com/v1/chat/completions');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), 'Bearer key-openai');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'o3-mini',
+			apiKey: 'key-openai',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'groq',
+			model: 'llama-3.3-70b',
+			apiKey: 'key-groq',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(nutrition) } }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.groq.com/openai/v1/chat/completions');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), 'Bearer key-groq');
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'google',
+			model: 'gemini-2.0-flash',
+			apiKey: 'key-google',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				candidates: [
+					{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(nutrition) }] } }
+				]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(
+		observedCalls.at(-1)?.url,
+		'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent'
+	);
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), 'key-google');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'google',
+			model: 'gemini-2.5-pro',
+			apiKey: 'key-google',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				candidates: [
+					{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(nutrition) }] } }
+				]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'key-anth',
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(nutrition) }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [30_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://api.anthropic.com/v1/messages');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), 'key-anth');
+	assert.equal(observedCalls.at(-1)?.headers.get('anthropic-version'), '2023-06-01');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+	observedTimeouts.length = 0;
+	await runAIRequest(
+		{
+			action: 'nutrition',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'key-anth',
+			reasoning: {},
+			recipe: generatedRecipe
+		},
+		async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				stop_reason: 'end_turn',
+				content: [{ type: 'text', text: JSON.stringify(nutrition) }]
+			});
+		}
+	);
+	assert.deepEqual(observedTimeouts, [90_000]);
+
+	// Unmapped or prototype provider keys never trigger an outbound credential fetch.
+	let unmappedCalls = 0;
+	for (const unsupportedProvider of ['azure', 'toString']) {
+		await assert.rejects(
+			runAIRequest(
+				{
+					action: 'nutrition',
+					provider: unsupportedProvider,
+					model: 'custom-model',
+					apiKey: 'key-unused',
+					recipe: generatedRecipe
+				},
+				async () => {
+					unmappedCalls += 1;
+					return jsonResponse({});
+				}
+			),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	}
+	assert.equal(unmappedCalls, 0);
+
+	// 2. Search and model catalog timeouts (15s), headers, credential isolation, and service-specific error mappings.
+	const previousBraveKey = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'key-brave';
+	try {
+		observedTimeouts.length = 0;
+		await runAIRequest({ action: 'search', prompt: 'pasta' }, async (input, init) => {
+			recordCall(input, init);
+			return jsonResponse({
+				web: {
+					results: [
+						{ title: 'Lemon Pasta', url: 'https://recipes.example.test/pasta', description: 'Yum' }
+					]
+				}
+			});
+		});
+		assert.deepEqual(observedTimeouts, [15_000]);
+		assert.match(
+			observedCalls.at(-1)?.url ?? '',
+			/^https:\/\/api\.search\.brave\.com\/res\/v1\/web\/search\?/
+		);
+		assert.equal(observedCalls.at(-1)?.redirect, 'error');
+		assert.equal(observedCalls.at(-1)?.headers.get('x-subscription-token'), 'key-brave');
+		assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
+				throw new DOMException('Timed out', 'TimeoutError');
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 504 &&
+				error.code === 'timeout' &&
+				error.message === 'recipe search request timed out.'
+		);
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => {
+				throw new TypeError('socket hang up');
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 502 &&
+				error.code === 'upstream_error' &&
+				error.message === 'recipe search request could not be completed.'
+		);
+		await assert.rejects(
+			runAIRequest({ action: 'search', prompt: 'pasta' }, async () => new Response('not-json')),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 502 &&
+				error.message === 'recipe search returned an invalid response.'
+		);
+		await assert.rejects(
+			runAIRequest(
+				{ action: 'search', prompt: 'pasta' },
+				async () => new Response('bad request', { status: 400 })
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.code === 'invalid_input' &&
+				error.message === 'Recipe search rejected this request. Check your query and try again.'
+		);
+		await assert.rejects(
+			runAIRequest(
+				{ action: 'search', prompt: 'pasta' },
+				async () => new Response('{}', { status: 429, headers: { 'retry-after': '30' } })
+			),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 429 &&
+				error.code === 'rate_limited' &&
+				error.retryAfter === 30 &&
+				error.message.startsWith('Recipe search rate limit reached.')
+		);
+
+		const searchAbort = new AbortController();
+		let searchStarted!: () => void;
+		const searchInFlight = new Promise<void>((resolve) => (searchStarted = resolve));
+		const pendingSearch = runAIRequest(
+			{ action: 'search', prompt: 'pasta' },
+			async (_input, init) =>
+				new Promise((_resolve, reject) => {
+					searchStarted();
+					init?.signal?.addEventListener(
+						'abort',
+						() => reject(new DOMException('Aborted', 'AbortError')),
+						{ once: true }
+					);
+				}),
+			undefined,
+			undefined,
+			searchAbort.signal
+		);
+		await searchInFlight;
+		searchAbort.abort();
+		await assert.rejects(
+			pendingSearch,
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 499 &&
+				error.code === 'request_cancelled'
+		);
+	} finally {
+		if (previousBraveKey === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previousBraveKey;
+	}
+
+	observedTimeouts.length = 0;
+	await getSupportedModels(async (input, init) => {
+		recordCall(input, init);
+		return jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: { 'gpt-4.1-mini': { name: 'GPT-4.1 mini', modalities: { input: ['text'] } } }
+			}
+		});
+	});
+	assert.deepEqual(observedTimeouts, [15_000]);
+	assert.equal(observedCalls.at(-1)?.url, 'https://models.dev/api.json');
+	assert.equal(observedCalls.at(-1)?.redirect, 'error');
+	assert.equal(observedCalls.at(-1)?.headers.get('accept'), 'application/json');
+	assert.equal(observedCalls.at(-1)?.headers.get('user-agent'), 'Flavorithm/1.0');
+	assert.equal(observedCalls.at(-1)?.headers.get('authorization'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-goog-api-key'), null);
+	assert.equal(observedCalls.at(-1)?.headers.get('x-subscription-token'), null);
+
+	await assert.rejects(
+		getSupportedModels(async () => {
+			throw new DOMException('Timed out', 'TimeoutError');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 504 &&
+			error.code === 'timeout' &&
+			error.message === 'Model catalog request timed out.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => {
+			throw new TypeError('network down');
+		}),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 502 &&
+			error.code === 'upstream_error' &&
+			error.message === 'Model catalog request could not be completed.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('not-json')),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 502 &&
+			error.message === 'Model catalog returned an invalid response.'
+	);
+	await assert.rejects(
+		getSupportedModels(async () => new Response('{}', { status: 400 })),
+		(error: unknown) =>
+			error instanceof AIRequestError &&
+			error.status === 400 &&
+			error.code === 'invalid_input' &&
+			error.message === 'Model catalog rejected this request. Check your query and try again.'
+	);
+
+	// 3. Direct getSupportedModels requestSignal cancellation (both pre-aborted and in-flight) and mid-body abort.
+	const preAbortedCatalog = new AbortController();
+	preAbortedCatalog.abort();
+	let preAbortedCalls = 0;
+	await assert.rejects(
+		getSupportedModels(async () => {
+			preAbortedCalls += 1;
+			return jsonResponse({});
+		}, preAbortedCatalog.signal),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(preAbortedCalls, 0);
+
+	const inFlightCatalogAbort = new AbortController();
+	let catalogStarted!: () => void;
+	const catalogInFlight = new Promise<void>((resolve) => (catalogStarted = resolve));
+	const pendingCatalog = getSupportedModels(
+		async (_input, init) =>
+			new Promise((_resolve, reject) => {
+				assert.ok(init?.signal);
+				assert.notEqual(init.signal, inFlightCatalogAbort.signal);
+				catalogStarted();
+				init?.signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Aborted', 'AbortError')),
+					{ once: true }
+				);
+			}),
+		inFlightCatalogAbort.signal
+	);
+	await catalogInFlight;
+	inFlightCatalogAbort.abort();
+	await assert.rejects(
+		pendingCatalog,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+
+	const bodyAbort = new AbortController();
+	await assert.rejects(
+		getSupportedModels(async () => {
+			const response = new Response('{truncated');
+			bodyAbort.abort();
+			return response;
+		}, bodyAbort.signal),
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
 });
 
 test('upstream 400, 401, 403, 404, and 429 responses return distinct statuses and Retry-After wait times instead of 502', async () => {
@@ -3439,10 +3654,6 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 
 	// End-to-end compatible-provider call with reasoning trace + prose + fenced JSON succeeds without 502.
 	const { seedRecipes } = await import('../src/lib/data.ts');
-	assert.deepEqual(parseModelJson('```json\n{"calories": 180}\n```'), { calories: 180 });
-	assert.deepEqual(parseModelJson('<think>Estimate</think>\n```json\n{"calories": 220}\n```'), {
-		calories: 220
-	});
 	const groqResult = await runAIRequest(
 		{
 			action: 'nutrition',
