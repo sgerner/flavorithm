@@ -464,6 +464,41 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		editorDirective,
 		/use:recipeCover=\{\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\}/s
 	);
+	const importSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const importAst = parse(importSource, { modern: true });
+	const importElements: AST.RegularElement[] = [];
+	function walkImport(node: unknown): void {
+		if (!node || typeof node !== 'object') return;
+		if (Array.isArray(node)) {
+			for (const item of node) walkImport(item);
+			return;
+		}
+		const svelteNode = node as AST.SvelteNode & Record<string, unknown>;
+		if (svelteNode.type === 'RegularElement') {
+			importElements.push(svelteNode as AST.RegularElement);
+		}
+		for (const [key, value] of Object.entries(svelteNode)) {
+			if (key === 'parent') continue;
+			if (value && typeof value === 'object') walkImport(value);
+		}
+	}
+	walkImport(importAst.fragment);
+	for (const el of importElements) {
+		assert.equal(
+			el.attributes.find((item) => item.type === 'Attribute' && item.name === 'onerror'),
+			undefined
+		);
+	}
+	const importCoverPicker = importElements.find((el) =>
+		(staticAttr(el, 'class') ?? '').split(/\s+/).includes('cover-picker')
+	);
+	assert.ok(importCoverPicker, 'expected .cover-picker in RecipeImport.svelte');
+	const importDirective =
+		rawDirective(importSource, importCoverPicker, 'UseDirective', 'recipeCover') ?? '';
+	assert.match(
+		importDirective,
+		/use:recipeCover=\{\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\}/s
+	);
 	const pageServerJs = compile(pageSource, {
 		filename: 'src/routes/+page.svelte',
 		generate: 'server'
@@ -472,8 +507,13 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		filename: 'src/lib/components/RecipeEditor.svelte',
 		generate: 'server'
 	}).js.code;
+	const importServerJs = compile(importSource, {
+		filename: 'src/lib/components/RecipeImport.svelte',
+		generate: 'server'
+	}).js.code;
 	assert.doesNotMatch(pageServerJs, /\bon(?:error|load)="this\.__e=event"/);
 	assert.doesNotMatch(editorServerJs, /\bon(?:error|load)="this\.__e=event"/);
+	assert.doesNotMatch(importServerJs, /\bon(?:error|load)="this\.__e=event"/);
 
 	// 1. .pick-list scrollport covers match 75x60 CSS and defer offscreen loads.
 	const pickListImg = findCoverInContainer('pick-list');
