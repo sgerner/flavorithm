@@ -44,6 +44,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
@@ -415,9 +416,11 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
-		get toastMessage() { return toast; },
-		get toastUndo() { return toastUndo; },
-		get toastActionLabel() { return toastActionLabel; },
+		get toastMessage() { return statusStore.state.toast?.message ?? ''; },
+		get toastUndo() {
+			return statusStore.state.toast?.undo ? () => { runToastUndo(statusOwner); } : null;
+		},
+		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		get editingShoppingId() { return editingShoppingId; },
 		get error() { return error; },
 		set error(value: string) { error = value; },
@@ -704,6 +707,8 @@ function createReactivePage(options?: {
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -725,6 +730,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -734,14 +740,16 @@ function createReactivePage(options?: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
@@ -849,10 +857,17 @@ function createReactivePage(options?: {
 	sandbox.__onPageContinuationInit = (instance: PageContinuationApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
+	statusMod.setStatusDomEnv(undefined);
 	runInNewContext(clientScriptJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffectRoot = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
+	const dispose = () => {
+		disposeEffectRoot();
+		statusMod.resetStatus();
+		statusMod.setStatusDomEnv(undefined);
+	};
 	api.setImageInput(imageInputStub);
 	api.setButlerChat({
 		close: async () => {

@@ -213,9 +213,26 @@
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
+	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import AIConnection from '#lib/components/AIConnection.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import {
+		announce,
+		announceDeferred,
+		dismissToast,
+		formatPantryStatus,
+		formatRecipeStatus,
+		formatShoppingStatus,
+		formatWebSearchStatus,
+		handleToastWindowFocusIn,
+		isFocusInToast,
+		notifyStatus,
+		runToastUndo,
+		setStatusDomEnv,
+		statusStore,
+		trackToastClearance
+	} from '#lib/status.ts';
 	import {
 		appendDictatedText,
 		isVoiceDialog,
@@ -310,6 +327,7 @@
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
 	let showHiddenRecipes = $state(false);
+	let hasSearchedOnline = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
@@ -365,6 +383,7 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		announceRecipeFilter(false);
 	}
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
@@ -388,12 +407,17 @@
 			filterOverflow = measureFilterTabsOverflow(null);
 		}
 	});
-	let toast = $state('');
-	let toastUndo = $state<(() => void) | null>(null);
-	let toastActionLabel = $state('Undo');
-	let toastVersion = 0;
-	let toastReturnFocus: HTMLElement | null = null;
-	let activeToastNode: HTMLElement | null = null;
+	setStatusDomEnv({
+		get document() {
+			return typeof document !== 'undefined' ? document : undefined;
+		},
+		get window() {
+			return typeof window !== 'undefined' ? window : undefined;
+		},
+		get ResizeObserver() {
+			return typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined;
+		}
+	});
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -572,6 +596,9 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
+		syncStatusOwner(true);
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
 		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -641,6 +668,7 @@
 	let voiceModel = $state('');
 	let voiceApiKey = $state('');
 	let localVoiceAvailable = $state(false);
+	let localVoiceChecking = $state(false);
 	let voiceState = $state<VoiceState>('idle');
 	let voiceStarting = $state(false);
 	let voiceRetained = $state(false);
@@ -674,6 +702,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			localVoiceChecking = false;
 			probedVoiceOwner = '';
 		});
 		if (owner) {
@@ -697,6 +726,7 @@
 		const owner = voiceOwner;
 		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
 		let aborted = false;
+		localVoiceChecking = true;
 		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
 		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
 			.then((r) => (r.ok ? r.json() : null))
@@ -709,10 +739,12 @@
 			.finally(() => {
 				if (!aborted && user?.id === owner) {
 					probedVoiceOwner = owner;
+					localVoiceChecking = false;
 				}
 			});
 		return () => {
 			aborted = true;
+			localVoiceChecking = false;
 			controller?.abort();
 		};
 	});
@@ -1064,6 +1096,7 @@
 			if (nextUser) kitchen = createNewUserState();
 		}
 		user = nextUser;
+		if (changedIdentity) syncStatusOwner(true);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
 			renewManagedSession({ status: 401 });
@@ -1334,6 +1367,7 @@
 		const editedId = draft.id;
 		pantryDraft = null;
 		if (!restoreFocus) return;
+		if (!visiblePantry.length) announcePantryFilter();
 		await tick();
 		document
 			.querySelector<HTMLButtonElement>(
@@ -1366,6 +1400,7 @@
 	function removePantryItem(item: AppState['pantry'][number]) {
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
+		if (!visiblePantry.length) announcePantryFilter();
 	}
 	function resetPantryFilters() {
 		pantryQuery = '';
@@ -1395,9 +1430,43 @@
 				.filter(Boolean)
 		)
 	);
+	function currentRecipeStatus() {
+		const hasSavedRecipes = kitchen.recipes.some(
+			(r) => r.saved && (showHiddenRecipes || !r.hidden)
+		);
+		return formatRecipeStatus(recipes.length, page, hasSavedRecipes, activeRecipeFilters);
+	}
+	function announceRecipeFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentRecipeStatus(), 300);
+		else announce(currentRecipeStatus());
+	}
+	function currentPantryStatus() {
+		const hasSearchOrCategory =
+			pantryQuery.trim().length > 0 || pantryCategory.trim().toLowerCase() !== 'all';
+		return formatPantryStatus(
+			visiblePantry.length,
+			kitchen.pantry.length,
+			pantryFilter,
+			hasSearchOrCategory
+		);
+	}
+	function announcePantryFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentPantryStatus(), 300);
+		else announce(currentPantryStatus());
+	}
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
 	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
 	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
+	function announceShoppingFilter() {
+		announce(
+			formatShoppingStatus(
+				visibleShopping.length,
+				kitchen.shopping.length,
+				checkedCount,
+				shoppingFilter
+			)
+		);
+	}
 	let week = $derived.by(() => {
 		const d = new Date();
 		d.setHours(12, 0, 0, 0);
@@ -1480,133 +1549,36 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
-	function isInsideToast(node: unknown): boolean {
-		if (!node || typeof node !== 'object') return false;
-		if (
-			activeToastNode &&
-			(node === activeToastNode ||
-				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
-		) {
-			return true;
-		}
-		const candidate = node as { closest?: (selector: string) => unknown };
-		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	let statusOwner = $derived(`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`);
+	function syncStatusOwner(resetState = false) {
+		if (resetState) statusStore.reset();
+		statusStore.setOwner(statusOwner);
 	}
-	function isFocusInToast(eventTarget?: unknown): boolean {
-		if (isInsideToast(eventTarget)) return true;
-		const active = typeof document !== 'undefined' ? document.activeElement : null;
-		return isInsideToast(active);
-	}
-	function rememberToastReturnFocus(candidate: unknown) {
-		if (!candidate || typeof candidate !== 'object') return;
-		if (typeof document !== 'undefined') {
-			if (candidate === document.body || candidate === document.documentElement) return;
-		}
-		if (isInsideToast(candidate)) return;
-		const element = candidate as HTMLElement;
-		if (typeof element.focus === 'function') {
-			toastReturnFocus = element;
-		}
-	}
-	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
-		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
-		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
-		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
-		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
-		if ((target as HTMLButtonElement).disabled) return false;
-		return true;
-	}
-	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
-		const active = typeof document !== 'undefined' ? document.activeElement : null;
-		const shouldRestoreFocus =
-			Boolean(toast) &&
-			(forceRestoreFocus ||
-				isInsideToast(active) ||
-				(restoreFromBody &&
-					typeof document !== 'undefined' &&
-					(active === document.body || active === document.documentElement)));
-		const returnTarget = toastReturnFocus;
-		toast = '';
-		toastUndo = null;
-		toastActionLabel = 'Undo';
-		toastReturnFocus = null;
-		toastVersion++;
-		if (!activeToastNode && typeof document !== 'undefined') {
-			document.documentElement?.style?.removeProperty?.('--toast-clearance');
-		}
-		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
-			returnTarget.focus({ preventScroll: true });
-		}
-	}
-	function trackToastClearance(node: HTMLElement, _message?: string) {
-		activeToastNode = node;
-		const syncClearance = () => {
-			if (activeToastNode !== node || typeof document === 'undefined') return;
-			const rectHeight =
-				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
-			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
-			if (!(height > 0)) return;
-			const computedBottom =
-				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-					? Number.parseFloat(window.getComputedStyle(node).bottom)
-					: Number.NaN;
-			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
-			document.documentElement?.style?.setProperty?.(
-				'--toast-clearance',
-				`${Math.ceil(height + bottom + 12)}px`
-			);
-		};
-		const onToastFocusIn = (event: FocusEvent) => {
-			rememberToastReturnFocus(event.relatedTarget);
-		};
-		syncClearance();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
-		observer?.observe(node);
-		node.addEventListener?.('focusin', onToastFocusIn);
-		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
-		return {
-			update() {
-				syncClearance();
-			},
-			destroy() {
-				observer?.disconnect();
-				node.removeEventListener?.('focusin', onToastFocusIn);
-				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
-				if (activeToastNode === node) {
-					activeToastNode = null;
-					if (typeof document !== 'undefined') {
-						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+	$effect.pre(() => {
+		statusStore.setOwner(statusOwner);
+	});
+	function notify(
+		message: string,
+		undo?: () => void,
+		actionLabelOrOptions: string | { actionLabel?: string; owner?: string } = 'Undo'
+	) {
+		const actionLabel =
+			typeof actionLabelOrOptions === 'string'
+				? actionLabelOrOptions
+				: (actionLabelOrOptions.actionLabel ?? 'Undo');
+		const owner =
+			typeof actionLabelOrOptions === 'string'
+				? statusOwner
+				: (actionLabelOrOptions.owner ?? statusOwner);
+		if (owner === statusOwner) statusStore.setOwner(statusOwner);
+		notifyStatus(
+			message,
+			undo
+				? () => {
+						if (owner === statusOwner) undo();
 					}
-				}
-			}
-		};
-	}
-	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
-		if (typeof document !== 'undefined') {
-			rememberToastReturnFocus(document.activeElement);
-		}
-		toast = message;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
-		toastActionLabel = undo ? actionLabel : 'Undo';
-		toastUndo = undo
-			? () => {
-					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
-					dismissToast();
-					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
-					if (!toast && canRestoreFocus(restoreTarget)) {
-						restoreTarget.focus({ preventScroll: true });
-					}
-				}
-			: null;
-		const version = ++toastVersion;
-		setTimeout(
-			() => {
-				if (toastVersion === version) {
-					dismissToast();
-				}
-			},
-			undo ? 10000 : 4200
+				: undefined,
+			{ owner, actionLabel }
 		);
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
@@ -1972,6 +1944,7 @@
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
 					user = null;
+					syncStatusOwner();
 					kitchenSync?.clearContext();
 					localStorage.removeItem('flavorithm-last-account');
 					if (managedAuth) {
@@ -1983,6 +1956,7 @@
 					clearHouseholdViewState();
 					kitchen = createNewUserState();
 					user = nextUser;
+					syncStatusOwner(true);
 					showStarter = false;
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
@@ -2058,6 +2032,7 @@
 							clearHouseholdViewState();
 							kitchen = createNewUserState();
 							user = cached;
+							syncStatusOwner(true);
 							showStarter = false;
 							kitchenLoaded = true;
 							kitchenSync?.restore(cached);
@@ -2263,6 +2238,11 @@
 		commitInlineEdits();
 		page = id;
 		mobileNav = false;
+		if ((id === 'discover' || id === 'saved') && recipes.length === 0) {
+			announceRecipeFilter(false);
+		} else if (id === 'pantry' && visiblePantry.length === 0) {
+			announcePantryFilter();
+		}
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -2369,6 +2349,7 @@
 					stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
+					syncStatusOwner(true);
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
@@ -2455,6 +2436,9 @@
 			clearHouseholdViewState();
 			localStorage.removeItem('flavorithm-last-account');
 			user = null;
+			syncStatusOwner(true);
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
 			resetAccountForms(null);
 			inviteCode = '';
 			currentInviteId = '';
@@ -3510,6 +3494,7 @@
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
+					if (!searchResults.length) hasSearchedOnline = false;
 					modal = 'search';
 					error = '';
 				} else {
@@ -3646,6 +3631,7 @@
 		scanController = currentController;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		scanBusy = true;
+		announce('Scanning photo for ingredients…');
 		try {
 			const image = await prepareAIPhoto(file, { signal: currentController.signal });
 			const result = await ai('vision', { image }, currentController.signal);
@@ -4929,6 +4915,7 @@
 				mutateHousehold,
 				onMutated: () => {
 					mutated = true;
+					statusStore.reset();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -5095,11 +5082,12 @@
 		error = '';
 	}
 	function handleWindowFocusIn(e: FocusEvent) {
-		if (toast) rememberToastReturnFocus(e.target);
+		handleToastWindowFocusIn(e);
 	}
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || e.defaultPrevented) return;
-		if (toast && isFocusInToast(e.target)) {
+		const activeToast = statusStore.state.toast;
+		if (activeToast && isFocusInToast(e.target)) {
 			e.preventDefault?.();
 			dismissToast(true);
 			return;
@@ -5133,7 +5121,7 @@
 		} else if (pantryDraft) {
 			e.preventDefault?.();
 			void cancelPantryEdit();
-		} else if (toast) {
+		} else if (activeToast) {
 			e.preventDefault?.();
 			dismissToast(false, true);
 		}
@@ -5377,6 +5365,9 @@
 				// Ignore blocked browser storage.
 			}
 			user = null;
+			syncStatusOwner(true);
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -5619,6 +5610,7 @@
 		const current = startAIRequest();
 		busy = true;
 		error = '';
+		announce('Searching for recipes online…');
 		try {
 			const result = await ai(
 				'search',
@@ -5627,6 +5619,8 @@
 			);
 			if (current.signal.aborted) return;
 			searchResults = result.results;
+			hasSearchedOnline = true;
+			announce(formatWebSearchStatus(searchResults.length));
 		} catch (e) {
 			if (current.signal.aborted) {
 				if (!error) error = 'Request cancelled.';
@@ -5987,7 +5981,7 @@
 							/><span class="visual-spark">✳</span>
 						</div>
 					</section>
-					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+					{#if scanBusy}<div class="scan-status" in:revealMotion>
 							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 							<button
 								class="secondary"
@@ -6041,6 +6035,7 @@
 											lastActivePill = 'filter';
 											priorityPantryIds = [];
 											filter = item;
+											announceRecipeFilter(false);
 										}}
 										>{#if item === 'For you'}<Sparkles
 												size={14}
@@ -6057,6 +6052,7 @@
 									onclick={() => {
 										lastActivePill = 'hidden';
 										showHiddenRecipes = !showHiddenRecipes;
+										announceRecipeFilter(false);
 									}}>Hidden recipes</ToggleButton
 								>
 							</div>
@@ -6067,12 +6063,16 @@
 								aria-label="Search recipes"
 								placeholder="Search recipes"
 								bind:value={query}
+								oninput={() => announceRecipeFilter(true)}
 							/>{#if query}<button
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
 									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
+									onclick={() => {
+										query = '';
+										announceRecipeFilter(false);
+									}}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
 					</div>
@@ -6091,7 +6091,10 @@
 								{#if activePriorityPantry.length}<button
 										class="text-button"
 										use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
-										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
+										onclick={() => {
+											priorityPantryIds = [];
+											announceRecipeFilter(false);
+										}}>All pantry matches</button
 									>{/if}
 								<button class="secondary" onclick={() => openGenerate()}
 									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
@@ -6218,6 +6221,7 @@
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
 							onclick={() => {
+								if (!searchResults.length) hasSearchedOnline = false;
 								modal = 'search';
 								error = '';
 							}}>Find recipes online <ArrowUpRight size={16} /></button
@@ -6251,6 +6255,7 @@
 										kitchen.pantry = kitchen.pantry.filter(
 											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 										);
+										announcePantryFilter();
 									}}>Clear depleted items</button
 								></span
 							>{/if}{#if hasSampleRecords}<button
@@ -6277,7 +6282,7 @@
 						>
 					</div>
 				</div>
-				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+				{#if scanBusy}<div class="scan-status" in:revealMotion>
 						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 						<button
 							class="secondary"
@@ -6297,19 +6302,26 @@
 								aria-label="Search pantry"
 								placeholder="Search pantry"
 								bind:value={pantryQuery}
+								oninput={() => announcePantryFilter(true)}
 							/>{#if pantryQuery}<button
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
 									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+									onclick={() => {
+										pantryQuery = '';
+										announcePantryFilter();
+									}}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
-									onclick={() => (pantryFilter = option.id)}
+									onclick={() => {
+										pantryFilter = option.id;
+										announcePantryFilter();
+									}}
 									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
 										class="filter-count"
 										>{option.count}<span class="visually-hidden"
@@ -6335,14 +6347,19 @@
 									data-category="all"
 									class={{ active: pantryCategory === 'all' }}
 									pressed={pantryCategory === 'all'}
-									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+									onclick={() => {
+										pantryCategory = 'all';
+										announcePantryFilter();
+									}}>All categories</ToggleButton
 								>{#each pantryCategories as category (category.key)}<ToggleButton
 										data-category={category.key}
 										class={{ active: pantryCategory.toLowerCase() === category.key }}
 										pressed={pantryCategory.toLowerCase() === category.key}
-										onclick={() =>
-											(pantryCategory =
-												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+										onclick={() => {
+											pantryCategory =
+												pantryCategory.toLowerCase() === category.key ? 'all' : category.label;
+											announcePantryFilter();
+										}}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
 											class="filter-count"
 											>{category.count}<span class="visually-hidden"
@@ -6616,7 +6633,10 @@
 								target: '.pantry-search input, .expiry-filters button.active',
 								fallback: '#kitchen-content'
 							}}
-							onclick={resetPantryFilters}>Reset filters</button
+							onclick={() => {
+								resetPantryFilters();
+								announcePantryFilter();
+							}}>Reset filters</button
 						>
 					</div>{/if}
 				<div class="pantry-footer">
@@ -6867,6 +6887,7 @@
 												}
 											}
 											shoppingFilter = option.id;
+											announceShoppingFilter();
 										}}>{option.label}<span class="filter-count">{option.count}</span></button
 									>{/each}
 							</div>
@@ -7048,24 +7069,10 @@
 		</div>
 	</main>
 </div>
-<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
-	{scanBusy ? 'Scanning photo for ingredients…' : toast}
-</div>
-{#if toast}<div
-		class="toast"
-		use:trackToastClearance={toast}
-		transition:revealMotion|global={{ y: 25, duration: 250 }}
-	>
-		<span>✳</span>{toast}{#if toastUndo}<button
-				class="toast-undo"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={toastUndo}>{toastActionLabel}</button
-			>{/if}<button
-			use:focusHandoff={{ fallback: '#kitchen-content' }}
-			onclick={() => dismissToast()}
-			aria-label="Dismiss notification"><X size={16} /></button
-		>
-	</div>{/if}
+<StatusRegion
+	owner={statusOwner}
+	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
+/>
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
 		preferences={kitchen.preferences}
@@ -7229,7 +7236,7 @@
 			</form>
 		{:else if modal === 'pantry'}<span class="dialog-spark">✳</span>
 			<h2>Add ingredients</h2>
-			{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+			{#if scanBusy}<div class="scan-status" in:revealMotion>
 					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 					<button
 						class="secondary"
@@ -7706,6 +7713,7 @@
 					bind:model={voiceModel}
 					bind:apiKey={voiceApiKey}
 					localAvailable={localVoiceAvailable}
+					checking={localVoiceChecking}
 					userId={user?.id}
 				/>
 			</div>
@@ -8357,6 +8365,7 @@
 						type="submit"
 						class="primary full"
 						disabled={!capabilities.recipeSearch}
+						aria-busy={busy}
 						use:busyAction={busy}
 						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
 					>
@@ -8380,8 +8389,14 @@
 							}}><Plus size={16} /> Import recipe</button
 						>
 					</div>{/each}
+				{#if hasSearchedOnline && !busy && !error && !searchResults.length}
+					<p class="field-help">
+						No online recipes found. Try another search or import a link directly.
+					</p>
+				{/if}
 			</div>
 		{/if}
+		<StatusRegion modal open={Boolean(modal)} owner={statusOwner} />
 	</ModalDialog>{/if}
 
 <style>
