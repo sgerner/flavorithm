@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { z } from 'zod';
 import { createInitialState } from '../src/lib/data.ts';
 import {
@@ -7,6 +10,8 @@ import {
 	ButlerCommandSchema,
 	ButlerResponseSchema
 } from '../src/lib/butler.ts';
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 test('butler proposals apply atomically and validate references', () => {
 	const current = createInitialState();
@@ -197,7 +202,12 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 14);
+	assert.equal(variants.length, 15);
+
+	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
+	assert.ok(recipeComplete);
+	assert.equal(recipeComplete.properties.servings.minimum, 1);
+	assert.equal(recipeComplete.properties.servings.maximum, 10000);
 
 	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.servings, {
@@ -217,6 +227,13 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 		minimum: 1,
 		maximum: 10000
 	});
+	assert.deepEqual(mealUpsert.properties.meal.properties.leftoverServings, {
+		type: 'number',
+		minimum: 0,
+		maximum: 1000000,
+		description:
+			'Remaining leftover servings on an already-cooked meal (clamped between 0 and servings); ignored on uncompleted meals.'
+	});
 	const completedAtSchema = mealUpsert.properties.meal.properties.completedAt;
 	assert.equal(completedAtSchema.type, 'string');
 	assert.equal(completedAtSchema.format, 'date-time');
@@ -226,12 +243,29 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	const preferencesUpdate = variants.find(
 		(item) => item.properties.type.const === 'preferences.update'
 	)!;
+	assert.deepEqual(preferencesUpdate.properties.preferences.properties.allergies, {
+		type: 'string',
+		maxLength: 2000
+	});
 	assert.deepEqual(preferencesUpdate.properties.preferences.properties.maxTime, {
 		type: 'number',
 		minimum: 0,
 		maximum: 100000
 	});
 	assert.equal(preferencesUpdate.properties.preferences.additionalProperties, false);
+
+	const full2000Allergies = `${'kiwi, '.repeat(332)}peanut`;
+	assert.equal(full2000Allergies.length, 1998);
+	const exact2000Allergies = full2000Allergies.padEnd(2000, ' ');
+	const updated2000 = applyButlerCommands(createInitialState(), [
+		{ type: 'preferences.update', preferences: { allergies: exact2000Allergies } }
+	]);
+	assert.equal(updated2000.state.preferences.allergies, exact2000Allergies);
+	assert.throws(() =>
+		applyButlerCommands(createInitialState(), [
+			{ type: 'preferences.update', preferences: { allergies: 'x'.repeat(2001) } }
+		])
+	);
 
 	assert.equal(
 		ButlerResponseSchema.safeParse({
@@ -290,6 +324,41 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 			}).success,
 			false
 		);
+	}
+
+	const configPath = path.join(repoRoot, 'tsconfig.json');
+	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
+	const checkOptions: ts.CompilerOptions = { ...parsedConfig.options, types: [] };
+	const schemaFiles = [
+		path.join(repoRoot, 'src/lib/state-schema.ts'),
+		path.join(repoRoot, 'src/lib/butler.ts')
+	];
+	const languageService = ts.createLanguageService({
+		getScriptFileNames: () => schemaFiles,
+		getScriptVersion: () => '1',
+		getScriptSnapshot: (fileName) => {
+			const text = ts.sys.readFile(fileName);
+			return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+		},
+		getCurrentDirectory: () => repoRoot,
+		getCompilationSettings: () => checkOptions,
+		getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
+		fileExists: ts.sys.fileExists,
+		readFile: ts.sys.readFile,
+		readDirectory: ts.sys.readDirectory,
+		directoryExists: ts.sys.directoryExists,
+		getDirectories: ts.sys.getDirectories
+	});
+	try {
+		for (const filePath of schemaFiles) {
+			const deprecationDiagnostics = languageService
+				.getSuggestionDiagnostics(filePath)
+				.filter((diag) => diag.code === 6385 || diag.code === 6387);
+			assert.deepEqual(deprecationDiagnostics, []);
+		}
+	} finally {
+		languageService.dispose();
 	}
 });
 
@@ -477,6 +546,155 @@ test('recipe deletion refreshes generated shopping while retaining manual items'
 	assert.deepEqual(result.state.shopping, [
 		{ id: 'manual', name: 'tea', quantity: 1, unit: 'box', checked: false }
 	]);
+});
+
+test('butler completes unscheduled recipes, refreshes active week:* shopping scopes, and emits cook effects', () => {
+	const current = createInitialState();
+	const now = new Date('2026-10-23T18:00:00Z');
+	const weekStart = current.meals[0].date;
+	const monday = new Date(`${weekStart}T12:00:00`);
+	monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+	const mondayKey = `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, '0')}-${String(monday.getDate()).padStart(2, '0')}`;
+
+	const withShopping = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: mondayKey }],
+		now
+	).state;
+	const spinachBefore =
+		withShopping.shopping.find(
+			(item) => item.sourceKey === `week:${mondayKey}` && item.name === 'baby spinach'
+		)?.quantity ?? 0;
+
+	const opened = applyButlerCommands(
+		withShopping,
+		[{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }],
+		now
+	);
+	assert.deepEqual(opened.effects, [
+		{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }
+	]);
+
+	const completed = applyButlerCommands(
+		withShopping,
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 2,
+				deductPantry: true,
+				leftoverServings: 1
+			}
+		],
+		now
+	);
+	const spontaneous = completed.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans');
+	assert.ok(spontaneous);
+	assert.equal(spontaneous.slot, 'Unscheduled');
+	assert.equal(spontaneous.servings, 2);
+	assert.equal(spontaneous.leftoverServings, 1);
+	assert.equal(spontaneous.completedAt, now.toISOString());
+	assert.equal(
+		completed.state.pantry.find((item) => item.id === 'pantry-olive-oil')?.quantity,
+		0.4375
+	);
+	assert.equal(completed.state.pantry.find((item) => item.id === 'pantry-spinach')?.quantity, 0);
+	const spinachAfter =
+		completed.state.shopping.find(
+			(item) => item.sourceKey === `week:${mondayKey}` && item.name === 'baby spinach'
+		)?.quantity ?? 0;
+	assert.ok(spinachAfter > spinachBefore);
+
+	const withoutDeduction = applyButlerCommands(
+		current,
+		[{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: false }],
+		now
+	);
+	assert.equal(
+		withoutDeduction.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans')?.slot,
+		'Unscheduled'
+	);
+	assert.deepEqual(withoutDeduction.state.pantry, current.pantry);
+
+	const batchCompleted = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 36,
+				deductPantry: false,
+				leftoverServings: 12
+			}
+		],
+		now
+	);
+	assert.equal(
+		batchCompleted.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans')?.servings,
+		36
+	);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(current, [
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'pantry-spinach',
+						name: 'baby spinach',
+						quantity: 1,
+						unit: 'cups',
+						category: 'Produce'
+					}
+				},
+				{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: true }
+			]),
+		/already deducts recipe ingredients/
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2 }
+		])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 1.5, deductPantry: false }
+		])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'nonexistent-recipe', deductPantry: false }
+		])
+	);
+
+	// Multi-command batch with meal.upsert into an initially covered week refreshes shopping regardless of order
+	const orderBase = structuredClone(current);
+	orderBase.meals = [];
+	orderBase.shopping = [];
+	const mealCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'friday-beans',
+			date: '2026-10-23',
+			slot: 'Dinner' as const,
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	};
+	const completeCmd = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+	const mealThenComplete = applyButlerCommands(orderBase, [mealCmd, completeCmd], now).state;
+	const completeThenMeal = applyButlerCommands(orderBase, [completeCmd, mealCmd], now).state;
+	assert.deepEqual(mealThenComplete.shopping, completeThenMeal.shopping);
+	assert.ok(
+		mealThenComplete.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'baby spinach'
+		)
+	);
 });
 
 test('standalone meal.upsert populates shopping for empty weeks and updates both weeks when moving a meal', () => {
@@ -784,9 +1002,22 @@ test('ButlerResponseSchema JSON schema requires deductPantry on meal.complete an
 		/leftover/i
 	);
 
+	const recipeCompleteVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'recipe.complete'
+	);
+	assert.ok(recipeCompleteVariant);
+	assert.ok(recipeCompleteVariant.required?.includes('deductPantry'));
+	assert.match(
+		String(recipeCompleteVariant.properties?.deductPantry?.description ?? ''),
+		/pantry/i
+	);
+
 	const current = createInitialState();
 	assert.throws(() =>
 		applyButlerCommands(current, [{ type: 'meal.complete', id: current.meals[0].id }])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [{ type: 'recipe.complete', id: current.recipes[0].id }])
 	);
 });
 
