@@ -112,15 +112,15 @@ export const appStateSchema = z.object({
 				date: z.string().max(50),
 				slot: z.string().max(100),
 				recipeId: z.string().max(100),
-				servings: z.number().finite().min(1).max(10_000),
+				servings: z.number().min(1).max(10_000),
 				completedAt: z.string().max(50).optional(),
-				leftoverServings: z.number().finite().min(0).max(10_000).optional(),
+				leftoverServings: z.number().min(0).max(10_000).optional(),
 				pantryDeductions: z
 					.array(
 						z.object({
 							pantryId: z.string().min(1).max(100),
 							name: z.string().trim().min(1).max(200),
-							quantity: z.number().finite().min(0).max(1_000_000),
+							quantity: z.number().min(0).max(1_000_000),
 							unit: z.string().max(40)
 						})
 					)

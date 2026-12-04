@@ -5,16 +5,36 @@ on:
     workflows: [CI, Security]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full 40-character commit SHA on main to publish
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-container-${{ github.event.workflow_run.head_sha }}
+  group: publish-container-${{ github.event.workflow_run.head_sha || github.event.inputs.commit_sha }}
   cancel-in-progress: false
 
 jobs:
   gate:
+    if: >-
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.fork == false &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      ) || (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.event.inputs.commit_sha != null &&
+        github.event.inputs.commit_sha != ''
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -23,6 +43,7 @@ jobs:
       packages: read
     outputs:
       ready: ${{ steps.verify.outputs.ready }}
+      commit_sha: ${{ steps.verify.outputs.commit_sha }}
     steps:
       - name: Check out gate script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,33 +65,243 @@ jobs:
     needs: gate
     if: >-
       needs.gate.outputs.ready == 'true' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      needs.gate.outputs.commit_sha != '' &&
+      (
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.fork == false &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          needs.gate.outputs.commit_sha == github.event.workflow_run.head_sha
+        ) || (
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.event.inputs.commit_sha != null &&
+          github.event.inputs.commit_sha != '' &&
+          needs.gate.outputs.commit_sha == github.event.inputs.commit_sha
+        )
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.gate.outputs.commit_sha }}
           persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
       - name: Build verified commit
         env:
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           image="ghcr.io/${REPOSITORY,,}"
           docker build --label "org.opencontainers.image.revision=$COMMIT_SHA" --tag "$image:sha-$COMMIT_SHA" .
+      - name: Verify container readiness check
+        env:
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}:sha-$COMMIT_SHA"
+          docker run --rm \
+            --init \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            "$image" npm run readiness
+      - name: Smoke-test production container
+        env:
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}:sha-$COMMIT_SHA"
+          container="flavorithm-publish-smoke"
+          volume="flavorithm-publish-smoke-data"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$container" || true
+            fi
+            docker stop "$container" >/dev/null 2>&1 || true
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker volume rm -f "$volume" >/dev/null 2>&1 || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          docker rm -f "$container" >/dev/null 2>&1 || true
+          docker volume rm -f "$volume" >/dev/null 2>&1 || true
+          docker volume create "$volume" >/dev/null
+          docker run -d \
+            --name "$container" \
+            --init \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v "$volume:/app/data" \
+            -p 127.0.0.1:5187:3000 \
+            -e ORIGIN=http://127.0.0.1:5187 \
+            -e FLAVORITHM_DB_PATH=/app/data/flavorithm.sqlite \
+            -e FLAVORITHM_AUTH_MODE=local \
+            -e FLAVORITHM_CHATGPT_AUTH_FLOW=local \
+            -e RESEND_API_KEY= \
+            -e BRAVE_SEARCH_API_KEY= \
+            "$image" >/dev/null
+          FLAVORITHM_SMOKE_URL=http://127.0.0.1:5187 npm run test:smoke
+      - name: Smoke-test SSO proxy authentication
+        env:
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}:sha-$COMMIT_SHA"
+          container="flavorithm-publish-sso"
+          volume="flavorithm-publish-sso-data"
+          sso_secret="$(openssl rand -hex 32)"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$container" || true
+            fi
+            docker stop "$container" >/dev/null 2>&1 || true
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker volume rm -f "$volume" >/dev/null 2>&1 || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          docker rm -f "$container" >/dev/null 2>&1 || true
+          docker volume rm -f "$volume" >/dev/null 2>&1 || true
+          docker volume create "$volume" >/dev/null
+          docker run -d \
+            --name "$container" \
+            --init \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v "$volume:/app/data" \
+            -p 127.0.0.1:5188:3000 \
+            -e ORIGIN=https://kitchen.example.test \
+            -e FLAVORITHM_DB_PATH=/app/data/flavorithm.sqlite \
+            -e FLAVORITHM_AUTH_MODE=proxy \
+            -e FLAVORITHM_PROXY_SHARED_SECRET="$sso_secret" \
+            -e FLAVORITHM_PROXY_SECRET_HEADER=x-flavorithm-proxy-secret \
+            -e FLAVORITHM_PROXY_SUBJECT_HEADER=x-authentik-uid \
+            -e FLAVORITHM_PROXY_EMAIL_HEADER=x-authentik-email \
+            -e FLAVORITHM_PROXY_NAME_HEADER=x-authentik-name \
+            -e FLAVORITHM_PROXY_ISSUER=smoke:authentik \
+            -e FLAVORITHM_PROXY_LOGOUT_URL= \
+            -e RESEND_API_KEY= \
+            -e BRAVE_SEARCH_API_KEY= \
+            "$image" >/dev/null
+          FLAVORITHM_SMOKE_URL=http://127.0.0.1:5188 \
+            FLAVORITHM_PROXY_SHARED_SECRET="$sso_secret" \
+            ORIGIN=https://kitchen.example.test \
+            npm run test:sso
       - name: Publish commit image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_SHA: ${{ needs.gate.outputs.commit_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          trap 'docker logout ghcr.io' EXIT
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
-          docker push "ghcr.io/${REPOSITORY,,}:sha-$COMMIT_SHA"
+          image="ghcr.io/${REPOSITORY,,}:sha-$COMMIT_SHA"
+          max_retries="${GHCR_MAX_RETRIES:-3}"
+          base_delay_seconds="${GHCR_RETRY_BASE_DELAY_SECONDS:-1}"
+          max_delay_seconds="${GHCR_MAX_RETRY_DELAY_SECONDS:-60}"
+          max_total_delay_seconds="${GHCR_MAX_TOTAL_RETRY_DELAY_SECONDS:-180}"
+          remaining_sleep_seconds="$max_total_delay_seconds"
+
+          cleanup() {
+            status=$?
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          redact_output() {
+            local text="$1"
+            if [ -n "${GHCR_TOKEN:-}" ]; then
+              text="${text//"$GHCR_TOKEN"/[redacted]}"
+            fi
+            printf '%s\n' "$text"
+          }
+
+          is_permanent_ghcr_error() {
+            printf '%s\n' "$1" | grep -Eiq '(^|[^[:alnum:].-])(401|403)([^[:alnum:].-]|$)|(^|[^[:alpha:]])(denied|unauthorized|forbidden)([^[:alpha:]]|$)'
+          }
+
+          retry_ghcr() {
+            local label="$1"
+            shift
+            local attempt=0
+            local output=""
+            local status=0
+
+            while true; do
+              set +e
+              output="$("$@" 2>&1)"
+              status=$?
+              set -e
+
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then
+                  redact_output "$output"
+                fi
+                return 0
+              fi
+
+              if [ -n "$output" ]; then
+                redact_output "$output" >&2
+              fi
+
+              if is_permanent_ghcr_error "$output"; then
+                echo "$label failed with permanent authorization error; aborting without retry." >&2
+                return "$status"
+              fi
+
+              if [ "$attempt" -ge "$max_retries" ]; then
+                echo "$label failed after $((attempt + 1)) attempts." >&2
+                return "$status"
+              fi
+
+              local shift_exp=$((attempt > 16 ? 16 : attempt))
+              local raw_delay=$((base_delay_seconds * (1 << shift_exp)))
+              local capped_delay="$raw_delay"
+              if [ "$capped_delay" -gt "$max_delay_seconds" ]; then
+                capped_delay="$max_delay_seconds"
+              fi
+              if [ "$capped_delay" -gt 0 ] && [ "$remaining_sleep_seconds" -le 0 ]; then
+                echo "$label retry delay budget exhausted after $((attempt + 1)) attempts." >&2
+                return "$status"
+              fi
+              local delay="$capped_delay"
+              if [ "$delay" -gt "$remaining_sleep_seconds" ]; then
+                delay="$remaining_sleep_seconds"
+              fi
+              remaining_sleep_seconds=$((remaining_sleep_seconds - delay))
+              attempt=$((attempt + 1))
+              echo "$label failed (exit $status); retrying in ${delay}s (retry $attempt/$max_retries)..." >&2
+              if [ "$delay" -gt 0 ]; then
+                sleep "$delay"
+              fi
+            done
+          }
+
+          login_ghcr() {
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          }
+
+          retry_ghcr "GHCR login" login_ghcr
+          retry_ghcr "GHCR push" docker push "$image"
