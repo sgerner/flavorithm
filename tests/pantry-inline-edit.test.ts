@@ -105,7 +105,7 @@ type PantryTestApi = {
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
 };
@@ -369,12 +369,17 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		api.kitchen = base;
 		api.page = 'pantry';
 
-		// 1. Blank quantity + blank name fall back to existing quantity (3) and name ('Greek yogurt')
+		const currentDraft = () => api.pantryDraft;
+
+		// 1. Blank quantity falls back to existing stock; the name remains required.
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		api.pantryDraft!.name = '   ';
 		api.pantryDraft!.quantity = null;
 		await api.savePantryEdit();
-		assert.equal(api.pantryDraft, null);
+		assert.ok(currentDraft());
+		api.pantryDraft!.name = 'Greek yogurt';
+		await api.savePantryEdit();
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
@@ -383,7 +388,7 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		api.pantryDraft!.name = 'Plain kefir';
 		api.pantryDraft!.quantity = 9;
 		await api.cancelPantryEdit();
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
