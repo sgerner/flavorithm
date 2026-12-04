@@ -98,6 +98,19 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 	assert.match(baseBadge.body, /min-width\s*:\s*0\b/);
 	assert.match(baseBadge.body, /overflow-wrap\s*:\s*anywhere\b/);
 
+	const desktopCardTags = rules.find(
+		(rule) => rule.media === null && rule.selector === '.recipe-card .recipe-tags'
+	);
+	assert.ok(desktopCardTags);
+	assert.match(desktopCardTags.body, /pointer-events\s*:\s*none\b/);
+
+	const desktopCardBadgeButton = rules.find(
+		(rule) => rule.media === null && rule.selector === '.recipe-card button.recipe-badge'
+	);
+	assert.ok(desktopCardBadgeButton);
+	assert.match(desktopCardBadgeButton.body, /pointer-events\s*:\s*auto\b/);
+	assert.match(desktopCardBadgeButton.body, /min-height\s*:\s*44px\b/);
+
 	const nowrapStarterNotes = rules.filter(
 		(rule) =>
 			rule.selector.startsWith('.starter-note') &&
@@ -178,7 +191,7 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 	assert.match(stagedScan.body, /flex-wrap\s*:\s*wrap\b/);
 	assert.match(stagedScan.body, /min-width\s*:\s*0\b/);
 
-	for (const selector of ['.staged-scan > span', '.staged-scan b']) {
+	for (const selector of ['.staged-scan-preview span', '.staged-scan b']) {
 		const stagedCopy = pageRules.find((rule) => rule.media === null && rule.selector === selector);
 		assert.ok(stagedCopy, `Expected rule for ${selector}`);
 		assert.match(stagedCopy.body, /min-width\s*:\s*0\b/);
@@ -250,13 +263,14 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	const metaIndex = cardMarkup.indexOf('<div class="recipe-meta">');
 	assert.ok(infoIndex !== -1 && tagsIndex > infoIndex && metaIndex > tagsIndex);
 
+	assert.match(cardMarkup, /class="cuisine-badge"/);
 	assert.match(
 		cardMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li class="recipe-badge">\{tag\}<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag(?:,\s*\w+)?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 });
 
-test('RecipeDetail renders Hidden visibility badge and dietary recipe.tags beside .detail-meta', () => {
+test('RecipeDetail renders static Hidden visibility badge and interactive cuisine and tag filter buttons beside .detail-meta', () => {
 	const ast = parse(detailSource, { modern: true });
 	assert.ok(ast.fragment);
 
@@ -269,9 +283,10 @@ test('RecipeDetail renders Hidden visibility badge and dietary recipe.tags besid
 	const actionsIndex = bodyMarkup.indexOf('<div class="detail-actions">');
 	assert.ok(metaIndex !== -1 && tagsIndex > metaIndex && actionsIndex > tagsIndex);
 
+	assert.match(bodyMarkup, /class="cuisine-badge"/);
 	assert.match(
 		bodyMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li class="recipe-badge">\{tag\}<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 
 	// Compact card duration stays inside the first .recipe-meta <span> so <=650px CSS keeps it visible.

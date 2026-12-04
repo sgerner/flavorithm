@@ -11,6 +11,20 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+export const MAX_RECIPE_SOURCE_NAME_LENGTH = 200;
+export const MAX_RECIPE_SOURCE_URL_LENGTH = 4_000;
+
+export function isPublicHttpsSourceUrl(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return true;
+	if (trimmed.length > MAX_RECIPE_SOURCE_URL_LENGTH) return false;
+	try {
+		const url = new URL(trimmed);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
 
 export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');
 export const DRAFT_ADD_STEP_LABEL = prefixSafeLabel('Add', 'step');
@@ -307,6 +321,7 @@ export function hasRecipeEditorChanges(
 		a.description !== b.description ||
 		a.image !== b.image ||
 		(a.source ?? '') !== (b.source ?? '') ||
+		(a.sourceName ?? '') !== (b.sourceName ?? '') ||
 		initial.tagsText !== current.tagsText ||
 		(initial.pasteText ?? '').trim() !== (current.pasteText ?? '').trim() ||
 		a.ingredients.length !== b.ingredients.length ||
@@ -552,8 +567,14 @@ export function validateRecipeDraft(
 		!optionalDurationsValid ||
 		!subTimesWithinMax ||
 		(typeof draft.time === 'number' && draft.time >= combinedSubTimes);
+	const rawSourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
+	const sourceNameValid =
+		draft.sourceName === undefined ||
+		(typeof draft.sourceName === 'string' && rawSourceName.length <= MAX_RECIPE_SOURCE_NAME_LENGTH);
+	const sourceUrlValid =
+		draft.source === undefined ||
+		(typeof draft.source === 'string' && isPublicHttpsSourceUrl(source));
 	const imageValid = !image || COVER_PATH.test(image) || isPublicHttpsUrl(image);
-	const sourceValid = !source || isPublicHttpsUrl(source);
 	const tagsValid = tags.length <= 30 && tags.every((tag) => tag.length <= 100);
 	const coreValid =
 		title.length >= 1 &&
@@ -565,7 +586,7 @@ export function validateRecipeDraft(
 		typeof draft.difficulty === 'string' &&
 		draft.difficulty.length <= 80 &&
 		imageValid &&
-		sourceValid &&
+		sourceUrlValid &&
 		tagsValid &&
 		typeof draft.time === 'number' &&
 		Number.isInteger(draft.time) &&
@@ -592,7 +613,7 @@ export function validateRecipeDraft(
 		steps.length <= MAX_DRAFT_STEPS &&
 		steps.every((step) => step.length <= 10_000);
 
-	if (!coreValid || !nutritionValid) {
+	if (!coreValid || !nutritionValid || !sourceNameValid || !sourceUrlValid) {
 		const error =
 			!coreValid && !nutritionValid
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities (0.000001–1,000,000), cooking steps, and nutrition values.'
@@ -602,7 +623,11 @@ export function validateRecipeDraft(
 						? 'Combined prep and cook time cannot exceed 100,000 minutes.'
 						: !totalCoversSubTimes
 							? `Total cooking time must be at least ${combinedSubTimes} minutes to cover prep and cook time.`
-							: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
+							: !sourceNameValid
+								? 'Keep source under 200 characters.'
+								: !sourceUrlValid
+									? 'Use a public HTTPS source link without credentials, or leave it blank.'
+									: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,
@@ -611,14 +636,19 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
-	const { prepTime: _rawPrep, cookTime: _rawCook, source: _rawSource, ...restDraft } = draft;
+	const {
+		prepTime: _rawPrep,
+		cookTime: _rawCook,
+		source: _rawSource,
+		sourceName: _rawSourceName,
+		...restDraft
+	} = draft;
 	return {
 		ok: true,
 		recipe: {
 			...restDraft,
 			...(prepTime !== undefined ? { prepTime } : {}),
 			...(cookTime !== undefined ? { cookTime } : {}),
-			...(source ? { source } : {}),
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			image,
@@ -628,6 +658,8 @@ export function validateRecipeDraft(
 			ingredients,
 			steps,
 			nutrition: { ...draft.nutrition },
+			...(source ? { source } : {}),
+			...(rawSourceName ? { sourceName: rawSourceName } : {}),
 			...(options?.assumptions !== undefined
 				? {
 						importNotes: options.assumptions

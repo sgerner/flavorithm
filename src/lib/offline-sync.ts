@@ -240,17 +240,20 @@ function readCachedPendingSlot(
 	storage: StorageLike,
 	storageKey: string,
 	raw: string,
-	user: User
+	user: User,
+	bypassCache = false
 ): PendingKitchen | null {
 	let slotMap = journalSlotCache.get(storage);
-	const cached = slotMap?.get(storageKey);
-	if (
-		cached &&
-		cached.raw === raw &&
-		cached.userId === user.id &&
-		cached.householdId === user.householdId
-	) {
-		return cloneKitchenValue(cached.pending);
+	if (!bypassCache) {
+		const cached = slotMap?.get(storageKey);
+		if (
+			cached &&
+			cached.raw === raw &&
+			cached.userId === user.id &&
+			cached.householdId === user.householdId
+		) {
+			return cloneKitchenValue(cached.pending);
+		}
 	}
 	const pending = parsePending(JSON.parse(raw), user);
 	if (!pending) {
@@ -274,7 +277,12 @@ function readCachedPendingSlot(
 }
 
 /** Read every per-writer durable delta, plus the old single-slot format for migration. */
-export function readPendingJournal(storage: StorageLike, user: User): PendingJournalRead {
+export function readPendingJournal(
+	storage: StorageLike,
+	user: User,
+	options?: { bypassCache?: boolean }
+): PendingJournalRead {
+	const bypassCache = options?.bypassCache === true;
 	const byWriter = new Map<string, PendingJournalRecord>();
 	let error = '';
 	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
@@ -283,7 +291,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 			const mainKey = key(user);
 			serialized = storage.getItem(mainKey);
 			if (serialized === null) return { records: [], error: '' };
-			const pending = readCachedPendingSlot(storage, mainKey, serialized, user);
+			const pending = readCachedPendingSlot(storage, mainKey, serialized, user, bypassCache);
 			if (!pending) {
 				quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 				return {
@@ -320,7 +328,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 				raw = storage.getItem(storageKey);
 				if (raw === null) continue;
 				const writerId = decodeURIComponent(rawSuffix);
-				const pending = readCachedPendingSlot(storage, storageKey, raw, user);
+				const pending = readCachedPendingSlot(storage, storageKey, raw, user, bypassCache);
 				if (!writerId || !pending || pending.writerId !== writerId) {
 					quarantineSlot(storage, user, storageKey, writerId || rawSuffix || 'empty', raw);
 					error ||= 'A saved offline journal entry could not be read safely and was quarantined.';
@@ -341,7 +349,7 @@ export function readPendingJournal(storage: StorageLike, user: User): PendingJou
 		try {
 			serialized = storage.getItem(mainKey);
 			if (serialized !== null) {
-				const pending = readCachedPendingSlot(storage, mainKey, serialized, user);
+				const pending = readCachedPendingSlot(storage, mainKey, serialized, user, bypassCache);
 				if (!pending) {
 					quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 					error ||= 'A saved offline snapshot could not be read safely and was quarantined.';
@@ -502,19 +510,41 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	}
 	const aObj = a as Record<string, unknown>;
 	const bObj = b as Record<string, unknown>;
+	const aKeys = Object.keys(aObj);
+	const bKeys = Object.keys(bObj);
+	if (
+		aKeys.length === 5 &&
+		bKeys.length === 5 &&
+		isKitchenStateShape(a) &&
+		isKitchenStateShape(b)
+	) {
+		return (
+			jsonEqual(a.pantry, b.pantry) &&
+			jsonEqual(a.meals, b.meals) &&
+			jsonEqual(a.shopping, b.shopping) &&
+			jsonEqual(a.preferences, b.preferences) &&
+			jsonEqual(a.recipes, b.recipes)
+		);
+	}
 	let aDefined = 0;
-	for (const k in aObj) {
-		if (!Object.hasOwn(aObj, k)) continue;
+	for (let i = 0; i < aKeys.length; i += 1) {
+		const k = aKeys[i];
 		const av = aObj[k];
 		if (av === undefined) continue;
 		aDefined += 1;
-		if (!Object.hasOwn(bObj, k)) return false;
 		const bv = bObj[k];
-		if (bv === undefined || (av !== bv && !jsonEqual(av, bv))) return false;
+		if (bv === undefined || !Object.hasOwn(bObj, k)) return false;
+		if (av !== bv && !jsonEqual(av, bv)) return false;
+	}
+	if (aDefined === aKeys.length && aKeys.length === bKeys.length) {
+		for (let i = 0; i < bKeys.length; i += 1) {
+			if (bObj[bKeys[i]] === undefined) return false;
+		}
+		return true;
 	}
 	let bDefined = 0;
-	for (const k in bObj) {
-		if (Object.hasOwn(bObj, k) && bObj[k] !== undefined) bDefined += 1;
+	for (let i = 0; i < bKeys.length; i += 1) {
+		if (bObj[bKeys[i]] !== undefined) bDefined += 1;
 	}
 	return aDefined === bDefined;
 }
@@ -665,15 +695,20 @@ function indexedById(items: unknown[]): Map<string, Record<string, unknown>> | n
  * True when `target` already incorporates every change between `base` and `local`, ignoring
  * independent edits or items on untouched fields and peer collections.
  */
-export function causallyIncludesDelta(base: AppState, local: AppState, target: AppState): boolean {
-	const includes = (old: unknown, mine: unknown, candidate: unknown): boolean => {
+export function causallyIncludesDelta(
+	base: AppState,
+	local: AppState,
+	target: AppState,
+	mutatedTopKeys?: ReadonlySet<string>
+): boolean {
+	const includes = (old: unknown, mine: unknown, candidate: unknown, isRoot = false): boolean => {
 		if (mine === old || mine === candidate) return true;
 		if (object(mine) && object(candidate) && (old === undefined || object(old))) {
-			for (const name of new Set([
-				...Object.keys(old || {}),
-				...Object.keys(mine),
-				...Object.keys(candidate)
-			])) {
+			const keys =
+				isRoot && mutatedTopKeys
+					? mutatedTopKeys
+					: new Set([...Object.keys(old || {}), ...Object.keys(mine), ...Object.keys(candidate)]);
+			for (const name of keys) {
 				if (
 					!includes(
 						(old as Record<string, unknown> | undefined)?.[name],
@@ -702,7 +737,7 @@ export function causallyIncludesDelta(base: AppState, local: AppState, target: A
 		}
 		return false;
 	};
-	return includes(base, local, target);
+	return includes(base, local, target, true);
 }
 
 function hasEqualConcurrentPantryQuantityEdit(
@@ -955,6 +990,11 @@ function mergeKitchenStatesDetailed(
 	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
+	if (equal(base, remote)) {
+		const state = cloneKitchenValue(local);
+		reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
+		return { state, conflicts };
+	}
 	const conflict = (path: string, segments: PathSegment[], mine: unknown, theirs: unknown) => {
 		conflicts.push({
 			path,
@@ -1224,7 +1264,8 @@ function analyzeCausalRelation(
 	ancestorBase: AppState,
 	ancestorLocal: AppState,
 	dependentBase: AppState,
-	dependentLocal: AppState
+	dependentLocal: AppState,
+	activeTopKeys?: ReadonlySet<string>
 ): {
 	hasNonDeletionMutation: boolean;
 	sharesMutatedLeaf: boolean;
@@ -1285,12 +1326,17 @@ function analyzeCausalRelation(
 				}
 				return;
 			}
-			for (const name of new Set([
-				...Object.keys(a0 || {}),
-				...Object.keys(a1 || {}),
-				...Object.keys(d0 || {}),
-				...Object.keys(d1 || {})
-			])) {
+			if ((a0 !== ancestorBase || !activeTopKeys) && equal(a0, a1) && equal(d0, d1)) return;
+			const keys =
+				a0 === ancestorBase && activeTopKeys
+					? activeTopKeys
+					: new Set([
+							...Object.keys(a0 || {}),
+							...Object.keys(a1 || {}),
+							...Object.keys(d0 || {}),
+							...Object.keys(d1 || {})
+						]);
+			for (const name of keys) {
 				walk(
 					(a0 as Record<string, unknown> | undefined)?.[name],
 					(a1 as Record<string, unknown> | undefined)?.[name],
@@ -1466,25 +1512,45 @@ export function orderPendingJournalRecords(
 		tier: 2 | 3 | 4 | 5;
 		hasNonDeletionMutation: boolean;
 	};
-	const nonNoop = stableOrder.filter((record) => !equal(record.pending.base, record.pending.local));
+	const topKeysOf = (record: PendingJournalRecord): Set<string> => {
+		const b = record.pending.base as unknown as Record<string, unknown>;
+		const l = record.pending.local as unknown as Record<string, unknown>;
+		const changed = new Set<string>();
+		for (const k of new Set([...Object.keys(b), ...Object.keys(l)])) {
+			if (!equal(b[k], l[k])) changed.add(k);
+		}
+		return changed;
+	};
+	const mutatedByRecord = new Map<PendingJournalRecord, Set<string>>();
+	const nonNoop = stableOrder.filter((record) => {
+		const changed = topKeysOf(record);
+		if (!changed.size) return false;
+		mutatedByRecord.set(record, changed);
+		return true;
+	});
 	const candidateMap = new Map<string, CandidateEdge>();
 	const edgeKey = (a: string, b: string) => `${a}\u0000${b}`;
 	for (const ancestor of nonNoop) {
+		const ancestorKeys = mutatedByRecord.get(ancestor)!;
 		for (const dependent of nonNoop) {
 			if (ancestor === dependent) continue;
+			const dependentKeys = mutatedByRecord.get(dependent)!;
 			const exactHandoff = equal(ancestor.pending.local, dependent.pending.base);
 			const fullInclusion =
 				exactHandoff ||
 				causallyIncludesDelta(
 					ancestor.pending.base,
 					ancestor.pending.local,
-					dependent.pending.base
+					dependent.pending.base,
+					ancestorKeys
 				);
+			const unionKeys = new Set([...ancestorKeys, ...dependentKeys]);
 			const relation = analyzeCausalRelation(
 				ancestor.pending.base,
 				ancestor.pending.local,
 				dependent.pending.base,
-				dependent.pending.local
+				dependent.pending.local,
+				unionKeys
 			);
 			const partialHandoff =
 				!fullInclusion && relation.hasIncludedNonDeletion && relation.sharesIncludedMutatedLeaf;
@@ -1789,6 +1855,12 @@ function composeDeltaPair(
 		return chooseConflict(path, segments, b1, l1, b2, l2);
 	};
 
+	if (!deletedOfflinePaths && equal(secondBase, firstLocal)) {
+		const base = cloneKitchenValue(firstBase);
+		const local = cloneKitchenValue(secondLocal);
+		reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
+		return { base, local, conflicts };
+	}
 	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
 	const base = cloneKitchenValue(composed.base) as AppState;
 	const local = cloneKitchenValue(composed.local) as AppState;
@@ -1823,13 +1895,15 @@ function composePendingKitchenJournalDetailed(
 	const deletedOfflinePaths = new Set<string>();
 	for (let index = 1; index < ordered.length; index += 1) {
 		const record = ordered[index];
+		const trackDeletedPaths =
+			index < ordered.length - 1 || deletedOfflinePaths.size > 0 ? deletedOfflinePaths : undefined;
 		const step = composeDeltaPair(
 			effectiveBase,
 			effectiveLocal,
 			record.pending.base,
 			record.pending.local,
 			prefer,
-			deletedOfflinePaths
+			trackDeletedPaths
 		);
 		effectiveBase = step.base;
 		effectiveLocal = step.local;

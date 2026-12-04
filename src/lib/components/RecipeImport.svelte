@@ -15,7 +15,12 @@
 		Check,
 		ChevronLeft
 	} from '@lucide/svelte';
-	import { COVER_PATH, prepareAIPhoto, prepareCover } from '#lib/cover-upload.ts';
+	import {
+		COVER_PATH,
+		prepareAIPhoto,
+		prepareCover,
+		prepareCoverFromDataUrl
+	} from '#lib/cover-upload.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		emptyRecipeDraftValidation,
@@ -44,6 +49,7 @@
 		isPublicHttpsUrl,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
+		MAX_RECIPE_SOURCE_NAME_LENGTH,
 		MAX_SERVINGS,
 		moveDraftItem,
 		NUTRITION_FIELDS,
@@ -63,7 +69,11 @@
 		dictate,
 		openSettings,
 		voiceBusy = false,
-		canUploadCover = false
+		scanBusy = false,
+		canUploadCover = false,
+		autoCapture = false,
+		onconsumeautocapture,
+		onbacktosearch
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -75,7 +85,11 @@
 		dictate: () => void;
 		openSettings?: () => void;
 		voiceBusy?: boolean;
+		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		autoCapture?: boolean;
+		onconsumeautocapture?: () => void;
+		onbacktosearch?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -88,7 +102,10 @@
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
 	}
-	let moreDetailsOpen = $state(false);
+	function shouldOpenDraftMoreDetails(target: ImportSession, allowUpload: boolean): boolean {
+		return Boolean(allowUpload && target.draft && target.photo && !target.skipPhotoCover);
+	}
+	let moreDetailsOpen = $state(untrack(() => shouldOpenDraftMoreDetails(session, canUploadCover)));
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
 	let pasteIngredientsError = $state('');
@@ -128,6 +145,15 @@
 					coverPathPattern: COVER_PATH
 				})
 			: emptyRecipeDraftValidation()
+	);
+	let promotingPhotoCover = $derived(
+		Boolean(
+			canUploadCover &&
+			session.draft &&
+			!session.draft.image.trim() &&
+			session.photo &&
+			!session.skipPhotoCover
+		)
 	);
 	let showLinkFallbackHelp = $derived(
 		Boolean(
@@ -207,12 +233,31 @@
 			draftFormEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[applied.firstInsertedIndex];
 		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
 	}
+	async function postCoverBlob(body: Blob): Promise<string> {
+		const response = await fetch('/api/recipe-covers', {
+			method: 'POST',
+			headers: { 'Content-Type': 'image/jpeg' },
+			body
+		});
+		const result = await response.json().catch(() => null);
+		if (!response.ok) {
+			throw new Error(
+				typeof result?.error === 'string' && result.error
+					? result.error
+					: 'Could not upload the cover photo.'
+			);
+		}
+		if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {
+			throw new Error('Could not upload the cover photo.');
+		}
+		return result.image;
+	}
 	async function uploadCover(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0];
 		const targetSession = session;
 		const targetDraft = session.draft;
-		if (!canUploadCover || !file || !targetDraft) {
+		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBusy) {
 			input.value = '';
 			return;
 		}
@@ -220,15 +265,10 @@
 		error = '';
 		try {
 			const body = await prepareCover(file);
-			const response = await fetch('/api/recipe-covers', {
-				method: 'POST',
-				headers: { 'Content-Type': 'image/jpeg' },
-				body
-			});
-			const result = await response.json();
-			if (!response.ok) throw new Error(result.error || 'Could not upload the cover photo.');
+			const image = await postCoverBlob(body);
 			if (alive && session === targetSession && session.draft === targetDraft) {
-				targetDraft.image = result.image;
+				targetDraft.image = image;
+				if (targetSession.photo) targetSession.skipPhotoCover = true;
 			}
 		} catch (cause) {
 			if (alive && session === targetSession && session.draft === targetDraft) {
@@ -238,6 +278,11 @@
 			if (alive) uploadingCover = false;
 			input.value = '';
 		}
+	}
+	function removeCover() {
+		if (uploadingCover || voiceBusy) return;
+		if (session.photo) session.skipPhotoCover = true;
+		if (session.draft) session.draft.image = '';
 	}
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
@@ -361,6 +406,7 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
+	let autoCapturedSession: ImportSession | null = null;
 	$effect(() => {
 		if (session.draft !== null && session.baseline === null) {
 			session.baseline = createDraftBaseline(session.draft);
@@ -368,6 +414,7 @@
 		if (session !== observedSession) {
 			observedSession = session;
 			observedDraft = session.draft;
+			autoCapturedSession = null;
 			captureGeneration++;
 			controller?.abort();
 			controller = undefined;
@@ -375,7 +422,7 @@
 			uploadingCover = false;
 			captureSubmitted = false;
 			draftSubmitted = false;
-			moreDetailsOpen = false;
+			moreDetailsOpen = shouldOpenDraftMoreDetails(session, canUploadCover);
 			syncDraftInputs(session.draft);
 			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 			error = '';
@@ -385,6 +432,15 @@
 			observedDraft = session.draft;
 			syncDraftInputs(session.draft);
 			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		}
+		if (!autoCapture) {
+			autoCapturedSession = null;
+		} else if (autoCapturedSession !== session && !isReviewingImportDraft(session)) {
+			autoCapturedSession = session;
+			untrack(() => {
+				onconsumeautocapture?.();
+				void runCapture();
+			});
 		}
 	});
 	onDestroy(() => {
@@ -428,6 +484,7 @@
 			if (alive && session === targetSession) {
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
+				delete targetSession.skipPhotoCover;
 			}
 		} catch (e) {
 			if (alive && session === targetSession) {
@@ -481,6 +538,9 @@
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
+		await runCapture();
+	}
+	async function runCapture() {
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
@@ -519,9 +579,10 @@
 				observedDraft = targetSession.draft;
 				targetSession.baseline = createDraftBaseline(result.recipe);
 				targetSession.assumptions = result.assumptions;
+				delete targetSession.skipPhotoCover;
 				targetSession.reviewingDraft = true;
 				draftSubmitted = false;
-				moreDetailsOpen = false;
+				moreDetailsOpen = shouldOpenDraftMoreDetails(targetSession, canUploadCover);
 				syncDraftInputs(targetSession.draft);
 				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
 				await tick();
@@ -570,10 +631,21 @@
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
 	}
+	function returnToSearch() {
+		if (busy) {
+			captureGeneration++;
+			controller?.abort();
+			controller = undefined;
+			busy = false;
+		}
+		needsAISettings = false;
+		onbacktosearch?.();
+	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
 		if (voiceBusy || uploadingCover) return;
-		const draft = session.draft;
+		const targetSession = session;
+		const draft = targetSession.draft;
 		if (!draft) return;
 		error = '';
 		if (pasteIngredientsText.trim()) {
@@ -619,14 +691,53 @@
 			return;
 		}
 		const validation = validateRecipeDraft(draft, {
-			baseline: session.baseline,
-			assumptions: session.assumptions.map((note) => note.trim()).filter(Boolean),
+			baseline: targetSession.baseline,
+			assumptions: targetSession.assumptions.map((note) => note.trim()).filter(Boolean),
 			tagsText
 		});
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
 			error = validation.error;
 			return;
+		}
+		if (
+			canUploadCover &&
+			!validation.recipe.image &&
+			targetSession.photo &&
+			!targetSession.skipPhotoCover
+		) {
+			const photo = targetSession.photo;
+			const draftInputs = () =>
+				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText]);
+			const submittedInputs = draftInputs();
+			uploadingCover = true;
+			try {
+				const body = await prepareCoverFromDataUrl(photo);
+				const image = await postCoverBlob(body);
+				if (
+					!alive ||
+					session !== targetSession ||
+					session.draft !== draft ||
+					!isReviewingImportDraft(session) ||
+					session.photo !== photo
+				)
+					return;
+				const inputsChanged = draftInputs() !== submittedInputs;
+				if (!draft.image) draft.image = image;
+				if (inputsChanged) {
+					error = 'The draft changed while uploading the cover. Review your edits and save again.';
+					return;
+				}
+				validation.recipe.image = image;
+			} catch (cause) {
+				if (alive && session === targetSession && session.draft === draft) {
+					moreDetailsOpen = true;
+					error = cause instanceof Error ? cause.message : 'Could not upload the cover photo.';
+				}
+				return;
+			} finally {
+				if (alive) uploadingCover = false;
+			}
 		}
 		draftSubmitted = false;
 		try {
@@ -725,9 +836,10 @@
 					class="secondary"
 					type="button"
 					onclick={() => {
-						if (!busy && !reading && !voiceBusy) dictate();
+						if (!busy && !reading && !voiceBusy && !scanBusy) dictate();
 					}}
-					use:busyAction={busy || reading || voiceBusy}><Mic size={18} />Use voice</button
+					use:busyAction={busy || reading || voiceBusy || scanBusy}
+					><Mic size={18} />Use voice</button
 				>
 				{#if session.url || session.text || session.photo}<button
 						type="button"
@@ -759,6 +871,7 @@
 							if (busy || voiceBusy) return;
 							session.photo = '';
 							session.photoName = '';
+							delete session.skipPhotoCover;
 						}}><X size={18} /></button
 					>
 				</div>{/if}
@@ -770,7 +883,8 @@
 					onclick={openSettings}>Open AI settings</button
 				>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
-					If a website can’t be read, copy its recipe text or attach a screenshot instead.
+					If a website can’t be read, keep its HTTPS link in Recipe link and paste the recipe text
+					or attach a screenshot to create a draft with the source link.
 				</p>{/if}{/if}
 		{#if !visionSupported && !error}<p class="field-help" role="status">
 				Your selected model accepts text only. Choose an image-capable model in{#if openSettings}
@@ -788,6 +902,9 @@
 					class="secondary full"
 					type="button"
 					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
+				>{/if}
+			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}
+					><ChevronLeft size={18} aria-hidden="true" />Back to search results</button
 				>{/if}
 			<button
 				class="primary full"
@@ -810,6 +927,7 @@
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
+					if (shouldOpenDraftMoreDetails(session, canUploadCover)) moreDetailsOpen = true;
 					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
@@ -821,6 +939,12 @@
 	</form>
 {:else}
 	{@const draft = session.draft!}
+	{@const draftSourceUrl =
+		draft.source && isPublicHttpsUrl(draft.source.trim()) ? draft.source.trim() : null}
+	{@const draftSourceName =
+		typeof draft.sourceName === 'string'
+			? draft.sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH)
+			: ''}
 	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
@@ -1126,7 +1250,10 @@
 					image: draft.image
 				}}
 			>
-				<img src={draft.image || recipePlaceholder(draft)} alt="Recipe cover preview" />
+				<img
+					src={(promotingPhotoCover ? session.photo : draft.image) || recipePlaceholder(draft)}
+					alt="Recipe cover preview"
+				/>
 				{#if canUploadCover}<input
 						hidden
 						type="file"
@@ -1144,7 +1271,7 @@
 							if (!uploadingCover) coverInput?.click();
 						}}>{uploadingCover ? 'Uploading…' : 'Upload cover photo'}</button
 					>{/if}
-				{#if draft.image}<button
+				{#if draft.image || promotingPhotoCover}<button
 						type="button"
 						class="text-button"
 						use:busyAction={uploadingCover}
@@ -1153,14 +1280,13 @@
 							target: 'button',
 							fallback: '#import-image, #recipe-import-title'
 						}}
-						onclick={() => {
-							if (uploadingCover) return;
-							draft.image = '';
-						}}>Remove cover</button
+						onclick={removeCover}>Remove cover</button
 					>{/if}
 				<p class="muted" id="import-cover-help">
 					{canUploadCover
-						? 'JPG, PNG, or WebP up to 10 MB. Photos are resized and shared with your household.'
+						? promotingPhotoCover
+							? 'Using your attached recipe photo as the cover. Upload another photo or remove it before saving.'
+							: 'JPG, PNG, or WebP up to 10 MB. Photos are resized and shared with your household.'
 						: 'Paste a public HTTPS image link below, or sign in while online to upload a cover photo.'}
 				</p>
 			</div>
@@ -1181,6 +1307,16 @@
 						/>
 					{/snippet}
 				</FormField>{/if}
+			<FormField id="import-source-name" label="Source" error={draftValidation.sourceName}>
+				{#snippet children(field)}
+					<input
+						bind:value={draft.sourceName}
+						maxlength="200"
+						placeholder="Cookbook, author, or family member (optional)"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 			<FormField
 				id="import-source"
 				label="Source link"
@@ -1244,8 +1380,12 @@
 				retryAvailable = false;
 			}}>Discard draft</button
 		>
-		{#if draft.source && isPublicHttpsUrl(draft.source.trim())}<p class="field-help">
-				<a href={draft.source.trim()} target="_blank" rel="noreferrer">Original source</a>
+		{#if draftSourceUrl || draftSourceName}<p class="field-help">
+				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
+						·
+					{/if}{/if}{#if draftSourceUrl}<a href={draftSourceUrl} target="_blank" rel="noreferrer"
+						>Original source</a
+					>{/if}
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'

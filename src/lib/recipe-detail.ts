@@ -2,7 +2,9 @@ import { formatRecipeQuantity } from './domain.ts';
 import {
 	formatCompactRecipeTime,
 	formatDurationMinutes,
+	isPublicHttpsSourceUrl,
 	isValidServings,
+	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_SERVINGS,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime
@@ -181,4 +183,16 @@ export function applyRecipeRating(
 	}
 	recipe.rating = nextRating;
 	return { ...(ratings ?? {}), [recipe.id]: nextRating };
+}
+
+export function safeRecipeSourceUrl(source: string | undefined): string | undefined {
+	const trimmed = typeof source === 'string' ? source.trim() : '';
+	if (!trimmed || !isPublicHttpsSourceUrl(trimmed)) return undefined;
+	return trimmed;
+}
+
+export function cleanRecipeSourceName(sourceName: string | undefined): string | undefined {
+	const trimmed =
+		typeof sourceName === 'string' ? sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH) : '';
+	return trimmed || undefined;
 }

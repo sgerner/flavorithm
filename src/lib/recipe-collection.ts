@@ -18,20 +18,54 @@ import {
 	MIN_INGREDIENT_QUANTITY,
 	normalizeOptionalMinutes,
 	recipeDetailTimeBadges,
+	recipeHandsOnTime,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
-import type { Recipe } from '#lib/types.ts';
+import type { PickerOption } from '#lib/search-picker.ts';
+import type { Preferences, Recipe } from '#lib/types.ts';
 
 export const MAX_RECIPES = 250;
 export const DEFAULT_RECIPE_FILTER = 'For you';
+export const PANTRY_RECIPE_FILTER = 'From my pantry';
 export const COPY_RECIPE_SUFFIX = ' (Copy)';
 const MAX_RECIPE_TITLE_LENGTH = 200;
+
+export type RecipeView = 'discover' | 'saved';
+
+export type RecipeSortMode = 'recommended' | 'title' | 'time' | 'rating' | 'recent';
+
+export const RECIPE_SORT_OPTIONS: ReadonlyArray<{ id: RecipeSortMode; label: string }> = [
+	{ id: 'recommended', label: 'Recommended' },
+	{ id: 'title', label: 'Title (A-Z)' },
+	{ id: 'time', label: 'Cooking time' },
+	{ id: 'rating', label: 'Highest rated' },
+	{ id: 'recent', label: 'Recently added' }
+];
+
+export type RecipeViewSortState = Record<RecipeView, RecipeSortMode>;
+
+export const DEFAULT_VIEW_SORT: Readonly<RecipeViewSortState> = {
+	discover: 'recommended',
+	saved: 'title'
+};
+
+export function createRecipeSortState(): RecipeViewSortState {
+	return { ...DEFAULT_VIEW_SORT };
+}
 
 export type RecipeFilterState = {
 	filter: string;
 	query: string;
 	showHiddenRecipes: boolean;
+	tags: string[];
+	cuisine: string;
 	hideConflictingRecipes?: boolean;
+};
+
+export type RecipeFacetOption = {
+	key: string;
+	label: string;
+	count: number;
 };
 
 export type FilterTabsOverflowState = {
@@ -63,12 +97,25 @@ export type FilterTabsObserverEnvironment = {
 		| null;
 };
 
-export function hasActiveRecipeFilters(state: RecipeFilterState): boolean {
+export function normalizeRecipeFacetLabel(value: string): string {
+	return value.trim().replace(/\s+/g, ' ');
+}
+
+export function normalizeRecipeFacetKey(value: string): string {
+	return normalizeRecipeFacetLabel(value).toLowerCase();
+}
+
+export function hasActiveRecipeFilters(
+	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
+		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>
+): boolean {
 	return (
 		state.filter !== DEFAULT_RECIPE_FILTER ||
 		state.query.length > 0 ||
 		state.showHiddenRecipes ||
-		Boolean(state.hideConflictingRecipes)
+		Boolean(state.hideConflictingRecipes) ||
+		(state.tags?.some((tag) => normalizeRecipeFacetKey(tag).length > 0) ?? false) ||
+		normalizeRecipeFacetKey(state.cuisine ?? '').length > 0
 	);
 }
 
@@ -76,8 +123,225 @@ export function resetRecipeFilterState(): RecipeFilterState {
 	return {
 		filter: DEFAULT_RECIPE_FILTER,
 		query: '',
-		showHiddenRecipes: false
+		showHiddenRecipes: false,
+		tags: [],
+		cuisine: ''
 	};
+}
+
+export function visibleRecipesForView(
+	recipes: Recipe[],
+	view: RecipeView,
+	showHiddenRecipes = false
+): Recipe[] {
+	return recipes.filter(
+		(recipe) => (view !== 'saved' || Boolean(recipe.saved)) && (showHiddenRecipes || !recipe.hidden)
+	);
+}
+
+export function listRecipeCuisines(recipes: Recipe[], activeCuisine = ''): RecipeFacetOption[] {
+	const byKey = new Map<string, RecipeFacetOption>();
+	for (const recipe of recipes) {
+		const label = normalizeRecipeFacetLabel(recipe.cuisine ?? '');
+		if (!label) continue;
+		const key = label.toLowerCase();
+		const existing = byKey.get(key);
+		if (existing) existing.count += 1;
+		else byKey.set(key, { key, label, count: 1 });
+	}
+	const activeLabel = normalizeRecipeFacetLabel(activeCuisine);
+	const activeKey = activeLabel.toLowerCase();
+	if (activeLabel && !byKey.has(activeKey)) {
+		byKey.set(activeKey, { key: activeKey, label: activeLabel, count: 0 });
+	}
+	return Array.from(byKey.values()).sort((a, b) =>
+		a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
+	);
+}
+
+export function listRecipeTags(recipes: Recipe[], activeTags: string[] = []): RecipeFacetOption[] {
+	const byKey = new Map<string, RecipeFacetOption>();
+	for (const recipe of recipes) {
+		const seenInRecipe = new Set<string>();
+		for (const rawTag of recipe.tags ?? []) {
+			const label = normalizeRecipeFacetLabel(rawTag);
+			if (!label) continue;
+			const key = label.toLowerCase();
+			if (seenInRecipe.has(key)) continue;
+			seenInRecipe.add(key);
+			const existing = byKey.get(key);
+			if (existing) existing.count += 1;
+			else byKey.set(key, { key, label, count: 1 });
+		}
+	}
+	for (const rawActive of activeTags) {
+		const activeLabel = normalizeRecipeFacetLabel(rawActive);
+		const activeKey = activeLabel.toLowerCase();
+		if (activeLabel && !byKey.has(activeKey)) {
+			byKey.set(activeKey, { key: activeKey, label: activeLabel, count: 0 });
+		}
+	}
+	return Array.from(byKey.values()).sort((a, b) =>
+		a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
+	);
+}
+
+export function buildRecipeFacetPickerOptions(
+	recipes: Recipe[],
+	active: { tags?: string[]; cuisine?: string } = {}
+): PickerOption[] {
+	const activeTagKeys = new Set((active.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean));
+	const activeCuisineKey = normalizeRecipeFacetKey(active.cuisine ?? '');
+	const cuisines = listRecipeCuisines(recipes, active.cuisine ?? '');
+	const tags = listRecipeTags(recipes, active.tags ?? []);
+	const hasActive = activeTagKeys.size > 0 || Boolean(activeCuisineKey);
+	const options: PickerOption[] = [
+		{
+			id: 'all',
+			label: 'All tags & cuisines',
+			detail: hasActive
+				? 'Clear active tag and cuisine filters'
+				: `${recipes.length} ${recipes.length === 1 ? 'recipe' : 'recipes'}`,
+			searchText: 'all clear reset tags cuisines',
+			selected: !hasActive
+		}
+	];
+	for (const cuisine of cuisines) {
+		options.push({
+			id: `cuisine:${cuisine.key}`,
+			label: cuisine.label,
+			detail: `Cuisine · ${cuisine.count} ${cuisine.count === 1 ? 'recipe' : 'recipes'}`,
+			searchText: `cuisine ${cuisine.label}`,
+			selected: activeCuisineKey === cuisine.key
+		});
+	}
+	for (const tag of tags) {
+		options.push({
+			id: `tag:${tag.key}`,
+			label: tag.label,
+			detail: `Tag · ${tag.count} ${tag.count === 1 ? 'recipe' : 'recipes'}`,
+			searchText: `tag ${tag.label}`,
+			selected: activeTagKeys.has(tag.key)
+		});
+	}
+	return options;
+}
+
+export function toggleRecipeTagFilter(tags: string[], rawTag: string, toggle = true): string[] {
+	const label = normalizeRecipeFacetLabel(rawTag);
+	if (!label) return [...tags];
+	const key = label.toLowerCase();
+	const exists = tags.some((entry) => normalizeRecipeFacetKey(entry) === key);
+	if (exists) {
+		return toggle ? tags.filter((entry) => normalizeRecipeFacetKey(entry) !== key) : [...tags];
+	}
+	return [...tags, label];
+}
+
+export function toggleRecipeCuisineFilter(
+	currentCuisine: string,
+	rawCuisine: string,
+	toggle = true
+): string {
+	const label = normalizeRecipeFacetLabel(rawCuisine);
+	if (!label) return '';
+	if (normalizeRecipeFacetKey(currentCuisine) === label.toLowerCase()) {
+		return toggle ? '' : normalizeRecipeFacetLabel(currentCuisine);
+	}
+	return label;
+}
+
+export function filterRecipes(
+	recipes: Recipe[],
+	view: RecipeView,
+	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
+		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+): Recipe[] {
+	const search = state.query.trim().toLowerCase();
+	const activeCuisineKey = normalizeRecipeFacetKey(state.cuisine ?? '');
+	const activeTagKeys = (state.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean);
+
+	return visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
+		if (search && !matchesRecipeSearch(recipe, search)) {
+			return false;
+		}
+		if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
+			return false;
+		}
+		if (activeTagKeys.length > 0) {
+			const recipeTagKeys = new Set(recipe.tags.map(normalizeRecipeFacetKey));
+			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
+		}
+		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
+		if (
+			state.filter === 'Plant-powered' &&
+			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
+		) {
+			return false;
+		}
+		if (state.filter === 'Comfort food' && !recipe.tags.some((tag) => /comfort/i.test(tag))) {
+			return false;
+		}
+		if (
+			state.filter === 'High protein' &&
+			(recipe.nutritionStale || recipe.nutrition.protein < 25)
+		) {
+			return false;
+		}
+		return true;
+	});
+}
+
+function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
+	const value = preferences?.ratings?.[recipe.id] ?? recipe.rating;
+	return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 5
+		? value
+		: 0;
+}
+
+function compareRecipeTitles(a: Recipe, b: Recipe): number {
+	return a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
+}
+
+export function sortRecipes(
+	recipes: Recipe[],
+	sort: RecipeSortMode,
+	options?: {
+		preferences?: Preferences;
+		rank?: (items: Recipe[]) => Recipe[];
+	}
+): Recipe[] {
+	if (sort === 'recommended') {
+		return options?.rank ? options.rank(recipes) : [...recipes];
+	}
+	if (sort === 'recent') {
+		return [...recipes];
+	}
+	const indexed = recipes.map((recipe, index) => ({ recipe, index }));
+	if (sort === 'title') {
+		return indexed
+			.sort((a, b) => compareRecipeTitles(a.recipe, b.recipe) || a.index - b.index)
+			.map(({ recipe }) => recipe);
+	}
+	if (sort === 'time') {
+		return indexed
+			.sort(
+				(a, b) =>
+					a.recipe.time - b.recipe.time ||
+					compareRecipeTitles(a.recipe, b.recipe) ||
+					a.index - b.index
+			)
+			.map(({ recipe }) => recipe);
+	}
+	return indexed
+		.sort(
+			(a, b) =>
+				effectiveRecipeRating(b.recipe, options?.preferences) -
+					effectiveRecipeRating(a.recipe, options?.preferences) ||
+				compareRecipeTitles(a.recipe, b.recipe) ||
+				a.index - b.index
+		)
+		.map(({ recipe }) => recipe);
 }
 
 export function filterTabScrollTarget(metrics: {
@@ -342,6 +606,8 @@ export function createDuplicateRecipeDraft(
 		COVER_PATH.test(trimmedImage) || isPublicHttpsLink(trimmedImage) ? trimmedImage : '';
 	const trimmedSource = recipe.source?.trim();
 	const source = isPublicHttpsLink(trimmedSource) ? trimmedSource : undefined;
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200);
+	const sourceName = trimmedSourceName || undefined;
 	const importNotes = recipe.importNotes
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
@@ -369,6 +635,7 @@ export function createDuplicateRecipeDraft(
 		steps,
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		...(importNotes?.length ? { importNotes } : {}),
 		...(nutritionStale !== undefined ? { nutritionStale } : {}),
 		provenance: 'manual',
@@ -393,10 +660,14 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		sampleSaved: _sampleSaved,
 		prepTime: rawPrep,
 		cookTime: rawCook,
+		source: rawSource,
+		sourceName: rawSourceName,
 		...clean
 	} = draft;
 	const prepTime = normalizeOptionalMinutes(rawPrep);
 	const cookTime = normalizeOptionalMinutes(rawCook);
+	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
+	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 	const ingredients = draft.ingredients.map((item) => ({
 		...item,
 		name: item.name.trim(),
@@ -407,6 +678,8 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		...clean,
 		...(prepTime !== undefined ? { prepTime } : {}),
 		...(cookTime !== undefined ? { cookTime } : {}),
+		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		title: draft.title.trim(),
 		description: draft.description.trim().slice(0, 10_000),
 		image: draft.image.trim(),
@@ -420,6 +693,44 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 			hasZeroNutrition(draft.nutrition) ||
 			isDraftNutritionStale({ ...draft, ingredients }, baseline)
 	};
+}
+
+function safeDecodeUrlPart(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+export function recipeSourceSearchText(source: string | undefined): string {
+	const trimmed = typeof source === 'string' ? source.trim() : '';
+	if (!trimmed) return '';
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol !== 'https:' || url.username || url.password) return '';
+		const raw = [url.hostname, safeDecodeUrlPart(url.pathname)].filter(Boolean).join(' ');
+		const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
+		return `${raw} ${tokenized}`.trim();
+	} catch {
+		return '';
+	}
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return true;
+	const haystack = [
+		recipe.title,
+		recipe.cuisine,
+		recipe.tags.join(' '),
+		recipe.sourceName ?? '',
+		recipeSourceSearchText(recipe.source)
+	]
+		.filter(Boolean)
+		.join(' ')
+		.toLowerCase();
+	return haystack.includes(needle);
 }
 
 export function formatRecipeShareText(recipe: Recipe, servings?: number): string {
@@ -480,9 +791,15 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 		sections.push(`Steps\n${stepLines.join('\n')}`);
 	}
 
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';
 	const trimmedSource = recipe.source?.trim();
-	if (isPublicHttpsLink(trimmedSource)) {
-		sections.push(`Source: ${trimmedSource}`);
+	const safeSource = isPublicHttpsLink(trimmedSource) ? trimmedSource : '';
+	if (trimmedSourceName && safeSource) {
+		sections.push(`Source: ${trimmedSourceName} (${safeSource})`);
+	} else if (trimmedSourceName) {
+		sections.push(`Source: ${trimmedSourceName}`);
+	} else if (safeSource) {
+		sections.push(`Source: ${safeSource}`);
 	}
 
 	return sections.join('\n\n');

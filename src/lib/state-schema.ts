@@ -3,15 +3,30 @@ import { COVER_PATH } from '#lib/cover-upload.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
 import type { AppState } from '#lib/types.ts';
 
+const publicHttpsUrlCache = new Map<string, boolean>();
+
 function isPublicHttpsUrl(value: string): boolean {
 	if (!value) return true;
 	if (!/^https:/i.test(value)) return false;
+	if (value.length <= 512) {
+		const cached = publicHttpsUrlCache.get(value);
+		if (cached !== undefined) return cached;
+	}
+	let valid = false;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		valid = url.protocol === 'https:' && !url.username && !url.password;
 	} catch {
-		return false;
+		valid = false;
 	}
+	if (value.length <= 512) {
+		if (publicHttpsUrlCache.size >= 512) {
+			const oldest = publicHttpsUrlCache.keys().next().value;
+			if (oldest !== undefined) publicHttpsUrlCache.delete(oldest);
+		}
+		publicHttpsUrlCache.set(value, valid);
+	}
+	return valid;
 }
 
 export const publicUrlSchema = z
@@ -36,12 +51,20 @@ export const recipeIngredientSchema = z.object({
 	unit: z.string().max(40)
 });
 
+const recipeImageSchema = z
+	.string()
+	.max(4_000)
+	.refine(
+		(value) => COVER_PATH.test(value) || isPublicHttpsUrl(value),
+		'Only public HTTPS URLs or stored recipe cover paths are allowed'
+	);
+
 export const recipeSchema = z
 	.object({
 		id: z.string().min(1).max(100),
 		title: z.string().trim().min(1).max(200),
 		description: z.string().max(10_000),
-		image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
+		image: recipeImageSchema,
 		time: z.number().min(0).max(100_000),
 		prepTime: z.number().int().min(0).max(100_000).optional(),
 		cookTime: z.number().int().min(0).max(100_000).optional(),
@@ -53,6 +76,7 @@ export const recipeSchema = z
 		steps: z.array(z.string().max(10_000)).max(200),
 		nutrition: nutritionSchema,
 		source: publicUrlSchema.optional(),
+		sourceName: z.string().trim().min(1).max(200).optional(),
 		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 		importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 		nutritionStale: z.boolean().optional(),

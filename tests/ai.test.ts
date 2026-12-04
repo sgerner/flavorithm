@@ -12,6 +12,7 @@ import {
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
 	normalizeDraftDurations,
+	normalizeRecipeSearchQuery,
 	parseModelJson,
 	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
@@ -2046,6 +2047,56 @@ test('search returns only real Brave results with HTTPS URLs', async () => {
 				}
 			]
 		});
+	} finally {
+		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previous;
+	}
+});
+
+test('normalizeRecipeSearchQuery strips AI and pantry instructions before querying Brave Search', async () => {
+	assert.equal(normalizeRecipeSearchQuery(''), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('   '), 'seasonal weeknight recipes');
+	assert.equal(normalizeRecipeSearchQuery('mac and cheese'), 'mac and cheese recipe');
+	assert.equal(normalizeRecipeSearchQuery('no-cook gazpacho'), 'no-cook gazpacho recipe');
+	assert.equal(normalizeRecipeSearchQuery('麻婆豆腐'), '麻婆豆腐 recipe');
+	assert.equal(
+		normalizeRecipeSearchQuery('seasonal weeknight recipes'),
+		'seasonal weeknight recipes'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Use these ingredients first, prioritizing them because they are expiring: spinach, chickpeas, feta. Build a practical recipe that uses as much of them as possible while following my preferences.'
+		),
+		'spinach, chickpeas, feta recipe'
+	);
+	assert.equal(
+		normalizeRecipeSearchQuery(
+			'Build practical recipes around what is currently in my pantry: black beans, sweet potato, lime.'
+		),
+		'black beans, sweet potato, lime recipe'
+	);
+	assert.equal(normalizeRecipeSearchQuery('pantry pasta'), 'pantry pasta recipe');
+	assert.equal(normalizeRecipeSearchQuery('İzmir köfte'), 'İzmir köfte recipe');
+
+	const previous = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	let observedQuery = '';
+	try {
+		await runAIRequest(
+			{
+				action: 'search',
+				prompt:
+					'Use these ingredients first, prioritizing them because they are expiring: mushrooms, thyme. Build a practical recipe that uses as much of them as possible while following my preferences.',
+				provider: 'openai',
+				model: '',
+				apiKey: ''
+			},
+			async (input) => {
+				observedQuery = new URL(String(input)).searchParams.get('q') ?? '';
+				return jsonResponse({ web: { results: [] } });
+			}
+		);
+		assert.equal(observedQuery, 'mushrooms, thyme recipe');
 	} finally {
 		if (previous === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
 		else process.env.BRAVE_SEARCH_API_KEY = previous;
@@ -4582,4 +4633,124 @@ test('captureRecipe falls back to supplied text or photo across fetch errors, pr
 	)) as { recipe: Record<string, unknown> };
 	assert.equal(capturedWithOg.recipe.image, maxOgUrl);
 	assert.equal(capturedWithOg.recipe.provenance, 'web-import');
+});
+
+test('capture extracts PropertyValue/ItemList ingredients and QuantitativeValue yields across JSON-LD and HTML5 microdata while keeping #177 unresolved serving-basis handling', async () => {
+	const multiPartYieldHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Seeded Rye Loaf',
+		recipeYield: ['1 loaf', '10 slices'],
+		totalTime: 'PT60M',
+		recipeIngredient: [
+			{ '@type': 'PropertyValue', name: 'rye flour', value: 400, unitCode: 'GRM' },
+			{ '@type': 'PropertyValue', name: 'warm water', value: 320, unitCode: 'MLT' }
+		],
+		recipeInstructions: ['Mix and ferment.', 'Bake at 220°C.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 slice',
+			calories: '190 kcal',
+			proteinContent: '6 g'
+		}
+	})}</script>`;
+
+	let observedPrompt = '';
+	const captureLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/rye-loaf'
+		},
+		async (_input, init) => {
+			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 10 }) } }]
+			});
+		},
+		async () => new Response(multiPartYieldHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(observedPrompt, /400 g rye flour/);
+	assert.match(observedPrompt, /320 ml warm water/);
+	assert.equal(captureLoaf.recipe.nutrition.calories, 190);
+	assert.equal(captureLoaf.recipe.nutrition.protein, 6);
+
+	// HTML5 microdata with structured PropertyValue ingredients + QuantitativeValue whole-loaf yield (#177 unresolved serving basis)
+	const structuredMicrodataLoafHtml = `<!doctype html>
+<html><body>
+  <article itemscope itemtype="https://schema.org/Recipe">
+    <h1 itemprop="name">Microdata Brioche Loaf</h1>
+    <div itemprop="recipeYield" itemscope itemtype="https://schema.org/QuantitativeValue">
+      <meta itemprop="value" content="1">
+      <meta itemprop="unitText" content="loaf">
+    </div>
+    <ul itemprop="recipeIngredient">
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">500</span>
+        <meta itemprop="unitCode" content="GRM">
+        <span itemprop="name">bread flour</span>
+      </li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <span itemprop="value">250</span>
+        <meta itemprop="unitCode" content="MLT">
+        <span itemprop="name">whole milk</span>
+      </li>
+    </ul>
+    <p itemprop="recipeInstructions">Knead, proof, and bake.</p>
+    <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+      <meta itemprop="servingSize" content="1 loaf">
+      <span itemprop="calories">1920 calories</span>
+      <span itemprop="proteinContent">48 g</span>
+    </div>
+  </article>
+</body></html>`;
+
+	let microdataPrompt = '';
+	const captureMicrodataLoaf = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/microdata-brioche'
+		},
+		async (_input, init) => {
+			microdataPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify({ ...capturedRecipe, servings: 8 }) } }]
+			});
+		},
+		async () =>
+			new Response(structuredMicrodataLoafHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(microdataPrompt, /500 g bread flour/);
+	assert.match(microdataPrompt, /250 ml whole milk/);
+	assert.doesNotMatch(microdataPrompt, /1920/);
+	assert.notEqual(captureMicrodataLoaf.recipe.nutrition.calories, 1920);
+	assert.ok(
+		captureMicrodataLoaf.assumptions.some((note: string) => /Skipped page nutrition/i.test(note))
+	);
+
+	const deeplyNestedIngredients = '['.repeat(500) + '"1 cup rice"' + ']'.repeat(500);
+	const nestedIngredientsHtml = `<script type="application/ld+json">{"@type":"Recipe","name":"Nested","recipeYield":"2 servings","recipeIngredient":${deeplyNestedIngredients},"recipeInstructions":["Cook."]}</script><main><h1>Fallback Bowl</h1><p>Simmer 1 cup rice.</p></main>`;
+	let fallbackPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/deep-ingredients'
+		},
+		async (_input, init) => {
+			fallbackPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] });
+		},
+		async () => new Response(nestedIngredientsHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.match(fallbackPrompt, /Fallback Bowl/);
 });
