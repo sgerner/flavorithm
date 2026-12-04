@@ -62,6 +62,8 @@ chmod 600 backups/flavorithm.sqlite
 if docker compose exec -T flavorithm test -f /app/data/oauth.key; then
   docker cp "$container_id:/app/data/oauth.key" backups/oauth.key
   chmod 600 backups/oauth.key
+else
+  rm -f backups/oauth.key
 fi
 ```
 
@@ -92,12 +94,17 @@ docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh 
   rm -f /app/data/flavorithm.sqlite-wal /app/data/flavorithm.sqlite-shm
 ' < backups/flavorithm.sqlite
 
-# Restore oauth.key whenever present (including Codex device-code and host-AI setups).
+# Restore oauth.key whenever present (including Codex device-code and host-AI setups),
+# or remove any stale target oauth.key when the backup omits it.
 if [ -f backups/oauth.key ]; then
   docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh flavorithm:local -c '
     cat > /app/data/oauth.key
     chmod 600 /app/data/oauth.key
   ' < backups/oauth.key
+else
+  docker run --rm --volumes-from "$container_id" --user 1000:1000 --entrypoint sh flavorithm:local -c '
+    rm -f /app/data/oauth.key
+  '
 fi
 
 docker compose up -d flavorithm
@@ -109,8 +116,10 @@ If the deployment configures `FLAVORITHM_OAUTH_ENCRYPTION_KEY` (for registered
 hosted OAuth or Codex fallback when `oauth.key` is absent), restore that
 matching value in `.env` before starting `flavorithm`. Preserve `oauth.key`
 whenever the backup includes it so existing Codex and host-AI credentials still
-decrypt. Do not copy a database by itself while the app is running: SQLite may
-have committed data in its WAL that is not in the main database file.
+decrypt, and remove `/app/data/oauth.key` when the backup omits it so a stale
+file key does not shadow `FLAVORITHM_OAUTH_ENCRYPTION_KEY`. Do not copy a
+database by itself while the app is running: SQLite may have committed data in
+its WAL that is not in the main database file.
 
 ## Deploy on Skynet with Authentik
 
