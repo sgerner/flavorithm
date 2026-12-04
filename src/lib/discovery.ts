@@ -19,6 +19,26 @@ export const DIET_OPTIONS = [
 
 export type DietValue = (typeof DIET_OPTIONS)[number]['value'];
 
+export const MAX_ALLERGIES_LENGTH = 2_000;
+
+export const COOKING_TIME_VALUES = [15, 30, 45, 60, 120] as const;
+export type CookingTimeOption = (typeof COOKING_TIME_VALUES)[number];
+
+export const COOKING_TIME_OPTIONS: ReadonlyArray<{
+	value: CookingTimeOption;
+	label: string;
+	shortLabel: string;
+}> = [
+	{ value: 15, label: '15 minutes', shortLabel: '15 min' },
+	{ value: 30, label: '30 minutes', shortLabel: '30 min' },
+	{ value: 45, label: '45 minutes', shortLabel: '45 min' },
+	{ value: 60, label: '60 minutes', shortLabel: '60 min' },
+	{ value: 120, label: '120 minutes', shortLabel: '120 min' }
+];
+
+export const COMPLEXITY_VALUES = ['Easy', 'Moderate', 'Adventurous'] as const;
+export type ComplexityOption = (typeof COMPLEXITY_VALUES)[number];
+
 export type DietConflictCategory =
 	'meat' | 'poultry' | 'seafood' | 'dairy' | 'egg' | 'honey' | 'gluten' | 'carb';
 
@@ -110,6 +130,99 @@ export function dietLabel(value: string | undefined | null): string {
 	return canonical
 		? canonical.charAt(0).toUpperCase() + canonical.slice(1)
 		: 'No dietary restriction';
+}
+
+/** Normalize a diet value to a canonical picker option so UI selects never go blank. */
+export function normalizeDietOption(value: string | undefined | null): DietValue {
+	const canonical = normalizeDiet(value);
+	return DIET_OPTIONS.some((option) => option.value === canonical)
+		? (canonical as DietValue)
+		: 'none';
+}
+
+/** Normalize a cooking time value to a supported picker option so controls never go blank. */
+export function normalizeCookingTimeOption(
+	value: unknown,
+	fallback: CookingTimeOption = 45
+): CookingTimeOption {
+	const numeric =
+		typeof value === 'number'
+			? value
+			: typeof value === 'string' && value.trim() !== ''
+				? Number(value)
+				: Number.NaN;
+	if (!Number.isFinite(numeric) || numeric <= 0) return fallback;
+	return COOKING_TIME_VALUES.reduce((closest, candidate) =>
+		Math.abs(candidate - numeric) < Math.abs(closest - numeric) ? candidate : closest
+	);
+}
+
+/** Normalize a complexity string to one of the canonical picker options. */
+export function normalizeComplexityOption(
+	value: unknown,
+	fallback: ComplexityOption = 'Easy'
+): ComplexityOption {
+	if (typeof value !== 'string') return fallback;
+	const cleaned = foldAscii(value);
+	if (/easy|simple|beginner|low/.test(cleaned)) return 'Easy';
+	if (/moderate|medium|intermediate/.test(cleaned)) return 'Moderate';
+	if (/adventurous|hard|challenging|advanced|high|ambitious|complex/.test(cleaned)) {
+		return 'Adventurous';
+	}
+	return fallback;
+}
+
+/** Return stored or draft allergy text as a string without truncating. */
+export function normalizeAllergies(value: unknown, fallback = ''): string {
+	return typeof value === 'string' ? value : fallback;
+}
+
+export function hasActiveDiet(diet: string | undefined | null): boolean {
+	return normalizeDiet(diet) !== 'none';
+}
+
+export function hasActiveDietaryRestrictions(
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): boolean {
+	if (hasActiveDiet(preferences.diet)) return true;
+	const { allergens, emptyStopwordSegments } = parseAllergyInput(preferences.allergies);
+	return allergens.length > 0 || emptyStopwordSegments.length > 0;
+}
+export type GenerateDraft = {
+	maxTime: CookingTimeOption;
+	diet: DietValue;
+	allergies: string;
+};
+
+export function createGenerateDraft(
+	preferences: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): GenerateDraft {
+	return {
+		maxTime: normalizeCookingTimeOption(preferences.maxTime),
+		diet: normalizeDietOption(preferences.diet),
+		allergies: normalizeAllergies(preferences.allergies)
+	};
+}
+
+export function mergeGeneratePreferences(
+	preferences: Preferences,
+	draft: Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
+): Preferences {
+	const canonicalSavedDiet = normalizeDiet(preferences.diet);
+	const savedIsCustomDiet =
+		canonicalSavedDiet !== 'none' &&
+		!DIET_OPTIONS.some((option) => option.value === canonicalSavedDiet);
+	const diet =
+		savedIsCustomDiet && draft.diet === 'none' ? canonicalSavedDiet : normalizeDiet(draft.diet);
+	const rawAllergies = normalizeAllergies(draft.allergies);
+	const allergies =
+		rawAllergies === preferences.allergies ? preferences.allergies : rawAllergies.trim();
+	return {
+		...preferences,
+		maxTime: draft.maxTime,
+		diet,
+		allergies
+	};
 }
 
 const IRREGULAR_SINGULARS: Record<string, string> = {
@@ -3194,16 +3307,6 @@ export function cuisineMatchWeight(preferred: string, recipeCuisine: string): nu
 	}
 
 	return 0;
-}
-
-/** Return true when saved preferences specify an active diet or non-empty allergy guidance. */
-export function hasActiveDietaryRestrictions(
-	preferences?: Pick<Preferences, 'diet' | 'allergies'> | null
-): boolean {
-	if (!preferences) return false;
-	if (normalizeDiet(preferences.diet) !== 'none') return true;
-	const { allergens, emptyStopwordSegments } = parseAllergyInput(preferences.allergies);
-	return allergens.length > 0 || emptyStopwordSegments.length > 0;
 }
 
 /** Format saved cooking time, complexity, cuisines, dietary style, and allergy exclusions for display. */
