@@ -1109,6 +1109,79 @@ main {
 	border-color: var(--chip-active-border);
 	font-weight: 700;
 }
+.calendar-shop-actions {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+.calendar-shop-actions .secondary.active {
+	background: var(--chip-active-bg);
+	color: var(--ink);
+	border-color: var(--chip-active-border);
+}
+.shopping-range-panel {
+	display: grid;
+	gap: 14px;
+	padding: 18px 20px;
+	margin: -8px 0 22px;
+	border: 1px solid var(--line);
+	background: var(--wash);
+}
+.shopping-range-presets {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.shopping-range-presets button {
+	min-height: 44px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 8px 12px;
+	border: 1px solid var(--control-border);
+	background: var(--surface);
+	font-size: 14px;
+}
+.shopping-range-presets button.active {
+	padding: 7px 11px;
+	background: var(--chip-active-bg);
+	color: var(--ink);
+	border: 2px solid var(--chip-active-border);
+	font-weight: 700;
+}
+.shopping-range-fields {
+	display: grid;
+	grid-template-columns: minmax(150px, 210px) minmax(150px, 210px) auto;
+	gap: 12px;
+	align-items: end;
+}
+.shopping-range-fields .field {
+	margin: 0;
+}
+.shopping-range-fields .field input {
+	min-height: 44px;
+	background: var(--surface);
+}
+.shopping-range-actions {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+.shopping-range-actions .primary,
+.shopping-range-actions .text-button {
+	min-height: 44px;
+}
+.shopping-range-summary {
+	margin: 0;
+	font-size: 13px;
+	line-height: 1.45;
+	color: var(--muted);
+}
+.shopping-range-panel .error {
+	margin: 0;
+}
 .calendar-grid {
 	display: grid;
 	grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -1747,6 +1820,7 @@ textarea[aria-invalid='true'] {
 }
 .detail-actions {
 	display: flex;
+	flex-wrap: wrap;
 	gap: 10px;
 	margin: 25px 0;
 }
@@ -2735,6 +2809,14 @@ textarea[aria-invalid='true'] {
 		flex-wrap: wrap;
 	}
 
+	.shopping-range-fields {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+
+	.shopping-range-actions {
+		grid-column: 1 / -1;
+	}
+
 	.calendar-grid {
 		display: flex;
 		gap: 0;
@@ -3002,9 +3084,34 @@ textarea[aria-invalid='true'] {
 		white-space: nowrap;
 	}
 
-	.calendar-toolbar > .secondary {
+	.calendar-shop-actions {
+		width: 100%;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.calendar-shop-actions .secondary {
 		min-height: 46px;
-		align-self: flex-start;
+		justify-content: center;
+	}
+
+	.shopping-range-panel {
+		padding: 14px;
+		margin: -4px 0 14px;
+	}
+
+	.shopping-range-fields {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.shopping-range-actions {
+		grid-column: auto;
+	}
+
+	.shopping-range-actions .primary {
+		flex: 1 1 auto;
+		justify-content: center;
 	}
 
 	.calendar-grid {
@@ -5086,6 +5193,8 @@ textarea[aria-invalid='true'] {
 	.stock-filters button.active,
 	.expiry-filters button.active,
 	.calendar-toolbar .text-button.active,
+	.shopping-range-presets button.active,
+	.calendar-shop-actions .secondary.active,
 	.steps-list li button.done,
 	.check-box.checked,
 	.quiz-options.quiz-time input:checked + span {
