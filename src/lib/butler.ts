@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
+import { MAX_SERVINGS } from './recipe-draft.ts';
 import {
 	activeMealPlanScopes,
 	addDaysToCalendarKey,
 	affectedMealPlanScopes,
 	completeMeal,
+	completeRecipe,
 	convertCompatibleQuantity,
 	deleteMeal,
 	deleteRecipe,
@@ -94,7 +96,7 @@ const meal = z.object({
 	date,
 	slot: z.enum(['Breakfast', 'Lunch', 'Dinner']),
 	recipeId: id,
-	servings: z.number().finite().min(1).max(10000),
+	servings: z.number().min(1).max(10000),
 	completedAt: z.iso
 		.datetime()
 		.optional()
@@ -102,7 +104,6 @@ const meal = z.object({
 			'Read-only ISO completion timestamp preserved on already-cooked meals and ignored on uncompleted meals; use meal.complete to finish a planned meal.'
 		),
 	leftoverServings: quantity
-		.finite()
 		.optional()
 		.describe(
 			'Remaining leftover servings on an already-cooked meal (clamped between 0 and servings); ignored on uncompleted meals.'
@@ -120,12 +121,12 @@ const shopping = z.object({
 const preferences = z
 	.object({
 		diet: z.string().max(200),
-		allergies: z.string().max(500),
+		allergies: z.string().max(2000),
 		maxTime: z.number().nonnegative().max(100000),
-		complexity: z.string().max(80),
+		complexity: z.string().max(100),
 		cuisines: z.array(z.string().max(80)).max(8),
 		onboardingStatus: z.enum(['completed', 'skipped']),
-		theme: z.string().max(80),
+		theme: z.string().max(100),
 		dark: z.boolean(),
 		provider: z.string().max(100),
 		model: z.string().max(200),
@@ -143,6 +144,31 @@ const preferences = z
 export const ButlerCommandSchema = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('recipe.upsert'), recipe }),
 	z.object({ type: z.literal('recipe.delete'), id }),
+	z
+		.object({
+			type: z.literal('recipe.complete'),
+			id: id.describe('ID of the recipe in kitchen.recipes to mark cooked.'),
+			servings: z
+				.number()
+				.int()
+				.min(1)
+				.max(MAX_SERVINGS)
+				.optional()
+				.describe('Cooked whole servings; defaults to the recipe servings.'),
+			leftoverServings: z
+				.number()
+				.int()
+				.nonnegative()
+				.max(MAX_SERVINGS)
+				.optional()
+				.describe('Portions saved as leftovers from 0 up to cooked servings; defaults to 0.'),
+			deductPantry: z
+				.boolean()
+				.describe(
+					'Required: true to automatically deduct recipe ingredients from pantry stock, or false to leave pantry stock unchanged.'
+				)
+		})
+		.describe('Record an unscheduled cooked recipe and optionally deduct pantry stock.'),
 	z.object({ type: z.literal('pantry.upsert'), item: pantry }),
 	z.object({ type: z.literal('pantry.delete'), id }),
 	z.object({ type: z.literal('meal.upsert'), meal }),
@@ -379,6 +405,43 @@ export function applyButlerCommands(
 				state = deleteRecipe(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
+			case 'recipe.complete': {
+				requireId(state.recipes, command.id);
+				recordShoppingScopes(state);
+				const beforePantry = state.pantry;
+				if (command.deductPantry) {
+					const recipe = state.recipes.find((item) => item.id === command.id);
+					for (const ingredient of recipe?.ingredients ?? []) {
+						if (
+							Number.isFinite(ingredient.quantity) &&
+							ingredient.quantity > 0 &&
+							ingredient.unit.trim()
+						) {
+							deductedIngredientNames.add(normalizeName(ingredient.name));
+						}
+					}
+				}
+				state = completeRecipe(
+					state,
+					command.id,
+					{
+						servings: command.servings,
+						deductPantry: command.deductPantry,
+						leftoverServings: command.leftoverServings ?? 0
+					},
+					safeNow
+				);
+				if (state.pantry !== beforePantry) {
+					for (const item of state.pantry) {
+						const prev = beforePantry.find((entry) => entry.id === item.id);
+						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
+					}
+					for (const scopeKey of touchedScopes)
+						state = refreshMealPlanScope(state, scopeKey, safeNow);
+				}
+				recordShoppingScopes(state);
+				break;
+			}
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
 				const promoted = promoteSampleIngredient(command.item);
@@ -460,6 +523,8 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
+					for (const scopeKey of touchedScopes)
+						state = refreshMealPlanScope(state, scopeKey, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
