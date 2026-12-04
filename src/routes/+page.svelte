@@ -1129,6 +1129,18 @@
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
+	let scanPickerOwner: string | undefined;
+	let stagedScanPreview = $state('');
+	$effect(() => {
+		const file = stagedScanFile;
+		if (!file || modal !== 'pantry' || typeof URL.createObjectURL !== 'function') return;
+		const preview = URL.createObjectURL(file);
+		stagedScanPreview = preview;
+		return () => {
+			URL.revokeObjectURL(preview);
+			stagedScanPreview = '';
+		};
+	});
 	let resumeDialog = $state<ResumeDialog>('');
 	let searchQuery = $state('');
 	let searchedQuery = $state('');
@@ -4333,27 +4345,19 @@
 			}
 		}
 	}
-	async function openPantryPhotoScan() {
-		if (scanBusy || busy || voiceBusy) return;
-		if (isAIReady() && !usingHostAI) {
-			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy) return;
-			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
-				if (modal === 'pantry') resumeDialog = 'pantry';
-				void openSettings(true);
-				notify(
-					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
-				);
-				return;
-			}
-		}
-		imageInput?.click();
+	function openPantryPhotoScan() {
+		if (scanBusy || busy || voiceBusy || !imageInput) return;
+		scanPickerOwner = statusOwner;
+		imageInput.click();
 	}
 	async function scan(event: Event) {
 		const input = (event.currentTarget ?? event.target) as HTMLInputElement | null;
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
+		const startedOwner = scanPickerOwner;
+		scanPickerOwner = undefined;
+		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
 		if (!file || scanBusy || busy || voiceBusy) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
@@ -4363,7 +4367,8 @@
 			notify('Choose a photo under 20 MB.');
 			return;
 		}
-		await scanPantryPhoto(file);
+		stagedScanFile = file;
+		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
@@ -8864,7 +8869,15 @@
 					{/snippet}
 				</FormField>
 				{#if stagedScanFile}<div class="staged-scan" role="status">
-						<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						<div class="staged-scan-preview">
+							{#if stagedScanPreview}<img
+									src={stagedScanPreview}
+									alt=""
+									width="48"
+									height="48"
+								/>{/if}
+							<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						</div>
 						<div class="staged-scan-actions">
 							<button
 								class="secondary"
@@ -11017,7 +11030,16 @@
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
-	.staged-scan > span,
+	.staged-scan-preview {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+	.staged-scan-preview img {
+		object-fit: cover;
+	}
+	.staged-scan-preview span,
 	.staged-scan b {
 		min-width: 0;
 		overflow-wrap: anywhere;
