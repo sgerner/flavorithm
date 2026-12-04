@@ -68,10 +68,41 @@ export function hasUnsavedImportContent(session: ImportSession): boolean {
 	);
 }
 
+type ImportSessionUndoHandle = {
+	invalidate: () => void;
+	previousForCapture?: (session: ImportSession, owner?: string) => ImportSession | null;
+};
+
+const activeSessionUndos = new WeakMap<ImportSession, ImportSessionUndoHandle>();
+
+export function registerImportSessionUndo(
+	session: ImportSession,
+	handle: ImportSessionUndoHandle
+): void {
+	activeSessionUndos.set(session, handle);
+}
+
+export function invalidateImportSessionUndo(session: ImportSession): void {
+	activeSessionUndos.get(session)?.invalidate();
+}
+
+export type ReplacedImportSession = ImportSessionUndoHandle & {
+	session: ImportSession;
+	previous: ImportSession | null;
+	appliedSnapshot: string;
+	invalidate: () => void;
+	rollback: (
+		currentSession: ImportSession,
+		options?: { currentOwner?: string }
+	) => { ok: true; session: ImportSession } | { ok: false };
+};
+
 export function replaceImportSessionWithUrl(
 	current: ImportSession,
-	url: string
-): { session: ImportSession; previous: ImportSession | null } {
+	url: string,
+	options?: { owner?: string }
+): ReplacedImportSession {
+	invalidateImportSessionUndo(current);
 	const session: ImportSession = { ...emptyImportSession(), url };
 	const replacedContent =
 		hasUnsavedImportContent(current) &&
@@ -80,13 +111,40 @@ export function replaceImportSessionWithUrl(
 			Boolean(current.photo) ||
 			current.draft !== null ||
 			current.assumptions.length > 0);
-	return {
+	const previous = replacedContent ? cloneImportSession(current) : null;
+	const appliedSnapshot = stableImportReplacementSnapshot(session);
+	const expectedOwner = options?.owner;
+	let active = previous !== null;
+	const handle: ReplacedImportSession = {
 		session,
-		previous: replacedContent ? cloneImportSession(current) : null
+		previous,
+		appliedSnapshot,
+		invalidate() {
+			active = false;
+		},
+		previousForCapture(currentSession, currentOwner) {
+			return active &&
+				previous &&
+				(expectedOwner === undefined || currentOwner === expectedOwner) &&
+				stableImportReplacementSnapshot(currentSession) === appliedSnapshot
+				? cloneImportSession(previous)
+				: null;
+		},
+		rollback(currentSession, rollbackOptions) {
+			const restored = handle.previousForCapture?.(currentSession, rollbackOptions?.currentOwner);
+			if (!restored) return { ok: false };
+			active = false;
+			return { ok: true, session: restored };
+		}
 	};
+	if (active) {
+		registerImportSessionUndo(session, handle);
+	}
+	return handle;
 }
 
 export function clearImportSourceInPlace(session: ImportSession): void {
+	invalidateImportSessionUndo(session);
 	session.url = '';
 	session.text = '';
 	session.photo = '';
@@ -124,6 +182,117 @@ export function stableKitchenSnapshot(value: unknown): string {
 				.sort(([a], [b]) => a.localeCompare(b))
 		);
 	});
+}
+
+function stableImportReplacementSnapshot(session: ImportSession): string {
+	const cloned = cloneImportSession(session);
+	return stableKitchenSnapshot({
+		url: cloned.url,
+		text: cloned.text,
+		photo: cloned.photo,
+		photoName: cloned.photoName,
+		skipPhotoCover: cloned.skipPhotoCover,
+		draft: cloned.draft,
+		assumptions: cloned.assumptions
+	});
+}
+
+export function snapshotImportDraftForUndo(session: ImportSession): ImportSession | null {
+	if (session.draft === null) {
+		return null;
+	}
+	const snapshot = cloneImportSession(session);
+	if (snapshot.draft && !snapshot.baseline) {
+		snapshot.baseline = createDraftBaseline(snapshot.draft);
+	}
+	snapshot.reviewingDraft = true;
+	return snapshot;
+}
+
+export function snapshotImportForCaptureUndo(
+	session: ImportSession,
+	owner?: string
+): ImportSession | null {
+	return (
+		snapshotImportDraftForUndo(session) ??
+		activeSessionUndos.get(session)?.previousForCapture?.(session, owner) ??
+		null
+	);
+}
+
+export type PreparedImportDraftApplication = {
+	draft: Recipe;
+	baseline: RecipeDraftBaseline;
+	assumptions: string[];
+	appliedSnapshot: string;
+	canUndo: boolean;
+	invalidate: () => void;
+	rollback: (
+		currentSession: ImportSession,
+		options?: { currentOwner?: string }
+	) => { ok: true; session: ImportSession } | { ok: false };
+};
+
+export function applyPreparedImportDraft(
+	target: ImportSession,
+	prepared: { recipe: Recipe; assumptions: string[] },
+	options?: {
+		previousSnapshot?: ImportSession | null;
+		owner?: string;
+	}
+): PreparedImportDraftApplication {
+	const previous =
+		options && 'previousSnapshot' in options
+			? (options.previousSnapshot ?? null)
+			: snapshotImportDraftForUndo(target);
+	invalidateImportSessionUndo(target);
+	const restoredSession = previous
+		? (snapshotImportDraftForUndo(previous) ?? cloneImportSession(previous))
+		: null;
+	const nextDraft = deepClone(prepared.recipe);
+	const nextBaseline = createDraftBaseline(nextDraft);
+	const nextAssumptions = [...prepared.assumptions];
+	target.draft = nextDraft;
+	target.baseline = nextBaseline;
+	target.assumptions = nextAssumptions;
+	target.reviewingDraft = true;
+	delete target.skipPhotoCover;
+	const appliedSnapshot = stableImportReplacementSnapshot(target);
+	const expectedOwner = options?.owner;
+	let active = restoredSession !== null;
+	const application: PreparedImportDraftApplication = {
+		draft: nextDraft,
+		baseline: nextBaseline,
+		assumptions: nextAssumptions,
+		appliedSnapshot,
+		canUndo: active,
+		invalidate() {
+			active = false;
+		},
+		rollback(currentSession: ImportSession, rollbackOptions?: { currentOwner?: string }) {
+			if (!active || !restoredSession) {
+				return { ok: false };
+			}
+			if (expectedOwner !== undefined && rollbackOptions?.currentOwner !== expectedOwner) {
+				return { ok: false };
+			}
+			if (
+				currentSession.draft === null ||
+				stableImportReplacementSnapshot(currentSession) !== appliedSnapshot
+			) {
+				return { ok: false };
+			}
+			active = false;
+			return {
+				ok: true,
+				session: cloneImportSession(restoredSession)
+			};
+		}
+	};
+	if (active) {
+		registerImportSessionUndo(target, application);
+	}
+	return application;
 }
 
 export function applyImportedRecipeSave(

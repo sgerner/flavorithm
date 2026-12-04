@@ -41,6 +41,7 @@ export type Recipe = {
 		protein: number;
 	};
 	source?: string;
+	sourceName?: string;
 	provenance?: 'web-import' | 'ai-generated' | 'manual';
 	importNotes?: string[];
 	nutritionStale?: boolean;

@@ -344,8 +344,9 @@
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
-		cloneImportSession,
+		invalidateImportSessionUndo,
 		isReviewingImportDraft,
+		registerImportSessionUndo,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
 	import {
@@ -1129,6 +1130,18 @@
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
+	let scanPickerOwner: string | undefined;
+	let stagedScanPreview = $state('');
+	$effect(() => {
+		const file = stagedScanFile;
+		if (!file || modal !== 'pantry' || typeof URL.createObjectURL !== 'function') return;
+		const preview = URL.createObjectURL(file);
+		stagedScanPreview = preview;
+		return () => {
+			URL.revokeObjectURL(preview);
+			stagedScanPreview = '';
+		};
+	});
 	let resumeDialog = $state<ResumeDialog>('');
 	let searchQuery = $state('');
 	let searchedQuery = $state('');
@@ -4333,27 +4346,19 @@
 			}
 		}
 	}
-	async function openPantryPhotoScan() {
-		if (scanBusy || busy || voiceBusy) return;
-		if (isAIReady() && !usingHostAI) {
-			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy) return;
-			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
-				if (modal === 'pantry') resumeDialog = 'pantry';
-				void openSettings(true);
-				notify(
-					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
-				);
-				return;
-			}
-		}
-		imageInput?.click();
+	function openPantryPhotoScan() {
+		if (scanBusy || busy || voiceBusy || !imageInput) return;
+		scanPickerOwner = statusOwner;
+		imageInput.click();
 	}
 	async function scan(event: Event) {
 		const input = (event.currentTarget ?? event.target) as HTMLInputElement | null;
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
+		const startedOwner = scanPickerOwner;
+		scanPickerOwner = undefined;
+		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
 		if (!file || scanBusy || busy || voiceBusy) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
@@ -4363,7 +4368,8 @@
 			notify('Choose a photo under 20 MB.');
 			return;
 		}
-		await scanPantryPhoto(file);
+		stagedScanFile = file;
+		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
@@ -6067,6 +6073,7 @@
 			}
 		}
 	}
+	let recipeImport = $state<RecipeImport>();
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
 		if (closingModal === 'generate') {
@@ -6275,7 +6282,7 @@
 		autoStartImport = false;
 		resumeDialog = '';
 		error = '';
-		modal = 'search';
+		openModal('search');
 	}
 	function openImport(text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) {
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
@@ -6285,6 +6292,7 @@
 		resumeDialog = '';
 		if (text !== undefined) {
 			if (voiceTarget === 'import') clearVoiceSession();
+			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
 		if (user && !usingHostAI && !connectionModel.catalogLoaded && !catalogLoading)
@@ -6296,15 +6304,38 @@
 	function importRecipe(url: string) {
 		if (voiceTarget === 'import') clearVoiceSession();
 		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
-		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
-		importSession = session;
+		const replacedOwner = statusOwner;
+		invalidateImportSessionUndo(importSession);
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
+			owner: replacedOwner
+		});
+		importSession = replaced.session;
+		const replacedSession = importSession;
+		if (replaced.previous) {
+			registerImportSessionUndo(replacedSession, replaced);
+		}
 		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
-		if (previous) {
+		if (replaced.previous) {
 			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+				if (
+					statusOwner !== replacedOwner ||
+					importSession !== replacedSession ||
+					recipeImport?.hasUnappliedInput?.()
+				) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				const rolledBack = replaced.rollback($state.snapshot(importSession), {
+					currentOwner: statusOwner
+				});
+				if (!rolledBack.ok) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
 				if (voiceTarget === 'import') clearVoiceSession();
 				importFromSearch = false;
 				autoStartImport = false;
-				importSession = cloneImportSession(previous);
+				importSession = rolledBack.session;
 				resumeDialog = '';
 				error = '';
 				openModal('import');
@@ -6434,6 +6465,7 @@
 		kitchen.recipes = applied.nextRecipes;
 		if (voiceTarget === 'import') clearVoiceSession();
 		const returnTarget = modalReturnFocus;
+		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		importFromSearch = false;
@@ -8736,12 +8768,40 @@
 			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
 		{/snippet}
 		{#if modal === 'import'}<RecipeImport
+				bind:this={recipeImport}
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+				owner={statusOwner}
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
+				notify={(message, undo) => {
+					const replacedSession = importSession;
+					const replacedOwner = statusOwner;
+					notify(
+						message,
+						undo
+							? () => {
+									if (
+										statusOwner !== replacedOwner ||
+										importSession !== replacedSession ||
+										recipeImport?.hasUnappliedInput?.() ||
+										undo() === false
+									) {
+										notify(
+											'Your import changed again. Review the current input before continuing.'
+										);
+										return;
+									}
+									if (voiceTarget === 'import') clearVoiceSession();
+									resumeDialog = '';
+									error = '';
+									modal = 'import';
+								}
+							: undefined
+					);
+				}}
 				{voiceBusy}
 				{scanBusy}
 				canUploadCover={Boolean(user) && online}
@@ -8864,7 +8924,15 @@
 					{/snippet}
 				</FormField>
 				{#if stagedScanFile}<div class="staged-scan" role="status">
-						<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						<div class="staged-scan-preview">
+							{#if stagedScanPreview}<img
+									src={stagedScanPreview}
+									alt=""
+									width="48"
+									height="48"
+								/>{/if}
+							<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						</div>
 						<div class="staged-scan-actions">
 							<button
 								class="secondary"
@@ -11017,7 +11085,16 @@
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
-	.staged-scan > span,
+	.staged-scan-preview {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+	.staged-scan-preview img {
+		object-fit: cover;
+	}
+	.staged-scan-preview span,
 	.staged-scan b {
 		min-width: 0;
 		overflow-wrap: anywhere;

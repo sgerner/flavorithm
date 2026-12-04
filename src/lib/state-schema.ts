@@ -52,6 +52,7 @@ export const recipeSchema = z.object({
 	stepSections: z.array(z.string().max(100)).max(200).optional(),
 	nutrition: nutritionSchema,
 	source: publicUrlSchema.optional(),
+	sourceName: z.string().trim().min(1).max(200).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),

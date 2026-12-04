@@ -264,10 +264,7 @@ export function filterRecipes(
 	const activeTagKeys = (state.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean);
 
 	return visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
-		if (
-			search &&
-			!`${recipe.title} ${recipe.cuisine} ${recipe.tags.join(' ')}`.toLowerCase().includes(search)
-		) {
+		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
 		if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
@@ -623,6 +620,8 @@ export function createDuplicateRecipeDraft(
 		COVER_PATH.test(trimmedImage) || isPublicHttpsLink(trimmedImage) ? trimmedImage : '';
 	const trimmedSource = recipe.source?.trim();
 	const source = isPublicHttpsLink(trimmedSource) ? trimmedSource : undefined;
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200);
+	const sourceName = trimmedSourceName || undefined;
 	const importNotes = recipe.importNotes
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
@@ -646,6 +645,7 @@ export function createDuplicateRecipeDraft(
 		...(stepSections ? { stepSections } : {}),
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		...(importNotes?.length ? { importNotes } : {}),
 		...(nutritionStale !== undefined ? { nutritionStale } : {}),
 		provenance: 'manual',
@@ -669,12 +669,18 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		hidden: _hidden,
 		sampleSaved: _sampleSaved,
 		stepSections: _ignoredStepSections,
+		source: rawSource,
+		sourceName: rawSourceName,
 		...clean
 	} = draft;
+	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
+	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 	const ingredients = normalizeDraftIngredients(draft.ingredients);
 	const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 	return {
 		...clean,
+		...(source ? { source } : {}),
+		...(sourceName ? { sourceName } : {}),
 		title: draft.title.trim(),
 		description: draft.description.trim().slice(0, 10_000),
 		image: draft.image.trim(),
@@ -689,6 +695,44 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 			hasZeroNutrition(draft.nutrition) ||
 			isDraftNutritionStale({ ...draft, ingredients }, baseline)
 	};
+}
+
+function safeDecodeUrlPart(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+export function recipeSourceSearchText(source: string | undefined): string {
+	const trimmed = typeof source === 'string' ? source.trim() : '';
+	if (!trimmed) return '';
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol !== 'https:' || url.username || url.password) return '';
+		const raw = [url.hostname, safeDecodeUrlPart(url.pathname)].filter(Boolean).join(' ');
+		const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
+		return `${raw} ${tokenized}`.trim();
+	} catch {
+		return '';
+	}
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return true;
+	const haystack = [
+		recipe.title,
+		recipe.cuisine,
+		recipe.tags.join(' '),
+		recipe.sourceName ?? '',
+		recipeSourceSearchText(recipe.source)
+	]
+		.filter(Boolean)
+		.join(' ')
+		.toLowerCase();
+	return haystack.includes(needle);
 }
 
 export function formatRecipeShareText(recipe: Recipe, servings?: number): string {
@@ -746,9 +790,15 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 		sections.push(`Steps\n${stepLines.join('\n')}`);
 	}
 
+	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';
 	const trimmedSource = recipe.source?.trim();
-	if (isPublicHttpsLink(trimmedSource)) {
-		sections.push(`Source: ${trimmedSource}`);
+	const safeSource = isPublicHttpsLink(trimmedSource) ? trimmedSource : '';
+	if (trimmedSourceName && safeSource) {
+		sections.push(`Source: ${trimmedSourceName} (${safeSource})`);
+	} else if (trimmedSourceName) {
+		sections.push(`Source: ${trimmedSourceName}`);
+	} else if (safeSource) {
+		sections.push(`Source: ${safeSource}`);
 	}
 
 	return sections.join('\n\n');
