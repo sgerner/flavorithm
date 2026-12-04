@@ -5142,9 +5142,15 @@
 			e.preventDefault?.();
 			closeDialog();
 		} else if (editingRecipe) {
-			e.preventDefault?.();
-			if (recipeEditor) void recipeEditor.requestCancel();
-			else closeRecipeEditor();
+			if (recipeEditor?.handleEscape) {
+				recipeEditor.handleEscape(e);
+			} else if (recipeEditor) {
+				e.preventDefault?.();
+				void recipeEditor.requestCancel();
+			} else {
+				e.preventDefault?.();
+				closeRecipeEditor();
+			}
 		} else if (selected) {
 			e.preventDefault?.();
 			closeRecipeDetail();
@@ -7232,6 +7238,7 @@
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
 				{voiceBusy}
+				canUploadCover={Boolean(user) && online}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>

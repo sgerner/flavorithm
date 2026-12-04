@@ -1696,7 +1696,12 @@ function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
  * Insert or update a recipe, track provenance, nutrition staleness, and ratings, and refresh
  * affected weekly and existing single-recipe shopping scopes.
  */
-export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Date()): AppState {
+export function upsertRecipe(
+	state: AppState,
+	recipe: Recipe,
+	now: Date = new Date(),
+	options?: { replaceSource?: boolean }
+): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
 	const updated = stripUndefinedRecipeOptionals(promoteSampleBookmark(cloneRecipe(recipe)));
@@ -1704,7 +1709,7 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 		if (recipe.saved === undefined && previous.saved !== undefined) {
 			updated.saved = previous.saved;
 		}
-		if (recipe.source === undefined && previous.source !== undefined) {
+		if (!options?.replaceSource && recipe.source === undefined && previous.source !== undefined) {
 			updated.source = previous.source;
 		}
 		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
@@ -1770,7 +1775,7 @@ export function saveEditedRecipe(
 	updated: Recipe,
 	now: Date = new Date()
 ): AppState {
-	return upsertRecipe(state, { ...updated, saved: true }, now);
+	return upsertRecipe(state, { ...updated, saved: true }, now, { replaceSource: true });
 }
 
 /** Delete a recipe, its scheduled/completed meals, rating, and recipe shopping scope, then refresh weeks. */
