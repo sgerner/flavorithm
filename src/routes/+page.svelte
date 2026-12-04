@@ -38,7 +38,7 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
-	import { busyAction, focusHandoff } from '#lib/focus.ts';
+	import { activeFocusedElement, busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		describeBy,
 		fieldAria,
@@ -233,6 +233,15 @@
 		type RecipeView,
 		type RecipeViewSortState
 	} from '#lib/recipe-collection.ts';
+	import {
+		beginDeleteSavedRecipe,
+		beginPlanRecipe,
+		clearRecipeSubflowState,
+		closeModalDialog,
+		dismissEscapeLayer,
+		isRecipeDetailInert,
+		pickRecipeForPlan
+	} from '#lib/recipe-subflows.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
 	import {
@@ -280,7 +289,6 @@
 		parseQuickShoppingItems,
 		planVoiceRetry,
 		planVoiceStart,
-		resolveClosedDialog,
 		VoiceCapture,
 		type ResumeDialog,
 		type VoiceRetryPlan,
@@ -336,8 +344,9 @@
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
-		cloneImportSession,
+		invalidateImportSessionUndo,
 		isReviewingImportDraft,
+		registerImportSessionUndo,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
 	import {
@@ -665,7 +674,42 @@
 		'Middle Eastern',
 		'American'
 	];
-	function openOnboarding() {
+	function openModal(nextModal: string, trigger: HTMLElement | null = activeFocusedElement()) {
+		if (nextModal && !modal) modalReturnFocus = trigger;
+		else if (!nextModal) modalReturnFocus = null;
+		if (nextModal !== modal) formSubmitted = false;
+		modal = nextModal;
+	}
+	function openRecipeDetail(
+		id: string | null,
+		servings?: number,
+		tab: 'recipe' | 'nutrition' = 'recipe'
+	) {
+		if (id && !selected) detailReturnFocus = activeFocusedElement();
+		else if (!id) detailReturnFocus = null;
+		selectedMealServings = id ? servings : undefined;
+		selectedDetailTab = id ? tab : 'recipe';
+		selectedId = id;
+	}
+	function closeRecipeDetail() {
+		if (busy) cancelAIRequest();
+		openRecipeDetail(null);
+	}
+	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
+		if (!editingRecipe) editorReturnFocus = activeFocusedElement();
+		editingRecipeMode = mode;
+		editingRecipe = draft;
+	}
+	function closeRecipeEditor() {
+		editorReturnFocus = null;
+		editingRecipe = null;
+		editingRecipeBaseline = null;
+		editingRecipeMode = 'edit';
+		error = '';
+	}
+	function openOnboarding(eventOrTrigger?: Event | HTMLElement | null) {
+		const trigger =
+			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
 		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
 		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -673,16 +717,23 @@
 		quizAllergies = normalizeAllergies(kitchen.preferences.allergies);
 		quizDietaryOpen = hasActiveDietaryRestrictions(kitchen.preferences);
 		formSubmitted = false;
-		modal = 'onboarding';
+		openModal('onboarding', trigger);
 	}
-	function openGenerate(overrides?: GenerateGuestFilters) {
+	function openGenerate(
+		overrides?: GenerateGuestFilters,
+		eventOrTrigger?: Event | HTMLElement | null
+	) {
+		const trigger =
+			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
 		syncGenerateDraft(overrides);
 		formSubmitted = false;
 		error = '';
 		mobileNav = false;
-		modal = 'generate';
+		openModal('generate', trigger);
 	}
-	function openAuthentication() {
+	function openAuthentication(eventOrTrigger?: Event | HTMLElement | null) {
+		const trigger =
+			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
 		if (installationAuthMode === 'oidc') {
 			window.location.assign(providerLoginUrl ?? '/auth/login');
 			return;
@@ -697,26 +748,35 @@
 		}
 		if (resetToken) authMode = 'login';
 		mobileNav = false;
-		modal = 'auth';
+		openModal('auth', trigger);
 	}
-	function clearHouseholdViewState() {
-		selected = null;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		clearPinnedButlerRecipe();
-		editingRecipe = null;
+	function resetRecipeSubflows(preserveSelected = false) {
+		const cleared = clearRecipeSubflowState();
+		if (!preserveSelected) {
+			detailReturnFocus = null;
+			selectedId = cleared.selectedId;
+			selectedMealServings = cleared.selectedMealServings;
+			selectedDetailTab = 'recipe';
+			focusCookedRecipeRating = false;
+			clearPinnedButlerRecipe();
+		}
+		editorReturnFocus = null;
+		editingRecipe = cleared.editingRecipe;
 		editingRecipeBaseline = null;
-		editingRecipeMode = 'edit';
-		recipeToDelete = null;
+		editingRecipeMode = cleared.editingRecipeMode;
+		recipeToDeleteId = cleared.recipeToDeleteId;
+		plannedRecipeId = cleared.plannedRecipeId;
 		resetMealDialogState();
+	}
+	function clearHouseholdViewState(preserveSelected = false) {
+		resetRecipeSubflows(preserveSelected);
 		weekOffset = 0;
 		plannerVisited = false;
 		plannerScrollByWeek.clear();
 		pendingPlannerScrollDate = '';
 		calendarScrollPendingToken = 0;
 		pantryDraft = null;
-		editingShoppingId = '';
-		editingShoppingDraft = null;
+		clearEditingShoppingState();
 		shoppingFilter = 'all';
 		hideConflictingRecipes = false;
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -724,6 +784,37 @@
 		unmodifiedSyncEchoJson = null;
 		pendingUnsyncedExit = null;
 		joinDiscardConfirmed = false;
+	}
+	function reconcileRecipeSelection(recipes: Recipe[]) {
+		const byId = new Map(recipes.map((recipe) => [recipe.id, recipe]));
+		if (selectedId && !byId.has(selectedId)) {
+			detailReturnFocus = null;
+			selectedId = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+		if (recipeToDeleteId && !byId.get(recipeToDeleteId)?.saved) {
+			recipeToDeleteId = null;
+			if (modal === 'deleteRecipe') openModal('');
+		}
+		if (plannedRecipeId && !byId.has(plannedRecipeId)) {
+			plannedRecipeId = null;
+			if (modal === 'plan') {
+				resetMealDialogState();
+				openModal('');
+			}
+		}
+		if (pinnedButlerRecipeId && !byId.has(pinnedButlerRecipeId)) {
+			clearPinnedButlerRecipe();
+		}
+		if (editingRecipeMode === 'edit' && editingRecipe && !byId.has(editingRecipe.id)) {
+			closeRecipeEditor();
+		}
+	}
+	function replaceKitchen(nextKitchen: AppState) {
+		kitchen = nextKitchen;
+		pruneEditingShoppingState();
+		reconcileRecipeSelection(nextKitchen.recipes);
 	}
 	function saveLastAccount(account: User) {
 		if (managedAuth) return;
@@ -737,6 +828,7 @@
 		pantryInput = '';
 		importSession = emptyImportSession();
 		resumeDialog = '';
+		clearOnlineSearchState();
 		clearPendingAIState();
 		clearAIConnectionState();
 		clearHouseholdViewState();
@@ -804,12 +896,17 @@
 		notify('Preferences saved.');
 	}
 
-	let selected = $state<Recipe | null>(null);
+	let detailReturnFocus = $state.raw<HTMLElement | null>(null);
+	let editorReturnFocus = $state.raw<HTMLElement | null>(null);
+	let modalReturnFocus = $state.raw<HTMLElement | null>(null);
+	let selectedId = $state<string | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
-	let recipeToDelete = $state<Recipe | null>(null);
+	let recipeEditor = $state<RecipeEditor>();
+	let recipeToDeleteId = $state<string | null>(null);
+	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
 	let authMode = $state('register');
 	let name = $state('');
@@ -902,7 +999,12 @@
 		};
 	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
-	let capabilities = $state<AccountCapabilities>({ emailDelivery: false, recipeSearch: false });
+	let capabilities = $state<AccountCapabilities>(
+		untrack(() => ({
+			emailDelivery: Boolean(data?.capabilities?.emailDelivery),
+			recipeSearch: Boolean(data?.capabilities?.recipeSearch)
+		}))
+	);
 	let verificationBusy = $state(false);
 	let profileName = $state('');
 	let profileEmail = $state('');
@@ -1028,8 +1130,32 @@
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
+	let scanPickerOwner: string | undefined;
+	let stagedScanPreview = $state('');
+	$effect(() => {
+		const file = stagedScanFile;
+		if (!file || modal !== 'pantry' || typeof URL.createObjectURL !== 'function') return;
+		const preview = URL.createObjectURL(file);
+		stagedScanPreview = preview;
+		return () => {
+			URL.revokeObjectURL(preview);
+			stagedScanPreview = '';
+		};
+	});
 	let resumeDialog = $state<ResumeDialog>('');
+	let searchQuery = $state('');
+	let searchedQuery = $state('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
+	let importFromSearch = $state(false);
+	let autoStartImport = $state(false);
+	function clearOnlineSearchState() {
+		searchQuery = '';
+		searchedQuery = '';
+		searchResults = [];
+		hasSearchedOnline = false;
+		importFromSearch = false;
+		autoStartImport = false;
+	}
 	let searchResultLabels = $derived.by(() => {
 		const disambiguate = createLabelDisambiguator();
 		return searchResults.map((result) =>
@@ -1296,6 +1422,7 @@
 			pantryInput = '';
 			importSession = emptyImportSession();
 			resumeDialog = '';
+			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
 			clearHouseholdViewState();
@@ -1827,6 +1954,33 @@
 		).length;
 	});
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let selected = $derived(selectedId ? (recipesById.get(selectedId) ?? null) : null);
+	let recipeToDelete = $derived(
+		recipeToDeleteId ? (recipesById.get(recipeToDeleteId) ?? null) : null
+	);
+	let plannedRecipe = $derived(plannedRecipeId ? (recipesById.get(plannedRecipeId) ?? null) : null);
+	$effect.pre(() => {
+		if (selectedId && !recipesById.has(selectedId)) {
+			detailReturnFocus = null;
+			selectedId = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+		if (recipeToDeleteId && !recipesById.get(recipeToDeleteId)?.saved) {
+			recipeToDeleteId = null;
+			if (modal === 'deleteRecipe') openModal('');
+		}
+		if (plannedRecipeId && !recipesById.has(plannedRecipeId)) {
+			plannedRecipeId = null;
+			if (modal === 'plan') {
+				resetMealDialogState();
+				openModal('');
+			}
+		}
+		if (editingRecipeMode === 'edit' && editingRecipe && !recipesById.has(editingRecipe.id)) {
+			closeRecipeEditor();
+		}
+	});
 	let plannerMeals = $derived.by(() => {
 		const byDateSlot = new Map<string, Meal[]>();
 		const completed: Meal[] = [];
@@ -2286,8 +2440,7 @@
 				const serialized = JSON.stringify(sanitized);
 				pendingSyncEchoJson = serialized;
 				unmodifiedSyncEchoJson = serialized;
-				kitchen = sanitized;
-				shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
+				replaceKitchen(sanitized);
 			},
 			onStatus: (status) => {
 				syncReady = status.ready;
@@ -2359,7 +2512,7 @@
 					const sanitized = sanitizeKitchenState(JSON.parse(local));
 					const loaded = started ? sanitized : backfillSampleData(sanitized);
 					if (!themes.includes(loaded.preferences.theme)) loaded.preferences.theme = 'nosh';
-					kitchen = loaded;
+					replaceKitchen(loaded);
 				}
 			} catch {}
 			showStarter = !started;
@@ -2596,7 +2749,7 @@
 			const snapshotUser = $state.snapshot(user);
 			kitchenSync.initialize(snapshotUser, sanitized, stateEtag || '');
 			saveLastAccount(snapshotUser);
-		} else kitchen = sanitized;
+		} else replaceKitchen(sanitized);
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 	}
 	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
@@ -2702,7 +2855,7 @@
 			},
 			getKitchen: () => kitchen,
 			setKitchen: (next) => {
-				kitchen = next;
+				replaceKitchen(next);
 			},
 			onCleaned: () => {
 				pantryDraft = null;
@@ -2712,8 +2865,7 @@
 			onUndoRestore: (restored) => {
 				pantryDraft = null;
 				clearEditingShoppingState();
-				kitchen = restored;
-				shoppingFilter = resolveShoppingFilter(restored.shopping, shoppingFilter);
+				replaceKitchen(restored);
 			},
 			getShowStarter: () => showStarter,
 			setShowStarter: (show) => {
@@ -2783,7 +2935,7 @@
 		pantryInput = '';
 		stagedScanFile = null;
 		scanReviewOwner = '';
-		modal = '';
+		openModal('');
 		const acceptedCount = additions.length;
 		const suffix =
 			skippedCapacity > 0
@@ -2902,9 +3054,9 @@
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				modal = target;
+				openModal(target);
 			} else {
-				modal = '';
+				openModal('');
 			}
 			const syncedCleanly =
 				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
@@ -2947,6 +3099,7 @@
 		pantryInput = '';
 		importSession = emptyImportSession();
 		resumeDialog = '';
+		clearOnlineSearchState();
 		clearPendingAIState();
 		resetPantryFilters();
 		kitchen = createInitialState();
@@ -2999,7 +3152,7 @@
 					: hadBackedUpPending
 						? 'Backup saved. Reconnect to finish signing out; you remain signed in until the server confirms.'
 						: 'Reconnect to finish signing out; you remain signed in until the server confirms.';
-				modal = 'settings';
+				openModal('settings');
 				scheduleAutoSyncIfReady();
 				return;
 			}
@@ -3007,7 +3160,7 @@
 				kitchenSync?.discardPending?.($state.snapshot(user));
 			}
 			clearSignedInBrowserState();
-			modal = '';
+			openModal('');
 			notify(
 				discardUnsynced
 					? 'Signed out. Unsynced changes were discarded.'
@@ -3021,7 +3174,7 @@
 				pendingUnsyncedExit = { kind: 'logout' };
 				error = '';
 				mobileNav = false;
-				if (modal !== 'settings') modal = 'settings';
+				if (modal !== 'settings') openModal('settings');
 				scheduleAutoSyncIfReady();
 				return;
 			}
@@ -3237,13 +3390,17 @@
 			error = (e as Error).message;
 		}
 	}
-	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
+	async function openSettings(
+		focusTarget: boolean | 'ai' | 'voice' = false,
+		trigger: HTMLElement | null = activeFocusedElement()
+	) {
 		mobileNav = false;
+		if (modal === 'import') autoStartImport = false;
 		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
-		modal = 'settings';
+		openModal('settings', trigger);
 		error = '';
 		resetAccountForms(user);
 		const headingId =
@@ -3582,12 +3739,12 @@
 		const continuation = pendingAIContinuation;
 		pendingAIContinuation = null;
 		if (!continuation) {
-			modal = '';
+			openModal('');
 			return;
 		}
 		switch (continuation.kind) {
 			case 'import':
-				modal = 'import';
+				openModal('import');
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
@@ -3604,17 +3761,18 @@
 					pinnedButlerFromMeal = Boolean(continuation.fromMeal);
 					resumeSelectedDetailTab = continuation.tab ?? 'recipe';
 				} else {
+					detailReturnFocus = null;
 					clearPinnedButlerRecipe();
 				}
-				selected = null;
 				selectedMealServings = undefined;
 				selectedDetailTab = 'recipe';
-				modal = '';
+				selectedId = null;
+				openModal('');
 				void butlerChat?.reopen(continuation.prompt);
 				break;
 			}
 			case 'scan':
-				modal = 'pantry';
+				openModal('pantry');
 				if (stagedScanFile && isAIReady()) {
 					void scanPantryPhoto(stagedScanFile, true);
 				}
@@ -3623,27 +3781,36 @@
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
-				selected = recipe;
-				modal = '';
+				if (!recipe) detailReturnFocus = null;
+				selectedId = recipe?.id ?? null;
+				openModal('');
 				break;
 			}
+			case 'search':
+				searchQuery = continuation.query;
+				error = '';
+				modal = 'search';
+				void Promise.resolve().then(() => {
+					if (modal === 'search' && user) void internetSearch();
+				});
+				break;
 		}
 	}
 	function dismissAIContinuation() {
 		const continuation = pendingAIContinuation;
 		pendingAIContinuation = null;
 		if (!continuation) {
-			modal = '';
+			openModal('');
 			return;
 		}
 		switch (continuation.kind) {
 			case 'import':
-				modal = 'import';
+				openModal('import');
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
 				resetGenerateDraft();
-				modal = '';
+				openModal('');
 				break;
 			case 'butler': {
 				const recipe = continuation.recipeId
@@ -3659,38 +3826,46 @@
 						)
 					: undefined;
 				selectedDetailTab = recipe ? (continuation.tab ?? 'recipe') : 'recipe';
-				selected = recipe;
-				modal = '';
+				if (!recipe) detailReturnFocus = null;
+				selectedId = recipe?.id ?? null;
+				openModal('');
 				break;
 			}
 			case 'scan':
 				if (continuation.returnToPantryModal) {
-					modal = 'pantry';
+					openModal('pantry');
 				} else {
 					stagedScanFile = null;
-					modal = '';
+					openModal('');
 				}
 				break;
 			case 'nutrition': {
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
-				selected = recipe;
-				modal = '';
+				if (!recipe) detailReturnFocus = null;
+				selectedId = recipe?.id ?? null;
+				openModal('');
 				break;
 			}
+			case 'search':
+				searchQuery = continuation.query;
+				error = '';
+				modal = 'search';
+				break;
 		}
 	}
 	function completePostSetupSurface() {
 		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 		if (next === 'settings') void openSettings(true);
 		else if (next === 'resume') restoreAIContinuation();
-		else modal = '';
+		else openModal('');
 	}
 	async function needAI() {
+		const trigger = activeFocusedElement();
 		if (!user) {
 			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
-			openAuthentication();
+			openAuthentication(trigger);
 			notify(
 				managedAuth
 					? 'Sign in through your organization to use your AI connection.'
@@ -3706,7 +3881,7 @@
 		const isPlan = kitchen.preferences.provider === 'chatgpt';
 		if (!hasPersonalAIReady()) {
 			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
-			void openSettings(true);
+			void openSettings(true, trigger);
 			notify(
 				isPlan
 					? 'Connect your ChatGPT plan and choose an available model.'
@@ -3814,10 +3989,8 @@
 		if (!selected) focusCookedRecipeRating = false;
 	});
 	function openCookedRecipe(recipe: Recipe, servings: number, focusRating: boolean) {
+		openRecipeDetail(recipe.id, servings);
 		focusCookedRecipeRating = focusRating;
-		selectedMealServings = servings;
-		selectedDetailTab = 'recipe';
-		selected = recipe;
 	}
 	let selectedMealServings = $state<number | undefined>();
 	let pinnedButlerRecipeId = $state<string | undefined>();
@@ -3858,9 +4031,9 @@
 		pinnedButlerBaseServings = recipe.servings;
 		pinnedButlerFromMeal = selectedMealServings !== undefined;
 		resumeSelectedDetailTab = selectedDetailTab;
-		selected = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
+		selectedId = null;
 		void butlerChat?.reopen();
 	}
 	function restorePinnedButlerRecipe() {
@@ -3873,7 +4046,10 @@
 		clearPinnedButlerRecipe();
 		if (modal || editingRecipe) return;
 		const recipe = recipesById.get(targetId) ?? null;
-		if (!recipe) return;
+		if (!recipe) {
+			if (!selectedId) detailReturnFocus = null;
+			return;
+		}
 		selectedMealServings = resolveRestoredButlerServings(
 			recipe,
 			targetServings,
@@ -3881,7 +4057,7 @@
 			fromMeal
 		);
 		selectedDetailTab = targetTab;
-		selected = recipe;
+		selectedId = recipe.id;
 	}
 	function sessionKeyForRecipe(recipeId: string) {
 		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
@@ -3920,9 +4096,9 @@
 				})
 			) {
 				clearPinnedButlerRecipe();
-				selected = null;
 				selectedMealServings = undefined;
 				selectedDetailTab = 'recipe';
+				selectedId = null;
 				void butlerChat?.close({ restoreRecipe: false });
 				return null;
 			}
@@ -3981,14 +4157,7 @@
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
-		kitchen = result.state;
-		pruneEditingShoppingState();
-		if (
-			pinnedButlerRecipeId &&
-			!kitchen.recipes.some((recipe) => recipe.id === pinnedButlerRecipeId)
-		) {
-			clearPinnedButlerRecipe();
-		}
+		replaceKitchen(result.state);
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4012,7 +4181,7 @@
 					else if (meal) openCookDialog(meal);
 					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
-					selectedMealServings =
+					const restoredServings =
 						recipe && wasPinnedSameRecipe
 							? resolveRestoredButlerServings(
 									recipe,
@@ -4021,8 +4190,14 @@
 									savedFromMeal
 								)
 							: undefined;
-					selectedDetailTab = 'recipe';
-					selected = recipe ?? null;
+					if (recipe) {
+						if (!selected && !wasPinnedSameRecipe) detailReturnFocus = activeFocusedElement();
+						selectedMealServings = restoredServings;
+						selectedDetailTab = 'recipe';
+						selectedId = recipe.id;
+					} else {
+						openRecipeDetail(null);
+					}
 				}
 			} else if (effect.type === 'recipe.duplicate') {
 				butlerChat?.close();
@@ -4041,8 +4216,7 @@
 		const appliedSnapshot = JSON.stringify(kitchen);
 		notify('Basil’s changes applied.', () => {
 			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				kitchen = previousKitchen;
-				pruneEditingShoppingState();
+				replaceKitchen(previousKitchen);
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
 		return appliedSnapshot;
@@ -4067,7 +4241,7 @@
 				openImport();
 				break;
 			case 'pantry-add':
-				modal = 'pantry';
+				openModal('pantry');
 				break;
 			case 'onboarding':
 				openOnboarding();
@@ -4093,7 +4267,7 @@
 				void logout();
 				break;
 			case 'delete-account':
-				if (!managedAuth) modal = 'delete';
+				if (!managedAuth) openModal('delete');
 				else void openSettings();
 				break;
 			case 'leave-household':
@@ -4110,15 +4284,13 @@
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
-					if (!searchResults.length) hasSearchedOnline = false;
-					modal = 'search';
-					error = '';
+					openOnlineSearch();
 				} else {
 					openImport();
 				}
 				break;
 			case 'taste':
-				modal = 'taste';
+				openModal('taste');
 				break;
 		}
 	}
@@ -4159,7 +4331,7 @@
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
 			prompt = '';
 			resetGenerateDraft();
-			modal = '';
+			openModal('');
 			page = 'discover';
 			priorityPantryIds = [];
 			filter = 'For you';
@@ -4182,27 +4354,19 @@
 			}
 		}
 	}
-	async function openPantryPhotoScan() {
-		if (scanBusy || busy || voiceBusy) return;
-		if (isAIReady() && !usingHostAI) {
-			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy) return;
-			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
-				if (modal === 'pantry') resumeDialog = 'pantry';
-				void openSettings(true);
-				notify(
-					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.'
-				);
-				return;
-			}
-		}
-		imageInput?.click();
+	function openPantryPhotoScan() {
+		if (scanBusy || busy || voiceBusy || !imageInput) return;
+		scanPickerOwner = statusOwner;
+		imageInput.click();
 	}
 	async function scan(event: Event) {
 		const input = (event.currentTarget ?? event.target) as HTMLInputElement | null;
 		const file = input?.files?.[0];
 		if (input) input.value = '';
 		if (imageInput) imageInput.value = '';
+		const startedOwner = scanPickerOwner;
+		scanPickerOwner = undefined;
+		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
 		if (!file || scanBusy || busy || voiceBusy) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
@@ -4212,7 +4376,8 @@
 			notify('Choose a photo under 20 MB.');
 			return;
 		}
-		await scanPantryPhoto(file);
+		stagedScanFile = file;
+		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBusy) return;
@@ -4227,7 +4392,7 @@
 					returnToPantryModal: startedInPantryModal
 				})
 			) {
-				modal = 'pantry';
+				openModal('pantry');
 			}
 			return;
 		}
@@ -4316,7 +4481,7 @@
 				})
 			) {
 				scanReviewOwner = '';
-				modal = 'pantry';
+				openModal('pantry');
 				notify('Review what we spotted before adding it.', undefined, { owner });
 			} else {
 				scanReviewOwner = owner;
@@ -4346,7 +4511,7 @@
 						fromContinuation
 					})
 				) {
-					modal = 'pantry';
+					openModal('pantry');
 				}
 				const message = currentController.signal.aborted
 					? 'Photo scan cancelled.'
@@ -4532,11 +4697,11 @@
 		} else if (target === 'pantry') {
 			mobileNav = false;
 			error = '';
-			modal = 'pantry';
+			openModal('pantry');
 		} else {
 			mobileNav = false;
 			error = '';
-			modal = '';
+			openModal('');
 			if (page !== 'shopping') navigate('shopping');
 		}
 		voiceStarting = true;
@@ -4665,17 +4830,19 @@
 	}
 
 	function saveRecipe(r: Recipe) {
-		r.saved = !r.saved;
-		delete r.sampleSaved;
+		const live = recipesById.get(r.id);
+		if (!live) return;
+		live.saved = !live.saved;
+		delete live.sampleSaved;
 		kitchen.recipes = [...kitchen.recipes];
-		notify(r.saved ? 'Saved to your collection.' : 'Removed from your collection.');
+		notify(live.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
 		const hidden = !recipe.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
 			item.id === recipe.id ? { ...item, hidden } : item
 		);
-		selected = null;
+		openRecipeDetail(null);
 		notify(
 			hidden
 				? `${recipe.title} hidden. Show hidden recipes to find it again.`
@@ -4683,17 +4850,17 @@
 		);
 	}
 	function openNewRecipe() {
+		const trigger = activeFocusedElement();
 		if (aiController) cancelAIRequest();
 		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
-		modal = '';
+		openModal('');
 		error = '';
-		selected = null;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
+		openRecipeDetail(null);
 		clearPinnedButlerRecipe();
+		editorReturnFocus = trigger;
 		editingRecipeMode = 'create';
 		editingRecipeBaseline = createDraftBaseline(blank);
 		editingRecipe = blank;
@@ -4708,36 +4875,36 @@
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
-		modal = '';
+		openModal('');
 		error = '';
-		selected = null;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		editingRecipeMode = 'create';
+		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
+		clearPinnedButlerRecipe();
 		editingRecipeBaseline = createDraftBaseline(draft);
-		editingRecipe = draft;
+		startRecipeEditor(draft, 'create');
 	}
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
 		if (aiController) cancelAIRequest();
-		selected = null;
-		selectedMealServings = undefined;
+		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
-		editingRecipeMode = 'edit';
 		editingRecipeBaseline = null;
-		editingRecipe = draft;
+		startRecipeEditor(draft, 'edit');
+	}
+	function editSavedRecipe(recipe: Recipe) {
+		if (!recipesById.get(recipe.id)?.saved) return;
+		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe) {
 		if (editingRecipeMode === 'create') {
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
-			editingRecipe = null;
-			editingRecipeBaseline = null;
-			editingRecipeMode = 'edit';
+			const returnTarget = editorReturnFocus;
+			closeRecipeEditor();
+			if (!selectedId) detailReturnFocus = returnTarget;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
-			selected = kitchen.recipes.find((item) => item.id === saved.id) ?? saved;
+			selectedId = saved.id;
 			page = 'saved';
 			priorityPantryIds = [];
 			query = '';
@@ -4760,11 +4927,12 @@
 		}
 		const wasSaved = Boolean(previous?.saved);
 		const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
+		const returnTarget = editorReturnFocus;
 		kitchen = applyEditedRecipe(kitchen, updated);
 		pruneEditingShoppingState();
-		editingRecipe = null;
-		editingRecipeBaseline = null;
-		editingRecipeMode = 'edit';
+		closeRecipeEditor();
+		if (!selectedId) detailReturnFocus = returnTarget;
+		selectedId = updated.id;
 		notify(
 			!wasSaved
 				? nutritionNeedsRefresh
@@ -4776,10 +4944,11 @@
 		);
 	}
 	function askDeleteRecipe(recipe: Recipe) {
-		if (!recipe.saved) return;
-		recipeToDelete = recipe;
-		selected = null;
-		modal = 'deleteRecipe';
+		const next = beginDeleteSavedRecipe(kitchen.recipes, selectedId, recipe.id);
+		if (!next) return;
+		selectedId = next.selectedId;
+		recipeToDeleteId = next.recipeToDeleteId;
+		openModal(next.modal);
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
 		const start = weekStartForDate(value);
@@ -4934,6 +5103,7 @@
 	}
 	function resetMealDialogState() {
 		pickingForSlot = false;
+		plannedRecipeId = null;
 		mealDate = '';
 		mealSlot = 'Dinner';
 		plannedServings = 2;
@@ -5001,11 +5171,9 @@
 		pruneEditingShoppingState();
 		weekOffset = weekOffsetForDate(scheduledDate);
 		if (page !== 'planner') pendingPlannerScrollDate = scheduledDate;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		selected = null;
+		openRecipeDetail(null);
 		resetMealDialogState();
-		modal = '';
+		openModal('');
 		page = 'planner';
 		void scrollCalendarToDate(scheduledDate);
 	}
@@ -5014,10 +5182,17 @@
 		if (!recipe) return;
 		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
+		const closingSelected = selectedId === recipe.id;
 		kitchen = deleteRecipe(kitchen, recipe.id);
 		pruneEditingShoppingState();
-		recipeToDelete = null;
-		modal = '';
+		if (closingSelected) {
+			detailReturnFocus = null;
+			selectedId = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+		recipeToDeleteId = null;
+		openModal('');
 		notify(
 			`${recipe.title} deleted, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
 		);
@@ -5121,7 +5296,7 @@
 		if (page === 'planner') {
 			recordCalendarScroll();
 		}
-		selected = null;
+		openRecipeDetail(null);
 		page = 'shopping';
 		notify(
 			uncheckedCount
@@ -5242,10 +5417,9 @@
 		);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
+		const trigger = activeFocusedElement();
 		resetMealDialogState();
-		selected = null;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
+		openRecipeDetail(null);
 		if (slotTarget) {
 			pickingForSlot = true;
 			mealDate = slotTarget.date;
@@ -5254,7 +5428,7 @@
 			mealDate = resolveDefaultPlannerDate();
 			mealSlot = 'Dinner';
 		}
-		modal = 'pickRecipe';
+		openModal('pickRecipe', trigger);
 	}
 	function choosePickedRecipe(recipe: Recipe) {
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
@@ -5285,21 +5459,36 @@
 			});
 			return;
 		}
-		planRecipe(recipe, recipe.servings, mealDate || undefined);
+		const preservedDate = mealDate;
+		const preservedSlot = isMealSlot(mealSlot) ? mealSlot : 'Dinner';
+		const fallbackDate = resolveDefaultPlannerDate();
+		resetMealDialogState();
+		const next = pickRecipeForPlan(selectedId, recipe, preservedDate, fallbackDate);
+		selectedId = next.selectedId;
+		plannedRecipeId = next.plannedRecipeId;
+		plannedServings = next.plannedServings;
+		mealDate = next.mealDate;
+		mealSlot = preservedSlot;
+		formSubmitted = false;
+		openModal(next.modal);
 	}
 	function planRecipe(r: Recipe, servings = r.servings, initialDate?: string) {
+		const trigger = activeFocusedElement();
 		const nextDate = initialDate || resolveDefaultPlannerDate();
 		resetMealDialogState();
-		plannedServings = servings;
-		selected = r;
-		mealDate = nextDate;
+		const next = beginPlanRecipe(selectedId, r, servings, nextDate);
+		selectedId = next.selectedId;
+		plannedRecipeId = next.plannedRecipeId;
+		plannedServings = next.plannedServings;
+		mealDate = next.mealDate;
 		mealSlot = 'Dinner';
 		formSubmitted = false;
-		modal = 'plan';
+		openModal(next.modal, trigger);
 	}
 	function editPlannedMeal(meal: Meal) {
 		const current = kitchen.meals.find((item) => item.id === meal.id) ?? meal;
 		if (meal.completedAt || current.completedAt) return;
+		const trigger = activeFocusedElement();
 		resetMealDialogState();
 		editingMealId = current.id;
 		editingMealRecipeId = current.recipeId;
@@ -5308,7 +5497,7 @@
 		mealSlot = current.slot;
 		plannedServings = current.servings;
 		formSubmitted = false;
-		modal = 'editMeal';
+		openModal('editMeal', trigger);
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -5317,7 +5506,7 @@
 		if (meal.completedAt) {
 			formSubmitted = false;
 			resetMealDialogState();
-			if (modal === 'editMeal') modal = '';
+			if (modal === 'editMeal') openModal('');
 			notify('This meal was already marked cooked.');
 			return;
 		}
@@ -5345,7 +5534,7 @@
 		pruneEditingShoppingState();
 		weekOffset = weekOffsetForDate(updatedDate);
 		resetMealDialogState();
-		modal = '';
+		openModal('');
 		void scrollCalendarToDate(updatedDate);
 		notify('Meal plan updated.', () => {
 			const current = kitchen.meals.find((item) => item.id === previousMeal.id);
@@ -5366,6 +5555,7 @@
 	}
 	function openCookDialog(meal: Meal) {
 		if (meal.completedAt) return;
+		const trigger = activeFocusedElement();
 		resetMealDialogState();
 		cookingMealId = meal.id;
 		cookingRecipeId = meal.recipeId;
@@ -5374,9 +5564,10 @@
 		leftoverServings = 0;
 		formSubmitted = false;
 		lastModal = 'cookMeal';
-		modal = 'cookMeal';
+		openModal('cookMeal', trigger);
 	}
 	function openRecipeCookDialog(recipe: Recipe, servings = recipe.servings) {
+		const trigger = activeFocusedElement();
 		const normalizedServings = isValidServings(servings)
 			? servings
 			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
@@ -5396,7 +5587,7 @@
 		formSubmitted = false;
 		lastModal = 'cookMeal';
 		selectedMealServings = normalizedServings;
-		modal = 'cookMeal';
+		openModal('cookMeal', trigger);
 	}
 	function setCompleteTodaysPlan(next: boolean) {
 		if (completeTodaysPlan === next) return;
@@ -5444,6 +5635,7 @@
 			return;
 		}
 		formSubmitted = false;
+		const returnTarget = modalReturnFocus;
 		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
 		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
 
@@ -5477,11 +5669,16 @@
 		pruneEditingShoppingState();
 		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
 		resetMealDialogState();
-		modal = '';
+		openModal('');
 		const recipe = recipesById.get(recipeId);
-		selectedMealServings = targetServings;
-		selectedDetailTab = 'recipe';
-		if (recipe) selected = recipe;
+		if (recipe) {
+			if (!selectedId) detailReturnFocus = returnTarget;
+			selectedMealServings = targetServings;
+			selectedDetailTab = 'recipe';
+			selectedId = recipe.id;
+		} else {
+			openRecipeDetail(null);
+		}
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
@@ -5575,7 +5772,8 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!selected || !isMealSlot(mealSlot)) return;
+		const targetRecipe = plannedRecipe;
+		if (!targetRecipe || !isMealSlot(mealSlot)) return;
 		const minDate = minPlannerMealDate(dateKey(new Date()));
 		if (!hasValidMealForm(plannedServings, minDate)) {
 			await focusInvalidMealField();
@@ -5591,7 +5789,7 @@
 			id: crypto.randomUUID(),
 			date: scheduledDate,
 			slot: mealSlot,
-			recipeId: selected.id,
+			recipeId: targetRecipe.id,
 			servings: Math.round(plannedServings)
 		};
 		kitchen = upsertMeal(kitchen, created);
@@ -5650,7 +5848,7 @@
 			openAuthentication();
 			return;
 		}
-		modal = 'household';
+		openModal('household');
 		await runHouseholdMutation(refreshHousehold);
 	}
 	async function invite() {
@@ -5678,7 +5876,7 @@
 		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
 			return;
 		memberToRemove = member;
-		modal = 'removeMember';
+		openModal('removeMember');
 		error = '';
 	}
 	async function confirmRemoveMember() {
@@ -5702,18 +5900,19 @@
 			openAuthentication();
 			return;
 		}
+		const trigger = activeFocusedElement();
 		error = '';
 		householdBusy = true;
 		try {
 			const data = await refreshHousehold();
 			if ((data.members ?? []).length <= 1) {
-				modal = 'household';
+				openModal('household', trigger);
 				notify('You already have your own personal kitchen.');
 			} else {
-				modal = 'leave';
+				openModal('leave', trigger);
 			}
 		} catch (e) {
-			modal = 'household';
+			openModal('household', trigger);
 			error = (e as Error).message;
 		} finally {
 			householdBusy = false;
@@ -5746,6 +5945,7 @@
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
+					clearOnlineSearchState();
 					clearPendingAIState();
 					clearAIConnectionState();
 					clearHouseholdViewState();
@@ -5842,9 +6042,12 @@
 		}
 	}
 	async function refreshNutrition() {
-		if (busy || !selected) return;
-		const targetId = selected.id;
+		const target = selected;
+		if (busy || !target) return;
+		const targetId = target.id;
 		const targetServings = selectedMealServings;
+		const requestedServings = target.servings;
+		const requestedIngredients = JSON.stringify(target.ingredients);
 		selectedDetailTab = 'nutrition';
 		if (!(await needAI())) {
 			recordAIContinuation({
@@ -5857,10 +6060,15 @@
 		const current = startAIRequest();
 		busy = true;
 		try {
-			const result = await ai('nutrition', { recipe: selected }, current.signal);
-			if (current.signal.aborted || !selected || selected.id !== targetId) return;
-			selected.nutrition = result.nutrition;
-			selected.nutritionStale = false;
+			const result = await ai('nutrition', { recipe: target }, current.signal);
+			if (current.signal.aborted) return;
+			const live = recipesById.get(targetId);
+			if (!live) return;
+			const changedInFlight =
+				live.servings !== requestedServings ||
+				JSON.stringify(live.ingredients) !== requestedIngredients;
+			live.nutrition = result.nutrition;
+			live.nutritionStale = changedInFlight;
 			kitchen.recipes = [...kitchen.recipes];
 			notify('Nutrition estimate refreshed, per serving.');
 		} catch (e) {
@@ -5873,26 +6081,24 @@
 			}
 		}
 	}
-	let recipeEditor = $state<RecipeEditor>();
-	function closeRecipeDetail() {
-		if (busy) cancelAIRequest();
-		selected = null;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-	}
-	function closeRecipeEditor() {
-		editingRecipe = null;
-		editingRecipeBaseline = null;
-		editingRecipeMode = 'edit';
-		error = '';
-	}
-	function closeDialog() {
-		if (modal === 'generate' || modal === 'search') {
+	let recipeImport = $state<RecipeImport>();
+	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
+		const closingModal = modal;
+		if (closingModal === 'generate') {
 			if (aiController) cancelAIRequest();
 			prompt = '';
+		} else if (closingModal === 'search') {
+			if (aiController) cancelAIRequest();
+			if (searchResults.length > 0) {
+				searchQuery = searchedQuery;
+			} else {
+				searchQuery = '';
+				searchedQuery = '';
+				hasSearchedOnline = false;
+			}
 		}
 		if (
-			modal === 'settings' &&
+			closingModal === 'settings' &&
 			(connectionActive ||
 				connectionPoll?.active ||
 				connectionPopup ||
@@ -5901,52 +6107,85 @@
 		) {
 			void cancelChatGPTDevice();
 		}
-		if (modal === 'plan') {
-			selected = null;
-			selectedMealServings = undefined;
-			selectedDetailTab = 'recipe';
-		}
 		if (
-			modal === 'plan' ||
-			modal === 'pickRecipe' ||
-			modal === 'editMeal' ||
-			modal === 'cookMeal'
+			closingModal === 'plan' ||
+			closingModal === 'pickRecipe' ||
+			closingModal === 'editMeal' ||
+			closingModal === 'cookMeal'
 		) {
 			resetMealDialogState();
 		}
-		if (modal === 'deleteRecipe') recipeToDelete = null;
-		if (modal === 'removeMember') memberToRemove = null;
-		if (modal === 'generate') resetGenerateDraft();
-		if (modal === 'household') clearActiveInvite();
-		if (modal === 'settings') resetAccountForms(user);
-		if (isVoiceDialog(modal) && voiceTarget === modal) {
+		if (closingModal === 'generate') resetGenerateDraft();
+		if (closingModal === 'household') clearActiveInvite();
+		if (closingModal === 'settings') resetAccountForms(user);
+		if (isVoiceDialog(closingModal) && voiceTarget === closingModal) {
 			clearVoiceSession(false);
 		}
-		if (modal === 'onboarding') dismissOnboarding();
-		else if (pendingAIContinuation && modal === 'delete') {
-			completePostSetupSurface();
-		} else if (
-			pendingAIContinuation &&
-			(modal === 'settings' || modal === 'auth' || modal === 'recover')
-		) {
-			if (isAIReady()) restoreAIContinuation();
-			else dismissAIContinuation();
-		} else if (modal) {
-			const next = resolveClosedDialog(modal, resumeDialog);
-			resumeDialog = next.resumeDialog;
-			modal = next.modal;
-		}
+		plannedRecipeId = next.plannedRecipeId;
+		editingMealId = next.editingMealId;
+		cookingMealId = next.cookingMealId;
+		recipeToDeleteId = next.recipeToDeleteId;
+		memberToRemove = next.memberToRemove;
+		inviteCode = next.inviteCode;
+		currentInviteId = next.currentInviteId;
 		formSubmitted = false;
 		error = '';
 		pendingUnsyncedExit = null;
 		joinDiscardConfirmed = false;
 		cliRecoverCopied = false;
 		clearTimeout(cliRecoverCopyTimer);
+		if (closingModal === 'onboarding') {
+			dismissOnboarding();
+		} else if (pendingAIContinuation && closingModal === 'delete') {
+			completePostSetupSurface();
+		} else if (
+			pendingAIContinuation &&
+			(closingModal === 'settings' || closingModal === 'auth' || closingModal === 'recover')
+		) {
+			if (isAIReady()) restoreAIContinuation();
+			else dismissAIContinuation();
+		} else if (closingModal === 'import' && importFromSearch) {
+			importFromSearch = false;
+			autoStartImport = false;
+			resumeDialog = '';
+			openModal('search');
+		} else if (closingModal) {
+			if (closingModal === 'import') {
+				importFromSearch = false;
+				autoStartImport = false;
+			}
+			resumeDialog = next.resumeDialog;
+			if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+			openModal(next.modal);
+		}
+	}
+	function closeDialog() {
+		applyClosedModalState(
+			closeModalDialog({
+				modal,
+				selectedId,
+				selectedMealServings,
+				plannedRecipeId,
+				recipeToDeleteId,
+				editingMealId,
+				cookingMealId,
+				memberToRemove,
+				inviteCode,
+				currentInviteId,
+				resumeDialog,
+				onboardingStatus: kitchen.preferences.onboardingStatus
+			})
+		);
 	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
-	function handleWindowKeydown(e: KeyboardEvent) {
+	function handleWindowKeydown(
+		e: Pick<KeyboardEvent, 'key' | 'defaultPrevented'> & {
+			target?: unknown;
+			preventDefault?: () => void;
+		}
+	) {
 		if (e.key !== 'Escape' || e.defaultPrevented) return;
 		const activeToast = statusStore.state.toast;
 		if (activeToast && isFocusInToast(e.target)) {
@@ -5954,39 +6193,60 @@
 			dismissToast(true);
 			return;
 		}
-		if (modal) {
+		const result = dismissEscapeLayer(e, {
+			modal,
+			editingRecipe,
+			editingRecipeMode,
+			selectedId,
+			selectedMealServings,
+			butlerOpen,
+			mobileNav,
+			shoppingVoiceActive: page === 'shopping' && voiceTarget === 'shopping' && voiceBusy,
+			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
+			pantryDraft,
+			plannedRecipeId,
+			recipeToDeleteId,
+			editingMealId,
+			cookingMealId,
+			memberToRemove,
+			inviteCode,
+			currentInviteId,
+			resumeDialog,
+			onboardingStatus: kitchen.preferences.onboardingStatus
+		});
+		if (result.dismissed === 'modal') {
 			e.preventDefault?.();
-			closeDialog();
-		} else if (editingRecipe) {
+			applyClosedModalState(result.state);
+		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
 				recipeEditor.handleEscape(e);
-			} else if (recipeEditor) {
+			} else if (typeof recipeEditor?.requestCancel === 'function') {
 				e.preventDefault?.();
 				void recipeEditor.requestCancel();
 			} else {
 				e.preventDefault?.();
 				closeRecipeEditor();
 			}
-		} else if (selected) {
+		} else if (result.dismissed === 'selected') {
 			e.preventDefault?.();
 			closeRecipeDetail();
-		} else if (butlerOpen) {
+		} else if (result.dismissed === 'butler') {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
 			else {
 				butlerOpen = false;
 				restorePinnedButlerRecipe();
 			}
-		} else if (mobileNav) {
+		} else if (result.dismissed === 'mobileNav') {
 			e.preventDefault?.();
-			mobileNav = false;
-		} else if (page === 'shopping' && voiceTarget === 'shopping' && voiceBusy) {
+			mobileNav = result.state.mobileNav;
+		} else if (result.dismissed === 'shoppingVoice') {
 			e.preventDefault?.();
 			clearVoiceSession();
-		} else if (page === 'shopping' && editingShoppingId) {
+		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
-		} else if (pantryDraft) {
+		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
 		} else if (page === 'planner' && shoppingRangeOpen) {
@@ -5997,35 +6257,101 @@
 			dismissToast(false, true);
 		}
 	}
-	function openImport(text?: string) {
+	function openOnlineSearch(initialQuery?: string) {
+		if (pendingAIContinuation?.kind === 'search') pendingAIContinuation = null;
+		resumeDialog = '';
+		importFromSearch = false;
+		autoStartImport = false;
+		if (initialQuery !== undefined) {
+			const trimmed = initialQuery.trim();
+			searchQuery = initialQuery;
+			if (trimmed !== searchedQuery) {
+				searchResults = [];
+				searchedQuery = '';
+				hasSearchedOnline = false;
+			}
+		}
+		if (!searchResults.length) hasSearchedOnline = false;
+		error = '';
+		mobileNav = false;
+		openModal('search');
+	}
+	function clearSearchDialog() {
+		if (busy) return;
+		searchQuery = '';
+		searchedQuery = '';
+		searchResults = [];
+		hasSearchedOnline = false;
+		error = '';
+	}
+	function returnFromImportToSearch() {
+		if (voiceTarget === 'import') clearVoiceSession();
+		importFromSearch = false;
+		autoStartImport = false;
+		resumeDialog = '';
+		error = '';
+		openModal('search');
+	}
+	function openImport(text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) {
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		const fromSearch = Boolean(options?.fromSearch && searchResults.length > 0);
+		importFromSearch = fromSearch;
+		autoStartImport = Boolean(options?.autoCapture);
 		resumeDialog = '';
 		if (text !== undefined) {
 			if (voiceTarget === 'import') clearVoiceSession();
+			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
 		if (user && !usingHostAI && !connectionModel.catalogLoaded && !catalogLoading)
 			void loadModelCatalog();
 		error = '';
 		mobileNav = false;
-		modal = 'import';
+		openModal('import');
 	}
 	function importRecipe(url: string) {
 		if (voiceTarget === 'import') clearVoiceSession();
-		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
-		importSession = session;
-		openImport();
-		if (previous) {
+		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
+		const replacedOwner = statusOwner;
+		invalidateImportSessionUndo(importSession);
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
+			owner: replacedOwner
+		});
+		importSession = replaced.session;
+		const replacedSession = importSession;
+		if (replaced.previous) {
+			registerImportSessionUndo(replacedSession, replaced);
+		}
+		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
+		if (replaced.previous) {
 			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+				if (
+					statusOwner !== replacedOwner ||
+					importSession !== replacedSession ||
+					recipeImport?.hasUnappliedInput?.()
+				) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				const rolledBack = replaced.rollback($state.snapshot(importSession), {
+					currentOwner: statusOwner
+				});
+				if (!rolledBack.ok) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
 				if (voiceTarget === 'import') clearVoiceSession();
-				importSession = cloneImportSession(previous);
+				importFromSearch = false;
+				autoStartImport = false;
+				importSession = rolledBack.session;
 				resumeDialog = '';
 				error = '';
-				modal = 'import';
+				openModal('import');
 			});
 		}
 	}
 	function openImportAISettings() {
+		autoStartImport = false;
 		void openSettings('ai');
 		recordAIContinuation({ kind: 'import' });
 	}
@@ -6033,6 +6359,7 @@
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) {
+		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
 		const extractedExplicit =
@@ -6145,12 +6472,18 @@
 		);
 		kitchen.recipes = applied.nextRecipes;
 		if (voiceTarget === 'import') clearVoiceSession();
+		const returnTarget = modalReturnFocus;
+		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		importFromSearch = false;
+		autoStartImport = false;
 		resumeDialog = '';
-		modal = '';
+		openModal('');
+		detailReturnFocus = returnTarget;
+		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
-		selected = applied.saved;
+		selectedId = applied.saved.id;
 		page = 'saved';
 		query = '';
 		filter = 'For you';
@@ -6167,15 +6500,12 @@
 					return;
 				}
 				if (voiceTarget === 'import') clearVoiceSession();
-				kitchen = rolledBack.kitchen;
-				if (selected?.id === applied.saved.id) {
-					selected = null;
-					selectedMealServings = undefined;
+				replaceKitchen(rolledBack.kitchen);
+				if (selectedId === applied.saved.id) {
+					openRecipeDetail(null);
 				}
 				if (editingRecipeMode === 'edit' && editingRecipe?.id === applied.saved.id) {
-					editingRecipe = null;
-					editingRecipeBaseline = null;
-					editingRecipeMode = 'edit';
+					closeRecipeEditor();
 				}
 				importSession = rolledBack.session;
 				resumeDialog = '';
@@ -6185,7 +6515,7 @@
 				filter = previousFilter;
 				selectedTags = previousTags;
 				selectedCuisine = previousCuisine;
-				modal = 'import';
+				openModal('import');
 			}
 		);
 	}
@@ -6302,6 +6632,7 @@
 			pantryInput = '';
 			importSession = emptyImportSession();
 			resumeDialog = '';
+			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
 			resetPantryFilters();
@@ -6313,7 +6644,7 @@
 			clearGuestData(localStorage);
 			quarantineLegacyKitchen(localStorage);
 			syncing = false;
-			modal = '';
+			openModal('');
 			notify('Your account and personal data have been deleted.');
 		} catch (e) {
 			error = (e as Error).message;
@@ -6504,7 +6835,7 @@
 					memberToRemove = null;
 				}
 			});
-			modal = '';
+			openModal('');
 			notify('You now have your own kitchen.');
 		} catch (e) {
 			if (isUnsyncedChangesError(e)) {
@@ -6552,21 +6883,34 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		const currentQuery = searchQuery;
 		if (!user) {
+			if (installationAuthMode !== 'invalid') {
+				notify(
+					managedAuth
+						? 'Sign in through your organization to search recipes online.'
+						: 'Sign in or create an account to search recipes online.'
+				);
+			}
 			openAuthentication();
+			recordAIContinuation({ kind: 'search', query: currentQuery });
 			return;
 		}
+		const trimmedQuery = currentQuery.trim();
+		if (trimmedQuery !== searchedQuery) {
+			searchedQuery = '';
+			searchResults = [];
+			hasSearchedOnline = false;
+		}
+		const effectivePrompt = (trimmedQuery || 'seasonal weeknight recipes').slice(0, 2000);
 		const current = startAIRequest();
 		busy = true;
 		error = '';
 		announce('Searching for recipes online…');
 		try {
-			const result = await ai(
-				'search',
-				{ prompt: (prompt.trim() || 'seasonal weeknight recipes').slice(0, 2000) },
-				current.signal
-			);
+			const result = await ai('search', { prompt: effectivePrompt }, current.signal);
 			if (current.signal.aborted) return;
+			searchedQuery = trimmedQuery;
 			searchResults = result.results;
 			hasSearchedOnline = true;
 			announce(formatWebSearchStatus(searchResults.length));
@@ -6932,7 +7276,7 @@
 					>
 				</section>
 				{#if page === 'discover'}<div class="mobile-pantry-actions">
-						<button class="secondary" type="button" onclick={() => (modal = 'pantry')}
+						<button class="secondary" type="button" onclick={() => openModal('pantry')}
 							><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
 						>
 						<button
@@ -6959,7 +7303,7 @@
 							<h2>What’s in your kitchen?</h2>
 							<p>Add ingredients to inspire your recipes.</p>
 							<div class="banner-actions">
-								<button class="cream-button" type="button" onclick={() => (modal = 'pantry')}
+								<button class="cream-button" type="button" onclick={() => openModal('pantry')}
 									><Plus size={17} aria-hidden="true" />
 									{ACTION_LABELS.addIngredients}
 									<ArrowRight size={17} aria-hidden="true" /></button
@@ -6997,12 +7341,19 @@
 							</h2>
 						</div>
 						<div class="recipe-actions">
-							<button class="secondary" onclick={openNewRecipe}><Plus size={17} />New recipe</button
+							<button class="secondary" type="button" onclick={openNewRecipe}
+								><Plus size={17} aria-hidden="true" />New recipe</button
 							>
-							<button class="secondary" onclick={() => openImport()}
-								><Plus size={17} />Import</button
+							<button class="secondary" type="button" onclick={() => openImport()}
+								><Plus size={17} aria-hidden="true" />Import</button
 							>
-							<button class="primary" onclick={() => openGenerate()}
+							{#if capabilities.recipeSearch}<button
+									class="secondary recipe-search-action"
+									type="button"
+									onclick={() => openOnlineSearch()}
+									><Search size={17} aria-hidden="true" />Find recipes online</button
+								>{/if}
+							<button class="primary" type="button" onclick={() => openGenerate()}
 								><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
@@ -7196,11 +7547,7 @@
 									<button
 										class="image-open"
 										use:recipeCover={recipe}
-										onclick={() => {
-											selectedMealServings = undefined;
-											selectedDetailTab = 'recipe';
-											selected = recipe;
-										}}
+										onclick={() => openRecipeDetail(recipe.id)}
 										aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
@@ -7231,11 +7578,8 @@
 									<button
 										class="recipe-title"
 										aria-label={cardLabels?.titleAria}
-										onclick={() => {
-											selectedMealServings = undefined;
-											selectedDetailTab = 'recipe';
-											selected = recipe;
-										}}>{recipe.title}<ArrowUpRight size={18} /></button
+										onclick={() => openRecipeDetail(recipe.id)}
+										>{recipe.title}<ArrowUpRight size={18} /></button
 									>
 									{#if conflict.hasConflict}<div class="card-conflict-warning">
 											<span class="conflict-pill">{conflict.badge}</span>
@@ -7292,15 +7636,23 @@
 											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 											: 'No recipes match your current search or filters.'}
 								</p>
-								<button
-									type="button"
-									class="secondary"
-									use:focusHandoff={{
-										within: '.recipe-section',
-										target: '.filter-tabs button.active, .search-box input'
-									}}
-									onclick={resetRecipeFilters}>Reset filters</button
-								>
+								<div class="empty-state-actions">
+									{#if capabilities.recipeSearch}<button
+											type="button"
+											class="primary"
+											onclick={() => openOnlineSearch(query.trim())}
+											><Search size={17} aria-hidden="true" />Find recipes online</button
+										>{/if}
+									<button
+										type="button"
+										class="secondary"
+										use:focusHandoff={{
+											within: '.recipe-section',
+											target: '.filter-tabs button.active, .search-box input'
+										}}
+										onclick={resetRecipeFilters}>Reset filters</button
+									>
+								</div>
 							</div>{:else}<div class="empty-state">
 								<Heart size={36} />
 								<h2>No recipes found</h2>
@@ -7310,11 +7662,9 @@
 								>
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
-							onclick={() => {
-								if (!searchResults.length) hasSearchedOnline = false;
-								modal = 'search';
-								error = '';
-							}}>Find recipes online <ArrowUpRight size={16} /></button
+							type="button"
+							onclick={() => openOnlineSearch()}
+							>Find recipes online <ArrowUpRight size={16} aria-hidden="true" /></button
 						>{/if}
 				</section>
 			{:else if page === 'pantry'}
@@ -7569,7 +7919,7 @@
 						<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
 						<p>Track ingredients and quantities you have on hand.</p>
 					</div>
-					<button class="primary" onclick={() => (modal = 'pantry')}
+					<button class="primary" onclick={() => openModal('pantry')}
 						><Plus size={18} aria-hidden="true" /> {ACTION_LABELS.addIngredients}</button
 					>
 				</section>
@@ -7984,11 +8334,7 @@
 													<button
 														class="meal-open"
 														use:recipeCover={recipe}
-														onclick={() => {
-															selectedMealServings = meal.servings;
-															selectedDetailTab = 'recipe';
-															selected = recipe;
-														}}
+														onclick={() => openRecipeDetail(recipe.id, meal.servings)}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
 																alt=""
@@ -8342,65 +8688,73 @@
 	owner={statusOwner}
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
 />
-{#if selected && !modal}<RecipeDetail
-		recipe={selected}
-		preferences={kitchen.preferences}
-		initialServings={selectedMealServings ?? selected.servings}
-		focusRating={focusCookedRecipeRating}
-		bind:tab={selectedDetailTab}
-		bind:completedSteps={
-			() => cookingSteps[cookingSessionKey] ?? [],
-			(steps) => {
-				cookingSteps[cookingSessionKey] = steps;
+{#if selected}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
+		<RecipeDetail
+			recipe={selected}
+			preferences={kitchen.preferences}
+			initialServings={selectedMealServings ?? selected.servings}
+			returnFocus={detailReturnFocus}
+			focusRating={focusCookedRecipeRating}
+			bind:tab={selectedDetailTab}
+			bind:completedSteps={
+				() => cookingSteps[cookingSessionKey] ?? [],
+				(steps) => {
+					cookingSteps[cookingSessionKey] = steps;
+				}
 			}
-		}
-		close={closeRecipeDetail}
-		save={() => saveRecipe(selected!)}
-		shop={(servings) =>
-			shoppingFor(
-				[selected!],
-				[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
-				`recipe:${selected!.id}`
-			)}
-		plan={(servings) => planRecipe(selected!, servings)}
-		cook={(servings) => openRecipeCookDialog(selected!, servings)}
-		share={(servings) => void shareRecipe(selected!, servings)}
-		duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
-		onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
-		nutrition={refreshNutrition}
-		oncancel={() => cancelAIRequest()}
-		edit={() => openRecipeEditor(selected!)}
-		remove={() => askDeleteRecipe(selected!)}
-		toggleHidden={() => toggleRecipeHidden(selected!)}
-		filterByTag={(tag) => applyTagBadge(tag, true)}
-		filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-		activeTags={selectedTags}
-		activeCuisine={selectedCuisine}
-		{busy}
-		rate={(n) => {
-			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
-			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
-			if (stored && stored !== selected!) {
-				applyRecipeRating(stored, undefined, n);
-			}
-			kitchen.recipes = [...kitchen.recipes];
-			notify(
-				n === undefined ? 'Rating cleared.' : 'Rating saved. Future recipes will use your feedback.'
-			);
-		}}
-	/>{/if}
+			close={closeRecipeDetail}
+			save={() => saveRecipe(selected!)}
+			shop={(servings) =>
+				shoppingFor(
+					[selected!],
+					[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
+					`recipe:${selected!.id}`
+				)}
+			plan={(servings) => planRecipe(selected!, servings)}
+			cook={(servings) => openRecipeCookDialog(selected!, servings)}
+			share={(servings) => void shareRecipe(selected!, servings)}
+			duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
+			onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
+			nutrition={refreshNutrition}
+			oncancel={() => cancelAIRequest()}
+			edit={() => openRecipeEditor(selected!)}
+			remove={() => askDeleteRecipe(selected!)}
+			toggleHidden={() => toggleRecipeHidden(selected!)}
+			filterByTag={(tag) => applyTagBadge(tag, true)}
+			filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
+			activeTags={selectedTags}
+			activeCuisine={selectedCuisine}
+			{busy}
+			rate={(n) => {
+				if (!selected) return;
+				kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
+				const stored = kitchen.recipes.find((item) => item.id === selected!.id);
+				if (stored && stored !== selected) {
+					applyRecipeRating(stored, undefined, n);
+				}
+				kitchen.recipes = [...kitchen.recipes];
+				notify(
+					n === undefined
+						? 'Rating cleared.'
+						: 'Rating saved. Future recipes will use your feedback.'
+				);
+			}}
+		/>
+	</div>{/if}
 {#if editingRecipe}<div inert={Boolean(modal)}>
 		{#key editingRecipe.id}<RecipeEditor
 				bind:this={recipeEditor}
 				recipe={editingRecipe}
 				mode={editingRecipeMode}
 				canUploadCover={Boolean(user) && online}
+				returnFocus={editorReturnFocus}
 				cancel={closeRecipeEditor}
 				save={saveEditedRecipe}
 			/>{/key}
 	</div>{/if}
 {#if modal}<ModalDialog
 		viewKey={modal}
+		returnFocus={modalReturnFocus}
 		dialogClass={[
 			'flavor-dialog',
 			modal === 'onboarding' && 'onboarding-dialog',
@@ -8422,15 +8776,50 @@
 			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
 		{/snippet}
 		{#if modal === 'import'}<RecipeImport
+				bind:this={recipeImport}
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+				owner={statusOwner}
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
+				notify={(message, undo) => {
+					const replacedSession = importSession;
+					const replacedOwner = statusOwner;
+					notify(
+						message,
+						undo
+							? () => {
+									if (
+										statusOwner !== replacedOwner ||
+										importSession !== replacedSession ||
+										recipeImport?.hasUnappliedInput?.() ||
+										undo() === false
+									) {
+										notify(
+											'Your import changed again. Review the current input before continuing.'
+										);
+										return;
+									}
+									if (voiceTarget === 'import') clearVoiceSession();
+									resumeDialog = '';
+									error = '';
+									modal = 'import';
+								}
+							: undefined
+					);
+				}}
 				{voiceBusy}
 				{scanBusy}
 				canUploadCover={Boolean(user) && online}
+				autoCapture={autoStartImport}
+				onconsumeautocapture={() => {
+					autoStartImport = false;
+				}}
+				onbacktosearch={importFromSearch && searchResults.length > 0
+					? returnFromImportToSearch
+					: undefined}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -8543,7 +8932,15 @@
 					{/snippet}
 				</FormField>
 				{#if stagedScanFile}<div class="staged-scan" role="status">
-						<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						<div class="staged-scan-preview">
+							{#if stagedScanPreview}<img
+									src={stagedScanPreview}
+									alt=""
+									width="48"
+									height="48"
+								/>{/if}
+							<span>Photo staged: <b>{stagedScanFile.name}</b></span>
+						</div>
 						<div class="staged-scan-actions">
 							<button
 								class="secondary"
@@ -9692,7 +10089,7 @@
 		{:else if modal === 'plan'}
 			{@const planMinDate = minPlannerMealDate(dateKey(new Date()))}
 			<h2>Schedule a recipe</h2>
-			<p class="muted">{selected?.title}</p>
+			<p class="muted">{plannedRecipe?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
 				{@render mealPlanFields('plan', planMinDate)}
 				<button type="submit" class="primary full"
@@ -9747,18 +10144,28 @@
 			<form novalidate bind:this={dialogFormEl} onsubmit={internetSearch}>
 				{#if !capabilities.recipeSearch}<p class="field-help" id="search-unavailable-help">
 						Web search is unavailable. Ask the server operator to enable online recipe search.
+					</p>{:else if !user}<p class="field-help" id="search-guest-help">
+						{managedAuth
+							? 'Sign in through your organization to search recipes online. Your query will run after you sign in.'
+							: 'Sign in or create an account to search recipes online. Your query will run after you sign in.'}
 					</p>{/if}
 				<FormField
 					id="search-query"
 					label="What are you craving?"
 					help="Search by dish, ingredient, or cuisine, or leave blank for seasonal ideas."
-					helpIds={[!capabilities.recipeSearch ? 'search-unavailable-help' : undefined]}
+					helpIds={[
+						!capabilities.recipeSearch
+							? 'search-unavailable-help'
+							: !user
+								? 'search-guest-help'
+								: undefined
+					]}
 					errorId={error ? 'search-form-error' : undefined}
 					invalid={Boolean(error)}
 				>
 					{#snippet children(field)}
 						<input
-							bind:value={prompt}
+							bind:value={searchQuery}
 							maxlength="2000"
 							placeholder="Lemony weeknight pasta…"
 							{...field}
@@ -9772,6 +10179,11 @@
 							use:focusHandoff={{ within: '.dialog-actions', target: 'button[type="submit"]' }}
 							onclick={() => cancelAIRequest('Search cancelled. Your query is still here.')}
 							>Cancel</button
+						>{:else if searchQuery || searchResults.length > 0}<button
+							class="secondary"
+							type="button"
+							use:focusHandoff={{ target: '#search-query' }}
+							onclick={clearSearchDialog}>Clear</button
 						>{/if}
 					<button
 						type="submit"
@@ -9779,26 +10191,32 @@
 						disabled={!capabilities.recipeSearch}
 						aria-busy={busy}
 						use:busyAction={busy}
-						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
+						><Search size={17} aria-hidden="true" />{busy
+							? 'Looking for something good…'
+							: 'Search recipes'}</button
 					>
 				</div>
 				{#if error}<p class="error" id="search-form-error" role="alert">{error}</p>{/if}
 			</form>
-			<button type="button" class="secondary full" onclick={() => openImport()}
-				><Plus size={17} />Import text, a link, or a photo</button
+			<button
+				type="button"
+				class="secondary full"
+				onclick={() => openImport(undefined, { fromSearch: searchResults.length > 0 })}
+				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
 				{#each searchResults as result, i}<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
-							><b>{result.title}<ArrowUpRight size={17} /></b>
+							><b>{result.title}<ArrowUpRight size={17} aria-hidden="true" /></b>
 							<p>{result.description}</p></a
 						><button
+							type="button"
 							class="secondary"
 							aria-label={searchResultLabels[i]}
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) importRecipe(result.url);
-							}}><Plus size={16} /> Import recipe</button
+							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
 						>
 					</div>{/each}
 				{#if hasSearchedOnline && !busy && !error && !searchResults.length}
@@ -10675,7 +11093,16 @@
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
-	.staged-scan > span,
+	.staged-scan-preview {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+	.staged-scan-preview img {
+		object-fit: cover;
+	}
+	.staged-scan-preview span,
 	.staged-scan b {
 		min-width: 0;
 		overflow-wrap: anywhere;
