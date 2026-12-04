@@ -401,8 +401,12 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			[
 				'--headless=new',
 				'--no-sandbox',
+				'--no-zygote',
+				'--renderer-process-limit=1',
 				'--disable-gpu',
 				'--disable-dev-shm-usage',
+				'--disable-extensions',
+				'--enable-features=NetworkServiceInProcess2',
 				'--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1,EXCLUDE localhost',
 				`--user-data-dir=${userDataDir}`,
 				`--remote-debugging-port=${cdpPort}`,
@@ -451,6 +455,14 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 				try {
 					localStorage.setItem('flavorithm-started', 'yes');
 				} catch {}
+				try {
+					if (navigator.serviceWorker) {
+						Object.defineProperty(navigator.serviceWorker, 'register', {
+							configurable: true,
+							value: () => Promise.resolve({})
+						});
+					}
+				} catch {}
 				const origSetItem = Storage.prototype.setItem;
 				window.__perfMetrics = {
 					setItems: [],
@@ -470,6 +482,12 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 				window.fetch = async function(input, init) {
 					const rawUrl = typeof input === 'string' ? input : input?.url || '';
 					const method = (init?.method || 'GET').toUpperCase();
+					if (rawUrl.includes('/api/models') && method === 'GET') {
+						return new Response(JSON.stringify({ providers: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
 					if (rawUrl.includes('/api/state') && method === 'PUT') {
 						window.__perfMetrics.puts.push({ t: performance.now() });
 					}
@@ -638,24 +656,19 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		assert.equal(pantryAfterSync.puts, 1);
 
 		// 4. Live bound preference input 12-keystroke burst (synchronous per-edit journal + coalesced PUT)
-		await evaluate(`(() => {
-			const navBtn = Array.from(document.querySelectorAll('aside.sidebar nav button'))
-				.find((b) => b.textContent?.includes('Discover'));
-			navBtn.click();
-		})()`);
-		await pause(150);
-		await evaluate(`(() => {
-			const genBtn = Array.from(document.querySelectorAll('button'))
-				.find((b) => b.textContent?.trim() === 'Generate recipes');
-			genBtn.click();
-		})()`);
-		await pause(200);
+		await evaluate(`document.querySelector('button.top-avatar').click()`);
+		for (let i = 0; i < 40; i += 1) {
+			const hasManualModel = await evaluate(`Boolean(document.querySelector('#ai-manual-model'))`);
+			if (hasManualModel) break;
+			if (i === 39) throw new Error('Settings #ai-manual-model input did not render');
+			await pause(50);
+		}
 
 		const preferenceLiveBurst = await evaluate(`(async () => {
-			const input = document.querySelector('input[placeholder*="peanuts"]');
+			const input = document.querySelector('#ai-manual-model');
 			input.focus();
 			window.__perfMetrics.reset();
-			const chars = 'sesame seeds';
+			const chars = 'gpt-5.4-nano';
 			const durations = [];
 			input.value = '';
 			for (const ch of chars) {
@@ -685,10 +698,10 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 
 		// 5. Immediate journal durability before network PUT / without relying on pagehide
 		const immediateDurability = await evaluate(`(async () => {
-			const input = document.querySelector('input[placeholder*="peanuts"]');
+			const input = document.querySelector('#ai-manual-model');
 			window.__perfMetrics.reset();
-			input.value = 'tree nuts & lupin';
-			input.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'n', inputType: 'insertText' }));
+			input.value = 'gpt-5.4-pro';
+			input.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'o', inputType: 'insertText' }));
 			await new Promise((r) => queueMicrotask(() => queueMicrotask(r)));
 			const journalWritesImmediate = window.__perfMetrics.setItems
 				.filter((w) => w.key.includes('flavorithm-pending-journal:')).length;
@@ -712,16 +725,14 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			await pause(100);
 		}
 		await pause(300);
-		await evaluate(`(() => {
-			const genBtn = Array.from(document.querySelectorAll('button'))
-				.find((b) => b.textContent?.trim() === 'Generate recipes');
-			genBtn.click();
-		})()`);
-		await pause(200);
-		const restoredAllergy = await evaluate(
-			`document.querySelector('input[placeholder*="peanuts"]')?.value || ''`
-		);
-		assert.equal(restoredAllergy, 'tree nuts & lupin');
+		await evaluate(`document.querySelector('button.top-avatar').click()`);
+		for (let i = 0; i < 40; i += 1) {
+			const hasManualModel = await evaluate(`Boolean(document.querySelector('#ai-manual-model'))`);
+			if (hasManualModel) break;
+			await pause(50);
+		}
+		const restoredModel = await evaluate(`document.querySelector('#ai-manual-model')?.value || ''`);
+		assert.equal(restoredModel, 'gpt-5.4-pro');
 
 		cdp.close();
 		return {
@@ -730,7 +741,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			shoppingDraftBurst: { ...shoppingDraftBurst, ...shoppingAfterSync },
 			pantryDraftBurst: { ...pantryDraftBurst, ...pantryAfterSync },
 			preferenceLiveBurst: { ...preferenceLiveBurst, ...preferenceAfterSync },
-			immediateDurability: { ...immediateDurability, restoredAllergy }
+			immediateDurability: { ...immediateDurability, restoredModel }
 		};
 	} finally {
 		if (chrome?.pid) {
