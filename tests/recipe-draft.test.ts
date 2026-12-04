@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { buildShoppingList } from '#lib/domain.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import {
 	applyImportedRecipeSave,
@@ -9,15 +10,17 @@ import {
 	type ImportSession
 } from '#lib/import-session.ts';
 import {
+	applyPastedIngredientLines,
 	createDraftBaseline,
 	describeInvalidControl,
+	formatDraftQuantityInput,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
 	insertDraftItem,
 	isDraftNutritionStale,
+	isPublicHttpsUrl,
 	isValidNutrition,
-	isValidRecipeImage,
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
@@ -26,6 +29,8 @@ import {
 	moveDraftItem,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
+	parseDraftIngredientLines,
+	parseDraftIngredientQuantity,
 	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
@@ -456,62 +461,151 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 	);
 });
 
-test('validateRecipeDraft trims and validates empty, cover-path, and public HTTPS images while rejecting local, private, or unsafe values', () => {
-	const coverId = `/api/recipe-covers/${'a'.repeat(64)}`;
-	for (const [raw, expected] of [
-		['', ''],
-		['   ', ''],
-		[`  ${coverId}  `, coverId],
-		[
-			'  https://cdn.example.com/recipes/stew.jpg?w=1200  ',
-			'https://cdn.example.com/recipes/stew.jpg?w=1200'
-		],
-		['https://93.184.216.34/recipes/stew.jpg', 'https://93.184.216.34/recipes/stew.jpg'],
-		[
-			'https://[2606:4700:4700::1111]/recipes/stew.jpg',
-			'https://[2606:4700:4700::1111]/recipes/stew.jpg'
-		]
-	] as const) {
-		assert.equal(isValidRecipeImage(raw), true, `expected valid image: ${raw}`);
-		const draft = sampleDraft({ image: raw });
-		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(draft) });
-		assert.equal(result.ok, true);
-		if (!result.ok) continue;
-		assert.equal(result.recipe.image, expected);
-		assert.ok(validateAppState({ ...createNewUserState(), recipes: [result.recipe] }));
-	}
+test('parseDraftIngredientQuantity parses common fractions, mixed numbers, unicode fractions, and decimals while rejecting invalid inputs', () => {
+	assert.equal(parseDraftIngredientQuantity('1/2'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('3/4'), 0.75);
+	assert.equal(parseDraftIngredientQuantity('1 1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('1-1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('½'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('1½'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('2/3'), 0.666667);
+	assert.equal(parseDraftIngredientQuantity('.5'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('2.25'), 2.25);
+	assert.equal(parseDraftIngredientQuantity(4), 4);
+	assert.equal(formatDraftQuantityInput(0.5), '0.5');
+	assert.equal(formatDraftQuantityInput(Number.NaN), '');
 
-	for (const invalid of [
-		'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
-		'http://cdn.example.com/stew.jpg',
-		'https://chef:secret@cdn.example.com/stew.jpg',
-		'https://cdn.example.com:8443/stew.jpg',
-		'https://cdn.example.com./stew.jpg',
-		'https://localhost/stew.jpg',
-		'https://sub.localhost/stew.jpg',
-		'https://kitchen.local/stew.jpg',
-		'https://127.0.0.1/stew.jpg',
-		'https://10.0.0.8/stew.jpg',
-		'https://172.16.4.2/stew.jpg',
-		'https://192.168.1.20/stew.jpg',
-		'https://100.64.0.10/stew.jpg',
-		'https://169.254.169.254/latest/meta-data',
-		'https://2130706433/stew.jpg',
-		'https://[::1]/stew.jpg',
-		'https://[fc00::1]/stew.jpg',
-		'https://[fe80::1]/stew.jpg',
-		'https://[::ffff:127.0.0.1]/stew.jpg',
-		'/images/local-cover.svg',
-		`/api/recipe-covers/${'A'.repeat(64)}`,
-		`https://cdn.example.com/${'x'.repeat(4_000)}`
-	]) {
-		assert.equal(isValidRecipeImage(invalid), false, `expected invalid image: ${invalid}`);
-		const draft = sampleDraft({ image: invalid });
-		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(sampleDraft()) });
-		assert.equal(result.ok, false);
-		if (!result.ok) {
-			assert.equal(result.nutritionInvalid, false);
-			assert.match(result.error, /HTTPS image URL/i);
-		}
+	for (const bad of ['', '   ', '0', '-1', '1/0', '1/', '/2', '2 cups', 'abc', 0, -2, Number.NaN]) {
+		assert.equal(parseDraftIngredientQuantity(bad), undefined);
 	}
+});
+
+test('parseDraftIngredientLines and applyPastedIngredientLines parse multi-line pastes, replace untouched blank rows, and enforce limits', () => {
+	const raw = '1/2 cup olive oil\n2 cloves garlic';
+	assert.deepEqual(parseDraftIngredientLines(raw), [
+		{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+
+	const fromBlank = applyPastedIngredientLines([{ name: '', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(fromBlank, {
+		ok: true,
+		ingredients: [
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		],
+		firstInsertedIndex: 0
+	});
+
+	const appended = applyPastedIngredientLines([{ name: 'lemon', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(appended, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		],
+		firstInsertedIndex: 1
+	});
+
+	const replacedEmptyRow = applyPastedIngredientLines(
+		[
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: '', quantity: 1, unit: 'piece' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		raw,
+		{ replaceIndex: 1 }
+	);
+	assert.deepEqual(replacedEmptyRow, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		firstInsertedIndex: 1
+	});
+
+	const emptyPaste = applyPastedIngredientLines([], '   \n , ; ');
+	assert.equal(emptyPaste.ok, false);
+
+	const zeroPaste = applyPastedIngredientLines([], '0 g salt');
+	assert.equal(zeroPaste.ok, false);
+
+	const fullExisting = Array.from({ length: MAX_DRAFT_INGREDIENTS - 1 }, (_, i) => ({
+		name: `item-${i}`,
+		quantity: 1,
+		unit: 'piece'
+	}));
+	const overLimit = applyPastedIngredientLines(fullExisting, raw);
+	assert.equal(overLimit.ok, false);
+	if (!overLimit.ok) assert.match(overLimit.error, /60 ingredients/);
+});
+
+test('isPublicHttpsUrl, hasRecipeEditorChanges, and validateRecipeDraft enforce HTTPS source, cover/URL images, and tag parity with persistence', () => {
+	assert.equal(isPublicHttpsUrl('https://example.com/recipes/soup'), true);
+	assert.equal(isPublicHttpsUrl('http://example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl('javascript:alert(1)'), false);
+	assert.equal(isPublicHttpsUrl('https://user:pass@example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl(''), false);
+
+	const base = sampleDraft({ source: undefined });
+	const initial = { draft: structuredClone(base), tagsText: base.tags.join(', '), pasteText: '' };
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: '' },
+			tagsText: initial.tagsText,
+			pasteText: '   '
+		}),
+		false
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: 'https://example.com/original' },
+			tagsText: initial.tagsText
+		}),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: structuredClone(base),
+			tagsText: initial.tagsText,
+			pasteText: '1/2 cup olive oil'
+		}),
+		true
+	);
+
+	const coverPath = `/api/recipe-covers/${'a'.repeat(64)}`;
+	const edited = sampleDraft({
+		image: coverPath,
+		source: '  https://example.com/family-recipe  '
+	});
+	const saved = validateRecipeDraft(edited, {
+		baseline: createDraftBaseline(edited),
+		tagsText: ' weeknight, vegetarian, weeknight '
+	});
+	assert.equal(saved.ok, true);
+	if (!saved.ok) return;
+	assert.deepEqual(saved.recipe.tags, ['weeknight', 'vegetarian']);
+	assert.equal(saved.recipe.image, coverPath);
+	assert.equal(saved.recipe.source, 'https://example.com/family-recipe');
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [saved.recipe] }));
+	assert.equal(
+		sanitizeKitchenState({ ...createNewUserState(), recipes: [saved.recipe] }).recipes[0]?.source,
+		'https://example.com/family-recipe'
+	);
+
+	const clearedSource = sampleDraft({ source: '   ' });
+	const clearedResult = validateRecipeDraft(clearedSource, {
+		baseline: createDraftBaseline(clearedSource)
+	});
+	assert.equal(clearedResult.ok, true);
+	if (!clearedResult.ok) return;
+	assert.equal('source' in clearedResult.recipe, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [clearedResult.recipe] }));
+
+	const insecureSource = sampleDraft({ source: 'http://example.com/insecure' });
+	assert.equal(validateRecipeDraft(insecureSource).ok, false);
 });

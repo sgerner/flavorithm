@@ -1,5 +1,4 @@
 import { unitInfo } from './domain.ts';
-import { isPublicHttpsUrl } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -1162,21 +1161,11 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 	return 'Medium';
 }
 
-function safeHttpsImage(value: string, baseUrl?: string): string {
-	const trimmed = value.trim();
-	if (!trimmed || trimmed.length > 4_000 || trimmed.startsWith('#')) return '';
+function safeHttpsImage(value: string): string {
+	if (!value || value.length > 4_000) return '';
 	try {
-		let parsedBase: URL | undefined;
-		if (baseUrl) {
-			const candidateBase = new URL(baseUrl);
-			if (isPublicHttpsUrl(candidateBase)) {
-				parsedBase = candidateBase;
-			}
-		}
-		const url = parsedBase ? new URL(trimmed, parsedBase) : new URL(trimmed);
-		if (!isPublicHttpsUrl(url)) return '';
-		const resolved = url.toString();
-		return resolved.length <= 4_000 ? resolved : '';
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : '';
 	} catch {
 		return '';
 	}
@@ -1313,7 +1302,7 @@ export function buildStructuredRecipeDraft(
 			id: crypto.randomUUID(),
 			title,
 			description,
-			image: safeHttpsImage(source.image, sourceUrl),
+			image: safeHttpsImage(source.image),
 			time,
 			servings,
 			difficulty,

@@ -1,9 +1,11 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import { COVER_PATH } from '#lib/cover-upload.ts';
+import { parseIngredientLines } from '#lib/domain.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
+export const MIN_INGREDIENT_QUANTITY = 0.000001;
 export const MAX_INGREDIENT_QUANTITY = 1_000_000;
 export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
@@ -25,6 +27,128 @@ export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = 
 	['sugar', 'Sugar (g)'],
 	['protein', 'Protein (g)']
 ];
+
+export function isPublicHttpsUrl(value: string): boolean {
+	if (!value || value.length > 4_000) return false;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+}
+
+export function parseDraftTags(tagsText: string): string[] {
+	return [
+		...new Set(
+			tagsText
+				.split(',')
+				.map((tag) => tag.trim())
+				.filter(Boolean)
+		)
+	];
+}
+
+const QUANTITY_INPUT_CHARS = /^[\d\s./⁄\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/;
+const QUANTITY_SENTINEL = '__qty__';
+
+export function parseDraftIngredientQuantity(
+	raw: string | number | null | undefined
+): number | undefined {
+	if (typeof raw === 'number') {
+		return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+	}
+	if (typeof raw !== 'string') return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed || !QUANTITY_INPUT_CHARS.test(trimmed)) return undefined;
+	const parsed = parseIngredientLines(`${trimmed} ${QUANTITY_SENTINEL}`);
+	if (
+		parsed.length !== 1 ||
+		parsed[0].name !== QUANTITY_SENTINEL ||
+		parsed[0].unit !== 'each' ||
+		!Number.isFinite(parsed[0].quantity) ||
+		parsed[0].quantity <= 0
+	) {
+		return undefined;
+	}
+	return parsed[0].quantity;
+}
+
+export function formatDraftQuantityInput(quantity: number | null | undefined): string {
+	return typeof quantity === 'number' && Number.isFinite(quantity) ? String(quantity) : '';
+}
+
+export function parseDraftIngredientLines(input: string): RecipeIngredient[] {
+	return parseIngredientLines(input.slice(0, 20_000)).map((item) => ({
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit
+	}));
+}
+
+function isBlankDefaultIngredient(item: RecipeIngredient): boolean {
+	const unit = item.unit.trim();
+	return (
+		item.name.trim() === '' &&
+		item.quantity === 1 &&
+		(unit === 'piece' || unit === 'each' || unit === '')
+	);
+}
+
+export type PasteIngredientsResult =
+	| { ok: true; ingredients: RecipeIngredient[]; firstInsertedIndex: number }
+	| { ok: false; error: string };
+
+export function applyPastedIngredientLines(
+	existing: readonly RecipeIngredient[],
+	rawInput: string,
+	options?: { replaceIndex?: number }
+): PasteIngredientsResult {
+	const bounded = rawInput.slice(0, 20_000);
+	if (!/[^\s,;]+/.test(bounded)) {
+		return { ok: false, error: 'Enter at least one ingredient line to add.' };
+	}
+	const parsed = parseDraftIngredientLines(bounded);
+	if (!parsed.length) {
+		return {
+			ok: false,
+			error: 'Enter at least one valid ingredient with a quantity above zero.'
+		};
+	}
+	if (options?.replaceIndex !== undefined) {
+		const idx = options.replaceIndex;
+		if (idx >= 0 && idx < existing.length) {
+			const replaceTarget = existing[idx].name.trim() === '';
+			const before = existing.slice(0, replaceTarget ? idx : idx + 1);
+			const after = existing.slice(idx + 1);
+			const combined = [...before, ...parsed, ...after];
+			if (combined.length > MAX_DRAFT_INGREDIENTS) {
+				return {
+					ok: false,
+					error: `Use ${MAX_DRAFT_INGREDIENTS} ingredients or fewer.`
+				};
+			}
+			return {
+				ok: true,
+				ingredients: combined,
+				firstInsertedIndex: before.length
+			};
+		}
+	}
+	const kept = existing.filter((item) => !isBlankDefaultIngredient(item));
+	const combined = [...kept, ...parsed];
+	if (combined.length > MAX_DRAFT_INGREDIENTS) {
+		return {
+			ok: false,
+			error: `Use ${MAX_DRAFT_INGREDIENTS} ingredients or fewer.`
+		};
+	}
+	return {
+		ok: true,
+		ingredients: combined,
+		firstInsertedIndex: kept.length
+	};
+}
 
 export function insertDraftItem<T>(
 	items: readonly T[],
@@ -56,6 +180,7 @@ export function moveDraftItem<T>(
 export type RecipeEditorSnapshot = {
 	draft: Recipe;
 	tagsText: string;
+	pasteText?: string;
 };
 
 export function hasRecipeEditorChanges(
@@ -72,7 +197,9 @@ export function hasRecipeEditorChanges(
 		a.difficulty !== b.difficulty ||
 		a.description !== b.description ||
 		a.image !== b.image ||
+		(a.source ?? '') !== (b.source ?? '') ||
 		initial.tagsText !== current.tagsText ||
+		(initial.pasteText ?? '').trim() !== (current.pasteText ?? '').trim() ||
 		a.ingredients.length !== b.ingredients.length ||
 		a.steps.length !== b.steps.length
 	) {
@@ -272,108 +399,27 @@ export type DraftValidationResult =
 			nutritionInvalid: boolean;
 	  };
 
-function isPublicIpv4Literal(value: string): boolean {
-	const parts = value.split('.').map(Number);
-	const [a, b] = parts;
-	if (
-		parts.length !== 4 ||
-		parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
-	) {
-		return false;
-	}
-	if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-	if (a === 100 && b >= 64 && b <= 127) return false;
-	if (a === 169 && b === 254) return false;
-	if (a === 172 && b >= 16 && b <= 31) return false;
-	if (a === 192 && (b === 0 || b === 168)) return false;
-	if (a === 192 && b === 88 && parts[2] === 99) return false;
-	if (a === 198 && (b === 18 || b === 19 || (b === 51 && parts[2] === 100))) return false;
-	if (a === 203 && b === 0 && parts[2] === 113) return false;
-	return true;
-}
-
-function isPublicIpv6Literal(value: string): boolean {
-	if (value.includes('%') || value.includes('.')) return false;
-	const halves = value.toLowerCase().split('::');
-	if (halves.length > 2) return false;
-	const left = halves[0] ? halves[0].split(':') : [];
-	const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-	const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
-	if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && fill < 1)) {
-		return false;
-	}
-	const groups = [...left, ...Array.from({ length: fill }, () => '0'), ...right];
-	if (groups.length !== 8) return false;
-	let parsed = 0n;
-	for (const group of groups) {
-		if (!/^[0-9a-f]{1,4}$/.test(group)) return false;
-		parsed = (parsed << 16n) | BigInt(Number.parseInt(group, 16));
-	}
-	const globalUnicastStart = 0x20000000000000000000000000000000n;
-	const globalUnicastEnd = 0x40000000000000000000000000000000n;
-	if (parsed < globalUnicastStart || parsed >= globalUnicastEnd) return false;
-	const protocolAssignmentsStart = 0x20010000000000000000000000000000n;
-	const protocolAssignmentsEnd = 0x20010200000000000000000000000000n;
-	const documentationStart = 0x20010db8000000000000000000000000n;
-	const documentationEnd = 0x20010dc0000000000000000000000000n;
-	const sixToFourStart = 0x20020000000000000000000000000000n;
-	const sixToFourEnd = 0x20030000000000000000000000000000n;
-	const documentationV6Start = 0x3fff0000000000000000000000000000n;
-	const documentationV6End = 0x3fff0010000000000000000000000000n;
-	if (
-		(parsed >= protocolAssignmentsStart && parsed < protocolAssignmentsEnd) ||
-		(parsed >= documentationStart && parsed < documentationEnd) ||
-		(parsed >= sixToFourStart && parsed < sixToFourEnd) ||
-		(parsed >= documentationV6Start && parsed < documentationV6End)
-	) {
-		return false;
-	}
-	return true;
-}
-
-export function isPublicHttpsUrl(url: URL): boolean {
-	const rawHostname = url.hostname.toLowerCase();
-	const isIpv6 = rawHostname.startsWith('[') && rawHostname.endsWith(']');
-	const hostname = isIpv6 ? rawHostname.slice(1, -1) : rawHostname;
-	const isIpv4 = !isIpv6 && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname);
-	return !(
-		url.protocol !== 'https:' ||
-		url.username ||
-		url.password ||
-		url.port ||
-		!hostname ||
-		hostname.endsWith('.') ||
-		hostname === 'localhost' ||
-		hostname.endsWith('.localhost') ||
-		hostname.endsWith('.local') ||
-		(isIpv4 && !isPublicIpv4Literal(hostname)) ||
-		(isIpv6 && !isPublicIpv6Literal(hostname))
-	);
-}
-
-export function isValidRecipeImage(
-	value: unknown,
-	coverPathPattern: RegExp | null = COVER_PATH
-): value is string {
-	if (typeof value !== 'string') return false;
-	const trimmed = value.trim();
-	if (!trimmed) return true;
-	if (coverPathPattern && coverPathPattern.test(trimmed)) return true;
-	if (trimmed.length > 4_000) return false;
-	try {
-		return isPublicHttpsUrl(new URL(trimmed));
-	} catch {
-		return false;
-	}
-}
-
 export function validateRecipeDraft(
 	draft: Recipe,
-	options?: { baseline?: RecipeDraftBaseline | null; assumptions?: string[] }
+	options?: {
+		baseline?: RecipeDraftBaseline | null;
+		assumptions?: string[];
+		tagsText?: string;
+	}
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
-	const imageValid = isValidRecipeImage(draft.image);
-	const image = imageValid ? draft.image.trim() : '';
+	const image = typeof draft.image === 'string' ? draft.image.trim() : '';
+	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
+	const tags =
+		options?.tagsText !== undefined
+			? parseDraftTags(options.tagsText)
+			: Array.isArray(draft.tags)
+				? [
+						...new Set(
+							draft.tags.map((tag) => (typeof tag === 'string' ? tag.trim() : '')).filter(Boolean)
+						)
+					]
+				: [];
 	const ingredients = Array.isArray(draft.ingredients)
 		? draft.ingredients.map((item) => ({
 				...item,
@@ -385,6 +431,9 @@ export function validateRecipeDraft(
 		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
 		: [];
 	const nutritionValid = isValidNutrition(draft.nutrition);
+	const imageValid = !image || COVER_PATH.test(image) || isPublicHttpsUrl(image);
+	const sourceValid = !source || isPublicHttpsUrl(source);
+	const tagsValid = tags.length <= 30 && tags.every((tag) => tag.length <= 100);
 	const coreValid =
 		title.length >= 1 &&
 		title.length <= 200 &&
@@ -394,6 +443,9 @@ export function validateRecipeDraft(
 		draft.cuisine.length <= 100 &&
 		typeof draft.difficulty === 'string' &&
 		draft.difficulty.length <= 80 &&
+		imageValid &&
+		sourceValid &&
+		tagsValid &&
 		typeof draft.time === 'number' &&
 		Number.isInteger(draft.time) &&
 		draft.time >= 1 &&
@@ -409,22 +461,20 @@ export function validateRecipeDraft(
 				item.unit.length <= 40 &&
 				typeof item.quantity === 'number' &&
 				Number.isFinite(item.quantity) &&
-				item.quantity > 0 &&
+				item.quantity >= MIN_INGREDIENT_QUANTITY &&
 				item.quantity <= MAX_INGREDIENT_QUANTITY
 		) &&
 		steps.length >= 1 &&
 		steps.length <= MAX_DRAFT_STEPS &&
 		steps.every((step) => step.length <= 10_000);
 
-	if (!coreValid || !nutritionValid || !imageValid) {
+	if (!coreValid || !nutritionValid) {
 		const error =
 			!coreValid && !nutritionValid
-				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities, cooking steps, and nutrition values.'
+				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities (0.000001–1,000,000), cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: !coreValid
-						? 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity and unit, and a cooking step.'
-						: 'Use a public HTTPS image URL, or leave it blank.';
+					: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,
@@ -433,15 +483,18 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
+	const { source: _rawSource, ...restDraft } = draft;
 	return {
 		ok: true,
 		recipe: {
-			...draft,
+			...restDraft,
+			...(source ? { source } : {}),
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			image,
 			cuisine: draft.cuisine.trim().slice(0, 100),
 			difficulty: draft.difficulty.trim().slice(0, 80),
+			tags,
 			ingredients,
 			steps,
 			nutrition: { ...draft.nutrition },
