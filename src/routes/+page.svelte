@@ -181,7 +181,12 @@
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
-	import { applyRecipeRating } from '#lib/recipe-detail.ts';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
+	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
@@ -782,11 +787,48 @@
 	let stagedScanFile = $state<File | null>(null);
 	let resumeDialog = $state<ResumeDialog>('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
+	let searchResultLabels = $derived.by(() => {
+		const disambiguate = createLabelDisambiguator();
+		return searchResults.map((result) =>
+			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
+		);
+	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
 	let members = $state<HouseholdMember[]>([]);
 	let householdInvites = $state<HouseholdInvite[]>([]);
 	let canManageHousehold = $state(false);
+	let householdMemberLabels = $derived.by(() => {
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<string, string>();
+		if (!canManageHousehold) return map;
+		for (const member of members) {
+			if (member.role === 'owner' || member.id === user?.id) continue;
+			const name = normalizeLabelPart(member.name);
+			const email = normalizeLabelPart(member.email);
+			const qualifier =
+				name && email && name.toLowerCase() !== email.toLowerCase() ? email : undefined;
+			map.set(
+				member.id,
+				disambiguateRemove(prefixSafeLabel('Remove', name || email || 'member', qualifier))
+			);
+		}
+		return map;
+	});
+	let householdInviteLabels = $derived.by(() => {
+		const disambiguateRevoke = createLabelDisambiguator();
+		const map = new Map<string, { expiryText: string; revoke: string }>();
+		for (const invite of householdInvites) {
+			const expiryText = Number.isFinite(invite.expiresAt)
+				? cookedBadgeFormatter.format(invite.expiresAt)
+				: 'Unknown date';
+			map.set(invite.inviteId, {
+				expiryText,
+				revoke: disambiguateRevoke(prefixSafeLabel('Revoke', 'invitation', `expires ${expiryText}`))
+			});
+		}
+		return map;
+	});
 	let householdBusy = $state(false);
 	let memberToRemove = $state<HouseholdMember | null>(null);
 	let inviteCode = $state('');
@@ -1088,6 +1130,22 @@
 		}
 		return matches.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
 	});
+	let recipeCardLabels = $derived.by(() => {
+		const disambiguateOpen = createLabelDisambiguator();
+		const disambiguateSave = createLabelDisambiguator();
+		const disambiguateTitle = createLabelDisambiguator();
+		const map = new Map<string, { open: string; save: string; titleAria?: string }>();
+		for (const recipe of recipes) {
+			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const titleLabel = disambiguateTitle(cleanTitle);
+			map.set(recipe.id, {
+				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
+				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
+				titleAria: titleLabel === cleanTitle ? undefined : titleLabel
+			});
+		}
+		return map;
+	});
 	let visiblePantry = $derived(
 		filterPantryItems(kitchen.pantry, {
 			query: pantryQuery,
@@ -1095,6 +1153,36 @@
 			expiry: pantryFilter
 		})
 	);
+	let pantryRowLabels = $derived.by(() => {
+		const disambiguateUseFirst = createLabelDisambiguator();
+		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateEdit = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+		>();
+		for (const item of visiblePantry) {
+			const name = normalizeLabelPart(item.name) || 'ingredient';
+			const editing = pantryDraft?.id === item.id;
+			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+			const expiry = expiryStatus(item.expires);
+			const expiresText = item.expires?.trim();
+			const amountText = `${item.quantity}${item.unit ? ` ${item.unit}` : ''}`.trim();
+			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			map.set(item.id, {
+				useFirst:
+					!editing && !depleted && expiry === 'soon' && item.quantity > 0
+						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
+						: undefined,
+				restock:
+					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
+			});
+		}
+		return map;
+	});
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(
 		[
@@ -1288,6 +1376,39 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let cookedHistoryLabels = $derived.by(() => {
+		const disambiguateUse = createLabelDisambiguator();
+		const disambiguateClear = createLabelDisambiguator();
+		const disambiguateRating = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				completedDate: string;
+				useLeftover?: string;
+				clearLeftovers?: string;
+				rating: string;
+			}
+		>();
+		for (const meal of visibleCompletedMeals) {
+			const recipe = recipesById.get(meal.recipeId);
+			if (!recipe) continue;
+			const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const completedDate = formatCompletedDate(meal.completedAt, historyDateFormatter);
+			const hasLeftovers = Boolean(meal.leftoverServings);
+			const ratingPrefix = recipe.rating ? 'View rating' : 'Rate recipe';
+			map.set(meal.id, {
+				completedDate,
+				useLeftover: hasLeftovers
+					? disambiguateUse(prefixSafeLabel('Use 1 leftover', title, completedDate))
+					: undefined,
+				clearLeftovers: hasLeftovers
+					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
+					: undefined,
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+			});
+		}
+		return map;
+	});
 	function ingredientEmoji(name: string) {
 		return /tomato/i.test(name)
 			? '🍅'
@@ -5917,7 +6038,7 @@
 						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 								recipe,
 								kitchen.preferences
-							)}
+							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
 							<article
 								class="recipe-card"
 								animate:flip={{ duration: motionDuration(250) }}
@@ -5932,7 +6053,7 @@
 											selectedDetailTab = 'recipe';
 											selected = recipe;
 										}}
-										aria-label={`Open ${recipe.title}`}
+										aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
 										><img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt={recipe.title}
@@ -5942,7 +6063,8 @@
 										class:saved={recipe.saved}
 										class="save-recipe"
 										onclick={() => saveRecipe(recipe)}
-										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
+										aria-label={cardLabels?.save ??
+											prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
 										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 									>
 								</div>
@@ -5954,6 +6076,7 @@
 									</div>
 									<button
 										class="recipe-title"
+										aria-label={cardLabels?.titleAria}
 										onclick={() => {
 											selectedMealServings = undefined;
 											selectedDetailTab = 'recipe';
@@ -6061,6 +6184,7 @@
 								></span
 							>{/if}{#if hasSampleRecords}<button
 								class="text-button"
+								aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 								use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 								onclick={freshKitchen}>Clear sample data</button
 							>{/if}</span
@@ -6170,7 +6294,8 @@
 							{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
 									item.expires
 								)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-									Number.isFinite(item.quantity) && item.quantity <= 0}
+									Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
+									pantryRowLabels.get(item.id)}
 								<div
 									class="pantry-row"
 									class:editing={pantryDraft?.id === item.id}
@@ -6229,7 +6354,7 @@
 													><button
 														type="button"
 														class="icon-button pantry-remove-button"
-														aria-label={`Remove ${item.name}`}
+														aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 														use:focusHandoff={{
 															row: '.pantry-row',
 															target: '.pantry-remove-button',
@@ -6337,7 +6462,8 @@
 													>{#if depleted}<button
 															type="button"
 															class="text-button restock-item"
-															aria-label={`Restock ${item.name}`}
+															aria-label={rowLabels?.restock ??
+																prefixSafeLabel('Restock', item.name)}
 															use:focusHandoff={{
 																row: '.pantry-row',
 																target: '.restock-item, .pantry-edit-button',
@@ -6349,6 +6475,8 @@
 														>{:else if expiry === 'soon' && item.quantity > 0}<button
 															type="button"
 															class="text-button use-first"
+															aria-label={rowLabels?.useFirst ??
+																prefixSafeLabel('Use first', item.name)}
 															use:focusHandoff={{
 																target: '.discover-pantry-bar button, .filter-tabs button.active',
 																fallback: '#kitchen-content'
@@ -6379,7 +6507,7 @@
 												type="button"
 												class="text-button pantry-edit-button"
 												data-pantry-edit={item.id}
-												aria-label={`Edit ${item.name}`}
+												aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
 												use:focusHandoff={{
 													within: '.pantry-row',
 													target: 'input[type="number"]'
@@ -6388,7 +6516,7 @@
 											><button
 												type="button"
 												class="icon-button pantry-remove-button"
-												aria-label={`Remove ${item.name}`}
+												aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 												use:focusHandoff={{
 													row: '.pantry-row',
 													target: '.pantry-remove-button',
@@ -6558,7 +6686,10 @@
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
 									meal.recipeId
-								)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+								)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
+										class="cooked-history-row"
+										use:recipeCover={recipe}
+									>
 										<img
 											src={recipe.image || recipePlaceholder(recipe)}
 											alt=""
@@ -6569,7 +6700,8 @@
 										/>
 										<div>
 											<b>{recipe.title}</b><span
-												>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+												>{historyLabels?.completedDate ??
+													formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
 												servings{meal.leftoverServings
 													? ` · ${meal.leftoverServings} leftover`
 													: ''}</span
@@ -6578,7 +6710,7 @@
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
-													aria-label={`Use 1 leftover of ${recipe.title}`}
+													aria-label={historyLabels?.useLeftover}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6586,7 +6718,7 @@
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
-													aria-label={`Clear leftovers for ${recipe.title}`}
+													aria-label={historyLabels?.clearLeftovers}
 													use:focusHandoff={{
 														within: '.cooked-history-actions',
 														target: 'button'
@@ -6595,6 +6727,7 @@
 													>Clear leftovers <Check size={15} /></button
 												>{/if}<button
 												class="text-button"
+												aria-label={historyLabels?.rating}
 												onclick={() => {
 													selectedMealServings = undefined;
 													selectedDetailTab = 'recipe';
@@ -7612,6 +7745,7 @@
 						>
 						{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 								class="text-button danger member-remove"
+								aria-label={householdMemberLabels.get(member.id)}
 								use:busyAction={householdBusy}
 								onclick={() => askRemoveMember(member)}>Remove</button
 							>{/if}
@@ -7620,14 +7754,15 @@
 			{#if canManageHousehold}<section class="household-invites">
 					<h3>Invitations</h3>
 					{#if householdInvites.length}<div class="invite-list">
-							{#each householdInvites as invite (invite.inviteId)}<div class="invite-row">
+							{#each householdInvites as invite (invite.inviteId)}{@const inviteLabel =
+									householdInviteLabels.get(invite.inviteId)}
+								<div class="invite-row">
 									<span
-										>Expires {new Date(invite.expiresAt).toLocaleDateString('en', {
-											month: 'short',
-											day: 'numeric'
-										})}</span
+										>Expires {inviteLabel?.expiryText ??
+											cookedBadgeFormatter.format(invite.expiresAt)}</span
 									><button
 										class="text-button danger"
+										aria-label={inviteLabel?.revoke}
 										use:busyAction={householdBusy}
 										use:focusHandoff={{
 											row: '.invite-row',
@@ -8161,12 +8296,13 @@
 				><Plus size={17} />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
-				{#each searchResults as result}<div class="web-result">
+				{#each searchResults as result, i}<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} /></b>
 							<p>{result.description}</p></a
 						><button
 							class="secondary"
+							aria-label={searchResultLabels[i]}
 							use:busyAction={busy}
 							onclick={() => {
 								if (!busy) importRecipe(result.url);
