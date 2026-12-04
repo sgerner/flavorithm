@@ -369,3 +369,105 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
+
+test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {
+	const raw = {
+		...createNewUserState(),
+		pantry: [
+			{
+				id: 'p-pasta',
+				name: 'pasta',
+				quantity: 0,
+				unit: 'g',
+				category: 'Grains',
+				restockQuantity: 500
+			},
+			{
+				id: 'p-bad-baseline',
+				name: 'salt',
+				quantity: 0,
+				unit: 'tsp',
+				category: 'Spices',
+				restockQuantity: 0
+			}
+		],
+		shopping: [
+			{
+				id: 's-beans',
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can (15 oz)',
+				checked: false,
+				category: '  Canned goods  ',
+				sample: true
+			},
+			{
+				id: 's-week-pasta',
+				name: 'pasta',
+				quantity: 500,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 500,
+				restockUnit: 'g',
+				restockSample: false
+			},
+			{
+				id: 's-orphan-floor',
+				name: 'rice',
+				quantity: 1,
+				unit: 'cup',
+				checked: false,
+				category: '   ',
+				restockQuantity: -5,
+				restockUnit: 'cup',
+				restockSample: true
+			}
+		]
+	};
+
+	const sanitized = sanitizeKitchenState(raw);
+	const validated = validateAppState(sanitized);
+	assert.ok(validated);
+	assert.deepEqual(validated.pantry[0], {
+		id: 'p-pasta',
+		name: 'pasta',
+		quantity: 0,
+		unit: 'g',
+		category: 'Grains',
+		restockQuantity: 500
+	});
+	assert.equal('restockQuantity' in validated.pantry[1]!, false);
+	assert.deepEqual(validated.shopping[0], {
+		id: 's-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods',
+		sample: true
+	});
+	assert.deepEqual(validated.shopping[1], {
+		id: 's-week-pasta',
+		name: 'pasta',
+		quantity: 500,
+		unit: 'g',
+		checked: false,
+		category: 'Grains',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 500,
+		restockUnit: 'g',
+		restockSample: false
+	});
+	assert.deepEqual(validated.shopping[2], {
+		id: 's-orphan-floor',
+		name: 'rice',
+		quantity: 1,
+		unit: 'cup',
+		checked: false
+	});
+	for (const entry of [...validated.pantry, ...validated.shopping]) {
+		assert.equal(Object.values(entry).includes(undefined), false);
+	}
+});
