@@ -34,6 +34,10 @@
 		owner,
 		request,
 		apply,
+		activeRecipe = null,
+		onreturn,
+		onclearcontext,
+		onclose,
 		userName = '',
 		syncing = false,
 		pendingSync = false,
@@ -45,6 +49,10 @@
 		syncing?: boolean;
 		pendingSync?: boolean;
 		open?: boolean;
+		activeRecipe?: Recipe | null;
+		onreturn?: () => void;
+		onclearcontext?: () => void;
+		onclose?: () => void;
 		request: (
 			prompt: string,
 			history: Turn[],
@@ -219,9 +227,12 @@
 			launcher.focus({ preventScroll: true });
 		}
 	}
-	export async function close() {
+	export async function close(options?: { restoreRecipe?: boolean }) {
 		resetReaction();
 		open = false;
+		if (options?.restoreRecipe !== false) {
+			onclose?.();
+		}
 		await tick();
 		focusLauncherIfInteractive();
 	}
@@ -347,9 +358,33 @@
 				aria-label="Clear conversation"
 				title="Clear conversation"><RotateCcw size={17} aria-hidden="true" /></button
 			>
-			<DialogCloseButton size={20} onclick={close} />
+			<DialogCloseButton size={20} onclick={() => void close()} />
 		</header>
 		{#if busy || syncing}<div class="request-progress" aria-hidden="true"></div>{/if}
+		{#if activeRecipe}
+			<div class="butler-context-bar" role="region" aria-label="Pinned recipe">
+				<div class="butler-context-copy">
+					<span class="butler-context-label">Recipe:</span>
+					<strong>{activeRecipe.title}</strong>
+				</div>
+				<div class="butler-context-actions">
+					<button
+						type="button"
+						class="butler-context-return"
+						onclick={() => {
+							if (onreturn) onreturn();
+							else void close();
+						}}>Return to recipe</button
+					>
+					<button
+						type="button"
+						class="butler-context-clear"
+						use:focusHandoff={{ target: '#butler-message' }}
+						onclick={() => onclearcontext?.()}>Clear context</button
+					>
+				</div>
+			</div>
+		{/if}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable transcript needs keyboard focus.) -->
 		<div
 			class="butler-transcript"
@@ -615,6 +650,61 @@
 		background-size: 50% 100%;
 		background-repeat: no-repeat;
 		animation: progress 1.6s ease-in-out infinite;
+	}
+	.butler-context-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px 10px;
+		padding: 8px 12px;
+		background: var(--wash);
+		border-bottom: 1px solid var(--line);
+		flex-shrink: 0;
+		font-size: 12px;
+	}
+	.butler-context-copy {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 5px;
+		min-width: 0;
+		flex: 1 1 180px;
+		overflow-wrap: anywhere;
+	}
+	.butler-context-label {
+		color: var(--muted);
+	}
+	.butler-context-actions {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.butler-context-return,
+	.butler-context-clear {
+		min-height: 36px;
+		padding: 6px 10px;
+		border-radius: 8px;
+		font-size: 12px;
+		white-space: nowrap;
+	}
+	.butler-context-return {
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.butler-context-return:hover {
+		background: var(--paper);
+	}
+	.butler-context-clear {
+		color: var(--muted);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+	.butler-context-clear:hover {
+		color: var(--ink);
 	}
 	.butler-transcript {
 		flex: 1;
@@ -966,6 +1056,11 @@
 		.butler-transcript {
 			padding: 12px;
 		}
+		.butler-context-return,
+		.butler-context-clear {
+			min-width: 44px;
+			min-height: 44px;
+		}
 		textarea {
 			font-size: 16px;
 		}
@@ -981,6 +1076,11 @@
 		.butler-send {
 			width: 44px;
 			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
+		.butler-context-return,
+		.butler-context-clear {
 			min-width: 44px;
 			min-height: 44px;
 		}
@@ -1012,6 +1112,15 @@
 			min-width: 32px;
 			min-height: 32px;
 			padding: 6px;
+		}
+		.butler-context-bar {
+			padding: 4px 10px;
+			gap: 4px 8px;
+		}
+		.butler-context-return,
+		.butler-context-clear {
+			min-height: 32px;
+			padding: 4px 8px;
 		}
 		.butler-transcript {
 			min-height: 64px;
