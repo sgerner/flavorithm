@@ -12,7 +12,7 @@ export const AI_INGREDIENT_EXPIRES_MAX_LENGTH = 40;
 export const AI_RECENT_RECIPES_MAX_ITEMS = 30;
 export const DEFAULT_SEARCH_QUERY = 'seasonal weeknight recipes';
 
-export type NormalizedPantryIngredient = Omit<Ingredient, 'id' | 'sample'>;
+export type NormalizedPantryIngredient = Omit<Ingredient, 'id' | 'sample' | 'restockQuantity'>;
 
 export type NormalizedGeneratePreferences = Pick<
 	Preferences,
