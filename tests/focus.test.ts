@@ -1322,6 +1322,32 @@ test(
 );
 
 test(
+	'focusTrap scrolls the marked initial control into view and restores focus to the opener',
+	withMockDOM(async (doc) => {
+		const trigger = doc.el('button');
+		const dialog = doc.el('div');
+		const close = doc.el('button');
+		const unratedStar = doc.el('button');
+		const selectedStar = doc.el('button');
+		unratedStar.setAttribute('data-dialog-initial-focus', '');
+		unratedStar.setAttribute('tabindex', '-1');
+		selectedStar.setAttribute('data-dialog-initial-focus', '');
+		dialog.append(close, unratedStar, selectedStar);
+		doc.body.append(trigger, dialog);
+		trigger.focus();
+
+		const trap = focusTrap(dialog as unknown as HTMLElement);
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, selectedStar);
+		assert.deepEqual(selectedStar.lastFocusOptions, { preventScroll: false });
+
+		trap.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, trigger);
+	})
+);
+
+test(
 	'focusTrap deactivates on outrostart, unlocks scroll immediately, and never steals focus during 300ms outro',
 	withMockDOM(async (doc) => {
 		const trigger = doc.el('button');
