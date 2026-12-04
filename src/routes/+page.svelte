@@ -146,11 +146,13 @@
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
 		refreshWeekShopping,
+		resolvePantryRestockBaseline,
 		resolveShoppingFilter,
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
+		setShoppingItemChecked,
 		shopForScope,
 		snapshotShoppingItem,
 		unitInfo,
@@ -256,13 +258,14 @@
 		HOST_CONNECTION_ID,
 		buildAIPayload,
 		formatRetryWait,
+		hasReasoningControls,
 		parseRetryAfter,
 		reconcileModelPreferences,
 		resolveConnectionModel,
 		startConnectionPoll,
+		type CatalogProvider,
 		type ConnectionModel,
-		type ConnectionPollHandle,
-		type ConnectionProvider
+		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
 		consumeHostAIDefaultNotice,
@@ -289,7 +292,7 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { isStandaloneRecipeUrl } from '#lib/recipe-scraper.ts';
+	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -885,11 +888,12 @@
 		}
 	});
 
-	let providers = $state<ConnectionProvider[]>([]);
+	let providers = $state<CatalogProvider[]>([]);
 	let accountModels = $state<ConnectionModel[]>([]);
 	let catalogLoading = $state(false);
 	let catalogError = $state('');
 	let catalogVersion = 0;
+	let publicCatalogPromise: Promise<{ providers: CatalogProvider[] }> | null = null;
 	let catalogPromise: Promise<void> | null = null;
 	let connectionModel = $derived(
 		resolveConnectionModel(kitchen.preferences, providers, accountModels)
@@ -1381,8 +1385,10 @@
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
 				currentExpires !== normalized.expires;
+			if (!changed) return item;
+			const restockQuantity = resolvePantryRestockBaseline(normalized, item);
 			const updated: AppState['pantry'][number] = {
-				...(changed ? promoteSampleIngredient(item) : item),
+				...promoteSampleIngredient(item),
 				id: item.id,
 				name: normalized.name,
 				quantity: normalized.quantity,
@@ -1391,6 +1397,8 @@
 			};
 			if (normalized.expires) updated.expires = normalized.expires;
 			else delete updated.expires;
+			if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+			else delete updated.restockQuantity;
 			return updated;
 		});
 		const editedId = draft.id;
@@ -1710,7 +1718,13 @@
 			}
 		});
 	}
-	async function request(url: string, body?: unknown, method = 'POST', signal?: AbortSignal) {
+	async function request(
+		url: string,
+		body?: unknown,
+		method = 'POST',
+		signal?: AbortSignal,
+		cache?: RequestCache
+	) {
 		const headers: Record<string, string> =
 			body === undefined ? {} : { 'Content-Type': 'application/json' };
 		if (url === '/api/state' && method === 'PUT') {
@@ -1721,7 +1735,8 @@
 			signal,
 			method: body === undefined ? 'GET' : method,
 			headers,
-			body: body === undefined ? undefined : JSON.stringify(body)
+			body: body === undefined ? undefined : JSON.stringify(body),
+			...(cache ? { cache } : {})
 		});
 		if (managedAuth && response.redirected) {
 			clearManagedIdentity();
@@ -2012,7 +2027,7 @@
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
-								chatGPT = result;
+								chatGPT = normalizeChatGPTStatus(result);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
@@ -2548,25 +2563,56 @@
 		catalogPromise = null;
 		catalogLoading = false;
 		catalogError = '';
+		publicCatalogPromise = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
-	async function loadModelCatalog(connectionsTask?: Promise<void>) {
+	function normalizeChatGPTStatus(value: unknown): typeof chatGPT {
+		const record = value && typeof value === 'object' ? (value as Partial<typeof chatGPT>) : {};
+		return {
+			...record,
+			configured: Boolean(record.configured),
+			mode: typeof record.mode === 'string' ? record.mode : 'unavailable',
+			accounts: Array.isArray(record.accounts) ? record.accounts : []
+		};
+	}
+	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
+		connectionsTask?.catch(() => {});
 		if (!user) return;
+		if (force) publicCatalogPromise = null;
+		const skipPublicCatalog = !force && providers.length > 0;
+		const initialAccountId = entitledChatGPTAccountId(
+			kitchen.preferences,
+			chatGPT.accounts,
+			chatGPT.host
+		);
 		const version = ++catalogVersion;
 		const owner = user.id;
-		catalogLoading = true;
+		catalogLoading =
+			!skipPublicCatalog ||
+			Boolean(initialAccountId) ||
+			Boolean(connectionsTask && kitchen.preferences.provider === 'chatgpt');
 		catalogError = '';
 		const run = runConcurrentModelCatalog({
 			connectionsTask,
+			skipPublicCatalog,
 			isCurrent: () => version === catalogVersion && user?.id === owner,
 			getEntitledAccountId: () =>
 				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
-			fetchPublicCatalog: () => request('/api/models'),
+			fetchPublicCatalog: () => {
+				if (force) return request('/api/models', undefined, 'GET', undefined, 'no-cache');
+				publicCatalogPromise ??= request('/api/models').finally(() => {
+					publicCatalogPromise = null;
+				});
+				return publicCatalogPromise;
+			},
 			fetchAccountCatalog: (accountId) =>
 				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
-				if (catalog.status === 'fulfilled') providers = catalog.value.providers;
-				else {
+				if (catalog.status === 'fulfilled') {
+					if (catalog.value) {
+						providers = Array.isArray(catalog.value.providers) ? catalog.value.providers : [];
+					}
+				} else {
 					providers = [];
 					catalogError =
 						(catalog.reason as Error)?.message || 'The provider catalog could not be loaded.';
@@ -2658,14 +2704,14 @@
 		const attempt = connectionAttempt;
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
-		chatGPT = result;
+		chatGPT = normalizeChatGPTStatus(result);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
 	async function refreshAISettings() {
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(refreshConnections(), true);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -2728,7 +2774,7 @@
 		accountModels = [];
 		error = '';
 		try {
-			await loadModelCatalog(refreshConnections());
+			await loadModelCatalog(providerId === 'chatgpt' ? refreshConnections() : undefined);
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -5127,9 +5173,15 @@
 			e.preventDefault?.();
 			closeDialog();
 		} else if (editingRecipe) {
-			e.preventDefault?.();
-			if (recipeEditor) void recipeEditor.requestCancel();
-			else closeRecipeEditor();
+			if (recipeEditor?.handleEscape) {
+				recipeEditor.handleEscape(e);
+			} else if (recipeEditor) {
+				e.preventDefault?.();
+				void recipeEditor.requestCancel();
+			} else {
+				e.preventDefault?.();
+				closeRecipeEditor();
+			}
 		} else if (selected) {
 			e.preventDefault?.();
 			closeRecipeDetail();
@@ -5185,22 +5237,43 @@
 			});
 		}
 	}
+	function openImportAISettings() {
+		void openSettings('ai');
+		recordAIContinuation({ kind: 'import' });
+	}
 	async function captureImport(
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) {
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
-		const standaloneUrl = !input.image
+		const extractedExplicit =
+			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
+		const extractedPrompt =
+			!input.image && !explicitUrl ? extractRecipeUrlFromText(trimmedPrompt) : null;
+		const targetUrl = !input.image
 			? explicitUrl
-				? !trimmedPrompt
-					? explicitUrl
-					: undefined
-				: isStandaloneRecipeUrl(trimmedPrompt)
-					? trimmedPrompt
+				? extractedExplicit &&
+					!extractedExplicit.hasUnsupportedScheme &&
+					extractedExplicit.urlCount === 1 &&
+					extractedExplicit.url
+					? extractedExplicit.url
+					: explicitUrl
+				: extractedPrompt &&
+					  !extractedPrompt.hasUnsupportedScheme &&
+					  extractedPrompt.urlCount === 1 &&
+					  extractedPrompt.url
+					? extractedPrompt.url
 					: undefined
 			: undefined;
-		if (standaloneUrl) {
+		const importNotes = targetUrl
+			? explicitUrl
+				? [extractedExplicit?.url ? extractedExplicit.notes : '', trimmedPrompt]
+						.filter(Boolean)
+						.join('\n')
+				: (extractedPrompt?.notes ?? '')
+			: '';
+		if (targetUrl) {
 			if (!user) {
 				openAuthentication();
 				notify(
@@ -5212,12 +5285,15 @@
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-			const connected = !useHost && hasPersonalAIReady();
-			return request(
-				'/api/recipe-import',
-				{
-					url: standaloneUrl,
-					...(useHost && chatGPT.host
+			const buildImportPayload = (hostMode: boolean) => {
+				const connected = !hostMode && hasPersonalAIReady();
+				const reasoning =
+					kitchen.preferences.reasoning ??
+					(hasReasoningControls(connectionModel.selectedModel?.reasoning) ? {} : undefined);
+				return {
+					url: targetUrl,
+					...(importNotes ? { notes: importNotes } : {}),
+					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
 								provider: 'chatgpt',
@@ -5232,13 +5308,24 @@
 										: { apiKey }),
 									provider: kitchen.preferences.provider,
 									model: kitchen.preferences.model,
-									reasoning: kitchen.preferences.reasoning
+									...(reasoning !== undefined ? { reasoning } : {})
 								}
 							: { usePersonalAI: true })
-				},
-				'POST',
-				signal
-			);
+				};
+			};
+			try {
+				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+			} catch (err) {
+				const status = (err as { status?: number })?.status;
+				const code = (err as { code?: string })?.code;
+				if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
+					await refreshConnections().catch(() => {});
+					if (!chatGPT.host && hasPersonalAIReady()) {
+						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+					}
+				}
+				throw err;
+			}
 		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });
@@ -6378,7 +6465,7 @@
 								>{/if}
 						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
-							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
+							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
 									onclick={() => {
@@ -7000,7 +7087,7 @@
 										fallback: '.shopping-complete button'
 									}}
 									onclick={() => {
-										item.checked = !item.checked;
+										setShoppingItemChecked(item);
 										if (
 											shoppingFilter === 'unpurchased' &&
 											item.checked &&
@@ -7067,7 +7154,7 @@
 											type="button"
 											tabindex="-1"
 											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
+											onclick={() => setShoppingItemChecked(item)}>{item.name}</button
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
@@ -7209,14 +7296,12 @@
 		{#if modal === 'import'}<RecipeImport
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-				opensettings={() => {
-					resumeDialog = 'import';
-					void openSettings(true);
-				}}
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
+				openSettings={openImportAISettings}
 				{voiceBusy}
+				canUploadCover={Boolean(user) && online}
 			/>{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -7801,8 +7886,8 @@
 					ondisconnect={disconnectChatGPT}
 					onrefresh={refreshAISettings}
 					onsignin={openAuthentication}
-					onoverride={() => {
-						void loadModelCatalog();
+					onoverride={(enabled) => {
+						if (enabled) void loadModelCatalog();
 					}}
 				/>
 			</div>
