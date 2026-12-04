@@ -115,6 +115,7 @@ const pageHookCode = `
 		get syncing() { return syncing; },
 		get pendingSync() { return pendingSync; },
 		get syncErrors() { return syncErrors; },
+		get error() { return error; },
 		get toast() { return toast; },
 		get kitchenSync() { return kitchenSync; },
 		openAuthentication,
@@ -293,6 +294,7 @@ type PageTestApi = {
 	readonly syncing: boolean;
 	readonly pendingSync: boolean;
 	readonly syncErrors: string;
+	readonly error: string;
 	readonly toast: string;
 	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
 	openAuthentication: () => void;
@@ -634,10 +636,19 @@ test('CLI recovery view wraps long commands on desktop/mobile CSS and copies wit
 		await flushAsync();
 		assert.equal(
 			copiedText,
-			'npm run auth:reset-password -- --email very.long.operator.account.address@kitchen-subdomain.example.com --password-stdin'
+			"npm run auth:reset-password -- --email 'very.long.operator.account.address@kitchen-subdomain.example.com' --password-stdin"
 		);
 		assert.equal(instance.api.cliRecoverCopied, true);
 		assert.equal(instance.api.toast, 'Reset command copied.');
+
+		instance.api.email = "owner's.kitchen@example.com";
+		await svelte.tick();
+		instance.api.copyCliRecoverCommand();
+		await flushAsync();
+		assert.equal(
+			copiedText,
+			String.raw`npm run auth:reset-password -- --email 'owner'\''s.kitchen@example.com' --password-stdin`
+		);
 
 		const copiedHtml = renderPageSsr((ssr) => {
 			ssr.capabilities = { emailDelivery: false, recipeSearch: false };
@@ -827,7 +838,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 	}
 });
 
-test('exporting a backup unlocks immediate offline sign-out and unblocks conflict-stalled household transitions, while inline discard scopes to departing household', async () => {
+test('exporting a backup unblocks household transitions and offline sign-out stays authenticated until reconnect', async () => {
 	const localStorage = makeEnumerableStorage();
 	localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(createInitialState()));
 	const otherHouseholdPendingKey =
@@ -1030,7 +1041,7 @@ test('exporting a backup unlocks immediate offline sign-out and unblocks conflic
 		assert.equal(tab.api.user?.householdId, 'home-solo');
 		assert.equal(tab.api.modal, '');
 
-		// 3. Offline sign-out: blocked without backup -> export backup -> immediate offline sign-out!
+		// 3. Offline sign-out: block until backup, then keep auth active until the server confirms logout.
 		tab.setOnline(false);
 		tab.api.kitchen.pantry = [
 			{ id: 'offline-flour', name: 'Flour', quantity: 500, unit: 'g', category: 'Baking' }
@@ -1052,9 +1063,16 @@ test('exporting a backup unlocks immediate offline sign-out and unblocks conflic
 		assert.equal(tab.downloads.length, 3);
 		await tab.api.logout();
 		await flushAsync();
+		assert.equal(tab.api.user?.id, 'chef-exit');
+		assert.equal(tab.api.modal, 'settings');
+		assert.match(tab.api.error, /Backup saved\. Reconnect to finish signing out/);
+		assert.match(tab.api.error, /remain signed in until the server confirms/);
+
+		tab.setOnline(true);
+		await tab.api.logout();
+		await flushAsync();
 		assert.equal(tab.api.user, null);
 		assert.equal(tab.api.modal, '');
-		assert.equal(tab.api.toast, 'Signed out on this device.');
 	} finally {
 		tab.dispose();
 	}

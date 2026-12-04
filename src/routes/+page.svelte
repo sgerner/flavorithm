@@ -948,8 +948,11 @@
 			? email.trim().toLowerCase()
 			: 'you@example.com'
 	);
+	function quotePosixShellArgument(value: string): string {
+		return `'${value.replace(/'/g, "'\\''")}'`;
+	}
 	let cliRecoverCommand = $derived(
-		`npm run auth:reset-password -- --email ${cliRecoverCommandEmail} --password-stdin`
+		`npm run auth:reset-password -- --email ${quotePosixShellArgument(cliRecoverCommandEmail)} --password-stdin`
 	);
 	function clearPendingResetToken() {
 		resetToken = '';
@@ -2479,6 +2482,16 @@
 					if (!isConnectivityLogoutError(logoutError)) throw logoutError;
 				}
 			}
+			if (!loggedOutOnServer) {
+				error = discardUnsynced
+					? 'Reconnect to finish signing out. Unsynced changes have been kept.'
+					: hadBackedUpPending
+						? 'Backup saved. Reconnect to finish signing out; you remain signed in until the server confirms.'
+						: 'Reconnect to finish signing out; you remain signed in until the server confirms.';
+				modal = 'settings';
+				scheduleAutoSyncIfReady();
+				return;
+			}
 			if (discardUnsynced && user) {
 				kitchenSync?.discardPending?.($state.snapshot(user));
 			}
@@ -2487,7 +2500,7 @@
 			notify(
 				discardUnsynced
 					? 'Signed out. Unsynced changes were discarded.'
-					: !loggedOutOnServer || hadBackedUpPending
+					: hadBackedUpPending
 						? 'Signed out on this device.'
 						: 'Signed out. Your household is safely saved.'
 			);
