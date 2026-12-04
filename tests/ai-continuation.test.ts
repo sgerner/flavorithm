@@ -615,7 +615,11 @@ function createReactivePage(options?: {
 			prepareAIPhoto: preparePhoto
 		},
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },

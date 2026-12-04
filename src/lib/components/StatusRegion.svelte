@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { X } from '@lucide/svelte';
+	import { focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import {
 		statusStore,
@@ -155,12 +156,18 @@
 			}}
 		>
 			<span aria-hidden="true">✳</span>{visibleToast.message}{#if visibleToast.undo}
-				<button type="button" class="toast-undo" onclick={() => runToastUndo(effectiveOwner)}
-					>{visibleToast.actionLabel || 'Undo'}</button
+				<button
+					type="button"
+					class="toast-undo"
+					use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
+					onclick={() => runToastUndo(effectiveOwner)}>{visibleToast.actionLabel || 'Undo'}</button
 				>
 			{/if}
-			<button type="button" onclick={() => dismissToast()} aria-label="Dismiss notification"
-				><X size={16} aria-hidden="true" /></button
+			<button
+				type="button"
+				use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
+				onclick={() => dismissToast()}
+				aria-label="Dismiss notification"><X size={16} aria-hidden="true" /></button
 			>
 		</div>
 	{/key}
