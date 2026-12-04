@@ -98,10 +98,21 @@ function injectPlannerHook(svelteSource: string): string {
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
 		editPlannedMeal,
 		saveMealChanges,
-		setPlannedDraft: (date: string, slot: string, servings: number | null) => {
+		stepWeek,
+		showCurrentWeek,
+		navigate,
+		clearHouseholdViewState,
+		recordCalendarScroll,
+		setPlannedDraft: (
+			date: string,
+			slot: string,
+			servings: number | null,
+			recipeId?: string
+		) => {
 			mealDate = date;
 			mealSlot = slot;
 			plannedServings = servings;
+			if (recipeId !== undefined) editingMealRecipeId = recipeId;
 		},
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
@@ -117,13 +128,21 @@ function injectPlannerHook(svelteSource: string): string {
 		set mealSlot(value: string) { mealSlot = value; },
 		get plannedServings() { return plannedServings; },
 		set plannedServings(value: number | null) { plannedServings = value; },
+		get editingMealRecipeId() { return editingMealRecipeId; },
+		set editingMealRecipeId(value: string) { editingMealRecipeId = value; },
 		get pickingForSlot() { return pickingForSlot; },
 		set pickingForSlot(value: boolean) { pickingForSlot = value; },
 		get editingMealId() { return editingMealId; },
 		get formSubmitted() { return formSubmitted; },
 		set formSubmitted(value: boolean) { formSubmitted = value; },
+		get mealDateError() { return mealDateError; },
 		set dialogFormEl(value: HTMLFormElement | undefined) { dialogFormEl = value; },
 		set calendarGrid(value: HTMLDivElement | undefined) { calendarGrid = value; },
+		setCalendarGridForTest: (value: HTMLDivElement | undefined) => {
+			calendarGrid = value;
+		},
+		getPlannerScrollMapForTest: () => new Map(plannerScrollByWeek),
+		getPlannerVisitedForTest: () => plannerVisited,
 		get editingShoppingId() { return editingShoppingId; },
 		set editingShoppingId(value: string) { editingShoppingId = value; },
 		get toastUndo() { return toastUndo; },
@@ -224,6 +243,7 @@ function injectPlannerHook(svelteSource: string): string {
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		adoptKitchen,
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
@@ -297,7 +317,7 @@ type PlannerHarnessApi = {
 	) => string;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
-	planRecipe: (recipe: Recipe, servings?: number) => void;
+	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
 	addMeal: (event?: SubmitEvent) => Promise<void>;
 	openCookDialog: (meal: Meal) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
@@ -305,7 +325,12 @@ type PlannerHarnessApi = {
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
-	setPlannedDraft: (date: string, slot: string, servings: number | null) => void;
+	stepWeek: (delta: number) => void;
+	showCurrentWeek: () => void;
+	navigate: (id: string) => void;
+	clearHouseholdViewState: () => void;
+	recordCalendarScroll: () => void;
+	setPlannedDraft: (date: string, slot: string, servings: number | null, recipeId?: string) => void;
 	modal: string;
 	selected: Recipe | null;
 	selectedMealServings: number | undefined;
@@ -313,11 +338,16 @@ type PlannerHarnessApi = {
 	mealDate: string;
 	mealSlot: string;
 	plannedServings: number | null;
+	editingMealRecipeId: string;
 	pickingForSlot: boolean;
 	readonly editingMealId: string;
 	formSubmitted: boolean;
+	readonly mealDateError: string;
 	dialogFormEl: HTMLFormElement | undefined;
 	calendarGrid: HTMLDivElement | undefined;
+	setCalendarGridForTest: (value: any) => void;
+	getPlannerScrollMapForTest: () => Map<number, number>;
+	getPlannerVisitedForTest: () => boolean;
 	editingShoppingId: string;
 	readonly toastUndo: (() => void) | null;
 	useLeftovers: (meal: Meal) => void;
@@ -386,6 +416,7 @@ type PlannerHarnessApi = {
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
+	adoptKitchen: (state: AppState) => void;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
 
@@ -590,7 +621,11 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 	return { html: rendered.body, api: captured };
 }
 
-function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolean }) {
+function createReactivePlanner(options?: {
+	fetch?: typeof fetch;
+	onLine?: boolean;
+	mobileViewport?: boolean;
+}) {
 	const modMap = createModuleMap();
 	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
@@ -601,7 +636,7 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 	const navigatorState: Record<string, unknown> & { onLine: boolean } = {
 		onLine: options?.onLine ?? true
 	};
-	let mobileViewport = false;
+	let mobileViewport = Boolean(options?.mobileViewport);
 	let fetchImpl: typeof fetch =
 		options?.fetch ??
 		(async () =>
@@ -718,7 +753,8 @@ function createReactivePlanner(options?: { fetch?: typeof fetch; onLine?: boolea
 			},
 			scrollTo: () => {},
 			matchMedia: (query: string) => ({
-				matches: mobileViewport && query.includes('(max-width: 900px)'),
+				matches: mobileViewport && (query.includes('900px') || query.includes('650px')),
+				media: query,
 				addEventListener: () => {},
 				removeEventListener: () => {}
 			}),
@@ -1194,6 +1230,12 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		const nextWeekMondayDate = new Date(api.week[0]);
 		nextWeekMondayDate.setDate(nextWeekMondayDate.getDate() + 7);
 		const nextMonday = api.dateKey(nextWeekMondayDate);
+		const nextWeekFridayDate = new Date(nextWeekMondayDate);
+		nextWeekFridayDate.setDate(nextWeekFridayDate.getDate() + 4);
+		const nextFriday = api.dateKey(nextWeekFridayDate);
+		const twoWeeksMondayDate = new Date(nextWeekMondayDate);
+		twoWeeksMondayDate.setDate(twoWeeksMondayDate.getDate() + 7);
+		const twoWeeksMonday = api.dateKey(twoWeeksMondayDate);
 		api.kitchen = {
 			...dataMod.createNewUserState(),
 			pantry: [],
@@ -1244,8 +1286,10 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		// and sets pendingPlannerScrollDate before page='planner' so target-day scroll is not cancelled.
 		const scrolledLefts: number[] = [];
 		setMobileViewport(true);
-		const targetScrollDate = friday === api.dateKey(new Date()) ? monday : friday;
 		const todayDate = api.dateKey(new Date());
+		const targetScrollDate = friday > todayDate ? friday : nextFriday;
+		const initialScheduledWeek = targetScrollDate === friday ? monday : nextMonday;
+		const movedScheduledMonday = targetScrollDate === friday ? nextMonday : twoWeeksMonday;
 		api.calendarGrid = {
 			isConnected: true,
 			clientLeft: 0,
@@ -1282,7 +1326,7 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		assert.equal(api.kitchen.meals[0].servings, 3);
 		assert.deepEqual(
 			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
-			[{ name: 'butternut squash', quantity: 3, sourceKey: `week:${monday}` }]
+			[{ name: 'butternut squash', quantity: 3, sourceKey: `week:${initialScheduledWeek}` }]
 		);
 		assert.equal(api.formSubmitted, false);
 		assert.equal(api.editingShoppingId, '');
@@ -1310,7 +1354,7 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		api.selectedMealServings = 5;
 		api.selectedDetailTab = 'nutrition';
 		api.editPlannedMeal(scheduledMeal);
-		api.setPlannedDraft(nextMonday, 'Midnight', 4);
+		api.setPlannedDraft(movedScheduledMonday, 'Midnight', 4);
 		await api.saveMealChanges();
 		assert.equal(api.kitchen.meals[0].slot, 'Breakfast');
 		assert.equal(api.modal, 'editMeal');
@@ -1321,15 +1365,15 @@ test('meal handlers enforce slot guards, focus invalid fields, and reset post-sc
 		assert.equal(focusedCount, 2);
 		assert.equal(api.modal, 'editMeal');
 
-		api.setPlannedDraft(nextMonday, 'Lunch', 5);
+		api.setPlannedDraft(movedScheduledMonday, 'Lunch', 5);
 		void api.saveMealChanges();
-		assert.equal(api.kitchen.meals[0].date, nextMonday);
+		assert.equal(api.kitchen.meals[0].date, movedScheduledMonday);
 		assert.equal(api.kitchen.meals[0].slot, 'Lunch');
 		assert.equal(api.kitchen.meals[0].servings, 5);
 		assert.equal(api.kitchen.meals[0].sample, undefined);
 		assert.deepEqual(
 			api.kitchen.shopping.map(({ name, quantity, sourceKey }) => ({ name, quantity, sourceKey })),
-			[{ name: 'butternut squash', quantity: 5, sourceKey: `week:${nextMonday}` }]
+			[{ name: 'butternut squash', quantity: 5, sourceKey: `week:${movedScheduledMonday}` }]
 		);
 		assert.equal(api.editingShoppingId, '');
 		assert.equal(api.editingMealId, '');
@@ -2484,6 +2528,418 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	}
 });
 
+function createMockMobileCalendarGrid(dates: string[], initialScrollLeft = 0) {
+	let scrollLeft = initialScrollLeft;
+	const scrollCalls: Array<{ left: number; behavior?: string }> = [];
+	const stride = 348; // 340px card + 8px gap on 390x844
+	const clientWidth = 390;
+	const scrollWidth = 16 + dates.length * 340 + Math.max(0, dates.length - 1) * 8 + 16; // 2460px
+	const cards = dates.map((date, index) => ({
+		dataset: { date },
+		getBoundingClientRect: () => ({
+			left: 16 + index * stride - scrollLeft,
+			width: 340
+		})
+	}));
+	return {
+		isConnected: true,
+		clientLeft: 0,
+		clientWidth,
+		scrollWidth,
+		get scrollLeft() {
+			return scrollLeft;
+		},
+		set scrollLeft(value: number) {
+			scrollLeft = value;
+		},
+		scrollTo(opts: { left?: number; behavior?: string }) {
+			if (typeof opts?.left === 'number') {
+				scrollLeft = opts.left;
+				scrollCalls.push({ left: opts.left, behavior: opts.behavior });
+			}
+		},
+		getBoundingClientRect: () => ({ left: 0, width: clientWidth }),
+		querySelectorAll: () => cards,
+		querySelector: (selector: string) => (selector.includes('.today') ? (cards[0] ?? null) : null),
+		scrollCalls
+	};
+}
+
+test('pure planner helpers resolve visible day, default scheduling date, min bounds, and meal snapshots', () => {
+	const weekDates = [
+		'2026-11-23',
+		'2026-11-24',
+		'2026-11-25',
+		'2026-11-26',
+		'2026-11-27',
+		'2026-11-28',
+		'2026-11-29'
+	];
+	// Non-scrollable desktop grid returns undefined so weekStart / todayKey fallback applies.
+	assert.equal(
+		plannerMod.visibleCalendarDayDate({
+			days: weekDates.map((date, i) => ({ date, dayLeft: i * 180 })),
+			gridLeft: 0,
+			clientLeft: 0,
+			scrollPaddingStart: 0,
+			scrollWidth: 1260,
+			clientWidth: 1260
+		}),
+		undefined
+	);
+
+	// Swiped to Saturday (scrollLeft = 1740px on 390x844, Saturday card at x = 16px).
+	assert.equal(
+		plannerMod.visibleCalendarDayDate({
+			days: weekDates.map((date, i) => ({ date, dayLeft: 16 + i * 348 - 1740 })),
+			gridLeft: 0,
+			clientLeft: 0,
+			scrollPaddingStart: 16,
+			scrollWidth: 2460,
+			clientWidth: 390
+		}),
+		'2026-11-28'
+	);
+
+	// Clamped Sunday at maxLeft = 2070px resolves Sunday.
+	assert.equal(
+		plannerMod.visibleCalendarDayDate({
+			days: weekDates.map((date, i) => ({ date, dayLeft: 16 + i * 348 - 2070 })),
+			gridLeft: 0,
+			clientLeft: 0,
+			scrollPaddingStart: 16,
+			scrollWidth: 2460,
+			clientWidth: 390
+		}),
+		'2026-11-29'
+	);
+
+	// Default scheduling date clamps past days to todayKey and preserves future cards/weeks.
+	assert.equal(
+		plannerMod.defaultPlannerMealDate({
+			visibleDate: '2026-11-28',
+			weekStart: '2026-11-23',
+			todayKey: '2026-11-25'
+		}),
+		'2026-11-28'
+	);
+	assert.equal(
+		plannerMod.defaultPlannerMealDate({
+			visibleDate: '2026-11-23',
+			weekStart: '2026-11-23',
+			todayKey: '2026-11-25'
+		}),
+		'2026-11-25'
+	);
+	assert.equal(
+		plannerMod.defaultPlannerMealDate({
+			visibleDate: undefined,
+			weekStart: '2026-11-30',
+			todayKey: '2026-11-25'
+		}),
+		'2026-11-30'
+	);
+
+	// Minimum date bounds: todayKey for new meals, min(originalDate, todayKey) for edits.
+	assert.equal(plannerMod.minPlannerMealDate('2026-11-28'), '2026-11-28');
+	assert.equal(plannerMod.minPlannerMealDate('2026-11-28', '2026-11-23'), '2026-11-23');
+	assert.equal(plannerMod.minPlannerMealDate('2026-11-28', '2026-12-02'), '2026-11-28');
+
+	const baseMeal = {
+		id: 'm1',
+		date: '2026-11-28',
+		slot: 'Dinner',
+		recipeId: 'r1',
+		servings: 4
+	};
+	assert.equal(plannerMod.mealMatchesSnapshot({ ...baseMeal }, baseMeal), true);
+	assert.equal(plannerMod.mealMatchesSnapshot({ ...baseMeal, servings: 2 }, baseMeal), false);
+	assert.equal(plannerMod.mealMatchesSnapshot({ ...baseMeal, sample: true }, baseMeal), false);
+});
+
+test('+ Plan a meal pre-fills viewed future week or Saturday card, clamps past cards, and keeps weekOffset on submit', async () => {
+	const harness = createReactivePlanner({ mobileViewport: true });
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('r-context', 'Weekend Focaccia');
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			meals: []
+		};
+		api.page = 'planner';
+		await svelte.tick();
+
+		// 1. On Next week (weekOffset = 1), + Plan a meal pre-fills Next week date and keeps weekOffset = 1 on submit.
+		api.stepWeek(1);
+		assert.equal(api.weekOffset, 1);
+		const nextWeekDates = api.week.map((day) => api.dateKey(day));
+		const nextGrid = createMockMobileCalendarGrid(nextWeekDates, 0);
+		api.setCalendarGridForTest(nextGrid);
+
+		api.openRecipePicker();
+		assert.equal(api.mealDate, nextWeekDates[0]);
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.mealDate, nextWeekDates[0]);
+
+		await api.addMeal();
+		assert.equal(api.weekOffset, 1);
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.date, nextWeekDates[0]);
+
+		// 2. Swiped to Saturday of This week (or Next week when today is Sunday): pre-fills Saturday when >= todayKey, clamps past days to todayKey.
+		const todayKey = api.dateKey(new Date());
+		api.showCurrentWeek();
+		const thisWeekDates = api.week.map((day) => api.dateKey(day));
+		const saturdayThisWeek = thisWeekDates[5];
+		const thisGrid = createMockMobileCalendarGrid(thisWeekDates, 1740);
+		api.setCalendarGridForTest(thisGrid);
+
+		api.openRecipePicker();
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.mealDate, saturdayThisWeek < todayKey ? todayKey : saturdayThisWeek);
+
+		// Swiped to Monday of Previous week clamps to todayKey.
+		api.stepWeek(-1);
+		const prevWeekDates = api.week.map((day) => api.dateKey(day));
+		const prevGrid = createMockMobileCalendarGrid(prevWeekDates, 0);
+		api.setCalendarGridForTest(prevGrid);
+		api.openRecipePicker();
+		api.choosePickedRecipe(recipe);
+		assert.equal(api.mealDate, todayKey);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('week controls, view-switch scroll restoration, and clearHouseholdViewState preserve and reset scroll cleanly', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner({ mobileViewport: true });
+	try {
+		const { api } = harness;
+		api.kitchen = dataMod.createNewUserState();
+		const todayKey = api.dateKey(new Date());
+
+		// First entry into Meal planner centers today on weekOffset = 0.
+		const initialDates = api.week.map((day) => api.dateKey(day));
+		const todayIndex = initialDates.indexOf(todayKey);
+		const expectedTodayScroll = Math.min(todayIndex * 348, 2460 - 390);
+		const grid0 = createMockMobileCalendarGrid(initialDates, 0);
+		api.setCalendarGridForTest(grid0);
+		api.navigate('planner');
+		await flushEffects();
+		assert.equal(api.getPlannerVisitedForTest(), true);
+		assert.equal(grid0.scrollLeft, expectedTodayScroll);
+
+		// Swipe to Saturday (scrollLeft = 1740px), visit My pantry and Shopping list, and return to Meal planner.
+		grid0.scrollLeft = 1740;
+		api.recordCalendarScroll();
+		api.navigate('pantry');
+		await flushEffects();
+
+		const remountedCurrentGrid = createMockMobileCalendarGrid(initialDates, 0);
+		api.setCalendarGridForTest(remountedCurrentGrid);
+		api.navigate('planner');
+		await flushEffects();
+		assert.equal(remountedCurrentGrid.scrollLeft, 1740);
+
+		// Same restoration across Shopping list, Discover, and Saved recipes on Next week (weekOffset = 1).
+		api.stepWeek(1);
+		const nextDates = api.week.map((day) => api.dateKey(day));
+		const futureGrid = createMockMobileCalendarGrid(nextDates, 1740);
+		api.setCalendarGridForTest(futureGrid);
+		api.recordCalendarScroll();
+
+		for (const otherView of ['shopping', 'discover', 'saved']) {
+			api.navigate(otherView);
+			await flushEffects();
+			const remountedFutureGrid = createMockMobileCalendarGrid(nextDates, 0);
+			api.setCalendarGridForTest(remountedFutureGrid);
+			api.navigate('planner');
+			await flushEffects();
+			assert.equal(remountedFutureGrid.scrollLeft, 1740);
+		}
+
+		// Stepping Previous week back to weekOffset === 0 centers today instead of leaving scrollLeft = 0.
+		const steppedBackGrid = createMockMobileCalendarGrid(initialDates, 0);
+		api.setCalendarGridForTest(steppedBackGrid);
+		api.stepWeek(-1);
+		assert.equal(api.weekOffset, 0);
+		await flushEffects();
+		assert.equal(steppedBackGrid.scrollLeft, expectedTodayScroll);
+
+		// Tapping This week (showCurrentWeek) while swiped to Saturday re-centers today.
+		steppedBackGrid.scrollLeft = 1740;
+		api.recordCalendarScroll();
+		api.showCurrentWeek();
+		await flushEffects();
+		assert.equal(steppedBackGrid.scrollLeft, expectedTodayScroll);
+
+		// clearHouseholdViewState resets weekOffset, plannerVisited, and saved scroll positions.
+		api.stepWeek(2);
+		steppedBackGrid.scrollLeft = 1740;
+		api.recordCalendarScroll();
+		api.clearHouseholdViewState();
+		assert.equal(api.weekOffset, 0);
+		assert.equal(api.getPlannerVisitedForTest(), false);
+		assert.equal(api.getPlannerScrollMapForTest().size, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('This week button SSR renders aria-current="date" and active class only when weekOffset === 0', () => {
+	const currentHtml = renderPlannerHtml((api) => {
+		api.weekOffset = 0;
+	}).html;
+	assert.match(
+		currentHtml,
+		/<button[^>]*class="text-button active"[^>]*aria-current="date"[^>]*>This week<\/button>/
+	);
+
+	const nextHtml = renderPlannerHtml((api) => {
+		api.weekOffset = 1;
+	}).html;
+	assert.doesNotMatch(nextHtml, /aria-current="date"/);
+	assert.match(nextHtml, /<button[^>]*class="text-button"[^>]*>This week<\/button>/);
+});
+
+test('addMeal and saveMealChanges support recipe swaps, min date guards, shopping reconciliation, and snapshot-guarded Undo', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const pasta = makeRecipe('r-pasta', 'Lemon Pasta');
+		pasta.ingredients = [{ name: 'spaghetti', quantity: 200, unit: 'g' }];
+		const tacos = makeRecipe('r-tacos', 'Black Bean Tacos');
+		tacos.ingredients = [{ name: 'tortillas', quantity: 6, unit: 'item' }];
+
+		const todayKey = api.dateKey(new Date());
+		api.stepWeek(1);
+		const futureMonday = api.dateKey(api.week[0]);
+		const futureWednesday = api.dateKey(api.week[2]);
+		api.showCurrentWeek();
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta, tacos],
+			meals: [],
+			shopping: [
+				{
+					id: 'seed-week',
+					name: 'placeholder',
+					quantity: 1,
+					unit: 'item',
+					checked: false,
+					sourceKey: `week:${futureMonday}`
+				}
+			]
+		};
+
+		// 1. Rejects past date like 2026-11-10 in addMeal, accepts >= todayKey, and exposes Undo that removes meal + refreshes shopping.
+		api.planRecipe(pasta, 4, '2026-11-10');
+		await flushEffects();
+		await api.addMeal();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.formSubmitted, true);
+		assert.match(api.mealDateError, /today or a later date/i);
+
+		api.mealDate = futureMonday;
+		await api.addMeal();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.toast, 'Meal scheduled.');
+		assert.equal(typeof api.toastUndo, 'function');
+		assert.ok(api.kitchen.shopping.some((item) => /spaghetti/i.test(item.name)));
+
+		// Undo removes unchanged scheduled meal and clears its weekly shopping contribution.
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(
+			api.kitchen.shopping.some((item) => /spaghetti/i.test(item.name)),
+			false
+		);
+
+		// 2. Edit planned meal swaps recipeId, promotes sample, reconciles shopping, rejects dates < min(originalDate, todayKey), and reverts all fields on Undo.
+		const sampleMeal: Meal = {
+			id: 'meal-sample',
+			date: futureMonday,
+			slot: 'Lunch',
+			recipeId: pasta.id,
+			servings: 2,
+			sample: true
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [sampleMeal],
+			shopping: [
+				{
+					id: 'spaghetti-row',
+					name: 'spaghetti',
+					quantity: 100,
+					unit: 'g',
+					checked: false,
+					sourceKey: `week:${futureMonday}`
+				}
+			]
+		};
+
+		api.editPlannedMeal(api.kitchen.meals[0]);
+		await flushEffects();
+		assert.equal(api.editingMealRecipeId, pasta.id);
+
+		// Past date 2026-11-10 fails validation in editMeal.
+		api.setPlannedDraft('2026-11-10', 'Dinner', 6, tacos.id);
+		await api.saveMealChanges();
+		assert.equal(api.kitchen.meals[0]?.recipeId, pasta.id);
+		assert.match(api.mealDateError, /today or a later date/i);
+
+		// Valid future Wednesday swap updates recipeId, slot, servings, strips sample, and refreshes weekly shopping.
+		api.setPlannedDraft(futureWednesday, 'Dinner', 6, tacos.id);
+		await api.saveMealChanges();
+		const edited = api.kitchen.meals[0];
+		assert.equal(edited?.recipeId, tacos.id);
+		assert.equal(edited?.date, futureWednesday);
+		assert.equal(edited?.slot, 'Dinner');
+		assert.equal(edited?.servings, 6);
+		assert.equal(edited?.sample, undefined);
+		assert.equal(
+			api.mealsByDateSlot.get(api.mealSlotKey(futureWednesday, 'Dinner'))?.[0]?.recipeId,
+			tacos.id
+		);
+		assert.ok(api.kitchen.shopping.some((item) => /tortillas/i.test(item.name)));
+		assert.equal(typeof api.toastUndo, 'function');
+
+		// Undo restores recipeId, date, slot, servings, AND sample flag, and refreshes weekly shopping.
+		api.toastUndo?.();
+		const restored = api.kitchen.meals[0];
+		assert.equal(restored?.recipeId, pasta.id);
+		assert.equal(restored?.date, futureMonday);
+		assert.equal(restored?.slot, 'Lunch');
+		assert.equal(restored?.servings, 2);
+		assert.equal(restored?.sample, true);
+		assert.ok(api.kitchen.shopping.some((item) => /spaghetti/i.test(item.name)));
+		assert.equal(
+			api.kitchen.shopping.some((item) => /tortillas/i.test(item.name)),
+			false
+		);
+
+		// Snapshot guard: if meal changed again after saveMealChanges, Undo refuses to clobber intervening edits.
+		api.editPlannedMeal(api.kitchen.meals[0]);
+		await flushEffects();
+		api.setPlannedDraft(futureWednesday, 'Dinner', 4, tacos.id);
+		await api.saveMealChanges();
+		const staleUndo = api.toastUndo;
+		api.kitchen.meals[0].servings = 8;
+		staleUndo?.();
+		assert.equal(api.kitchen.meals[0]?.servings, 8);
+		assert.match(api.toast, /changed again/i);
+		assert.ok(todayKey.length === 10);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot capacity toasts and restore undo snapshots', async () => {
 	const harness = createReactivePlanner();
 	try {
@@ -2637,6 +3093,124 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 			api.kitchen.shopping.map((item) => item.id),
 			['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('saveMealChanges rejects recipe and servings edits after a remote completion while editMeal stays open', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const pasta = makeRecipe('r-pasta-cooked', 'Garlic Spaghetti');
+		pasta.servings = 2;
+		pasta.ingredients = [{ name: 'spaghetti', quantity: 200, unit: 'g' }];
+		const tacos = makeRecipe('r-tacos-swap', 'Crispy Fish Tacos');
+		tacos.servings = 4;
+		tacos.ingredients = [{ name: 'corn tortillas', quantity: 8, unit: 'item' }];
+
+		api.stepWeek(1);
+		const futureMonday = api.dateKey(api.week[0]);
+		const futureWednesday = api.dateKey(api.week[2]);
+		api.showCurrentWeek();
+
+		const plannedMeal: Meal = {
+			id: 'meal-remote-cook',
+			date: futureMonday,
+			slot: 'Dinner',
+			recipeId: pasta.id,
+			servings: 4
+		};
+		const baseline: AppState = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'pantry-spaghetti',
+					name: 'spaghetti',
+					quantity: 500,
+					unit: 'g',
+					category: 'Grains & pasta'
+				}
+			],
+			recipes: [pasta, tacos],
+			meals: [plannedMeal],
+			shopping: [
+				{
+					id: 'week-seed',
+					name: 'olive oil',
+					quantity: 1,
+					unit: 'bottle',
+					checked: true,
+					sourceKey: `week:${futureMonday}`
+				}
+			]
+		};
+		const testUser: User = {
+			id: 'user-1',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'house-1'
+		};
+		api.user = testUser;
+		api.kitchen = structuredClone(baseline);
+		api.ready = true;
+		api.kitchenLoaded = true;
+
+		const completedTimestamp = new Date('2026-11-30T02:20:00.000Z');
+		const remoteCompletedState = workflowsMod.completeMeal(
+			structuredClone(baseline),
+			plannedMeal.id,
+			{ deductPantry: true, leftoverServings: 1 },
+			completedTimestamp
+		);
+		api.initKitchenSyncForTest(testUser, structuredClone(baseline), 'etag-v1');
+
+		// 1. Open Edit planned meal before remote completion arrives.
+		const staleUncompletedCopy: Meal = { ...api.kitchen.meals[0] };
+		api.editPlannedMeal(api.kitchen.meals[0]);
+		await flushEffects();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.editingMealId, plannedMeal.id);
+		assert.equal(api.editingMealRecipeId, pasta.id);
+
+		// 2. Apply remote completion while the edit dialog stays open (4 servings consume 400g spaghetti -> 100g left).
+		api.adoptKitchen(remoteCompletedState);
+		await flushEffects();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.kitchen.meals[0]?.completedAt, completedTimestamp.toISOString());
+		assert.equal(api.kitchen.meals[0]?.leftoverServings, 1);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 100);
+
+		// 3. Select a different recipe, date, slot, and servings in the still-open dialog and submit.
+		api.setPlannedDraft(futureWednesday, 'Lunch', 6, tacos.id);
+		await api.saveMealChanges();
+		await flushEffects();
+
+		// 4. Save is rejected: recorded cook recipe, servings, completion metadata, pantry deductions, and shopping stay intact.
+		const afterSubmit = api.kitchen.meals[0];
+		assert.equal(afterSubmit?.recipeId, pasta.id);
+		assert.equal(afterSubmit?.servings, 4);
+		assert.equal(afterSubmit?.date, futureMonday);
+		assert.equal(afterSubmit?.slot, 'Dinner');
+		assert.equal(afterSubmit?.completedAt, completedTimestamp.toISOString());
+		assert.equal(afterSubmit?.leftoverServings, 1);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 100);
+		assert.equal(
+			api.kitchen.shopping.some((item) => /tortillas/i.test(item.name)),
+			false
+		);
+		assert.equal(api.modal, '');
+		assert.equal(api.editingMealId, '');
+		assert.equal(api.editingMealRecipeId, '');
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.toast, 'This meal was already marked cooked.');
+		assert.equal(api.toastUndo, null);
+
+		// 5. Even a stale uncompleted meal object reference cannot reopen the editor once kitchen.meals marks it cooked.
+		api.editPlannedMeal(staleUncompletedCopy);
+		assert.equal(api.modal, '');
+		assert.equal(api.editingMealId, '');
 	} finally {
 		harness.dispose();
 	}

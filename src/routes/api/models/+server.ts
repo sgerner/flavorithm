@@ -1,9 +1,14 @@
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
-import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
+import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
+import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 import { ApiError, assertIdentityPreconditions } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
-import { getPublicModelCatalog, resolveChatGPTModelCatalog } from '#lib/server/ai.ts';
+import {
+	AIRequestError,
+	getPublicModelCatalog,
+	resolveChatGPTModelCatalog
+} from '#lib/server/ai.ts';
 
 export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 	if (!locals.user) return sessionExpiredResponse();
@@ -15,6 +20,9 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 
 	try {
 		assertIdentityPreconditions(currentUser, { request, url });
+		if (request?.signal?.aborted) {
+			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
+		}
 		if (isChatGPTProvider) {
 			const accountId = url.searchParams.get('accountId');
 			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');
@@ -32,24 +40,40 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 			} else {
 				personalAccountId = accountId;
 			}
+			const targetUserId = hostTarget?.userId ?? currentUser.id;
+			const targetAccountId = hostTarget?.accountId ?? accountId;
+			if (!getChatGPTAccount(targetUserId, targetAccountId)) {
+				throw new ChatGPTOAuthError(
+					404,
+					'ChatGPT account was not found.',
+					'chatgpt_account_not_found'
+				);
+			}
 			const catalogPromise = getPublicModelCatalog(fetch).catch(() => null);
 			const result = await withChatGPTConnection(
-				hostTarget?.userId ?? currentUser.id,
-				hostTarget?.accountId ?? accountId,
+				targetUserId,
+				targetAccountId,
 				fetch,
 				(connection) =>
 					resolveChatGPTModelCatalog(
 						connection.accessToken,
 						connection.fetcher,
-						() => catalogPromise
+						() => catalogPromise,
+						undefined,
+						request?.signal
 					),
 				{ sharedHost: usingHostAI }
 			);
+			if (request?.signal?.aborted) {
+				throw new AIRequestError('The AI request was cancelled.', 499, {
+					code: 'request_cancelled'
+				});
+			}
 			return Response.json(result, {
 				headers: { 'cache-control': 'no-store' }
 			});
 		}
-		return Response.json(await getPublicModelCatalog(fetch), {
+		return Response.json(await getPublicModelCatalog(fetch, request?.signal), {
 			headers: { 'cache-control': 'private, max-age=3600' }
 		});
 	} catch (error) {
