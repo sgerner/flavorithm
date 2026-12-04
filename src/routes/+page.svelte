@@ -1755,7 +1755,7 @@
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
-								chatGPT = result;
+								chatGPT = normalizeChatGPTStatus(result);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
@@ -2262,7 +2262,17 @@
 		chatGPTDevice = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
+	function normalizeChatGPTStatus(value: unknown): typeof chatGPT {
+		const record = value && typeof value === 'object' ? (value as Partial<typeof chatGPT>) : {};
+		return {
+			...record,
+			configured: Boolean(record.configured),
+			mode: typeof record.mode === 'string' ? record.mode : 'unavailable',
+			accounts: Array.isArray(record.accounts) ? record.accounts : []
+		};
+	}
 	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
+		connectionsTask?.catch(() => {});
 		if (!user) return;
 		if (force) publicCatalogPromise = null;
 		const skipPublicCatalog = !force && providers.length > 0;
@@ -2295,7 +2305,9 @@
 				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
 				if (catalog.status === 'fulfilled') {
-					if (catalog.value) providers = catalog.value.providers;
+					if (catalog.value) {
+						providers = Array.isArray(catalog.value.providers) ? catalog.value.providers : [];
+					}
 				} else {
 					providers = [];
 					catalogError =
@@ -2388,7 +2400,7 @@
 		const attempt = connectionAttempt;
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
-		chatGPT = result;
+		chatGPT = normalizeChatGPTStatus(result);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
