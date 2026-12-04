@@ -38,7 +38,8 @@
 		Star,
 		ArrowUpRight,
 		ChefHat,
-		Check
+		Check,
+		MessageSquare
 	} from '@lucide/svelte';
 	let {
 		recipe,
@@ -46,12 +47,14 @@
 		save,
 		shop,
 		plan,
+		cook = () => {},
 		rate,
 		nutrition,
 		oncancel,
 		edit,
 		remove,
 		toggleHidden,
+		onaskbasil,
 		busy,
 		initialServings,
 		preferences,
@@ -65,12 +68,14 @@
 		save: () => void;
 		shop: (servings: number) => void;
 		plan: (servings: number) => void;
+		cook?: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
 		oncancel?: () => void;
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -196,6 +201,15 @@
 					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 					: undefined}
 				onclick={() => {
+					if (isValidServings(servingCount)) cook(servingCount);
+				}}><Check size={17} /> Mark cooked</button
+			><button
+				class="secondary"
+				disabled={!validServings}
+				aria-describedby={!validServings
+					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
+					: undefined}
+				onclick={() => {
 					if (isValidServings(servingCount)) plan(servingCount);
 				}}><CalendarPlus size={17} /> Plan a meal</button
 			><button
@@ -207,6 +221,11 @@
 				onclick={() => {
 					if (isValidServings(servingCount)) shop(servingCount);
 				}}><ShoppingBasket size={17} /> Shopping list</button
+			><button
+				type="button"
+				class="secondary recipe-manage-button"
+				onclick={() => onaskbasil?.(activeServings)}
+				><MessageSquare size={17} aria-hidden="true" /> Ask Basil</button
 			><button
 				class:active={recipe.saved}
 				class="icon-button"
@@ -222,7 +241,8 @@
 				><button class="text-button recipe-manage-button" onclick={remove}>Delete</button>{/if}
 		</div>
 		<p class="field-help" id="servings-help">
-			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, plan, or shop.
+			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
+			or shop.
 		</p>
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
@@ -471,6 +491,10 @@
 </ModalDialog>
 
 <style>
+	.detail-actions {
+		flex-wrap: wrap;
+		align-items: center;
+	}
 	.recipe-manage-button {
 		min-height: 44px;
 		padding-inline: 12px;
