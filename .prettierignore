@@ -1,5 +1,6 @@
 node_modules
 .svelte-kit
 build
+codeql-svelte
 package-lock.json
 data
