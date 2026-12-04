@@ -1288,7 +1288,8 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 				if (id === 'svelte') return svelte;
 				if (id === 'svelte/animate') return svelteAnimate;
 				if (id === 'svelte/internal/client') return svelteClient;
-				if (id === 'svelte/internal/disclose-version') return {};
+				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+					return {};
 				if (id === 'svelte/internal/server') return svelteServer;
 				if (id === '@lucide/svelte') return iconProxy;
 				if (id === '#lib/focus.ts') {
@@ -1564,7 +1565,8 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 			if (id === 'svelte') return svelte;
 			if (id === 'svelte/animate') return svelteAnimate;
 			if (id === 'svelte/internal/client') return svelteClient;
-			if (id === 'svelte/internal/disclose-version') return {};
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+				return {};
 			if (id === 'svelte/internal/server') return svelteServer;
 			if (id === '@lucide/svelte') return iconProxy;
 			if (id === '#lib/focus.ts') {
