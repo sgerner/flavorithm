@@ -7,16 +7,22 @@ import {
 	formatRecipeQuantity,
 	normalizeName,
 	parseCalendarDate,
+	parseIngredientBatch,
 	parseIngredientLine,
 	parseIngredientLines,
 	preferenceSummary,
 	resolveShoppingQuantity,
+	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
 import {
+	addPantryItems,
 	clearSampleData,
 	completeMeal,
-	transferPurchasedItemsToPantry
+	parseIngredientBatch as workflowParseIngredientBatch,
+	splitIngredientSegments as workflowSplitIngredientSegments,
+	transferPurchasedItemsToPantry,
+	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
 
@@ -595,6 +601,106 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 	assert.equal(parseIngredientLine('1/0 cup milk'), undefined);
 });
 
+test('splitIngredientSegments, parseIngredientBatch, and parseIngredientLine handle nested, unmatched, and empty brackets linearly', () => {
+	assert.equal(workflowSplitIngredientSegments, splitIngredientSegments);
+	assert.equal(workflowParseIngredientBatch, parseIngredientBatch);
+
+	// Delimiters inside brackets or before an unmatched closing bracket stay unsplit;
+	// delimiters after ] or after an unclosed [ without a later ] split normally.
+	assert.deepEqual(splitIngredientSegments(''), ['']);
+	assert.deepEqual(splitIngredientSegments('spinach, 200g pasta; 2 eggs [Dairy, eggs; fresh]'), [
+		'spinach',
+		' 200g pasta',
+		' 2 eggs [Dairy, eggs; fresh]'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs, milk ] extra, 3 apples'), [
+		'2 eggs, milk ] extra',
+		' 3 apples'
+	]);
+	assert.deepEqual(splitIngredientSegments('2 eggs [Dairy, 3 apples; 1 lemon'), [
+		'2 eggs [Dairy',
+		' 3 apples',
+		' 1 lemon'
+	]);
+
+	// Nested, consecutive, empty, and bracket-only category cases
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]]'), {
+		name: '[a [b]]',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]]'), {
+		name: 'spinach [a [b]]',
+		quantity: 1,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a [b]'), {
+		name: '[a',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a [b]'), {
+		name: 'spinach [a',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [a] [b]'), {
+		name: '[a]',
+		quantity: 2,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('spinach [a] [b]'), {
+		name: 'spinach [a]',
+		quantity: 1,
+		unit: 'each',
+		category: 'b'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs []'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs [   ]'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 eggs, [  Dairy   &   Eggs  ].'), {
+		name: 'eggs',
+		quantity: 2,
+		unit: 'each',
+		category: 'Dairy & Eggs'
+	});
+	assert.equal(parseIngredientLine(`2 eggs [${'c'.repeat(80)}]`)?.category.length, 60);
+	assert.equal(parseIngredientLine('[]'), undefined);
+	assert.equal(parseIngredientLine('[   ]'), undefined);
+	assert.equal(parseIngredientLine('- [Produce]'), undefined);
+	assert.equal(parseIngredientLine('[,]'), undefined);
+
+	// Batch parsing ignores whitespace-only segments and counts only rejected non-empty segments
+	const batch = parseIngredientBatch(
+		' , \r\n ;; 3 avocados [Produce] ,, 0 g flour ; [Dairy, eggs] ;\n 2 eggs [] ; 1/0 cup milk ;   '
+	);
+	assert.deepEqual(batch, {
+		items: [
+			{ name: 'avocados', quantity: 3, unit: 'each', category: 'Produce' },
+			{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' }
+		],
+		rejectedCount: 3
+	});
+	assert.deepEqual(parseIngredientBatch(' , ; \r\n '), {
+		items: [],
+		rejectedCount: 0
+	});
+});
+
 test('parseIngredientLine recognizes all 77 registered unit aliases', () => {
 	const allAliases = [
 		'g',
@@ -787,4 +893,146 @@ test('quick-add, dictated, and scanned lines match in rankRecipes, buildShopping
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'avocado')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'olive oil')?.quantity, 1);
 	assert.equal(afterCooking.pantry.find((i) => normalizeName(i.name) === 'parsley')?.quantity, 1);
+});
+
+test('parseIngredientBatch preserves #97 meal-deduction quantities and #160 culinary shopping units', () => {
+	const batch = parseIngredientBatch(
+		'1 gallon vegetable broth [Pantry, Stock]; 1 lb cheddar [Dairy, Cheese], 1 1/2 cups whole milk [Dairy], , [Ignored]'
+	);
+	assert.equal(batch.rejectedCount, 1);
+	assert.deepEqual(
+		batch.items.map((item) => ({
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category
+		})),
+		[
+			{ name: 'vegetable broth', quantity: 1, unit: 'gal', category: 'Pantry, Stock' },
+			{ name: 'cheddar', quantity: 1, unit: 'lb', category: 'Dairy, Cheese' },
+			{ name: 'whole milk', quantity: 1.5, unit: 'cup', category: 'Dairy' }
+		]
+	);
+
+	const soup = recipe({
+		id: 'soup',
+		title: 'Cheddar chowder',
+		servings: 2,
+		ingredients: [
+			{ name: 'vegetable broth', quantity: 15, unit: 'cup' },
+			{ name: 'cheddar', quantity: 15, unit: 'oz' },
+			{ name: 'whole milk', quantity: 1.375, unit: 'cup' }
+		]
+	});
+	const panSauce = recipe({
+		id: 'pan-sauce',
+		title: 'Quick pan sauce',
+		servings: 2,
+		ingredients: [
+			{ name: 'vegetable broth', quantity: 18, unit: 'tbsp' },
+			{ name: 'cheddar', quantity: 3, unit: 'oz' },
+			{ name: 'whole milk', quantity: 0.25, unit: 'cup' }
+		]
+	});
+
+	const now = new Date('2026-10-19T12:00:00Z');
+	let state = {
+		...createNewUserState(),
+		recipes: [soup, panSauce]
+	};
+	state = upsertMeal(
+		state,
+		{ id: 'm1', date: '2026-10-19', slot: 'Dinner', recipeId: 'soup', servings: 2 },
+		now
+	);
+	state = upsertMeal(
+		state,
+		{ id: 'm2', date: '2026-10-21', slot: 'Dinner', recipeId: 'pan-sauce', servings: 2 },
+		now
+	);
+	state = addPantryItems(
+		state,
+		batch.items.map((item, idx) => ({
+			id: `pantry-in-${idx}`,
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			category: item.category,
+			checked: true
+		})),
+		now,
+		(() => {
+			let n = 0;
+			return () => `lot-${++n}`;
+		})()
+	);
+
+	// Weekly demand across m1 + m2 minus parsed bulk pantry stock stays in #160 culinary units
+	assert.deepEqual(
+		state.shopping
+			.filter((item) => !item.checked)
+			.map((item) => ({
+				name: normalizeName(item.name),
+				quantity: item.quantity,
+				formatted: formatRecipeQuantity(item.quantity),
+				unit: item.unit
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: 'cheddar', quantity: 2, formatted: '2', unit: 'oz' },
+			{ name: 'vegetable broth', quantity: 2, formatted: '2', unit: 'tbsp' },
+			{ name: 'whole milk', quantity: 2, formatted: '2', unit: 'tbsp' }
+		]
+	);
+
+	// Opting out of pantry deduction (#85/#97) keeps parsed stock intact so m2 needs nothing
+	const skippedDeduction = completeMeal(
+		state,
+		'm1',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-10-19T18:00:00Z')
+	);
+	assert.deepEqual(
+		skippedDeduction.pantry.map((item) => ({ quantity: item.quantity, unit: item.unit })),
+		[
+			{ quantity: 1, unit: 'gal' },
+			{ quantity: 1, unit: 'lb' },
+			{ quantity: 1.5, unit: 'cup' }
+		]
+	);
+	assert.deepEqual(
+		skippedDeduction.shopping.filter((item) => !item.checked),
+		[]
+	);
+
+	// Opting in (#97) deducts parsed stock and refreshes m2 shortages in #160 culinary units
+	const deducted = completeMeal(
+		state,
+		'm1',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-19T18:00:00Z')
+	);
+	assert.deepEqual(
+		deducted.pantry.map((item) => ({ quantity: item.quantity, unit: item.unit })),
+		[
+			{ quantity: 0.0625, unit: 'gal' },
+			{ quantity: 0.0625, unit: 'lb' },
+			{ quantity: 0.125, unit: 'cup' }
+		]
+	);
+	assert.deepEqual(
+		deducted.shopping
+			.filter((item) => !item.checked)
+			.map((item) => ({
+				name: normalizeName(item.name),
+				quantity: item.quantity,
+				unit: item.unit
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: 'cheddar', quantity: 2, unit: 'oz' },
+			{ name: 'vegetable broth', quantity: 2, unit: 'tbsp' },
+			{ name: 'whole milk', quantity: 2, unit: 'tbsp' }
+		]
+	);
 });

@@ -102,6 +102,11 @@ export type ParsedIngredient = {
 	category: string;
 };
 
+export type ParsedIngredientBatch = {
+	items: ParsedIngredient[];
+	rejectedCount: number;
+};
+
 const ingredientAliases: Record<string, string> = {
 	avocadoes: 'avocado',
 	'garbanzo bean': 'chickpea',
@@ -245,21 +250,48 @@ function parseLeadingQuantity(text: string): { quantity: number; rest: string } 
 	return undefined;
 }
 
+function isBracketOnlySegment(value: string): boolean {
+	return (
+		value.startsWith('[') &&
+		value.endsWith(']') &&
+		value.indexOf('[', 1) === -1 &&
+		value.indexOf(']', 1) === value.length - 1
+	);
+}
+
+function isIngredientDelimiter(code: number): boolean {
+	return code === 44 || code === 59 || code === 10 || code === 13;
+}
+
 export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	let working = raw.trim().replace(/\s+/g, ' ');
 	working = working.replace(/^[-*•]\s+/, '').trim();
 	working = working.replace(/[.,;:]$/, '').trim();
-	if (!working || /^\[[^\[\]]*\]$/.test(working)) return undefined;
+	if (!working || isBracketOnlySegment(working)) return undefined;
 
 	let category = 'Pantry';
-	const categoryMatch = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(working);
-	if (categoryMatch && categoryMatch[1].trim()) {
-		working = categoryMatch[1]
-			.trim()
-			.replace(/[.,;:]$/, '')
-			.trim();
-		const parsedCategory = categoryMatch[2].trim().replace(/\s+/g, ' ').slice(0, 60);
-		if (parsedCategory) category = parsedCategory;
+	if (working.endsWith(']')) {
+		let openBracket = -1;
+		for (let i = working.length - 2; i >= 0; i -= 1) {
+			const ch = working[i];
+			if (ch === ']') break;
+			if (ch === '[') {
+				openBracket = i;
+				break;
+			}
+		}
+		if (openBracket > 0) {
+			const itemText = working.slice(0, openBracket).trim();
+			if (itemText) {
+				const parsedCategory = working
+					.slice(openBracket + 1, -1)
+					.trim()
+					.replace(/\s+/g, ' ')
+					.slice(0, 60);
+				working = itemText.replace(/[.,;:]$/, '').trim();
+				if (parsedCategory) category = parsedCategory;
+			}
+		}
 	}
 	if (!working || /^[\d\s\/⁄.\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) return undefined;
 
@@ -303,11 +335,56 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 	return fallbackName ? { name: fallbackName, quantity, unit: 'each', category } : undefined;
 }
 
+export function splitIngredientSegments(input: string): string[] {
+	const segments: string[] = [];
+	const length = input.length;
+	let segmentStart = 0;
+	let bracketCursor = 0;
+	let i = 0;
+
+	while (i < length) {
+		if (!isIngredientDelimiter(input.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		let runEnd = i + 1;
+		while (runEnd < length && isIngredientDelimiter(input.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		if (bracketCursor < runEnd) bracketCursor = runEnd;
+		while (bracketCursor < length) {
+			const code = input.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
+			i = runEnd;
+			continue;
+		}
+		segments.push(input.slice(segmentStart, i));
+		segmentStart = runEnd;
+		i = runEnd;
+	}
+
+	segments.push(input.slice(segmentStart));
+	return segments;
+}
+
+export function parseIngredientBatch(input: string): ParsedIngredientBatch {
+	const items: ParsedIngredient[] = [];
+	let rejectedCount = 0;
+	for (const segment of splitIngredientSegments(input)) {
+		const trimmed = segment.trim();
+		if (!trimmed) continue;
+		const parsed = parseIngredientLine(trimmed);
+		if (parsed) items.push(parsed);
+		else rejectedCount += 1;
+	}
+	return { items, rejectedCount };
+}
+
 export function parseIngredientLines(input: string): ParsedIngredient[] {
-	return input
-		.split(/[,;\r\n]+(?![^\[\]]*\])/)
-		.map((segment) => parseIngredientLine(segment))
-		.filter((item): item is ParsedIngredient => item !== undefined);
+	return parseIngredientBatch(input).items;
 }
 
 export function roundShoppingQuantity(value: number): number {
