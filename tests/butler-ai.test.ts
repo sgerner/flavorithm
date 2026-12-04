@@ -382,8 +382,8 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
 	kitchen.recipes.push(
-		{ ...structuredClone(kitchen.recipes[0]), id: 'risotto-1', title: 'Mushroom risotto' },
-		{ ...structuredClone(kitchen.recipes[1]), id: 'broth-2', title: 'Golden broth' }
+		{ ...structuredClone(kitchen.recipes[0]), id: 'risotto-1', title: 'Saffron Risotto' },
+		{ ...structuredClone(kitchen.recipes[1]), id: 'broth-2', title: 'Ginger Broth' }
 	);
 
 	let observedSchema: any;
@@ -470,6 +470,102 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 		'risotto-1': 5,
 		'broth-2': 2
 	});
+});
+
+test('Basil prompt guides saved defaults and metadata preservation, and OpenAI/Anthropic rating proposals update stars, clear zero ratings, and ignore unknown recipes', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const { applyRecipeRating } = await import('../src/lib/recipe-detail.ts');
+	const { preferenceSummary } = await import('../src/lib/domain.ts');
+
+	const kitchen = createInitialState();
+	const first = kitchen.recipes[0];
+	const second = kitchen.recipes[1];
+	kitchen.preferences.ratings = applyRecipeRating(first, kitchen.preferences.ratings, 4);
+
+	const openaiChat = (await runAIRequest(
+		request,
+		provider(
+			{
+				reply: 'I have given the second dish five stars.',
+				commands: [
+					{
+						type: 'preferences.update',
+						preferences: {
+							ratings: {
+								[second.id]: 5,
+								'nonexistent-recipe': 3
+							}
+						}
+					}
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(
+					system,
+					/Set saved to true and provenance to ai-generated on newly created recipes/
+				);
+				assert.match(
+					system,
+					/including saved, rating, source, importNotes, hidden, and provenance unless the user asks to change them/
+				);
+				assert.match(system, /use rating 0 to clear an existing star rating/);
+				assert.match(system, /only rate existing kitchen recipe IDs/);
+			}
+		)
+	)) as { reply: string; commands: unknown[] };
+
+	const afterOpenAI = applyButlerCommands(kitchen, openaiChat.commands).state;
+	assert.equal(afterOpenAI.recipes.find((item) => item.id === first.id)?.rating, 4);
+	assert.equal(afterOpenAI.recipes.find((item) => item.id === second.id)?.rating, 5);
+	assert.deepEqual(afterOpenAI.preferences.ratings, {
+		[first.id]: 4,
+		[second.id]: 5
+	});
+	const summaryAfterOpenAI = preferenceSummary(afterOpenAI.recipes);
+	assert.match(summaryAfterOpenAI, /Ratings from 2 recipes so far/);
+	assert.ok(summaryAfterOpenAI.includes(`Well-liked: ${first.title}, ${second.title}`));
+
+	const anthropicClear = (await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-butler-key'
+		},
+		async () =>
+			new Response(
+				JSON.stringify({
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								reply: 'Cleared the first dish rating.',
+								commands: [
+									{
+										type: 'preferences.update',
+										preferences: {
+											ratings: [
+												{ recipeId: first.id, rating: 0 },
+												{ recipeId: 'missing-id', rating: 5 }
+											]
+										}
+									}
+								]
+							})
+						}
+					]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			)
+	)) as { reply: string; commands: unknown[] };
+
+	const afterAnthropicClear = applyButlerCommands(afterOpenAI, anthropicClear.commands).state;
+	const clearedFirst = afterAnthropicClear.recipes.find((item) => item.id === first.id)!;
+	assert.equal(clearedFirst.rating, undefined);
+	assert.equal('rating' in clearedFirst, false);
+	assert.deepEqual(afterAnthropicClear.preferences.ratings, { [second.id]: 5 });
 });
 
 test('butler chat prompt resolves selectedRecipeId references and preserves recipe ID on adaptations', async () => {

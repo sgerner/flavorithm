@@ -47,9 +47,17 @@ function isPublicHttpsUrl(value: string): boolean {
 	}
 }
 
-const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
-const publicHttpsPattern = /^https:\/\/\S+$/;
+function isPublicHttpsSourceUrl(value: string): boolean {
+	return !value || isPublicHttpsUrl(value);
+}
 
+const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
+const sourceUrlPattern = /^(?:$|https:\/\/\S+$)/;
+const sourceUrl = z
+	.string()
+	.max(4000)
+	.regex(sourceUrlPattern, 'Only public HTTPS URLs are allowed')
+	.refine(isPublicHttpsSourceUrl, 'Only public HTTPS URLs are allowed');
 const recipe = z.object({
 	id,
 	title: z.string().trim().min(1).max(200),
@@ -75,14 +83,7 @@ const recipe = z.object({
 		.max(250),
 	steps: z.array(text).max(200),
 	nutrition,
-	source: z
-		.string()
-		.trim()
-		.min(1)
-		.max(4000)
-		.regex(publicHttpsPattern, 'Use a public HTTPS source URL.')
-		.refine(isPublicHttpsUrl, 'Use a public HTTPS source URL.')
-		.optional(),
+	source: sourceUrl.optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
@@ -331,8 +332,7 @@ export function applyButlerCommands(
 	const pantryMutations: PantryMutation[] = [];
 	const deductedIngredientNames = new Set<string>();
 	const deductedPantryIds = new Set<string>();
-	const batchRatings = new Map<string, number | undefined>();
-	const deletedRecipeIds = new Set<string>();
+	const pendingBatchRatings = new Map<string, number>();
 
 	const recordShoppingScopes = (nextState: AppState) => {
 		for (const week of activeWeeklyScopes(nextState.shopping)) touchedWeeks.add(week);
@@ -355,27 +355,17 @@ export function applyButlerCommands(
 					}
 				}
 				touchedRecipes.add(command.recipe.id);
-				deletedRecipeIds.delete(command.recipe.id);
-				state = upsertRecipe(state, command.recipe, safeNow);
-				if (command.recipe.rating === undefined && batchRatings.has(command.recipe.id)) {
-					const pendingRating = batchRatings.get(command.recipe.id);
-					let nextRatings = state.preferences.ratings;
-					const recipes = state.recipes.map((entry) => {
-						if (entry.id !== command.recipe.id) return entry;
-						const copy = { ...entry };
-						nextRatings = applyRecipeRating(copy, nextRatings, pendingRating);
-						return copy;
-					});
-					const { ratings: _prevRatings, ...otherPreferences } = state.preferences;
-					state = {
-						...state,
-						recipes,
-						preferences:
-							nextRatings !== undefined
-								? { ...otherPreferences, ratings: nextRatings }
-								: otherPreferences
-					};
-				}
+				const exists = state.recipes.some((item) => item.id === command.recipe.id);
+				const pendingRating = pendingBatchRatings.get(command.recipe.id);
+				pendingBatchRatings.delete(command.recipe.id);
+				const nextRecipe = {
+					...command.recipe,
+					...(!exists && command.recipe.saved === undefined ? { saved: true } : {}),
+					...(command.recipe.rating === undefined && pendingRating !== undefined
+						? { rating: pendingRating }
+						: {})
+				};
+				state = upsertRecipe(state, nextRecipe, safeNow);
 				recordShoppingScopes(state);
 				break;
 			}
@@ -387,7 +377,7 @@ export function applyButlerCommands(
 				}
 				touchedRecipes.delete(command.id);
 				activeRecipeScopes.delete(command.id);
-				deletedRecipeIds.add(command.id);
+				pendingBatchRatings.delete(command.id);
 				state = deleteRecipe(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -539,29 +529,42 @@ export function applyButlerCommands(
 			}
 			case 'preferences.update': {
 				const { ratings: incomingRatings, ...otherPreferences } = command.preferences;
-				let nextPreferences = { ...state.preferences, ...otherPreferences };
-				let nextRecipes = state.recipes;
+				let nextPreferences: AppState['preferences'] = {
+					...state.preferences,
+					...otherPreferences
+				};
 				if (incomingRatings !== undefined) {
-					nextRecipes = state.recipes.map((entry) => ({ ...entry }));
-					let nextRatings = nextPreferences.ratings;
+					let nextRatings = nextPreferences.ratings ? { ...nextPreferences.ratings } : undefined;
+					let recipesCloned = false;
+					let nextRecipes = state.recipes;
 					for (const [recipeId, score] of Object.entries(incomingRatings)) {
-						const normalizedScore = score > 0 ? score : undefined;
-						batchRatings.set(recipeId, normalizedScore);
-						const target = nextRecipes.find((entry) => entry.id === recipeId);
-						if (target) {
-							nextRatings = applyRecipeRating(target, nextRatings, normalizedScore);
-						} else {
-							const placeholder: { id: string; rating?: number } = { id: recipeId };
-							nextRatings = applyRecipeRating(placeholder, nextRatings, normalizedScore);
+						const recipeIndex = nextRecipes.findIndex((item) => item.id === recipeId);
+						if (recipeIndex === -1) {
+							pendingBatchRatings.set(recipeId, score);
+							continue;
 						}
+						pendingBatchRatings.delete(recipeId);
+						if (!recipesCloned) {
+							nextRecipes = nextRecipes.map((item) => ({ ...item }));
+							recipesCloned = true;
+						}
+						nextRatings = applyRecipeRating(
+							nextRecipes[recipeIndex],
+							nextRatings,
+							score > 0 ? score : undefined
+						);
 					}
-					const { ratings: _prevRatings, ...restPreferences } = nextPreferences;
+					const { ratings: _prevRatings, ...preferencesWithoutRatings } = nextPreferences;
 					nextPreferences =
-						nextRatings !== undefined
-							? { ...restPreferences, ratings: nextRatings }
-							: restPreferences;
+						nextRatings && Object.keys(nextRatings).length > 0
+							? { ...preferencesWithoutRatings, ratings: nextRatings }
+							: preferencesWithoutRatings;
+					state = recipesCloned
+						? { ...state, recipes: nextRecipes, preferences: nextPreferences }
+						: { ...state, preferences: nextPreferences };
+				} else {
+					state = { ...state, preferences: nextPreferences };
 				}
-				state = { ...state, recipes: nextRecipes, preferences: nextPreferences };
 				break;
 			}
 			case 'recipe.open':
@@ -572,11 +575,6 @@ export function applyButlerCommands(
 			case 'ui':
 				effects.push(command);
 				break;
-		}
-	}
-	for (const [recipeId, score] of batchRatings) {
-		if (score !== undefined && !deletedRecipeIds.has(recipeId)) {
-			requireId(state.recipes, recipeId);
 		}
 	}
 	if (deductedIngredientNames.size > 0) {
