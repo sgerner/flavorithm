@@ -987,7 +987,14 @@ export function clearPendingJournalRecords(
 }
 
 export function jsonEqual(a: unknown, b: unknown): boolean {
-	if (a === b && (a === null || typeof a !== 'object')) return true;
+	if (
+		a === b &&
+		(a === null ||
+			typeof a !== 'object' ||
+			typeof (a as { toJSON?: unknown }).toJSON !== 'function')
+	) {
+		return true;
+	}
 	if (a && typeof a === 'object' && typeof (a as { toJSON?: unknown }).toJSON === 'function') {
 		a = (a as { toJSON: () => unknown }).toJSON();
 	}
@@ -1010,9 +1017,10 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	}
 	const aObj = a as Record<string, unknown>;
 	const bObj = b as Record<string, unknown>;
+	const aKeys = Object.keys(aObj);
 	let aDefined = 0;
-	for (const k in aObj) {
-		if (!Object.hasOwn(aObj, k)) continue;
+	for (let i = 0; i < aKeys.length; i += 1) {
+		const k = aKeys[i];
 		const av = aObj[k];
 		if (av === undefined) continue;
 		aDefined += 1;
@@ -1020,9 +1028,10 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 		const bv = bObj[k];
 		if (bv === undefined || !jsonEqual(av, bv)) return false;
 	}
+	const bKeys = Object.keys(bObj);
 	let bDefined = 0;
-	for (const k in bObj) {
-		if (Object.hasOwn(bObj, k) && bObj[k] !== undefined) bDefined += 1;
+	for (let i = 0; i < bKeys.length; i += 1) {
+		if (bObj[bKeys[i]] !== undefined) bDefined += 1;
 	}
 	return aDefined === bDefined;
 }
@@ -1046,10 +1055,10 @@ function cloneValue<T>(value: T): T {
 	}
 	const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
 	const source = value as Record<string, unknown>;
-	for (const prop in source) {
-		if (Object.hasOwn(source, prop)) {
-			copy[prop] = cloneValue(source[prop]);
-		}
+	const keys = Object.keys(source);
+	for (let index = 0; index < keys.length; index += 1) {
+		const prop = keys[index];
+		copy[prop] = cloneValue(source[prop]);
 	}
 	return copy as T;
 }
@@ -1059,9 +1068,13 @@ function isIdRecord(item: unknown): item is Record<string, unknown> & { id: stri
 }
 
 function indexedById(items: unknown[]): Map<string, Record<string, unknown>> | null {
-	if (!items.every(isIdRecord)) return null;
-	if (new Set(items.map((item) => item.id)).size !== items.length) return null;
-	return new Map(items.map((item) => [item.id, item]));
+	const map = new Map<string, Record<string, unknown>>();
+	for (let index = 0; index < items.length; index += 1) {
+		const item = items[index];
+		if (!isIdRecord(item) || map.has(item.id)) return null;
+		map.set(item.id, item);
+	}
+	return map;
 }
 
 /**
@@ -1392,16 +1405,10 @@ function mergeKitchenStatesDetailed(
 			return result;
 		}
 		if (Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) {
-			const arrays = [old, mine, theirs];
-			if (
-				arrays.every((items) =>
-					items.every((item) => object(item) && typeof item.id === 'string')
-				) &&
-				arrays.every((items) => new Set(items.map((item) => item.id)).size === items.length)
-			) {
-				const [before, left, right] = arrays.map(
-					(items) => new Map(items.map((item) => [item.id, item]))
-				);
+			const before = indexedById(old);
+			const left = before ? indexedById(mine) : null;
+			const right = left ? indexedById(theirs) : null;
+			if (before && left && right) {
 				const result = [];
 				for (const id of new Set([...right.keys(), ...left.keys(), ...before.keys()])) {
 					const value = merge(before.get(id), left.get(id), right.get(id), `${path}[${id}]`, [
@@ -1692,8 +1699,8 @@ export function derivePostHandoffBase(
 	const isOptionalPreferenceMap = (path: string): boolean =>
 		path === 'kitchen.preferences.ratings' || path === 'kitchen.preferences.reasoning';
 	const derive = (b1: unknown, l1: unknown, b2: unknown, l2: unknown, path: string): unknown => {
-		if (equal(b2, l1)) return b1 === undefined ? undefined : structuredClone(b1);
-		if (equal(l1, b1)) return b2 === undefined ? undefined : structuredClone(b2);
+		if (equal(b2, l1)) return b1 === undefined ? undefined : cloneValue(b1);
+		if (equal(l1, b1)) return b2 === undefined ? undefined : cloneValue(b2);
 		if (
 			(b1 === undefined || object(b1)) &&
 			(b2 === undefined || object(b2)) &&
@@ -1754,7 +1761,7 @@ export function derivePostHandoffBase(
 			}
 		}
 		needsPeerSupersede = true;
-		return b1 === undefined ? undefined : structuredClone(b1);
+		return b1 === undefined ? undefined : cloneValue(b1);
 	};
 	const derived = derive(ownBase, ownLocal, viewState, nextLocal, 'kitchen') as AppState;
 	const base = isKitchenState(derived) ? derived : sanitizeKitchenState(derived);
@@ -2157,8 +2164,8 @@ function composePendingKitchenJournalDetailed(
 	if (ordered.length === 1) {
 		return {
 			ordered,
-			base: cloneValue(ordered[0].pending.base),
-			local: cloneValue(ordered[0].pending.local),
+			base: ordered[0].pending.base,
+			local: ordered[0].pending.local,
 			conflicts: []
 		};
 	}
@@ -2208,8 +2215,8 @@ export function composePendingKitchenJournal(
 	}
 	return {
 		ordered: composed.ordered,
-		base: composed.base,
-		local: composed.local,
+		base: composed.ordered.length === 1 ? cloneValue(composed.base) : composed.base,
+		local: composed.ordered.length === 1 ? cloneValue(composed.local) : composed.local,
 		conflicts
 	};
 }
@@ -2307,7 +2314,7 @@ export function mergePendingKitchenJournal(
 			const localValue = getAtSegments(composedLocal, localConflict.segments);
 			const remoteValue = getAtSegments(remote, localConflict.segments);
 			const peerValue =
-				localConflict.remote === undefined ? undefined : structuredClone(localConflict.remote);
+				localConflict.remote === undefined ? undefined : cloneValue(localConflict.remote);
 			const useCompetingPeerValue =
 				equal(remoteValue, baseValue) &&
 				(baseValue === undefined || equal(localValue, remoteValue));
