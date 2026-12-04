@@ -36,6 +36,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as statusMod from '../src/lib/status.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
@@ -89,7 +90,6 @@ function renderSyncStatusHtml(props: {
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
 		},
-		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
 	runInNewContext(syncStatusServerJs, {
@@ -197,7 +197,7 @@ const pageClientJs = compileHookedClientScript(
 		get butlerOwner() { return \`\${user?.id ?? 'guest'}:\${user?.householdId ?? ''}\`; },
 		get syncBannerError() { return syncErrors || (sessionExpired ? SESSION_EXPIRED_MESSAGE : ''); },
 		get kitchenSync() { return kitchenSync; },
-		get toast() { return toast; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
 		request,
 		refreshAuth,
 		reconnectKitchen,
@@ -468,6 +468,7 @@ async function mountManagedHarness(options: {
 		'@lucide/svelte': iconProxy,
 		'./BasilAvatar.svelte': noopComponent,
 		'./ChatMarkdown.svelte': noopComponent,
+		'./StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
@@ -498,6 +499,7 @@ async function mountManagedHarness(options: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -509,6 +511,7 @@ async function mountManagedHarness(options: {
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -693,6 +696,7 @@ async function mountManagedHarness(options: {
 			for (const cleanup of cleanups) cleanup();
 			for (const destroy of destroyCallbacks) destroy();
 			disposeRoot();
+			statusMod.resetStatus();
 		}
 	};
 }
@@ -1165,10 +1169,18 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		assert.deepEqual(assignedUrls, []);
 
 		const expiredBanner = harness.renderSyncBanner();
+		assert.match(expiredBanner, /role="status" aria-live="polite" aria-atomic="true"/);
 		assert.match(expiredBanner, /Session expired · Changes saved on this device/);
 		assert.match(expiredBanner, /Sign in to sync/);
 		assert.match(expiredBanner, /Back up my changes/);
 		assert.doesNotMatch(expiredBanner, /Retry sync/);
+
+		// Persistent Undo toast (#119) stays owned by Alice while sessionExpired holds tab state, then clears on renewal
+		statusMod.notifyStatus('Olive oil removed.', () => {});
+		assert.equal(
+			statusMod.statusStore.state.toast?.owner,
+			`${userAlice.id}:${userAlice.householdId}`
+		);
 
 		// Starting sign-in renewal commits inline edits into the journal, clears tab state, and navigates to /auth/login
 		page.startSessionRenewal();
@@ -1176,6 +1188,7 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 
 		assert.deepEqual(assignedUrls, ['/auth/login']);
 		assert.equal(page.user, null);
+		assert.equal(statusMod.statusStore.state.toast, null);
 		assert.equal(page.sessionExpired, false);
 		assert.equal(page.editingRecipe, null);
 		assert.equal(page.importSession.text, '');
@@ -1289,8 +1302,13 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 		} as never);
 		assert.equal(crossAccountPut.status, 409);
 
-		// Stage an offline edit and open drafts/ButlerChat under Alice
+		// Stage an offline edit, Undo toast (#119), and open drafts/ButlerChat under Alice
 		harness.setOnline(false);
+		statusMod.notifyStatus('Truffles removed.', () => {});
+		assert.equal(
+			statusMod.statusStore.state.toast?.owner,
+			`${realAlice.id}:${realAlice.householdId}`
+		);
 		page.kitchen.shopping = [
 			{
 				id: 'alice-private-item',
@@ -1333,6 +1351,11 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 		assert.equal(butler.open, false, 'switching SSO account closes ButlerChat');
 		assert.equal(butler.messages.length, 0, 'switching SSO account clears ButlerChat transcript');
 		assert.equal(butler.draft, '', 'switching SSO account clears ButlerChat draft');
+		assert.equal(
+			statusMod.statusStore.state.toast,
+			null,
+			'switching SSO account clears prior Undo toast'
+		);
 
 		// Alice's durable journal entry remains safely scoped to Alice's key in localStorage
 		const aliceJournalPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(realAlice.id)}:${encodeURIComponent(realAlice.householdId)}:`;
@@ -1447,11 +1470,19 @@ test('AI provider credential errors (#101 409/502/503 and bare local 401) never 
 						code: 'chatgpt_refresh_failed'
 					}
 				},
-				// Structured JSON 401 with a provider code (not session_expired / 'Authentication required')
+				// Structured JSON 401 with a provider/account reauth code (not session_expired / 'Authentication required')
 				{
 					status: 401,
 					code: 'provider_auth',
 					body: { error: 'Upstream model rejected credentials.', code: 'provider_auth' }
+				},
+				{
+					status: 401,
+					code: 'chatgpt_account_reauth_required',
+					body: {
+						error: 'Reconnect this ChatGPT account to continue.',
+						code: 'chatgpt_account_reauth_required'
+					}
 				}
 			];
 			if (authMode === 'local') {

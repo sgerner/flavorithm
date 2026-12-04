@@ -59,7 +59,14 @@
 		scanIngredientsLabel
 	} from '#lib/action-labels.ts';
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
-	import { calendarDayScrollLeft, weekOffsetFromStarts } from '#lib/planner.ts';
+	import {
+		calendarDayScrollLeft,
+		defaultPlannerMealDate,
+		mealMatchesSnapshot,
+		minPlannerMealDate,
+		visibleCalendarDayDate,
+		weekOffsetFromStarts
+	} from '#lib/planner.ts';
 	import { flip } from 'svelte/animate';
 	import {
 		ArrowRight,
@@ -96,8 +103,8 @@
 		Menu,
 		RefreshCw
 	} from '@lucide/svelte';
-	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
-	import { createInitialState, createNewUserState, defaultPreferences } from '#lib/data.ts';
+	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
+	import { createInitialState, createNewUserState } from '#lib/data.ts';
 	import {
 		SCAN_PHOTO_ACCEPT,
 		applyGenerateGuestFilters,
@@ -106,6 +113,7 @@
 		isSupportedScanPhotoType,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
+		type GenerateGuestFilters,
 		type PendingAIContinuation
 	} from '#lib/ai-continuation.ts';
 	import {
@@ -154,11 +162,26 @@
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		COMPLEXITY_VALUES,
+		COOKING_TIME_OPTIONS,
+		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
+		MAX_ALLERGIES_LENGTH,
+		createGenerateDraft,
+		dietLabel,
 		evaluateRecipeConflicts,
+		hasActiveDiet,
+		hasActiveDietaryRestrictions,
+		mergeGeneratePreferences,
+		normalizeAllergies,
+		normalizeComplexityOption,
+		normalizeCookingTimeOption,
 		normalizeDiet,
+		normalizeDietOption,
 		rankPantryRecipes,
-		rankRecipes
+		rankRecipes,
+		type CookingTimeOption,
+		type DietValue
 	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
@@ -190,9 +213,26 @@
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
+	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import AIConnection from '#lib/components/AIConnection.svelte';
 	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import {
+		announce,
+		announceDeferred,
+		dismissToast,
+		formatPantryStatus,
+		formatRecipeStatus,
+		formatShoppingStatus,
+		formatWebSearchStatus,
+		handleToastWindowFocusIn,
+		isFocusInToast,
+		notifyStatus,
+		runToastUndo,
+		setStatusDomEnv,
+		statusStore,
+		trackToastClearance
+	} from '#lib/status.ts';
 	import {
 		appendDictatedText,
 		isVoiceDialog,
@@ -290,6 +330,7 @@
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
 	let showHiddenRecipes = $state(false);
+	let hasSearchedOnline = $state(false);
 	let lastActivePill = $state<'filter' | 'hidden'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
@@ -345,6 +386,7 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		announceRecipeFilter(false);
 	}
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
@@ -368,12 +410,17 @@
 			filterOverflow = measureFilterTabsOverflow(null);
 		}
 	});
-	let toast = $state('');
-	let toastUndo = $state<(() => void) | null>(null);
-	let toastActionLabel = $state('Undo');
-	let toastVersion = 0;
-	let toastReturnFocus: HTMLElement | null = null;
-	let activeToastNode: HTMLElement | null = null;
+	setStatusDomEnv({
+		get document() {
+			return typeof document !== 'undefined' ? document : undefined;
+		},
+		get window() {
+			return typeof window !== 'undefined' ? window : undefined;
+		},
+		get ResizeObserver() {
+			return typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined;
+		}
+	});
 	let exporting = $state(false);
 	let busy = $state(false);
 	let scanBusy = $state(false);
@@ -423,16 +470,49 @@
 		taste: 'Recipe preferences',
 		search: 'Find recipes online'
 	};
-	let quizTime = $state(45);
+	let quizTime = $state<CookingTimeOption>(45);
 	let quizComplexity = $state('Easy');
 	let quizCuisines = $state<string[]>([]);
-	let quizDiet = $state('none');
+	let quizDiet = $state<DietValue>('none');
 	let quizAllergies = $state('');
+	let quizDietaryOpen = $state(false);
+	let generateMaxTime = $state<CookingTimeOption>(45);
+	let generateDiet = $state<DietValue>('none');
+	let generateAllergies = $state('');
+	let generateDraftReady = false;
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
 	let lastModal = '';
+	function syncGenerateDraft(overrides?: GenerateGuestFilters) {
+		const nextDraft = createGenerateDraft(kitchen.preferences);
+		if (overrides) {
+			const merged = applyGenerateGuestFilters({ ...nextDraft }, overrides);
+			nextDraft.maxTime = normalizeCookingTimeOption(merged.maxTime);
+			nextDraft.diet = normalizeDietOption(merged.diet);
+			nextDraft.allergies = normalizeAllergies(merged.allergies);
+		}
+		generateMaxTime = nextDraft.maxTime;
+		generateDiet = nextDraft.diet;
+		generateAllergies = nextDraft.allergies;
+		generateDraftReady = true;
+	}
+	function resetGenerateDraft() {
+		generateDraftReady = false;
+		const nextDraft = createGenerateDraft(kitchen.preferences);
+		generateMaxTime = nextDraft.maxTime;
+		generateDiet = nextDraft.diet;
+		generateAllergies = nextDraft.allergies;
+	}
 	$effect(() => {
 		if (modal !== lastModal) {
+			if (modal === 'generate' && !generateDraftReady) {
+				syncGenerateDraft();
+			} else if (lastModal === 'generate' && modal !== 'generate') {
+				generateDraftReady = false;
+			}
+			if (modal === 'onboarding') {
+				quizDietaryOpen = quizDiet !== 'none' || Boolean(quizAllergies.trim());
+			}
 			lastModal = modal;
 			formSubmitted = false;
 		}
@@ -448,13 +528,21 @@
 		'American'
 	];
 	function openOnboarding() {
-		quizTime = kitchen.preferences.maxTime;
-		quizComplexity = kitchen.preferences.complexity;
+		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
+		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
-		quizDiet = normalizeDiet(kitchen.preferences.diet);
-		quizAllergies = kitchen.preferences.allergies;
+		quizDiet = normalizeDietOption(kitchen.preferences.diet);
+		quizAllergies = normalizeAllergies(kitchen.preferences.allergies);
+		quizDietaryOpen = hasActiveDietaryRestrictions(kitchen.preferences);
 		formSubmitted = false;
 		modal = 'onboarding';
+	}
+	function openGenerate(overrides?: GenerateGuestFilters) {
+		syncGenerateDraft(overrides);
+		formSubmitted = false;
+		error = '';
+		mobileNav = false;
+		modal = 'generate';
 	}
 	function openAuthentication() {
 		if (installationAuthMode === 'oidc') {
@@ -481,6 +569,11 @@
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
 		resetMealDialogState();
+		weekOffset = 0;
+		plannerVisited = false;
+		plannerScrollByWeek.clear();
+		pendingPlannerScrollDate = '';
+		calendarScrollPendingToken = 0;
 		pantryDraft = null;
 		editingShoppingId = '';
 		editingShoppingDraft = null;
@@ -522,6 +615,9 @@
 		user = null;
 		sessionExpired = false;
 		quarantinedSync = false;
+		syncStatusOwner(true);
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
 		resetAccountForms(null);
 		kitchen = createInitialState();
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
@@ -550,6 +646,9 @@
 		user = null;
 		sessionExpired = false;
 		quarantinedSync = false;
+		syncStatusOwner(true);
+		editingRecipe = null;
+		editingRecipeMode = 'edit';
 		resetAccountForms(null);
 		inviteCode = '';
 		currentInviteId = '';
@@ -655,7 +754,7 @@
 			complexity: quizComplexity,
 			cuisines: [...quizCuisines],
 			diet: normalizeDiet(quizDiet),
-			allergies: quizAllergies.trim(),
+			allergies: normalizeAllergies(quizAllergies).trim(),
 			onboardingStatus: 'completed'
 		});
 		completePostSetupSurface();
@@ -678,6 +777,7 @@
 	let voiceModel = $state('');
 	let voiceApiKey = $state('');
 	let localVoiceAvailable = $state(false);
+	let localVoiceChecking = $state(false);
 	let voiceState = $state<VoiceState>('idle');
 	let voiceStarting = $state(false);
 	let voiceRetained = $state(false);
@@ -711,6 +811,7 @@
 			voiceProvider = 'auto';
 			voiceModel = '';
 			localVoiceAvailable = false;
+			localVoiceChecking = false;
 			probedVoiceOwner = '';
 		});
 		if (owner) {
@@ -734,6 +835,7 @@
 		const owner = voiceOwner;
 		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
 		let aborted = false;
+		localVoiceChecking = true;
 		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
 		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
 			.then((r) => (r.ok ? r.json() : null))
@@ -746,10 +848,12 @@
 			.finally(() => {
 				if (!aborted && user?.id === owner) {
 					probedVoiceOwner = owner;
+					localVoiceChecking = false;
 				}
 			});
 		return () => {
 			aborted = true;
+			localVoiceChecking = false;
 			controller?.abort();
 		};
 	});
@@ -931,14 +1035,19 @@
 	let weekOffset = $state(0);
 	let calendarGrid = $state<HTMLDivElement | undefined>();
 	let previousPage = '';
+	let plannerVisited = false;
+	const plannerScrollByWeek = new Map<number, number>();
 	let pendingPlannerScrollDate = '';
 	let calendarScrollToken = 0;
+	let calendarScrollPendingToken = 0;
 	let cookedHistoryLimit = $state(COOKED_HISTORY_PAGE_SIZE);
 	let mealDate = $state('');
 	let mealSlot = $state('Dinner');
 	let plannedServings = $state<number | null>(2);
 	let pickingForSlot = $state(false);
 	let editingMealId = $state('');
+	let editingMealRecipeId = $state('');
+	let editingMealOriginalDate = $state('');
 	let cookingMealId = $state('');
 	let cookingRecipeId = $state('');
 	let cookingServings = $state<number | null>(2);
@@ -964,7 +1073,18 @@
 	let deletePassword = $state('');
 	let resetToken = $state('');
 	let mealDateError = $derived(
-		formSubmitted && (modal === 'plan' || modal === 'editMeal') ? validateMealDate(mealDate) : ''
+		formSubmitted && (modal === 'plan' || modal === 'editMeal')
+			? validateMealDate(
+					mealDate,
+					modal === 'editMeal'
+						? minPlannerMealDate(
+								dateKey(new Date()),
+								editingMealOriginalDate ||
+									kitchen.meals.find((item) => item.id === editingMealId)?.date
+							)
+						: minPlannerMealDate(dateKey(new Date()))
+				)
+			: ''
 	);
 	let mealServingsError = $derived(
 		formSubmitted && (modal === 'plan' || modal === 'editMeal')
@@ -1090,6 +1210,7 @@
 			if (nextUser) kitchen = createNewUserState();
 		}
 		user = nextUser;
+		if (changedIdentity) syncStatusOwner(true);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
 			renewManagedSession({ status: 401 });
@@ -1364,6 +1485,7 @@
 		const editedId = draft.id;
 		pantryDraft = null;
 		if (!restoreFocus) return;
+		if (!visiblePantry.length) announcePantryFilter();
 		await tick();
 		document
 			.querySelector<HTMLButtonElement>(
@@ -1396,6 +1518,7 @@
 	function removePantryItem(item: AppState['pantry'][number]) {
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
+		if (!visiblePantry.length) announcePantryFilter();
 	}
 	function resetPantryFilters() {
 		pantryQuery = '';
@@ -1425,9 +1548,43 @@
 				.filter(Boolean)
 		)
 	);
+	function currentRecipeStatus() {
+		const hasSavedRecipes = kitchen.recipes.some(
+			(r) => r.saved && (showHiddenRecipes || !r.hidden)
+		);
+		return formatRecipeStatus(recipes.length, page, hasSavedRecipes, activeRecipeFilters);
+	}
+	function announceRecipeFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentRecipeStatus(), 300);
+		else announce(currentRecipeStatus());
+	}
+	function currentPantryStatus() {
+		const hasSearchOrCategory =
+			pantryQuery.trim().length > 0 || pantryCategory.trim().toLowerCase() !== 'all';
+		return formatPantryStatus(
+			visiblePantry.length,
+			kitchen.pantry.length,
+			pantryFilter,
+			hasSearchOrCategory
+		);
+	}
+	function announcePantryFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentPantryStatus(), 300);
+		else announce(currentPantryStatus());
+	}
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
 	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
 	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
+	function announceShoppingFilter() {
+		announce(
+			formatShoppingStatus(
+				visibleShopping.length,
+				kitchen.shopping.length,
+				checkedCount,
+				shoppingFilter
+			)
+		);
+	}
 	let week = $derived.by(() => {
 		const d = new Date();
 		d.setHours(12, 0, 0, 0);
@@ -1510,133 +1667,36 @@
 	function dateKey(date: Date) {
 		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 	}
-	function isInsideToast(node: unknown): boolean {
-		if (!node || typeof node !== 'object') return false;
-		if (
-			activeToastNode &&
-			(node === activeToastNode ||
-				(typeof activeToastNode.contains === 'function' && activeToastNode.contains(node as Node)))
-		) {
-			return true;
-		}
-		const candidate = node as { closest?: (selector: string) => unknown };
-		return typeof candidate.closest === 'function' && Boolean(candidate.closest('.toast'));
+	let statusOwner = $derived(`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`);
+	function syncStatusOwner(resetState = false) {
+		if (resetState) statusStore.reset();
+		statusStore.setOwner(statusOwner);
 	}
-	function isFocusInToast(eventTarget?: unknown): boolean {
-		if (isInsideToast(eventTarget)) return true;
-		const active = typeof document !== 'undefined' ? document.activeElement : null;
-		return isInsideToast(active);
-	}
-	function rememberToastReturnFocus(candidate: unknown) {
-		if (!candidate || typeof candidate !== 'object') return;
-		if (typeof document !== 'undefined') {
-			if (candidate === document.body || candidate === document.documentElement) return;
-		}
-		if (isInsideToast(candidate)) return;
-		const element = candidate as HTMLElement;
-		if (typeof element.focus === 'function') {
-			toastReturnFocus = element;
-		}
-	}
-	function canRestoreFocus(target: HTMLElement | null | undefined): target is HTMLElement {
-		if (!target || !target.isConnected || typeof target.focus !== 'function') return false;
-		if ((target as HTMLElement & { inert?: boolean }).inert) return false;
-		if (typeof target.hasAttribute === 'function' && target.hasAttribute('inert')) return false;
-		if (typeof target.closest === 'function' && target.closest('[inert]')) return false;
-		if ((target as HTMLButtonElement).disabled) return false;
-		return true;
-	}
-	function dismissToast(forceRestoreFocus = false, restoreFromBody = false) {
-		const active = typeof document !== 'undefined' ? document.activeElement : null;
-		const shouldRestoreFocus =
-			Boolean(toast) &&
-			(forceRestoreFocus ||
-				isInsideToast(active) ||
-				(restoreFromBody &&
-					typeof document !== 'undefined' &&
-					(active === document.body || active === document.documentElement)));
-		const returnTarget = toastReturnFocus;
-		toast = '';
-		toastUndo = null;
-		toastActionLabel = 'Undo';
-		toastReturnFocus = null;
-		toastVersion++;
-		if (!activeToastNode && typeof document !== 'undefined') {
-			document.documentElement?.style?.removeProperty?.('--toast-clearance');
-		}
-		if (shouldRestoreFocus && canRestoreFocus(returnTarget)) {
-			returnTarget.focus({ preventScroll: true });
-		}
-	}
-	function trackToastClearance(node: HTMLElement, _message?: string) {
-		activeToastNode = node;
-		const syncClearance = () => {
-			if (activeToastNode !== node || typeof document === 'undefined') return;
-			const rectHeight =
-				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
-			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
-			if (!(height > 0)) return;
-			const computedBottom =
-				typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-					? Number.parseFloat(window.getComputedStyle(node).bottom)
-					: Number.NaN;
-			const bottom = Number.isFinite(computedBottom) ? Math.max(0, computedBottom) : 25;
-			document.documentElement?.style?.setProperty?.(
-				'--toast-clearance',
-				`${Math.ceil(height + bottom + 12)}px`
-			);
-		};
-		const onToastFocusIn = (event: FocusEvent) => {
-			rememberToastReturnFocus(event.relatedTarget);
-		};
-		syncClearance();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncClearance()) : null;
-		observer?.observe(node);
-		node.addEventListener?.('focusin', onToastFocusIn);
-		if (typeof window !== 'undefined') window.addEventListener?.('resize', syncClearance);
-		return {
-			update() {
-				syncClearance();
-			},
-			destroy() {
-				observer?.disconnect();
-				node.removeEventListener?.('focusin', onToastFocusIn);
-				if (typeof window !== 'undefined') window.removeEventListener?.('resize', syncClearance);
-				if (activeToastNode === node) {
-					activeToastNode = null;
-					if (typeof document !== 'undefined') {
-						document.documentElement?.style?.removeProperty?.('--toast-clearance');
+	$effect.pre(() => {
+		statusStore.setOwner(statusOwner);
+	});
+	function notify(
+		message: string,
+		undo?: () => void,
+		actionLabelOrOptions: string | { actionLabel?: string; owner?: string } = 'Undo'
+	) {
+		const actionLabel =
+			typeof actionLabelOrOptions === 'string'
+				? actionLabelOrOptions
+				: (actionLabelOrOptions.actionLabel ?? 'Undo');
+		const owner =
+			typeof actionLabelOrOptions === 'string'
+				? statusOwner
+				: (actionLabelOrOptions.owner ?? statusOwner);
+		if (owner === statusOwner) statusStore.setOwner(statusOwner);
+		notifyStatus(
+			message,
+			undo
+				? () => {
+						if (owner === statusOwner) undo();
 					}
-				}
-			}
-		};
-	}
-	function notify(message: string, undo?: () => void, actionLabel = 'Undo') {
-		if (typeof document !== 'undefined') {
-			rememberToastReturnFocus(document.activeElement);
-		}
-		toast = message;
-		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
-		toastActionLabel = undo ? actionLabel : 'Undo';
-		toastUndo = undo
-			? () => {
-					const restoreTarget = isFocusInToast() ? toastReturnFocus : null;
-					dismissToast();
-					if (owner === `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`) undo();
-					if (!toast && canRestoreFocus(restoreTarget)) {
-						restoreTarget.focus({ preventScroll: true });
-					}
-				}
-			: null;
-		const version = ++toastVersion;
-		setTimeout(
-			() => {
-				if (toastVersion === version) {
-					dismissToast();
-				}
-			},
-			undo ? 10000 : 4200
+				: undefined,
+			{ owner, actionLabel }
 		);
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
@@ -1846,11 +1906,20 @@
 		previousPage = currentPage;
 		if (!enteringPlanner) return;
 		if (pendingPlannerScrollDate) {
+			plannerVisited = true;
 			pendingPlannerScrollDate = '';
 			return;
 		}
-		if (untrack(() => weekOffset === 0)) {
-			void scrollCalendarToDate(dateKey(new Date()), true);
+		const currentOffset = untrack(() => weekOffset);
+		if (!plannerVisited) {
+			plannerVisited = true;
+			if (currentOffset === 0) {
+				void scrollCalendarToDate(dateKey(new Date()), true);
+			}
+			return;
+		}
+		if (plannerScrollByWeek.has(currentOffset)) {
+			void restoreCalendarScroll(currentOffset);
 		}
 	});
 	let stateEtag: string | null = null;
@@ -2073,6 +2142,7 @@
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
 					user = null;
+					syncStatusOwner();
 					kitchenSync?.clearContext();
 					try {
 						safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
@@ -2086,6 +2156,7 @@
 					clearHouseholdViewState();
 					kitchen = createNewUserState();
 					user = nextUser;
+					syncStatusOwner(true);
 					showStarter = false;
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
@@ -2164,6 +2235,7 @@
 							clearHouseholdViewState();
 							kitchen = createNewUserState();
 							user = cached;
+							syncStatusOwner(true);
 							showStarter = false;
 							kitchenLoaded = true;
 							kitchenSync?.restore(cached);
@@ -2363,9 +2435,17 @@
 		});
 	}
 	function navigate(id: string) {
+		if (page === 'planner' && id !== 'planner') {
+			recordCalendarScroll();
+		}
 		commitInlineEdits();
 		page = id;
 		mobileNav = false;
+		if ((id === 'discover' || id === 'saved') && recipes.length === 0) {
+			announceRecipeFilter(false);
+		} else if (id === 'pantry' && visiblePantry.length === 0) {
+			announcePantryFilter();
+		}
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -2473,6 +2553,7 @@
 					stateEtag = null;
 					kitchen = initialKitchen;
 					user = nextUser;
+					syncStatusOwner(true);
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
 					saveLastAccount(nextUser);
@@ -2502,9 +2583,6 @@
 					kitchenSync?.failLoad(message);
 				}
 			});
-			if (!isRegister && pendingAIContinuation?.kind === 'generate') {
-				applyGenerateGuestFilters(kitchen.preferences, pendingAIContinuation.guestFilters);
-			}
 			syncing = false;
 			if (stateLoaded) {
 				await refreshConnections().catch(() =>
@@ -2569,6 +2647,9 @@
 			user = null;
 			sessionExpired = false;
 			quarantinedSync = false;
+			syncStatusOwner(true);
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
 			resetAccountForms(null);
 			inviteCode = '';
 			currentInviteId = '';
@@ -2597,6 +2678,7 @@
 
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
+		generateDraftReady = false;
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 	}
@@ -3121,7 +3203,7 @@
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
-				modal = 'generate';
+				openGenerate(continuation.guestFilters);
 				break;
 			case 'butler': {
 				const recipe = continuation.recipeId
@@ -3172,6 +3254,7 @@
 				break;
 			case 'generate':
 				prompt = continuation.prompt;
+				resetGenerateDraft();
 				modal = '';
 				break;
 			case 'butler': {
@@ -3266,17 +3349,23 @@
 		if (modal === 'generate' || modal === 'search') error = message;
 		notify(message);
 	}
-	async function ai(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) {
+	async function ai(
+		action: string,
+		extra: Record<string, unknown> = {},
+		signal?: AbortSignal,
+		preferencesOverride?: Preferences
+	) {
 		const isSearch = action === 'search';
-		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
+		const activePreferences = preferencesOverride ?? kitchen.preferences;
+		const useHost = !isSearch && Boolean(chatGPT.host && !activePreferences.usePersonalAI);
 		const activePantry = kitchen.pantry.filter(
 			(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
 		);
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
 				preferences: {
-					...kitchen.preferences,
-					diet: normalizeDiet(kitchen.preferences.diet)
+					...activePreferences,
+					diet: normalizeDiet(activePreferences.diet)
 				},
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
@@ -3611,10 +3700,11 @@
 				dictateRecipe();
 				break;
 			case 'generate':
-				modal = 'generate';
+				openGenerate();
 				break;
 			case 'search':
 				if (capabilities.recipeSearch) {
+					if (!searchResults.length) hasSearchedOnline = false;
 					modal = 'search';
 					error = '';
 				} else {
@@ -3631,21 +3721,38 @@
 		event?.preventDefault();
 		if (busy) return;
 		const currentPrompt = prompt;
-		const guestFilters = !user
-			? captureGenerateGuestFilters(kitchen.preferences, defaultPreferences)
-			: undefined;
+		const baselineDraft = createGenerateDraft(kitchen.preferences);
+		const activeDraft = generateDraftReady
+			? {
+					maxTime: generateMaxTime,
+					diet: generateDiet,
+					allergies: generateAllergies
+				}
+			: baselineDraft;
+		const guestFilters = captureGenerateGuestFilters(activeDraft, baselineDraft);
 		if (!(await needAI())) {
-			recordAIContinuation({ kind: 'generate', prompt: currentPrompt, guestFilters });
+			recordAIContinuation({
+				kind: 'generate',
+				prompt: currentPrompt,
+				...(guestFilters ? { guestFilters } : {})
+			});
 			return;
 		}
+		const generationPreferences = generateDraftReady
+			? mergeGeneratePreferences(kitchen.preferences, activeDraft)
+			: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				};
 		const current = startAIRequest();
 		busy = true;
 		error = '';
 		try {
-			const result = await ai('generate', {}, current.signal);
+			const result = await ai('generate', {}, current.signal, generationPreferences);
 			if (current.signal.aborted) return;
 			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
 			prompt = '';
+			resetGenerateDraft();
 			modal = '';
 			page = 'discover';
 			priorityPantryIds = [];
@@ -3734,6 +3841,7 @@
 		scanController = currentController;
 		const owner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
 		scanBusy = true;
+		announce('Scanning photo for ingredients…');
 		try {
 			const image = await prepareAIPhoto(file, { signal: currentController.signal });
 			const result = await ai('vision', { image }, currentController.signal);
@@ -4185,17 +4293,66 @@
 		if (start === value && Number.isNaN(new Date(`${value}T12:00:00`).getTime())) return weekOffset;
 		return weekOffsetFromStarts(start, weekStartForDate(dateKey(today)));
 	}
+	function scrollCalendarElementToLeft(container: HTMLElement, left: number, instant: boolean) {
+		if (typeof container.scrollTo === 'function') {
+			container.scrollTo({
+				left,
+				behavior: instant || prefersReducedMotion() ? 'instant' : 'smooth'
+			});
+		}
+		if (instant || prefersReducedMotion() || typeof container.scrollTo !== 'function') {
+			container.scrollLeft = left;
+		}
+	}
+	function recordCalendarScroll() {
+		if (
+			calendarScrollPendingToken !== 0 ||
+			page !== 'planner' ||
+			!calendarGrid?.isConnected ||
+			calendarGrid.scrollWidth <= calendarGrid.clientWidth
+		) {
+			return;
+		}
+		plannerScrollByWeek.set(weekOffset, calendarGrid.scrollLeft);
+	}
+	const HORIZONTAL_CALENDAR_MEDIA =
+		'(max-width: 900px), (max-height: 500px) and (orientation: landscape)';
+	async function restoreCalendarScroll(targetOffset: number) {
+		const token = ++calendarScrollToken;
+		calendarScrollPendingToken = token;
+		await tick();
+		if (token !== calendarScrollToken) return;
+		calendarScrollPendingToken = 0;
+		if (
+			page !== 'planner' ||
+			weekOffset !== targetOffset ||
+			!calendarGrid?.isConnected ||
+			typeof window === 'undefined' ||
+			typeof window.matchMedia !== 'function' ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
+			calendarGrid.scrollWidth <= calendarGrid.clientWidth
+		) {
+			return;
+		}
+		const savedLeft = plannerScrollByWeek.get(targetOffset);
+		if (savedLeft === undefined) return;
+		const maxLeft = Math.max(0, calendarGrid.scrollWidth - calendarGrid.clientWidth);
+		const clampedLeft = Math.max(0, Math.min(savedLeft, maxLeft));
+		plannerScrollByWeek.set(targetOffset, clampedLeft);
+		scrollCalendarElementToLeft(calendarGrid, clampedLeft, true);
+	}
 	async function scrollCalendarToDate(targetDate: string, instant = false) {
 		const token = ++calendarScrollToken;
+		calendarScrollPendingToken = token;
 		await tick();
+		if (token !== calendarScrollToken) return;
+		calendarScrollPendingToken = 0;
 		if (
-			token !== calendarScrollToken ||
 			page !== 'planner' ||
 			!calendarGrid?.isConnected ||
 			typeof window === 'undefined' ||
 			typeof window.matchMedia !== 'function' ||
-			!window.matchMedia('(max-width: 900px), (max-height: 500px) and (orientation: landscape)')
-				.matches ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
 			calendarGrid.scrollWidth <= calendarGrid.clientWidth
 		) {
 			return;
@@ -4224,14 +4381,63 @@
 			scrollWidth: calendarGrid.scrollWidth,
 			clientWidth: calendarGrid.clientWidth
 		});
-		calendarGrid.scrollTo({
-			left,
-			behavior: instant || prefersReducedMotion() ? 'instant' : 'smooth'
-		});
+		plannerScrollByWeek.set(weekOffset, left);
+		scrollCalendarElementToLeft(calendarGrid, left, instant);
+	}
+	function stepWeek(delta: number) {
+		weekOffset += delta;
+		if (weekOffset === 0) {
+			void scrollCalendarToDate(dateKey(new Date()), true);
+		} else {
+			plannerScrollByWeek.delete(weekOffset);
+			calendarScrollToken++;
+			calendarScrollPendingToken = 0;
+		}
 	}
 	function showCurrentWeek() {
 		weekOffset = 0;
-		void scrollCalendarToDate(dateKey(new Date()));
+		void scrollCalendarToDate(dateKey(new Date()), true);
+	}
+	function readVisibleCalendarDate(): string | undefined {
+		if (
+			page !== 'planner' ||
+			!calendarGrid?.isConnected ||
+			typeof window === 'undefined' ||
+			typeof window.matchMedia !== 'function' ||
+			!window.matchMedia(HORIZONTAL_CALENDAR_MEDIA).matches ||
+			calendarGrid.scrollWidth <= calendarGrid.clientWidth
+		) {
+			return undefined;
+		}
+		const gridRect = calendarGrid.getBoundingClientRect();
+		const styles = window.getComputedStyle(calendarGrid);
+		const scrollPaddingStart =
+			Number.parseFloat(styles.scrollPaddingInlineStart) ||
+			Number.parseFloat(styles.scrollPaddingLeft) ||
+			0;
+		const days = Array.from(calendarGrid.querySelectorAll<HTMLElement>('.calendar-day'))
+			.map((day) => ({
+				date: day.dataset.date || '',
+				dayLeft: day.getBoundingClientRect().left
+			}))
+			.filter((day) => Boolean(day.date));
+		return visibleCalendarDayDate({
+			days,
+			gridLeft: gridRect.left,
+			clientLeft: calendarGrid.clientLeft,
+			scrollPaddingStart,
+			scrollWidth: calendarGrid.scrollWidth,
+			clientWidth: calendarGrid.clientWidth
+		});
+	}
+	function resolveDefaultPlannerDate(today = new Date()): string {
+		const todayKey = dateKey(today);
+		const weekStart = week[0] ? dateKey(week[0]) : todayKey;
+		return defaultPlannerMealDate({
+			visibleDate: readVisibleCalendarDate(),
+			weekStart,
+			todayKey
+		});
 	}
 	function resetMealDialogState() {
 		pickingForSlot = false;
@@ -4239,6 +4445,8 @@
 		mealSlot = 'Dinner';
 		plannedServings = 2;
 		editingMealId = '';
+		editingMealRecipeId = '';
+		editingMealOriginalDate = '';
 		cookingMealId = '';
 		cookingRecipeId = '';
 		cookingServings = 2;
@@ -4284,9 +4492,9 @@
 		}
 		return { meal: target, error: '' };
 	}
-	function hasValidMealForm(servings: number | null): servings is number {
+	function hasValidMealForm(servings: number | null, minDate?: string): servings is number {
 		return (
-			!validateMealDate(mealDate) &&
+			!validateMealDate(mealDate, minDate) &&
 			!validatePlannedServings(servings) &&
 			typeof servings === 'number'
 		);
@@ -4412,6 +4620,9 @@
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
 		pruneEditingShoppingState();
+		if (page === 'planner') {
+			recordCalendarScroll();
+		}
 		selected = null;
 		page = 'shopping';
 		notify(
@@ -4430,7 +4641,7 @@
 			mealDate = slotTarget.date;
 			mealSlot = slotTarget.slot;
 		} else {
-			mealDate = dateKey(new Date());
+			mealDate = resolveDefaultPlannerDate();
 			mealSlot = 'Dinner';
 		}
 		modal = 'pickRecipe';
@@ -4461,49 +4672,88 @@
 			});
 			return;
 		}
-		planRecipe(recipe, recipe.servings);
+		planRecipe(recipe, recipe.servings, mealDate || undefined);
 	}
-	function planRecipe(r: Recipe, servings = r.servings) {
+	function planRecipe(r: Recipe, servings = r.servings, initialDate?: string) {
+		const nextDate = initialDate || resolveDefaultPlannerDate();
 		resetMealDialogState();
 		plannedServings = servings;
 		selected = r;
-		mealDate = dateKey(new Date());
+		mealDate = nextDate;
 		mealSlot = 'Dinner';
 		formSubmitted = false;
 		modal = 'plan';
 	}
 	function editPlannedMeal(meal: Meal) {
-		if (meal.completedAt) return;
+		const current = kitchen.meals.find((item) => item.id === meal.id) ?? meal;
+		if (meal.completedAt || current.completedAt) return;
 		resetMealDialogState();
-		editingMealId = meal.id;
-		mealDate = meal.date;
-		mealSlot = meal.slot;
-		plannedServings = meal.servings;
+		editingMealId = current.id;
+		editingMealRecipeId = current.recipeId;
+		editingMealOriginalDate = current.date;
+		mealDate = current.date;
+		mealSlot = current.slot;
+		plannedServings = current.servings;
 		formSubmitted = false;
 		modal = 'editMeal';
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
-		if (!meal || !isMealSlot(mealSlot)) return;
-		if (!hasValidMealForm(plannedServings)) {
+		if (!meal) return;
+		if (meal.completedAt) {
+			formSubmitted = false;
+			resetMealDialogState();
+			if (modal === 'editMeal') modal = '';
+			notify('This meal was already marked cooked.');
+			return;
+		}
+		const nextRecipeId = editingMealRecipeId || meal.recipeId;
+		if (!isMealSlot(mealSlot) || !kitchen.recipes.some((recipe) => recipe.id === nextRecipeId)) {
+			return;
+		}
+		const minDate = minPlannerMealDate(dateKey(new Date()), meal.date);
+		if (!hasValidMealForm(plannedServings, minDate)) {
 			await focusInvalidMealField();
 			return;
 		}
 		formSubmitted = false;
+		const previousMeal: Meal = { ...$state.snapshot(meal) };
+		const previousWeek = weekStartForDate(previousMeal.date);
 		const updatedDate = mealDate;
+		const updatedWeek = weekStartForDate(updatedDate);
 		kitchen = upsertMeal(kitchen, {
 			...meal,
+			recipeId: nextRecipeId,
 			date: updatedDate,
 			slot: mealSlot,
 			servings: Math.round(plannedServings)
 		});
+		const savedMeal = kitchen.meals.find((item) => item.id === previousMeal.id);
+		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		pruneEditingShoppingState();
 		weekOffset = weekOffsetForDate(updatedDate);
 		resetMealDialogState();
 		modal = '';
 		void scrollCalendarToDate(updatedDate);
-		notify('Meal plan updated.');
+		notify('Meal plan updated.', () => {
+			const current = kitchen.meals.find((item) => item.id === previousMeal.id);
+			if (
+				appliedSnapshot &&
+				mealMatchesSnapshot(current, appliedSnapshot) &&
+				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+			) {
+				let next = upsertMeal(kitchen, previousMeal, undefined, { preserveSample: true });
+				next = refreshWeekShopping(next, previousWeek);
+				if (updatedWeek !== previousWeek) next = refreshWeekShopping(next, updatedWeek);
+				kitchen = next;
+				pruneEditingShoppingState();
+				weekOffset = weekOffsetForDate(previousMeal.date);
+				void scrollCalendarToDate(previousMeal.date);
+			} else {
+				notify('Meal plan changed again. Review the current schedule before editing.');
+			}
+		});
 	}
 	function openCookDialog(meal: Meal) {
 		if (meal.completedAt) return;
@@ -4713,7 +4963,8 @@
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (!selected || !isMealSlot(mealSlot)) return;
-		if (!hasValidMealForm(plannedServings)) {
+		const minDate = minPlannerMealDate(dateKey(new Date()));
+		if (!hasValidMealForm(plannedServings, minDate)) {
 			await focusInvalidMealField();
 			return;
 		}
@@ -4723,15 +4974,29 @@
 		}
 		formSubmitted = false;
 		const scheduledDate = mealDate;
-		kitchen = upsertMeal(kitchen, {
+		const scheduledWeek = weekStartForDate(scheduledDate);
+		const created: Meal = {
 			id: crypto.randomUUID(),
 			date: scheduledDate,
 			slot: mealSlot,
 			recipeId: selected.id,
 			servings: Math.round(plannedServings)
-		});
+		};
+		kitchen = upsertMeal(kitchen, created);
+		const savedMeal = kitchen.meals.find((entry) => entry.id === created.id);
+		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		finishScheduledMeal(scheduledDate);
-		notify('Meal scheduled.');
+		notify('Meal scheduled.', () => {
+			const existing = kitchen.meals.find((entry) => entry.id === created.id);
+			if (appliedSnapshot && mealMatchesSnapshot(existing, appliedSnapshot)) {
+				let next = deleteMeal(kitchen, created.id);
+				next = refreshWeekShopping(next, scheduledWeek);
+				kitchen = next;
+				pruneEditingShoppingState();
+			} else {
+				notify('Meal plan changed again. Review the current schedule before editing.');
+			}
+		});
 	}
 	function clearActiveInvite() {
 		currentInviteId = '';
@@ -4860,6 +5125,7 @@
 				mutateHousehold,
 				onMutated: () => {
 					mutated = true;
+					statusStore.reset();
 					kitchenSync?.clearContext();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -5002,6 +5268,7 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
+		if (modal === 'generate') resetGenerateDraft();
 		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
@@ -5025,11 +5292,12 @@
 		error = '';
 	}
 	function handleWindowFocusIn(e: FocusEvent) {
-		if (toast) rememberToastReturnFocus(e.target);
+		handleToastWindowFocusIn(e);
 	}
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || e.defaultPrevented) return;
-		if (toast && isFocusInToast(e.target)) {
+		const activeToast = statusStore.state.toast;
+		if (activeToast && isFocusInToast(e.target)) {
 			e.preventDefault?.();
 			dismissToast(true);
 			return;
@@ -5063,7 +5331,7 @@
 		} else if (pantryDraft) {
 			e.preventDefault?.();
 			void cancelPantryEdit();
-		} else if (toast) {
+		} else if (activeToast) {
 			e.preventDefault?.();
 			dismissToast(false, true);
 		}
@@ -5298,6 +5566,9 @@
 			user = null;
 			sessionExpired = false;
 			quarantinedSync = false;
+			syncStatusOwner(true);
+			editingRecipe = null;
+			editingRecipeMode = 'edit';
 			inviteCode = '';
 			currentInviteId = '';
 			joinCode = '';
@@ -5539,6 +5810,7 @@
 		const current = startAIRequest();
 		busy = true;
 		error = '';
+		announce('Searching for recipes online…');
 		try {
 			const result = await ai(
 				'search',
@@ -5547,6 +5819,8 @@
 			);
 			if (current.signal.aborted) return;
 			searchResults = result.results;
+			hasSearchedOnline = true;
+			announce(formatWebSearchStatus(searchResults.length));
 		} catch (e) {
 			if (current.signal.aborted) {
 				if (!error) error = 'Request cancelled.';
@@ -5628,10 +5902,10 @@
 		</div>{/if}
 {/snippet}
 
-{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
+{#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan', minDate: string)}
 	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
 		{#snippet children(field)}
-			<input type="date" bind:value={mealDate} {...field} />
+			<input type="date" min={minDate} bind:value={mealDate} {...field} />
 		{/snippet}
 	</FormField>
 	<FormField id={`${idPrefix}-slot`} label="Meal">
@@ -5910,7 +6184,7 @@
 							/><span class="visual-spark">✳</span>
 						</div>
 					</section>
-					{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+					{#if scanBusy}<div class="scan-status" in:revealMotion>
 							<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 							<button
 								class="secondary"
@@ -5938,12 +6212,8 @@
 							<button class="secondary" onclick={() => openImport()}
 								><Plus size={17} />Import</button
 							>
-							<button
-								class="primary"
-								onclick={() => {
-									modal = 'generate';
-									error = '';
-								}}><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
+							<button class="primary" onclick={() => openGenerate()}
+								><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
 						</div>
 					</div>
@@ -5968,6 +6238,7 @@
 											lastActivePill = 'filter';
 											priorityPantryIds = [];
 											filter = item;
+											announceRecipeFilter(false);
 										}}
 										>{#if item === 'For you'}<Sparkles
 												size={14}
@@ -5984,6 +6255,7 @@
 									onclick={() => {
 										lastActivePill = 'hidden';
 										showHiddenRecipes = !showHiddenRecipes;
+										announceRecipeFilter(false);
 									}}>Hidden recipes</ToggleButton
 								>
 							</div>
@@ -5994,12 +6266,16 @@
 								aria-label="Search recipes"
 								placeholder="Search recipes"
 								bind:value={query}
+								oninput={() => announceRecipeFilter(true)}
 							/>{#if query}<button
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
 									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => (query = '')}><X size={16} aria-hidden="true" /></button
+									onclick={() => {
+										query = '';
+										announceRecipeFilter(false);
+									}}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
 					</div>
@@ -6018,14 +6294,12 @@
 								{#if activePriorityPantry.length}<button
 										class="text-button"
 										use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
-										onclick={() => (priorityPantryIds = [])}>All pantry matches</button
+										onclick={() => {
+											priorityPantryIds = [];
+											announceRecipeFilter(false);
+										}}>All pantry matches</button
 									>{/if}
-								<button
-									class="secondary"
-									onclick={() => {
-										modal = 'generate';
-										error = '';
-									}}
+								<button class="secondary" onclick={() => openGenerate()}
 									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 								>
 							</div>
@@ -6150,6 +6424,7 @@
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
 							onclick={() => {
+								if (!searchResults.length) hasSearchedOnline = false;
 								modal = 'search';
 								error = '';
 							}}>Find recipes online <ArrowUpRight size={16} /></button
@@ -6183,6 +6458,7 @@
 										kitchen.pantry = kitchen.pantry.filter(
 											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 										);
+										announcePantryFilter();
 									}}>Clear depleted items</button
 								></span
 							>{/if}{#if hasSampleRecords}<button
@@ -6209,7 +6485,7 @@
 						>
 					</div>
 				</div>
-				{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+				{#if scanBusy}<div class="scan-status" in:revealMotion>
 						<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 						<button
 							class="secondary"
@@ -6229,19 +6505,26 @@
 								aria-label="Search pantry"
 								placeholder="Search pantry"
 								bind:value={pantryQuery}
+								oninput={() => announcePantryFilter(true)}
 							/>{#if pantryQuery}<button
 									type="button"
 									class="search-clear"
 									aria-label="Clear search"
 									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+									onclick={() => {
+										pantryQuery = '';
+										announcePantryFilter();
+									}}><X size={16} aria-hidden="true" /></button
 								>{/if}
 						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
-									onclick={() => (pantryFilter = option.id)}
+									onclick={() => {
+										pantryFilter = option.id;
+										announcePantryFilter();
+									}}
 									><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
 										class="filter-count"
 										>{option.count}<span class="visually-hidden"
@@ -6267,14 +6550,19 @@
 									data-category="all"
 									class={{ active: pantryCategory === 'all' }}
 									pressed={pantryCategory === 'all'}
-									onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+									onclick={() => {
+										pantryCategory = 'all';
+										announcePantryFilter();
+									}}>All categories</ToggleButton
 								>{#each pantryCategories as category (category.key)}<ToggleButton
 										data-category={category.key}
 										class={{ active: pantryCategory.toLowerCase() === category.key }}
 										pressed={pantryCategory.toLowerCase() === category.key}
-										onclick={() =>
-											(pantryCategory =
-												pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+										onclick={() => {
+											pantryCategory =
+												pantryCategory.toLowerCase() === category.key ? 'all' : category.label;
+											announcePantryFilter();
+										}}
 										><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
 											class="filter-count"
 											>{category.count}<span class="visually-hidden"
@@ -6548,7 +6836,10 @@
 								target: '.pantry-search input, .expiry-filters button.active',
 								fallback: '#kitchen-content'
 							}}
-							onclick={resetPantryFilters}>Reset filters</button
+							onclick={() => {
+								resetPantryFilters();
+								announcePantryFilter();
+							}}>Reset filters</button
 						>
 					</div>{/if}
 				<div class="pantry-footer">
@@ -6574,7 +6865,7 @@
 				</section>
 				<div class="calendar-toolbar">
 					<div>
-						<button class="icon-button" onclick={() => weekOffset--} aria-label="Previous week"
+						<button class="icon-button" onclick={() => stepWeek(-1)} aria-label="Previous week"
 							><ChevronLeft size={20} /></button
 						>
 						<h2>
@@ -6586,9 +6877,14 @@
 								}
 							)}
 						</h2>
-						<button class="icon-button" onclick={() => weekOffset++} aria-label="Next week"
+						<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week"
 							><ChevronRight size={20} /></button
-						><button class="text-button" onclick={showCurrentWeek}>This week</button>
+						><button
+							class="text-button"
+							class:active={weekOffset === 0}
+							aria-current={weekOffset === 0 ? 'date' : undefined}
+							onclick={showCurrentWeek}>This week</button
+						>
 					</div>
 					<button
 						class="secondary"
@@ -6611,6 +6907,7 @@
 				{#key weekOffset}<div
 						bind:this={calendarGrid}
 						class="calendar-grid"
+						onscroll={recordCalendarScroll}
 						in:revealMotion|global={{ y: 8, duration: 220 }}
 					>
 						{#each week as day}{@const dayKey = dateKey(day)}
@@ -6793,6 +7090,7 @@
 												}
 											}
 											shoppingFilter = option.id;
+											announceShoppingFilter();
 										}}>{option.label}<span class="filter-count">{option.count}</span></button
 									>{/each}
 							</div>
@@ -6974,24 +7272,10 @@
 		</div>
 	</main>
 </div>
-<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
-	{scanBusy ? 'Scanning photo for ingredients…' : toast}
-</div>
-{#if toast}<div
-		class="toast"
-		use:trackToastClearance={toast}
-		transition:revealMotion|global={{ y: 25, duration: 250 }}
-	>
-		<span>✳</span>{toast}{#if toastUndo}<button
-				class="toast-undo"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={toastUndo}>{toastActionLabel}</button
-			>{/if}<button
-			use:focusHandoff={{ fallback: '#kitchen-content' }}
-			onclick={() => dismissToast()}
-			aria-label="Dismiss notification"><X size={16} /></button
-		>
-	</div>{/if}
+<StatusRegion
+	owner={statusOwner}
+	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
+/>
 {#if selected && !modal}<RecipeDetail
 		recipe={selected}
 		preferences={kitchen.preferences}
@@ -7081,7 +7365,7 @@
 				<fieldset class="quiz-group">
 					<legend>Preferred cooking time</legend>
 					<div class="quiz-options quiz-time">
-						{#each [15, 30, 45, 60] as minutes}<label class="quiz-option"
+						{#each COOKING_TIME_VALUES as minutes}<label class="quiz-option"
 								><input
 									type="radio"
 									name="cooking-time"
@@ -7110,7 +7394,7 @@
 				<fieldset class="quiz-group">
 					<legend>Cooking complexity</legend>
 					<div class="quiz-options quiz-complexity">
-						{#each ['Easy', 'Moderate', 'Adventurous'] as complexity}<label class="quiz-option"
+						{#each COMPLEXITY_VALUES as complexity}<label class="quiz-option"
 								><input
 									type="radio"
 									name="cooking-complexity"
@@ -7120,7 +7404,7 @@
 							>{/each}
 					</div>
 				</fieldset>
-				<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
+				<details class="quiz-dietary" bind:open={quizDietaryOpen}>
 					<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 					<FormField id="onboarding-diet" label="Dietary style">
 						{#snippet children(field)}
@@ -7138,7 +7422,7 @@
 						{#snippet children(field)}
 							<input
 								bind:value={quizAllergies}
-								maxlength="2000"
+								maxlength={MAX_ALLERGIES_LENGTH}
 								placeholder="e.g. peanuts, shellfish"
 								{...field}
 							/>
@@ -7155,7 +7439,7 @@
 			</form>
 		{:else if modal === 'pantry'}<span class="dialog-spark">✳</span>
 			<h2>Add ingredients</h2>
-			{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+			{#if scanBusy}<div class="scan-status" in:revealMotion>
 					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 					<button
 						class="secondary"
@@ -7357,22 +7641,16 @@
 				<div class="two-fields">
 					<FormField id="generate-time" label="Time to cook">
 						{#snippet children(field)}
-							<select bind:value={kitchen.preferences.maxTime} {...field}
-								><option value={15}>15 minutes</option><option value={30}>30 minutes</option><option
-									value={45}>45 minutes</option
-								><option value={60}>An hour</option><option value={120}>A slow afternoon</option
-								></select
+							<select bind:value={generateMaxTime} {...field}
+								>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
+										>{option.label}</option
+									>{/each}</select
 							>
 						{/snippet}
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select
-								bind:value={
-									() => normalizeDiet(kitchen.preferences.diet),
-									(value) => (kitchen.preferences.diet = normalizeDiet(value))
-								}
-								{...field}
+							<select bind:value={generateDiet} {...field}
 								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
 									>{/each}</select
 							>
@@ -7386,8 +7664,8 @@
 				>
 					{#snippet children(field)}
 						<input
-							bind:value={kitchen.preferences.allergies}
-							maxlength="2000"
+							bind:value={generateAllergies}
+							maxlength={MAX_ALLERGIES_LENGTH}
 							placeholder="e.g. peanuts, shellfish"
 							{...field}
 						/>
@@ -7450,6 +7728,12 @@
 						', '
 					) || 'Open to every cuisine'}
 				</p>
+				{#if hasActiveDietaryRestrictions(kitchen.preferences)}<p class="muted">
+						{#if hasActiveDiet(kitchen.preferences.diet)}Dietary style: {dietLabel(
+								kitchen.preferences.diet
+							)}{/if}{#if hasActiveDiet(kitchen.preferences.diet) && kitchen.preferences.allergies.trim()}{' · '}{/if}{#if kitchen.preferences.allergies.trim()}Allergies:
+							{kitchen.preferences.allergies.trim()}{/if}
+					</p>{/if}
 				<button class="secondary" type="button" onclick={openOnboarding}
 					>{ACTION_LABELS.editRecipePreferences}
 					<SlidersHorizontal size={16} aria-hidden="true" /></button
@@ -7632,6 +7916,7 @@
 					bind:model={voiceModel}
 					bind:apiKey={voiceApiKey}
 					localAvailable={localVoiceAvailable}
+					checking={localVoiceChecking}
 					userId={user?.id}
 				/>
 			</div>
@@ -8079,13 +8364,22 @@
 			</div>
 		{:else if modal === 'editMeal'}
 			{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}
-			{@const editingMealRecipe = kitchen.recipes.find(
-				(recipe) => recipe.id === editingMeal?.recipeId
+			{@const editMealMinDate = minPlannerMealDate(
+				dateKey(new Date()),
+				editingMealOriginalDate || editingMeal?.date
 			)}
 			<h2>Edit planned meal</h2>
-			<p class="muted">{editingMealRecipe?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
-				{@render mealPlanFields('edit-meal')}
+				<FormField id="edit-meal-recipe" label="Recipe">
+					{#snippet children(field)}
+						<select bind:value={editingMealRecipeId} {...field}>
+							{#each kitchen.recipes as recipe (recipe.id)}
+								<option value={recipe.id}>{recipe.title}</option>
+							{/each}
+						</select>
+					{/snippet}
+				</FormField>
+				{@render mealPlanFields('edit-meal', editMealMinDate)}
 				<div class="dialog-actions">
 					<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
 						type="submit"
@@ -8192,10 +8486,11 @@
 				</div>
 			</form>
 		{:else if modal === 'plan'}
+			{@const planMinDate = minPlannerMealDate(dateKey(new Date()))}
 			<h2>Schedule a recipe</h2>
 			<p class="muted">{selected?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
-				{@render mealPlanFields('plan')}
+				{@render mealPlanFields('plan', planMinDate)}
 				<button type="submit" class="primary full"
 					><CalendarDays size={17} /> Put it on the calendar</button
 				>
@@ -8273,6 +8568,7 @@
 						type="submit"
 						class="primary full"
 						disabled={!capabilities.recipeSearch}
+						aria-busy={busy}
 						use:busyAction={busy}
 						><Search size={17} />{busy ? 'Looking for something good…' : 'Search recipes'}</button
 					>
@@ -8296,8 +8592,14 @@
 							}}><Plus size={16} /> Import recipe</button
 						>
 					</div>{/each}
+				{#if hasSearchedOnline && !busy && !error && !searchResults.length}
+					<p class="field-help">
+						No online recipes found. Try another search or import a link directly.
+					</p>
+				{/if}
 			</div>
 		{/if}
+		<StatusRegion modal open={Boolean(modal)} owner={statusOwner} />
 	</ModalDialog>{/if}
 
 <style>
