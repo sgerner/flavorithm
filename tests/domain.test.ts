@@ -1790,6 +1790,18 @@ test('explicitly sized packages canonicalize equivalent spellings, strip non-qua
 		unit: 'can (14 oz)',
 		category: 'Pantry'
 	});
+	assert.deepEqual(parseIngredientLine('1 (15 oz, drained) can chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 (drained) can chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Pantry'
+	});
 	assert.deepEqual(parseIngredientLine('2 14-oz cans crushed tomatoes'), {
 		name: 'crushed tomatoes',
 		quantity: 2,

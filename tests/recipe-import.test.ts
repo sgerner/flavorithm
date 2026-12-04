@@ -1794,6 +1794,11 @@ test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and It
         </div>
       </li>
       <li itemprop="itemListElement">1 (15-ounce) can chickpeas, drained</li>
+      <li itemprop="itemListElement" itemscope itemtype="https://schema.org/PropertyValue">
+        <meta itemprop="quantity" content="1">
+        <meta itemprop="unit" content="packages (14 oz)">
+        <span itemprop="name">firm tofu</span>
+      </li>
     </ul>
     <ol itemprop="recipeInstructions">
       <li itemprop="itemListElement">Whisk dry and wet ingredients.</li>
@@ -1852,8 +1857,52 @@ test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and It
 	assert.deepEqual(mdPayload.recipe.ingredients, [
 		{ name: 'spelt flour', quantity: 250, unit: 'g' },
 		{ name: 'maple syrup', quantity: 2, unit: 'tbsp' },
-		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' }
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
 	]);
+	assert.deepEqual(
+		buildShoppingList(
+			[mdPayload.recipe],
+			[
+				{ id: 'md-flour', name: 'spelt flour', quantity: 500, unit: 'g', category: 'Pantry' },
+				{
+					id: 'md-maple',
+					name: 'maple syrup',
+					quantity: 60,
+					unit: 'ml',
+					category: 'Oils & condiments'
+				},
+				{
+					id: 'md-wrong-can',
+					name: 'chickpeas',
+					quantity: 2,
+					unit: 'can (28 oz)',
+					category: 'Canned goods'
+				},
+				{
+					id: 'md-wrong-pkg',
+					name: 'firm tofu',
+					quantity: 2,
+					unit: 'package (16 oz)',
+					category: 'Proteins'
+				}
+			],
+			[
+				{
+					id: 'md-meal',
+					date: '2026-11-26',
+					slot: 'dinner',
+					recipeId: mdPayload.recipe.id,
+					servings: 10
+				}
+			],
+			new Date('2026-11-26T12:00:00Z')
+		).map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[
+			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		]
+	);
 
 	// Microdata with unresolved batch-only QuantitativeValue yield ("1 loaf") skips whole-batch nutrition per #177.
 	const mdUnresolvedLoafHtml = microdataStructuredHtml.replace(
@@ -1917,6 +1966,11 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		{
 			line: '1 can (drained and rinsed) black beans',
 			expected: { quantity: 1, unit: 'can', name: 'black beans' },
+			inferred: false
+		},
+		{
+			line: '1 can (drained) of chickpeas',
+			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
 			inferred: false
 		},
 		{

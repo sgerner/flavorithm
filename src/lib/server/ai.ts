@@ -3833,7 +3833,7 @@ const SCHEMA_UNIT_CODE_MAP: Record<string, string> = {
 };
 
 function resolveSchemaUnitLabel(record: Record<string, unknown>): string {
-	const unitText = scalarText(record.unitText ?? record.unitName ?? '').trim();
+	const unitText = scalarText(record.unitText ?? record.unitName ?? record.unit ?? '').trim();
 	if (unitText) {
 		const mapped = SCHEMA_UNIT_CODE_MAP[unitText.toLowerCase()];
 		return mapped ?? unitText;
@@ -3845,16 +3845,28 @@ function resolveSchemaUnitLabel(record: Record<string, unknown>): string {
 }
 
 function extractQuantitativeAmount(record: Record<string, unknown>): string {
-	if (record.value !== undefined && record.value !== null && typeof record.value !== 'object') {
-		const rawVal = String(record.value).trim();
+	const directValue = record.value ?? record.amount ?? record.quantity;
+	if (
+		directValue !== undefined &&
+		directValue !== null &&
+		typeof directValue !== 'object' &&
+		typeof directValue !== 'boolean'
+	) {
+		const rawVal = String(directValue).trim();
 		if (rawVal) return rawVal;
 	}
 	const minText =
-		record.minValue !== undefined && record.minValue !== null && typeof record.minValue !== 'object'
+		record.minValue !== undefined &&
+		record.minValue !== null &&
+		typeof record.minValue !== 'object' &&
+		typeof record.minValue !== 'boolean'
 			? String(record.minValue).trim()
 			: '';
 	const maxText =
-		record.maxValue !== undefined && record.maxValue !== null && typeof record.maxValue !== 'object'
+		record.maxValue !== undefined &&
+		record.maxValue !== null &&
+		typeof record.maxValue !== 'object' &&
+		typeof record.maxValue !== 'boolean'
 			? String(record.maxValue).trim()
 			: '';
 	if (minText && maxText) {
@@ -3956,6 +3968,8 @@ function extractStructuredYield(value: unknown): string {
 			const record = item as Record<string, unknown>;
 			if ('itemListElement' in record) {
 				stack.push({ item: record.itemListElement, depth: depth + 1 });
+			} else if ('item' in record && record.item !== undefined && record.item !== null) {
+				stack.push({ item: record.item, depth: depth + 1 });
 			} else {
 				const formatted = formatQuantitativeRecord(record);
 				if (formatted) parts.push(formatted);

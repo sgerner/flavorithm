@@ -1056,10 +1056,12 @@ function cleanIngredientName(raw: string, fallback: string): string {
 	let cleaned = stripLeadingOf(raw).replace(/\s+/g, ' ').trim();
 
 	// Remove parenthetical notes when doing so preserves a meaningful name.
-	const withoutParens = cleaned
-		.replace(/\([^()]*\)/g, ' ')
-		.replace(/\s+/g, ' ')
-		.trim();
+	const withoutParens = stripLeadingOf(
+		cleaned
+			.replace(/\([^()]*\)/g, ' ')
+			.replace(/\s+/g, ' ')
+			.trim()
+	);
 	if (withoutParens) cleaned = withoutParens;
 
 	const withoutSlashMeasurement = cleaned.replace(TRAILING_SLASH_MEASUREMENT_RE, '').trim();

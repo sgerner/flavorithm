@@ -311,6 +311,8 @@ const SIZED_CONTAINER_BASES = new Set([
 	'containers'
 ]);
 
+const sortedSizedContainerBases = [...SIZED_CONTAINER_BASES].sort((a, b) => b.length - a.length);
+
 const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
 
 function singularizeCustomUnitBase(base: string): string {
@@ -1443,7 +1445,7 @@ function matchLeadingContainerBase(text: string): { base: string; rest: string }
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
 	const lower = trimmed.toLowerCase();
-	for (const candidate of SIZED_CONTAINER_BASES) {
+	for (const candidate of sortedSizedContainerBases) {
 		if (!lower.startsWith(candidate)) continue;
 		const after = trimmed.slice(candidate.length);
 		if (!/^\.?\s+/.test(after)) continue;
@@ -1464,7 +1466,11 @@ function matchParenthesizedUnit(text: string): { unit: string; name: string } | 
 	const rawUnit = cleanText(inner).slice(0, 40).trim();
 	if (!rawUnit) return undefined;
 
-	if (normalizeQuantityUnitClause(rawUnit)) {
+	const annotations = normalizeUnitAnnotation(rawUnit);
+	const hasSizeAnnotation = annotations.some((entry) =>
+		Boolean(normalizeQuantityUnitClause(entry))
+	);
+	if (annotations.length === 0 || hasSizeAnnotation) {
 		const containerAfterParen = matchLeadingContainerBase(afterParen);
 		if (containerAfterParen) {
 			const resolvedContainer = unitInfo(`${containerAfterParen.base} (${rawUnit})`);
