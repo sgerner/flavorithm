@@ -57,7 +57,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Japanese-inspired',
-		tags: ['high-protein', 'quick', 'dairy-free'],
+		tags: ['high-protein', 'quick', 'pescatarian', 'dairy-free'],
 		ingredients: [
 			{ name: 'salmon fillets', quantity: 10, unit: 'oz' },
 			{ name: 'jasmine rice', quantity: 0.75, unit: 'cup' },
@@ -100,7 +100,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Italian-inspired',
-		tags: ['vegetarian', 'quick', 'comfort-food'],
+		tags: ['vegetarian', 'pescatarian', 'quick', 'comfort-food'],
 		ingredients: [
 			{ name: 'cannellini beans', quantity: 1, unit: 'can (15 oz)' },
 			{ name: 'cherry tomatoes', quantity: 10, unit: 'oz' },
@@ -143,7 +143,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Greek-inspired',
-		tags: ['vegetarian', 'quick', 'one-pan'],
+		tags: ['vegetarian', 'pescatarian', 'quick', 'one-pan'],
 		ingredients: [
 			{ name: 'orzo', quantity: 0.75, unit: 'cup' },
 			{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
@@ -185,7 +185,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Asian-inspired',
-		tags: ['vegan', 'high-protein', 'dairy-free'],
+		tags: ['vegan', 'vegetarian', 'pescatarian', 'high-protein', 'dairy-free'],
 		ingredients: [
 			{ name: 'extra-firm tofu', quantity: 12, unit: 'oz' },
 			{ name: 'broccoli', quantity: 1, unit: 'large head' },
@@ -227,7 +227,7 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'Mediterranean',
-		tags: ['vegetarian', 'make-ahead', 'whole-grain'],
+		tags: ['vegetarian', 'pescatarian', 'make-ahead', 'whole-grain'],
 		ingredients: [
 			{ name: 'farro', quantity: 0.75, unit: 'cup' },
 			{ name: 'butternut squash', quantity: 10, unit: 'oz' },
@@ -312,7 +312,15 @@ export const seedRecipes: Recipe[] = [
 		servings: 2,
 		difficulty: 'Easy',
 		cuisine: 'South Asian-inspired',
-		tags: ['vegan', 'comfort-food', 'meal-prep'],
+		tags: [
+			'vegan',
+			'vegetarian',
+			'pescatarian',
+			'gluten-free',
+			'dairy-free',
+			'comfort-food',
+			'meal-prep'
+		],
 		ingredients: [
 			{ name: 'red lentils', quantity: 0.75, unit: 'cup' },
 			{ name: 'light coconut milk', quantity: 1, unit: 'cup' },

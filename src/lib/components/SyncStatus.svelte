@@ -58,6 +58,8 @@
 			allergies: 'Allergies',
 			quantity: 'Quantity',
 			unit: 'Unit',
+			category: 'Category',
+			restockQuantity: 'Restock amount',
 			recipeId: 'Recipe',
 			completedAt: 'Cooking status',
 			leftoverServings: 'Leftovers',

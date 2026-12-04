@@ -218,6 +218,32 @@ function injectPlannerHook(svelteSource: string): string {
 		get syncEditable() { return syncEditable; },
 		get syncErrors() { return syncErrors; },
 		get hasDetachedRecovery() { return hasDetachedRecovery; },
+		savePantryEdit,
+		cancelPantryEdit,
+		setPantryDraftFields: (patch: Record<string, unknown>) => {
+			if (pantryDraft) Object.assign(pantryDraft, patch);
+		},
+		get pantryQuery() {
+			return pantryQuery;
+		},
+		set pantryQuery(value: string) { pantryQuery = value; },
+		get pantryCategory() { return pantryCategory; },
+		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryFilter() { return pantryFilter; },
+		set pantryFilter(value: 'all' | 'soon' | 'expired') { pantryFilter = value; },
+		get pantryStock() { return pantryStock; },
+		set pantryStock(value: 'all' | 'in-stock' | 'out-of-stock') { pantryStock = value; },
+		get pantrySort() { return pantrySort; },
+		set pantrySort(value: 'category' | 'expires' | 'name' | 'added') { pantrySort = value; },
+		get collapsedPantryCategories() { return collapsedPantryCategories; },
+		get visiblePantry() { return visiblePantry; },
+		get groupedPantry() { return groupedPantry; },
+		get shouldGroupPantry() { return shouldGroupPantry; },
+		get pantryStockSummary() { return pantryStockSummary; },
+		togglePantryCategorySection,
+		resetPantryFilters,
+		set shoppingText(value: string) { shoppingText = value; },
+		addShoppingQuickItem,
 		exportList,
 		openButlerControl,
 		get shoppingFilter() { return shoppingFilter; },
@@ -482,6 +508,33 @@ type PlannerHarnessApi = {
 	readonly syncEditable: boolean;
 	readonly syncErrors: string;
 	readonly hasDetachedRecovery: boolean;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	cancelPantryEdit: () => Promise<void>;
+	setPantryDraftFields: (patch: Record<string, unknown>) => void;
+	pantryQuery: string;
+	pantryCategory: string;
+	pantryFilter: 'all' | 'soon' | 'expired';
+	pantryStock: 'all' | 'in-stock' | 'out-of-stock';
+	pantrySort: 'category' | 'expires' | 'name' | 'added';
+	readonly collapsedPantryCategories: Record<string, boolean>;
+	readonly visiblePantry: AppState['pantry'];
+	readonly groupedPantry: Array<{
+		key: string;
+		label: string;
+		count: number;
+		items: AppState['pantry'];
+	}>;
+	readonly shouldGroupPantry: boolean;
+	readonly pantryStockSummary: {
+		total: number;
+		inStock: number;
+		depleted: number;
+	};
+	togglePantryCategorySection: (key: string) => void;
+	resetPantryFilters: () => void;
+	shoppingText: string;
+	addShoppingQuickItem: (event?: SubmitEvent) => void;
+	movePurchasedToPantry: () => void;
 	exportList: () => Promise<void>;
 	openButlerControl: (target: string) => void;
 	shoppingFilter: 'all' | 'unpurchased';
@@ -506,7 +559,6 @@ type PlannerHarnessApi = {
 	pantryInput: string;
 	stagedScanFile: File | null;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
-	movePurchasedToPantry: () => void;
 	readonly toast: string;
 	readonly toastActionLabel: string;
 	online: boolean;
@@ -730,6 +782,7 @@ function createReactivePlanner(options?: {
 	fetch?: typeof fetch;
 	onLine?: boolean;
 	mobileViewport?: boolean;
+	querySelector?: (selector: string) => unknown;
 }) {
 	const modMap = createModuleMap();
 	const exports: { default?: any } = {};
@@ -832,7 +885,7 @@ function createReactivePlanner(options?: {
 				dataset: {},
 				classList: { toggle: () => {} }
 			},
-			querySelector: () => null,
+			querySelector: (selector: string) => options?.querySelector?.(selector) ?? null,
 			getElementById: () => null,
 			createElement: (tag: string) => {
 				const anchor = {
@@ -3010,6 +3063,241 @@ test('+page.svelte refreshAuth remote household switch retains pending and quara
 	}
 });
 
+test('+page.svelte pantry grouping, sorting, stock filters, and collapse controls remain client-only and render flat lists for single-category or non-grouped sorts', () => {
+	let syncWrites = 0;
+	const harness = createReactivePlanner({
+		fetch: (async (input, init) => {
+			if (input === '/api/state' && init?.method === 'PUT') {
+				syncWrites += 1;
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch
+	});
+
+	try {
+		const { api } = harness;
+		const signedInUser: User = {
+			id: 'pantry-cook',
+			name: 'Pantry Cook',
+			email: 'pantry@example.test',
+			householdId: 'pantry-home'
+		};
+		const baseline = dataMod.createNewUserState();
+		baseline.pantry = [
+			{ id: 'rice', name: 'Jasmine rice', quantity: 2, unit: 'cups', category: 'Grains' },
+			{
+				id: 'milk',
+				name: 'Whole milk',
+				quantity: 1,
+				unit: 'qt',
+				category: 'Dairy & eggs',
+				expires: '2026-10-18'
+			},
+			{
+				id: 'spinach',
+				name: 'Baby spinach',
+				quantity: 2,
+				unit: 'cups',
+				category: 'Produce',
+				expires: '2026-10-22'
+			},
+			{ id: 'beans', name: 'Chickpeas', quantity: 0, unit: 'can', category: 'Canned goods' }
+		];
+		api.user = signedInUser;
+		api.kitchen = structuredClone(baseline);
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(signedInUser, baseline, 'etag-pantry-1');
+		api.ready = true;
+		api.page = 'pantry';
+
+		assert.equal(api.pantrySort, 'category');
+		assert.equal(api.pantryStock, 'all');
+		assert.equal(api.shouldGroupPantry, true);
+		assert.deepEqual(api.pantryStockSummary, {
+			total: 4,
+			inStock: 3,
+			depleted: 1
+		});
+		assert.deepEqual(
+			api.groupedPantry.map((group) => `${group.label} (${group.count})`),
+			['Canned goods (1)', 'Dairy & eggs (1)', 'Grains (1)', 'Produce (1)']
+		);
+
+		// Collapsing a category section and switching stock/sort modes never mutates kitchen.pantry or sends PUT /api/state.
+		api.togglePantryCategorySection('grains');
+		assert.equal(Boolean(api.collapsedPantryCategories.grains), true);
+		api.togglePantryCategorySection('grains');
+		assert.equal(Boolean(api.collapsedPantryCategories.grains), false);
+
+		// Single category pill switches to flat list.
+		api.pantryCategory = 'Produce';
+		assert.equal(api.shouldGroupPantry, false);
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['spinach']
+		);
+
+		// Best before sort under All categories switches to flat list with expired/soonest dates first and undated last.
+		api.pantryCategory = 'all';
+		api.pantrySort = 'expires';
+		assert.equal(api.shouldGroupPantry, false);
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['milk', 'spinach', 'beans', 'rice']
+		);
+
+		// Stock-status filters isolate active and depleted zero-quantity rows.
+		api.pantrySort = 'added';
+		api.pantryStock = 'in-stock';
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['rice', 'milk', 'spinach']
+		);
+		api.pantryStock = 'out-of-stock';
+		assert.deepEqual(
+			api.visiblePantry.map((item) => item.id),
+			['beans']
+		);
+
+		// resetPantryFilters restores defaults cleanly.
+		api.pantryQuery = 'bean';
+		api.togglePantryCategorySection('produce');
+		api.resetPantryFilters();
+		assert.equal(api.pantryQuery, '');
+		assert.equal(api.pantryCategory, 'all');
+		assert.equal(api.pantryFilter, 'all');
+		assert.equal(api.pantryStock, 'all');
+		assert.equal(api.pantrySort, 'category');
+		assert.equal(Object.keys(api.collapsedPantryCategories).length, 0);
+		assert.equal(syncWrites, 0);
+
+		// SSR renders separate active and depleted summary counts plus Sort by and Filter pantry by stock status controls.
+		const { html } = renderPlannerHtml((ssrApi) => {
+			ssrApi.page = 'pantry';
+			ssrApi.kitchen = structuredClone(baseline);
+		});
+		assert.match(html, /<b>3<\/b>\s*in stock/);
+		assert.match(html, /<b>1<\/b>\s*depleted/);
+		assert.match(html, /Clear depleted items/);
+		assert.match(html, /Filter pantry by stock status/);
+		assert.match(html, /Category sections/);
+		assert.match(html, /Best before/);
+		assert.match(html, /Name A to Z/);
+		assert.match(html, /Date added/);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte inline pantry edit renames items with 200-char clamp and blank fallback, preserves id, and restores trigger focus', async () => {
+	const focusedSelectors: string[] = [];
+	const harness = createReactivePlanner({
+		querySelector: (selector) => ({
+			focus: () => {
+				focusedSelectors.push(selector);
+			}
+		})
+	});
+
+	try {
+		const { api } = harness;
+		const initial = dataMod.createNewUserState();
+		initial.pantry = [
+			{ id: 'lot-paprika', name: 'Paprika', quantity: 1, unit: 'jar', category: 'Spices' }
+		];
+		api.kitchen = initial;
+		api.page = 'pantry';
+
+		// 1. Rename + move to a collapsed category -> auto-expands category, preserves id, focuses edit trigger.
+		api.togglePantryCategorySection('herbs');
+		assert.equal(Boolean(api.collapsedPantryCategories.herbs), true);
+		focusedSelectors.length = 0;
+
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		assert.equal(api.pantryDraft?.name, 'Paprika');
+		api.setPantryDraftFields({
+			name: `  Smoked paprika ${'x'.repeat(210)}  `,
+			category: 'Herbs'
+		});
+		await api.savePantryEdit();
+
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].id, 'lot-paprika');
+		assert.equal(api.kitchen.pantry[0].name.length, 200);
+		assert.match(api.kitchen.pantry[0].name, /^Smoked paprika x+$/);
+		assert.equal(api.kitchen.pantry[0].category, 'Herbs');
+		assert.equal(Boolean(api.collapsedPantryCategories.herbs), false);
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
+
+		// 2. Blank name falls back to previous item name.
+		const previousName = api.kitchen.pantry[0].name;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftFields({ name: '   ' });
+		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0].name, previousName);
+
+		// 3. Cancel restores focus to the row edit trigger without mutating the item.
+		focusedSelectors.length = 0;
+		await api.startPantryEdit(api.kitchen.pantry[0]);
+		api.setPantryDraftFields({ name: 'Temporary draft name' });
+		await api.cancelPantryEdit();
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry[0].name, previousName);
+		assert.equal(
+			focusedSelectors.at(-1),
+			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte shopping quick-add and movePurchasedToPantry infer pantry categories from existing lots, names, and [Category] tags', () => {
+	const harness = createReactivePlanner();
+
+	try {
+		const { api } = harness;
+		const initial = dataMod.createNewUserState();
+		initial.pantry = [
+			{ id: 'depleted-kimchi', name: 'Kimchi', quantity: 0, unit: 'jar', category: 'Ferments' }
+		];
+		api.kitchen = initial;
+		api.page = 'shopping';
+
+		api.shoppingText = '2 jars kimchi';
+		api.addShoppingQuickItem();
+		api.shoppingText = '1 qt whole milk';
+		api.addShoppingQuickItem();
+		api.shoppingText = 'nutritional yeast [Spices]';
+		api.addShoppingQuickItem();
+
+		assert.equal(api.kitchen.shopping.length, 3);
+		assert.equal(api.kitchen.shopping[2].name, 'nutritional yeast');
+		assert.equal(api.kitchen.shopping[2].category, 'Spices');
+
+		for (const item of api.kitchen.shopping) {
+			item.checked = true;
+		}
+		api.movePurchasedToPantry();
+
+		assert.equal(api.kitchen.shopping.length, 0);
+		const activeLots = api.kitchen.pantry.filter((item) => item.quantity > 0);
+		assert.deepEqual(
+			activeLots.map((item) => ({ name: item.name, category: item.category })),
+			[
+				{ name: 'Kimchi', category: 'Ferments' },
+				{ name: 'whole milk', category: 'Dairy & eggs' },
+				{ name: 'nutritional yeast', category: 'Spices' }
+			]
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('+page.svelte formats pantry and shopping quantities, renders sub-cent shopping input bounds, and disables Share list when visibleShopping is empty', async () => {
 	const pantryRender = renderPlannerHtml((api) => {
 		api.ready = true;
@@ -3226,6 +3514,36 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		api.setShoppingDraftQuantity(0.5773246);
 		await api.finishEditingShoppingItem(api.kitchen.shopping[0]);
 		assert.equal(api.kitchen.shopping[0].quantity, 0.577325);
+
+		// Moving checked sub-0.01 / 6-decimal purchases into pantry preserves 6-decimal precision,
+		// infers canonical categories, and preserves #173 blank-quantity fallback & row-switch auto-save in grouped view.
+		api.kitchen.shopping[0].checked = true;
+		api.movePurchasedToPantry();
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		api.page = 'pantry';
+		const milkLot = api.kitchen.pantry.find((item) => item.name === 'milk')!;
+		const saffronLot = api.kitchen.pantry.find((item) => item.name === 'saffron')!;
+		assert.equal(milkLot.quantity, 0.577325);
+		assert.equal(milkLot.category, 'Dairy & eggs');
+		assert.equal(saffronLot.quantity, 0.005);
+		assert.equal(saffronLot.category, 'Spices');
+
+		// Clearing quantity while renaming and switching rows auto-saves without zeroing 0.005 tsp stock;
+		// explicit '0' depletes the second row and updates stock filter counts.
+		await api.startPantryEdit(saffronLot);
+		api.setPantryDraftFields({ name: 'Spanish saffron', quantity: '' });
+		await api.startPantryEdit(milkLot);
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.name,
+			'Spanish saffron'
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === saffronLot.id)?.quantity, 0.005);
+
+		api.setPantryDraftQuantity('0');
+		await api.savePantryEdit(false);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === milkLot.id)?.quantity, 0);
+		assert.deepEqual(api.pantryStockSummary, { total: 2, inStock: 1, depleted: 1 });
 	} finally {
 		harness.dispose();
 	}
