@@ -191,7 +191,7 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 	assert.match(stagedScan.body, /flex-wrap\s*:\s*wrap\b/);
 	assert.match(stagedScan.body, /min-width\s*:\s*0\b/);
 
-	for (const selector of ['.staged-scan > span', '.staged-scan b']) {
+	for (const selector of ['.staged-scan-preview span', '.staged-scan b']) {
 		const stagedCopy = pageRules.find((rule) => rule.media === null && rule.selector === selector);
 		assert.ok(stagedCopy, `Expected rule for ${selector}`);
 		assert.match(stagedCopy.body, /min-width\s*:\s*0\b/);

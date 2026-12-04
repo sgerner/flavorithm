@@ -609,3 +609,93 @@ test('isPublicHttpsUrl, hasRecipeEditorChanges, and validateRecipeDraft enforce 
 	const insecureSource = sampleDraft({ source: 'http://example.com/insecure' });
 	assert.equal(validateRecipeDraft(insecureSource).ok, false);
 });
+
+test('hasRecipeEditorChanges and validateRecipeDraft handle sourceName and source URL validation, dirty tracking, and undefined normalization', () => {
+	const base = sampleDraft({ source: undefined, sourceName: undefined });
+	const initial = { draft: structuredClone(base), tagsText: base.tags.join(', ') };
+
+	// Empty string and undefined match when untouched/reverted
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: '', sourceName: '' },
+			tagsText: initial.tagsText
+		}),
+		false
+	);
+
+	// Editing sourceName or source marks editor dirty
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), sourceName: 'Salt, Fat, Acid, Heat' },
+			tagsText: initial.tagsText
+		}),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: 'https://www.seriouseats.com/chili' },
+			tagsText: initial.tagsText
+		}),
+		true
+	);
+
+	// Clearing existing sourceName or source marks editor dirty
+	const withAttribution = {
+		draft: sampleDraft({
+			source: 'https://www.seriouseats.com/chili',
+			sourceName: 'J. Kenji López-Alt'
+		}),
+		tagsText: base.tags.join(', ')
+	};
+	assert.equal(
+		hasRecipeEditorChanges(withAttribution, {
+			draft: { ...structuredClone(withAttribution.draft), source: '' },
+			tagsText: withAttribution.tagsText
+		}),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(withAttribution, {
+			draft: { ...structuredClone(withAttribution.draft), sourceName: '' },
+			tagsText: withAttribution.tagsText
+		}),
+		true
+	);
+
+	// validateRecipeDraft trims valid attribution and omits cleared values as undefined
+	const validWithBoth = validateRecipeDraft(
+		sampleDraft({
+			source: '  https://www.seriouseats.com/chili  ',
+			sourceName: '  Salt, Fat, Acid, Heat, p. 214  '
+		})
+	);
+	assert.equal(validWithBoth.ok, true);
+	if (!validWithBoth.ok) return;
+	assert.equal(validWithBoth.recipe.source, 'https://www.seriouseats.com/chili');
+	assert.equal(validWithBoth.recipe.sourceName, 'Salt, Fat, Acid, Heat, p. 214');
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [validWithBoth.recipe] }));
+
+	const clearedBoth = validateRecipeDraft(sampleDraft({ source: '   ', sourceName: '   ' }));
+	assert.equal(clearedBoth.ok, true);
+	if (!clearedBoth.ok) return;
+	assert.equal(clearedBoth.recipe.source, undefined);
+	assert.equal(clearedBoth.recipe.sourceName, undefined);
+	assert.equal('source' in clearedBoth.recipe, false);
+	assert.equal('sourceName' in clearedBoth.recipe, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [clearedBoth.recipe] }));
+
+	// Rejects >200-char sourceName and unsafe/invalid source URLs
+	const tooLongName = validateRecipeDraft(sampleDraft({ sourceName: 'A'.repeat(201) }));
+	assert.equal(tooLongName.ok, false);
+
+	for (const badUrl of [
+		'http://insecure.example/recipe',
+		'https://chef:secret@recipes.example/chili',
+		'javascript:alert(1)',
+		'not-a-url',
+		`https://recipes.example/${'a'.repeat(4_000)}`
+	]) {
+		const rejected = validateRecipeDraft(sampleDraft({ source: badUrl }));
+		assert.equal(rejected.ok, false, `expected ${badUrl.slice(0, 40)} to fail`);
+	}
+});
