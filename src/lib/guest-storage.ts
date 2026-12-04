@@ -1,6 +1,6 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { COVER_PATH } from './cover-upload.ts';
-import { createInitialState, createNewUserState, defaultPreferences } from './data.ts';
+import { createInitialState, defaultPreferences } from './data.ts';
 import { normalizeDietaryStyle } from './dietary.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import type {
@@ -405,40 +405,4 @@ export function sanitizeKitchenState(value: unknown): AppState {
 		shopping: sanitizeShopping(value.shopping, defaults.shopping),
 		preferences: sanitizePreferences(value.preferences, defaultPreferences)
 	};
-}
-
-/**
- * Carry sanitized guest edits into a newly registered account, keeping them staged
- * locally in the pending journal when initial synchronization fails offline.
- */
-export async function migrateGuestKitchenOnSignup(options: {
-	guestState: unknown;
-	loadInitialState: () => Promise<{ state: AppState | null; etag: string }>;
-	adoptBaseline: (baseline: AppState, etag: string) => void;
-	stage: (state: AppState) => void;
-	sync: () => Promise<void>;
-	hasPendingFailure: () => boolean;
-}): Promise<{ state: AppState; synced: boolean }> {
-	const sanitized = sanitizeKitchenState(options.guestState);
-	let loadedBaseline = false;
-	try {
-		const initial = await options.loadInitialState();
-		options.adoptBaseline(
-			sanitizeKitchenState(initial.state || createNewUserState()),
-			initial.etag
-		);
-		loadedBaseline = true;
-	} catch {
-		options.adoptBaseline(createNewUserState(), '');
-	}
-	options.stage(sanitized);
-	if (!loadedBaseline) {
-		return { state: sanitized, synced: false };
-	}
-	try {
-		await options.sync();
-	} catch {
-		return { state: sanitized, synced: false };
-	}
-	return { state: sanitized, synced: !options.hasPendingFailure() };
 }
