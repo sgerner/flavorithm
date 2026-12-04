@@ -1,4 +1,5 @@
 import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -102,7 +103,7 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 	return target;
 }
 
-export function validateMealDate(value: string): string {
+export function validateMealDate(value: string, minDate?: string): string {
 	const trimmed = value.trim();
 	if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
 		return 'Choose a date for this meal.';
@@ -110,6 +111,9 @@ export function validateMealDate(value: string): string {
 	const parsed = new Date(`${trimmed}T12:00:00`);
 	if (Number.isNaN(parsed.getTime())) {
 		return 'Choose a valid calendar date.';
+	}
+	if (minDate && /^\d{4}-\d{2}-\d{2}$/.test(minDate) && trimmed < minDate) {
+		return 'Choose today or a later date for this meal.';
 	}
 	return '';
 }
@@ -136,15 +140,17 @@ export function validateRecipeLink(value: string): string {
 	if (trimmed.length > 2_048) {
 		return 'Keep the recipe link under 2,048 characters.';
 	}
-	try {
-		const parsed = new URL(trimmed);
-		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-			return '';
-		}
-	} catch {
-		// Fall through to validation error.
+	const extracted = extractRecipeUrlFromText(trimmed);
+	if (extracted.hasUnsupportedScheme || extracted.urlCount === 0) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
 	}
-	return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	if (extracted.urlCount > 1) {
+		return 'Enter a single http:// or https:// recipe link.';
+	}
+	if (!extracted.url) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	}
+	return '';
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
