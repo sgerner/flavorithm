@@ -29,6 +29,7 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
@@ -374,6 +375,7 @@ function createConnectionHarness(options?: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': focusMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {

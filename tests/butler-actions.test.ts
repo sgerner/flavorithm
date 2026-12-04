@@ -640,6 +640,9 @@ test('invalid command payloads fail validation', () => {
 	assert.throws(() =>
 		buildButlerActions([{ type: 'meal.complete', id: kitchen.meals[0].id }], kitchen)
 	);
+	assert.throws(() =>
+		buildButlerActions([{ type: 'recipe.complete', id: kitchen.recipes[0].id }], kitchen)
+	);
 });
 
 test('meal completion and leftover cards and previews show recipe title, deduction status, and leftover count', () => {
@@ -1250,4 +1253,719 @@ test('pantry and shopping action summaries and previews format 6-decimal quantit
 	assert.equal(updated.pantry.find((item) => item.id === 'pantry-oil')?.quantity, 0.333333);
 	assert.equal(updated.shopping.find((item) => item.id === 'shop-milk')?.quantity, 1.666667);
 	assert.equal(updated.shopping.find((item) => item.id === 'shop-saffron')?.quantity, 0.0025);
+});
+
+test('recipe.complete and cook-mode recipe.open produce clear action cards and group related updates', () => {
+	const kitchen = createInitialState();
+	const [single] = buildButlerActions(
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 4,
+				deductPantry: true,
+				leftoverServings: 1
+			}
+		],
+		kitchen
+	);
+	assert.equal(single.label, 'Mark cooked');
+	assert.equal(single.title, 'Tomato butter beans with garlicky toast');
+	assert.equal(single.summary, '4 servings · Deducts pantry stock · 1 leftover');
+	assert.equal(single.destructive, false);
+	const singlePreview = previewButlerCommand(single.commands[0], kitchen, single.commands);
+	assert.match(singlePreview, /Tomato butter beans with garlicky toast/);
+	assert.match(singlePreview, /Servings: 4/);
+	assert.match(singlePreview, /Pantry deduction: Deducts pantry stock/);
+	assert.match(singlePreview, /Leftover servings: 1/);
+
+	const ungroupedWithoutDeduction = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'extra-coffee',
+					name: 'coffee beans',
+					quantity: 250,
+					unit: 'g',
+					category: 'Pantry'
+				}
+			},
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', deductPantry: false }
+		],
+		kitchen
+	);
+	assert.equal(ungroupedWithoutDeduction.length, 2);
+	assert.equal(ungroupedWithoutDeduction[1].label, 'Mark cooked');
+	assert.equal(
+		ungroupedWithoutDeduction[1].summary,
+		'2 servings · Pantry stock unchanged · 0 leftovers'
+	);
+	const skipPreview = previewButlerCommand(
+		ungroupedWithoutDeduction[1].commands[0],
+		kitchen,
+		ungroupedWithoutDeduction[1].commands
+	);
+	assert.match(skipPreview, /Pantry deduction: Pantry stock unchanged/);
+	assert.match(skipPreview, /Leftover servings: 0/);
+
+	const [openCook] = buildButlerActions(
+		[{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }],
+		kitchen
+	);
+	assert.equal(openCook.label, 'Cook recipe');
+	assert.equal(openCook.summary, 'Open cook completion');
+
+	const groupedWithPantryAndRating = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'extra-spinach',
+					name: 'baby spinach',
+					quantity: 2,
+					unit: 'cups',
+					category: 'Produce'
+				}
+			},
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 4, deductPantry: true },
+			{ type: 'preferences.update', preferences: { ratings: { 'tomato-butter-beans': 5 } } }
+		],
+		kitchen
+	);
+	assert.equal(groupedWithPantryAndRating.length, 1);
+	const applied = applyButlerCommands(kitchen, groupedWithPantryAndRating[0].commands).state;
+	assert.equal(applied.preferences.ratings?.['tomato-butter-beans'], 5);
+	assert.equal(applied.pantry.find((item) => item.id === 'extra-spinach')?.quantity, 0);
+	assert.ok(
+		applied.meals.some(
+			(meal) => meal.recipeId === 'tomato-butter-beans' && meal.slot === 'Unscheduled'
+		)
+	);
+});
+
+test('recipe.complete with deductPantry groups genuinely dependent stock additions while leaving unrelated pantry edits unapplied', () => {
+	const kitchen = createInitialState();
+	const now = new Date('2026-11-29T18:00:00.000Z');
+	const dependentBeans = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'pantry-beans',
+			name: 'cannellini beans',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const unrelatedCoffee = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'extra-coffee',
+			name: 'coffee beans',
+			quantity: 250,
+			unit: 'g',
+			category: 'Pantry'
+		}
+	};
+	const unrelatedDelete = {
+		type: 'pantry.delete' as const,
+		id: 'pantry-eggs'
+	};
+	const surplusSpinach = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'surplus-spinach',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce'
+		}
+	};
+	const completeBeans = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+
+	const actions = buildButlerActions(
+		[dependentBeans, unrelatedCoffee, unrelatedDelete, surplusSpinach, completeBeans],
+		kitchen,
+		now
+	);
+	assert.equal(actions.length, 4);
+
+	const cookAction = actions[0];
+	assert.equal(cookAction.label, 'Apply 2 changes');
+	assert.equal(cookAction.destructive, false);
+	assert.deepEqual(cookAction.commands, [dependentBeans, completeBeans]);
+
+	assert.equal(actions[1].label, 'Add item');
+	assert.equal(actions[1].title, 'coffee beans');
+	assert.deepEqual(actions[1].commands, [unrelatedCoffee]);
+
+	assert.equal(actions[2].label, 'Remove item');
+	assert.equal(actions[2].title, 'eggs');
+	assert.equal(actions[2].destructive, true);
+	assert.deepEqual(actions[2].commands, [unrelatedDelete]);
+
+	assert.equal(actions[3].label, 'Add item');
+	assert.equal(actions[3].title, 'baby spinach');
+	assert.deepEqual(actions[3].commands, [surplusSpinach]);
+
+	// Applying only the cook card deducts from the dependent stock addition while leaving unrelated edits unapplied.
+	const afterCook = applyButlerCommands(kitchen, cookAction.commands, now).state;
+	assert.ok(
+		afterCook.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.completedAt === now.toISOString()
+		)
+	);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-beans')?.quantity, 1);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-spinach')?.quantity, 0);
+	assert.equal(
+		afterCook.pantry.some((item) => item.id === 'extra-coffee'),
+		false
+	);
+	assert.equal(
+		afterCook.pantry.some((item) => item.id === 'surplus-spinach'),
+		false
+	);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'pantry-eggs')?.quantity, 4);
+
+	// Preceding expiry adjustment that shifts which lot consumePantry deducts is also grouped as dependent.
+	const expiryKitchen = createInitialState();
+	expiryKitchen.pantry = [
+		{
+			id: 'spinach-lot-a',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'spinach-lot-b',
+			name: 'baby spinach',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Produce',
+			expires: '2026-12-05'
+		}
+	];
+	const expiryShiftActions = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'spinach-lot-a',
+					name: 'baby spinach',
+					quantity: 2,
+					unit: 'cups',
+					category: 'Produce',
+					expires: '2026-12-10'
+				}
+			},
+			unrelatedCoffee,
+			completeBeans
+		],
+		expiryKitchen,
+		now
+	);
+	assert.equal(expiryShiftActions.length, 2);
+	assert.equal(expiryShiftActions[0].commands.length, 2);
+	assert.deepEqual(expiryShiftActions[1].commands, [unrelatedCoffee]);
+});
+
+test('later pantry writes on a consumed lot stay out of the cook card and remain independently approvable', () => {
+	const kitchen = createInitialState();
+	const now = new Date('2026-11-29T18:15:00.000Z');
+	const addTwoUnits = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'new-beans-lot',
+			name: 'cannellini beans',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const completeOneUnitRecipe = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+	const deleteLotLater = {
+		type: 'pantry.delete' as const,
+		id: 'new-beans-lot'
+	};
+
+	const actions = buildButlerActions(
+		[addTwoUnits, completeOneUnitRecipe, deleteLotLater],
+		kitchen,
+		now
+	);
+	assert.equal(actions.length, 2);
+	assert.equal(actions[0].label, 'Apply 2 changes');
+	assert.equal(actions[0].destructive, false);
+	assert.deepEqual(actions[0].commands, [addTwoUnits, completeOneUnitRecipe]);
+
+	assert.equal(actions[1].label, 'Remove item');
+	assert.equal(actions[1].destructive, true);
+	assert.deepEqual(actions[1].commands, [deleteLotLater]);
+
+	const afterCook = applyButlerCommands(kitchen, actions[0].commands, now).state;
+	assert.ok(
+		afterCook.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.completedAt === now.toISOString()
+		)
+	);
+	assert.equal(afterCook.pantry.find((item) => item.id === 'new-beans-lot')?.quantity, 1);
+
+	// The later deletion remains independently approvable after applying the cook card.
+	const afterLaterDelete = applyButlerCommands(afterCook, actions[1].commands, now).state;
+	assert.equal(
+		afterLaterDelete.pantry.some((item) => item.id === 'new-beans-lot'),
+		false
+	);
+
+	// Post-cook pantry upserts on the same lot also stay out of the cook card and group with later post-cook writes.
+	const updateLotLater = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'new-beans-lot',
+			name: 'cannellini beans',
+			quantity: 4,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const withPostCookUpsert = buildButlerActions(
+		[addTwoUnits, completeOneUnitRecipe, updateLotLater, deleteLotLater],
+		kitchen,
+		now
+	);
+	assert.equal(withPostCookUpsert.length, 2);
+	assert.deepEqual(withPostCookUpsert[0].commands, [addTwoUnits, completeOneUnitRecipe]);
+	assert.deepEqual(withPostCookUpsert[1].commands, [updateLotLater, deleteLotLater]);
+	const afterCookOnly = applyButlerCommands(kitchen, withPostCookUpsert[0].commands, now).state;
+	assert.equal(afterCookOnly.pantry.find((item) => item.id === 'new-beans-lot')?.quantity, 1);
+	const afterPostCookWrites = applyButlerCommands(
+		afterCookOnly,
+		withPostCookUpsert[1].commands,
+		now
+	).state;
+	assert.equal(
+		afterPostCookWrites.pantry.some((item) => item.id === 'new-beans-lot'),
+		false
+	);
+});
+
+test('mixed batches where scheduled completion or shopping refresh joins the cook transitively keep unrelated and later pantry edits separate', () => {
+	const now = new Date('2026-11-29T18:30:00.000Z');
+	const unrelatedCoffee = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'extra-coffee',
+			name: 'coffee beans',
+			quantity: 250,
+			unit: 'g',
+			category: 'Pantry'
+		}
+	};
+	const unrelatedDelete = {
+		type: 'pantry.delete' as const,
+		id: 'pantry-eggs'
+	};
+
+	// 1. Scheduled completion joining the cook transitively (same recipe + shared dependent lot + later lot delete)
+	const scheduledSameRecipeKitchen = createInitialState();
+	scheduledSameRecipeKitchen.meals = [
+		{
+			id: 'scheduled-beans-lunch',
+			date: '2026-11-29',
+			slot: 'Lunch',
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	];
+	const addThreeBeans = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'shared-beans-lot',
+			name: 'cannellini beans',
+			quantity: 3,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const completeScheduledBeans = {
+		type: 'meal.complete' as const,
+		id: 'scheduled-beans-lunch',
+		deductPantry: true
+	};
+	const completeUnscheduledBeans = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+	const deleteSharedBeansLater = {
+		type: 'pantry.delete' as const,
+		id: 'shared-beans-lot'
+	};
+
+	const scheduledJoinedActions = buildButlerActions(
+		[
+			addThreeBeans,
+			unrelatedCoffee,
+			unrelatedDelete,
+			completeScheduledBeans,
+			completeUnscheduledBeans,
+			deleteSharedBeansLater
+		],
+		scheduledSameRecipeKitchen,
+		now
+	);
+	assert.equal(scheduledJoinedActions.length, 4);
+	assert.equal(scheduledJoinedActions[0].destructive, false);
+	assert.deepEqual(scheduledJoinedActions[0].commands, [
+		addThreeBeans,
+		completeScheduledBeans,
+		completeUnscheduledBeans
+	]);
+	assert.deepEqual(scheduledJoinedActions[1].commands, [unrelatedCoffee]);
+	assert.deepEqual(scheduledJoinedActions[2].commands, [unrelatedDelete]);
+	assert.deepEqual(scheduledJoinedActions[3].commands, [deleteSharedBeansLater]);
+
+	const afterScheduledAndCook = applyButlerCommands(
+		scheduledSameRecipeKitchen,
+		scheduledJoinedActions[0].commands,
+		now
+	).state;
+	assert.equal(
+		afterScheduledAndCook.meals.find((meal) => meal.id === 'scheduled-beans-lunch')?.completedAt,
+		now.toISOString()
+	);
+	assert.ok(
+		afterScheduledAndCook.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.completedAt === now.toISOString()
+		)
+	);
+	assert.equal(
+		afterScheduledAndCook.pantry.find((item) => item.id === 'shared-beans-lot')?.quantity,
+		1
+	);
+	assert.equal(
+		afterScheduledAndCook.pantry.some((item) => item.id === 'extra-coffee'),
+		false
+	);
+	assert.equal(afterScheduledAndCook.pantry.find((item) => item.id === 'pantry-eggs')?.quantity, 4);
+
+	let afterIndependentPantryApprovals = afterScheduledAndCook;
+	for (const pendingPantryAction of scheduledJoinedActions.slice(1)) {
+		afterIndependentPantryApprovals = applyButlerCommands(
+			afterIndependentPantryApprovals,
+			pendingPantryAction.commands,
+			now
+		).state;
+	}
+	assert.equal(
+		afterIndependentPantryApprovals.pantry.find((item) => item.id === 'extra-coffee')?.quantity,
+		250
+	);
+	assert.equal(
+		afterIndependentPantryApprovals.pantry.some((item) => item.id === 'pantry-eggs'),
+		false
+	);
+	assert.equal(
+		afterIndependentPantryApprovals.pantry.some((item) => item.id === 'shared-beans-lot'),
+		false
+	);
+
+	// Scheduled completion on a different recipe joining the cook transitively via shared garlic stock
+	const crossRecipeKitchen = createInitialState();
+	crossRecipeKitchen.meals = [
+		{
+			id: 'tonight-chicken',
+			date: '2026-11-29',
+			slot: 'Dinner',
+			recipeId: 'lemon-herb-chicken',
+			servings: 2
+		}
+	];
+	const addGarlicCloves = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'shared-garlic-cloves',
+			name: 'garlic',
+			quantity: 8,
+			unit: 'cloves',
+			category: 'Produce'
+		}
+	};
+	const completeChickenMeal = {
+		type: 'meal.complete' as const,
+		id: 'tonight-chicken',
+		deductPantry: true
+	};
+	const deleteGarlicLater = {
+		type: 'pantry.delete' as const,
+		id: 'shared-garlic-cloves'
+	};
+	const crossRecipeActions = buildButlerActions(
+		[
+			addGarlicCloves,
+			unrelatedCoffee,
+			completeChickenMeal,
+			completeUnscheduledBeans,
+			deleteGarlicLater
+		],
+		crossRecipeKitchen,
+		now
+	);
+	assert.equal(crossRecipeActions.length, 3);
+	assert.deepEqual(crossRecipeActions[0].commands, [
+		addGarlicCloves,
+		completeChickenMeal,
+		completeUnscheduledBeans
+	]);
+	assert.deepEqual(crossRecipeActions[1].commands, [unrelatedCoffee]);
+	assert.deepEqual(crossRecipeActions[2].commands, [deleteGarlicLater]);
+	const afterCrossRecipeCook = applyButlerCommands(
+		crossRecipeKitchen,
+		crossRecipeActions[0].commands,
+		now
+	).state;
+	assert.equal(
+		afterCrossRecipeCook.pantry.find((item) => item.id === 'shared-garlic-cloves')?.quantity,
+		3
+	);
+
+	// 2. Shopping refresh joining the cook transitively (with planned meal, dependent stock, unrelated edits, and later lot deletion)
+	const refreshKitchen = createInitialState();
+	const addTwoBeans = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'refresh-beans-lot',
+			name: 'cannellini beans',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			category: 'Canned goods'
+		}
+	};
+	const plannedSalmonMeal = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'monday-salmon',
+			date: '2026-11-30',
+			slot: 'Dinner' as const,
+			recipeId: 'sesame-salmon-bowls',
+			servings: 2
+		}
+	};
+	const deleteRefreshBeansLater = {
+		type: 'pantry.delete' as const,
+		id: 'refresh-beans-lot'
+	};
+	const shoppingRefresh = {
+		type: 'shopping.generate' as const,
+		weekStart: '2026-11-30'
+	};
+
+	const refreshJoinedActions = buildButlerActions(
+		[
+			addTwoBeans,
+			unrelatedCoffee,
+			unrelatedDelete,
+			plannedSalmonMeal,
+			completeUnscheduledBeans,
+			deleteRefreshBeansLater,
+			shoppingRefresh
+		],
+		refreshKitchen,
+		now
+	);
+	assert.equal(refreshJoinedActions.length, 4);
+	assert.equal(refreshJoinedActions[0].label, 'Apply plan');
+	assert.equal(refreshJoinedActions[0].destructive, false);
+	assert.deepEqual(refreshJoinedActions[0].commands, [
+		addTwoBeans,
+		plannedSalmonMeal,
+		completeUnscheduledBeans,
+		shoppingRefresh
+	]);
+	assert.deepEqual(refreshJoinedActions[1].commands, [unrelatedCoffee]);
+	assert.deepEqual(refreshJoinedActions[2].commands, [unrelatedDelete]);
+	assert.deepEqual(refreshJoinedActions[3].commands, [deleteRefreshBeansLater]);
+
+	const afterPlanAndCook = applyButlerCommands(
+		refreshKitchen,
+		refreshJoinedActions[0].commands,
+		now
+	).state;
+	assert.ok(
+		afterPlanAndCook.meals.some(
+			(meal) =>
+				meal.recipeId === 'tomato-butter-beans' &&
+				meal.slot === 'Unscheduled' &&
+				meal.completedAt === now.toISOString()
+		)
+	);
+	assert.ok(afterPlanAndCook.meals.some((meal) => meal.id === 'monday-salmon'));
+	assert.ok(afterPlanAndCook.shopping.some((item) => item.sourceKey === 'week:2026-11-30'));
+	assert.equal(
+		afterPlanAndCook.pantry.find((item) => item.id === 'refresh-beans-lot')?.quantity,
+		1
+	);
+	assert.equal(
+		afterPlanAndCook.pantry.some((item) => item.id === 'extra-coffee'),
+		false
+	);
+	assert.equal(afterPlanAndCook.pantry.find((item) => item.id === 'pantry-eggs')?.quantity, 4);
+
+	let afterRefreshPantryApprovals = afterPlanAndCook;
+	for (const pendingPantryAction of refreshJoinedActions.slice(1)) {
+		afterRefreshPantryApprovals = applyButlerCommands(
+			afterRefreshPantryApprovals,
+			pendingPantryAction.commands,
+			now
+		).state;
+	}
+	assert.equal(
+		afterRefreshPantryApprovals.pantry.find((item) => item.id === 'extra-coffee')?.quantity,
+		250
+	);
+	assert.equal(
+		afterRefreshPantryApprovals.pantry.some((item) => item.id === 'pantry-eggs'),
+		false
+	);
+	assert.equal(
+		afterRefreshPantryApprovals.pantry.some((item) => item.id === 'refresh-beans-lot'),
+		false
+	);
+
+	// Shopping refresh paired with deductPantry: false also leaves unrelated pantry edits separate and unapplied
+	const optOutRefreshActions = buildButlerActions(
+		[
+			unrelatedCoffee,
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: false },
+			shoppingRefresh
+		],
+		refreshKitchen,
+		now
+	);
+	assert.equal(optOutRefreshActions.length, 2);
+	assert.deepEqual(optOutRefreshActions[0].commands, [unrelatedCoffee]);
+	assert.deepEqual(optOutRefreshActions[1].commands, [
+		{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: false },
+		shoppingRefresh
+	]);
+	const afterOptOutRefresh = applyButlerCommands(
+		refreshKitchen,
+		optOutRefreshActions[1].commands,
+		now
+	).state;
+	assert.deepEqual(afterOptOutRefresh.pantry, refreshKitchen.pantry);
+});
+
+test('cooking does not approve a surplus increase to an existing consumed pantry lot', () => {
+	const kitchen = createInitialState();
+	const existingBeans = {
+		id: 'existing-beans',
+		name: 'cannellini beans',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Canned goods'
+	};
+	kitchen.pantry.push(existingBeans);
+	const stockIncrease = {
+		type: 'pantry.upsert' as const,
+		item: { ...existingBeans, quantity: 2 }
+	};
+	const completion = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+
+	const actions = buildButlerActions([stockIncrease, completion], kitchen);
+	assert.deepEqual(
+		actions.map((action) => action.commands),
+		[[stockIncrease], [completion]]
+	);
+	const afterCook = applyButlerCommands(kitchen, actions[1].commands).state;
+	assert.equal(afterCook.pantry.find((item) => item.id === existingBeans.id)?.quantity, 0);
+});
+
+test('recipe.complete and cook-mode recipe.open populate frozen details and reconcile direct-cook modals on undo', () => {
+	const kitchen = createInitialState();
+	const newRecipe = {
+		...kitchen.recipes[0],
+		id: 'basil-shakshuka',
+		title: 'Skillet Eggs in Purgatory',
+		servings: 3,
+		saved: true
+	};
+
+	const [compoundOpenCook] = buildButlerActions(
+		[
+			{ type: 'recipe.upsert', recipe: newRecipe },
+			{ type: 'recipe.open', id: 'basil-shakshuka', mode: 'cook' }
+		],
+		kitchen
+	);
+	assert.equal(compoundOpenCook.details.length, 2);
+	assert.match(compoundOpenCook.details[0], /^Add recipe: Skillet Eggs in Purgatory/);
+	assert.equal(
+		compoundOpenCook.details[1],
+		'Cook recipe: Skillet Eggs in Purgatory · Open cook completion'
+	);
+
+	const [directComplete] = buildButlerActions(
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 4,
+				deductPantry: true,
+				leftoverServings: 1
+			}
+		],
+		kitchen
+	);
+	assert.equal(
+		directComplete.details[0],
+		'Mark cooked: Tomato butter beans with garlicky toast · 4 servings · Deducts pantry stock · 1 leftover serving'
+	);
+
+	// Direct-cook modal on a batch-created recipe closes on undo, while an unrelated direct-cook modal stays open.
+	const appliedCompound = applyButlerCommands(kitchen, compoundOpenCook.commands);
+	const staleDirectCookCleanup = reconcileButlerUndoViews(
+		kitchen,
+		appliedCompound.state,
+		{ modal: 'cookMeal', cookingRecipeId: 'basil-shakshuka' },
+		appliedCompound.effects
+	);
+	assert.equal(staleDirectCookCleanup.clearCookingRecipe, true);
+	assert.equal(staleDirectCookCleanup.closeModal, true);
+
+	const unrelatedDirectCookCleanup = reconcileButlerUndoViews(
+		kitchen,
+		appliedCompound.state,
+		{ modal: 'cookMeal', cookingRecipeId: kitchen.recipes[1].id },
+		[]
+	);
+	assert.equal(unrelatedDirectCookCleanup.clearCookingRecipe, false);
+	assert.equal(unrelatedDirectCookCleanup.closeModal, false);
 });
