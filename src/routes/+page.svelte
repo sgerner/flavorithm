@@ -132,6 +132,7 @@
 		completeRecipe,
 		countRemainingShoppingItems,
 		deleteMeal,
+		restoreDeletedMeal,
 		deleteRecipe,
 		deleteShoppingItem,
 		expiryStatus,
@@ -195,15 +196,20 @@
 	} from '#lib/discovery.ts';
 	import {
 		createBlankRecipe,
+		createDuplicateRecipeDraft,
 		DEFAULT_RECIPE_FILTER,
 		finalizeManualRecipe,
+		formatRecipeShareText,
 		hasActiveRecipeFilters,
+		hasZeroNutrition,
 		insertRecipes,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		observeFilterTabsOverflow,
+		recipeShareFilename,
 		resetRecipeFilterState,
-		scrollActiveFilterTab
+		scrollActiveFilterTab,
+		sharePlainText
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -316,7 +322,12 @@
 		isReviewingImportDraft,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
-	import { isValidServings, MAX_SERVINGS } from '#lib/recipe-draft.ts';
+	import {
+		createDraftBaseline,
+		isValidServings,
+		MAX_SERVINGS,
+		type RecipeDraftBaseline
+	} from '#lib/recipe-draft.ts';
 	type AuthMode = 'local' | 'oidc' | 'proxy' | 'invalid';
 	let { data }: { data: PageData } = $props();
 	let kitchen = $state<AppState>(createInitialState());
@@ -601,6 +612,7 @@
 		selectedDetailTab = 'recipe';
 		clearPinnedButlerRecipe();
 		editingRecipe = null;
+		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		recipeToDelete = null;
 		resetMealDialogState();
@@ -702,6 +714,7 @@
 	let selected = $state<Recipe | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
+	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
 	let recipeToDelete = $state<Recipe | null>(null);
 	let pantryInput = $state('');
@@ -1700,6 +1713,7 @@
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
 	let cookedHistoryLabels = $derived.by(() => {
+		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateUse = createLabelDisambiguator();
 		const disambiguateClear = createLabelDisambiguator();
 		const disambiguateRating = createLabelDisambiguator();
@@ -1707,6 +1721,7 @@
 			string,
 			{
 				completedDate: string;
+				open: string;
 				useLeftover?: string;
 				clearLeftovers?: string;
 				rating: string;
@@ -1721,6 +1736,9 @@
 			const ratingPrefix = recipe.rating ? 'View rating' : 'Rate recipe';
 			map.set(meal.id, {
 				completedDate,
+				open: disambiguateOpen(
+					`${title} ${completedDate} · ${meal.servings} servings${hasLeftovers ? ` · ${meal.leftoverServings} leftover` : ''}`
+				),
 				useLeftover: hasLeftovers
 					? disambiguateUse(prefixSafeLabel('Use 1 leftover', title, completedDate))
 					: undefined,
@@ -1865,17 +1883,19 @@
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
-		const removed = structuredClone($state.snapshot(meal));
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current) return;
+		const removed = structuredClone($state.snapshot(current));
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
-		notify('Planned meal removed.', () => {
-			if (
-				kitchen.recipes.some((recipe) => recipe.id === removed.recipeId) &&
-				!kitchen.meals.some((entry) => entry.id === removed.id)
-			) {
-				kitchen = upsertMeal(kitchen, removed, undefined, { preserveSample: true });
-				pruneEditingShoppingState();
+		notify(removed.completedAt ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
+			const restored = restoreDeletedMeal(kitchen, removed);
+			if (restored === kitchen) {
+				notify('This meal could not be restored to the current plan.');
+				return;
 			}
+			kitchen = restored;
+			pruneEditingShoppingState();
 		});
 	}
 	function handleIdentityMismatch(showNotice = true) {
@@ -3580,6 +3600,16 @@
 		}
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
+	let focusCookedRecipeRating = $state(false);
+	$effect.pre(() => {
+		if (!selected) focusCookedRecipeRating = false;
+	});
+	function openCookedRecipe(recipe: Recipe, servings: number, focusRating: boolean) {
+		focusCookedRecipeRating = focusRating;
+		selectedMealServings = servings;
+		selectedDetailTab = 'recipe';
+		selected = recipe;
+	}
 	let selectedMealServings = $state<number | undefined>();
 	let pinnedButlerRecipeId = $state<string | undefined>();
 	let resumeSelectedServings = $state<number | undefined>();
@@ -3785,6 +3815,14 @@
 					selectedDetailTab = 'recipe';
 					selected = recipe ?? null;
 				}
+			} else if (effect.type === 'recipe.duplicate') {
+				butlerChat?.close();
+				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
+				if (recipe) openDuplicateRecipe(recipe, effect.servings);
+			} else if (effect.type === 'recipe.share') {
+				butlerChat?.close();
+				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
+				if (recipe) void shareRecipe(recipe, effect.servings);
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
 				void butlerChat?.close({ restoreRecipe: false });
@@ -4393,6 +4431,8 @@
 		);
 	}
 	function openNewRecipe() {
+		if (aiController) cancelAIRequest();
+		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -4403,22 +4443,45 @@
 		selectedDetailTab = 'recipe';
 		clearPinnedButlerRecipe();
 		editingRecipeMode = 'create';
-		editingRecipe = createBlankRecipe();
+		editingRecipeBaseline = createDraftBaseline(blank);
+		editingRecipe = blank;
+	}
+	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
+		if (aiController) cancelAIRequest();
+		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
+		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
+		let nextId = crypto.randomUUID();
+		while (existingIds.has(nextId)) nextId = crypto.randomUUID();
+		const draft = createDuplicateRecipeDraft(source, { id: nextId, servings });
+		mobileNav = false;
+		resetMealDialogState();
+		resumeDialog = '';
+		modal = '';
+		error = '';
+		selected = null;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		editingRecipeMode = 'create';
+		editingRecipeBaseline = createDraftBaseline(draft);
+		editingRecipe = draft;
 	}
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		if (aiController) cancelAIRequest();
 		selected = null;
 		selectedMealServings = undefined;
 		clearPinnedButlerRecipe();
 		editingRecipeMode = 'edit';
+		editingRecipeBaseline = null;
 		editingRecipe = draft;
 	}
 	function saveEditedRecipe(updated: Recipe) {
 		if (editingRecipeMode === 'create') {
-			const saved = finalizeManualRecipe(updated);
+			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
 			editingRecipe = null;
+			editingRecipeBaseline = null;
 			editingRecipeMode = 'edit';
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
@@ -4427,7 +4490,11 @@
 			priorityPantryIds = [];
 			query = '';
 			filter = 'For you';
-			notify('Recipe saved to your collection.');
+			notify(
+				saved.nutritionStale && !hasZeroNutrition(saved.nutrition)
+					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
+					: 'Recipe saved to your collection.'
+			);
 			return;
 		}
 		const previous = kitchen.recipes.find((item) => item.id === updated.id);
@@ -4442,6 +4509,7 @@
 		kitchen = applyEditedRecipe(kitchen, updated);
 		pruneEditingShoppingState();
 		editingRecipe = null;
+		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		notify(
 			!wasSaved
@@ -5419,7 +5487,7 @@
 		busy = true;
 		try {
 			const result = await ai('nutrition', { recipe: selected }, current.signal);
-			if (current.signal.aborted || !selected) return;
+			if (current.signal.aborted || !selected || selected.id !== targetId) return;
 			selected.nutrition = result.nutrition;
 			selected.nutritionStale = false;
 			kitchen.recipes = [...kitchen.recipes];
@@ -5443,6 +5511,7 @@
 	}
 	function closeRecipeEditor() {
 		editingRecipe = null;
+		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		error = '';
 	}
@@ -5727,6 +5796,7 @@
 				}
 				if (editingRecipeMode === 'edit' && editingRecipe?.id === applied.saved.id) {
 					editingRecipe = null;
+					editingRecipeBaseline = null;
 					editingRecipeMode = 'edit';
 				}
 				importSession = rolledBack.session;
@@ -6075,28 +6145,24 @@
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
 		const text = formatShoppingExportText(visibleShopping);
-		const shareData = { title: 'Shopping list', text };
-		if (
-			typeof navigator.share === 'function' &&
-			(typeof navigator.canShare !== 'function' || navigator.canShare(shareData))
-		) {
-			try {
-				await navigator.share(shareData);
-				return;
-			} catch (e) {
-				if ((e as { name?: string })?.name === 'AbortError') return;
-			}
-		}
-		if (typeof navigator.clipboard?.writeText === 'function') {
-			try {
-				await navigator.clipboard.writeText(text);
-				notify('Shopping list copied.');
-				return;
-			} catch {
-				/* Fall back to file download when clipboard access is unavailable. */
-			}
-		}
-		download(text, 'flavorithm-shopping.txt', 'text/plain');
+		const outcome = await sharePlainText(
+			{ title: 'Shopping list', text, filename: 'flavorithm-shopping.txt' },
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Shopping list copied.');
+	}
+	async function shareRecipe(recipe: Recipe, servings?: number) {
+		const target = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
+		const text = formatRecipeShareText(target, servings);
+		const outcome = await sharePlainText(
+			{
+				title: target.title.trim() || 'Recipe',
+				text,
+				filename: recipeShareFilename(target.title)
+			},
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Recipe copied.');
 	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
@@ -7359,7 +7425,9 @@
 															>{/if}
 														<button
 															class="remove-meal"
-															aria-label="Remove planned meal"
+															aria-label={meal.completedAt
+																? 'Remove cooked meal'
+																: 'Remove planned meal'}
 															use:focusHandoff={{
 																row: '.calendar-meal',
 																target: '.remove-meal',
@@ -7398,15 +7466,20 @@
 											loading="lazy"
 											decoding="async"
 										/>
-										<div>
-											<b>{recipe.title}</b><span
+										<button
+											type="button"
+											class="cooked-history-open"
+											aria-label={historyLabels?.open}
+											onclick={() => openCookedRecipe(recipe, meal.servings, false)}
+										>
+											<b>{recipe.title}</b>{' '}<span
 												>{historyLabels?.completedDate ??
 													formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
 												servings{meal.leftoverServings
 													? ` · ${meal.leftoverServings} leftover`
 													: ''}</span
 											>
-										</div>
+										</button>
 										<div class="cooked-history-actions">
 											{#if meal.leftoverServings}<button
 													class="text-button"
@@ -7428,11 +7501,7 @@
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
-												onclick={() => {
-													selectedMealServings = undefined;
-													selectedDetailTab = 'recipe';
-													selected = recipe;
-												}}
+												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
 											>
 										</div>
@@ -7686,6 +7755,7 @@
 		recipe={selected}
 		preferences={kitchen.preferences}
 		initialServings={selectedMealServings ?? selected.servings}
+		focusRating={focusCookedRecipeRating}
 		bind:tab={selectedDetailTab}
 		bind:completedSteps={
 			() => cookingSteps[cookingSessionKey] ?? [],
@@ -7703,6 +7773,8 @@
 			)}
 		plan={(servings) => planRecipe(selected!, servings)}
 		cook={(servings) => openRecipeCookDialog(selected!, servings)}
+		share={(servings) => void shareRecipe(selected!, servings)}
+		duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
 		onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 		nutrition={refreshNutrition}
 		oncancel={() => cancelAIRequest()}
@@ -9664,7 +9736,13 @@
 		height: 48px;
 		object-fit: cover;
 	}
-	.cooked-history-row > div {
+	.cooked-history-open {
+		border: 0;
+		background: transparent;
+		padding: 0;
+		color: inherit;
+		text-align: left;
+		align-items: flex-start;
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
