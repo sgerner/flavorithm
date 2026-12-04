@@ -11,6 +11,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiRequestsMod from '../src/lib/ai-requests.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -787,6 +788,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			pageServerJs,
 			{
 				...baseModMap,
+				'#lib/aria-labels.ts': ariaLabelsMod,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/planner.ts': plannerMod,

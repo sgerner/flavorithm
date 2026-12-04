@@ -1,3 +1,4 @@
+import { normalizeDiet } from '#lib/discovery.ts';
 import { expiryStatus } from '#lib/kitchen-workflows.ts';
 import type { AppState, Ingredient, Preferences, Recipe } from '#lib/types.ts';
 
@@ -183,7 +184,7 @@ export function normalizeGeneratePreferences(
 		.filter(Boolean)
 		.slice(0, 8);
 	return {
-		diet: clampText(preferences.diet ?? 'none', 200),
+		diet: clampText(normalizeDiet(preferences.diet), 200),
 		allergies: rawAllergies,
 		maxTime:
 			Number.isFinite(preferences.maxTime) && preferences.maxTime >= 0 ? preferences.maxTime : 45,
