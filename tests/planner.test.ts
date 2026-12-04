@@ -2115,16 +2115,17 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 
 		// 5. Cold Ask Basil handoff from RecipeDetail opens lazy ButlerChat and Escape on fallback restores pinned recipe.
 		const handoffRecipe = api.kitchen.recipes[0]!;
+		const readSelected = (): Recipe | null => api.selected;
 		api.selected = handoffRecipe;
 		api.selectedDetailTab = 'nutrition';
 		api.askBasilFromRecipe(handoffRecipe, 5);
-		assert.equal(api.selected, null);
+		assert.equal(readSelected(), null);
 		assert.equal(api.butlerOpen, true);
 		assert.equal(api.pinnedButlerRecipeId, handoffRecipe.id);
 		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
 		assert.equal(api.butlerOpen, false);
 		assert.equal(api.pinnedButlerRecipeId, undefined);
-		assert.equal(api.selected?.id, handoffRecipe.id);
+		assert.equal(readSelected()?.id, handoffRecipe.id);
 		assert.equal(api.selectedMealServings, 5);
 		assert.equal(api.selectedDetailTab, 'nutrition');
 		await new Promise((resolve) => setTimeout(resolve, 10));
