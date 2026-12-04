@@ -109,8 +109,10 @@
 		if (typeof value === 'object') {
 			const item = value as Record<string, unknown>;
 			if (typeof item.title === 'string') return item.title;
-			if (typeof item.name === 'string')
-				return `${item.name}${item.quantity !== undefined ? ` · ${item.quantity} ${item.unit || ''}` : ''}`;
+			if (typeof item.name === 'string') {
+				const unit = typeof item.unit === 'string' ? item.unit.trim() : '';
+				return `${item.name}${item.quantity !== undefined ? ` · ${item.quantity}${unit ? ` ${unit}` : ''}` : ''}`;
+			}
 			return Object.entries(item)
 				.map(([key, entry]) => `${key}: ${valueText(entry)}`)
 				.join('; ');
