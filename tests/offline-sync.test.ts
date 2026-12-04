@@ -1591,6 +1591,7 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 
 	const manualChooseLocal = mergeKitchenStates(base, cookedLocal, reducedRemote, 'local');
 	assert.equal(manualChooseLocal.state.pantry[0].quantity, 0.5);
+	assert.equal(manualChooseLocal.state.pantry[0].restockQuantity, 2);
 	assert.deepEqual(
 		manualChooseLocal.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,
 		[{ pantryId: 'flour', name: 'flour', quantity: 1.5, unit: 'cup' }]
@@ -1598,6 +1599,7 @@ test('clamping pantry drift during meal deduction raises a conflict instead of s
 
 	const manualChooseRemote = mergeKitchenStates(base, cookedLocal, reducedRemote, 'remote');
 	assert.equal(manualChooseRemote.state.pantry[0].quantity, 1);
+	assert.equal(manualChooseRemote.state.pantry[0].restockQuantity, undefined);
 	assert.ok(manualChooseRemote.state.meals.find((meal) => meal.id === 'meal-one')?.completedAt);
 	assert.equal(
 		manualChooseRemote.state.meals.find((meal) => meal.id === 'meal-one')?.pantryDeductions,

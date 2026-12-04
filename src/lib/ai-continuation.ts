@@ -22,7 +22,8 @@ export type PendingAIContinuation =
 			tab?: 'recipe' | 'nutrition';
 	  }
 	| { kind: 'scan'; returnToPantryModal?: boolean }
-	| { kind: 'nutrition'; recipeId: string; servings?: number };
+	| { kind: 'nutrition'; recipeId: string; servings?: number }
+	| { kind: 'search'; query: string };
 
 export type ChatGPTConnectionStatus = {
 	connected: boolean;
@@ -78,6 +79,7 @@ export function resolvePostSetupAction(
 	aiReady: boolean
 ): PostSetupResolution {
 	if (!continuation) return 'none';
+	if (continuation.kind === 'search') return 'resume';
 	return aiReady ? 'resume' : 'settings';
 }
 
@@ -92,6 +94,17 @@ export function shouldOpenPantryOnScanError(args: {
 	if (args.modal === 'pantry') return true;
 	if (args.modal || args.hasOverlay) return false;
 	return args.page === 'pantry' || args.fromContinuation;
+}
+
+export function shouldOpenPantryOnScanSuccess(args: {
+	modal: string;
+	hasOverlay: boolean;
+	hasUndoToast: boolean;
+}): boolean {
+	if (args.hasUndoToast) return false;
+	if (args.modal === 'pantry') return true;
+	if (args.modal || args.hasOverlay) return false;
+	return true;
 }
 
 export type ButlerOwnerSnapshot<TMessage = unknown, TDraftRecipe = unknown> = {

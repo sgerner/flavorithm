@@ -114,6 +114,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
@@ -3674,6 +3675,181 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	);
 });
 
+test('singular and plural count-scoped containers and herbs reconcile across shopping, pantry transfers, and meal deductions', () => {
+	assert.equal(convertCompatibleQuantity(2, 'jars', 'jar'), 2);
+	assert.equal(convertCompatibleQuantity(3, 'pkgs', 'package'), 3);
+	assert.equal(convertCompatibleQuantity(4, 'sprigs', 'sprig'), 4);
+	assert.equal(convertCompatibleQuantity(2, 'tins', 'can'), 2);
+	assert.equal(convertCompatibleQuantity(1, 'jar', 'each'), undefined);
+	assert.equal(convertCompatibleQuantity(1, 'package', 'oz'), undefined);
+	assert.equal(convertCompatibleQuantity(1, 'stick', 'oz'), undefined);
+	assert.equal(convertCompatibleQuantity(2, 'cans (14 ounces)', 'can (14 oz)'), 2);
+	assert.equal(convertCompatibleQuantity(1, 'can (28 oz)', 'can (14 oz)'), undefined);
+	assert.equal(convertCompatibleQuantity(1, 'package (16 oz)', 'package (14 oz)'), undefined);
+
+	const bakedZiti = recipe({
+		id: 'baked-ziti',
+		servings: 4,
+		ingredients: [
+			{ name: 'marinara', quantity: 2, unit: 'jar' },
+			{ name: 'fresh rosemary', quantity: 3, unit: 'sprig' },
+			{ name: 'lasagna noodles', quantity: 1, unit: 'box' },
+			{ name: 'baby spinach', quantity: 2, unit: 'bag' }
+		]
+	});
+
+	const stocked = transferPurchasedItemsToPantry(
+		[
+			pantry('marinara', 1, 'jars'),
+			pantry('rosemary', 5, 'sprigs'),
+			pantry('lasagna noodles', 1, 'boxes')
+		],
+		[
+			shopping('buy-marinara', 'marinara', 1, 'jar', true),
+			shopping('buy-spinach', 'baby spinach', 2, 'bags', true)
+		],
+		() => 'spinach-lot'
+	);
+
+	assert.equal(stocked.find((item) => item.name === 'marinara')?.quantity, 2);
+	assert.equal(stocked.find((item) => item.name === 'marinara')?.unit, 'jars');
+
+	const now = new Date('2026-11-24T12:00:00Z');
+	const meals = [
+		{ id: 'dinner-ziti', date: '2026-11-24', slot: 'Dinner', recipeId: 'baked-ziti', servings: 4 }
+	];
+	assert.deepEqual(buildShoppingList([bakedZiti], stocked, meals, now), []);
+
+	const retired = retireCheckedShoppingItems(
+		[shopping('wk-jar', 'marinara', 2, 'jars', true, 'week:2026-11-23')],
+		[{ name: 'marinara', quantity: 1, unit: 'jar' }],
+		now
+	);
+	assert.equal(retired.length, 1);
+	assert.equal(retired[0].quantity, 1);
+
+	const afterMeal = completeMeal(
+		state({
+			pantry: stocked,
+			recipes: [bakedZiti],
+			meals
+		}),
+		'dinner-ziti',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-24T19:00:00Z')
+	);
+
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'marinara')?.quantity, 0);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'rosemary')?.quantity, 2);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'lasagna noodles')?.quantity, 0);
+	assert.equal(afterMeal.pantry.find((item) => item.name === 'baby spinach')?.quantity, 0);
+
+	// Checked shopping offsets, pantry transfers, and completeRecipe never cross-match different package sizes.
+	const reconciledDifferentSizes = reconcileShoppingList(
+		[
+			shopping('chk-28', 'crushed tomatoes', 2, 'can (28 oz)', true, 'week:2026-11-23'),
+			shopping('chk-14', 'crushed tomatoes', 1, 'cans (14 ounces)', true, 'week:2026-11-23')
+		],
+		[{ id: 'gen-14', name: 'crushed tomatoes', quantity: 2, unit: 'can (14 oz)', checked: false }],
+		'week:2026-11-23'
+	);
+	assert.deepEqual(
+		reconciledDifferentSizes
+			.filter((item) => !item.checked)
+			.map(({ name, quantity, unit }) => ({ name, quantity, unit })),
+		[{ name: 'crushed tomatoes', quantity: 1, unit: 'can (14 oz)' }]
+	);
+
+	let lotSeq = 0;
+	const transferredSized = transferPurchasedItemsToPantry(
+		[
+			{ ...pantry('crushed tomatoes', 1, 'can (28 oz)'), id: 'p-28' },
+			{ ...pantry('crushed tomatoes', 1, 'can (14 oz)'), id: 'p-14' }
+		],
+		[shopping('buy-14', 'crushed tomatoes', 2, 'cans (14 ounces)', true)],
+		() => `new-lot-${++lotSeq}`
+	);
+	assert.equal(transferredSized.find((item) => item.id === 'p-28')?.quantity, 1);
+	assert.equal(transferredSized.find((item) => item.id === 'p-14')?.quantity, 3);
+
+	const tofuStirFry14 = recipe({
+		id: 'tofu-14-recipe',
+		servings: 2,
+		ingredients: [{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }]
+	});
+	const afterDirectSizedCook = completeRecipe(
+		state({
+			pantry: [{ ...pantry('firm tofu', 2, 'package (16 oz)'), id: 'tofu-16-only' }],
+			recipes: [tofuStirFry14],
+			meals: []
+		}),
+		'tofu-14-recipe',
+		{ servings: 2, deductPantry: true, leftoverServings: 0, createId: () => 'direct-sized' },
+		now
+	);
+	assert.equal(afterDirectSizedCook.pantry.find((item) => item.id === 'tofu-16-only')?.quantity, 2);
+});
+
+test('upsertRecipe preserves omitted source and sourceName while saveEditedRecipe clears blank values to undefined for clean offline-sync retirement and export compatibility', async () => {
+	const { isDeepStrictEqual } = await import('node:util');
+	const { mergeKitchenStates } = await import('#lib/offline-sync.ts');
+	const { sanitizeKitchenState: sanitizeExportState } = await import('#lib/kitchen-export.ts');
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const { validateAppState } = await import('#lib/server/db.ts');
+	const now = new Date('2026-11-29T12:00:00Z');
+
+	const baseRecipe = recipe({
+		id: 'family-ragu',
+		title: 'Sunday Ragu',
+		source: 'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe',
+		sourceName: 'Nonna Rosa',
+		saved: true
+	});
+	const initial = state({ recipes: [baseRecipe] });
+
+	// 1. Omitted source & sourceName in upsertRecipe preserve existing attribution.
+	const partialUpdate = structuredClone(baseRecipe);
+	delete partialUpdate.source;
+	delete partialUpdate.sourceName;
+	partialUpdate.servings = 6;
+	const afterUpsert = upsertRecipe(initial, partialUpdate, now);
+	assert.equal(
+		afterUpsert.recipes[0].source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+	assert.equal(afterUpsert.recipes[0].sourceName, 'Nonna Rosa');
+	assert.ok(validateAppState(afterUpsert));
+
+	// 2. Clearing source & sourceName in saveEditedRecipe omits both keys (undefined, never "").
+	const clearedInEditor = saveEditedRecipe(
+		afterUpsert,
+		{ ...afterUpsert.recipes[0], source: '   ', sourceName: '' },
+		now
+	);
+	assert.equal(clearedInEditor.recipes[0].source, undefined);
+	assert.equal(clearedInEditor.recipes[0].sourceName, undefined);
+	assert.equal('source' in clearedInEditor.recipes[0], false);
+	assert.equal('sourceName' in clearedInEditor.recipes[0], false);
+	assert.ok(validateAppState(clearedInEditor));
+
+	// 3. Offline sync matches server-round-tripped JSON cleanly with zero conflicts.
+	const serverRoundTripped = JSON.parse(JSON.stringify(validateAppState(clearedInEditor)));
+	assert.equal(isDeepStrictEqual(clearedInEditor, serverRoundTripped), true);
+	const merged = mergeKitchenStates(afterUpsert, clearedInEditor, serverRoundTripped);
+	assert.deepEqual(merged.conflicts, []);
+	assert.equal('source' in merged.state.recipes[0], false);
+	assert.equal('sourceName' in merged.state.recipes[0], false);
+
+	// 4. Existing household snapshots without sourceName and new snapshots with sourceName export cleanly.
+	const exportedKitchen = sanitizeExportState(afterUpsert);
+	const exportedRagu = exportedKitchen.recipes.find((r) => r.id === 'family-ragu');
+	assert.equal(exportedRagu?.sourceName, 'Nonna Rosa');
+	assert.equal(
+		exportedRagu?.source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+});
+
 test('parsed pantry lines with thousands commas, prep clauses, multipliers, and container units match explicit deductPantry', () => {
 	const now = new Date('2026-10-20T18:00:00Z');
 	const parsed = parseIngredientLines(
@@ -3947,6 +4123,10 @@ test('shopping-to-pantry transfer resolves categories from matching pantry lots 
 	assert.equal(inferIngredientCategory('boneless chicken thighs'), 'Proteins');
 	assert.equal(inferIngredientCategory('canned diced tomatoes'), 'Canned goods');
 	assert.equal(inferIngredientCategory('ground cumin'), 'Spices');
+	assert.equal(inferIngredientCategory('oregano'), 'Spices');
+	assert.equal(inferIngredientCategory('dried oregano'), 'Spices');
+	assert.equal(inferIngredientCategory('fresh oregano'), 'Produce');
+	assert.equal(inferIngredientCategory('fresh sage'), 'Produce');
 	assert.equal(inferIngredientCategory('arborio rice'), 'Grains');
 	assert.equal(inferIngredientCategory('greek yogurt'), 'Dairy & eggs');
 	assert.equal(inferIngredientCategory('baby spinach'), 'Produce');
@@ -4140,6 +4320,7 @@ function createShoppingPageHarness() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -4162,6 +4343,7 @@ function createShoppingPageHarness() {
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
