@@ -124,6 +124,11 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+		const restockQuantity =
+			parsedRestock !== undefined && parsedRestock > 0
+				? Math.min(1_000_000, parsedRestock)
+				: undefined;
 		result.push({
 			id,
 			name,
@@ -131,7 +136,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			unit,
 			category,
 			...(expires ? { expires } : {}),
-			...(sample !== undefined ? { sample } : {})
+			...(sample !== undefined ? { sample } : {}),
+			...(restockQuantity !== undefined ? { restockQuantity } : {})
 		});
 	}
 	return result;
