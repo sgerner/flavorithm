@@ -11,6 +11,7 @@ import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -161,8 +162,28 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
+	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
+	assert.match(validatePantryInput('[,]'), /quantity above zero/);
+
+	// Worst-case 20,000-char bracketed delimiter inputs stay linear (< 50 ms)
+	const bracketedBulk = '2 cups rolled oats [Pantry, Grains]\n'.repeat(600).slice(0, 20_000);
+	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
+	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
+	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
+	const perfStart = performance.now();
+	assert.equal(validatePantryInput(bracketedBulk), '');
+	assert.equal(validatePantryInput(delimiterBeforeClose), '');
+	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	const perfElapsedMs = performance.now() - perfStart;
+	assert.ok(
+		perfElapsedMs < 50,
+		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+	);
 
 	assert.equal(validateInviteCode('INV-123'), '');
 	assert.match(validateInviteCode('   '), /invitation code/);
@@ -276,6 +297,7 @@ function compileServerModule(
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'./ToggleButton.svelte': noopComponent,
@@ -285,7 +307,11 @@ function compileServerModule(
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -313,6 +339,7 @@ function compileServerModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -1341,6 +1368,10 @@ const pageHookCode = `
 		set editingMealId(value: string) { editingMealId = value; },
 		get cookingMealId() { return cookingMealId; },
 		set cookingMealId(value: string) { cookingMealId = value; },
+		get cookingRecipeId() { return cookingRecipeId; },
+		set cookingRecipeId(value: string) { cookingRecipeId = value; },
+		get cookingServings() { return cookingServings; },
+		set cookingServings(value: number | null) { cookingServings = value; },
 		get leftoverServings() { return leftoverServings; },
 		set leftoverServings(value: number | null) { leftoverServings = value; },
 		get capabilities() { return capabilities; },
@@ -1372,13 +1403,17 @@ const pageHookCode = `
 		get syncing() { return syncing; },
 		set syncing(value: boolean) { syncing = value; },
 		get showPreferenceSetupPrompt() { return showPreferenceSetupPrompt; },
+		get pantryFieldError() { return pantryFieldError; },
+		get toast() { return toast; },
+		addIngredients,
 		authenticate,
 		recover,
 		openOnboarding,
 		finishOnboarding,
 		dismissPreferencePrompt,
 		resetRecipeFilters,
-		openRecipePicker
+		openRecipePicker,
+		openRecipeCookDialog
 	});
 `;
 
@@ -1427,6 +1462,8 @@ type PageFormApi = {
 	plannedServings: number | null;
 	editingMealId: string;
 	cookingMealId: string;
+	cookingRecipeId: string;
+	cookingServings: number | null;
 	leftoverServings: number | null;
 	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	profileName: string;
@@ -1450,6 +1487,9 @@ type PageFormApi = {
 	kitchenLoaded: boolean;
 	syncing: boolean;
 	readonly showPreferenceSetupPrompt: boolean;
+	readonly pantryFieldError: string;
+	readonly toast: string;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -1457,6 +1497,7 @@ type PageFormApi = {
 	dismissPreferencePrompt: () => void;
 	resetRecipeFilters: () => void;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
+	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1606,6 +1647,50 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'cook-leftovers-help cook-leftovers-error'
 	);
 
+	const directCookInvalidHtml = renderPageModal((api) => {
+		const todayMeal = api.kitchen.meals[0];
+		const now = new Date();
+		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
+		api.cookingServings = 0;
+		api.leftoverServings = 5;
+		api.formSubmitted = true;
+	});
+	const directCookTags = assertValidRenderedAccessibility(
+		directCookInvalidHtml,
+		'+page direct recipe cookMeal invalid'
+	);
+	assert.equal(
+		getTagById(directCookTags, 'cook-servings')?.attrs['aria-describedby'],
+		'cook-servings-help cook-servings-error'
+	);
+	assert.equal(getTagById(directCookTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(directCookTags, 'cook-deduct')?.attrs['aria-invalid'], 'false');
+
+	const stalePlanCookHtml = renderPageModal((api) => {
+		const todayMeal = api.kitchen.meals[0];
+		const now = new Date();
+		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
+		todayMeal.completedAt = '2026-11-29T12:00:00.000Z';
+		api.formSubmitted = true;
+	});
+	const stalePlanTags = assertValidRenderedAccessibility(
+		stalePlanCookHtml,
+		'+page direct recipe cookMeal stale plan'
+	);
+	assert.equal(getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
+		'cook-todays-plan-help cook-todays-plan-error'
+	);
+	assert.match(
+		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
+		/already marked cooked/i
+	);
+
 	const householdHtml = renderPageModal((api) => {
 		api.modal = 'household';
 		api.canManageHousehold = true;
@@ -1730,11 +1815,16 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
@@ -1762,6 +1852,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -1940,12 +2031,54 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		assert.equal(api.modal, '');
 		assert.equal(api.kitchen.preferences.onboardingStatus, 'completed');
 		assert.equal(api.kitchen.preferences.allergies, longAllergies);
+
+		// 4. Pantry modal addIngredients derives pantryFieldError on empty/invalid submits, focuses
+		// first invalid control, clears inline error on edit, and reports skipped invalid entries once.
+		const focusCountBeforePantry = focusedInvalidCount;
+		api.modal = 'pantry';
+		await svelte.tick();
+		api.pantryInput = ' , ; \n ';
+		api.dialogFormEl = fakeForm;
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.pantryFieldError, 'Enter at least one ingredient to add to your pantry.');
+		assert.equal(focusedInvalidCount, focusCountBeforePantry + 1);
+
+		api.pantryInput = '0 g flour, [Produce]';
+		assert.equal(
+			api.pantryFieldError,
+			'Enter at least one valid ingredient with a quantity above zero.'
+		);
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, true);
+		assert.equal(focusedInvalidCount, focusCountBeforePantry + 2);
+
+		api.pantryInput = '3 avocados [Produce], 0 g flour, [Dairy], 2 eggs [Dairy, eggs]';
+		assert.equal(api.pantryFieldError, '');
+		await api.addIngredients(submitEvent);
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.modal, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.toast, '2 ingredients added to your pantry (2 invalid entries skipped).');
+		assert.equal(
+			api.kitchen.pantry.find(
+				(item) => !item.sample && domainMod.normalizeName(item.name) === 'avocado'
+			)?.category,
+			'Produce'
+		);
+		assert.equal(
+			api.kitchen.pantry.find(
+				(item) => !item.sample && domainMod.normalizeName(item.name) === 'egg'
+			)?.category,
+			'Dairy, eggs'
+		);
 	} finally {
 		dispose();
 	}
 });
 
-test('RecipeDetail SSR renders advisory banner and highlights each matching avoided ingredient row', () => {
+test('RecipeDetail SSR renders #96 conflict banner, uncertain-match handling, and ingredient annotations', () => {
 	const rawDetail = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
 	const detailCompiled = compileServerModule(
 		'src/lib/components/RecipeDetail.svelte',
@@ -1976,18 +2109,28 @@ test('RecipeDetail SSR renders advisory banner and highlights each matching avoi
 		}
 	}).body;
 	assertValidRenderedAccessibility(conflictHtml, 'RecipeDetail with conflict');
-	assert.match(conflictHtml, /class="recipe-advisory-banner"[^>]*role="note"/);
-	assert.match(conflictHtml, /Advisory: soy, sesame/);
-	assert.match(conflictHtml, /Check product labels and substitutions before cooking\./);
-	const highlightedRows =
-		conflictHtml.match(/<li[^>]*class="[^"]*ingredient-conflict[^"]*"/g) ?? [];
-	assert.equal(highlightedRows.length, 3);
-	assert.match(conflictHtml, /extra-firm tofu[\s\S]*?ingredient-advisory-tag[^>]*>soy<\/mark>/);
+	assert.match(conflictHtml, /class="[^"]*conflict-banner[^"]*"[^>]*role="region"/);
+	assert.match(conflictHtml, /Allergen alert/);
+	assert.match(conflictHtml, /Contains avoided soy, sesame/);
 	assert.match(
 		conflictHtml,
-		/low-sodium soy sauce[\s\S]*?ingredient-advisory-tag[^>]*>soy<\/mark>/
+		/always verify every ingredient, substitution, and package label before cooking\./
 	);
-	assert.match(conflictHtml, /sesame oil[\s\S]*?ingredient-advisory-tag[^>]*>sesame<\/mark>/);
+	const highlightedRows =
+		conflictHtml.match(/<li[^>]*class="[^"]*conflict-ingredient[^"]*"/g) ?? [];
+	assert.equal(highlightedRows.length, 3);
+	assert.match(
+		conflictHtml,
+		/extra-firm tofu[\s\S]*?ingredient-conflict-tag[^>]*>avoided: soy<\/small>/
+	);
+	assert.match(
+		conflictHtml,
+		/low-sodium soy sauce[\s\S]*?ingredient-conflict-tag[^>]*>avoided: soy<\/small>/
+	);
+	assert.match(
+		conflictHtml,
+		/sesame oil[\s\S]*?ingredient-conflict-tag[^>]*>avoided: sesame<\/small>/
+	);
 
 	const compliantHtml = render(detailCompiled.exports.default, {
 		props: {
@@ -1996,8 +2139,8 @@ test('RecipeDetail SSR renders advisory banner and highlights each matching avoi
 			preferences: { diet: 'vegan', allergies: 'soy, sesame' }
 		}
 	}).body;
-	assert.doesNotMatch(compliantHtml, /recipe-advisory-banner/);
-	assert.doesNotMatch(compliantHtml, /ingredient-conflict/);
+	assert.doesNotMatch(compliantHtml, /class="[^"]*conflict-banner/);
+	assert.doesNotMatch(compliantHtml, /conflict-ingredient/);
 
 	const caseinateRecipe = {
 		...dalRecipe,
@@ -2019,12 +2162,34 @@ test('RecipeDetail SSR renders advisory banner and highlights each matching avoi
 		caseinateDetailHtml,
 		'RecipeDetail with caseinate milk advisory'
 	);
-	assert.match(caseinateDetailHtml, /class="recipe-advisory-banner"[^>]*role="note"/);
-	assert.match(caseinateDetailHtml, /Advisory: milk/);
-	assert.match(caseinateDetailHtml, /Matches: non-dairy creamer \(sodium caseinate\)/);
+	assert.match(caseinateDetailHtml, /Allergen alert/);
+	assert.match(caseinateDetailHtml, /Contains avoided dairy/);
 	assert.match(
 		caseinateDetailHtml,
-		/non-dairy creamer \(sodium caseinate\)[\s\S]*?ingredient-advisory-tag[^>]*>milk<\/mark>/
+		/non-dairy creamer \(sodium caseinate\)[\s\S]*?ingredient-conflict-tag[^>]*>avoided: dairy<\/small>/
+	);
+
+	// Uncertain-match handling: unlabeled oats under gluten-free and unrecognized allergy text.
+	const oatsRecipe = {
+		...dalRecipe,
+		id: 'warm-oats',
+		title: 'Warm spiced oats',
+		tags: ['vegan'],
+		ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }]
+	};
+	const oatsDetailHtml = render(detailCompiled.exports.default, {
+		props: {
+			...baseCallbacks,
+			recipe: oatsRecipe,
+			preferences: { diet: 'gluten-free', allergies: '' }
+		}
+	}).body;
+	assertValidRenderedAccessibility(oatsDetailHtml, 'RecipeDetail with gluten label-check guidance');
+	assert.match(oatsDetailHtml, /Check labels/);
+	assert.match(oatsDetailHtml, /Check label for gluten \(oats\)/);
+	assert.match(
+		oatsDetailHtml,
+		/rolled oats[\s\S]*?ingredient-conflict-tag[^>]*>check label: oats<\/small>/
 	);
 });
 
@@ -2073,8 +2238,12 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 	const pickerDialogStart = pickerHtml.indexOf('aria-label="Choose a recipe"');
 	assert.ok(pickerDialogStart !== -1);
 	const pickerDialogHtml = pickerHtml.slice(pickerDialogStart);
-	assert.match(pickerDialogHtml, /class="picker-advisory"/);
-	assert.match(pickerDialogHtml, /Advisory: chicken/);
+	assert.match(pickerDialogHtml, /class="[^"]*picker-conflict-warning[^"]*"/);
+	assert.match(pickerDialogHtml, /Diet &amp; allergen alert/);
+	assert.match(
+		pickerDialogHtml,
+		/Conflicts with Pescatarian \(poultry\) · Contains avoided chicken/
+	);
 	assert.doesNotMatch(pickerDialogHtml, /type="search"/);
 	const salmonPos = pickerDialogHtml.indexOf('Sesame salmon rice bowls');
 	const chickenPos = pickerDialogHtml.indexOf('Lemon-herb chicken');
@@ -2098,7 +2267,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		const discoverHtml = render(pageSsrCompiled.exports.default, {
 			props: { data: { authMode: mode, loginUrl: '/auth/login', logoutUrl: '/auth/logout' } }
 		}).body;
-		assert.match(discoverHtml, /class="preference-setup-prompt"[^>]*role="region"/);
+		assert.match(discoverHtml, /class="[^"]*preference-setup-prompt[^"]*"[^>]*role="region"/);
 		assert.match(discoverHtml, /Set preferences/);
 		assert.match(discoverHtml, /Dismiss recipe preferences prompt/);
 	}
@@ -2121,13 +2290,19 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': { focusTrap: () => ({}) },
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/motion.ts': {
@@ -2340,13 +2515,13 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		const caseinateCardRecipe = {
 			...api.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!,
 			id: 'caseinate-creamer-bowl',
-			title: 'Velvet nondairy creamer oats',
+			title: 'Velvet nondairy creamer coffee',
 			time: 20,
 			tags: ['quick', 'dairy-free'],
 			rating: 5,
 			saved: false,
 			ingredients: [
-				{ name: 'rolled oats', quantity: 1, unit: 'cup' },
+				{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
 				{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
 			]
 		};
@@ -2377,54 +2552,104 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		dispose();
 	}
 
-	// Verify Discover card and Choose-a-recipe picker SSR advisory rendering & ranking for milk + non-dairy creamer (sodium caseinate).
-	const renderCaseinateSurface = (configure: (ssr: PageFormApi) => void) => {
-		pageSsrCompiled.sandbox.__onPageFormInit = (ssr: PageFormApi) => {
-			const dalBase = ssr.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
-			ssr.kitchen.recipes = [
-				{
-					...dalBase,
-					id: 'caseinate-creamer-bowl',
-					title: 'Velvet nondairy creamer oats',
-					tags: ['quick', 'dairy-free'],
-					rating: 5,
-					ingredients: [
-						{ name: 'rolled oats', quantity: 1, unit: 'cup' },
-						{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
-					]
-				},
-				...ssr.kitchen.recipes
-			];
-			ssr.kitchen.preferences.diet = 'none';
-			ssr.kitchen.preferences.cuisines = [];
-			ssr.kitchen.preferences.allergies = 'milk';
-			ssr.kitchenLoaded = true;
-			ssr.syncing = false;
-			configure(ssr);
-		};
-		return render(pageSsrCompiled.exports.default, {
-			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
-		}).body;
-	};
-
-	const caseinateDiscoverHtml = renderCaseinateSurface((ssr) => {
-		ssr.page = 'discover';
-	});
-	const dalCardPos = caseinateDiscoverHtml.indexOf('Coconut red lentil dal');
-	const caseinateCardPos = caseinateDiscoverHtml.indexOf('Velvet nondairy creamer oats');
-	assert.ok(dalCardPos !== -1 && caseinateCardPos > dalCardPos);
-	assert.match(caseinateDiscoverHtml, /class="recipe-advisory"[\s\S]*?Advisory: milk/);
-	assert.match(caseinateDiscoverHtml, /Matches: non-dairy creamer \(sodium caseinate\)/);
-
-	const caseinatePickerHtml = renderCaseinateSurface((ssr) => {
-		ssr.openRecipePicker({ date: '2026-11-24', slot: 'Breakfast' });
-	});
-	const caseinatePickerSlice = caseinatePickerHtml.slice(
-		caseinatePickerHtml.indexOf('aria-label="Choose a recipe"')
+	// 3. Guidance parity across Discover, Choose-a-recipe picker, and RecipeDetail (both hard & uncertain matches).
+	const rawDetail = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+	const detailCompiled = compileServerModule(
+		'src/lib/components/RecipeDetail.svelte',
+		rawDetail,
+		dialogPrimitivesMap
 	);
-	const dalPickPos = caseinatePickerSlice.indexOf('Coconut red lentil dal');
-	const caseinatePickPos = caseinatePickerSlice.indexOf('Velvet nondairy creamer oats');
-	assert.ok(dalPickPos !== -1 && caseinatePickPos > dalPickPos);
-	assert.match(caseinatePickerSlice, /class="picker-advisory"[\s\S]*?Advisory: milk/);
-	assert.match(caseinatePickerSlice, /Matches: non-dairy creamer \(sodium caseinate\)/);
+	for (const scenario of [
+		{
+			name: 'caseinate milk derivative',
+			title: 'Velvet nondairy creamer coffee',
+			ingredients: [
+				{ name: 'brewed coffee', quantity: 1, unit: 'cup' },
+				{ name: 'non-dairy creamer (sodium caseinate)', quantity: 2, unit: 'tbsp' }
+			],
+			preferences: { diet: 'none', allergies: 'milk' }
+		},
+		{
+			name: 'uncertain gluten cross-contact oats',
+			title: 'Warm spiced rolled oats',
+			ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }],
+			preferences: { diet: 'gluten-free', allergies: '' }
+		},
+		{
+			name: 'unrecognized allergy text',
+			title: 'Simple cucumber salad',
+			ingredients: [{ name: 'cucumber', quantity: 1, unit: 'whole' }],
+			preferences: { diet: 'none', allergies: 'peantus' }
+		}
+	] as const) {
+		let targetRecipe!: Recipe;
+		const renderSurface = (configure: (ssr: PageFormApi) => void) => {
+			pageSsrCompiled.sandbox.__onPageFormInit = (ssr: PageFormApi) => {
+				const dalBase = ssr.kitchen.recipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+				targetRecipe = {
+					...dalBase,
+					id: 'parity-target',
+					title: scenario.title,
+					tags: ['quick'],
+					rating: 5,
+					ingredients: [...scenario.ingredients]
+				};
+				ssr.kitchen.recipes = [targetRecipe, ...ssr.kitchen.recipes];
+				ssr.kitchen.preferences.diet = scenario.preferences.diet;
+				ssr.kitchen.preferences.cuisines = [];
+				ssr.kitchen.preferences.allergies = scenario.preferences.allergies;
+				ssr.kitchenLoaded = true;
+				ssr.syncing = false;
+				configure(ssr);
+			};
+			return render(pageSsrCompiled.exports.default, {
+				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+			}).body;
+		};
+
+		const discoverHtml = renderSurface((ssr) => {
+			ssr.page = 'discover';
+		});
+		const pickerHtmlScenario = renderSurface((ssr) => {
+			ssr.openRecipePicker({ date: '2026-11-24', slot: 'Breakfast' });
+		});
+		const pickerSlice = pickerHtmlScenario.slice(
+			pickerHtmlScenario.indexOf('aria-label="Choose a recipe"')
+		);
+		const detailHtml = render(detailCompiled.exports.default, {
+			props: {
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false,
+				recipe: targetRecipe,
+				preferences: scenario.preferences
+			}
+		}).body;
+
+		const expected = discoveryMod.evaluateRecipeConflicts(targetRecipe, scenario.preferences);
+		assert.equal(expected.hasConflict, true, `expected conflict for ${scenario.name}`);
+		for (const [surfaceName, html] of [
+			['Discover', discoverHtml],
+			['Planner picker', pickerSlice],
+			['RecipeDetail', detailHtml]
+		] as const) {
+			assert.equal(
+				html.includes(expected.badge),
+				true,
+				`${surfaceName} missing badge "${expected.badge}" for ${scenario.name}`
+			);
+			assert.equal(
+				html.includes(expected.summary),
+				true,
+				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
+			);
+		}
+	}
 });
