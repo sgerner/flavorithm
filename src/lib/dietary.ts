@@ -16,11 +16,17 @@ const STANDARD_DIETARY_STYLE_SET = new Set<string>(
 
 const LEGACY_DIETARY_STYLE_MAP = new Map<string, DietaryStyleId>([
 	['none', 'none'],
+	['any', 'none'],
+	['flexible', 'none'],
+	['no preference', 'none'],
+	['no-preference', 'none'],
 	['no dietary restriction', 'none'],
+	['no dietary restrictions', 'none'],
 	['a bit of everything', 'none'],
 	['vegetarian', 'vegetarian'],
 	['vegan', 'vegan'],
 	['pescatarian', 'pescatarian'],
+	['pescetarian', 'pescatarian'],
 	['gluten-free', 'gluten-free'],
 	['gluten free', 'gluten-free'],
 	['dairy-free', 'dairy-free'],
@@ -38,7 +44,7 @@ export function normalizeDietaryStyle(value: unknown, fallback = 'none'): string
 	const clamped = value.slice(0, 200);
 	const trimmed = clamped.trim();
 	if (!trimmed) return 'none';
-	const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+	const key = trimmed.toLowerCase().replace(/[\s_]+/g, ' ');
 	const mapped = LEGACY_DIETARY_STYLE_MAP.get(key);
 	if (mapped !== undefined) {
 		return mapped;
