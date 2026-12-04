@@ -9,6 +9,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -1124,6 +1125,7 @@ function installGlobalDOM() {
 	(globalThis as any).Comment = MockComment;
 	(globalThis as any).DocumentFragment = MockDocumentFragment;
 	(globalThis as any).MutationObserver = MockMutationObserver;
+	(globalThis as any).customElements = { get: () => undefined };
 	(globalThis as any).window = mockWin;
 	(globalThis as any).document = mockDoc;
 	(globalThis as any).requestAnimationFrame = mockWin.requestAnimationFrame;
@@ -1135,6 +1137,7 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
+nodeRequire('svelte/internal/init-operations');
 
 function compileClientComponent(filePath: string, extraMods: Record<string, unknown> = {}) {
 	const source = readFileSync(filePath, 'utf8');
@@ -1148,9 +1151,11 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 	const modMap: Record<string, unknown> = {
 		svelte: svelteClientIndex,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({ duration: 0 }),
@@ -1200,6 +1205,7 @@ const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.sve
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
 	'#lib/components/StatusRegion.svelte': { __esModule: true, default: () => {} },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
+	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,
@@ -2342,6 +2348,7 @@ test(
 			},
 			'svelte/internal/client': svelteInternalClient,
 			'svelte/internal/disclose-version': {},
+			'svelte/internal/init-operations': {},
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
@@ -2515,9 +2522,11 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteInternalClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': focusMod,
