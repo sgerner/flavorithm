@@ -11,6 +11,7 @@
 		focusFirstInvalid,
 		validateRecipeDraftFields
 	} from '#lib/form-validation.ts';
+	import StatusRegion from './StatusRegion.svelte';
 	import {
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
@@ -704,6 +705,7 @@
 			{/if}
 		</div>
 	</form>
+	<StatusRegion modal />
 </ModalDialog>
 
 <style>
