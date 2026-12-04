@@ -31,6 +31,7 @@ import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -106,7 +107,7 @@ type PantryTestApi = {
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
 };
@@ -137,6 +138,7 @@ function createPantryHarness() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -162,6 +164,7 @@ function createPantryHarness() {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
@@ -365,12 +368,17 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		api.kitchen = base;
 		api.page = 'pantry';
 
-		// 1. Blank quantity + blank name fall back to existing quantity (3) and name ('Greek yogurt')
+		const currentDraft = () => api.pantryDraft;
+
+		// 1. Blank quantity falls back to existing stock; the name remains required.
 		await api.startPantryEdit(api.kitchen.pantry[0]!);
 		api.pantryDraft!.name = '   ';
 		api.pantryDraft!.quantity = null;
 		await api.savePantryEdit();
-		assert.equal(api.pantryDraft, null);
+		assert.ok(currentDraft());
+		api.pantryDraft!.name = 'Greek yogurt';
+		await api.savePantryEdit();
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 
@@ -379,7 +387,7 @@ test('blank quantity preserves prior stock, explicit 0 depletes stock, and Cance
 		api.pantryDraft!.name = 'Plain kefir';
 		api.pantryDraft!.quantity = 9;
 		await api.cancelPantryEdit();
-		assert.equal(api.pantryDraft, null);
+		assert.equal(currentDraft(), null);
 		assert.equal(api.kitchen.pantry[0]!.name, 'Greek yogurt');
 		assert.equal(api.kitchen.pantry[0]!.quantity, 3);
 

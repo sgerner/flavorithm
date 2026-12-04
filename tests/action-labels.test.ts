@@ -48,6 +48,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -444,6 +445,7 @@ const baseModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
@@ -812,6 +814,8 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		set scanBusy(v: boolean) { scanBusy = v; },
 		set busy(v: boolean) { busy = v; },
 		set stagedScanFile(v: File | null) { stagedScanFile = v; },
+		set selectedCuisine(v: string) { selectedCuisine = v; },
+		set selectedTags(v: string[]) { selectedTags = v; },
 		openSettings,
 		household
 	});
@@ -828,6 +832,8 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		scanBusy: boolean;
 		busy: boolean;
 		stagedScanFile: File | null;
+		selectedCuisine: string;
+		selectedTags: string[];
 		openSettings: () => void;
 		household: () => Promise<void>;
 	};
@@ -851,6 +857,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 				'#lib/kitchen-workflows.ts': workflowsMod,
 				'#lib/discovery.ts': discoveryMod,
 				'#lib/recipe-collection.ts': recipeCollectionMod,
+				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
@@ -934,6 +941,16 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 			assert.equal(btnNames.includes(EDIT_RECIPE_PREFERENCES_LABEL), true);
 			const saveRecipeBtns = queryAll(doc, (el) => hasClass(el, 'save-recipe'));
 			assert.ok(saveRecipeBtns.length > 0, 'expected .save-recipe buttons preserved on Discover');
+
+			const filteredView = renderPage((api) => {
+				api.page = 'discover';
+				api.selectedCuisine = 'Italian';
+				api.selectedTags = ['Quick'];
+			});
+			assertLabelInName(filteredView.doc, filteredView.idMap);
+			const chipBtns = queryAll(filteredView.doc, (el) => hasClass(el, 'active-filter-chip'));
+			assert.equal(chipBtns.length, 2, 'expected active cuisine and tag filter chips');
+			for (const chip of chipBtns) assertStartsWithVisible(chip, filteredView.idMap);
 		}
 		if (view === 'saved') {
 			const btnNames = queryAll(doc, (el) => el.tag === 'button').map((btn) =>
