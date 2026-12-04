@@ -4,7 +4,7 @@ import {
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
-import { migrateGuestKitchenOnSignup, sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
@@ -438,48 +438,39 @@ export async function runLocalAuthenticateWorkflow(options: {
 	options.onAuthenticated(authenticatedUser, createNewUserState());
 	let stateLoaded = false;
 	if (guestKitchen) {
+		const sanitized = sanitizeKitchenState(guestKitchen);
 		let initialLoadError: unknown = null;
 		let hadServerState = false;
 		let baselineAdopted = false;
-		await migrateGuestKitchenOnSignup({
-			guestState: guestKitchen,
-			loadInitialState: async () => {
-				try {
-					const saved = await options.fetchState();
-					hadServerState = Boolean(saved.state);
-					return {
-						state: saved.state ?? null,
-						etag: saved.etag ?? options.getStateEtag?.() ?? ''
-					};
-				} catch (err) {
-					initialLoadError = err;
-					throw err;
-				}
-			},
-			adoptBaseline: (baseline, etag) => {
-				options.adoptKitchen(baseline, etag);
-				baselineAdopted = true;
-			},
-			stage: (sanitized) => {
-				options.stageGuestKitchen(sanitized);
-				if (baselineAdopted && !options.hasSyncError()) {
-					options.clearGuestStorage();
-				}
-			},
-			sync: async () => {
-				if (!hadServerState && !options.hasPendingSnapshot()) {
-					const created = await options.createState(guestKitchen);
-					options.adoptKitchen(created.state || guestKitchen, created.etag ?? undefined);
-					return;
-				}
-				await options.syncKitchen();
-			},
-			hasPendingFailure: () => options.hasSyncError() || options.hasPendingSnapshot()
-		});
+		try {
+			const saved = await options.fetchState();
+			hadServerState = Boolean(saved.state);
+			const initialEtag = saved.etag ?? options.getStateEtag?.() ?? '';
+			options.adoptKitchen(sanitizeKitchenState(saved.state || createNewUserState()), initialEtag);
+			baselineAdopted = true;
+		} catch (err) {
+			initialLoadError = err;
+			options.adoptKitchen(createNewUserState(), '');
+			baselineAdopted = true;
+		}
+		options.stageGuestKitchen(sanitized);
+		if (baselineAdopted && !options.hasSyncError()) {
+			options.clearGuestStorage();
+		}
 		if (initialLoadError) {
 			options.failStateLoad((initialLoadError as Error).message);
-		} else {
-			stateLoaded = true;
+			return { user: authenticatedUser, guestKitchen, stateLoaded: false };
+		}
+		stateLoaded = true;
+		try {
+			if (!hadServerState && !options.hasPendingSnapshot()) {
+				const created = await options.createState(sanitized);
+				options.adoptKitchen(created.state || sanitized, created.etag ?? undefined);
+			} else {
+				await options.syncKitchen();
+			}
+		} catch {
+			// Keep staged guest edits queued in the local pending journal when initial sync fails.
 		}
 		return { user: authenticatedUser, guestKitchen, stateLoaded };
 	}

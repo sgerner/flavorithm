@@ -924,7 +924,7 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 	);
 });
 
-test('runLocalAuthenticateWorkflow routes registration through migrateGuestKitchenOnSignup and preserves guest storage if staging fails', async () => {
+test('runLocalAuthenticateWorkflow adopts baseline before staging on registration and preserves guest storage if staging fails', async () => {
 	const events: string[] = [];
 	const storage = memoryStorage();
 	storage.setItem('flavorithm-guest-kitchen', '{"pantry":[{"id":"p1","name":"leeks"}]}');

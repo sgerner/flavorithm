@@ -102,16 +102,17 @@ class CdpSession {
 	/**
 	 * @param {string} method
 	 * @param {Record<string, unknown>} [params]
+	 * @param {number} [timeoutMs]
 	 * @returns {Promise<any>}
 	 */
-	send(method, params = {}) {
+	send(method, params = {}, timeoutMs = 20_000) {
 		const id = this.nextId++;
 		return new Promise((resolveSend, rejectSend) => {
 			const timer = setTimeout(() => {
 				if (this.pending.delete(id)) {
 					rejectSend(new Error(`CDP timeout waiting for ${method}`));
 				}
-			}, 20_000);
+			}, timeoutMs);
 			timer.unref();
 			this.pending.set(id, {
 				resolve: (value) => {
@@ -139,6 +140,28 @@ class CdpSession {
 		}
 		set.add(handler);
 		return () => set?.delete(handler);
+	}
+
+	/**
+	 * @param {string} method
+	 * @param {(params: any) => boolean} [predicate]
+	 * @param {number} [timeoutMs]
+	 * @returns {Promise<any>}
+	 */
+	waitForEvent(method, predicate = () => true, timeoutMs = 5_000) {
+		return new Promise((resolveEvent, rejectEvent) => {
+			const timer = setTimeout(() => {
+				unsubscribe();
+				rejectEvent(new Error(`CDP timeout waiting for event ${method}`));
+			}, timeoutMs);
+			timer.unref();
+			const unsubscribe = this.on(method, (params) => {
+				if (!predicate(params)) return;
+				clearTimeout(timer);
+				unsubscribe();
+				resolveEvent(params);
+			});
+		});
 	}
 
 	close() {
@@ -419,12 +442,13 @@ try {
 			'--disable-gpu',
 			'--disable-dev-shm-usage',
 			'--disable-background-networking',
+			'--disable-features=RenderDocument,BackForwardCache',
 			'--no-first-run',
 			'--no-default-browser-check',
 			'--window-size=1280,900',
 			`--remote-debugging-port=${debugPort}`,
 			`--user-data-dir=${profileDir}`,
-			`${baseUrl}/`
+			'about:blank'
 		],
 		{ stdio: 'ignore', detached: true }
 	);
@@ -461,9 +485,44 @@ try {
 	await session.send('Runtime.enable');
 	await session.send('DOM.enable');
 	await session.send('Network.enable');
+	await session.send('Network.setBlockedURLs', {
+		urls: [
+			'https://images.unsplash.com/*',
+			'https://fonts.googleapis.com/*',
+			'https://fonts.gstatic.com/*'
+		]
+	});
 	await session.send('Network.setBypassServiceWorker', { bypass: true });
 	await session.send('Page.addScriptToEvaluateOnNewDocument', {
-		source: `try { delete Object.getPrototypeOf(navigator).serviceWorker; } catch {}`
+		source: `
+			try { delete Object.getPrototypeOf(navigator).serviceWorker; } catch {}
+			(() => {
+				globalThis.__flavorithmApiLog = [];
+				const origFetch = globalThis.fetch.bind(globalThis);
+				globalThis.fetch = async (input, init) => {
+					const rawUrl =
+						typeof input === 'string'
+							? input
+							: input instanceof URL
+								? input.href
+								: String(input?.url ?? '');
+					const parsed = new URL(rawUrl, location.origin);
+					const method = String(
+						init?.method ??
+							(typeof input === 'object' && input && 'method' in input ? input.method : 'GET')
+					).toUpperCase();
+					const res = await origFetch(input, init);
+					if (parsed.origin === location.origin && parsed.pathname.startsWith('/api/')) {
+						(globalThis.__flavorithmApiLog ??= []).push({
+							url: parsed.pathname + parsed.search,
+							method,
+							status: res.status
+						});
+					}
+					return res;
+				};
+			})();
+		`
 	});
 
 	/** @type {Array<{ url: string, status: number, method: string }>} */
@@ -496,11 +555,22 @@ try {
 	 * @returns {Promise<any>}
 	 */
 	async function evalInPage(expression) {
-		const outcome = await session.send('Runtime.evaluate', {
-			expression,
-			awaitPromise: true,
-			returnByValue: true
-		});
+		let outcome;
+		try {
+			outcome = await session.send(
+				'Runtime.evaluate',
+				{
+					expression,
+					awaitPromise: true,
+					returnByValue: true
+				},
+				2_500
+			);
+		} catch (err) {
+			await session.send('Runtime.disable', {}, 2_000).catch(() => {});
+			await session.send('Runtime.enable', {}, 2_000).catch(() => {});
+			throw err;
+		}
 		if (outcome.exceptionDetails) {
 			const desc =
 				outcome.exceptionDetails.exception?.description ||
@@ -520,16 +590,20 @@ try {
 	 * @returns {Promise<any>}
 	 */
 	async function callInPage(pageFn, ...args) {
-		const globalObj = await session.send('Runtime.evaluate', { expression: 'globalThis' });
+		const globalObj = await session.send('Runtime.evaluate', { expression: 'globalThis' }, 2_500);
 		const objectId = globalObj.result?.objectId;
 		if (!objectId) throw new Error('Could not resolve page globalThis objectId');
-		const outcome = await session.send('Runtime.callFunctionOn', {
-			objectId,
-			functionDeclaration: pageFn.toString(),
-			arguments: args.map((value) => ({ value })),
-			awaitPromise: true,
-			returnByValue: true
-		});
+		const outcome = await session.send(
+			'Runtime.callFunctionOn',
+			{
+				objectId,
+				functionDeclaration: pageFn.toString(),
+				arguments: args.map((value) => ({ value })),
+				awaitPromise: true,
+				returnByValue: true
+			},
+			5_000
+		);
 		if (outcome.exceptionDetails) {
 			const desc =
 				outcome.exceptionDetails.exception?.description ||
@@ -560,8 +634,9 @@ try {
 		const snapshot = await evalInPage(
 			`JSON.stringify({ url: location.href, dialog: document.querySelector('[role="dialog"]')?.getAttribute('aria-label') ?? null, toast: document.querySelector('.toast')?.textContent?.trim() ?? null, error: document.querySelector('[role="alert"]')?.textContent?.trim() ?? null })`
 		).catch(() => '');
+		const recentApi = JSON.stringify(apiResponses.slice(-10));
 		throw new Error(
-			`Timed out waiting for ${label}.${lastError ? ` Last error: ${lastError}.` : ''} Page: ${snapshot}`
+			`Timed out waiting for ${label}.${lastError ? ` Last error: ${lastError}.` : ''} Page: ${snapshot} API: ${recentApi}`
 		);
 	}
 
@@ -569,51 +644,35 @@ try {
 	 * @param {string} url
 	 */
 	async function navigateTo(url) {
-		const authCountBefore = apiResponses.filter((r) => r.url === '/api/auth').length;
-		const loaded = new Promise((resolveLoad, rejectLoad) => {
-			const timer = setTimeout(() => {
-				off();
-				rejectLoad(new Error(`Timed out waiting for Page.loadEventFired on ${url}`));
-			}, 15_000);
-			timer.unref();
-			const off = session.on('Page.loadEventFired', () => {
-				clearTimeout(timer);
-				off();
-				resolveLoad(undefined);
-			});
-		});
-		await session.send('Page.navigate', { url });
-		await loaded;
-		await waitFor(`Boolean(document.querySelector('main#kitchen-content'))`, 'app shell mount');
-		for (let i = 0; i < 100; i++) {
-			if (apiResponses.filter((r) => r.url === '/api/auth').length > authCountBefore) break;
-			await pause(30);
+		await evalInPage(`(globalThis.__flavorithmNavMarker = true)`).catch(() => {});
+		/** @param {number} timeoutMs */
+		const triggerNavigate = async (timeoutMs) => {
+			const navigated = session.waitForEvent(
+				'Page.frameNavigated',
+				(params) => !params?.frame?.parentId && params?.frame?.url === url,
+				timeoutMs
+			);
+			await session.send('Page.navigate', { url });
+			return navigated;
+		};
+		const committed = await triggerNavigate(4_000).catch(() => null);
+		if (!committed) {
+			await triggerNavigate(8_000);
 		}
+		await session.send('Runtime.disable', {}, 2_000).catch(() => {});
+		await session.send('Runtime.enable', {}, 2_000).catch(() => {});
+		await session.send('Network.enable', {}, 2_000).catch(() => {});
+		await waitFor(
+			`!globalThis.__flavorithmNavMarker && document.readyState === 'complete' && Boolean(document.querySelector('main#kitchen-content')) && Array.isArray(globalThis.__flavorithmApiLog) && globalThis.__flavorithmApiLog.some((r) => r.url === '/api/auth')`,
+			`app shell mount and hydration on ${url}`,
+			15_000
+		);
 		await pause(60);
 	}
 
 	async function reloadPage() {
-		const authCountBefore = apiResponses.filter((r) => r.url === '/api/auth').length;
-		const loaded = new Promise((resolveLoad, rejectLoad) => {
-			const timer = setTimeout(() => {
-				off();
-				rejectLoad(new Error('Timed out waiting for Page.loadEventFired on reload'));
-			}, 15_000);
-			timer.unref();
-			const off = session.on('Page.loadEventFired', () => {
-				clearTimeout(timer);
-				off();
-				resolveLoad(undefined);
-			});
-		});
-		await session.send('Page.reload', { ignoreCache: true });
-		await loaded;
-		await waitFor(`Boolean(document.querySelector('main#kitchen-content'))`, 'app reload mount');
-		for (let i = 0; i < 100; i++) {
-			if (apiResponses.filter((r) => r.url === '/api/auth').length > authCountBefore) break;
-			await pause(30);
-		}
-		await pause(60);
+		const currentUrl = await evalInPage(`location.href`);
+		await navigateTo(String(currentUrl));
 	}
 
 	/**
@@ -949,6 +1008,7 @@ try {
 	await captureScreenshotIfRequested('reset-dialog.png');
 
 	apiResponses.length = 0;
+	await evalInPage(`(globalThis.__flavorithmApiLog = [])`);
 	const newBenPassword = 'BenResetPassword789!';
 	await setInputValue('#reset-password', newBenPassword);
 	await clickSelector('[role="dialog"] form button[type="submit"]');
@@ -960,11 +1020,14 @@ try {
 	await pause(250);
 	const postResetState = await evalInPage(`({
 		lastAccount: localStorage.getItem('flavorithm-last-account'),
-		sidebarProfile: document.querySelector('aside.sidebar button.profile-button')?.textContent?.replace(/\\s+/g, ' ').trim() ?? ''
+		sidebarProfile: document.querySelector('aside.sidebar button.profile-button')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+		apiLog: globalThis.__flavorithmApiLog ?? []
 	})`);
 	assert.equal(postResetState.lastAccount, null);
 	assert.match(postResetState.sidebarProfile, /Sign in/);
-	const postReset401s = apiResponses.filter((r) => r.status === 401);
+	const postReset401s = postResetState.apiLog.filter(
+		(/** @type {{ status: number }} */ r) => r.status === 401
+	);
 	assert.deepEqual(
 		postReset401s,
 		[],
@@ -1035,17 +1098,22 @@ try {
 	);
 
 	apiResponses.length = 0;
+	await evalInPage(`(globalThis.__flavorithmApiLog = [])`);
 	await setInputValue('#household-join-code', String(inviteOne.data.inviteCode));
 	await clickSelector('[role="dialog"] form button[type="submit"]');
 	await waitFor(
-		`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === 'Your household' && document.querySelectorAll('[role="dialog"] .member-row').length === 2`,
-		'Joined household with 2 members visible'
+		`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === 'Your household' && document.querySelectorAll('[role="dialog"] .member-row').length === 2 && Boolean(document.querySelector('.toast')?.textContent?.includes('Welcome to your shared kitchen.'))`,
+		'Joined household transition completed with 2 members visible'
 	);
 	await captureScreenshotIfRequested('household-dialog.png');
 	await clickSelector('[role="dialog"] button.dialog-close');
 	await waitFor(`!document.querySelector('[role="dialog"]')`, 'Household dialog closed');
+	const joinApiLog = await evalInPage(`globalThis.__flavorithmApiLog ?? []`);
 	assert.ok(
-		apiResponses.some((r) => r.url === '/api/connections/chatgpt' && r.status === 200),
+		joinApiLog.some(
+			(/** @type {{ url: string, status: number }} */ r) =>
+				r.url === '/api/connections/chatgpt' && r.status === 200
+		),
 		'Expected /api/connections/chatgpt refresh during join'
 	);
 
@@ -1081,10 +1149,15 @@ try {
 		'Leave household confirmation dialog'
 	);
 	apiResponses.length = 0;
+	await evalInPage(`(globalThis.__flavorithmApiLog = [])`);
 	await clickSelector('[role="dialog"] button.danger-action');
 	await waitFor(`!document.querySelector('[role="dialog"]')`, 'Left household and dialog closed');
+	const leaveApiLog = await evalInPage(`globalThis.__flavorithmApiLog ?? []`);
 	assert.ok(
-		apiResponses.some((r) => r.url === '/api/connections/chatgpt' && r.status === 200),
+		leaveApiLog.some(
+			(/** @type {{ url: string, status: number }} */ r) =>
+				r.url === '/api/connections/chatgpt' && r.status === 200
+		),
 		'Expected /api/connections/chatgpt refresh during leaveHousehold'
 	);
 
