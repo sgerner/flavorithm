@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { getDatabase } from '#lib/server/db.ts';
 
@@ -92,7 +92,17 @@ type AccountRow = {
 	updated_at: number;
 };
 
+type CachedLocalKey =
+	{ source: 'file'; key: Buffer } | { source: 'env'; envKey: string; key: Buffer };
+
 let memoryLocalKey: Buffer | undefined;
+const localKeysByPath = new Map<string, CachedLocalKey>();
+
+/** Clear cached local OAuth encryption keys so same-path tests remain isolated. */
+export function resetOAuthKeyCacheForTests(): void {
+	memoryLocalKey = undefined;
+	localKeysByPath.clear();
+}
 
 export function decodeHostedEncryptionKey(): Buffer | null {
 	const configured = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim();
@@ -112,33 +122,46 @@ function keyFor(mode: OAuthMode): Buffer {
 	}
 
 	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
-		memoryLocalKey ??= randomBytes(32);
+		memoryLocalKey ??= crypto.randomBytes(32);
 		return memoryLocalKey;
 	}
 
 	const dbPath =
 		process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
 	const keyPath = resolve(dirname(dbPath), 'oauth.key');
-	if (existsSync(keyPath)) {
-		const key = readFileSync(keyPath);
+	const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
+	const cached = localKeysByPath.get(keyPath);
+	if (cached) {
+		if (cached.source === 'file') return cached.key;
+		if (configuredEnv && cached.envKey === configuredEnv) return cached.key;
+		localKeysByPath.delete(keyPath);
+	}
+
+	if (fs.existsSync(keyPath)) {
+		const key = fs.readFileSync(keyPath);
 		if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
-		chmodSync(keyPath, 0o600);
+		fs.chmodSync(keyPath, 0o600);
+		localKeysByPath.set(keyPath, { source: 'file', key });
 		return key;
 	}
 
 	const fallbackKey = decodeHostedEncryptionKey();
-	if (fallbackKey) return fallbackKey;
+	if (fallbackKey) {
+		localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: fallbackKey });
+		return fallbackKey;
+	}
 
-	mkdirSync(dirname(keyPath), { recursive: true });
-	const freshKey = randomBytes(32);
+	fs.mkdirSync(dirname(keyPath), { recursive: true });
+	const freshKey = crypto.randomBytes(32);
 	try {
-		writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
+		fs.writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
 	}
-	const key = readFileSync(keyPath);
+	const key = fs.readFileSync(keyPath);
 	if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
-	chmodSync(keyPath, 0o600);
+	fs.chmodSync(keyPath, 0o600);
+	localKeysByPath.set(keyPath, { source: 'file', key });
 	return key;
 }
 
@@ -151,8 +174,8 @@ function pendingAad(userId: string, stateHash: string, mode: OAuthMode): Buffer 
 }
 
 function encryptEnvelope(mode: OAuthMode, associatedData: Buffer, value: string): string {
-	const iv = randomBytes(12);
-	const cipher = createCipheriv('aes-256-gcm', keyFor(mode), iv);
+	const iv = crypto.randomBytes(12);
+	const cipher = crypto.createCipheriv('aes-256-gcm', keyFor(mode), iv);
 	cipher.setAAD(associatedData);
 	const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
 	return JSON.stringify({
@@ -177,13 +200,66 @@ export function decipherOAuthEnvelope(
 	) {
 		throw new Error('OAuth envelope is invalid.');
 	}
-	const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64url'));
+	const decipher = crypto.createDecipheriv(
+		'aes-256-gcm',
+		key,
+		Buffer.from(envelope.iv, 'base64url')
+	);
 	decipher.setAAD(associatedData);
 	decipher.setAuthTag(Buffer.from(envelope.tag, 'base64url'));
 	return Buffer.concat([
 		decipher.update(Buffer.from(envelope.data, 'base64url')),
 		decipher.final()
 	]).toString('utf8');
+}
+
+function decryptionKeysFor(mode: OAuthMode): Buffer[] {
+	if (mode === 'hosted') {
+		const key = decodeHostedEncryptionKey();
+		if (!key) throw new Error('Hosted OAuth encryption is unavailable.');
+		return [key];
+	}
+
+	const keys: Buffer[] = [];
+	const fallbackKey = decodeHostedEncryptionKey();
+	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
+		if (memoryLocalKey) keys.push(memoryLocalKey);
+	} else {
+		const dbPath =
+			process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
+		const keyPath = resolve(dirname(dbPath), 'oauth.key');
+		const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
+		const cached = localKeysByPath.get(keyPath);
+		if (cached) {
+			if (cached.source === 'file') {
+				keys.push(cached.key);
+			} else if (configuredEnv && cached.envKey === configuredEnv) {
+				keys.push(cached.key);
+			} else {
+				localKeysByPath.delete(keyPath);
+			}
+		}
+		if (keys.length === 0) {
+			if (fs.existsSync(keyPath)) {
+				const fileKey = fs.readFileSync(keyPath);
+				if (fileKey.length === 32) {
+					fs.chmodSync(keyPath, 0o600);
+					localKeysByPath.set(keyPath, { source: 'file', key: fileKey });
+					keys.push(fileKey);
+				}
+			} else if (fallbackKey) {
+				localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: fallbackKey });
+				keys.push(fallbackKey);
+			}
+		}
+	}
+
+	if (fallbackKey && !keys.some((existing) => existing.equals(fallbackKey))) {
+		keys.push(fallbackKey);
+	}
+
+	if (keys.length === 0) throw new Error('Local OAuth encryption is unavailable.');
+	return keys;
 }
 
 function decryptEnvelope(
@@ -205,11 +281,16 @@ function decryptEnvelope(
 	) {
 		throw new Error(unavailableMessage);
 	}
-	return decipherOAuthEnvelope(
-		{ iv: parsed.iv, tag: parsed.tag, data: parsed.data },
-		keyFor(mode),
-		associatedData
-	);
+	const candidate = { iv: parsed.iv, tag: parsed.tag, data: parsed.data };
+	let lastError: unknown;
+	for (const key of decryptionKeysFor(mode)) {
+		try {
+			return decipherOAuthEnvelope(candidate, key, associatedData);
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	throw lastError ?? new Error(unavailableMessage);
 }
 
 function encryptHostedPending(
@@ -300,6 +381,49 @@ export function decryptChatGPTCredentials(
 		throw new Error('OAuth credentials are unavailable.');
 	}
 	return credentials as ChatGPTCredentials;
+}
+
+export function canDecryptChatGPTCredentials(
+	account: Pick<ChatGPTAccount, 'userId' | 'id' | 'mode' | 'credentialEnvelope'> | null | undefined
+): boolean;
+export function canDecryptChatGPTCredentials(
+	userId: string,
+	accountId: string,
+	mode: OAuthMode,
+	envelope: string | null | undefined
+): boolean;
+export function canDecryptChatGPTCredentials(
+	accountOrUserId:
+		| Pick<ChatGPTAccount, 'userId' | 'id' | 'mode' | 'credentialEnvelope'>
+		| string
+		| null
+		| undefined,
+	accountId?: string,
+	mode?: OAuthMode,
+	envelope?: string | null
+): boolean {
+	if (!accountOrUserId) return false;
+	if (typeof accountOrUserId === 'object') {
+		if (!accountOrUserId.credentialEnvelope) return false;
+		try {
+			decryptChatGPTCredentials(
+				accountOrUserId.userId,
+				accountOrUserId.id,
+				accountOrUserId.mode,
+				accountOrUserId.credentialEnvelope
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	if (!accountId || !mode || !envelope) return false;
+	try {
+		decryptChatGPTCredentials(accountOrUserId, accountId, mode, envelope);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function toAccount(row: AccountRow): ChatGPTAccount {
@@ -393,7 +517,7 @@ export function saveChatGPTAccount(input: {
 	}
 
 	const now = Date.now();
-	const accountId = existing?.id ?? randomUUID();
+	const accountId = existing?.id ?? crypto.randomUUID();
 	const label = input.email?.trim() || existing?.label || 'ChatGPT account';
 	const envelope = encryptChatGPTCredentials(
 		input.userId,
@@ -558,7 +682,7 @@ export function ensureChatGPTHostId(): string {
 		.prepare('SELECT ext_agent_host_id FROM chatgpt_oauth_settings WHERE id = 1')
 		.get() as { ext_agent_host_id: string } | undefined;
 	if (row) return row.ext_agent_host_id;
-	const value = `urn:uuid:${randomUUID()}`;
+	const value = `urn:uuid:${crypto.randomUUID()}`;
 	db.prepare(
 		'INSERT OR IGNORE INTO chatgpt_oauth_settings(id, ext_agent_host_id) VALUES (1, ?)'
 	).run(value);
@@ -632,6 +756,31 @@ export function getCodexDeviceAttempt(id: string) {
 		exchanging: Boolean(row.exchanging)
 	};
 }
+export function getCodexDeviceAttemptMeta(id: string) {
+	const row = db
+		.prepare(
+			'SELECT user_id, expires_at, next_poll, lease_token, lease_until, exchanging FROM codex_device_attempts WHERE id = ?'
+		)
+		.get(id) as
+		| {
+				user_id: string;
+				expires_at: number;
+				next_poll: number;
+				lease_token: string | null;
+				lease_until: number;
+				exchanging: number;
+		  }
+		| undefined;
+	if (!row) return null;
+	return {
+		userId: row.user_id,
+		expiresAt: row.expires_at,
+		nextPoll: row.next_poll,
+		leaseToken: row.lease_token,
+		leaseUntil: row.lease_until,
+		exchanging: Boolean(row.exchanging)
+	};
+}
 export function deleteCodexDeviceAttempt(id: string, leaseToken?: string) {
 	db.prepare(
 		'DELETE FROM codex_device_attempts WHERE id = ? AND (? IS NULL OR lease_token = ?)'
@@ -686,4 +835,15 @@ export function completeCodexDeviceAttempt(id: string, leaseToken: string, commi
 		db.exec('ROLLBACK');
 		throw error;
 	}
+}
+export function deleteUnleasedCodexDeviceAttempt(id: string, userId: string, now = Date.now()) {
+	return (
+		Number(
+			db
+				.prepare(
+					'DELETE FROM codex_device_attempts WHERE id = ? AND user_id = ? AND lease_until <= ?'
+				)
+				.run(id, userId, now).changes
+		) === 1
+	);
 }
