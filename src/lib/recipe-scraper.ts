@@ -328,6 +328,7 @@ const YIELD_BATCH_OR_CONTAINER_WORDS = new Set([
 	'cheesecake',
 	'cheesecakes',
 	'bundt',
+	'bundts',
 	'pie',
 	'pies',
 	'tart',
@@ -351,7 +352,7 @@ const YIELD_BATCH_OR_CONTAINER_WORDS = new Set([
 ]);
 
 const YIELD_DIMENSION_OR_MEASUREMENT_RE =
-	/^(?:inch|inches|in|cm|centimeter|centimeters|centimetre|centimetres|mm|millimeter|millimeters|millimetre|millimetres|g|gr|grm|gram|grams|kg|kgm|kilo|kilos|kilogram|kilograms|mg|mgm|milligram|milligrams|oz|onz|ounce|ounces|lb|lbs|lbr|pound|pounds|ml|mlt|milliliter|milliliters|millilitre|millilitres|cl|clt|centiliter|centiliters|centilitre|centilitres|dl|dlt|deciliter|deciliters|decilitre|decilitres|l|ltr|liter|liters|litre|litres|tsp|g25|tsps|teaspoon|teaspoons|tbsp|g24|tbs|tbsps|tablespoon|tablespoons|cup|cups|g21|fl\s*oz|oza|fluid\s+oz|fluid\s+ounce|fluid\s+ounces|pt|pti|pint|pints|qt|qti|quart|quarts|gal|gll|gallon|gallons)$/i;
+	/^(?:inch|inches|in|cm|centimeter|centimeters|centimetre|centimetres|mm|millimeter|millimeters|millimetre|millimetres|g|gr|grm|gram|grams|kg|kgm|kilo|kilos|kilogram|kilograms|mg|mgm|milligram|milligrams|ug|µg|μg|mc|mcg|microgram|micrograms|oz|onz|ounce|ounces|lb|lbs|lbr|pound|pounds|ml|mlt|milliliter|milliliters|millilitre|millilitres|cl|clt|centiliter|centiliters|centilitre|centilitres|dl|dlt|deciliter|deciliters|decilitre|decilitres|l|ltr|liter|liters|litre|litres|tsp|g25|tsps|teaspoon|teaspoons|tbsp|g24|tbs|tbsps|tablespoon|tablespoons|cup|cups|g21|fl\s*oz|oza|fluid\s+oz|fluid\s+ounce|fluid\s+ounces|pt|pti|pint|pints|qt|qti|quart|quarts|gal|gll|gallon|gallons)$/i;
 
 export function isStandaloneRecipeUrl(value: string): boolean {
 	return /^https?:\/\/[^\s]+$/i.test(value.trim());
@@ -947,6 +948,9 @@ function isBatchOrMeasurementYieldLabel(label: string): boolean {
 	if (YIELD_DIMENSION_OR_MEASUREMENT_RE.test(normalized)) return true;
 	const words = normalized.split(/\s+/);
 	if (words.some((word) => YIELD_DIMENSION_OR_MEASUREMENT_RE.test(word))) return true;
+	if (words.length >= 2 && YIELD_DIMENSION_OR_MEASUREMENT_RE.test(`${words[0]} ${words[1]}`)) {
+		return true;
+	}
 	return words.some((word) => YIELD_BATCH_OR_CONTAINER_WORDS.has(word));
 }
 
@@ -985,10 +989,15 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 		if (clamped !== undefined) return { servings: clamped, inferred: false };
 	}
 
+	const withoutParenDimensions = cleaned.replace(
+		/\(\s*\d+(?:\.\d+)?(?:\s*(?:[x×]|by)\s*\d+(?:\.\d+)?)?(?:\s*-?\s*(?:inch(?:es)?|in\.?|cm|centimet(?:er|re)s?|mm|millimet(?:er|re)s?)\b|["″])\s*\)/gi,
+		' '
+	);
+
 	// Split multi-part or punctuated yields into clauses: e.g. ["1 loaf", "10 slices"] -> "1 loaf, 10 slices"
-	const rawClauses = cleaned
+	const rawClauses = withoutParenDimensions
 		.split(
-			/[,;|()\n]+|(?<!\d)\/(?!\d)|\s+or\s+(?=(?:about\s+)?(?:\d|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b.*\b[a-z])/i
+			/[,;|()\n]+|(?<!\d)\/(?!\d)|(?<=[a-z])\s+(?:or|and)\s+(?=(?:about\s+|approx\.?\s+|approximately\s+)?(?:\d|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b)/i
 		)
 		.map((clause) => clause.trim())
 		.filter(Boolean);
@@ -997,14 +1006,14 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 	let sawRejectedUnitClause = false;
 
 	const clauseRe = new RegExp(
-		`^(?:makes?|yields?|produces?)?\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${numToken}|a|an)${rangeTail}(?:\\s+(dozen))?(?:\\s+([a-zA-Z][a-zA-Z\\s'-]{0,40}))?$`,
+		`^(?:makes?|yields?|produces?|for)?\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${numToken}|a|an)${rangeTail}(?:\\s+(dozen))?(?:\\s+([a-zA-Z][a-zA-Z\\s'-]{0,40}))?$`,
 		'i'
 	);
 
 	for (const rawClause of rawClauses) {
 		const hadDimension = rawClause !== stripYieldDimensions(rawClause);
 		const stripped = stripYieldDimensions(rawClause)
-			.replace(/^(?:makes?|yields?|produces?)\s*(?:[:=-]\s*)?/i, '')
+			.replace(/^(?:makes?|yields?|produces?|for)\s*(?:[:=-]\s*)?/i, '')
 			.trim();
 		if (!stripped) {
 			if (hadDimension) sawRejectedUnitClause = true;
@@ -1094,12 +1103,47 @@ export function isSectionHeaderLine(line: string): boolean {
 	if (!withoutBullets) return true;
 
 	// Standalone group labels ending with a colon (e.g. "Sauce:", "For the soup:", "Peanut Dressing:")
-	if (
-		withoutBullets.endsWith(':') &&
-		withoutBullets.length <= 80 &&
-		!withoutBullets.includes(',') &&
-		!parseLeadingNumber(normalizeFractions(withoutBullets))
-	) {
+	const normalized = normalizeFractions(withoutBullets);
+	if (normalized.endsWith(':') && normalized.length <= 80) {
+		const heading = normalized.slice(0, -1).trim();
+		if (
+			!heading ||
+			heading.includes(':') ||
+			heading.includes(',') ||
+			/\d/.test(heading) ||
+			!/\p{L}/u.test(heading) ||
+			parseLeadingNumber(heading) ||
+			/\bto\s+taste\b/i.test(heading)
+		) {
+			return false;
+		}
+		const articleMatch = /^(?:a|an)\s+(.+)$/i.exec(heading);
+		if (articleMatch && matchLeadingUnit(articleMatch[1], false)) return false;
+		const unitOnlyMatch = matchLeadingUnit(heading, false);
+		if (
+			unitOnlyMatch &&
+			[
+				'pinch',
+				'dash',
+				'handful',
+				'bunch',
+				'sprig',
+				'stalk',
+				'leaf',
+				'can',
+				'jar',
+				'bottle',
+				'clove',
+				'head',
+				'slice',
+				'package',
+				'bag',
+				'box',
+				'stick'
+			].includes(unitOnlyMatch.unit)
+		) {
+			return false;
+		}
 		return true;
 	}
 
@@ -1214,18 +1258,30 @@ export function buildStructuredRecipeDraft(
 		protein: 0
 	};
 	let providedNutritionCount = 0;
+	let hasSourceNutrition = false;
 	if (source.nutrition) {
 		for (const key of NUTRITION_KEYS) {
 			const val = source.nutrition[key];
 			if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 1_000_000) {
-				nutrition[key] = val;
-				providedNutritionCount += 1;
+				hasSourceNutrition = true;
+				if (!inferredServings) {
+					nutrition[key] = val;
+					providedNutritionCount += 1;
+				}
 			}
 		}
 	}
 	if (providedNutritionCount === 0) {
+		const trimmedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
+		const ambiguousYieldNote =
+			inferredServings && hasSourceNutrition
+				? trimmedYield
+					? `Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
+					: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.'
+				: undefined;
 		notes.push(
 			source.nutritionNote ??
+				ambiguousYieldNote ??
 				'Per-serving nutrition was not listed on the page; values defaulted to 0 for review.'
 		);
 	} else if (providedNutritionCount < NUTRITION_KEYS.length) {
@@ -1263,6 +1319,10 @@ export function buildStructuredRecipeDraft(
 		.filter(Boolean)
 		.slice(0, MAX_ASSUMPTIONS);
 
+	const allZeroNutrition = NUTRITION_KEYS.every((key) => nutrition[key] === 0);
+	const nutritionStale =
+		inferredServings || providedNutritionCount < NUTRITION_KEYS.length || allZeroNutrition;
+
 	return {
 		recipe: {
 			id: crypto.randomUUID(),
@@ -1277,7 +1337,7 @@ export function buildStructuredRecipeDraft(
 			ingredients,
 			steps,
 			nutrition,
-			...(providedNutritionCount === 0 ? { nutritionStale: true } : {}),
+			...(nutritionStale ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
 			saved: false,
 			provenance: 'web-import'
