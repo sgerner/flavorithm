@@ -1232,6 +1232,7 @@ main {
 	transition: width 0.35s;
 }
 .shopping-filters,
+.stock-filters,
 .expiry-filters {
 	display: flex;
 	gap: 8px;
@@ -1240,12 +1241,15 @@ main {
 .shopping-filters {
 	margin: 0 0 6px;
 }
+.stock-filters,
 .expiry-filters {
 	margin: 0;
 }
 .shopping-filters button,
+.stock-filters button,
 .expiry-filters button {
 	min-height: 44px;
+	min-width: 44px;
 	display: inline-flex;
 	align-items: center;
 	gap: 9px;
@@ -1255,6 +1259,7 @@ main {
 	font-size: 14px;
 }
 .shopping-filters button.active,
+.stock-filters button.active,
 .expiry-filters button.active {
 	padding: 7px 11px;
 	background: var(--chip-active-bg);
@@ -1263,6 +1268,7 @@ main {
 	font-weight: 700;
 }
 .shopping-filters .filter-count,
+.stock-filters .filter-count,
 .expiry-filters .filter-count,
 .pantry-categories .filter-count {
 	min-width: 22px;
@@ -3083,6 +3089,7 @@ textarea[aria-invalid='true'] {
 	}
 
 	.shopping-filters,
+	.stock-filters,
 	.expiry-filters {
 		display: grid;
 	}
@@ -3092,14 +3099,17 @@ textarea[aria-invalid='true'] {
 		margin: 0 0 4px;
 	}
 
+	.stock-filters,
 	.expiry-filters {
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		width: 100%;
 	}
 
 	.shopping-filters button,
+	.stock-filters button,
 	.expiry-filters button {
 		min-height: 44px;
+		min-width: 44px;
 		justify-content: center;
 	}
 
@@ -3109,6 +3119,7 @@ textarea[aria-invalid='true'] {
 		font-size: 13px;
 	}
 
+	.stock-filters button,
 	.expiry-filters button {
 		gap: 5px;
 		padding-inline: 6px;
@@ -3119,6 +3130,7 @@ textarea[aria-invalid='true'] {
 		padding-inline: 7px;
 	}
 
+	.stock-filters button.active,
 	.expiry-filters button.active {
 		padding-inline: 5px;
 	}
@@ -5068,6 +5080,7 @@ textarea[aria-invalid='true'] {
 	.filter-tabs button.active,
 	.theme-grid button.active,
 	.shopping-filters button.active,
+	.stock-filters button.active,
 	.expiry-filters button.active,
 	.calendar-toolbar .text-button.active,
 	.steps-list li button.done,

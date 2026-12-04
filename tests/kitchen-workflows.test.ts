@@ -43,6 +43,7 @@ import {
 	activeWeeklyScopes,
 	addPantryItems,
 	backfillSampleData,
+	canonicalizePantryCategory,
 	clearSampleData,
 	completeMeal,
 	completeRecipe,
@@ -53,11 +54,14 @@ import {
 	deleteRecipe,
 	deleteShoppingItem,
 	expiryStatus,
+	extractIngredientCategoryTag,
 	filterPantryItems,
 	filterShoppingItems,
 	formatShoppingExportText,
 	gatePantryIntake,
+	groupPantryByCategory,
 	hasSampleData,
+	inferIngredientCategory,
 	listPantryCategories,
 	movePurchasesToPantry,
 	normalizeIngredientName,
@@ -82,6 +86,8 @@ import {
 	setShoppingItemChecked,
 	shopForScope,
 	snapshotShoppingItem,
+	sortPantryItems,
+	summarizePantryStock,
 	transferPurchasedItemsToPantry,
 	upsertMeal,
 	upsertRecipe,
@@ -3660,6 +3666,238 @@ test('parsed pantry lines with thousands commas, prep clauses, multipliers, and 
 	assert.deepEqual(directWithDeduction.pantry, withDeduction.pantry);
 });
 
+test('sortPantryItems and groupPantryByCategory order categories, calendar dates, names, and added order without mutating input', () => {
+	const items: Ingredient[] = [
+		{ id: 'rice', name: 'Jasmine rice', quantity: 2, unit: 'cups', category: 'Grains' },
+		{
+			id: 'yogurt',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			expires: '2026-11-23'
+		},
+		{
+			id: 'milk',
+			name: 'Almond milk',
+			quantity: 1,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
+		},
+		{
+			id: 'basil',
+			name: 'Basil',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce',
+			expires: '2026-11-23'
+		},
+		{
+			id: 'bad-date',
+			name: 'Mystery jar',
+			quantity: 1,
+			unit: 'jar',
+			category: '   ',
+			expires: '2026-02-30'
+		}
+	];
+	const snapshot = items.map((item) => item.id);
+
+	assert.deepEqual(
+		sortPantryItems(items, 'expires').map((item) => item.id),
+		['milk', 'basil', 'yogurt', 'rice', 'bad-date']
+	);
+	assert.deepEqual(
+		sortPantryItems(items, 'name').map((item) => item.id),
+		['milk', 'basil', 'yogurt', 'rice', 'bad-date']
+	);
+	assert.deepEqual(
+		sortPantryItems(items, 'category').map((item) => item.id),
+		['milk', 'yogurt', 'rice', 'bad-date', 'basil']
+	);
+	assert.deepEqual(
+		sortPantryItems(items, 'added').map((item) => item.id),
+		snapshot
+	);
+	assert.deepEqual(
+		items.map((item) => item.id),
+		snapshot
+	);
+
+	const groups = groupPantryByCategory(items);
+	assert.deepEqual(
+		groups.map((group) => ({
+			label: group.label,
+			count: group.count,
+			ids: group.items.map((i) => i.id)
+		})),
+		[
+			{ label: 'Dairy & eggs', count: 2, ids: ['milk', 'yogurt'] },
+			{ label: 'Grains', count: 1, ids: ['rice'] },
+			{ label: 'Pantry', count: 1, ids: ['bad-date'] },
+			{ label: 'Produce', count: 1, ids: ['basil'] }
+		]
+	);
+});
+
+test('filterPantryItems stock filter and summarizePantryStock separate active and depleted zero-quantity rows', () => {
+	const now = new Date(2026, 10, 21, 12, 0);
+	const items: Ingredient[] = [
+		{ id: 'oil', name: 'Olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
+		{ id: 'beans', name: 'Chickpeas', quantity: 0, unit: 'can', category: 'Canned goods' },
+		{
+			id: 'spinach',
+			name: 'Baby spinach',
+			quantity: 0,
+			unit: 'cups',
+			category: 'Produce',
+			expires: '2026-11-18'
+		},
+		{
+			id: 'milk',
+			name: 'Whole milk',
+			quantity: 1,
+			unit: 'qt',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
+		}
+	];
+
+	assert.deepEqual(summarizePantryStock(items), {
+		total: 4,
+		inStock: 2,
+		depleted: 2
+	});
+	assert.deepEqual(
+		filterPantryItems(
+			items,
+			{ query: '', category: 'all', expiry: 'all', stock: 'in-stock' },
+			now
+		).map((item) => item.id),
+		['oil', 'milk']
+	);
+	assert.deepEqual(
+		filterPantryItems(
+			items,
+			{ query: '', category: 'all', expiry: 'all', stock: 'out-of-stock' },
+			now
+		).map((item) => item.id),
+		['beans', 'spinach']
+	);
+	assert.deepEqual(
+		filterPantryItems(
+			items,
+			{ query: '', category: 'all', expiry: 'expired', stock: 'out-of-stock' },
+			now
+		).map((item) => item.id),
+		[]
+	);
+});
+
+test('normalizePantryDraft trims edited names to 200 characters and falls back to previous name when blank', () => {
+	const renamed = normalizePantryDraft(
+		{
+			name: '  Smoked paprika  ',
+			quantity: 2,
+			unit: 'tbsp',
+			category: 'Spices',
+			expires: ''
+		},
+		'Paprika'
+	);
+	assert.equal(renamed.name, 'Smoked paprika');
+
+	const blankFallback = normalizePantryDraft(
+		{
+			name: '    ',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Spices',
+			expires: ''
+		},
+		'Sweet paprika'
+	);
+	assert.equal(blankFallback.name, 'Sweet paprika');
+
+	const clamped = normalizePantryDraft(
+		{
+			name: `  ${'n'.repeat(245)}  `,
+			quantity: 1,
+			unit: 'bag',
+			category: 'Grains',
+			expires: ''
+		},
+		'Rice'
+	);
+	assert.equal(clamped.name.length, 200);
+	assert.equal(clamped.name, 'n'.repeat(200));
+});
+
+test('shopping-to-pantry transfer resolves categories from matching pantry lots before inferring canonical categories and bracketed tags', () => {
+	assert.equal(canonicalizePantryCategory('dairy'), 'Dairy & eggs');
+	assert.equal(canonicalizePantryCategory('condiments'), 'Oils & condiments');
+	assert.equal(canonicalizePantryCategory('Baking essentials'), 'Baking essentials');
+	assert.deepEqual(extractIngredientCategoryTag('2 Haas avocados [Produce]'), {
+		name: '2 Haas avocados',
+		category: 'Produce'
+	});
+	assert.equal(inferIngredientCategory('extra virgin olive oil'), 'Oils & condiments');
+	assert.equal(inferIngredientCategory('boneless chicken thighs'), 'Proteins');
+	assert.equal(inferIngredientCategory('canned diced tomatoes'), 'Canned goods');
+	assert.equal(inferIngredientCategory('ground cumin'), 'Spices');
+	assert.equal(inferIngredientCategory('arborio rice'), 'Grains');
+	assert.equal(inferIngredientCategory('greek yogurt'), 'Dairy & eggs');
+	assert.equal(inferIngredientCategory('baby spinach'), 'Produce');
+
+	const existingPantry: Ingredient[] = [
+		// Depleted custom-categorized lot should still supply its category on restock transfer.
+		{ id: 'depleted-miso', name: 'white miso', quantity: 0, unit: 'tub', category: 'Ferments' },
+		// Expired lot should still supply its category for a fresh lot.
+		{
+			id: 'expired-milk',
+			name: 'oat milk',
+			quantity: 1,
+			unit: 'carton',
+			category: 'Plant dairy',
+			expires: '2026-01-10'
+		},
+		// Sample lot supplies category when no non-sample custom lot exists, but loses to user custom lot.
+		{
+			id: 'sample-tahini',
+			name: 'tahini',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Oils & condiments',
+			sample: true
+		}
+	];
+
+	let seq = 0;
+	const nextState = movePurchasesToPantry(
+		state({
+			pantry: existingPantry,
+			shopping: [
+				shopping('s-miso', 'White miso', 1, 'jar', true),
+				shopping('s-milk', 'oat milk', 2, 'cartons', true),
+				shopping('s-tahini', 'tahini', 1, 'bottle', true),
+				shopping('s-salmon', 'salmon fillets', 2, 'lb', true),
+				shopping('s-tagged', 'nutritional yeast [Spices]', 1, 'bag', true)
+			]
+		}),
+		new Date('2026-10-20T12:00:00Z'),
+		() => `moved-${++seq}`
+	);
+
+	const movedById = new Map(nextState.pantry.map((item) => [item.id, item]));
+	assert.equal(movedById.get('moved-1')?.category, 'Ferments');
+	assert.equal(movedById.get('moved-2')?.category, 'Plant dairy');
+	assert.equal(movedById.get('moved-3')?.category, 'Oils & condiments');
+	assert.equal(movedById.get('moved-4')?.category, 'Proteins');
+	assert.equal(movedById.get('moved-5')?.name, 'nutritional yeast');
+	assert.equal(movedById.get('moved-5')?.category, 'Spices');
+});
+
 test('pure shopping helpers compute remaining counts, filter rows, format exports, and reset empty filters', () => {
 	const items = [
 		shopping('milk', 'milk', 2, 'cups', false),
@@ -3887,7 +4125,6 @@ function createShoppingPageHarness() {
 			clear: () => store.clear()
 		};
 	};
-
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
 		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
