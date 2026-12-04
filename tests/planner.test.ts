@@ -26,12 +26,19 @@ import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as plannerMod from '../src/lib/planner.ts';
-import { calendarDayScrollLeft, weekOffsetFromStarts } from '../src/lib/planner.ts';
+import {
+	calendarDayScrollLeft,
+	defaultPlannerShoppingRange,
+	resolvePlannerShoppingPreset,
+	weekOffsetFromStarts,
+	type PlannerRangePreset
+} from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
@@ -290,7 +297,39 @@ function injectPlannerHook(svelteSource: string): string {
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		get recipes() { return recipes; },
+		get facetPickerOptions() { return facetPickerOptions; },
+		get selectedTags() { return selectedTags; },
+		set selectedTags(value: string[]) { selectedTags = value; },
+		get selectedCuisine() { return selectedCuisine; },
+		set selectedCuisine(value: string) { selectedCuisine = value; },
+		get sortByView() { return sortByView; },
+		setViewSort: (view: 'discover' | 'saved', sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent') => {
+			sortByView[view] = sort;
+		},
+		get activeRecipeFilters() { return activeRecipeFilters; },
+		selectFacetOption,
+		applyTagBadge,
+		applyCuisineBadge,
+		removeTagFilter,
+		resetRecipeFilters,
 		adoptKitchen,
+		get shoppingRangeOpen() { return shoppingRangeOpen; },
+		set shoppingRangeOpen(value: boolean) { shoppingRangeOpen = value; },
+		get shoppingRangeStart() { return shoppingRangeStart; },
+		set shoppingRangeStart(value: string) { shoppingRangeStart = value; },
+		get shoppingRangeEnd() { return shoppingRangeEnd; },
+		set shoppingRangeEnd(value: string) { shoppingRangeEnd = value; },
+		get shoppingRangeError() { return shoppingRangeError; },
+		setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => {
+			shoppingRangeToggleEl = el;
+		},
+		toggleShoppingRangePicker,
+		closeShoppingRangePicker,
+		applyShoppingRangePreset,
+		shopPlannerDefault,
+		submitShoppingRange,
+		shoppingSourceLabel,
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
@@ -501,7 +540,41 @@ type PlannerHarnessApi = {
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
+	readonly recipes: Recipe[];
+	readonly facetPickerOptions: Array<{
+		id: string;
+		label: string;
+		detail?: string;
+		selected?: boolean;
+	}>;
+	selectedTags: string[];
+	selectedCuisine: string;
+	readonly sortByView: Record<
+		'discover' | 'saved',
+		'recommended' | 'title' | 'time' | 'rating' | 'recent'
+	>;
+	setViewSort: (
+		view: 'discover' | 'saved',
+		sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent'
+	) => void;
+	readonly activeRecipeFilters: boolean;
+	selectFacetOption: (optionId: string) => void;
+	applyTagBadge: (tag: string, fromDetail?: boolean) => void;
+	applyCuisineBadge: (cuisine: string, fromDetail?: boolean) => void;
+	removeTagFilter: (tag: string) => void;
+	resetRecipeFilters: () => void;
 	adoptKitchen: (state: AppState) => void;
+	shoppingRangeOpen: boolean;
+	shoppingRangeStart: string;
+	shoppingRangeEnd: string;
+	readonly shoppingRangeError: string;
+	setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => void;
+	toggleShoppingRangePicker: (now?: Date) => void;
+	closeShoppingRangePicker: (restoreFocus?: boolean) => void;
+	applyShoppingRangePreset: (preset: PlannerRangePreset, now?: Date) => void;
+	shopPlannerDefault: (now?: Date) => void;
+	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void;
+	shoppingSourceLabel: (sourceKey?: string) => string;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
 
@@ -562,6 +635,7 @@ function createModuleMap() {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/ModalDialog.svelte': noopComponentModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
@@ -570,6 +644,7 @@ function createModuleMap() {
 		'#lib/components/StatusRegion.svelte': noopComponentModule,
 		'./StatusRegion.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
+		'#lib/components/SearchPicker.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
@@ -2634,7 +2709,7 @@ test('+page.svelte pantry grouping, sorting, stock filters, and collapse control
 	}
 });
 
-test('+page.svelte inline pantry edit renames items with 200-char clamp and blank fallback, preserves id, and restores trigger focus', async () => {
+test('+page.svelte inline pantry edit keeps invalid drafts open, preserves id, and restores trigger focus', async () => {
 	const focusedSelectors: string[] = [];
 	const harness = createReactivePlanner({
 		querySelector: (selector) => ({
@@ -2665,7 +2740,11 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 			category: 'Herbs'
 		});
 		await api.savePantryEdit();
+		assert.equal(api.kitchen.pantry[0].name, 'Paprika');
+		assert.ok(api.pantryDraft);
 
+		api.setPantryDraftFields({ name: `Smoked paprika ${'x'.repeat(185)}` });
+		await api.savePantryEdit();
 		assert.equal(api.pantryDraft, null);
 		assert.equal(api.kitchen.pantry[0].id, 'lot-paprika');
 		assert.equal(api.kitchen.pantry[0].name.length, 200);
@@ -2677,11 +2756,12 @@ test('+page.svelte inline pantry edit renames items with 200-char clamp and blan
 			'.pantry-row:not([inert]) [data-pantry-edit="lot-paprika"]'
 		);
 
-		// 2. Blank name falls back to previous item name.
+		// 2. A blank name keeps the editor open without overwriting the item.
 		const previousName = api.kitchen.pantry[0].name;
 		await api.startPantryEdit(api.kitchen.pantry[0]);
 		api.setPantryDraftFields({ name: '   ' });
 		await api.savePantryEdit();
+		assert.ok(api.pantryDraft);
 		assert.equal(api.kitchen.pantry[0].name, previousName);
 
 		// 3. Cancel restores focus to the row edit trigger without mutating the item.
@@ -3022,6 +3102,124 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		assert.equal(api.selected?.id, guardedDraft.id);
 		assert.equal(api.selected?.nutritionStale, true);
 		assert.notEqual(api.selected?.nutrition.calories, 999);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('recipe views default Discover to Recommended and Saved to Title (A-Z), keep Saved stable on pantry/rating edits, and preserve tag/cuisine/sort across view switches', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const ziti = {
+			...makeRecipe('ziti', 'Zesty Baked Ziti'),
+			cuisine: 'Italian',
+			tags: ['pasta', 'comfort'],
+			time: 45,
+			ingredients: [{ name: 'rigatoni', quantity: 1, unit: 'lb' }],
+			saved: true
+		};
+		const soup = {
+			...makeRecipe('soup', 'Coconut Lime Soup'),
+			cuisine: 'Thai',
+			tags: ['Soup', 'quick'],
+			time: 20,
+			ingredients: [{ name: 'coconut milk', quantity: 1, unit: 'can' }],
+			saved: true
+		};
+		const tacos = {
+			...makeRecipe('tacos', 'Black Bean Tacos'),
+			cuisine: 'Mexican',
+			tags: ['quick', 'vegan'],
+			time: 15,
+			ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }],
+			saved: false
+		};
+		api.kitchen.recipes = recipeCollectionMod.insertRecipes([ziti, soup], [tacos]);
+		api.kitchen.pantry = [
+			{ id: 'p-1', name: 'rigatoni', quantity: 2, unit: 'lb', category: 'Grains' }
+		];
+
+		// 1. Discover defaults to Recommended (stocked rigatoni boosts Zesty Baked Ziti first)
+		api.navigate('discover');
+		assert.equal(api.sortByView.discover, 'recommended');
+		assert.equal(api.sortByView.saved, 'title');
+		assert.equal(api.recipes[0]?.id, 'ziti');
+
+		// 2. Recipe collection defaults to alphabetical Title (A-Z) and never reshuffles on pantry or rating changes
+		api.navigate('saved');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.title),
+			['Coconut Lime Soup', 'Zesty Baked Ziti']
+		);
+		api.kitchen.pantry = [
+			{ id: 'p-1', name: 'rigatoni', quantity: 10, unit: 'lb', category: 'Grains' }
+		];
+		api.rateRecipe(ziti, 5);
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.title),
+			['Coconut Lime Soup', 'Zesty Baked Ziti']
+		);
+
+		// 3. Switching sort modes on Saved works across all 5 options and persists across view switches
+		api.setViewSort('saved', 'rating');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti', 'soup']
+		);
+		api.setViewSort('saved', 'time');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['soup', 'ziti']
+		);
+		api.setViewSort('saved', 'recent');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti', 'soup']
+		);
+
+		// 4. Picker selects custom tag/cuisine, preserves across view switches, and resets cleanly
+		api.navigate('discover');
+		assert.ok(api.facetPickerOptions.some((o) => o.id === 'cuisine:thai'));
+		assert.ok(api.facetPickerOptions.some((o) => o.id === 'tag:soup'));
+		api.selectFacetOption('tag:vegan');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['tacos']
+		);
+		assert.equal(api.activeRecipeFilters, true);
+
+		// Switch to Saved -> vegan has 0 saved matches (filtered empty state), sort choice 'recent' still preserved
+		api.navigate('saved');
+		assert.equal(api.sortByView.saved, 'recent');
+		assert.deepEqual(Array.from(api.selectedTags), ['vegan']);
+		assert.equal(api.recipes.length, 0);
+		assert.equal(api.activeRecipeFilters, true);
+
+		api.resetRecipeFilters();
+		assert.equal(api.activeRecipeFilters, false);
+		assert.equal(api.recipes.length, 2);
+
+		// 5. Clicking a badge in RecipeDetail closes the detail dialog and applies that filter
+		api.selected = soup;
+		api.applyCuisineBadge('Thai', true);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedCuisine, 'Thai');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['soup']
+		);
+
+		api.selected = ziti;
+		api.resetRecipeFilters();
+		api.selected = ziti;
+		api.applyTagBadge('pasta', true);
+		assert.equal(api.selected, null);
+		assert.deepEqual(Array.from(api.selectedTags), ['pasta']);
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti']
+		);
 	} finally {
 		harness.dispose();
 	}
@@ -4231,4 +4429,233 @@ test('saveMealChanges rejects recipe and servings edits after a remote completio
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('defaultPlannerShoppingRange and resolvePlannerShoppingPreset compute upcoming, rolling 7-day, and visible-week spans', () => {
+	// Current week on Saturday 2026-10-24 (Mon 2026-10-19 .. Sun 2026-10-25)
+	assert.deepEqual(defaultPlannerShoppingRange('2026-10-19', '2026-10-25', '2026-10-24'), {
+		startDate: '2026-10-24',
+		endDate: '2026-10-25'
+	});
+	// Future week (Mon 2026-10-26 .. Sun 2026-11-01) viewed on Saturday 2026-10-24
+	assert.deepEqual(defaultPlannerShoppingRange('2026-10-26', '2026-11-01', '2026-10-24'), {
+		startDate: '2026-10-26',
+		endDate: '2026-11-01'
+	});
+
+	assert.deepEqual(
+		resolvePlannerShoppingPreset('upcoming', '2026-10-26', '2026-11-01', '2026-10-24'),
+		{ startDate: '2026-10-24', endDate: '2026-10-25' }
+	);
+	assert.deepEqual(
+		resolvePlannerShoppingPreset('next7', '2026-10-19', '2026-10-25', '2026-10-24'),
+		{ startDate: '2026-10-24', endDate: '2026-10-30' }
+	);
+	assert.deepEqual(
+		resolvePlannerShoppingPreset('visibleWeek', '2026-10-26', '2026-11-01', '2026-10-24'),
+		{ startDate: '2026-10-26', endDate: '2026-11-01' }
+	);
+});
+
+test('+page.svelte planner shopping omits past uncompleted meals on Saturday, builds custom cross-week ranges, and renders Meal plan badges', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const visibleMonday = api.dateKey(api.week[0]);
+		const visibleTuesday = api.dateKey(api.week[1]);
+		const visibleSaturday = api.dateKey(api.week[5]);
+		const visibleSunday = api.dateKey(api.week[6]);
+		const nextThursday = workflowsMod.addDaysToCalendarKey(visibleSaturday, 5);
+		const saturdayNow = new Date(`${visibleSaturday}T12:00:00`);
+		const nextExpiry = workflowsMod.addDaysToCalendarKey(visibleSunday, 2);
+
+		const tuesdayTakeout = makeRecipe('r-tue', 'Skipped Stir Fry');
+		tuesdayTakeout.servings = 2;
+		tuesdayTakeout.ingredients = [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'ginger', quantity: 1, unit: 'tbsp' }
+		];
+		const sundayRoast = makeRecipe('r-sun', 'Sunday Roast');
+		sundayRoast.servings = 2;
+		sundayRoast.ingredients = [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'potato', quantity: 4, unit: 'each' }
+		];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [tuesdayTakeout, sundayRoast],
+			pantry: [
+				{
+					id: 'p-spinach',
+					name: 'spinach',
+					quantity: 2,
+					unit: 'cup',
+					category: 'Produce',
+					expires: nextExpiry
+				}
+			],
+			meals: [
+				{
+					id: 'm-tue',
+					date: visibleTuesday,
+					slot: 'Dinner',
+					recipeId: tuesdayTakeout.id,
+					servings: 2
+				},
+				{
+					id: 'm-sun',
+					date: visibleSunday,
+					slot: 'Dinner',
+					recipeId: sundayRoast.id,
+					servings: 2
+				}
+			],
+			shopping: []
+		};
+
+		// 1. Default Shop this week on Saturday starts at Saturday, omits uncompleted Tuesday, and retains spinach for Sunday
+		api.shopPlannerDefault(saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+			[
+				{
+					name: 'potato',
+					quantity: 4,
+					unit: 'each',
+					sourceKey: `range:${visibleSaturday}..${visibleSunday}`
+				}
+			]
+		);
+		assert.equal(
+			api.shoppingSourceLabel(`range:${visibleSaturday}..${visibleSunday}`),
+			'Meal plan'
+		);
+		assert.equal(api.shoppingSourceLabel(`week:${visibleMonday}`), 'Meal plan');
+		assert.equal(api.shoppingSourceLabel('recipe:r-sun'), 'Recipe');
+		assert.equal(api.shoppingSourceLabel(undefined), 'Added by you');
+
+		// 2. Date range picker presets, validation, Escape dismissal, and cross-week Saturday..Thursday submission
+		api.page = 'planner';
+		let toggleFocused = 0;
+		api.setShoppingRangeToggleEl({
+			focus: () => {
+				toggleFocused++;
+			}
+		} as unknown as HTMLButtonElement);
+
+		api.toggleShoppingRangePicker(saturdayNow);
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(api.shoppingRangeStart, visibleSaturday);
+		assert.equal(api.shoppingRangeEnd, visibleSunday);
+
+		api.applyShoppingRangePreset('next7', saturdayNow);
+		assert.equal(api.shoppingRangeStart, visibleSaturday);
+		assert.equal(api.shoppingRangeEnd, workflowsMod.addDaysToCalendarKey(visibleSaturday, 6));
+
+		api.applyShoppingRangePreset('visibleWeek', saturdayNow);
+		assert.equal(api.shoppingRangeStart, visibleMonday);
+		assert.equal(api.shoppingRangeEnd, visibleSunday);
+
+		// Invalid > 31 day range surfaces error and stays on planner
+		api.shoppingRangeStart = '2026-10-01';
+		api.shoppingRangeEnd = '2026-11-01';
+		api.submitShoppingRange(undefined, saturdayNow);
+		assert.match(api.shoppingRangeError, /up to 31 days/);
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(api.page, 'planner');
+
+		// Escape closes the open date-range picker and restores focus to the toggle button
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(toggleFocused, 1);
+
+		// Cross-week Saturday through next Thursday consolidates Sunday + Thursday meals with single-pass pantry offset
+		api.kitchen.meals = [
+			...api.kitchen.meals,
+			{
+				id: 'm-next-thu',
+				date: nextThursday,
+				slot: 'Dinner',
+				recipeId: sundayRoast.id,
+				servings: 2
+			}
+		];
+		api.kitchen.shopping = [];
+		api.toggleShoppingRangePicker(saturdayNow);
+		api.shoppingRangeStart = visibleSaturday;
+		api.shoppingRangeEnd = nextThursday;
+		api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(api.page, 'shopping');
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+			[
+				{
+					name: 'potato',
+					quantity: 8,
+					unit: 'each',
+					sourceKey: `range:${visibleSaturday}..${nextThursday}`
+				},
+				{
+					name: 'spinach',
+					quantity: 2,
+					unit: 'cup',
+					sourceKey: `range:${visibleSaturday}..${nextThursday}`
+				}
+			]
+		);
+	} finally {
+		harness.dispose();
+	}
+
+	// 3. SSR rendering verifies open date-range picker controls and Meal plan badge on range:* shopping rows
+	const { html: plannerHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '2026-10-24';
+		ssrApi.shoppingRangeEnd = '2026-10-29';
+	});
+	assert.match(plannerHtml, /id="planner-shopping-range"/);
+	assert.match(plannerHtml, /Upcoming this week/);
+	assert.match(plannerHtml, /Next 7 days/);
+	assert.match(plannerHtml, /Visible week/);
+	assert.match(plannerHtml, /Start date/);
+	assert.match(plannerHtml, /End date/);
+	assert.match(plannerHtml, /Build shopping list/);
+
+	const { html: shoppingHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: [
+				{
+					id: 'range-row',
+					name: 'baby spinach',
+					quantity: 2,
+					unit: 'cup',
+					checked: false,
+					sourceKey: 'range:2026-10-24..2026-10-29'
+				}
+			]
+		};
+	});
+	assert.match(shoppingHtml, /baby spinach/);
+	assert.match(shoppingHtml, /Meal plan/);
 });
