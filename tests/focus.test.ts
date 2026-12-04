@@ -34,6 +34,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -1203,6 +1204,7 @@ const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.sve
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
+	'#lib/components/StatusRegion.svelte': { __esModule: true, default: () => {} },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
 	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
@@ -2351,6 +2353,7 @@ test(
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
+			'./StatusRegion.svelte': { default: noop },
 			'#lib/action-labels.ts': actionLabelsMod,
 			'#lib/components/DialogCloseButton.svelte': { default: noop },
 			'#lib/components/ToggleButton.svelte': { default: noop },
@@ -2558,6 +2561,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
 		'#lib/components/DialogCloseButton.svelte': { default: noop },
 		'#lib/components/MobileDrawer.svelte': { default: noop },
@@ -2565,6 +2569,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/RecipeDetail.svelte': { default: noop },
 		'#lib/components/ButlerChat.svelte': { default: noop },
 		'#lib/components/RecipeEditor.svelte': { default: noop },
+		'#lib/components/StatusRegion.svelte': { default: noop },
 		'#lib/components/SyncStatus.svelte': { default: noop },
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
@@ -2752,6 +2757,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		assert.equal(prevented, true);
 		assert.equal(api.editingShoppingId, '');
 	} finally {
+		statusMod.resetStatus();
 		dispose();
 	}
 });

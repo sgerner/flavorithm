@@ -1,9 +1,9 @@
-import { normalizeDiet } from '#lib/discovery.ts';
+import { MAX_ALLERGIES_LENGTH, normalizeDiet } from '#lib/discovery.ts';
 import { expiryStatus } from '#lib/kitchen-workflows.ts';
 import type { AppState, Ingredient, Preferences, Recipe } from '#lib/types.ts';
 
 export const AI_PROMPT_MAX_LENGTH = 2_000;
-export const AI_ALLERGIES_MAX_LENGTH = 500;
+export const AI_ALLERGIES_MAX_LENGTH = MAX_ALLERGIES_LENGTH;
 export const AI_PANTRY_MAX_ITEMS = 300;
 export const AI_INGREDIENT_NAME_MAX_LENGTH = 100;
 export const AI_INGREDIENT_CATEGORY_MAX_LENGTH = 60;
@@ -187,7 +187,9 @@ export function normalizeGeneratePreferences(
 		diet: clampText(normalizeDiet(preferences.diet), 200),
 		allergies: rawAllergies,
 		maxTime:
-			Number.isFinite(preferences.maxTime) && preferences.maxTime >= 0 ? preferences.maxTime : 45,
+			Number.isFinite(preferences.maxTime) && preferences.maxTime >= 0
+				? Math.min(preferences.maxTime, 100_000)
+				: 45,
 		complexity: clampText(preferences.complexity ?? 'Simple', 80),
 		...(cuisines ? { cuisines } : {}),
 		theme: clampText(preferences.theme ?? 'nosh', 80),

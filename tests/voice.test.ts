@@ -33,6 +33,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -1583,7 +1584,7 @@ function injectVoicePageHook(svelteSource: string): string {
 		get importReviewingDraft() { return importSession.reviewingDraft; },
 		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
 		get localVoiceAvailable() { return localVoiceAvailable; },
-		get toastText() { return toast; },
+		get toastText() { return statusStore.state.toast?.message ?? ''; },
 		dictate,
 		dictateRecipe,
 		dictateShopping,
@@ -1671,6 +1672,7 @@ function createVoicePageHarness(options: {
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': {
 			...voiceCaptureMod,
 			VoiceCapture: options.VoiceCaptureImpl ?? class {}
@@ -1754,11 +1756,16 @@ function createVoicePageHarness(options: {
 	sandbox.__onVoicePageInit = (instance: VoicePageHarnessApi) => {
 		api = instance;
 	};
+	statusMod.resetStatus();
 	runInNewContext(voicePageClientJs, sandbox);
-	const dispose = svelteClient.effect_root(() => {
+	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	svelteClient.flush();
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
 	return { api, storage, dispose };
 }
 

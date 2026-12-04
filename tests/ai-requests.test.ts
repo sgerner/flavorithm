@@ -62,8 +62,8 @@ function makeFullBoundsKitchen(now = new Date('2026-05-10T12:00:00.000Z')): AppS
 	const longCategory = 'C'.repeat(90); // Valid in /api/state (<=100), exceeds /api/ai (<=60)
 	const longNamePrefix = 'Organic Farmers Market Selection ';
 	const longAllergies = 'peanuts, tree nuts, shellfish, sesame, mustard, lupin, '
-		.repeat(28)
-		.slice(0, 1_500);
+		.repeat(37)
+		.slice(0, 2_000);
 
 	const pantry: AppState['pantry'] = [];
 	for (let i = 0; i < 495; i += 1) {
@@ -144,44 +144,44 @@ function makeFullBoundsKitchen(now = new Date('2026-05-10T12:00:00.000Z')): AppS
 	};
 }
 
-test('normalizeGenerateContext prioritizes urgent non-expired pantry items, blocks oversized allergy notes, and sends full <=500-char allergy notes untouched', () => {
+test('normalizeGenerateContext prioritizes urgent non-expired pantry items, blocks oversized allergy notes above 2,000 chars, and sends full <=2,000-char allergy notes untouched', () => {
 	const now = new Date('2026-05-10T12:00:00.000Z');
 	const kitchen = makeFullBoundsKitchen(now);
 	assert.ok(validateKitchenState(kitchen), 'expected 500-item kitchen to pass /api/state schema');
 	assert.equal(kitchen.pantry.length, 500);
 	assert.equal(kitchen.pantry[0].category.length, 90);
-	assert.equal(kitchen.preferences.allergies.length, 1_500);
-	assert.equal(hasOversizedGenerateAllergies(kitchen.preferences.allergies), true);
+	assert.equal(kitchen.preferences.allergies.length, 2_000);
+	assert.equal(AI_ALLERGIES_MAX_LENGTH, 2_000);
+	assert.equal(hasOversizedGenerateAllergies(kitchen.preferences.allergies), false);
 	assert.equal(hasOversizedGenerateAllergies('a'.repeat(AI_ALLERGIES_MAX_LENGTH)), false);
 	assert.equal(hasOversizedGenerateAllergies('peanuts, shellfish'), false);
+	assert.equal(validateGenerateAllergies(kitchen.preferences.allergies), '');
+
+	const oversizedAllergies = 'peanuts, tree nuts, shellfish, sesame, mustard, lupin, '
+		.repeat(46)
+		.slice(0, 2_500);
+	assert.equal(hasOversizedGenerateAllergies(oversizedAllergies), true);
 	assert.match(
-		validateGenerateAllergies(kitchen.preferences.allergies),
-		/1,500 characters.*Edit them to 500 characters or fewer/
+		validateGenerateAllergies(oversizedAllergies),
+		/2,500 characters.*Edit them to 2,000 characters or fewer/
 	);
-	assert.equal(validateGenerateAllergies('a'.repeat(AI_ALLERGIES_MAX_LENGTH)), '');
 
-	assert.throws(
-		() => normalizeGenerateContext(kitchen, 'quick dinner', ['priority-tofu'], now),
-		/1,500 characters.*Edit them to 500 characters or fewer/
-	);
-	// Caller state is never mutated when blocked
-	assert.equal(kitchen.preferences.allergies.length, 1_500);
-
-	const exactMaxAllergies = `${'peanuts, tree nuts, shellfish, sesame, '.repeat(13)}lupin`.slice(
-		0,
-		AI_ALLERGIES_MAX_LENGTH
-	);
-	assert.equal(exactMaxAllergies.length, AI_ALLERGIES_MAX_LENGTH);
-	const editedKitchen: AppState = {
+	const oversizedKitchen: AppState = {
 		...kitchen,
 		preferences: {
 			...kitchen.preferences,
-			allergies: exactMaxAllergies
+			allergies: oversizedAllergies
 		}
 	};
+	assert.throws(
+		() => normalizeGenerateContext(oversizedKitchen, 'quick dinner', ['priority-tofu'], now),
+		/2,500 characters.*Edit them to 2,000 characters or fewer/
+	);
+	// Caller state is never mutated when blocked
+	assert.equal(oversizedKitchen.preferences.allergies.length, 2_500);
 
 	const normalized = normalizeGenerateContext(
-		editedKitchen,
+		kitchen,
 		`  ${'quick dinner '.repeat(200)}  `,
 		['priority-tofu'],
 		now
@@ -203,7 +203,7 @@ test('normalizeGenerateContext prioritizes urgent non-expired pantry items, bloc
 		}
 	}
 
-	assert.equal(normalized.preferences.allergies, exactMaxAllergies);
+	assert.equal(normalized.preferences.allergies, kitchen.preferences.allergies);
 	assert.equal(normalized.preferences.complexity.length, 80);
 	assert.ok(normalized.prompt.length <= AI_PROMPT_MAX_LENGTH);
 });
@@ -378,24 +378,24 @@ test('discriminated-union AIRequestSchema and POST /api/ai succeed with HTTP 200
 			(err: unknown) => err instanceof AIRequestError && err.status === 400
 		);
 
-		// 4. Generate blocks while allergies exceed 500 chars, then succeeds with full edited notes once <= 500 chars
+		// 4. Generate blocks when allergies exceed 2,000 chars, and succeeds with full 2,000-char notes untouched
 		assert.throws(
-			() => normalizeGenerateContext(oversizedKitchen, 'fast tofu stir-fry', ['priority-tofu']),
-			/Edit them to 500 characters or fewer/
+			() =>
+				normalizeGenerateContext(
+					{
+						...oversizedKitchen,
+						preferences: { ...oversizedKitchen.preferences, allergies: 'a'.repeat(2_001) }
+					},
+					'fast tofu stir-fry',
+					['priority-tofu']
+				),
+			/Edit them to 2,000 characters or fewer/
 		);
-		const editedAllergies = `${'peanuts, tree nuts, shellfish, sesame, '.repeat(12)}mustard`.slice(
-			0,
-			AI_ALLERGIES_MAX_LENGTH
-		);
-		const normalizedGenerate = normalizeGenerateContext(
-			{
-				...oversizedKitchen,
-				preferences: { ...oversizedKitchen.preferences, allergies: editedAllergies }
-			},
-			'fast tofu stir-fry',
-			['priority-tofu']
-		);
-		assert.equal(normalizedGenerate.preferences.allergies, editedAllergies);
+		const normalizedGenerate = normalizeGenerateContext(oversizedKitchen, 'fast tofu stir-fry', [
+			'priority-tofu'
+		]);
+		assert.equal(normalizedGenerate.preferences.allergies.length, 2_000);
+		assert.equal(normalizedGenerate.preferences.allergies, oversizedKitchen.preferences.allergies);
 		const generateRes = await postAI({
 			action: 'generate',
 			usePersonalAI: true,
