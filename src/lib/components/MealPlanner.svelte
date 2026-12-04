@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Check, ChevronLeft, ChevronRight, Plus, ShoppingBasket, Star, X } from '@lucide/svelte';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
 	import { focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import {
@@ -86,6 +91,39 @@
 	let visibleCompletedMeals = $derived(
 		sliceVisibleCompletedMeals(renderableCompletedMeals, cookedHistoryLimit)
 	);
+	let cookedHistoryLabels = $derived.by(() => {
+		const disambiguateUse = createLabelDisambiguator();
+		const disambiguateClear = createLabelDisambiguator();
+		const disambiguateRating = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				completedDate: string;
+				useLeftover?: string;
+				clearLeftovers?: string;
+				rating: string;
+			}
+		>();
+		for (const meal of visibleCompletedMeals) {
+			const recipe = effectiveRecipesById.get(meal.recipeId);
+			if (!recipe) continue;
+			const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+			const completedDate = formatCompletedDate(meal.completedAt, historyDateFormatter);
+			const hasLeftovers = Boolean(meal.leftoverServings);
+			const ratingPrefix = recipe.rating ? 'View rating' : 'Rate recipe';
+			map.set(meal.id, {
+				completedDate,
+				useLeftover: hasLeftovers
+					? disambiguateUse(prefixSafeLabel('Use 1 leftover', title, completedDate))
+					: undefined,
+				clearLeftovers: hasLeftovers
+					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
+					: undefined,
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+			});
+		}
+		return map;
+	});
 	let todayKey = $derived.by(() => {
 		void weekOffset;
 		return dateKey(new Date());
@@ -212,7 +250,10 @@
 	{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 			{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = effectiveRecipesById.get(
 					meal.recipeId
-				)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+				)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
+						class="cooked-history-row"
+						use:recipeCover={recipe}
+					>
 						<img
 							src={recipe.image || recipePlaceholder(recipe)}
 							alt=""
@@ -223,14 +264,15 @@
 						/>
 						<div>
 							<b>{recipe.title}</b><span
-								>{formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+								>{historyLabels?.completedDate ??
+									formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
 								servings{meal.leftoverServings ? ` · ${meal.leftoverServings} leftover` : ''}</span
 							>
 						</div>
 						<div class="cooked-history-actions">
 							{#if meal.leftoverServings}<button
 									class="text-button"
-									aria-label={`Use 1 leftover of ${recipe.title}`}
+									aria-label={historyLabels?.useLeftover}
 									use:focusHandoff={{
 										within: '.cooked-history-actions',
 										target: 'button'
@@ -238,13 +280,16 @@
 									onclick={() => onUseLeftover(meal)}>Use 1 leftover</button
 								><button
 									class="text-button"
-									aria-label={`Clear leftovers for ${recipe.title}`}
+									aria-label={historyLabels?.clearLeftovers}
 									use:focusHandoff={{
 										within: '.cooked-history-actions',
 										target: 'button'
 									}}
 									onclick={() => onClearLeftovers(meal)}>Clear leftovers <Check size={15} /></button
-								>{/if}<button class="text-button" onclick={() => onOpenRecipe(recipe)}
+								>{/if}<button
+								class="text-button"
+								aria-label={historyLabels?.rating}
+								onclick={() => onOpenRecipe(recipe)}
 								>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
 							>
 						</div>

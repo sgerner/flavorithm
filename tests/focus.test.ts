@@ -9,9 +9,11 @@ import * as svelte from 'svelte';
 import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as dataMod from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -1136,6 +1138,7 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({ duration: 0 }),
@@ -1184,6 +1187,7 @@ const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.sve
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
+	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,

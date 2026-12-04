@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import {
 	applyOnboardingPreferences,
+	runAddIngredientsWorkflow,
 	runAddPlannedMealWorkflow,
 	runLocalAuthenticateWorkflow,
 	runMarkMealCookedWorkflow,
@@ -9,6 +11,7 @@ import {
 } from '../src/lib/client-workflows.ts';
 import { COVER_PATH } from '../src/lib/cover-upload.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import { normalizeName } from '../src/lib/domain.ts';
 import {
 	describeBy,
 	fieldAria,
@@ -138,8 +141,28 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validatePantryInput('2 eggs, spinach'), '');
 	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
 	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
+	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
 	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
+	assert.match(validatePantryInput('[,]'), /quantity above zero/);
+
+	// Worst-case 20,000-char bracketed delimiter inputs stay linear (< 50 ms)
+	const bracketedBulk = '2 cups rolled oats [Pantry, Grains]\n'.repeat(600).slice(0, 20_000);
+	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
+	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
+	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
+	const perfStart = performance.now();
+	assert.equal(validatePantryInput(bracketedBulk), '');
+	assert.equal(validatePantryInput(delimiterBeforeClose), '');
+	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	const perfElapsedMs = performance.now() - perfStart;
+	assert.ok(
+		perfElapsedMs < 50,
+		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+	);
 
 	assert.equal(validateInviteCode('INV-123'), '');
 	assert.match(validateInviteCode('   '), /invitation code/);
@@ -947,6 +970,61 @@ test('extracted modal components resolve aria-describedby and keep unique IDs ac
 		'cook-leftovers-help cook-leftovers-error'
 	);
 
+	const now = new Date();
+	const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+	const todayPlanMeal = { ...structuredClone(cookMeal), date: todayIso };
+	const directCookInvalidHtml = renderComponent('#lib/components/MealModals.svelte', {
+		modal: 'cookMeal',
+		recipes: initial.recipes,
+		meals: [todayPlanMeal],
+		cookingRecipeId: todayPlanMeal.recipeId,
+		plannedCookMealId: todayPlanMeal.id,
+		plannedCookMealDate: todayIso,
+		plannedCookMealSlot: todayPlanMeal.slot,
+		completeTodaysPlan: true,
+		cookingServings: 0,
+		leftoverServings: 5,
+		formSubmitted: true
+	}).html;
+	const directCookTags = assertValidRenderedAccessibility(
+		directCookInvalidHtml,
+		'MealModals direct recipe cookMeal invalid'
+	);
+	assert.equal(
+		getTagById(directCookTags, 'cook-servings')?.attrs['aria-describedby'],
+		'cook-servings-help cook-servings-error'
+	);
+	assert.equal(getTagById(directCookTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(directCookTags, 'cook-deduct')?.attrs['aria-invalid'], 'false');
+
+	const stalePlanMeal = { ...todayPlanMeal, completedAt: '2026-11-29T12:00:00.000Z' };
+	const stalePlanCookHtml = renderComponent('#lib/components/MealModals.svelte', {
+		modal: 'cookMeal',
+		recipes: initial.recipes,
+		meals: [stalePlanMeal],
+		cookingRecipeId: stalePlanMeal.recipeId,
+		plannedCookMealId: stalePlanMeal.id,
+		plannedCookMealDate: todayIso,
+		plannedCookMealSlot: stalePlanMeal.slot,
+		completeTodaysPlan: true,
+		cookingServings: stalePlanMeal.servings,
+		leftoverServings: 0,
+		formSubmitted: true
+	}).html;
+	const stalePlanTags = assertValidRenderedAccessibility(
+		stalePlanCookHtml,
+		'MealModals direct recipe cookMeal stale plan'
+	);
+	assert.equal(getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
+		'cook-todays-plan-help cook-todays-plan-error'
+	);
+	assert.match(
+		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
+		/already marked cooked/i
+	);
+
 	const householdHtml = renderComponent('#lib/components/HouseholdModal.svelte', {
 		canManageHousehold: true,
 		inviteCode: 'INV-999',
@@ -1351,6 +1429,88 @@ test('login, onboarding, and meal validation workflows allow non-standard login 
 			false
 		);
 		assert.equal(mealInvalidFocuses, 3);
+
+		// 5. PantryAddModal + runAddIngredientsWorkflow derive inline errors, focus first invalid control,
+		// clear inline error on edit, and report skipped invalid entries once while preserving comma categories.
+		let pantryKitchen = createInitialState();
+		let pantryModal = 'pantry';
+		let pantryInput = ' , ; \n ';
+		let pantrySubmitted = false;
+		let pantryToast = '';
+		let pantryInvalidFocuses = 0;
+
+		const submitPantry = async () => {
+			await runAddIngredientsWorkflow({
+				pantryInput,
+				setFormSubmitted: (v) => {
+					pantrySubmitted = v;
+				},
+				focusInvalidField: async () => {
+					pantryInvalidFocuses += 1;
+				},
+				commitInlineEdits: () => {},
+				getKitchen: () => pantryKitchen,
+				setPantryAndShopping: (pantry, shopping) => {
+					pantryKitchen = { ...pantryKitchen, pantry, shopping };
+				},
+				pruneEditingShoppingState: () => {},
+				onAccepted: () => {
+					pantryInput = '';
+					pantryModal = '';
+				},
+				notify: (msg) => {
+					pantryToast = msg;
+				}
+			});
+		};
+
+		await submitPantry();
+		assert.equal(pantrySubmitted, true);
+		assert.equal(pantryModal, 'pantry');
+		assert.equal(pantryInvalidFocuses, 1);
+		const emptyPantryHtml = renderComponent('#lib/components/PantryAddModal.svelte', {
+			pantryInput,
+			formSubmitted: pantrySubmitted
+		}).html;
+		assert.equal(
+			findElementTextById(emptyPantryHtml, 'pantry-ingredients-error'),
+			'Enter at least one ingredient to add to your pantry.'
+		);
+
+		pantryInput = '0 g flour, [Produce]';
+		const zeroPantryHtml = renderComponent('#lib/components/PantryAddModal.svelte', {
+			pantryInput,
+			formSubmitted: pantrySubmitted
+		}).html;
+		assert.equal(
+			findElementTextById(zeroPantryHtml, 'pantry-ingredients-error'),
+			'Enter at least one valid ingredient with a quantity above zero.'
+		);
+		await submitPantry();
+		assert.equal(pantrySubmitted, true);
+		assert.equal(pantryInvalidFocuses, 2);
+
+		pantryInput = '3 avocados [Produce], 0 g flour, [Dairy], 2 eggs [Dairy, eggs]';
+		const validPantryHtml = renderComponent('#lib/components/PantryAddModal.svelte', {
+			pantryInput,
+			formSubmitted: pantrySubmitted
+		}).html;
+		assert.equal(findElementTextById(validPantryHtml, 'pantry-ingredients-error'), null);
+		await submitPantry();
+		assert.equal(pantrySubmitted, false);
+		assert.equal(pantryModal, '');
+		assert.equal(pantryInput, '');
+		assert.equal(pantryToast, '2 ingredients added to your pantry (2 invalid entries skipped).');
+		assert.equal(
+			pantryKitchen.pantry.find((item) => !item.sample && normalizeName(item.name) === 'avocado')
+				?.category,
+			'Produce'
+		);
+		assert.equal(
+			pantryKitchen.pantry.find((item) => !item.sample && normalizeName(item.name) === 'egg')
+				?.category,
+			'Dairy, eggs'
+		);
 	} finally {
 		harness.dispose();
 	}

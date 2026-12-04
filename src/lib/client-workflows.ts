@@ -4,12 +4,12 @@ import {
 	type ConnectionProvider
 } from '#lib/ai-connections.ts';
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
-import { parseIngredientLines } from '#lib/domain.ts';
+import { normalizeDiet } from '#lib/discovery.ts';
+import { parseIngredientBatch } from '#lib/domain.ts';
 import {
 	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
-	validatePantryInput,
 	validatePlannedServings
 } from '#lib/form-validation.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
@@ -18,6 +18,7 @@ import {
 	addPantryItems,
 	clearSampleData,
 	completeMeal,
+	completeRecipe,
 	deleteMeal,
 	deleteShoppingItem,
 	gatePantryIntake,
@@ -29,7 +30,7 @@ import {
 	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
 import { dateKey, isMealSlot, weekOffsetFromStarts } from '#lib/planner.ts';
-import { isValidServings } from '#lib/recipe-draft.ts';
+import { MAX_SERVINGS, isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Preferences, Recipe, ShoppingItem, User } from '#lib/types.ts';
 import {
 	isVoiceDialog,
@@ -1018,11 +1019,16 @@ export async function runAddPlannedMealWorkflow(options: {
 		await options.focusInvalidField();
 		return false;
 	}
+	const current = options.getKitchen();
+	if (current.meals.length >= 1000) {
+		options.notify('This proposal exceeds the kitchen storage limit. Please make room first.');
+		return false;
+	}
 	options.setFormSubmitted(false);
 	const scheduledDate = options.mealDate;
 	const createId = options.createId ?? (() => crypto.randomUUID());
 	options.setKitchen(
-		upsertMeal(options.getKitchen(), {
+		upsertMeal(current, {
 			id: createId(),
 			date: scheduledDate,
 			slot: options.mealSlot,
@@ -1082,8 +1088,50 @@ export async function runSaveMealChangesWorkflow(options: {
 	return true;
 }
 
+export function validatePlannedCookTarget(
+	meals: readonly Meal[],
+	targetMealId: string,
+	recipeId: string,
+	expectedDate: string,
+	expectedSlot: string
+): { meal?: Meal; error: string } {
+	const slotLabel = (expectedSlot.trim() || 'meal').toLowerCase();
+	if (!targetMealId) {
+		return {
+			error: `Today’s planned ${slotLabel} is no longer available. Uncheck this option to log an unscheduled cook instead.`
+		};
+	}
+	const target = meals.find((item) => item.id === targetMealId);
+	if (!target) {
+		return {
+			error: `Today’s planned ${slotLabel} was deleted. Uncheck this option to log an unscheduled cook instead.`
+		};
+	}
+	if (target.completedAt) {
+		return {
+			error: `Today’s planned ${slotLabel} was already marked cooked. Uncheck this option to log a separate unscheduled cook, and review pantry deduction before saving.`
+		};
+	}
+	if (
+		target.recipeId !== recipeId ||
+		(expectedDate && target.date !== expectedDate) ||
+		(expectedSlot && target.slot !== expectedSlot)
+	) {
+		return {
+			error: `Today’s planned ${slotLabel} was moved. Uncheck this option to log an unscheduled cook instead.`
+		};
+	}
+	return { meal: target, error: '' };
+}
+
 export async function runMarkMealCookedWorkflow(options: {
 	cookingMealId: string;
+	cookingRecipeId?: string;
+	cookingServings?: number | null;
+	completeTodaysPlan?: boolean;
+	plannedCookMealId?: string;
+	plannedCookMealDate?: string;
+	plannedCookMealSlot?: string;
 	deductPantry: boolean;
 	leftoverServings: number | null;
 	setFormSubmitted: (submitted: boolean) => void;
@@ -1091,6 +1139,7 @@ export async function runMarkMealCookedWorkflow(options: {
 	getKitchen: () => AppState;
 	setKitchen: (next: AppState) => void;
 	pruneEditingShoppingState: () => void;
+	clearCookingSteps?: (recipeId: string) => void;
 	resetMealDialogState: () => void;
 	closeModal: () => void;
 	selectCookedRecipe: (recipe: Recipe | undefined, servingsCooked: number) => void;
@@ -1098,10 +1147,37 @@ export async function runMarkMealCookedWorkflow(options: {
 	now?: Date;
 }): Promise<boolean> {
 	const current = options.getKitchen();
-	const meal = current.meals.find((item) => item.id === options.cookingMealId);
-	if (!meal) return false;
+	const scheduledMeal = options.cookingMealId
+		? current.meals.find((item) => item.id === options.cookingMealId)
+		: undefined;
+	if (options.cookingMealId && !scheduledMeal) return false;
+
+	const recipeId = scheduledMeal?.recipeId ?? options.cookingRecipeId ?? '';
+	if (!recipeId) return false;
+
+	const plannedTarget =
+		!scheduledMeal && options.completeTodaysPlan
+			? validatePlannedCookTarget(
+					current.meals,
+					options.plannedCookMealId ?? '',
+					recipeId,
+					options.plannedCookMealDate ?? '',
+					options.plannedCookMealSlot ?? ''
+				)
+			: { meal: undefined, error: '' };
+
+	const effectiveMaxServings = scheduledMeal
+		? scheduledMeal.servings
+		: typeof options.cookingServings === 'number' && isValidServings(options.cookingServings)
+			? options.cookingServings
+			: MAX_SERVINGS;
+
 	if (
-		validateLeftoverServings(options.leftoverServings, meal.servings) ||
+		(!scheduledMeal &&
+			(validatePlannedServings(options.cookingServings ?? null) ||
+				typeof options.cookingServings !== 'number')) ||
+		plannedTarget.error ||
+		validateLeftoverServings(options.leftoverServings, effectiveMaxServings) ||
 		typeof options.leftoverServings !== 'number'
 	) {
 		options.setFormSubmitted(true);
@@ -1109,23 +1185,56 @@ export async function runMarkMealCookedWorkflow(options: {
 		return false;
 	}
 	options.setFormSubmitted(false);
-	const recipeId = meal.recipeId;
-	const servingsCooked = meal.servings;
-	const updated = completeMeal(
-		current,
-		meal.id,
-		{
-			deductPantry: options.deductPantry,
-			leftoverServings: Math.round(options.leftoverServings)
-		},
-		options.now
-	);
+	const targetServings = scheduledMeal
+		? scheduledMeal.servings
+		: Math.round(options.cookingServings!);
+	const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+
+	let updated: AppState;
+	if (mealToComplete) {
+		let nextKitchen = current;
+		if (!scheduledMeal && mealToComplete.servings !== targetServings) {
+			nextKitchen = upsertMeal(
+				nextKitchen,
+				{ ...mealToComplete, servings: targetServings },
+				undefined,
+				{ preserveSample: Boolean(mealToComplete.sample) }
+			);
+		}
+		updated = completeMeal(
+			nextKitchen,
+			mealToComplete.id,
+			{
+				deductPantry: options.deductPantry,
+				leftoverServings: Math.round(options.leftoverServings)
+			},
+			options.now
+		);
+	} else {
+		try {
+			updated = completeRecipe(
+				current,
+				recipeId,
+				{
+					servings: targetServings,
+					deductPantry: options.deductPantry,
+					leftoverServings: Math.round(options.leftoverServings)
+				},
+				options.now
+			);
+		} catch (error) {
+			options.notify((error as Error).message);
+			return false;
+		}
+	}
+
 	options.setKitchen(updated);
 	options.pruneEditingShoppingState();
+	options.clearCookingSteps?.(recipeId);
 	options.resetMealDialogState();
 	options.closeModal();
 	const recipe = updated.recipes.find((item) => item.id === recipeId);
-	options.selectCookedRecipe(recipe, servingsCooked);
+	options.selectCookedRecipe(recipe, targetServings);
 	options.notify(
 		recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.'
 	);
@@ -1146,7 +1255,7 @@ export function applyOnboardingPreferences(
 		maxTime: draft.maxTime,
 		complexity: draft.complexity,
 		cuisines: [...draft.cuisines],
-		diet: draft.diet,
+		diet: normalizeDiet(draft.diet),
 		allergies: draft.allergies.trim(),
 		onboardingStatus: 'completed' as const
 	});
@@ -1462,19 +1571,14 @@ export async function runAddIngredientsWorkflow(options: {
 	createId?: () => string;
 }): Promise<boolean> {
 	if (options.voiceBusy || options.busy) return false;
-	if (validatePantryInput(options.pantryInput)) {
+	const boundedInput = options.pantryInput.slice(0, 20_000);
+	const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
+	if (!parsed.length) {
 		options.setFormSubmitted(true);
 		await options.focusInvalidField();
 		return false;
 	}
 	options.setFormSubmitted(false);
-	const boundedInput = options.pantryInput.slice(0, 20_000);
-	const segments = boundedInput
-		.split(/[,;\r\n]+(?![^\[\]]*\])/)
-		.map((value) => value.trim())
-		.filter(Boolean);
-	const parsed = parseIngredientLines(boundedInput);
-	const rejectedInput = Math.max(0, segments.length - parsed.length);
 	options.commitInlineEdits();
 	const currentKitchen = options.getKitchen();
 	const { accepted, skippedCapacity } = gatePantryIntake(currentKitchen.pantry, parsed, {

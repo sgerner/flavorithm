@@ -1,24 +1,34 @@
 <script lang="ts">
 	import { CalendarDays, Check, Plus } from '@lucide/svelte';
+	import { validatePlannedCookTarget } from '#lib/client-workflows.ts';
 	import FormField from '#lib/components/FormField.svelte';
+	import { evaluateRecipeConflicts } from '#lib/discovery.ts';
 	import {
+		describeBy,
 		validateLeftoverServings,
 		validateMealDate,
 		validatePlannedServings
 	} from '#lib/form-validation.ts';
 	import { MEAL_SLOTS } from '#lib/planner.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
-	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
-	import type { Meal, Recipe } from '#lib/types.ts';
+	import { MAX_SERVINGS, isValidServings } from '#lib/recipe-draft.ts';
+	import type { Meal, Preferences, Recipe } from '#lib/types.ts';
 
 	interface Props {
 		modal: 'plan' | 'editMeal' | 'cookMeal' | 'pickRecipe';
 		recipes?: readonly Recipe[];
 		meals?: readonly Meal[];
 		recipesById?: ReadonlyMap<string, Recipe>;
+		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		selectedRecipe?: Recipe | null;
 		editingMealId?: string;
 		cookingMealId?: string;
+		cookingRecipeId?: string;
+		cookingServings?: number | null;
+		plannedCookMealId?: string;
+		plannedCookMealDate?: string;
+		plannedCookMealSlot?: string;
+		completeTodaysPlan?: boolean;
 		mealDate?: string;
 		mealSlot?: string;
 		plannedServings?: number | null;
@@ -38,9 +48,16 @@
 		recipes = [],
 		meals = [],
 		recipesById: providedRecipesById,
+		preferences = { diet: 'none', allergies: '' },
 		selectedRecipe = null,
 		editingMealId = '',
 		cookingMealId = '',
+		cookingRecipeId = '',
+		cookingServings = $bindable<number | null>(2),
+		plannedCookMealId = '',
+		plannedCookMealDate = '',
+		plannedCookMealSlot = '',
+		completeTodaysPlan = $bindable(false),
 		mealDate = $bindable(''),
 		mealSlot = $bindable('Dinner'),
 		plannedServings = $bindable<number | null>(2),
@@ -62,9 +79,25 @@
 	let editingMealRecipe = $derived(
 		editingMeal ? effectiveRecipesById.get(editingMeal.recipeId) : undefined
 	);
-	let cookingMeal = $derived(meals.find((meal) => meal.id === cookingMealId));
+	let cookingMeal = $derived(
+		cookingMealId ? meals.find((meal) => meal.id === cookingMealId) : undefined
+	);
+	let targetRecipeId = $derived(cookingMeal?.recipeId ?? cookingRecipeId);
 	let cookingRecipe = $derived(
-		cookingMeal ? effectiveRecipesById.get(cookingMeal.recipeId) : undefined
+		targetRecipeId ? effectiveRecipesById.get(targetRecipeId) : undefined
+	);
+	let plannedCookSlotLabel = $derived((plannedCookMealSlot.trim() || 'meal').toLowerCase());
+	let displayCookServings = $derived(
+		typeof cookingServings === 'number' && isValidServings(cookingServings)
+			? cookingServings
+			: (cookingRecipe?.servings ?? 1)
+	);
+	let effectiveCookMaxServings = $derived(
+		cookingMeal
+			? cookingMeal.servings
+			: typeof cookingServings === 'number' && isValidServings(cookingServings)
+				? cookingServings
+				: MAX_SERVINGS
 	);
 
 	let mealDateError = $derived(
@@ -75,11 +108,33 @@
 			? validatePlannedServings(plannedServings)
 			: ''
 	);
-	let leftoverError = $derived(
-		formSubmitted && modal === 'cookMeal'
-			? validateLeftoverServings(leftoverServings, cookingMeal?.servings ?? MAX_SERVINGS)
+	let cookingServingsError = $derived(
+		formSubmitted && modal === 'cookMeal' && !cookingMeal
+			? validatePlannedServings(cookingServings)
 			: ''
 	);
+	let cookPlanError = $derived(
+		formSubmitted && modal === 'cookMeal' && !cookingMeal && completeTodaysPlan
+			? validatePlannedCookTarget(
+					meals,
+					plannedCookMealId,
+					targetRecipeId,
+					plannedCookMealDate,
+					plannedCookMealSlot
+				).error
+			: ''
+	);
+	let leftoverError = $derived(
+		formSubmitted && modal === 'cookMeal'
+			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
+			: ''
+	);
+
+	function setCompleteTodaysPlan(next: boolean) {
+		if (completeTodaysPlan === next) return;
+		completeTodaysPlan = next;
+		deductPantry = false;
+	}
 </script>
 
 {#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan')}
@@ -131,6 +186,48 @@
 	<h2>Mark meal cooked</h2>
 	<p class="muted">{cookingRecipe?.title}</p>
 	<form novalidate bind:this={formEl} onsubmit={onMarkMealCooked}>
+		{#if !cookingMeal}<FormField
+				id="cook-servings"
+				label="Servings cooked"
+				help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+				error={cookingServingsError}
+				alert
+			>
+				{#snippet children(field)}
+					<input
+						type="number"
+						min="1"
+						max={MAX_SERVINGS}
+						step="1"
+						bind:value={cookingServings}
+						{...field}
+					/>
+				{/snippet}
+			</FormField>{/if}
+		{#if !cookingMeal && (plannedCookMealId || completeTodaysPlan)}<label
+				class="cook-option"
+				for="cook-todays-plan"
+				><input
+					id="cook-todays-plan"
+					type="checkbox"
+					aria-describedby={describeBy(
+						'cook-todays-plan-help',
+						cookPlanError && 'cook-todays-plan-error'
+					)}
+					aria-invalid={cookPlanError ? 'true' : 'false'}
+					bind:checked={() => completeTodaysPlan, setCompleteTodaysPlan}
+				/><span
+					><b>Complete today’s planned {plannedCookSlotLabel}</b><small id="cook-todays-plan-help"
+						>Marks your scheduled meal cooked instead of adding a duplicate history entry.</small
+					></span
+				></label
+			>{#if cookPlanError}<p
+					class="error cook-option-error"
+					id="cook-todays-plan-error"
+					role="alert"
+				>
+					{cookPlanError}
+				</p>{/if}{/if}
 		<label class="cook-option" for="cook-deduct"
 			><input
 				id="cook-deduct"
@@ -140,14 +237,17 @@
 				bind:checked={deductPantry}
 			/><span
 				><b>Deduct ingredients from pantry</b><small id="cook-deduct-help"
-					>Uses the planned serving amount and available matching stock.</small
+					>Uses {cookingMeal
+						? 'the planned serving amount'
+						: `${displayCookServings} cooked ${displayCookServings === 1 ? 'serving' : 'servings'}`}
+					and available matching stock.</small
 				></span
 			></label
 		>
 		<FormField
 			id="cook-leftovers"
 			label="Leftover servings"
-			help={`Enter a whole number from 0 to ${(cookingMeal?.servings ?? MAX_SERVINGS).toLocaleString('en-US')} servings. Enter 0 if there are no leftovers.`}
+			help={`Enter a whole number from 0 to ${effectiveCookMaxServings.toLocaleString('en-US')} servings. Enter 0 if there are no leftovers.`}
 			error={leftoverError}
 			alert
 		>
@@ -155,7 +255,7 @@
 				<input
 					type="number"
 					min="0"
-					max={cookingMeal?.servings ?? MAX_SERVINGS}
+					max={effectiveCookMaxServings}
 					step="1"
 					bind:value={leftoverServings}
 					{...field}
@@ -181,7 +281,7 @@
 {:else if modal === 'pickRecipe'}
 	<h2>Choose a recipe</h2>
 	<div class="pick-list">
-		{#each recipes as recipe}<button
+		{#each recipes as recipe}{@const conflict = evaluateRecipeConflicts(recipe, preferences)}<button
 				type="button"
 				use:recipeCover={recipe}
 				onclick={() => onChoosePickedRecipe(recipe)}
@@ -192,9 +292,13 @@
 					height="60"
 					loading="lazy"
 					decoding="async"
-				/><span><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span><Plus
-					size={17}
-				/></button
+				/><span
+					><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+					>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+							><span class="conflict-pill">{conflict.badge}</span>
+							{conflict.summary} · Check labels</small
+						>{/if}</span
+				><Plus size={17} /></button
 			>{/each}
 	</div>
 {/if}
@@ -227,5 +331,32 @@
 	.cook-option small {
 		color: var(--muted);
 		line-height: 1.5;
+	}
+	.cook-option-error {
+		margin: -12px 0 22px;
+	}
+	.conflict-pill {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+	}
+	.pick-list small.picker-conflict-warning {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		margin-top: 6px;
+		color: var(--danger-ink);
+		font-size: 12px;
+		line-height: 1.45;
+	}
+	@media (forced-colors: active) {
+		.conflict-pill {
+			border: 1px solid CanvasText;
+		}
 	}
 </style>

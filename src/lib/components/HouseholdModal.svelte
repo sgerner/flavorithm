@@ -1,8 +1,14 @@
 <script lang="ts">
 	import { ArrowRight, Copy, Plus } from '@lucide/svelte';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { validateInviteCode } from '#lib/form-validation.ts';
+	import { cookedBadgeFormatter } from '#lib/planner.ts';
 	import type { User } from '#lib/types.ts';
 
 	export type HouseholdMemberItem = {
@@ -59,6 +65,37 @@
 	let showSoloHouseholdHelp = $derived(
 		members.length <= 1 && (members.length === 1 || !householdBusy)
 	);
+	let householdMemberLabels = $derived.by(() => {
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<string, string>();
+		if (!canManageHousehold) return map;
+		for (const member of members) {
+			if (member.role === 'owner' || member.id === user?.id) continue;
+			const name = normalizeLabelPart(member.name);
+			const email = normalizeLabelPart(member.email);
+			const qualifier =
+				name && email && name.toLowerCase() !== email.toLowerCase() ? email : undefined;
+			map.set(
+				member.id,
+				disambiguateRemove(prefixSafeLabel('Remove', name || email || 'member', qualifier))
+			);
+		}
+		return map;
+	});
+	let householdInviteLabels = $derived.by(() => {
+		const disambiguateRevoke = createLabelDisambiguator();
+		const map = new Map<string, { expiryText: string; revoke: string }>();
+		for (const invite of householdInvites) {
+			const expiryText = Number.isFinite(invite.expiresAt)
+				? cookedBadgeFormatter.format(invite.expiresAt)
+				: 'Unknown date';
+			map.set(invite.inviteId, {
+				expiryText,
+				revoke: disambiguateRevoke(prefixSafeLabel('Revoke', 'invitation', `expires ${expiryText}`))
+			});
+		}
+		return map;
+	});
 </script>
 
 <span class="dialog-spark">✳</span>
@@ -76,6 +113,7 @@
 			>
 			{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}<button
 					class="text-button danger member-remove"
+					aria-label={householdMemberLabels.get(member.id)}
 					use:busyAction={householdBusy}
 					onclick={() => {
 						if (!householdBusy) onAskRemoveMember(member);
@@ -86,14 +124,15 @@
 {#if canManageHousehold}<section class="household-invites">
 		<h3>Invitations</h3>
 		{#if householdInvites.length}<div class="invite-list">
-				{#each householdInvites as invite (invite.inviteId)}<div class="invite-row">
+				{#each householdInvites as invite (invite.inviteId)}{@const inviteLabel =
+						householdInviteLabels.get(invite.inviteId)}
+					<div class="invite-row">
 						<span
-							>Expires {new Date(invite.expiresAt).toLocaleDateString('en', {
-								month: 'short',
-								day: 'numeric'
-							})}</span
+							>Expires {inviteLabel?.expiryText ??
+								cookedBadgeFormatter.format(invite.expiresAt)}</span
 						><button
 							class="text-button danger"
+							aria-label={inviteLabel?.revoke}
 							use:busyAction={householdBusy}
 							use:focusHandoff={{
 								row: '.invite-row',

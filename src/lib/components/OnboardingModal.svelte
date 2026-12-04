@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Check } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import { DIET_OPTIONS } from '#lib/discovery.ts';
 
 	const DEFAULT_CUISINE_CHOICES = [
 		'Mediterranean',
@@ -79,24 +80,20 @@
 				>{/each}
 		</div>
 	</fieldset>
-	<details class="quiz-dietary">
+	<details class="quiz-dietary" open={quizDiet !== 'none' || Boolean(quizAllergies.trim())}>
 		<summary>Any dietary preferences or allergies? <span>Optional</span></summary>
 		<FormField id="onboarding-diet" label="Dietary style">
 			{#snippet children(field)}
 				<select bind:value={quizDiet} {...field}
-					><option value="none">No dietary restriction</option><option value="vegetarian"
-						>Vegetarian</option
-					><option value="vegan">Vegan</option><option value="pescatarian">Pescatarian</option
-					><option value="gluten-free">Gluten-free</option><option value="dairy-free"
-						>Dairy-free</option
-					></select
+					>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+						>{/each}</select
 				>
 			{/snippet}
 		</FormField>
 		<FormField
 			id="onboarding-allergies"
 			label="Allergies or ingredients to avoid"
-			help="These guide generation. Check ingredients and labels before cooking."
+			help="Culinary guidance for discovery and generation (checks ingredients and tags only, not steps or notes). Check package labels before cooking."
 		>
 			{#snippet children(field)}
 				<input

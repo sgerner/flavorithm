@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { parse } from 'svelte/compiler';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
 	applyOnboardingPreferences,
@@ -16,7 +17,8 @@ import {
 	runMovePurchasedToPantryWorkflow,
 	runRemovePlannedMealWorkflow,
 	runRemoveShoppingItemWorkflow,
-	runSaveMealChangesWorkflow
+	runSaveMealChangesWorkflow,
+	validatePlannedCookTarget
 } from '../src/lib/client-workflows.ts';
 import * as dataMod from '../src/lib/data.ts';
 import {
@@ -27,10 +29,12 @@ import {
 } from '../src/lib/kitchen-export.ts';
 import {
 	applyPantryDraft,
+	filterShoppingItems,
 	normalizeShoppingItem,
 	revertShoppingItem,
 	snapshotShoppingItem,
 	type PantryDraft,
+	type ShoppingFilter,
 	type ShoppingItemDraft
 } from '../src/lib/kitchen-workflows.ts';
 import {
@@ -2415,4 +2419,685 @@ test('runAddIngredientsWorkflow and runMovePurchasedToPantryWorkflow enforce 1,0
 		kitchen.shopping.map((item) => item.id),
 		['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 	);
+});
+
+test('direct recipe cook completion keeps pantry deduction opt-in and records Unscheduled history', async () => {
+	const recipe = makeRecipe('r-direct-cook', 'Spontaneous Skillet');
+	let kitchen: AppState = {
+		...dataMod.createNewUserState(),
+		recipes: [recipe],
+		pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }],
+		meals: []
+	};
+	let deductPantry = false;
+
+	await runMarkMealCookedWorkflow({
+		cookingMealId: '',
+		cookingRecipeId: recipe.id,
+		cookingServings: 4,
+		plannedCookMealId: '',
+		completeTodaysPlan: false,
+		deductPantry,
+		leftoverServings: 0,
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		resetMealDialogState: () => {
+			deductPantry = false;
+		},
+		closeModal: () => {},
+		selectCookedRecipe: () => {},
+		notify: () => {}
+	});
+	assert.equal(kitchen.meals.length, 1);
+	assert.equal(kitchen.meals[0]!.slot, 'Unscheduled');
+	assert.equal(kitchen.meals[0]!.servings, 4);
+	assert.ok(kitchen.meals[0]!.completedAt);
+	assert.equal(kitchen.pantry[0]!.quantity, 4);
+
+	assert.equal(deductPantry, false);
+	deductPantry = true;
+	await runMarkMealCookedWorkflow({
+		cookingMealId: '',
+		cookingRecipeId: recipe.id,
+		cookingServings: 4,
+		plannedCookMealId: '',
+		completeTodaysPlan: false,
+		deductPantry,
+		leftoverServings: 0,
+		setFormSubmitted: () => {},
+		focusInvalidField: async () => {},
+		getKitchen: () => kitchen,
+		setKitchen: (next) => {
+			kitchen = next;
+		},
+		pruneEditingShoppingState: () => {},
+		resetMealDialogState: () => {
+			deductPantry = false;
+		},
+		closeModal: () => {},
+		selectCookedRecipe: () => {},
+		notify: () => {}
+	});
+	assert.equal(kitchen.meals.length, 2);
+	assert.equal(kitchen.pantry[0]!.quantity, 3);
+});
+
+test('direct recipe cook dialog revalidates the captured planned meal ID on remote completion, move, or delete without falling through or picking another plan', async () => {
+	type DirectCookHarnessApi = {
+		kitchen: AppState;
+		modal: string;
+		cookingMealId: string;
+		cookingRecipeId: string;
+		cookingServings: number | null;
+		readonly plannedCookMealId: string;
+		readonly plannedCookMealDate: string;
+		readonly plannedCookMealSlot: string;
+		completeTodaysPlan: boolean;
+		deductPantry: boolean;
+		leftoverServings: number | null;
+		formSubmitted: boolean;
+		dialogFormEl: HTMLFormElement | undefined;
+		readonly cookPlanError: string;
+		dateKey: (date: Date) => string;
+		openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+		markMealCooked: () => Promise<void>;
+	};
+
+	const harness = mountReactiveScript<DirectCookHarnessApi>(`
+		import { tick } from 'svelte';
+		import {
+			runMarkMealCookedWorkflow,
+			validatePlannedCookTarget
+		} from '#lib/client-workflows.ts';
+		import { createNewUserState } from '#lib/data.ts';
+		import { focusFirstInvalid } from '#lib/form-validation.ts';
+		import { dateKey } from '#lib/planner.ts';
+		import { isValidServings } from '#lib/recipe-draft.ts';
+		import type { AppState, Recipe } from '#lib/types.ts';
+
+		let kitchen = $state<AppState>(createNewUserState());
+		let modal = $state('');
+		let cookingMealId = $state('');
+		let cookingRecipeId = $state('');
+		let cookingServings = $state<number | null>(2);
+		let plannedCookMealId = $state('');
+		let plannedCookMealDate = $state('');
+		let plannedCookMealSlot = $state('');
+		let completeTodaysPlan = $state(false);
+		let deductPantry = $state(false);
+		let leftoverServings = $state<number | null>(0);
+		let formSubmitted = $state(false);
+		let dialogFormEl = $state<HTMLFormElement | undefined>(undefined);
+
+		let cookPlanError = $derived(
+			formSubmitted && modal === 'cookMeal' && !cookingMealId && completeTodaysPlan
+				? validatePlannedCookTarget(
+						kitchen.meals,
+						plannedCookMealId,
+						cookingRecipeId,
+						plannedCookMealDate,
+						plannedCookMealSlot
+					).error
+				: ''
+		);
+
+		function setCompleteTodaysPlan(next: boolean) {
+			if (completeTodaysPlan === next) return;
+			completeTodaysPlan = next;
+			deductPantry = false;
+		}
+
+		function resetMealDialogState() {
+			cookingMealId = '';
+			cookingRecipeId = '';
+			cookingServings = 2;
+			plannedCookMealId = '';
+			plannedCookMealDate = '';
+			plannedCookMealSlot = '';
+			completeTodaysPlan = false;
+			deductPantry = false;
+			leftoverServings = 0;
+			formSubmitted = false;
+		}
+
+		function openRecipeCookDialog(recipe: Recipe, servings = recipe.servings) {
+			resetMealDialogState();
+			const today = dateKey(new Date());
+			const matchingTodayMeal = kitchen.meals.find(
+				(meal) => !meal.completedAt && meal.date === today && meal.recipeId === recipe.id
+			);
+			cookingRecipeId = recipe.id;
+			plannedCookMealId = matchingTodayMeal?.id ?? '';
+			plannedCookMealDate = matchingTodayMeal?.date ?? '';
+			plannedCookMealSlot = matchingTodayMeal?.slot ?? '';
+			completeTodaysPlan = Boolean(matchingTodayMeal);
+			cookingServings =
+				typeof servings === 'number' && isValidServings(servings) ? servings : recipe.servings;
+			deductPantry = false;
+			leftoverServings = 0;
+			modal = 'cookMeal';
+		}
+
+		async function focusInvalidDialogField() {
+			await tick();
+			focusFirstInvalid(dialogFormEl);
+		}
+
+		async function markMealCooked() {
+			await runMarkMealCookedWorkflow({
+				cookingMealId,
+				cookingRecipeId,
+				cookingServings,
+				plannedCookMealId,
+				plannedCookMealDate,
+				plannedCookMealSlot,
+				completeTodaysPlan,
+				deductPantry,
+				leftoverServings,
+				setFormSubmitted: (v) => { formSubmitted = v; },
+				focusInvalidField: focusInvalidDialogField,
+				getKitchen: () => kitchen,
+				setKitchen: (next) => { kitchen = next; },
+				pruneEditingShoppingState: () => {},
+				resetMealDialogState,
+				closeModal: () => { modal = ''; },
+				selectCookedRecipe: () => {},
+				notify: () => {}
+			});
+		}
+
+		(globalThis as any).__exposeHarness({
+			get kitchen() { return kitchen; },
+			set kitchen(v: AppState) { kitchen = v; },
+			get modal() { return modal; },
+			set modal(v: string) { modal = v; },
+			get cookingMealId() { return cookingMealId; },
+			set cookingMealId(v: string) { cookingMealId = v; },
+			get cookingRecipeId() { return cookingRecipeId; },
+			set cookingRecipeId(v: string) { cookingRecipeId = v; },
+			get cookingServings() { return cookingServings; },
+			set cookingServings(v: number | null) { cookingServings = v; },
+			get plannedCookMealId() { return plannedCookMealId; },
+			get plannedCookMealDate() { return plannedCookMealDate; },
+			get plannedCookMealSlot() { return plannedCookMealSlot; },
+			get completeTodaysPlan() { return completeTodaysPlan; },
+			set completeTodaysPlan(v: boolean) { setCompleteTodaysPlan(v); },
+			get deductPantry() { return deductPantry; },
+			set deductPantry(v: boolean) { deductPantry = v; },
+			get leftoverServings() { return leftoverServings; },
+			set leftoverServings(v: number | null) { leftoverServings = v; },
+			get formSubmitted() { return formSubmitted; },
+			set formSubmitted(v: boolean) { formSubmitted = v; },
+			set dialogFormEl(v: HTMLFormElement | undefined) { dialogFormEl = v; },
+			get cookPlanError() { return cookPlanError; },
+			dateKey,
+			openRecipeCookDialog,
+			markMealCooked
+		});
+	`);
+
+	try {
+		const { api } = harness;
+		const recipe = makeRecipe('r-stale-plan', 'Herbed Skillet');
+		recipe.ingredients = [
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		];
+		const today = api.dateKey(new Date());
+		const tomorrowDate = new Date(`${today}T12:00:00`);
+		tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+		const tomorrow = dateKeyForTest(tomorrowDate);
+		const todayWeek = weekStartForTest(today);
+
+		const firstPlan: Meal = {
+			id: 'meal-today-lunch',
+			date: today,
+			slot: 'Lunch',
+			recipeId: recipe.id,
+			servings: 4
+		};
+		const secondPlan: Meal = {
+			id: 'meal-today-dinner',
+			date: today,
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 4
+		};
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipe],
+			pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }],
+			meals: [firstPlan, secondPlan],
+			shopping: [
+				{
+					id: 'checked-week-garlic',
+					name: 'garlic',
+					quantity: 2,
+					unit: 'clove',
+					checked: true,
+					sourceKey: `week:${todayWeek}`
+				},
+				{
+					id: 'checked-recipe-garlic',
+					name: 'garlic',
+					quantity: 2,
+					unit: 'clove',
+					checked: true,
+					sourceKey: `recipe:${recipe.id}`
+				}
+			]
+		};
+
+		let focusedId = '';
+		const planCheckboxStub = {
+			focus: () => {
+				focusedId = 'cook-todays-plan';
+			},
+			closest: () => null,
+			scrollIntoView: () => {}
+		};
+		api.dialogFormEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"') && api.cookPlanError ? planCheckboxStub : null
+		} as unknown as HTMLFormElement;
+
+		// 1. Remote completion while dialog is open (with a second matching uncompleted plan today).
+		api.openRecipeCookDialog(recipe, 4);
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(api.deductPantry, false);
+		assert.equal(api.completeTodaysPlan, true);
+		assert.equal(api.plannedCookMealId, firstPlan.id);
+
+		api.deductPantry = true;
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 3, unit: 'tbsp', category: 'Pantry' }],
+			meals: api.kitchen.meals.map((meal) =>
+				meal.id === firstPlan.id
+					? { ...meal, completedAt: '2026-11-29T12:15:00.000Z', leftoverServings: 0 }
+					: meal
+			)
+		};
+		const mealsBeforeSubmit = JSON.stringify(api.kitchen.meals);
+		const pantryBeforeSubmit = JSON.stringify(api.kitchen.pantry);
+		const shoppingBeforeSubmit = JSON.stringify(api.kitchen.shopping);
+
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /already marked cooked/i);
+		assert.equal(focusedId, 'cook-todays-plan');
+		assert.equal(JSON.stringify(api.kitchen.meals), mealsBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+		assert.equal(
+			api.kitchen.meals.find((meal) => meal.id === secondPlan.id)?.completedAt,
+			undefined
+		);
+
+		focusedId = '';
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(focusedId, 'cook-todays-plan');
+		assert.equal(JSON.stringify(api.kitchen.meals), mealsBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+
+		// Verify #cook-todays-plan template checkbox in MealModals.svelte binds through setCompleteTodaysPlan.
+		const mealModalsAst = parse(readFileSync('src/lib/components/MealModals.svelte', 'utf8'), {
+			modern: true
+		});
+		let foundCookTodaysPlanSetter = false;
+		const walkAst = (node: unknown) => {
+			if (!node || typeof node !== 'object') return;
+			if (Array.isArray(node)) {
+				for (const item of node) walkAst(item);
+				return;
+			}
+			const record = node as Record<string, any>;
+			if (record.type === 'RegularElement' && record.name === 'input') {
+				const idAttr = (record.attributes ?? []).find(
+					(attr: any) => attr.type === 'Attribute' && attr.name === 'id'
+				);
+				const idVal = Array.isArray(idAttr?.value) ? idAttr.value[0]?.data : idAttr?.value?.data;
+				if (idVal === 'cook-todays-plan') {
+					const bindAttr = (record.attributes ?? []).find(
+						(attr: any) => attr.type === 'BindDirective' && attr.name === 'checked'
+					);
+					if (
+						bindAttr?.expression?.type === 'SequenceExpression' &&
+						bindAttr.expression.expressions?.[1]?.name === 'setCompleteTodaysPlan'
+					) {
+						foundCookTodaysPlanSetter = true;
+					}
+				}
+			}
+			for (const value of Object.values(record)) {
+				if (value && typeof value === 'object') walkAst(value);
+			}
+		};
+		walkAst(mealModalsAst.fragment);
+		assert.equal(foundCookTodaysPlanSetter, true);
+
+		// Verify rendered dialog keeps the captured lunch checkbox visible (never disappearing or switching to dinner).
+		const staleCapturedHtml = renderComponent('#lib/components/MealModals.svelte', {
+			modal: 'cookMeal',
+			recipes: api.kitchen.recipes,
+			meals: api.kitchen.meals,
+			cookingRecipeId: api.cookingRecipeId,
+			plannedCookMealId: api.plannedCookMealId,
+			plannedCookMealDate: api.plannedCookMealDate,
+			plannedCookMealSlot: api.plannedCookMealSlot,
+			completeTodaysPlan: api.completeTodaysPlan,
+			cookingServings: api.cookingServings,
+			deductPantry: api.deductPantry,
+			leftoverServings: api.leftoverServings,
+			formSubmitted: true
+		}).html;
+		assert.ok(staleCapturedHtml.includes('id="cook-todays-plan"'));
+		assert.ok(staleCapturedHtml.includes('Complete today’s planned lunch'));
+		assert.equal(staleCapturedHtml.includes('Complete today’s planned dinner'), false);
+		assert.ok(staleCapturedHtml.includes('id="cook-todays-plan-error"'));
+		assert.match(staleCapturedHtml, /<input[^>]*id="cook-deduct"[^>]*checked/);
+
+		// Switch from the stale plan and submit WITHOUT touching deductPantry:
+		// changing the completion target clears deductPantry so pantry stock and checked rows stay preserved.
+		assert.equal(api.deductPantry, true);
+		api.completeTodaysPlan = false;
+		assert.equal(api.deductPantry, false);
+		assert.equal(api.cookPlanError, '');
+
+		const switchedTargetHtml = renderComponent('#lib/components/MealModals.svelte', {
+			modal: 'cookMeal',
+			recipes: api.kitchen.recipes,
+			meals: api.kitchen.meals,
+			cookingRecipeId: api.cookingRecipeId,
+			plannedCookMealId: api.plannedCookMealId,
+			plannedCookMealDate: api.plannedCookMealDate,
+			plannedCookMealSlot: api.plannedCookMealSlot,
+			completeTodaysPlan: api.completeTodaysPlan,
+			cookingServings: api.cookingServings,
+			deductPantry: api.deductPantry,
+			leftoverServings: api.leftoverServings,
+			formSubmitted: true
+		}).html;
+		assert.doesNotMatch(switchedTargetHtml, /<input[^>]*id="cook-deduct"[^>]*checked/);
+
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 3);
+		assert.equal(api.kitchen.meals[2]!.slot, 'Unscheduled');
+		assert.ok(api.kitchen.meals[2]!.completedAt);
+		assert.equal(
+			api.kitchen.meals.find((meal) => meal.id === secondPlan.id)?.completedAt,
+			undefined
+		);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryBeforeSubmit);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingBeforeSubmit);
+
+		// Cover a fresh opt-in separately after switching from a stale plan to an unscheduled cook.
+		const staleOptInPlan: Meal = {
+			id: 'meal-today-snack',
+			date: today,
+			slot: 'Lunch',
+			recipeId: recipe.id,
+			servings: 4
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [api.kitchen.meals[0]!, staleOptInPlan, secondPlan, api.kitchen.meals[2]!]
+		};
+		api.openRecipeCookDialog(recipe, 4);
+		assert.equal(api.plannedCookMealId, staleOptInPlan.id);
+		assert.equal(api.completeTodaysPlan, true);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.map((meal) =>
+				meal.id === staleOptInPlan.id
+					? { ...meal, completedAt: '2026-11-29T12:20:00.000Z', leftoverServings: 0 }
+					: meal
+			)
+		};
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /already marked cooked/i);
+
+		api.completeTodaysPlan = false;
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		api.completeTodaysPlan = true;
+		assert.equal(api.deductPantry, false);
+		api.completeTodaysPlan = false;
+		assert.equal(api.deductPantry, false);
+
+		api.deductPantry = true;
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 5);
+		assert.equal(api.kitchen.meals[4]!.slot, 'Unscheduled');
+		assert.ok(api.kitchen.meals[4]!.completedAt);
+		assert.equal(
+			api.kitchen.meals.find((meal) => meal.id === secondPlan.id)?.completedAt,
+			undefined
+		);
+		assert.equal(api.kitchen.pantry[0]!.quantity, 2);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'checked-week-garlic')?.quantity,
+			2
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-recipe-garlic'),
+			false
+		);
+
+		const pantryAfterFreshOptIn = JSON.stringify(api.kitchen.pantry);
+		const shoppingAfterFreshOptIn = JSON.stringify(api.kitchen.shopping);
+
+		// 2. Remote move (date or slot changed) while dialog is open alongside another matching meal today.
+		const extraPlan: Meal = {
+			id: 'meal-today-breakfast',
+			date: today,
+			slot: 'Breakfast',
+			recipeId: recipe.id,
+			servings: 4
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [...api.kitchen.meals, extraPlan]
+		};
+		api.openRecipeCookDialog(recipe, 4);
+		assert.equal(api.plannedCookMealId, secondPlan.id);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.map((meal) =>
+				meal.id === secondPlan.id ? { ...meal, slot: 'Breakfast' } : meal
+			)
+		};
+		const slotMovedMealsSnapshot = JSON.stringify(api.kitchen.meals);
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /was moved/i);
+		assert.equal(JSON.stringify(api.kitchen.meals), slotMovedMealsSnapshot);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
+
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.map((meal) =>
+				meal.id === secondPlan.id ? { ...meal, date: tomorrow, slot: 'Dinner' } : meal
+			)
+		};
+		const movedMealsSnapshot = JSON.stringify(api.kitchen.meals);
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /was moved/i);
+		assert.equal(JSON.stringify(api.kitchen.meals), movedMealsSnapshot);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
+
+		// 3. Remote deletion while dialog is open alongside another matching meal today.
+		api.openRecipeCookDialog(recipe, 4);
+		assert.equal(api.plannedCookMealId, extraPlan.id);
+		api.deductPantry = true;
+
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.filter((meal) => meal.id !== extraPlan.id)
+		};
+		const deletedMealsSnapshot = JSON.stringify(api.kitchen.meals);
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(api.cookPlanError, /was deleted/i);
+		assert.equal(JSON.stringify(api.kitchen.meals), deletedMealsSnapshot);
+		assert.equal(JSON.stringify(api.kitchen.pantry), pantryAfterFreshOptIn);
+		assert.equal(JSON.stringify(api.kitchen.shopping), shoppingAfterFreshOptIn);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView and ShoppingView format quantities, render sub-cent shopping input bounds, and disable Share list when visibleShopping is empty', () => {
+	const pantryItems: AppState['pantry'] = [
+		{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', category: 'Pantry' },
+		{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', category: 'Spices' },
+		{ id: 'flour', name: 'Flour', quantity: 1.004, unit: 'cup', category: 'Baking' }
+	];
+	const pantryHtml = renderComponent('#lib/components/PantryView.svelte', {
+		pantry: pantryItems
+	}).html;
+	assert.match(pantryHtml, /class="pantry-amount[^"]*">0\.33 cup<\/span>/);
+	assert.match(pantryHtml, /class="pantry-amount[^"]*">0\.0025 tsp<\/span>/);
+	assert.match(pantryHtml, /class="pantry-amount[^"]*">1 cup<\/span>/);
+	assert.doesNotMatch(pantryHtml, /0\.333333|1\.004/);
+	assert.equal(pantryItems[0]?.quantity, 0.333333);
+	assert.equal(pantryItems[2]?.quantity, 1.004);
+
+	const shoppingItems: AppState['shopping'] = [
+		{ id: 's1', name: 'Milk', quantity: 1.666667, unit: 'L', checked: false },
+		{ id: 's2', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true },
+		{ id: 's3', name: 'Flour', quantity: 1.001, unit: 'cup', checked: false }
+	];
+	const shoppingReadHtml = renderComponent('#lib/components/ShoppingView.svelte', {
+		shopping: shoppingItems,
+		shoppingFilter: 'all'
+	}).html;
+	assert.match(shoppingReadHtml, /class="shopping-quantity[^"]*">1\.67 L<button/);
+	assert.match(shoppingReadHtml, /class="shopping-quantity[^"]*">0\.0025 tsp<button/);
+	assert.match(shoppingReadHtml, /class="shopping-quantity[^"]*">1 cup<button/);
+	assert.doesNotMatch(shoppingReadHtml, /1\.666667|1\.001/);
+	assert.equal(shoppingItems[2]?.quantity, 1.001);
+	const enabledShareIdx = shoppingReadHtml.indexOf('Share list</button>');
+	assert.notEqual(enabledShareIdx, -1);
+	const enabledShareButton = shoppingReadHtml.slice(
+		shoppingReadHtml.lastIndexOf('<button', enabledShareIdx),
+		enabledShareIdx
+	);
+	assert.equal(enabledShareButton.includes('disabled'), false);
+
+	const editItem: ShoppingItem = {
+		id: 's1',
+		name: 'Saffron',
+		quantity: 0.0025,
+		unit: 'tsp',
+		checked: false
+	};
+	const shoppingEditHtml = renderComponent('#lib/components/ShoppingView.svelte', {
+		shopping: [editItem],
+		shoppingFilter: 'all',
+		editingShoppingId: editItem.id,
+		editingShoppingDraft: {
+			id: editItem.id,
+			name: editItem.name,
+			quantity: editItem.quantity,
+			unit: editItem.unit
+		}
+	}).html;
+	assert.match(
+		shoppingEditHtml,
+		/<input[^>]*aria-label="Quantity of Saffron"[^>]*type="number"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+	);
+
+	const allPurchasedHiddenHtml = renderComponent('#lib/components/ShoppingView.svelte', {
+		shopping: [{ id: 'done-1', name: 'Garlic', quantity: 2, unit: 'clove', checked: true }],
+		shoppingFilter: 'unpurchased'
+	}).html;
+	const disabledShareIdx = allPurchasedHiddenHtml.indexOf('Share list</button>');
+	assert.notEqual(disabledShareIdx, -1);
+	const disabledShareButton = allPurchasedHiddenHtml.slice(
+		allPurchasedHiddenHtml.lastIndexOf('<button', disabledShareIdx),
+		disabledShareIdx
+	);
+	assert.equal(disabledShareButton.includes('disabled'), true);
+});
+
+test('shopping inline edits preserve sub-cent quantities and runExportShoppingListWorkflow filters by visibleShopping', async () => {
+	const shopping: AppState['shopping'] = [
+		{ id: 'oil', name: 'Olive oil', quantity: 0.333333, unit: 'cup', checked: false },
+		{ id: 'saffron', name: 'Saffron', quantity: 0.0025, unit: 'tsp', checked: true }
+	];
+	let shoppingFilter: ShoppingFilter = 'all';
+
+	const editRow = (quantity: number | null) => {
+		const item = shopping[1]!;
+		const draft: ShoppingItemDraft = { name: item.name, quantity, unit: item.unit };
+		normalizeShoppingItem(item, draft);
+	};
+
+	editRow(0.000001);
+	assert.equal(shopping[1]!.quantity, 0.000001);
+
+	editRow(0.0025);
+	assert.equal(shopping[1]!.quantity, 0.0025);
+
+	for (const invalidQty of [null, 0, -4]) {
+		editRow(invalidQty);
+		assert.equal(shopping[1]!.quantity, 0.0025);
+	}
+
+	const copiedTexts: string[] = [];
+	const downloads: Array<{ filename: string; content: string; type: string }> = [];
+	const fakeNavigator = {
+		clipboard: {
+			writeText: async (text: string) => {
+				copiedTexts.push(text);
+			}
+		}
+	};
+
+	const exportVisible = async () => {
+		await runExportShoppingListWorkflow({
+			shopping: filterShoppingItems(shopping, shoppingFilter),
+			navigator: fakeNavigator,
+			download: (content, filename, type) => {
+				downloads.push({ filename, content, type });
+			},
+			notify: () => {}
+		});
+	};
+
+	shoppingFilter = 'all';
+	await exportVisible();
+	assert.deepEqual(copiedTexts, ['☐ 0.33 cup Olive oil\n✓ 0.0025 tsp Saffron']);
+	assert.equal(shopping[0]!.quantity, 0.333333);
+
+	shoppingFilter = 'unpurchased';
+	await exportVisible();
+	assert.equal(copiedTexts.length, 2);
+	assert.equal(copiedTexts[1], '☐ 0.33 cup Olive oil');
+
+	shopping[0]!.checked = true;
+	assert.equal(filterShoppingItems(shopping, shoppingFilter).length, 0);
+	await exportVisible();
+	assert.equal(copiedTexts.length, 2);
+	assert.equal(downloads.length, 0);
 });

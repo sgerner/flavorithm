@@ -3,9 +3,15 @@
 	import { flip } from 'svelte/animate';
 	import { Camera, Carrot, Mic, Plus, Search, ShoppingBasket, Sparkles, X } from '@lucide/svelte';
 	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
+	import {
+		createLabelDisambiguator,
+		normalizeLabelPart,
+		prefixSafeLabel
+	} from '#lib/aria-labels.ts';
 	import PantryExpiryToggles from '#lib/components/PantryExpiryToggles.svelte';
 	import ScanStatusBanner from '#lib/components/ScanStatusBanner.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
+	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		createPantryEditController,
@@ -71,6 +77,36 @@
 			expiry: pantryFilter
 		})
 	);
+	let pantryRowLabels = $derived.by(() => {
+		const disambiguateUseFirst = createLabelDisambiguator();
+		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateEdit = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+		>();
+		for (const item of visiblePantry) {
+			const name = normalizeLabelPart(item.name) || 'ingredient';
+			const editing = pantryDraft?.id === item.id;
+			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+			const expiry = expiryStatus(item.expires);
+			const expiresText = item.expires?.trim();
+			const amountText = `${item.quantity}${item.unit ? ` ${item.unit}` : ''}`.trim();
+			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			map.set(item.id, {
+				useFirst:
+					!editing && !depleted && expiry === 'soon' && item.quantity > 0
+						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
+						: undefined,
+				restock:
+					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
+			});
+		}
+		return map;
+	});
 	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(
 		[
@@ -230,6 +266,7 @@
 				></span
 			>{/if}{#if hasSampleRecords}<button
 				class="text-button"
+				aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 				use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 				onclick={onClearSample}>Clear sample data</button
 			>{/if}</span
@@ -321,7 +358,8 @@
 			{#each visiblePantry as item (item.id)}{@const expiry = expiryStatus(
 					item.expires
 				)}{@const itemDomId = encodeURIComponent(item.id)}{@const depleted =
-					Number.isFinite(item.quantity) && item.quantity <= 0}
+					Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
+					pantryRowLabels.get(item.id)}
 				<div
 					class="pantry-row"
 					class:editing={pantryDraft?.id === item.id}
@@ -385,7 +423,7 @@
 									><button
 										type="button"
 										class="icon-button pantry-remove-button"
-										aria-label={`Remove ${item.name}`}
+										aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 										use:focusHandoff={{
 											row: '.pantry-row',
 											target: '.pantry-remove-button',
@@ -489,7 +527,7 @@
 									>{#if depleted}<button
 											type="button"
 											class="text-button restock-item"
-											aria-label={`Restock ${item.name}`}
+											aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
 											use:focusHandoff={{
 												row: '.pantry-row',
 												target: '.restock-item, .pantry-edit-button',
@@ -501,6 +539,7 @@
 										>{:else if expiry === 'soon' && item.quantity > 0}<button
 											type="button"
 											class="text-button use-first"
+											aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
 											use:focusHandoff={{
 												target: '.discover-pantry-bar button, .filter-tabs button.active',
 												fallback: '#kitchen-content'
@@ -511,7 +550,7 @@
 								></span
 							>
 						</span><span class="pantry-amount"
-							>{item.quantity}{item.unit ? ` ${item.unit}` : ''}</span
+							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
 						><span class="pantry-expiry"
 							><small
 								class="expiry-badge"
@@ -530,7 +569,7 @@
 								type="button"
 								class="text-button pantry-edit-button"
 								data-pantry-edit={item.id}
-								aria-label={`Edit ${item.name}`}
+								aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
 								use:focusHandoff={{
 									within: '.pantry-row',
 									target: '.pantry-name-input, input[type="number"]'
@@ -539,7 +578,7 @@
 							><button
 								type="button"
 								class="icon-button pantry-remove-button"
-								aria-label={`Remove ${item.name}`}
+								aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
 								use:focusHandoff={{
 									row: '.pantry-row',
 									target: '.pantry-remove-button',

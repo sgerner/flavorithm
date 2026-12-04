@@ -52,7 +52,15 @@ export type GenerateGuestFilters = Partial<Pick<Preferences, 'maxTime' | 'diet' 
 export type PendingAIContinuation =
 	| { kind: 'import' }
 	| { kind: 'generate'; prompt: string; guestFilters?: GenerateGuestFilters }
-	| { kind: 'butler'; prompt: string }
+	| {
+			kind: 'butler';
+			prompt: string;
+			recipeId?: string;
+			servings?: number;
+			baseServings?: number;
+			fromMeal?: boolean;
+			tab?: 'recipe' | 'nutrition';
+	  }
 	| { kind: 'scan'; returnToPantryModal?: boolean }
 	| { kind: 'nutrition'; recipeId: string; servings?: number };
 
@@ -180,12 +188,37 @@ export function recordPendingAIContinuation(options: {
 	return true;
 }
 
+export function resolveRestoredButlerServings(
+	recipe: Pick<Recipe, 'servings'>,
+	targetServings: number | undefined,
+	baseServings: number | undefined,
+	fromMeal: boolean
+): number | undefined {
+	if (
+		!fromMeal &&
+		baseServings !== undefined &&
+		targetServings === baseServings &&
+		recipe.servings !== baseServings
+	) {
+		return undefined;
+	}
+	return targetServings;
+}
+
 export function runRestoreAIContinuationWorkflow(options: {
 	continuation: PendingAIContinuation | null;
 	clearPendingContinuation: () => void;
 	setModal: (modal: string) => void;
 	setPrompt: (prompt: string) => void;
 	reopenButler: (prompt: string) => void | Promise<void>;
+	pinButlerRecipe?: (pinned: {
+		recipeId: string;
+		servings: number | undefined;
+		baseServings: number;
+		fromMeal: boolean;
+		tab: 'recipe' | 'nutrition';
+	}) => void;
+	clearPinnedButlerRecipe?: () => void;
 	hasStagedScanFile: () => boolean;
 	isAIReady: () => boolean;
 	scanStagedPhoto: () => void | Promise<void>;
@@ -210,10 +243,24 @@ export function runRestoreAIContinuationWorkflow(options: {
 			options.setPrompt(continuation.prompt);
 			options.setModal('generate');
 			break;
-		case 'butler':
+		case 'butler': {
+			const recipe = continuation.recipeId ? options.findRecipe(continuation.recipeId) : null;
+			if (recipe) {
+				options.pinButlerRecipe?.({
+					recipeId: recipe.id,
+					servings: continuation.servings,
+					baseServings: continuation.baseServings ?? recipe.servings,
+					fromMeal: Boolean(continuation.fromMeal),
+					tab: continuation.tab ?? 'recipe'
+				});
+			} else {
+				options.clearPinnedButlerRecipe?.();
+			}
+			options.selectRecipeForNutrition(null, undefined, 'recipe');
 			options.setModal('');
 			void options.reopenButler(continuation.prompt);
 			break;
+		}
 		case 'scan':
 			options.setModal('pantry');
 			if (options.hasStagedScanFile() && options.isAIReady()) {
@@ -238,6 +285,7 @@ export function runDismissAIContinuationWorkflow(options: {
 	clearPendingContinuation: () => void;
 	setModal: (modal: string) => void;
 	setPrompt: (prompt: string) => void;
+	clearPinnedButlerRecipe?: () => void;
 	clearStagedScanFile: () => void;
 	findRecipe: (recipeId: string) => Recipe | null;
 	selectRecipeForNutrition: (
@@ -260,9 +308,24 @@ export function runDismissAIContinuationWorkflow(options: {
 			options.setPrompt(continuation.prompt);
 			options.setModal('');
 			break;
-		case 'butler':
+		case 'butler': {
+			const recipe = continuation.recipeId ? options.findRecipe(continuation.recipeId) : null;
+			options.clearPinnedButlerRecipe?.();
+			options.selectRecipeForNutrition(
+				recipe,
+				recipe
+					? resolveRestoredButlerServings(
+							recipe,
+							continuation.servings,
+							continuation.baseServings,
+							Boolean(continuation.fromMeal)
+						)
+					: undefined,
+				recipe ? (continuation.tab ?? 'recipe') : 'recipe'
+			);
 			options.setModal('');
 			break;
+		}
 		case 'scan':
 			if (continuation.returnToPantryModal) {
 				options.setModal('pantry');

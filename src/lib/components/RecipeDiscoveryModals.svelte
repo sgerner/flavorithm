@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { ArrowRight, ArrowUpRight, Plus, Search, Sparkles } from '@lucide/svelte';
 	import { ACTION_LABELS, generateRecipesLabel } from '#lib/action-labels.ts';
+	import { createLabelDisambiguator, prefixSafeLabel } from '#lib/aria-labels.ts';
 	import FormField from '#lib/components/FormField.svelte';
+	import { DIET_OPTIONS, normalizeDiet } from '#lib/discovery.ts';
 	import { preferenceSummary } from '#lib/domain.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import type { Preferences, Recipe } from '#lib/types.ts';
@@ -43,6 +45,13 @@
 		onImportUrl = () => {},
 		onOpenOnboarding = () => {}
 	}: Props = $props();
+
+	let searchResultLabels = $derived.by(() => {
+		const disambiguate = createLabelDisambiguator();
+		return searchResults.map((result) =>
+			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
+		);
+	});
 </script>
 
 {#if modal === 'generate'}<span class="dialog-spark">✴</span>
@@ -78,11 +87,14 @@
 			</FormField>
 			<FormField id="generate-diet" label="Dietary style">
 				{#snippet children(field)}
-					<select bind:value={preferences.diet} {...field}
-						><option value="none">A bit of everything</option><option>Vegetarian</option><option
-							>Vegan</option
-						><option>Pescatarian</option><option>Gluten-free</option><option>Low-carb</option
-						></select
+					<select
+						bind:value={
+							() => normalizeDiet(preferences.diet),
+							(value) => (preferences.diet = normalizeDiet(value))
+						}
+						{...field}
+						>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+							>{/each}</select
 					>
 				{/snippet}
 			</FormField>
@@ -90,7 +102,7 @@
 		<FormField
 			id="generate-allergies"
 			label="Allergies & ingredients to avoid"
-			help="Check all ingredients and substitutions against your allergies before cooking."
+			help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
 		>
 			{#snippet children(field)}
 				<input
@@ -176,12 +188,13 @@
 		><Plus size={17} />Import text, a link, or a photo</button
 	>
 	<div class="web-results">
-		{#each searchResults as result}<div class="web-result">
+		{#each searchResults as result, i}<div class="web-result">
 				<a href={result.url} target="_blank" rel="noreferrer"
 					><b>{result.title}<ArrowUpRight size={17} /></b>
 					<p>{result.description}</p></a
 				><button
 					class="secondary"
+					aria-label={searchResultLabels[i]}
 					use:busyAction={busy}
 					onclick={() => {
 						if (!busy) onImportUrl(result.url);
