@@ -13,7 +13,7 @@
 Run checks in this order so build artifacts exist and stay current before smoke tests execute:
 
 1. `npm run format:check` — check Prettier formatting without changing files.
-2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), and typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` (including `scripts/project-svelte-for-codeql.mjs`) under Node 24 types.
+2. `npm run check` — sync SvelteKit types, run `svelte-check --fail-on-warnings` (fails on Svelte warnings), typecheck `src/service-worker.ts`, `server.mjs`, and `scripts/*.mjs` (including `scripts/project-svelte-for-codeql.mjs`) under Node 24 types, and syntax-check `deploy/skynet/*.sh` with `sh -n`.
 3. `npm test` — run unit and integration tests recursively across `tests/**/*.test.ts` with a default 30-second timeout (`--test-timeout=30000`); pass `npm test -- tests/<file>.test.ts` or `npm test -- --test-name-pattern="<pattern>"` for fast targeted local checks.
 4. `node scripts/project-svelte-for-codeql.mjs` — project every `src/**/*.svelte` component into disposable unminified TypeScript modules under `codeql-svelte/src/` (ignored by Git, Prettier, and Docker) just as the Security workflow does before initializing CodeQL.
 5. `npm run build` — build the production SvelteKit Node adapter (`build/handler.js`); fails on application Svelte warnings.
@@ -25,5 +25,6 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 ### Notes and edge cases
 
 - Rebuild after edits: editing build inputs (`src/`, `static/`, `package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig.json`, or `tsconfig.service-worker.json`) after `npm run build` leaves stale output in `build/`; local `npm run test:smoke` and `npm run test:sso` runs fail fast when `./build/handler.js` is missing or stale, so re-run `npm run build` first.
+- Catalog snapshot updates: running `npm run catalog:update` fetches `https://models.dev/api.json` and rewrites `src/lib/server/compatible-provider-endpoints.ts`; review the credential-destination diff and run `npm run format:check`, `npm run check`, and `npm test` (plus `npm run build` before smoke tests) to match CI.
 - Docker availability: environments without a running Docker daemon cannot run `docker build --tag flavorithm:ci .`.
-- Network availability: offline environments cannot reach the npm registry during `npm audit --audit-level=high`.
+- Network availability: offline environments cannot reach the npm registry during `npm audit --audit-level=high` or `models.dev` during `npm run catalog:update`.
