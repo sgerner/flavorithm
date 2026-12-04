@@ -278,7 +278,11 @@
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
 	}
-	export function handleEscape(event?: KeyboardEvent) {
+	export function handleEscape(event?: {
+		defaultPrevented?: boolean;
+		repeat?: boolean;
+		preventDefault?: () => void;
+	}) {
 		if (event?.defaultPrevented) return;
 		event?.preventDefault?.();
 		if (event?.repeat) return;

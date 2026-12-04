@@ -5,6 +5,7 @@ export type PickerOption = {
 	searchText?: string;
 	disabled?: boolean;
 	searchOnly?: boolean;
+	selected?: boolean;
 };
 
 export type PickerState = {
