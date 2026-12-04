@@ -55,8 +55,9 @@ export function clonePlainValue<T>(value: T, depth = 0): T {
 		if (proto === Object.prototype || proto === null) {
 			const source = value as Record<string, unknown>;
 			const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
-			for (const prop in source) {
-				if (!Object.hasOwn(source, prop)) continue;
+			const keys = Object.keys(source);
+			for (let index = 0; index < keys.length; index += 1) {
+				const prop = keys[index];
 				const clonedProp = clonePlainValue(source[prop], depth + 1);
 				if (prop === '__proto__') {
 					Object.defineProperty(copy, prop, {
@@ -301,7 +302,8 @@ function parsePendingFromRaw(
 	storage: StorageLike,
 	storageKey: string,
 	raw: string,
-	user: User
+	user: User,
+	cloneCached = true
 ): PendingKitchen | null {
 	const cached = pendingJournalParseCache.get(storage)?.get(storageKey);
 	if (
@@ -310,7 +312,7 @@ function parsePendingFromRaw(
 		cached.userId === user.id &&
 		cached.householdId === user.householdId
 	) {
-		return clonePlainValue(cached.pending);
+		return cloneCached ? clonePlainValue(cached.pending) : cached.pending;
 	}
 	const pending = parsePending(JSON.parse(raw), user);
 	if (!pending) return null;
@@ -470,7 +472,7 @@ export function clearPendingJournalRecords(
 				if (raw === null) continue;
 				let current: PendingKitchen | null = null;
 				try {
-					current = parsePendingFromRaw(storage, captured.key, raw, user);
+					current = parsePendingFromRaw(storage, captured.key, raw, user, false);
 				} catch {
 					current = null;
 				}
@@ -1322,7 +1324,8 @@ function composeDeltaPair(
 
 function composePendingKitchenJournalDetailed(
 	records: PendingJournalRecord[],
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	cloneSingle = true
 ): {
 	ordered: PendingJournalRecord[];
 	base: AppState;
@@ -1332,8 +1335,16 @@ function composePendingKitchenJournalDetailed(
 	const unfolded = filterUnfoldedJournalRecords(records);
 	if (!unfolded.length) return null;
 	const ordered = orderPendingJournalRecords(unfolded);
-	let effectiveBase = clonePlainValue(ordered[0].pending.base);
-	let effectiveLocal = clonePlainValue(ordered[0].pending.local);
+	if (ordered.length === 1) {
+		return {
+			ordered,
+			base: cloneSingle ? clonePlainValue(ordered[0].pending.base) : ordered[0].pending.base,
+			local: cloneSingle ? clonePlainValue(ordered[0].pending.local) : ordered[0].pending.local,
+			conflicts: []
+		};
+	}
+	let effectiveBase = ordered[0].pending.base;
+	let effectiveLocal = ordered[0].pending.local;
 	const rawConflicts: DetailedConflict[] = [];
 	for (let index = 1; index < ordered.length; index += 1) {
 		const record = ordered[index];
@@ -1388,7 +1399,7 @@ export function mergePendingKitchenJournal(
 	remote: AppState,
 	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const composed = composePendingKitchenJournalDetailed(records, 'local');
+	const composed = composePendingKitchenJournalDetailed(records, 'local', false);
 	if (!composed) return { state: clonePlainValue(remote), conflicts: [] };
 	const {
 		ordered,
