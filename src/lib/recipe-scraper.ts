@@ -242,7 +242,18 @@ const UNIT_MODIFIER_PREFIXES = new Set([
 	'whole'
 ]);
 
-const CAN_CONTAINER_UNITS = new Set(['can']);
+const PACKAGE_CONTAINER_UNITS = new Set([
+	'can',
+	'jar',
+	'bottle',
+	'package',
+	'pouch',
+	'bag',
+	'box',
+	'carton',
+	'tub',
+	'container'
+]);
 
 const MEASURED_CONTAINER_PREFIX_RE =
 	/^(?:cans?|tins?|packages?|pkgs?|packets?|packs?|pouches|pouch|bags?|sticks?|boxes|box|jars?|bottles?|cartons?|tubs?|containers?|blocks?)\b\.?(?:\s+of\b)?(?:\s+([\s\S]*))?$/i;
@@ -267,6 +278,400 @@ const NUMBER_WORDS: Record<string, number> = {
 	eleven: 11,
 	twelve: 12
 };
+
+export type ExtractedRecipeUrl = {
+	url: string | null;
+	notes: string;
+	urlCount: number;
+	hasUnsupportedScheme: boolean;
+};
+
+const NON_HTTP_COLON_SCHEMES = [
+	'javascript:',
+	'data:',
+	'vbscript:',
+	'mailto:',
+	'tel:',
+	'blob:',
+	'about:'
+];
+
+function isScannerWhitespace(code: number): boolean {
+	return (
+		code <= 32 ||
+		code === 0x00a0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
+		code === 0xfeff
+	);
+}
+
+function isAsciiSchemeAlpha(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiSchemeChar(code: number): boolean {
+	return (
+		isAsciiSchemeAlpha(code) ||
+		(code >= 48 && code <= 57) ||
+		code === 43 ||
+		code === 45 ||
+		code === 46
+	);
+}
+
+function isLeadingUrlWrapper(ch: string): boolean {
+	return ch === '(' || ch === '<' || ch === '"' || ch === "'" || ch === '[';
+}
+
+function isTrailingUrlPunctuation(ch: string): boolean {
+	return (
+		ch === '.' ||
+		ch === ',' ||
+		ch === '!' ||
+		ch === '?' ||
+		ch === ';' ||
+		ch === ':' ||
+		ch === '"' ||
+		ch === "'" ||
+		ch === '>'
+	);
+}
+
+function isMatchingWrapperPair(open: string, close: string): boolean {
+	return (
+		(open === '(' && close === ')') ||
+		(open === '[' && close === ']') ||
+		(open === '<' && close === '>') ||
+		(open === '"' && close === '"') ||
+		(open === "'" && close === "'")
+	);
+}
+
+function startsWithAsciiIgnoreCase(value: string, prefix: string): boolean {
+	if (value.length < prefix.length) return false;
+	for (let i = 0; i < prefix.length; i += 1) {
+		let code = value.charCodeAt(i);
+		if (code >= 65 && code <= 90) code += 32;
+		if (code !== prefix.charCodeAt(i)) return false;
+	}
+	return true;
+}
+
+function detectTokenScheme(candidate: string): 'http' | 'other' | 'none' {
+	if (
+		startsWithAsciiIgnoreCase(candidate, 'https://') ||
+		startsWithAsciiIgnoreCase(candidate, 'http://')
+	) {
+		return 'http';
+	}
+	for (const prefix of NON_HTTP_COLON_SCHEMES) {
+		if (startsWithAsciiIgnoreCase(candidate, prefix)) return 'other';
+	}
+	if (candidate.length > 3 && isAsciiSchemeAlpha(candidate.charCodeAt(0))) {
+		let idx = 1;
+		while (idx < candidate.length && idx < 32 && isAsciiSchemeChar(candidate.charCodeAt(idx))) {
+			idx += 1;
+		}
+		if (
+			idx < candidate.length - 2 &&
+			candidate.charCodeAt(idx) === 58 &&
+			candidate.charCodeAt(idx + 1) === 47 &&
+			candidate.charCodeAt(idx + 2) === 47
+		) {
+			return 'other';
+		}
+	}
+	return 'none';
+}
+
+function unwrapUrlToken(raw: string): {
+	candidate: string;
+	removeStart: number;
+	removeEnd: number;
+} {
+	let start = 0;
+	let end = raw.length;
+	while (start < end && isLeadingUrlWrapper(raw[start])) start += 1;
+
+	let openParens = 0;
+	let closeParens = 0;
+	let openBrackets = 0;
+	let closeBrackets = 0;
+	for (let i = start; i < end; i += 1) {
+		const ch = raw[i];
+		if (ch === '(') openParens += 1;
+		else if (ch === ')') closeParens += 1;
+		else if (ch === '[') openBrackets += 1;
+		else if (ch === ']') closeBrackets += 1;
+	}
+
+	while (end > start) {
+		const ch = raw[end - 1];
+		if (ch === ')') {
+			if (closeParens > openParens) {
+				closeParens -= 1;
+				end -= 1;
+				continue;
+			}
+			break;
+		}
+		if (ch === ']') {
+			if (closeBrackets > openBrackets) {
+				closeBrackets -= 1;
+				end -= 1;
+				continue;
+			}
+			break;
+		}
+		if (isTrailingUrlPunctuation(ch)) {
+			end -= 1;
+			continue;
+		}
+		break;
+	}
+
+	let removeStart = start;
+	let removeEnd = end;
+	while (
+		removeStart > 0 &&
+		removeEnd < raw.length &&
+		isMatchingWrapperPair(raw[removeStart - 1], raw[removeEnd])
+	) {
+		removeStart -= 1;
+		removeEnd += 1;
+	}
+
+	return {
+		candidate: raw.slice(start, end),
+		removeStart,
+		removeEnd
+	};
+}
+
+function isSeparatorCharacter(ch: string): boolean {
+	return ch === '-' || ch === '–' || ch === '—' || ch === '|';
+}
+
+function cleanExtractedSegment(segment: string, side: 'before' | 'after'): string {
+	let start = 0;
+	let end = segment.length;
+	while (start < end && isScannerWhitespace(segment.charCodeAt(start))) start += 1;
+	while (end > start && isScannerWhitespace(segment.charCodeAt(end - 1))) end -= 1;
+
+	if (side === 'before') {
+		while (end > start) {
+			const tail = segment[end - 1];
+			if (
+				tail === ':' ||
+				(isSeparatorCharacter(tail) &&
+					(end - 1 === start || isScannerWhitespace(segment.charCodeAt(end - 2))))
+			) {
+				end -= 1;
+				while (end > start && isScannerWhitespace(segment.charCodeAt(end - 1))) end -= 1;
+				continue;
+			}
+			break;
+		}
+	} else {
+		while (start < end) {
+			const head = segment[start];
+			if (
+				head === ':' ||
+				head === ',' ||
+				head === '.' ||
+				(isSeparatorCharacter(head) &&
+					(start + 1 === end || isScannerWhitespace(segment.charCodeAt(start + 1))))
+			) {
+				start += 1;
+				while (start < end && isScannerWhitespace(segment.charCodeAt(start))) start += 1;
+				continue;
+			}
+			break;
+		}
+	}
+	return segment.slice(start, end);
+}
+
+export function extractRecipeUrlFromText(value: string): ExtractedRecipeUrl {
+	let urlCount = 0;
+	let hasUnsupportedScheme = false;
+	let firstUrl: string | null = null;
+	let firstRemoveStart = 0;
+	let firstRemoveEnd = 0;
+
+	let cursor = 0;
+	while (cursor < value.length) {
+		while (cursor < value.length && isScannerWhitespace(value.charCodeAt(cursor))) cursor += 1;
+		if (cursor >= value.length) break;
+		const tokenStart = cursor;
+		while (cursor < value.length && !isScannerWhitespace(value.charCodeAt(cursor))) cursor += 1;
+		const tokenEnd = cursor;
+		const rawToken = value.slice(tokenStart, tokenEnd);
+
+		let subOffset = 0;
+		const markdownSplit = rawToken.indexOf('](');
+		if (markdownSplit > 0 && detectTokenScheme(unwrapUrlToken(rawToken).candidate) === 'none') {
+			subOffset = markdownSplit + 1;
+		}
+
+		const targetSlice = subOffset > 0 ? rawToken.slice(subOffset) : rawToken;
+		const unwrapped = unwrapUrlToken(targetSlice);
+		if (!unwrapped.candidate) continue;
+
+		const scheme = detectTokenScheme(unwrapped.candidate);
+		if (scheme === 'other') {
+			hasUnsupportedScheme = true;
+			continue;
+		}
+		if (scheme === 'http') {
+			try {
+				const parsed = new URL(unwrapped.candidate);
+				if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname) {
+					urlCount += 1;
+					if (urlCount === 1) {
+						firstUrl = unwrapped.candidate;
+						firstRemoveStart = tokenStart + subOffset + unwrapped.removeStart;
+						firstRemoveEnd = tokenStart + subOffset + unwrapped.removeEnd;
+					}
+				} else {
+					hasUnsupportedScheme = true;
+				}
+			} catch {
+				hasUnsupportedScheme = true;
+			}
+		}
+	}
+
+	if (urlCount !== 1 || hasUnsupportedScheme || !firstUrl) {
+		return {
+			url: null,
+			notes: value.trim(),
+			urlCount,
+			hasUnsupportedScheme
+		};
+	}
+
+	let beforeRaw = value.slice(0, firstRemoveStart);
+	const afterRaw = value.slice(firstRemoveEnd);
+	if (beforeRaw.endsWith(']') && beforeRaw.includes('[')) {
+		const openBracket = beforeRaw.lastIndexOf('[');
+		beforeRaw = beforeRaw.slice(0, openBracket) + beforeRaw.slice(openBracket + 1, -1);
+	}
+	const before = cleanExtractedSegment(beforeRaw, 'before');
+	const after = cleanExtractedSegment(afterRaw, 'after');
+	const notes = before && after ? `${before}\n${after}` : before || after;
+
+	return {
+		url: firstUrl,
+		notes,
+		urlCount: 1,
+		hasUnsupportedScheme: false
+	};
+}
+
+export function isStandaloneRecipeUrl(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		if (isScannerWhitespace(trimmed.charCodeAt(i))) return false;
+	}
+	const extracted = extractRecipeUrlFromText(trimmed);
+	return (
+		!extracted.hasUnsupportedScheme &&
+		extracted.urlCount === 1 &&
+		extracted.url === trimmed &&
+		extracted.notes === ''
+	);
+}
+
+function isTitleDecorationChar(ch: string): boolean {
+	return (
+		ch === '-' ||
+		ch === '–' ||
+		ch === '—' ||
+		ch === '|' ||
+		ch === ':' ||
+		ch === '·' ||
+		ch === '•' ||
+		ch === '"' ||
+		ch === "'" ||
+		ch === '“' ||
+		ch === '”' ||
+		ch === '‘' ||
+		ch === '’'
+	);
+}
+
+function normalizeComparableTitle(value: string): string {
+	const decoded = decodeRecipeText(value);
+	const compact: string[] = [];
+	let pendingSpace = false;
+	for (let i = 0; i < decoded.length; i += 1) {
+		const code = decoded.charCodeAt(i);
+		if (isScannerWhitespace(code)) {
+			pendingSpace = compact.length > 0;
+			continue;
+		}
+		if (pendingSpace) {
+			compact.push(' ');
+			pendingSpace = false;
+		}
+		compact.push(decoded[i]);
+	}
+	const joined = compact.join('');
+	let start = 0;
+	let end = joined.length;
+	while (start < end && (joined[start] === ' ' || isTitleDecorationChar(joined[start]))) {
+		start += 1;
+	}
+	while (end > start && (joined[end - 1] === ' ' || isTitleDecorationChar(joined[end - 1]))) {
+		end -= 1;
+	}
+	return joined.slice(start, end).toLowerCase();
+}
+
+const TITLE_BRAND_SEPARATORS = [' | ', ' - ', ' – ', ' — ', ' • ', ' · ', ' :: '];
+
+function expandComparableTitleVariants(value: string): string[] {
+	const full = normalizeComparableTitle(value);
+	if (!full) return [];
+	const variants = [full];
+	for (const sep of TITLE_BRAND_SEPARATORS) {
+		const idx = full.indexOf(sep);
+		if (idx >= 3) {
+			const head = normalizeComparableTitle(full.slice(0, idx));
+			if (head.length >= 3 && !variants.includes(head)) {
+				variants.push(head);
+			}
+		}
+	}
+	return variants;
+}
+
+export function stripDuplicateRecipeTitles(rawNotes: string, titles: readonly string[]): string[] {
+	if (!rawNotes.trim()) return [];
+	const knownTitles = new Set<string>();
+	for (const title of titles) {
+		for (const variant of expandComparableTitleVariants(title)) {
+			knownTitles.add(variant);
+		}
+	}
+	const kept: string[] = [];
+	for (const rawLine of rawNotes.split(/\r?\n/)) {
+		const cleaned = cleanExtractedSegment(rawLine, 'after');
+		if (!cleaned) continue;
+		const variants = expandComparableTitleVariants(cleaned);
+		if (variants.length === 0 || variants.some((variant) => knownTitles.has(variant))) continue;
+		kept.push(cleaned);
+	}
+	return kept;
+}
 
 const YIELD_BATCH_OR_CONTAINER_WORDS = new Set([
 	'recipe',
@@ -353,10 +758,6 @@ const YIELD_BATCH_OR_CONTAINER_WORDS = new Set([
 
 const YIELD_DIMENSION_OR_MEASUREMENT_RE =
 	/^(?:inch|inches|in|cm|centimeter|centimeters|centimetre|centimetres|mm|millimeter|millimeters|millimetre|millimetres|g|gr|grm|gram|grams|kg|kgm|kilo|kilos|kilogram|kilograms|mg|mgm|milligram|milligrams|ug|µg|μg|mc|mcg|microgram|micrograms|oz|onz|ounce|ounces|lb|lbs|lbr|pound|pounds|ml|mlt|milliliter|milliliters|millilitre|millilitres|cl|clt|centiliter|centiliters|centilitre|centilitres|dl|dlt|deciliter|deciliters|decilitre|decilitres|l|ltr|liter|liters|litre|litres|tsp|g25|tsps|teaspoon|teaspoons|tbsp|g24|tbs|tbsps|tablespoon|tablespoons|cup|cups|g21|fl\s*oz|oza|fluid\s+oz|fluid\s+ounce|fluid\s+ounces|pt|pti|pint|pints|qt|qti|quart|quarts|gal|gll|gallon|gallons)$/i;
-
-export function isStandaloneRecipeUrl(value: string): boolean {
-	return /^https?:\/\/[^\s]+$/i.test(value.trim());
-}
 
 export function decodeRecipeText(value: string): string {
 	const withoutTags = value
@@ -614,6 +1015,27 @@ function parseExplicitMeasurement(rawText: string): { value: number; unit: strin
 	return { value: num.value, unit: unitMatch.unit };
 }
 
+function extractPackageSizeFromAnnotation(
+	rawText: string
+): { value: number; unit: string } | undefined {
+	const direct = parseExplicitMeasurement(rawText);
+	if (direct) return direct;
+	for (const clause of rawText.split(/[,;]+/)) {
+		const measured = parseExplicitMeasurement(clause);
+		if (measured) return measured;
+	}
+	return undefined;
+}
+
+function formatSizedContainerUnit(
+	containerUnit: string,
+	size: { value: number; unit: string }
+): string {
+	return unitInfo(
+		`${containerUnit} (${clampPositiveQuantity(size.value)} ${size.unit})`
+	).display.slice(0, 40);
+}
+
 function stripContainerWordAfterMeasuredUnit(unit: string, rest: string): string {
 	if (!isMassOrVolumeUnit(unit)) return rest;
 	const trimmed = rest.trim();
@@ -725,24 +1147,25 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		}
 
 		// 2. Handle package-size parentheticals right after quantity:
-		// e.g. "1 (15-ounce) can chickpeas" -> 1 can; "1 (14-ounce) package firm tofu" -> 14 oz; "1 (14 oz) firm tofu" -> 14 oz
+		// e.g. "1 (15-ounce) can chickpeas" -> 1 can (15 oz); "1 (14-ounce) package firm tofu" -> 1 package (14 oz); "1 (14 oz) firm tofu" -> 14 oz
 		const parenMatch = /^\(([^()]{1,40})\)\s*(.*)$/.exec(remainder);
 		if (parenMatch) {
 			const afterParen = parenMatch[2].trim();
 			const afterParenUnit = afterParen ? matchLeadingUnit(afterParen, false) : undefined;
-			const parenSize = parseExplicitMeasurement(parenMatch[1]);
+			const parenSize = extractPackageSizeFromAnnotation(parenMatch[1]);
 
-			if (afterParenUnit && CAN_CONTAINER_UNITS.has(afterParenUnit.unit)) {
+			if (parenSize && afterParenUnit && PACKAGE_CONTAINER_UNITS.has(afterParenUnit.unit)) {
+				const sizedUnit = formatSizedContainerUnit(afterParenUnit.unit, parenSize);
 				const name = cleanIngredientName(afterParenUnit.rest, afterParen);
 				return {
 					ingredient: {
 						name,
 						quantity,
-						unit: afterParenUnit.unit.slice(0, 40)
+						unit: sizedUnit
 					},
 					...(!positiveValid
 						? {
-								inferredNote: `Defaulted "${name}" quantity to ${quantity} ${afterParenUnit.unit}.`
+								inferredNote: `Defaulted "${name}" quantity to ${quantity} ${sizedUnit}.`
 							}
 						: {})
 				};
@@ -781,7 +1204,7 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		}
 
 		// 3. Handle adjacent count + explicit mass/volume before container or ingredient:
-		// e.g. "1 15-oz can black beans" -> 1 can; "1 14-ounce package firm tofu" -> 14 oz; "2 4-oz sticks butter" -> 8 oz
+		// e.g. "1 15-oz can black beans" -> 1 can (15 oz); "1 14-ounce package firm tofu" -> 1 package (14 oz); "2 4-oz sticks butter" -> 8 oz
 		const adjacentSize = parseLeadingNumber(remainder);
 		if (adjacentSize && adjacentSize.value > 0 && adjacentSize.rest) {
 			const adjacentUnit = matchLeadingUnit(adjacentSize.rest, true, true);
@@ -789,13 +1212,17 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 				const containerUnit = adjacentUnit.rest
 					? matchLeadingUnit(adjacentUnit.rest, false)
 					: undefined;
-				if (containerUnit && CAN_CONTAINER_UNITS.has(containerUnit.unit)) {
+				if (containerUnit && PACKAGE_CONTAINER_UNITS.has(containerUnit.unit)) {
+					const sizedUnit = formatSizedContainerUnit(containerUnit.unit, {
+						value: adjacentSize.value,
+						unit: adjacentUnit.unit
+					});
 					const name = cleanIngredientName(containerUnit.rest, adjacentUnit.rest);
 					return {
 						ingredient: {
 							name,
 							quantity,
-							unit: containerUnit.unit.slice(0, 40)
+							unit: sizedUnit
 						}
 					};
 				}
@@ -817,10 +1244,30 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 			}
 		}
 
-		// 4. Standard / hyphenated / slash / standalone-weighted-container units:
-		// e.g. "2-pound beef chuck", "28-ounce can crushed tomatoes", "225g/8oz butter", "1 cup / 120g flour"
+		// 4. Standard / hyphenated / slash / post-container-sized / standalone-weighted-container units:
+		// e.g. "2-pound beef chuck", "1 can (15 oz) chickpeas", "28-ounce can crushed tomatoes", "225g/8oz butter", "1 cup / 120g flour"
 		const unitMatch = matchLeadingUnit(remainder, true, true);
 		if (unitMatch) {
+			if (PACKAGE_CONTAINER_UNITS.has(unitMatch.unit) && unitMatch.rest.startsWith('(')) {
+				const postParen = /^\(([^()]{1,40})\)\s*(.+)$/.exec(unitMatch.rest);
+				if (postParen) {
+					const postSize = extractPackageSizeFromAnnotation(postParen[1]);
+					if (postSize) {
+						const sizedUnit = formatSizedContainerUnit(unitMatch.unit, postSize);
+						const name = cleanIngredientName(postParen[2], unitMatch.rest);
+						return {
+							ingredient: {
+								name,
+								quantity,
+								unit: sizedUnit
+							},
+							...(!positiveValid
+								? { inferredNote: `Defaulted "${name}" quantity to ${quantity} ${sizedUnit}.` }
+								: {})
+						};
+					}
+				}
+			}
 			const cleanedRest = stripContainerWordAfterMeasuredUnit(unitMatch.unit, unitMatch.rest);
 			const name = cleanIngredientName(
 				cleanedRest,
