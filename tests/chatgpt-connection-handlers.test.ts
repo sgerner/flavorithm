@@ -1238,7 +1238,7 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 	await popupHarness.pollEnv.tickAll();
 	assert.equal(popupHarness.api.user?.id, TEST_USER.id);
 	assert.equal(popupHarness.api.sessionExpired, true);
-	assert.equal(popupHarness.api.importSession.url, 'https://recipes.example/focaccia');
+	assert.equal(popupHarness.api.importSession.url, '');
 	assert.equal(popupHarness.reloads, 0);
 	assert.equal(sessionPopup.closeCalls, 1);
 	assert.equal(popupHarness.api.connectionPopup, null);

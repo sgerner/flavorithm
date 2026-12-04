@@ -36,12 +36,13 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { PantryDraft, ShoppingItemDraft } from '../src/lib/kitchen-workflows.ts';
-import type { AppState, Recipe, User } from '../src/lib/types.ts';
+import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 
 const backend = await import('../src/lib/server/db.ts');
 const stateRoute = await import('../src/routes/api/state/+server.ts');
@@ -159,25 +160,30 @@ const butlerClientJs = compileHookedClientScript(
 	}`
 );
 
-const pageClientJs = compileHookedClientScript(
-	'src/routes/+page.svelte',
-	readFileSync('src/routes/+page.svelte', 'utf8'),
-	'__onManagedPageInit',
-	`{
+const pageSourceRaw = readFileSync('src/routes/+page.svelte', 'utf8');
+const pageHookBody = `{
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
 		get kitchen() { return kitchen; },
 		set kitchen(value: AppState) { kitchen = value; },
 		get ready() { return ready; },
+		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
+		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
 		get online() { return online; },
 		get syncReady() { return syncReady; },
 		get pendingSync() { return pendingSync; },
 		get sendingSync() { return sendingSync; },
 		get syncErrors() { return syncErrors; },
 		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
+		get householdLocked() { return householdLocked; },
 		get quarantinedSync() { return quarantinedSync; },
 		get conflicts() { return conflicts; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
 		get editingRecipe() { return editingRecipe; },
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
 		get editingRecipeMode() { return editingRecipeMode; },
@@ -188,12 +194,22 @@ const pageClientJs = compileHookedClientScript(
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
+		get shoppingText() { return shoppingText; },
+		set shoppingText(value: string) { shoppingText = value; },
 		get editingShoppingId() { return editingShoppingId; },
 		set editingShoppingId(value: string) { editingShoppingId = value; },
 		get editingShoppingDraft() { return editingShoppingDraft; },
 		set editingShoppingDraft(value: (ShoppingItemDraft & { id: string }) | null) { editingShoppingDraft = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get authFormMode() { return authMode; },
+		set authFormMode(value: 'login' | 'register') { authMode = value; },
+		get email() { return email; },
+		set email(value: string) { email = value; },
+		get password() { return password; },
+		set password(value: string) { password = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
 		get butlerOwner() { return \`\${user?.id ?? 'guest'}:\${user?.householdId ?? ''}\`; },
 		get syncBannerError() { return syncErrors || (sessionExpired ? SESSION_EXPIRED_MESSAGE : ''); },
 		get kitchenSync() { return kitchenSync; },
@@ -203,9 +219,279 @@ const pageClientJs = compileHookedClientScript(
 		reconnectKitchen,
 		retrySync,
 		startSessionRenewal,
-		exportKitchen
-	}`
+		authenticate,
+		exportKitchen,
+		exportPendingChanges,
+		exportList,
+		shareRecipe,
+		addIngredients,
+		startPantryEdit,
+		savePantryEdit,
+		removePantryItem,
+		restockPantryItems,
+		cookFromPantry,
+		saveRecipe,
+		toggleRecipeHidden,
+		openNewRecipe,
+		openDuplicateRecipe,
+		openRecipeEditor,
+		saveEditedRecipe,
+		askDeleteRecipe,
+		confirmDeleteRecipe,
+		openImport,
+		importRecipe,
+		captureImport,
+		saveImportedRecipe,
+		generate,
+		refreshNutrition,
+		openRecipePicker,
+		choosePickedRecipe,
+		planRecipe,
+		addMeal,
+		editPlannedMeal,
+		saveMealChanges,
+		openCookDialog,
+		openRecipeCookDialog,
+		markMealCooked,
+		removePlannedMeal,
+		consumeLeftoverServing,
+		clearMealLeftovers,
+		addShoppingQuickItem,
+		toggleShoppingChecked,
+		startEditingShoppingItem,
+		applyShoppingEdit,
+		removeShoppingItem,
+		movePurchasedToPantry,
+		shoppingFor,
+		dismissPreferencePrompt,
+		dismissOnboarding,
+		finishOnboarding,
+		freshKitchen,
+		askButler,
+		applyButler,
+		openButlerControl,
+		askBasilFromRecipe,
+		household,
+		refreshHousehold,
+		invite,
+		join,
+		leaveHousehold,
+		sendEmailVerification,
+		saveAccountProfile,
+		submitPasswordChange
+	}`;
+
+const pageClientJs = compileHookedClientScript(
+	'src/routes/+page.svelte',
+	pageSourceRaw,
+	'__onManagedPageInit',
+	pageHookBody
 );
+
+const pageServerJs = (() => {
+	const instanceStart = pageSourceRaw.indexOf('<script lang="ts">');
+	const instanceEnd = pageSourceRaw.indexOf('</script>', instanceStart);
+	const hooked =
+		pageSourceRaw.slice(0, instanceEnd) +
+		`\n(globalThis as any).__onManagedPageSsrInit?.(${pageHookBody});\n` +
+		pageSourceRaw.slice(instanceEnd);
+	return ts.transpileModule(
+		compile(hooked, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+})();
+
+function renderPageSsrHtml(
+	dataProps: {
+		authMode: 'local' | 'oidc' | 'proxy';
+		loginUrl?: string | null;
+		logoutUrl?: string | null;
+	},
+	setup: (api: ManagedPageApi) => void
+): string {
+	const syncExports: { default?: any } = {};
+	const syncModMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/components/DisclosureButton.svelte': noopComponent
+	};
+	runInNewContext(syncStatusServerJs, {
+		exports: syncExports,
+		require: (id: string) => syncModMap[id] ?? noopComponent,
+		Map,
+		Object,
+		Array,
+		String,
+		Boolean,
+		RegExp
+	});
+
+	const compileSsrStub = (name: string, svelteMarkup: string) => {
+		const stubJs = ts.transpileModule(
+			compile(svelteMarkup, { filename: `${name}.svelte`, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const stubExports: { default?: any } = {};
+		runInNewContext(stubJs, {
+			exports: stubExports,
+			require: (id: string) => syncModMap[id] ?? noopComponent
+		});
+		return Object.assign(stubExports.default, { __esModule: true, default: stubExports.default });
+	};
+	const markerComponent = (tag: string) =>
+		compileSsrStub(`Marker_${tag}`, `<div data-test-marker="${tag}"></div>`);
+	const passthroughDialog = compileSsrStub(
+		'PassthroughDialog',
+		`<script>let { header, children } = $props();</script><div role="dialog">{@render header?.()}{@render children()}</div>`
+	);
+	const noopModule = Object.assign(() => {}, { __esModule: true, default: noopComponent });
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/offline-sync.ts': offlineMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/FormField.svelte': noopModule,
+		'#lib/components/DialogCloseButton.svelte': noopModule,
+		'#lib/components/ModalDialog.svelte': passthroughDialog,
+		'#lib/components/MobileDrawer.svelte': noopModule,
+		'#lib/components/ToggleButton.svelte': noopModule,
+		'#lib/components/DisclosureButton.svelte': noopModule,
+		'#lib/components/Combobox.svelte': noopModule,
+		'#lib/components/StatusRegion.svelte': noopModule,
+		'./StatusRegion.svelte': noopModule,
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: syncExports.default },
+		'#lib/components/ButlerChat.svelte': markerComponent('butler-chat'),
+		'#lib/components/RecipeDetail.svelte': markerComponent('recipe-detail'),
+		'#lib/components/RecipeEditor.svelte': markerComponent('recipe-editor'),
+		'#lib/components/AIConnection.svelte': markerComponent('ai-connection'),
+		'#lib/components/VoiceSettings.svelte': markerComponent('voice-settings'),
+		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+	const pageExports: { default?: any } = {};
+	const { storage } = makeEnumerableStorage();
+	const ctx: Record<string, unknown> = {
+		exports: pageExports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected SSR import: ${id}`);
+		},
+		__onManagedPageSsrInit: setup,
+		localStorage: storage,
+		sessionStorage: storage,
+		navigator: { onLine: true },
+		URL,
+		URLSearchParams,
+		Headers,
+		Request,
+		Response,
+		AbortController,
+		AbortSignal,
+		DOMException,
+		RangeError,
+		Blob,
+		File,
+		CSS: { escape: (v: string) => v },
+		crypto,
+		structuredClone,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		queueMicrotask,
+		Promise,
+		JSON,
+		Math,
+		Date,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Map,
+		Set,
+		RegExp,
+		Error,
+		TypeError,
+		Intl
+	};
+	ctx.globalThis = ctx;
+	runInNewContext(pageServerJs, ctx);
+	return render(pageExports.default, {
+		props: {
+			data: {
+				authMode: dataProps.authMode,
+				loginUrl:
+					dataProps.loginUrl !== undefined
+						? dataProps.loginUrl
+						: dataProps.authMode === 'oidc'
+							? '/auth/login'
+							: null,
+				logoutUrl:
+					dataProps.logoutUrl !== undefined
+						? dataProps.logoutUrl
+						: dataProps.authMode === 'oidc'
+							? '/auth/logout'
+							: null
+			}
+		}
+	}).body;
+}
 
 function makeEnumerableStorage() {
 	const store = new Map<string, string>();
@@ -266,16 +552,19 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 type ManagedPageApi = {
 	user: User | null;
 	kitchen: AppState;
-	readonly ready: boolean;
-	readonly kitchenLoaded: boolean;
+	ready: boolean;
+	kitchenLoaded: boolean;
 	readonly online: boolean;
 	readonly syncReady: boolean;
 	readonly pendingSync: boolean;
 	readonly sendingSync: boolean;
 	readonly syncErrors: string;
-	readonly sessionExpired: boolean;
+	sessionExpired: boolean;
+	readonly householdLocked: boolean;
 	readonly quarantinedSync: boolean;
 	readonly conflicts: SyncConflict[];
+	page: string;
+	selected: Recipe | null;
 	editingRecipe: Recipe | null;
 	editingRecipeMode: 'create' | 'edit';
 	importSession: {
@@ -289,9 +578,14 @@ type ManagedPageApi = {
 	};
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
+	shoppingText: string;
 	editingShoppingId: string;
 	editingShoppingDraft: (ShoppingItemDraft & { id: string }) | null;
 	modal: string;
+	authFormMode: 'login' | 'register';
+	email: string;
+	password: string;
+	name: string;
 	readonly butlerOwner: string;
 	readonly syncBannerError: string;
 	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
@@ -301,7 +595,70 @@ type ManagedPageApi = {
 	reconnectKitchen: () => Promise<void>;
 	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
 	startSessionRenewal: () => void;
+	authenticate: (event: SubmitEvent) => Promise<void>;
 	exportKitchen: () => Promise<void>;
+	exportPendingChanges: () => void;
+	exportList: () => Promise<void>;
+	shareRecipe: (recipe: Recipe, servings?: number) => Promise<void>;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	removePantryItem: (item: AppState['pantry'][number]) => void;
+	restockPantryItems: (selectedIds?: string[]) => void;
+	cookFromPantry: () => void;
+	saveRecipe: (r: Recipe) => void;
+	toggleRecipeHidden: (recipe: Recipe) => void;
+	openNewRecipe: () => void;
+	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe) => void;
+	askDeleteRecipe: (recipe: Recipe) => void;
+	confirmDeleteRecipe: () => void;
+	openImport: (text?: string) => void;
+	importRecipe: (url: string) => void;
+	captureImport: (mode: 'text' | 'photo', file?: File) => Promise<void>;
+	saveImportedRecipe: (recipe: Recipe) => void;
+	generate: (event?: SubmitEvent) => Promise<void>;
+	refreshNutrition: () => Promise<void>;
+	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
+	choosePickedRecipe: (recipe: Recipe) => void;
+	planRecipe: (r: Recipe, servings?: number, initialDate?: string) => void;
+	addMeal: (event?: SubmitEvent) => Promise<void>;
+	editPlannedMeal: (meal: Meal) => void;
+	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
+	openCookDialog: (meal: Meal) => void;
+	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	removePlannedMeal: (meal: Meal) => void;
+	consumeLeftoverServing: (meal: Meal) => void;
+	clearMealLeftovers: (meal: Meal) => void;
+	addShoppingQuickItem: () => void;
+	toggleShoppingChecked: (item: AppState['shopping'][number]) => void;
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
+	removeShoppingItem: (item: AppState['shopping'][number]) => void;
+	movePurchasedToPantry: () => void;
+	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
+	dismissPreferencePrompt: () => void;
+	dismissOnboarding: () => void;
+	finishOnboarding: (event: SubmitEvent) => void;
+	freshKitchen: () => void;
+	askButler: (
+		question: string,
+		history: Array<{ role: 'user' | 'assistant'; content: string }>,
+		signal?: AbortSignal
+	) => Promise<any>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	openButlerControl: (target: string) => void;
+	askBasilFromRecipe: (recipe: Recipe, servings: number) => void;
+	household: () => Promise<void>;
+	refreshHousehold: () => Promise<any>;
+	invite: () => Promise<void>;
+	join: (eventOrOptions?: Event | { discardUnsynced?: boolean }) => Promise<void>;
+	leaveHousehold: (eventOrOptions?: Event | { discardUnsynced?: boolean }) => Promise<void>;
+	sendEmailVerification: () => Promise<void>;
+	saveAccountProfile: (event: SubmitEvent) => Promise<void>;
+	submitPasswordChange: (event: SubmitEvent) => Promise<void>;
 };
 
 type ButlerApi = {
@@ -509,7 +866,11 @@ async function mountManagedHarness(options: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
@@ -791,6 +1152,7 @@ for (const authMode of ['oidc', 'proxy'] as const) {
 			await flushMicrotasks();
 
 			assert.equal(page.online, false);
+			assert.equal(page.householdLocked, false, 'offline outage must never lock household');
 			assert.equal(
 				page.user?.id,
 				userAlice.id,
@@ -965,6 +1327,7 @@ test('503 errors in reconnectKitchen and retrySync keep SyncStatus visible with 
 
 		assert.equal(page.user?.id, userAlice.id, '503 in reconnectKitchen does not clear user');
 		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false, '503 outage must never lock household');
 		assert.deepEqual(assignedUrls, [], '503 must not redirect to /auth/login');
 		assert.equal(page.syncErrors, 'Authentication is unavailable');
 		const reconnect503Banner = harness.renderSyncBanner();
@@ -1032,7 +1395,7 @@ test('503 errors in reconnectKitchen and retrySync keep SyncStatus visible with 
 	}
 });
 
-test('expired session returning 401 stages committed kitchen changes, holds open drafts, and waits for manual sign-in renewal', async () => {
+test('expired session returning 401 stages pre-expiry committed changes, locks household view (#107), clears active drafts, and waits for manual sign-in renewal', async () => {
 	let serverState = dataMod.createNewUserState();
 	serverState.pantry = [
 		{ id: 'p-1', name: 'Chickpeas', quantity: 2, unit: 'can', category: 'Canned goods' }
@@ -1082,7 +1445,7 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		const { page, butler, localStore, assignedUrls } = harness;
 		assert.equal(page.user?.id, userAlice.id);
 
-		// Commit a kitchen change and open multiple in-progress drafts
+		// Commit a kitchen change and open in-progress household overlays/drafts
 		page.kitchen.shopping = [
 			{
 				id: 'shop-1',
@@ -1096,6 +1459,7 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		const draftRecipe = makeRecipe('open-draft-recipe', 'Unfinished Braise');
 		page.editingRecipe = draftRecipe;
 		page.editingRecipeMode = 'create';
+		page.selected = draftRecipe;
 		page.importSession = {
 			...page.importSession,
 			text: 'Draft import notes in progress'
@@ -1119,6 +1483,7 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		butler.open = true;
 		butler.messages = [{ id: 1, role: 'user', content: 'Keep this thread open' }];
 		butler.draft = 'Half-typed butler question';
+		statusMod.notifyStatus('Olive oil removed.', () => {});
 		await flushMicrotasks();
 
 		// Session expires on the server and retrySync receives 401
@@ -1127,94 +1492,67 @@ test('expired session returning 401 stages committed kitchen changes, holds open
 		await flushMicrotasks();
 
 		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true, '401 locks household view (#107)');
 		assert.equal(page.user?.id, userAlice.id, '401 keeps user active until manual sign-in renewal');
-		assert.deepEqual(assignedUrls, [], '401 must not auto-redirect while drafts are open');
+		assert.deepEqual(assignedUrls, [], '401 must not auto-redirect without user action');
+		assert.equal(page.editingRecipe, null, 'recipe editor closes when household locks');
+		assert.equal(page.selected, null, 'recipe detail closes when household locks');
+		assert.equal(page.importSession.text, '', 'import draft clears when household locks');
+		assert.equal(page.pantryInput, '', 'pantry input clears when household locks');
+		assert.equal(page.pantryDraft, null, 'inline pantry draft clears when household locks');
 		assert.equal(
-			page.editingRecipe?.id,
-			'open-draft-recipe',
-			'recipe editor draft stays open on 401'
+			page.editingShoppingDraft,
+			null,
+			'inline shopping draft clears when household locks'
 		);
 		assert.equal(
-			page.importSession.text,
-			'Draft import notes in progress',
-			'import draft stays open on 401'
+			statusMod.statusStore.state.toast,
+			null,
+			'undo toast dismisses on 401 so expired household cannot be mutated via undo'
 		);
-		assert.equal(page.pantryInput, '3 bunches cilantro', 'pantry modal input stays open on 401');
-		assert.equal(page.pantryDraft?.quantity, 5, 'inline pantry draft stays open on 401');
-		assert.equal(
-			page.editingShoppingDraft?.name,
-			'Organic tahini',
-			'inline shopping draft stays open on 401'
-		);
-		assert.equal(butler.open, true);
-		assert.equal(butler.messages.length, 1);
-		assert.equal(butler.draft, 'Half-typed butler question');
 
 		const journalPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(userAlice.id)}:${encodeURIComponent(userAlice.householdId)}:`;
 		const journalKey = [...localStore.keys()].find((key) => key.startsWith(journalPrefix));
-		assert.ok(journalKey, 'committed kitchen changes are staged into the journal on 401');
+		assert.ok(
+			journalKey,
+			'pre-expiry committed kitchen changes are staged into the journal on 401'
+		);
 		const stagedOn401 = JSON.parse(localStore.get(journalKey)!);
 		assert.equal(stagedOn401.local.shopping[0]?.name, 'Tahini');
 		assert.equal(
 			stagedOn401.local.pantry.find((item: { id: string }) => item.id === 'p-1')?.quantity,
 			2,
-			'uncommitted inline pantry draft is held open rather than prematurely committed'
+			'uncommitted inline pantry draft is not committed after session expiry'
 		);
 
-		// Reconnect check while still expired also preserves drafts and manual sign-in banner
+		// Reconnect check while still expired keeps household locked and avoids redirect loop
 		await page.reconnectKitchen();
 		await flushMicrotasks();
 		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
 		assert.equal(page.user?.id, userAlice.id);
 		assert.deepEqual(assignedUrls, []);
 
 		const expiredBanner = harness.renderSyncBanner();
 		assert.match(expiredBanner, /role="status" aria-live="polite" aria-atomic="true"/);
 		assert.match(expiredBanner, /Session expired · Changes saved on this device/);
-		assert.match(expiredBanner, /Sign in to sync/);
-		assert.match(expiredBanner, /Back up my changes/);
+		assert.match(expiredBanner, /Sign in to unlock/);
+		assert.doesNotMatch(
+			expiredBanner,
+			/Back up my changes/,
+			'expired session hides household backup export action until re-authenticated'
+		);
 		assert.doesNotMatch(expiredBanner, /Retry sync/);
 
-		// Persistent Undo toast (#119) stays owned by Alice while sessionExpired holds tab state, then clears on renewal
-		statusMod.notifyStatus('Olive oil removed.', () => {});
-		assert.equal(
-			statusMod.statusStore.state.toast?.owner,
-			`${userAlice.id}:${userAlice.householdId}`
-		);
-
-		// Starting sign-in renewal commits inline edits into the journal, clears tab state, and navigates to /auth/login
+		// Starting sign-in renewal clears tab state and navigates once to /auth/login while preserving Alice's pre-expiry journal
 		page.startSessionRenewal();
 		await flushMicrotasks();
 
 		assert.deepEqual(assignedUrls, ['/auth/login']);
 		assert.equal(page.user, null);
-		assert.equal(statusMod.statusStore.state.toast, null);
 		assert.equal(page.sessionExpired, false);
-		assert.equal(page.editingRecipe, null);
-		assert.equal(page.importSession.text, '');
-		assert.equal(page.pantryInput, '');
-		assert.equal(butler.messages.length, 0);
-
-		const stagedBeforeRedirect = JSON.parse(localStore.get(journalKey)!);
-		const committedPantry = stagedBeforeRedirect.local.pantry.find(
-			(item: { id: string }) => item.id === 'p-1'
-		);
-		assert.equal(
-			committedPantry?.quantity,
-			5,
-			'starting sign-in renewal commits inline pantry draft into the durable journal before redirecting'
-		);
-		assert.equal(
-			committedPantry?.name,
-			'Roasted chickpeas',
-			'starting sign-in renewal commits inline pantry name draft (#173) into the durable journal'
-		);
-		assert.equal(
-			stagedBeforeRedirect.local.shopping.find((item: { id: string }) => item.id === 'shop-1')
-				?.name,
-			'Organic tahini',
-			'starting sign-in renewal commits inline shopping draft into the durable journal before redirecting'
-		);
+		assert.equal(page.householdLocked, false);
+		assert.ok(localStore.has(journalKey), 'pre-expiry journal remains safely stored for Alice');
 	} finally {
 		harness.dispose();
 	}
@@ -1510,6 +1848,7 @@ test('AI provider credential errors (#101 409/502/503 and bare local 401) never 
 					}
 				);
 				assert.equal(page.sessionExpired, false, `status ${entry.status} must not expire session`);
+				assert.equal(page.householdLocked, false, `status ${entry.status} must not lock household`);
 				assert.equal(page.user?.id, userAlice.id);
 				assert.equal(page.editingRecipe?.id, 'ai-draft');
 				assert.equal(butler.draft, 'What herbs pair well with lemon risotto?');
@@ -1521,7 +1860,7 @@ test('AI provider credential errors (#101 409/502/503 and bare local 401) never 
 	}
 });
 
-test('quarantined journal backups (#129), fast-fail expired-session exports (#126), and blocked Web Storage (#129) work cleanly in managed SSO mode', async () => {
+test('quarantined journal backups (#129) during 503, blocked expired-session exports (#107), and blocked Web Storage (#129) work cleanly in managed SSO mode', async () => {
 	const quarantinedKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(userAlice.id)}:${encodeURIComponent(userAlice.householdId)}:corrupt-1`;
 	const quarantinedPayload = JSON.stringify({
 		reason: 'unparseable pending journal',
@@ -1573,9 +1912,15 @@ test('quarantined journal backups (#129), fast-fail expired-session exports (#12
 			}
 			if (url.endsWith('/api/export')) {
 				exportFetchCalls += 1;
+				if (session401) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
 				return Response.json(
-					{ error: 'Authentication required', code: 'session_expired' },
-					{ status: 401 }
+					{ error: 'Kitchen storage is temporarily unavailable' },
+					{ status: 503 }
 				);
 			}
 			throw new Error(`Unexpected URL: ${url}`);
@@ -1586,6 +1931,7 @@ test('quarantined journal backups (#129), fast-fail expired-session exports (#12
 		const { page, downloads } = harness;
 		assert.equal(page.user?.id, userAlice.id);
 		assert.equal(page.quarantinedSync, true);
+		assert.equal(page.householdLocked, false);
 		assert.equal(
 			page.syncErrors,
 			'Kitchen storage is temporarily unavailable',
@@ -1595,27 +1941,35 @@ test('quarantined journal backups (#129), fast-fail expired-session exports (#12
 		assert.match(
 			bannerAfter503,
 			/Back up my changes/,
-			'quarantined journal keeps Back up my changes visible even after 503 overwrites error text'
+			'quarantined journal keeps Back up my changes visible during 503 outage'
 		);
 
-		// Session expires (401); clicking Retry sync (reconnectKitchen) detects expired session, and exportKitchen fast-fails /api/export without retrying and includes quarantined data (#126 + #129)
-		state503 = false;
-		session401 = true;
-		await page.reconnectKitchen();
-		await flushMicrotasks();
-		assert.equal(page.sessionExpired, true);
-
+		// During 503 outage (not expired), exportKitchen falls back to device data including quarantined journal (#129)
 		await page.exportKitchen();
-		assert.equal(exportFetchCalls, 1, '401 on /api/export fails fast without retry');
-		assert.equal(
-			page.toast,
-			'Your session expired, so device kitchen data was exported. Sign in again to include account data.'
-		);
 		assert.equal(downloads.length, 1);
 		const archive = JSON.parse(downloads[0].text);
 		assert.notEqual(archive.source, 'account');
 		assert.equal(archive.quarantined?.length, 1);
 		assert.equal(archive.quarantined?.[0]?.key, quarantinedKey);
+
+		// When /api/export returns 401 while online before reconnectKitchen ran, exportKitchen fails fast (1 call, no retry), locks the household, and downloads nothing
+		exportFetchCalls = 0;
+		state503 = false;
+		session401 = true;
+		await page.exportKitchen();
+		assert.equal(exportFetchCalls, 1, '401 on /api/export fails fast without retry');
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+		assert.equal(page.toast, 'Sign in again to export your kitchen.');
+		assert.equal(downloads.length, 1, '401 on /api/export must not download household data');
+
+		// Once sessionExpired is true, subsequent exportKitchen calls block immediately before hitting /api/export
+		await page.exportKitchen();
+		assert.equal(exportFetchCalls, 1, 'locked household blocks export before network request');
+		assert.equal(downloads.length, 1);
+		const lockedBanner = harness.renderSyncBanner();
+		assert.match(lockedBanner, /Sign in to unlock/);
+		assert.doesNotMatch(lockedBanner, /Back up my changes/);
 	} finally {
 		harness.dispose();
 	}
@@ -1668,5 +2022,608 @@ test('quarantined journal backups (#129), fast-fail expired-session exports (#12
 		);
 	} finally {
 		blockedHarness.dispose();
+	}
+});
+
+test('SSR locked household view (#107) hides household contents, ButlerChat, overlays, and Settings data exports on confirmed expiry', () => {
+	const secretRecipe = makeRecipe('secret-ragu', 'Secret Nonna Ragu');
+	const populateSensitiveKitchen = (api: ManagedPageApi) => {
+		api.ready = true;
+		api.kitchenLoaded = true;
+		api.user = userAlice;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'aged-balsamic',
+					name: 'Private Aged Balsamic',
+					quantity: 1,
+					unit: 'bottle',
+					category: 'Pantry'
+				}
+			],
+			recipes: [secretRecipe],
+			meals: [
+				{ id: 'meal-1', date: '2026-12-05', slot: 'Dinner', recipeId: secretRecipe.id, servings: 4 }
+			],
+			shopping: [
+				{
+					id: 'truffle-butter',
+					name: 'Private Truffle Butter',
+					quantity: 2,
+					unit: 'pack',
+					category: 'Dairy & eggs',
+					checked: false
+				}
+			]
+		};
+		api.selected = secretRecipe;
+		api.editingRecipe = secretRecipe;
+	};
+
+	const unlockedHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
+		populateSensitiveKitchen(api);
+		api.sessionExpired = false;
+	});
+	assert.doesNotMatch(unlockedHtml, /Household kitchen locked/);
+	assert.match(unlockedHtml, /Secret Nonna Ragu/);
+	assert.match(unlockedHtml, /data-test-marker="butler-chat"/);
+	assert.match(unlockedHtml, /data-test-marker="recipe-detail"/);
+	assert.match(unlockedHtml, /data-test-marker="recipe-editor"/);
+
+	for (const pageId of ['recipes', 'pantry', 'planner', 'shopping'] as const) {
+		const lockedHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
+			populateSensitiveKitchen(api);
+			api.page = pageId;
+			api.sessionExpired = true;
+		});
+		assert.match(lockedHtml, /class="locked-household\b/);
+		assert.match(lockedHtml, /Household kitchen locked/);
+		assert.match(lockedHtml, /Sign in to unlock/);
+		assert.doesNotMatch(lockedHtml, /Secret Nonna Ragu/);
+		assert.doesNotMatch(lockedHtml, /Private Aged Balsamic/);
+		assert.doesNotMatch(lockedHtml, /Private Truffle Butter/);
+		assert.doesNotMatch(lockedHtml, /Back up my changes/);
+		assert.doesNotMatch(lockedHtml, /data-test-marker="butler-chat"/);
+		assert.doesNotMatch(lockedHtml, /data-test-marker="recipe-detail"/);
+		assert.doesNotMatch(lockedHtml, /data-test-marker="recipe-editor"/);
+	}
+
+	const lockedSettingsHtml = renderPageSsrHtml({ authMode: 'local' }, (api) => {
+		populateSensitiveKitchen(api);
+		api.sessionExpired = true;
+		api.modal = 'settings';
+	});
+	assert.match(lockedSettingsHtml, /Account session/);
+	assert.match(lockedSettingsHtml, /Sign in to unlock/);
+	assert.match(lockedSettingsHtml, /Sign out/);
+	assert.doesNotMatch(lockedSettingsHtml, /Export my data/);
+	assert.doesNotMatch(lockedSettingsHtml, /Your profile/);
+	assert.doesNotMatch(lockedSettingsHtml, /Update password/);
+	assert.doesNotMatch(lockedSettingsHtml, /Delete account/);
+	assert.doesNotMatch(lockedSettingsHtml, /data-test-marker="voice-settings"/);
+	assert.doesNotMatch(lockedSettingsHtml, /data-test-marker="ai-connection"/);
+});
+
+test('confirmed expiry blocks all household edits and exports until the same identity is authenticated again across local and OIDC modes', async () => {
+	const initialRecipe = makeRecipe('heirloom-pie', 'Heirloom Tomato Galette');
+	const initialMeal: Meal = {
+		id: 'meal-galette',
+		date: '2026-12-06',
+		slot: 'Dinner',
+		recipeId: initialRecipe.id,
+		servings: 4,
+		completedAt: '2026-12-06T18:30:00.000Z',
+		leftoverServings: 2
+	};
+	let aliceServerState: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [
+			{
+				id: 'pantry-flour',
+				name: 'Bread Flour',
+				quantity: 1,
+				unit: 'bag',
+				category: 'Baking'
+			},
+			{
+				id: 'pantry-butter',
+				name: 'Cultured Butter',
+				quantity: 0,
+				unit: 'block',
+				category: 'Dairy & eggs'
+			}
+		],
+		recipes: [initialRecipe],
+		meals: [initialMeal],
+		shopping: [
+			{
+				id: 'shop-thyme',
+				name: 'Fresh Thyme',
+				quantity: 1,
+				unit: 'bunch',
+				category: 'Produce',
+				checked: true
+			}
+		]
+	};
+	const bobServerState: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [
+			{ id: 'bob-rice', name: 'Bob Jasmine Rice', quantity: 2, unit: 'kg', category: 'Grains' }
+		]
+	};
+
+	let stateOutage503 = false;
+	let sessionExpiredOnServer = false;
+	let activeServerUser: User = userAlice;
+	let apiCallCountWhileLocked = 0;
+
+	const harness = await mountManagedHarness({
+		authMode: 'local',
+		fetchImpl: async (input, init) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}'));
+				if (body.password === 'wrong-password-123') {
+					return Response.json({ error: 'Invalid credentials' }, { status: 401 });
+				}
+				if (body.email === userBob.email) {
+					sessionExpiredOnServer = false;
+					activeServerUser = userBob;
+					return Response.json({ user: userBob });
+				}
+				sessionExpiredOnServer = false;
+				activeServerUser = userAlice;
+				return Response.json({ user: userAlice });
+			}
+			if (url.endsWith('/api/auth')) {
+				return Response.json({
+					user: sessionExpiredOnServer ? null : activeServerUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: true, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
+			}
+			if (url.endsWith('/api/state')) {
+				if (sessionExpiredOnServer) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				if (stateOutage503) {
+					return Response.json(
+						{ error: 'Kitchen storage is temporarily unavailable' },
+						{ status: 503 }
+					);
+				}
+				if (init?.method === 'PUT') {
+					const parsed = JSON.parse(String(init.body));
+					assert.equal(parsed.expectedUserId, activeServerUser.id);
+					assert.equal(parsed.expectedHouseholdId, activeServerUser.householdId);
+					if (activeServerUser.id === userAlice.id) {
+						aliceServerState = guestMod.sanitizeKitchenState(parsed.state);
+						return Response.json({ state: aliceServerState }, { headers: { ETag: '"alice-2"' } });
+					}
+					return Response.json({ state: bobServerState }, { headers: { ETag: '"bob-2"' } });
+				}
+				const targetState =
+					activeServerUser.id === userAlice.id ? aliceServerState : bobServerState;
+				return Response.json(
+					{
+						state: targetState,
+						userId: activeServerUser.id,
+						householdId: activeServerUser.householdId
+					},
+					{ headers: { ETag: activeServerUser.id === userAlice.id ? '"alice-1"' : '"bob-1"' } }
+				);
+			}
+			if (url.endsWith('/api/export')) {
+				if (sessionExpiredOnServer) {
+					apiCallCountWhileLocked += 1;
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				const targetState =
+					activeServerUser.id === userAlice.id ? aliceServerState : bobServerState;
+				return Response.json({
+					exportedAt: '2026-12-04T18:00:00.000Z',
+					user: activeServerUser,
+					state: targetState
+				});
+			}
+			if (url.endsWith('/api/voice')) {
+				return Response.json({ available: false });
+			}
+			if (url.endsWith('/api/models')) {
+				return Response.json({ providers: [], accountModels: [] });
+			}
+			if (!sessionExpiredOnServer && url.endsWith('/api/household')) {
+				return Response.json({
+					members: [
+						{
+							id: activeServerUser.id,
+							name: activeServerUser.name,
+							email: activeServerUser.email,
+							role: 'owner'
+						}
+					],
+					invites: [],
+					canManage: true
+				});
+			}
+			if (sessionExpiredOnServer) {
+				apiCallCountWhileLocked += 1;
+				return Response.json(
+					{ error: 'Authentication required', code: 'session_expired' },
+					{ status: 401 }
+				);
+			}
+			throw new Error(`Unexpected URL while unlocked: ${url}`);
+		}
+	});
+
+	try {
+		const { page, localStore, downloads } = harness;
+		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.householdLocked, false);
+
+		// Stage a pre-expiry edit under Alice during a transient 503 outage (household stays unlocked!), then transition to confirmed 401 expiry -> household locks
+		stateOutage503 = true;
+		page.kitchen.pantry = [
+			...page.kitchen.pantry,
+			{
+				id: 'pre-expiry-saffron',
+				name: 'Pre-expiry Saffron',
+				quantity: 1,
+				unit: 'tin',
+				category: 'Spices'
+			}
+		];
+		await flushMicrotasks();
+		await page.retrySync();
+		await flushMicrotasks();
+		assert.equal(page.householdLocked, false, '503 outage keeps household unlocked');
+
+		const aliceJournalPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(userAlice.id)}:${encodeURIComponent(userAlice.householdId)}:`;
+		const aliceJournalKey = [...localStore.keys()].find((key) =>
+			key.startsWith(aliceJournalPrefix)
+		);
+		assert.ok(aliceJournalKey, 'pre-expiry edit is staged under Alice journal key');
+
+		stateOutage503 = false;
+		sessionExpiredOnServer = true;
+		await page.retrySync();
+		await flushMicrotasks();
+		await page.reconnectKitchen();
+		await flushMicrotasks();
+
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+		assert.equal(page.user?.id, userAlice.id);
+
+		const snapshotOnLock = JSON.stringify(page.kitchen);
+		const journalOnLock = localStore.get(aliceJournalKey);
+		const fakeSubmit = { preventDefault() {} } as unknown as SubmitEvent;
+		apiCallCountWhileLocked = 0;
+
+		// Attempt every household edit pathway while locked -> all must be rejected with zero state or journal mutation
+		page.pantryInput = '5 avocados';
+		await page.addIngredients(fakeSubmit);
+		await page.startPantryEdit(page.kitchen.pantry[0]);
+		await page.savePantryEdit();
+		page.removePantryItem(page.kitchen.pantry[0]);
+		page.restockPantryItems(['pantry-butter']);
+		page.cookFromPantry();
+
+		page.saveRecipe(makeRecipe('injected-recipe', 'Injected Recipe'));
+		page.toggleRecipeHidden(initialRecipe);
+		page.openNewRecipe();
+		page.openDuplicateRecipe(initialRecipe);
+		page.openRecipeEditor(initialRecipe);
+		page.saveEditedRecipe({ ...initialRecipe, title: 'Mutated Title' });
+		page.askDeleteRecipe(initialRecipe);
+		page.confirmDeleteRecipe();
+		page.openImport('Injected text');
+		page.importRecipe('https://recipes.example/secret');
+		await page.captureImport('text');
+		page.saveImportedRecipe(makeRecipe('imported-locked', 'Imported While Locked'));
+		await page.generate(fakeSubmit);
+		await page.refreshNutrition();
+
+		page.openRecipePicker();
+		page.choosePickedRecipe(initialRecipe);
+		page.planRecipe(initialRecipe);
+		await page.addMeal(fakeSubmit);
+		page.editPlannedMeal(initialMeal);
+		await page.saveMealChanges(fakeSubmit);
+		page.openCookDialog(initialMeal);
+		page.openRecipeCookDialog(initialRecipe);
+		await page.markMealCooked(fakeSubmit);
+		page.consumeLeftoverServing(initialMeal);
+		page.clearMealLeftovers(initialMeal);
+		page.removePlannedMeal(initialMeal);
+
+		page.shoppingText = 'Injected Milk';
+		page.addShoppingQuickItem();
+		page.toggleShoppingChecked(page.kitchen.shopping[0]);
+		await page.startEditingShoppingItem(page.kitchen.shopping[0]);
+		page.applyShoppingEdit(page.kitchen.shopping[0]);
+		page.movePurchasedToPantry();
+		page.removeShoppingItem(page.kitchen.shopping[0]);
+		page.shoppingFor([initialRecipe], undefined, 'locked-test');
+
+		page.dismissPreferencePrompt();
+		page.dismissOnboarding();
+		page.finishOnboarding(fakeSubmit);
+		page.freshKitchen();
+
+		await assert.rejects(
+			() => page.askButler('Mutate my kitchen', []),
+			/Sign in again to view or edit your household kitchen/
+		);
+		assert.throws(
+			() =>
+				page.applyButler(
+					[{ action: 'add_shopping', items: [{ name: 'Leak', quantity: 1, unit: 'pc' }] }],
+					''
+				),
+			/Sign in again to view or edit your household kitchen/
+		);
+		page.openButlerControl('import');
+		page.askBasilFromRecipe(initialRecipe, 4);
+
+		await page.household();
+		await page.refreshHousehold();
+		await page.invite();
+		await page.join(fakeSubmit);
+		await page.leaveHousehold(fakeSubmit);
+		await page.sendEmailVerification();
+		await page.saveAccountProfile(fakeSubmit);
+		await page.submitPasswordChange(fakeSubmit);
+		await flushMicrotasks();
+
+		assert.equal(
+			JSON.stringify(page.kitchen),
+			snapshotOnLock,
+			'every edit pathway is blocked while sessionExpired locks the household'
+		);
+		assert.equal(
+			localStore.get(aliceJournalKey),
+			journalOnLock,
+			'post-expiry edit attempts never write to Alice durable journal'
+		);
+		assert.equal(apiCallCountWhileLocked, 0, 'locked mutators short-circuit before network calls');
+		assert.equal(page.modal, 'auth', 'locked edit prompt directs user to re-authenticate');
+
+		// Attempt every export/share pathway while locked -> zero downloads
+		await page.exportKitchen();
+		page.exportPendingChanges();
+		await flushMicrotasks();
+		await page.exportList();
+		await page.shareRecipe(initialRecipe, 4);
+		assert.equal(downloads.length, 0, 'expired household cannot be exported via any pathway');
+		assert.equal(page.toast, 'Sign in again to export your kitchen.');
+
+		// Wrong password (401 on POST /api/auth) keeps household locked under Alice
+		page.authFormMode = 'login';
+		page.email = userAlice.email;
+		page.password = 'wrong-password-123';
+		await page.authenticate(fakeSubmit);
+		await flushMicrotasks();
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+		assert.equal(page.user?.id, userAlice.id);
+
+		// Signing in as a DIFFERENT identity (Bob) replaces tab context cleanly without exposing Alice's household or journal
+		page.authFormMode = 'login';
+		page.email = userBob.email;
+		page.password = 'valid-bob-password';
+		await page.authenticate(fakeSubmit);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.user?.id, userBob.id);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(
+			page.kitchen.pantry.some(
+				(item) => item.id === 'pantry-flour' || item.id === 'pre-expiry-saffron'
+			),
+			false,
+			"authenticating as Bob never exposes Alice's locked household or pre-expiry journal"
+		);
+		assert.equal(page.kitchen.pantry[0]?.id, 'bob-rice');
+		assert.equal(
+			localStore.get(aliceJournalKey),
+			journalOnLock,
+			"Alice's pre-expiry journal remains intact while Bob uses the tab"
+		);
+
+		// Simulate Alice returning and experiencing expiry again, then re-authenticating as the SAME identity (Alice)
+		activeServerUser = userAlice;
+		sessionExpiredOnServer = false;
+		await page.refreshAuth();
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.user?.id, userAlice.id);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.ok(
+			aliceServerState.pantry.some((item) => item.id === 'pre-expiry-saffron'),
+			'same-identity authentication unlocks Alice household and flushes pre-expiry journal to server'
+		);
+
+		// Lock Alice once more via 401 on /api/export and re-authenticate directly via local sign-in as Alice -> unlocks editing & exporting
+		sessionExpiredOnServer = true;
+		await page.exportKitchen();
+		await flushMicrotasks();
+		assert.equal(page.householdLocked, true);
+		assert.equal(downloads.length, 0);
+
+		page.startSessionRenewal();
+		assert.equal(page.modal, 'auth');
+		assert.equal(page.email, userAlice.email);
+		page.password = 'valid-alice-password';
+		await page.authenticate(fakeSubmit);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(page.user?.id, userAlice.id);
+
+		// Editing and exporting work again now that the same identity is authenticated
+		page.shoppingText = 'Unlocked Olive Oil';
+		page.addShoppingQuickItem();
+		await flushMicrotasks();
+		assert.ok(
+			page.kitchen.shopping.some((item) => item.name.toLowerCase().includes('unlocked olive oil')),
+			'same-identity re-authentication restores household editing'
+		);
+
+		await page.exportKitchen();
+		await page.exportList();
+		assert.equal(
+			downloads.length,
+			2,
+			'same-identity re-authentication restores kitchen and list exports'
+		);
+		const unlockedExport = JSON.parse(downloads[0].text);
+		assert.equal(unlockedExport.source, 'account');
+		assert.ok(
+			unlockedExport.state.pantry.some((item: { id: string }) => item.id === 'pre-expiry-saffron')
+		);
+	} finally {
+		harness.dispose();
+	}
+
+	// Verify OIDC managed-auth mode: reconnect/refreshAuth with expired session locks household, blocks edits & exports, rejects cross-account leaks, and unlocks when same OIDC identity authenticates again
+	let oidcExpired = false;
+	let oidcUser: User = userAlice;
+	let oidcAliceState: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [
+			{ id: 'oidc-pesto', name: 'OIDC Basil Pesto', quantity: 2, unit: 'jar', category: 'Pantry' }
+		]
+	};
+	const oidcHarness = await mountManagedHarness({
+		authMode: 'oidc',
+		fetchImpl: async (input, init) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.endsWith('/api/auth')) {
+				return Response.json({
+					user: oidcExpired ? null : oidcUser,
+					authMode: 'oidc',
+					loginUrl: '/auth/login',
+					logoutUrl: '/auth/logout',
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
+			}
+			if (url.endsWith('/api/state')) {
+				if (oidcExpired) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				if (init?.method === 'PUT') {
+					const parsed = JSON.parse(String(init.body));
+					assert.equal(parsed.expectedUserId, oidcUser.id);
+					assert.equal(parsed.expectedHouseholdId, oidcUser.householdId);
+					if (oidcUser.id === userAlice.id) {
+						oidcAliceState = guestMod.sanitizeKitchenState(parsed.state);
+						return Response.json({ state: oidcAliceState }, { headers: { ETag: '"oidc-a2"' } });
+					}
+					return Response.json({ state: bobServerState }, { headers: { ETag: '"oidc-b2"' } });
+				}
+				const st = oidcUser.id === userAlice.id ? oidcAliceState : bobServerState;
+				return Response.json(
+					{ state: st, userId: oidcUser.id, householdId: oidcUser.householdId },
+					{ headers: { ETag: '"oidc-1"' } }
+				);
+			}
+			if (url.endsWith('/api/export')) {
+				if (oidcExpired) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				return Response.json({
+					exportedAt: '2026-12-04T19:00:00.000Z',
+					user: oidcUser,
+					state: oidcUser.id === userAlice.id ? oidcAliceState : bobServerState
+				});
+			}
+			return Response.json({ available: false });
+		}
+	});
+
+	try {
+		const { page, downloads } = oidcHarness;
+		assert.equal(page.user?.id, userAlice.id);
+
+		// Stage pre-expiry edit, then OIDC session expires on reconnect
+		oidcHarness.setOnline(false);
+		page.kitchen.shopping = [
+			{
+				id: 'oidc-capers',
+				name: 'OIDC Capers',
+				quantity: 1,
+				unit: 'jar',
+				category: 'Pantry',
+				checked: false
+			}
+		];
+		await flushMicrotasks();
+
+		oidcExpired = true;
+		oidcHarness.setOnline(true);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+
+		// Edits and exports are blocked while OIDC session is expired
+		const lockedSnapshot = JSON.stringify(page.kitchen);
+		page.shoppingText = 'Blocked Item';
+		page.addShoppingQuickItem();
+		await page.exportKitchen();
+		await page.exportList();
+		assert.equal(JSON.stringify(page.kitchen), lockedSnapshot);
+		assert.equal(downloads.length, 0);
+
+		// Same OIDC identity authenticates again -> unlocks household, syncs pre-expiry journal, and restores edits & exports
+		oidcExpired = false;
+		oidcUser = userAlice;
+		await page.refreshAuth();
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.ok(oidcAliceState.shopping.some((item) => item.id === 'oidc-capers'));
+
+		await page.exportKitchen();
+		assert.equal(downloads.length, 1);
+		const oidcExport = JSON.parse(downloads[0].text);
+		assert.ok(oidcExport.state.shopping.some((item: { id: string }) => item.id === 'oidc-capers'));
+	} finally {
+		oidcHarness.dispose();
 	}
 });

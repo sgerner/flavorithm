@@ -168,7 +168,7 @@
 	{#if !saved}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
 		{#if sessionExpired && signIn}
-			<button class="primary" type="button" onclick={signIn}>Sign in to sync</button>
+			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
@@ -182,7 +182,7 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if (pending || sessionExpired || quarantined || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
