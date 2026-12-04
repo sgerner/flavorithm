@@ -164,12 +164,12 @@ export function applyRecipeRating(
 	ratings: Record<string, number> | undefined,
 	nextRating: number | undefined
 ): Record<string, number> | undefined {
-	if (nextRating === undefined) {
+	if (nextRating === undefined || nextRating <= 0) {
 		delete recipe.rating;
 		if (!ratings) return undefined;
 		const updated = { ...ratings };
 		delete updated[recipe.id];
-		return updated;
+		return Object.keys(updated).length > 0 ? updated : undefined;
 	}
 	recipe.rating = nextRating;
 	return { ...(ratings ?? {}), [recipe.id]: nextRating };
