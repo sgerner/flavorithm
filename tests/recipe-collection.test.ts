@@ -5,11 +5,15 @@ import { mergeKitchenStates } from '#lib/offline-sync.ts';
 import {
 	applyEditedRecipe,
 	applyNutritionRefresh,
+	buildRecipeFacetPickerOptions,
 	cloneRecipe,
 	COPY_RECIPE_SUFFIX,
 	createBlankRecipe,
 	createDuplicateRecipeDraft,
+	createRecipeSortState,
 	DEFAULT_RECIPE_FILTER,
+	DEFAULT_VIEW_SORT,
+	filterRecipes,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
@@ -18,17 +22,24 @@ import {
 	hasActiveRecipeFilters,
 	hasZeroNutrition,
 	insertRecipes,
+	listRecipeCuisines,
+	listRecipeTags,
 	MAX_RECIPES,
 	measureFilterTabsOverflow,
 	mergeEditedRecipe,
 	observeFilterTabsOverflow,
 	rateRecipeById,
+	RECIPE_SORT_OPTIONS,
 	recipeShareFilename,
 	resetRecipeFilterState,
 	scrollActiveFilterTab,
 	sharePlainText,
+	sortRecipes,
+	toggleRecipeCuisineFilter,
+	toggleRecipeTagFilter,
 	toggleSavedRecipe,
-	validateDuplicateRecipeScaling
+	validateDuplicateRecipeScaling,
+	visibleRecipesForView
 } from '#lib/recipe-collection.ts';
 import {
 	createDraftBaseline,
@@ -48,12 +59,16 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 	assert.deepEqual(defaults, {
 		filter: DEFAULT_RECIPE_FILTER,
 		query: '',
-		showHiddenRecipes: false
+		showHiddenRecipes: false,
+		tags: [],
+		cuisine: ''
 	});
 	assert.equal(hasActiveRecipeFilters(defaults), false);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, filter: 'High protein' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, query: 'dal' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, showHiddenRecipes: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, tags: ['soup'] }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, cuisine: 'Thai' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, hideConflictingRecipes: true }), true);
 });
 
@@ -762,6 +777,169 @@ test('finalizeManualRecipe sets manual provenance, saved flag, and stale nutriti
 
 	const full = collection(MAX_RECIPES);
 	assert.throws(() => insertRecipes(full, [savedZero]), /250 recipes/);
+});
+
+test('listRecipeTags and listRecipeCuisines aggregate case-insensitively with view scoping and zero-count active preservation', () => {
+	const items = [
+		{
+			...recipe('r-thai-soup'),
+			title: 'Coconut Tom Kha',
+			cuisine: 'Thai',
+			tags: ['Soup', 'soup', 'Quick'],
+			saved: true,
+			hidden: false
+		},
+		{
+			...recipe('r-thai-noodles'),
+			title: 'Pad Kee Mao',
+			cuisine: 'thai',
+			tags: ['noodles', 'quick'],
+			saved: false,
+			hidden: false
+		},
+		{
+			...recipe('r-hidden-mexican'),
+			title: 'Birria Tacos',
+			cuisine: 'Mexican',
+			tags: ['slow-cooked'],
+			saved: true,
+			hidden: true
+		}
+	];
+
+	const discoverVisible = visibleRecipesForView(items, 'discover', false);
+	assert.equal(discoverVisible.length, 2);
+	assert.deepEqual(listRecipeCuisines(discoverVisible), [{ key: 'thai', label: 'Thai', count: 2 }]);
+	assert.deepEqual(listRecipeTags(discoverVisible), [
+		{ key: 'noodles', label: 'noodles', count: 1 },
+		{ key: 'quick', label: 'Quick', count: 2 },
+		{ key: 'soup', label: 'Soup', count: 1 }
+	]);
+
+	const savedVisible = visibleRecipesForView(items, 'saved', false);
+	assert.equal(savedVisible.length, 1);
+	assert.deepEqual(listRecipeTags(savedVisible, ['noodles']), [
+		{ key: 'noodles', label: 'noodles', count: 0 },
+		{ key: 'quick', label: 'Quick', count: 1 },
+		{ key: 'soup', label: 'Soup', count: 1 }
+	]);
+	assert.deepEqual(listRecipeCuisines(savedVisible, 'Italian'), [
+		{ key: 'italian', label: 'Italian', count: 0 },
+		{ key: 'thai', label: 'Thai', count: 1 }
+	]);
+
+	const pickerOptions = buildRecipeFacetPickerOptions(discoverVisible, {
+		tags: ['soup'],
+		cuisine: 'thai'
+	});
+	assert.equal(pickerOptions[0]?.id, 'all');
+	assert.equal(pickerOptions[0]?.selected, false);
+	assert.equal(pickerOptions.find((o) => o.id === 'cuisine:thai')?.selected, true);
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:soup')?.selected, true);
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 2 recipes');
+});
+
+test('filterRecipes and sortRecipes support custom tags, cuisines, and all five sort modes', () => {
+	assert.deepEqual(DEFAULT_VIEW_SORT, { discover: 'recommended', saved: 'title' });
+	assert.deepEqual(createRecipeSortState(), { discover: 'recommended', saved: 'title' });
+	assert.deepEqual(
+		RECIPE_SORT_OPTIONS.map((o) => o.label),
+		['Recommended', 'Title (A-Z)', 'Cooking time', 'Highest rated', 'Recently added']
+	);
+
+	assert.deepEqual(toggleRecipeTagFilter([], 'Soup'), ['Soup']);
+	assert.deepEqual(toggleRecipeTagFilter(['Soup'], 'soup', true), []);
+	assert.deepEqual(toggleRecipeTagFilter(['Soup'], 'soup', false), ['Soup']);
+	assert.equal(toggleRecipeCuisineFilter('', 'Thai'), 'Thai');
+	assert.equal(toggleRecipeCuisineFilter('Thai', 'thai', true), '');
+	assert.equal(toggleRecipeCuisineFilter('Thai', 'thai', false), 'Thai');
+
+	const base = [
+		{
+			...recipe('oldest'),
+			title: 'Zucchini Fritters',
+			cuisine: 'Mediterranean',
+			tags: ['vegetarian', 'quick'],
+			time: 25,
+			rating: 3,
+			saved: true
+		},
+		{
+			...recipe('middle'),
+			title: 'Apple Galette',
+			cuisine: 'French',
+			tags: ['baking', 'vegetarian'],
+			time: 50,
+			rating: 5,
+			saved: true
+		}
+	];
+	const newest = {
+		...recipe('newest'),
+		title: 'Miso Ramen',
+		cuisine: 'Japanese',
+		tags: ['soup', 'comfort'],
+		time: 18,
+		rating: undefined,
+		saved: true
+	};
+	const inserted = insertRecipes(base, [newest]);
+
+	// Recently added preserves newest-first insertRecipes order
+	assert.deepEqual(
+		sortRecipes(inserted, 'recent').map((r) => r.id),
+		['newest', 'oldest', 'middle']
+	);
+
+	// Title (A-Z) sorts alphabetically
+	assert.deepEqual(
+		sortRecipes(inserted, 'title').map((r) => r.title),
+		['Apple Galette', 'Miso Ramen', 'Zucchini Fritters']
+	);
+
+	// Cooking time sorts fastest first
+	assert.deepEqual(
+		sortRecipes(inserted, 'time').map((r) => r.id),
+		['newest', 'oldest', 'middle']
+	);
+
+	// Highest rated honors preferences.ratings overrides then recipe.rating
+	const preferences = {
+		...createNewUserState().preferences,
+		ratings: { newest: 4 }
+	};
+	assert.deepEqual(
+		sortRecipes(inserted, 'rating', { preferences }).map((r) => r.id),
+		['middle', 'newest', 'oldest']
+	);
+
+	// Recommended delegates to rank callback
+	assert.deepEqual(
+		sortRecipes(inserted, 'recommended', {
+			rank: (items) => [...items].reverse()
+		}).map((r) => r.id),
+		['middle', 'oldest', 'newest']
+	);
+
+	// Filtering by custom tag and cuisine (case-insensitive)
+	const vegMatches = filterRecipes(inserted, 'saved', {
+		...resetRecipeFilterState(),
+		tags: ['VEGETARIAN']
+	});
+	assert.deepEqual(
+		vegMatches.map((r) => r.id),
+		['oldest', 'middle']
+	);
+
+	const frenchVeg = filterRecipes(inserted, 'saved', {
+		...resetRecipeFilterState(),
+		tags: ['vegetarian'],
+		cuisine: 'french'
+	});
+	assert.deepEqual(
+		frenchVeg.map((r) => r.id),
+		['middle']
+	);
 });
 
 test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingredients, clears personal flags, and clamps editor limits', () => {
