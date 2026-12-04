@@ -1,4 +1,4 @@
-import { normalizeDiet } from './discovery.ts';
+import { DIET_OPTIONS, normalizeAllergies, normalizeDiet } from './discovery.ts';
 import type { Preferences, User } from './types.ts';
 
 export const SCAN_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
@@ -115,11 +115,22 @@ export function resolveRestoredGenerateFilters(
 export function mergeGeneratePreferences<
 	T extends Pick<Preferences, 'maxTime' | 'diet' | 'allergies'>
 >(preferences: T, draftFilters: GenerateDraftFilters): T {
+	const canonicalSavedDiet = normalizeDiet(preferences.diet);
+	const savedIsCustomDiet =
+		canonicalSavedDiet !== 'none' &&
+		!DIET_OPTIONS.some((option) => option.value === canonicalSavedDiet);
+	const diet =
+		savedIsCustomDiet && draftFilters.diet === 'none'
+			? canonicalSavedDiet
+			: normalizeGenerateDiet(draftFilters.diet);
+	const rawAllergies = normalizeAllergies(draftFilters.allergies);
+	const allergies =
+		rawAllergies === preferences.allergies ? preferences.allergies : rawAllergies.trim();
 	return {
 		...preferences,
 		maxTime: draftFilters.maxTime,
-		diet: normalizeGenerateDiet(draftFilters.diet),
-		allergies: draftFilters.allergies
+		diet,
+		allergies
 	};
 }
 
