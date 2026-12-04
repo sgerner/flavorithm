@@ -453,6 +453,7 @@ function injectContinuationHook(svelteSource: string): string {
 		set currentInviteId(value: string) { currentInviteId = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
+		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
 		setDialogFormEl(value: any) { dialogFormEl = value; },
 		setKitchenSync(value: any) { kitchenSync = value; },
 		notify,
@@ -573,6 +574,10 @@ type PageContinuationApi = {
 	inviteCode: string;
 	currentInviteId: string;
 	joinCode: string;
+	readonly pendingUnsyncedExit: null | {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	};
 	setDialogFormEl: (value: unknown) => void;
 	setKitchenSync: (value: unknown) => void;
 	notify: (message: string, undo?: () => void, actionLabel?: string) => void;
@@ -2387,7 +2392,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		assert.equal(invalidFocusCalls, 2);
 		assert.deepEqual(events, []);
 
-		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and focuses household input
+		// 2. Unsynced pre-flight snapshot aborts join before POST /api/household and opens inline unsynced-exit confirmation
 		const localRecipe = makeRecipe('local-soup', 'Local Soup');
 		api.kitchen.recipes = [localRecipe];
 		api.joinCode = '  INV-SHARED-CODE  ';
@@ -2395,15 +2400,14 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush']);
-		assert.equal(
-			api.error,
-			'Sync or back up your pending kitchen changes before switching accounts or households.'
-		);
+		assert.equal(api.pendingUnsyncedExit?.kind, 'join');
+		assert.equal(api.pendingUnsyncedExit?.confirmJoinReplace, false);
+		assert.equal(api.error, '');
 		assert.equal(api.modal, 'household');
 		assert.equal(api.householdBusy, false);
 		assert.equal(api.syncing, false);
 		assert.equal(api.kitchen.recipes[0]?.id, 'local-soup');
-		assert.equal(invalidFocusCalls, 3);
+		assert.equal(invalidFocusCalls, 2);
 		pendingSyncSnapshot = null;
 
 		// 3. First unconfirmed join hits 409 confirm_replace -> opens confirmJoin without setting error or clearing state
@@ -2416,6 +2420,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 		events.length = 0;
 		await api.join();
 		assert.deepEqual(events, ['sync:stage', 'sync:flush', 'POST /api/household:join']);
+		assert.equal(api.pendingUnsyncedExit, null);
 		assert.equal(api.modal, 'confirmJoin');
 		assert.equal(api.error, '');
 		assert.equal(api.joinCode, '  INV-SHARED-CODE  ');
