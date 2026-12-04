@@ -14,10 +14,12 @@ import {
 import type { Ingredient, Preferences, Recipe } from '#lib/types.ts';
 import { getCompatibleCapabilities, PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
 import {
+	formatProviderSearchText,
 	formatRetryWait,
 	hasReasoningControls,
 	modelMetadata,
 	parseRetryAfter,
+	type CatalogProvider,
 	type ConnectionProvider,
 	type ConnectionModel,
 	type ReasoningSettings
@@ -4555,6 +4557,7 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 }
 
 const PUBLIC_MODEL_CATALOG_TTL_MS = 60 * 60 * 1000;
+export type CompactModelResponse = { providers: CatalogProvider[] };
 export type PublicCatalogCacheEntry = {
 	pending: Promise<SupportedModelResponse>;
 	compactJson?: Promise<string>;
@@ -4572,6 +4575,22 @@ function isSvelteKitServerFetch(fetcher: Fetcher): boolean {
 function publicCatalogKey(fetcher: Fetcher): Fetcher {
 	const baseFetcher = unwrapBaseFetcher(fetcher);
 	return isSvelteKitServerFetch(baseFetcher) ? globalThis.fetch : baseFetcher;
+}
+
+export function compactModelCatalog(catalog: SupportedModelResponse): CompactModelResponse {
+	return {
+		providers: catalog.providers.map((provider) => {
+			if (Object.hasOwn(PROVIDER_ENDPOINTS, provider.id)) {
+				return { ...provider, supported: true };
+			}
+			const { models: _models, ...rest } = provider;
+			return {
+				...rest,
+				supported: false,
+				searchText: formatProviderSearchText(provider)
+			};
+		})
+	};
 }
 
 export async function getSupportedModels(
@@ -4635,6 +4654,20 @@ export function getPublicModelCatalog(
 	requestSignal?: AbortSignal
 ): Promise<SupportedModelResponse> {
 	return readPublicModelCatalogVariant(fetcher, (entry) => entry.pending, requestSignal);
+}
+
+export function getCompactPublicModelCatalogJson(
+	fetcher: Fetcher = fetch,
+	requestSignal?: AbortSignal
+): Promise<string> {
+	return readPublicModelCatalogVariant(
+		fetcher,
+		(entry) =>
+			(entry.compactJson ??= entry.pending.then((catalog) =>
+				JSON.stringify(compactModelCatalog(catalog))
+			)),
+		requestSignal
+	);
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */
