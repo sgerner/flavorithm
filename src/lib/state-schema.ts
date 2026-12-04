@@ -100,7 +100,8 @@ export const appStateSchema = z.object({
 				unit: z.string().max(40),
 				category: z.string().max(100),
 				expires: z.string().max(50).optional(),
-				sample: z.boolean().optional()
+				sample: z.boolean().optional(),
+				restockQuantity: z.number().positive().max(1_000_000).optional()
 			})
 		)
 		.max(1_000),
@@ -138,7 +139,12 @@ export const appStateSchema = z.object({
 				quantity: z.number().min(0).max(1_000_000),
 				unit: z.string().max(40),
 				checked: z.boolean(),
-				sourceKey: z.string().max(200).optional()
+				category: z.string().max(100).optional(),
+				sourceKey: z.string().max(200).optional(),
+				sample: z.boolean().optional(),
+				restockQuantity: z.number().positive().max(1_000_000).optional(),
+				restockUnit: z.string().max(40).optional(),
+				restockSample: z.boolean().optional()
 			})
 		)
 		.max(1_000),
@@ -261,7 +267,9 @@ function isFastValidKitchenState(value: unknown): boolean {
 			!isBoundedString(item.unit, 0, 40) ||
 			!isBoundedString(item.category, 0, 100) ||
 			(item.expires !== undefined && !isBoundedString(item.expires, 0, 50)) ||
-			(item.sample !== undefined && typeof item.sample !== 'boolean')
+			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
+			(item.restockQuantity !== undefined &&
+				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0))
 		) {
 			return false;
 		}
@@ -312,7 +320,13 @@ function isFastValidKitchenState(value: unknown): boolean {
 			!isBoundedNumber(item.quantity, 0, 1_000_000) ||
 			!isBoundedString(item.unit, 0, 40) ||
 			typeof item.checked !== 'boolean' ||
-			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200))
+			(item.category !== undefined && !isBoundedString(item.category, 0, 100)) ||
+			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200)) ||
+			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
+			(item.restockQuantity !== undefined &&
+				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
+			(item.restockUnit !== undefined && !isBoundedString(item.restockUnit, 0, 40)) ||
+			(item.restockSample !== undefined && typeof item.restockSample !== 'boolean')
 		) {
 			return false;
 		}

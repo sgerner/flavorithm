@@ -10,14 +10,17 @@ import {
 	transferPurchasedItemsToPantry
 } from '../src/lib/kitchen-workflows.ts';
 import {
+	captureJournalWriterRefs,
 	clearPendingJournalRecords,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	isKitchenState,
 	jsonEqual,
+	matchesReviewedJournalWriters,
 	MAX_QUARANTINED_JOURNAL_ENTRIES,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
+	orderPendingJournalRecords,
 	readPendingJournal,
 	readQuarantinedJournal,
 	syncPendingKitchenJournal,
@@ -2585,8 +2588,8 @@ test('property: sequential multi-writer meal and shopping journals match single-
 	}
 });
 
-test('property: concurrent and folded multi-writer meal and shopping DAGs preserve schema and orphan invariants across 150 seeds', async () => {
-	for (let seed = 1; seed <= 150; seed += 1) {
+test('property: concurrent and folded multi-writer meal and shopping DAGs preserve schema and orphan invariants across 200 seeds', async () => {
+	for (let seed = 1; seed <= 200; seed += 1) {
 		const rng = createSeededRng(seed * 1_301 + 17);
 		const s0 = createMealShoppingSeedState(rng);
 		const branchA1 = mutateMealsAndShoppingStep(s0, s0, rng, true);
@@ -2643,9 +2646,514 @@ test('property: concurrent and folded multi-writer meal and shopping DAGs preser
 				}
 			},
 			choice,
-			'etag-r'
+			'etag-r',
+			captureJournalWriterRefs(withFolded)
 		);
 		assert.equal(synced.saved, true);
 		assert.ok(uploaded);
+	}
+});
+
+test('partial-handoff disjoint edits on offline recipes, pantry items, ratings, and reasoning merge without false Removed conflicts', () => {
+	const s0 = createNewUserState();
+	delete s0.preferences.ratings;
+	delete s0.preferences.reasoning;
+	const templateRecipe = createInitialState().recipes[0];
+
+	// Tab 1 creates an offline recipe, pantry item, ratings map, and reasoning map at t = 100.
+	const handoff = structuredClone(s0);
+	const offlineRecipe: Recipe = {
+		...structuredClone(templateRecipe),
+		id: 'offline-soup',
+		title: 'Offline Miso Soup',
+		time: 20,
+		servings: 2,
+		nutrition: {
+			...structuredClone(templateRecipe.nutrition),
+			calories: 220,
+			protein: 10
+		}
+	};
+	handoff.recipes.push(offlineRecipe);
+	handoff.pantry.push({
+		id: 'offline-miso',
+		name: 'white miso',
+		quantity: 1,
+		unit: 'tub',
+		category: 'Pantry'
+	});
+	handoff.preferences.ratings = { 'offline-soup': 4 };
+	handoff.preferences.reasoning = { effort: 'medium', enabled: true };
+
+	// Tab 1 continues editing disjoint fields of its newly created items (b1 === undefined, b2 is object).
+	const tab1Latest = structuredClone(handoff);
+	tab1Latest.recipes.find((r) => r.id === 'offline-soup')!.time = 25;
+	tab1Latest.recipes.find((r) => r.id === 'offline-soup')!.nutrition.calories = 240;
+	tab1Latest.pantry.find((p) => p.id === 'offline-miso')!.unit = 'jar';
+	tab1Latest.preferences.ratings = { 'offline-soup': 5 };
+	tab1Latest.preferences.reasoning = { effort: 'high', enabled: true };
+
+	// Tab 2 observed the intermediate `handoff` snapshot and edited other fields.
+	const tab2Latest = structuredClone(handoff);
+	tab2Latest.recipes.find((r) => r.id === 'offline-soup')!.servings = 4;
+	tab2Latest.recipes.find((r) => r.id === 'offline-soup')!.nutrition.protein = 14;
+	tab2Latest.pantry.find((p) => p.id === 'offline-miso')!.category = 'Refrigerated';
+	tab2Latest.preferences.ratings = { 'offline-soup': 4, 'r-extra': 3 };
+	tab2Latest.preferences.reasoning = { effort: 'medium', enabled: true, budgetTokens: 2048 };
+
+	const records = [
+		journalRecord('tab-1', s0, tab1Latest, 100),
+		journalRecord('tab-2', handoff, tab2Latest, 110)
+	];
+	const composed = composePendingKitchenJournal(records);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 0);
+	assert.equal(
+		composed.base.recipes.some((r) => r.id === 'offline-soup'),
+		false,
+		'composed base must keep offline creation undefined'
+	);
+	assert.equal(
+		composed.base.pantry.some((p) => p.id === 'offline-miso'),
+		false
+	);
+	assert.equal(composed.base.preferences.ratings, undefined);
+	assert.equal(composed.base.preferences.reasoning, undefined);
+
+	// Remote has an unrelated household edit and none of the offline creations.
+	const remote = structuredClone(s0);
+	remote.shopping.push({
+		id: 'scallions',
+		name: 'scallions',
+		quantity: 1,
+		unit: 'bunch',
+		checked: false
+	});
+
+	const merged = mergePendingKitchenJournal(records, remote);
+	assert.equal(merged.conflicts.length, 0, 'must raise zero false Removed conflicts');
+	assert.equal(isKitchenState(merged.state), true);
+	const mergedRecipe = merged.state.recipes.find((r) => r.id === 'offline-soup');
+	assert.ok(mergedRecipe);
+	assert.equal(mergedRecipe.time, 25);
+	assert.equal(mergedRecipe.servings, 4);
+	assert.equal(mergedRecipe.nutrition.calories, 240);
+	assert.equal(mergedRecipe.nutrition.protein, 14);
+	const mergedPantry = merged.state.pantry.find((p) => p.id === 'offline-miso');
+	assert.ok(mergedPantry);
+	assert.equal(mergedPantry.unit, 'jar');
+	assert.equal(mergedPantry.category, 'Refrigerated');
+	assert.deepEqual(merged.state.preferences.ratings, { 'offline-soup': 5, 'r-extra': 3 });
+	assert.deepEqual(merged.state.preferences.reasoning, {
+		effort: 'high',
+		enabled: true,
+		budgetTokens: 2048
+	});
+	assert.deepEqual(
+		merged.state.shopping.map((item) => item.id),
+		['scallions']
+	);
+});
+
+test('deleting an offline-created item settles with zero conflicts when unedited and displays competing peer values instead of Removed vs Removed', () => {
+	const s0 = createNewUserState();
+	delete s0.preferences.ratings;
+	delete s0.preferences.reasoning;
+	const templateRecipe = createInitialState().recipes[0];
+
+	const created = structuredClone(s0);
+	created.recipes.push({
+		...structuredClone(templateRecipe),
+		id: 'temp-recipe',
+		title: 'Temp Tart'
+	});
+	created.preferences.ratings = { 'temp-recipe': 4 };
+	created.preferences.reasoning = { effort: 'low' };
+
+	// 1. Unedited offline deletion settles with 0 conflicts and leaves optional maps unset.
+	const deletedCleanly = structuredClone(s0);
+	const cleanRecords = [
+		journalRecord('tab-create', s0, created, 100),
+		journalRecord('tab-delete', created, deletedCleanly, 110)
+	];
+	const cleanMerged = mergePendingKitchenJournal(cleanRecords, s0);
+	assert.equal(cleanMerged.conflicts.length, 0);
+	assert.equal(
+		cleanMerged.state.recipes.some((r) => r.id === 'temp-recipe'),
+		false
+	);
+	assert.equal('ratings' in cleanMerged.state.preferences, false);
+	assert.equal('reasoning' in cleanMerged.state.preferences, false);
+	assert.equal(jsonEqual(cleanMerged.state, s0), true);
+
+	// 2. Competing edit in Tab 1 vs deletion in Tab 2 displays peer value vs undefined (never Removed vs Removed).
+	const editedInTab1 = structuredClone(created);
+	editedInTab1.recipes.find((r) => r.id === 'temp-recipe')!.title = 'Updated Temp Tart';
+	editedInTab1.preferences.ratings = { 'temp-recipe': 5 };
+	const editVsDelete = [
+		journalRecord('tab-create', s0, editedInTab1, 100),
+		journalRecord('tab-delete', created, deletedCleanly, 110)
+	];
+	const previewDelete = mergePendingKitchenJournal(editVsDelete, s0);
+	assert.ok(previewDelete.conflicts.length >= 2);
+	for (const conflict of previewDelete.conflicts) {
+		assert.equal(
+			conflict.local === undefined && conflict.remote === undefined,
+			false,
+			`conflict at ${conflict.path} must never show Removed against Removed`
+		);
+	}
+	const recipeConflict = previewDelete.conflicts.find(
+		(c) => c.path === 'kitchen.recipes[temp-recipe]'
+	);
+	assert.ok(recipeConflict);
+	assert.equal(recipeConflict.local, undefined);
+	assert.equal((recipeConflict.remote as Recipe)?.title, 'Updated Temp Tart');
+
+	const keepLocalDeletion = mergePendingKitchenJournal(editVsDelete, s0, 'local');
+	assert.equal(
+		keepLocalDeletion.state.recipes.some((r) => r.id === 'temp-recipe'),
+		false
+	);
+	assert.equal('ratings' in keepLocalDeletion.state.preferences, false);
+
+	const keepPeerCreation = mergePendingKitchenJournal(editVsDelete, s0, 'remote');
+	assert.equal(
+		keepPeerCreation.state.recipes.find((r) => r.id === 'temp-recipe')?.title,
+		'Updated Temp Tart'
+	);
+	assert.deepEqual(keepPeerCreation.state.preferences.ratings, { 'temp-recipe': 5 });
+
+	// 3. Competing deletion in Tab 2 followed by edit in Tab 3 also surfaces peer value vs Removed.
+	const editedInTab3 = structuredClone(created);
+	editedInTab3.recipes.find((r) => r.id === 'temp-recipe')!.title = 'Tab 3 Tart';
+	const deleteThenEdit = [
+		journalRecord('tab-1', s0, created, 100),
+		journalRecord('tab-2', created, deletedCleanly, 110),
+		journalRecord('tab-3', created, editedInTab3, 120)
+	];
+	const previewEditAfterDelete = mergePendingKitchenJournal(deleteThenEdit, s0);
+	const revConflict = previewEditAfterDelete.conflicts.find(
+		(c) => c.path === 'kitchen.recipes[temp-recipe]'
+	);
+	assert.ok(revConflict);
+	assert.equal((revConflict.local as Recipe)?.title, 'Tab 3 Tart');
+	assert.equal(revConflict.remote, undefined);
+	assert.equal(
+		mergePendingKitchenJournal(deleteThenEdit, s0, 'remote').state.recipes.some(
+			(r) => r.id === 'temp-recipe'
+		),
+		false
+	);
+	assert.equal(
+		mergePendingKitchenJournal(deleteThenEdit, s0, 'local').state.recipes.find(
+			(r) => r.id === 'temp-recipe'
+		)?.title,
+		'Tab 3 Tart'
+	);
+
+	// 4. Offline-only competing edits on a newly created recipe field surface both peer values and apply choice.
+	const tab2Servings = structuredClone(created);
+	tab2Servings.recipes.find((r) => r.id === 'temp-recipe')!.servings = 6;
+	const tab1Servings = structuredClone(created);
+	tab1Servings.recipes.find((r) => r.id === 'temp-recipe')!.servings = 8;
+	const offlineFieldConflict = [
+		journalRecord('tab-1', s0, tab1Servings, 100),
+		journalRecord('tab-2', created, tab2Servings, 110)
+	];
+	const fieldPreview = mergePendingKitchenJournal(offlineFieldConflict, s0);
+	assert.deepEqual(fieldPreview.conflicts, [
+		{ path: 'kitchen.recipes[temp-recipe].servings', local: 6, remote: 8 }
+	]);
+	assert.equal(
+		mergePendingKitchenJournal(offlineFieldConflict, s0, 'local').state.recipes.find(
+			(r) => r.id === 'temp-recipe'
+		)?.servings,
+		6
+	);
+	assert.equal(
+		mergePendingKitchenJournal(offlineFieldConflict, s0, 'remote').state.recipes.find(
+			(r) => r.id === 'temp-recipe'
+		)?.servings,
+		8
+	);
+});
+
+test('orderPendingJournalRecords replays cross-timestamp dependent deletions and quantity updates after ancestors without cycle inversion', () => {
+	const s0 = createInitialState();
+	s0.meals = [];
+	s0.pantry = [{ id: 'flour', name: 'flour', quantity: 10, unit: 'cup', category: 'Pantry' }];
+	s0.shopping = [];
+
+	// Ancestor has later createdAt = 200; dependent tab had an older slot createdAt = 100,
+	// adopted ancestor's meal & quantity, and deleted the meal while deducting flour 6 -> 4.
+	const ancestorLocal = structuredClone(s0);
+	ancestorLocal.meals.push({
+		id: 'peer-meal',
+		date: '2026-11-12',
+		slot: 'Dinner',
+		recipeId: s0.recipes[0].id,
+		servings: 2
+	});
+	ancestorLocal.pantry[0].quantity = 6;
+
+	// Ancestor also added an extra shopping item after dependent branched (partial handoff).
+	const ancestorWithExtra = structuredClone(ancestorLocal);
+	ancestorWithExtra.shopping.push({
+		id: 'yeast',
+		name: 'yeast',
+		quantity: 1,
+		unit: 'packet',
+		checked: false
+	});
+
+	const dependentLocal = structuredClone(ancestorLocal);
+	dependentLocal.meals = [];
+	dependentLocal.pantry[0].quantity = 4;
+
+	const dependentRec = journalRecord('a-older-tab', ancestorLocal, dependentLocal, 250);
+	dependentRec.pending.createdAt = 100;
+	const ancestorRec = journalRecord('z-newer-tab', s0, ancestorWithExtra, 260);
+	ancestorRec.pending.createdAt = 200;
+
+	const ordered = orderPendingJournalRecords([dependentRec, ancestorRec]);
+	assert.deepEqual(
+		ordered.map((record) => record.writerId),
+		['z-newer-tab', 'a-older-tab']
+	);
+
+	const composed = composePendingKitchenJournal([dependentRec, ancestorRec]);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 0);
+	assert.deepEqual(composed.local.meals, [], 'deleted peer meal must not revive');
+	assert.equal(composed.local.pantry[0].quantity, 4);
+	assert.deepEqual(
+		composed.local.shopping.map((item) => item.id),
+		['yeast']
+	);
+});
+
+test('syncPendingKitchenJournal pins reviewedWriters alongside reviewedEtag and halts when sibling slots change', async () => {
+	const base = createNewUserState();
+	const localA = structuredClone(base);
+	localA.preferences.maxTime = 20;
+	const localB = structuredClone(base);
+	localB.preferences.allergies = 'sesame';
+	const remote = structuredClone(base);
+	remote.preferences.maxTime = 50;
+	remote.preferences.allergies = 'peanuts';
+
+	const recA = journalRecord('tab-a', base, localA, 100);
+	const recB = journalRecord('tab-b', base, localB, 110);
+	const pinnedWriters = captureJournalWriterRefs([recA]);
+	assert.equal(matchesReviewedJournalWriters([recA], pinnedWriters), true);
+	assert.equal(matchesReviewedJournalWriters([recA, recB], pinnedWriters), false);
+
+	let puts = 0;
+	const halted = await syncPendingKitchenJournal(
+		[recA, recB],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => ({
+				state: structuredClone(remote),
+				etag: 'etag-1',
+				userId: 'a',
+				householdId: 'home'
+			}),
+			put: async (state) => {
+				puts += 1;
+				return { state, etag: 'etag-2' };
+			}
+		},
+		'local',
+		'etag-1',
+		pinnedWriters
+	);
+	assert.equal(puts, 0);
+	assert.equal(halted.saved, false);
+	assert.equal(halted.staleEtag, true);
+	assert.deepEqual(halted.conflicts.map((item) => item.path).sort(), [
+		'kitchen.preferences.allergies',
+		'kitchen.preferences.maxTime'
+	]);
+
+	const refreshedWriters = captureJournalWriterRefs([recA, recB]);
+	const committed = await syncPendingKitchenJournal(
+		[recA, recB],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => ({
+				state: structuredClone(remote),
+				etag: 'etag-1',
+				userId: 'a',
+				householdId: 'home'
+			}),
+			put: async (state) => {
+				puts += 1;
+				return { state: structuredClone(state), etag: 'etag-2' };
+			}
+		},
+		'local',
+		'etag-1',
+		refreshedWriters
+	);
+	assert.equal(puts, 1);
+	assert.equal(committed.saved, true);
+	assert.equal(committed.state.preferences.maxTime, 20);
+	assert.equal(committed.state.preferences.allergies, 'sesame');
+});
+
+test('property: cross-timestamp partial creations, handoffs, deletions, and competing offline reviews preserve merge invariants across 200 seeds', async () => {
+	const template = createInitialState().recipes[0];
+	const efforts = ['low', 'medium', 'high'] as const;
+	for (let seed = 1; seed <= 200; seed += 1) {
+		const rng = createSeededRng(seed * 4_999 + 31);
+		const s0 = createMealShoppingSeedState(rng);
+		if (rng() < 0.7) delete s0.preferences.ratings;
+		else s0.preferences.ratings = { [s0.recipes[0].id]: 1 + Math.floor(rng() * 5) };
+		if (rng() < 0.7) delete s0.preferences.reasoning;
+		else s0.preferences.reasoning = { effort: pick(efforts, rng), enabled: rng() < 0.5 };
+
+		const createdRecipeId = `offline-rec-${seed}`;
+		const createdPantryId = `offline-pan-${seed}`;
+		const createdMealId = `offline-meal-${seed}`;
+
+		// Step 1 (creator): creates offline recipe, pantry item, optional ratings/reasoning, and/or meal.
+		const handoff = structuredClone(s0);
+		handoff.recipes.push({
+			...structuredClone(template),
+			id: createdRecipeId,
+			title: `Offline Dish ${seed}`,
+			time: 15 + Math.floor(rng() * 30),
+			servings: 2,
+			nutrition: { ...structuredClone(template.nutrition), calories: 300, protein: 12 }
+		});
+		handoff.pantry.push({
+			id: createdPantryId,
+			name: `Item ${seed}`,
+			quantity: 4,
+			unit: 'cup',
+			category: 'Pantry'
+		});
+		handoff.preferences.ratings = {
+			...(handoff.preferences.ratings ?? {}),
+			[createdRecipeId]: 4
+		};
+		handoff.preferences.reasoning = {
+			...(handoff.preferences.reasoning ?? {}),
+			effort: pick(efforts, rng)
+		};
+		if (rng() < 0.6) {
+			handoff.meals.push({
+				id: createdMealId,
+				date: pick(PROPERTY_DATES, rng),
+				slot: pick(PROPERTY_SLOTS, rng),
+				recipeId: s0.recipes[0].id,
+				servings: 2
+			});
+		}
+
+		const mode = seed % 4;
+		const tab1Final = structuredClone(handoff);
+		const tab2Final = structuredClone(handoff);
+
+		if (mode === 0) {
+			// Disjoint partial-handoff edits across recipe, nutrition, pantry, ratings, and reasoning; plus peer meal delete.
+			const r1 = tab1Final.recipes.find((r) => r.id === createdRecipeId)!;
+			r1.time += 10;
+			r1.nutrition.calories += 50;
+			tab1Final.pantry.find((p) => p.id === createdPantryId)!.unit = 'jar';
+			tab1Final.preferences.ratings![createdRecipeId] = 5;
+
+			const r2 = tab2Final.recipes.find((r) => r.id === createdRecipeId)!;
+			r2.servings = 4;
+			r2.nutrition.protein += 6;
+			tab2Final.pantry.find((p) => p.id === createdPantryId)!.category = 'Fresh';
+			tab2Final.preferences.ratings![s0.recipes[1].id] = 3;
+			tab2Final.preferences.reasoning = {
+				...tab2Final.preferences.reasoning,
+				budgetTokens: 1024 * (1 + Math.floor(rng() * 4))
+			};
+			tab2Final.meals = tab2Final.meals.filter((m) => m.id !== createdMealId);
+		} else if (mode === 1) {
+			// Unedited deletion of offline creations in Tab 2 settles with zero conflicts on deleted entities.
+			tab2Final.recipes = tab2Final.recipes.filter((r) => r.id !== createdRecipeId);
+			tab2Final.pantry = tab2Final.pantry.filter((p) => p.id !== createdPantryId);
+			if (!s0.preferences.ratings) delete tab2Final.preferences.ratings;
+			else tab2Final.preferences.ratings = structuredClone(s0.preferences.ratings);
+			if (!s0.preferences.reasoning) delete tab2Final.preferences.reasoning;
+			else tab2Final.preferences.reasoning = structuredClone(s0.preferences.reasoning);
+			tab2Final.meals = tab2Final.meals.filter((m) => m.id !== createdMealId);
+		} else if (mode === 2) {
+			// Competing edit vs delete on offline creation.
+			tab1Final.recipes.find((r) => r.id === createdRecipeId)!.title = `Edited ${seed}`;
+			tab2Final.recipes = tab2Final.recipes.filter((r) => r.id !== createdRecipeId);
+		} else {
+			// Offline-only competing field edits on newly created items.
+			tab1Final.recipes.find((r) => r.id === createdRecipeId)!.servings = 6;
+			tab2Final.recipes.find((r) => r.id === createdRecipeId)!.servings = 8;
+		}
+
+		// Randomize distinct or inverted createdAt timestamps to exercise cross-timestamp causal edges.
+		const recCreator = journalRecord('writer-creator', s0, tab1Final, 200 + Math.floor(rng() * 40));
+		recCreator.pending.createdAt = rng() < 0.5 ? 100 : 220;
+		const recDependent = journalRecord(
+			'writer-dependent',
+			handoff,
+			tab2Final,
+			250 + Math.floor(rng() * 40)
+		);
+		recDependent.pending.createdAt = rng() < 0.5 ? 90 : 260;
+
+		const pair = rng() < 0.5 ? [recCreator, recDependent] : [recDependent, recCreator];
+		const remote = mutateMealsAndShoppingStep(s0, s0, rng, false);
+
+		for (const prefer of [undefined, 'local', 'remote'] as const) {
+			const merged = mergePendingKitchenJournal(pair, remote, prefer);
+			assert.equal(isKitchenState(merged.state), true, `seed ${seed} (${prefer}) invalid state`);
+			assertNoOrphanedMeals(merged.state);
+			for (const conflict of merged.conflicts) {
+				assert.equal(
+					conflict.local === undefined && conflict.remote === undefined,
+					false,
+					`seed ${seed} (${prefer}): ${conflict.path} produced Removed vs Removed`
+				);
+			}
+			if (mode === 0) {
+				// Offline creations must never surface false conflicts against untouched server state.
+				assert.equal(
+					merged.conflicts.some(
+						(c) =>
+							c.path.includes(createdRecipeId) ||
+							c.path.includes(createdPantryId) ||
+							c.path.startsWith('kitchen.preferences.ratings') ||
+							c.path.startsWith('kitchen.preferences.reasoning')
+					),
+					false,
+					`seed ${seed}: unexpected offline creation conflict`
+				);
+				assert.equal(
+					merged.state.meals.some((m) => m.id === createdMealId),
+					false,
+					`seed ${seed}: deleted peer meal revived`
+				);
+			}
+			if (mode === 1) {
+				assert.equal(
+					merged.state.recipes.some((r) => r.id === createdRecipeId),
+					false
+				);
+				assert.equal(
+					merged.state.pantry.some((p) => p.id === createdPantryId),
+					false
+				);
+				if (!s0.preferences.ratings && !remote.preferences.ratings) {
+					assert.equal('ratings' in merged.state.preferences, false);
+				}
+				if (!s0.preferences.reasoning && !remote.preferences.reasoning) {
+					assert.equal('reasoning' in merged.state.preferences, false);
+				}
+			}
+		}
 	}
 });
