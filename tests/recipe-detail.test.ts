@@ -8,6 +8,7 @@ import { render } from 'svelte/server';
 import * as svelteRuntime from 'svelte';
 import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import { rankRecipes } from '../src/lib/discovery.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
@@ -369,6 +370,7 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 		'svelte/internal/server': svelteInternalServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/discovery.ts': discoveryMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': motionMod,
