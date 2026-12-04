@@ -1426,9 +1426,14 @@ export function saveStateWithEtag(
 		const currentRecipeIds = new Set<string>();
 		const sharedRecipes = value.recipes.map((recipe) => {
 			currentRecipeIds.add(recipe.id);
-			const { rating: recipeRating, ...sharedRecipe } = recipe;
-			const prev = prevRatings[recipe.id];
-			const prefRating = hasIncomingPrefRatings ? incomingPrefRatings[recipe.id] : undefined;
+			const { rating: rawRecipeRating, ...sharedRecipe } = recipe;
+			const recipeRating =
+				rawRecipeRating !== undefined && rawRecipeRating > 0 ? rawRecipeRating : undefined;
+			const rawPrev = prevRatings[recipe.id];
+			const prev = rawPrev !== undefined && rawPrev > 0 ? rawPrev : undefined;
+			const rawPrefRating = hasIncomingPrefRatings ? incomingPrefRatings[recipe.id] : undefined;
+			const prefRating =
+				rawPrefRating !== undefined && rawPrefRating > 0 ? rawPrefRating : undefined;
 			let resolved: number | undefined;
 			if (!hasIncomingPrefRatings) {
 				resolved = recipeRating;
@@ -1475,8 +1480,9 @@ export function saveStateWithEtag(
 					}
 				}
 				for (const recipeId of orphanRecipeIds) {
-					if (!prevSharedRecipeIds.has(recipeId)) {
-						ratings[recipeId] = incomingPrefRatings[recipeId]!;
+					const orphanScore = incomingPrefRatings[recipeId];
+					if (!prevSharedRecipeIds.has(recipeId) && orphanScore !== undefined && orphanScore > 0) {
+						ratings[recipeId] = orphanScore;
 						hasRatings = true;
 					}
 				}
