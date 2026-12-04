@@ -36,6 +36,7 @@ import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
 import {
 	applyPantryDraft,
+	buildPantryExpiryOptions,
 	commitShoppingDraft,
 	MIN_SHOPPING_QUANTITY,
 	pantryFocusSelectors,
@@ -51,6 +52,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Ingredient, ShoppingItem, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -102,8 +104,26 @@ test('switchPantryDraft auto-saves active edits across quantity, unit, category,
 	assert.equal(second.pantry[0].unit, 'lb');
 	assert.equal(second.pantry[0].category, 'Fresh produce');
 	assert.equal(second.pantry[0].expires, '2026-12-18');
+	assert.equal(second.pantry[0].restockQuantity, 5);
 	assert.equal(second.pantry[0].sample, undefined);
 	assert.equal(second.pantry[1].sample, true);
+
+	// Depleting quantity to 0 preserves compatible prior positive restockQuantity baseline
+	const depleted = applyPantryDraft(second.pantry, {
+		...second.draft,
+		id: 'sample-1',
+		name: 'Cherry tomatoes',
+		quantity: '0',
+		unit: 'lb',
+		category: 'Fresh produce',
+		expires: '2026-12-01'
+	});
+	assert.equal(depleted[0].quantity, 0);
+	assert.equal(depleted[0].restockQuantity, 5);
+
+	// Depleted expired items are excluded from the Expired filter count
+	const expiryCounts = buildPantryExpiryOptions(depleted, new Date('2026-12-04T12:00:00Z'));
+	assert.equal(expiryCounts.find((opt) => opt.id === 'expired')?.count, 0);
 
 	// Unchanged draft preserves sample flag
 	const unchanged = applyPantryDraft(second.pantry, second.draft);
@@ -515,6 +535,7 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
@@ -528,6 +549,7 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/DisclosureButton.svelte': { default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { default: noopComponent },

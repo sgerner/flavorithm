@@ -16,6 +16,7 @@
 		normalizeShoppingItem,
 		resolveShoppingFilter,
 		restoreShoppingItem,
+		setShoppingItemChecked,
 		type ShoppingFilter,
 		type ShoppingItemSnapshot
 	} from '#lib/kitchen-workflows.ts';
@@ -47,6 +48,7 @@
 		voiceSession,
 		commitInlineEdits,
 		notify,
+		onAnnounceFilter,
 		onExportList,
 		onDictateShopping,
 		onMovePurchasedToPantry,
@@ -69,6 +71,7 @@
 		voiceSession?: Snippet;
 		commitInlineEdits: () => void;
 		notify: (message: string, undo?: () => void) => void;
+		onAnnounceFilter?: () => void;
 		onExportList: () => void;
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: () => void;
@@ -135,7 +138,7 @@
 		const previousIds = visibleShopping.map((entry) => entry.id);
 		const nextChecked = !item.checked;
 		const willUnmount = shoppingFilter === 'unpurchased' && nextChecked;
-		item.checked = nextChecked;
+		setShoppingItemChecked(item, nextChecked);
 		if (willUnmount && editingShoppingId === item.id) {
 			applyShoppingEdit(item);
 			clearEditingShoppingState();
@@ -246,6 +249,7 @@
 								}
 							}
 							shoppingFilter = option.id;
+							onAnnounceFilter?.();
 						}}>{option.label}<span class="filter-count">{option.count}</span></button
 					>{/each}
 			</div>

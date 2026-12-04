@@ -55,6 +55,7 @@
 		voiceBusy,
 		commitInlineEdits,
 		onSyncCategoryOverflow,
+		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
 		onFreshKitchen,
@@ -80,6 +81,7 @@
 		voiceBusy: boolean;
 		commitInlineEdits: () => void;
 		onSyncCategoryOverflow?: () => void;
+		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
 		onFreshKitchen: () => void;
@@ -179,6 +181,7 @@
 			category: pantryCategory,
 			expiry: pantryFilter
 		}).map((entry) => entry.id);
+		if (!survivingIds.length) onAnnounceFilter?.();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), activeFocusDoc());
@@ -218,6 +221,7 @@
 			category: pantryCategory,
 			expiry: pantryFilter
 		}).map((entry) => entry.id);
+		if (!survivingIds.length) onAnnounceFilter?.();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
@@ -232,6 +236,7 @@
 			(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
 		);
 		pantry = nextPantry;
+		onAnnounceFilter?.();
 		const survivingIds = filterPantryItems(nextPantry, {
 			query: pantryQuery,
 			category: pantryCategory,
@@ -302,7 +307,7 @@
 		>
 	</div>
 </div>
-{#if scanBusy}<div class="scan-status" role="status" aria-live="polite" in:revealMotion>
+{#if scanBusy}<div class="scan-status" in:revealMotion>
 		<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
 		<button
 			class="secondary"
@@ -322,19 +327,26 @@
 				aria-label="Search pantry"
 				placeholder="Search pantry"
 				bind:value={pantryQuery}
+				oninput={() => onAnnounceFilter?.(true)}
 			/>{#if pantryQuery}<button
 					type="button"
 					class="search-clear"
 					aria-label="Clear search"
 					use:focusHandoff={{ within: '.search-box', target: 'input' }}
-					onclick={() => (pantryQuery = '')}><X size={16} aria-hidden="true" /></button
+					onclick={() => {
+						pantryQuery = '';
+						onAnnounceFilter?.();
+					}}><X size={16} aria-hidden="true" /></button
 				>{/if}
 		</div>
 		<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 			{#each expiryOptions as option}<ToggleButton
 					class={{ active: pantryFilter === option.id }}
 					pressed={pantryFilter === option.id}
-					onclick={() => (pantryFilter = option.id)}
+					onclick={() => {
+						pantryFilter = option.id;
+						onAnnounceFilter?.();
+					}}
 					><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
 						class="filter-count"
 						>{option.count}<span class="visually-hidden"
@@ -360,14 +372,19 @@
 					data-category="all"
 					class={{ active: pantryCategory === 'all' }}
 					pressed={pantryCategory === 'all'}
-					onclick={() => (pantryCategory = 'all')}>All categories</ToggleButton
+					onclick={() => {
+						pantryCategory = 'all';
+						onAnnounceFilter?.();
+					}}>All categories</ToggleButton
 				>{#each pantryCategories as category (category.key)}<ToggleButton
 						data-category={category.key}
 						class={{ active: pantryCategory.toLowerCase() === category.key }}
 						pressed={pantryCategory.toLowerCase() === category.key}
-						onclick={() =>
-							(pantryCategory =
-								pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
+						onclick={() => {
+							pantryCategory =
+								pantryCategory.toLowerCase() === category.key ? 'all' : category.label;
+							onAnnounceFilter?.();
+						}}
 						><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
 							class="filter-count"
 							>{category.count}<span class="visually-hidden"
@@ -410,7 +427,7 @@
 							<div class="pantry-edit-header">
 								<span class="pantry-ingredient">
 									<span class="ingredient-symbol" aria-hidden="true"
-										>{ingredientEmoji((pantryDraft?.name ?? '') || item.name)}</span
+										>{ingredientEmoji(pantryDraft?.name?.trim() || item.name)}</span
 									><span class="ingredient-title-line"
 										><label class="visually-hidden" for={`pantry-name-${itemDomId}`}
 											>Ingredient name for <span id={`pantry-item-${itemDomId}`}>{item.name}</span
@@ -666,7 +683,10 @@
 				target: '.pantry-search input, .expiry-filters button.active',
 				fallback: '#kitchen-content'
 			}}
-			onclick={resetPantryFilters}>Reset filters</button
+			onclick={() => {
+				resetPantryFilters();
+				onAnnounceFilter?.();
+			}}>Reset filters</button
 		>
 	</div>{/if}
 <div class="pantry-footer">

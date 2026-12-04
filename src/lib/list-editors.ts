@@ -7,6 +7,7 @@ import {
 	normalizePantryDraft,
 	normalizeShoppingItem,
 	promoteSampleIngredient,
+	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
 	snapshotShoppingItem,
 	type ExpiryStatus,
@@ -71,24 +72,32 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 			name: item.name,
 			quantity: item.quantity
 		});
+		const resolvedName = normalized.name ?? item.name;
 		const currentCategory = item.category.trim() || 'Pantry';
 		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 		const changed =
-			item.name !== normalized.name ||
+			item.name !== resolvedName ||
 			item.quantity !== normalized.quantity ||
 			item.unit !== normalized.unit ||
 			currentCategory !== normalized.category ||
 			currentExpires !== normalized.expires;
+		if (!changed) return item;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ ...normalized, name: resolvedName },
+			item
+		);
 		const updated: Ingredient = {
-			...(changed ? promoteSampleIngredient(item) : item),
+			...promoteSampleIngredient(item),
 			id: item.id,
-			name: normalized.name,
+			name: resolvedName,
 			quantity: normalized.quantity,
 			unit: normalized.unit,
 			category: normalized.category
 		};
 		if (normalized.expires) updated.expires = normalized.expires;
 		else delete updated.expires;
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
 		return updated;
 	});
 }
@@ -137,7 +146,9 @@ export function buildPantryExpiryOptions(
 		{
 			id: 'expired',
 			label: 'Expired',
-			count: pantry.filter((item) => expiryStatus(item.expires, now) === 'expired').length
+			count: pantry.filter(
+				(item) => item.quantity > 0 && expiryStatus(item.expires, now) === 'expired'
+			).length
 		}
 	];
 }
