@@ -11,7 +11,7 @@ services:
       - voice
 
   flavorithm-whisper:
-    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:a02c5bcd922e6d3c3372b23ab84f87a64756efb7cd547372f8033e91fdfbe822
+    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:e8efa05d90ac439158992c7c73e625f54ba45c850cadfad1993b34891fcef641
     container_name: flavorithm-whisper
     restart: unless-stopped
     entrypoint: ['whisper-server']

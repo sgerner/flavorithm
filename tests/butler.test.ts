@@ -202,7 +202,12 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 14);
+	assert.equal(variants.length, 15);
+
+	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
+	assert.ok(recipeComplete);
+	assert.equal(recipeComplete.properties.servings.minimum, 1);
+	assert.equal(recipeComplete.properties.servings.maximum, 10000);
 
 	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.servings, {
@@ -238,12 +243,29 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	const preferencesUpdate = variants.find(
 		(item) => item.properties.type.const === 'preferences.update'
 	)!;
+	assert.deepEqual(preferencesUpdate.properties.preferences.properties.allergies, {
+		type: 'string',
+		maxLength: 2000
+	});
 	assert.deepEqual(preferencesUpdate.properties.preferences.properties.maxTime, {
 		type: 'number',
 		minimum: 0,
 		maximum: 100000
 	});
 	assert.equal(preferencesUpdate.properties.preferences.additionalProperties, false);
+
+	const full2000Allergies = `${'kiwi, '.repeat(332)}peanut`;
+	assert.equal(full2000Allergies.length, 1998);
+	const exact2000Allergies = full2000Allergies.padEnd(2000, ' ');
+	const updated2000 = applyButlerCommands(createInitialState(), [
+		{ type: 'preferences.update', preferences: { allergies: exact2000Allergies } }
+	]);
+	assert.equal(updated2000.state.preferences.allergies, exact2000Allergies);
+	assert.throws(() =>
+		applyButlerCommands(createInitialState(), [
+			{ type: 'preferences.update', preferences: { allergies: 'x'.repeat(2001) } }
+		])
+	);
 
 	assert.equal(
 		ButlerResponseSchema.safeParse({
@@ -719,6 +741,155 @@ test('pairing meal or pantry commands with explicit shopping edits or deletions 
 	assert.equal(regenerated.shopping.find((item) => item.name === 'garlic')?.quantity, 6);
 });
 
+test('butler completes unscheduled recipes, refreshes active week:* shopping scopes, and emits cook effects', () => {
+	const current = createInitialState();
+	const now = new Date('2026-10-23T18:00:00Z');
+	const weekStart = current.meals[0].date;
+	const monday = new Date(`${weekStart}T12:00:00`);
+	monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+	const mondayKey = `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, '0')}-${String(monday.getDate()).padStart(2, '0')}`;
+
+	const withShopping = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: mondayKey }],
+		now
+	).state;
+	const spinachBefore =
+		withShopping.shopping.find(
+			(item) => item.sourceKey === `week:${mondayKey}` && item.name === 'baby spinach'
+		)?.quantity ?? 0;
+
+	const opened = applyButlerCommands(
+		withShopping,
+		[{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }],
+		now
+	);
+	assert.deepEqual(opened.effects, [
+		{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }
+	]);
+
+	const completed = applyButlerCommands(
+		withShopping,
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 2,
+				deductPantry: true,
+				leftoverServings: 1
+			}
+		],
+		now
+	);
+	const spontaneous = completed.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans');
+	assert.ok(spontaneous);
+	assert.equal(spontaneous.slot, 'Unscheduled');
+	assert.equal(spontaneous.servings, 2);
+	assert.equal(spontaneous.leftoverServings, 1);
+	assert.equal(spontaneous.completedAt, now.toISOString());
+	assert.equal(
+		completed.state.pantry.find((item) => item.id === 'pantry-olive-oil')?.quantity,
+		0.4375
+	);
+	assert.equal(completed.state.pantry.find((item) => item.id === 'pantry-spinach')?.quantity, 0);
+	const spinachAfter =
+		completed.state.shopping.find(
+			(item) => item.sourceKey === `week:${mondayKey}` && item.name === 'baby spinach'
+		)?.quantity ?? 0;
+	assert.ok(spinachAfter > spinachBefore);
+
+	const withoutDeduction = applyButlerCommands(
+		current,
+		[{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: false }],
+		now
+	);
+	assert.equal(
+		withoutDeduction.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans')?.slot,
+		'Unscheduled'
+	);
+	assert.deepEqual(withoutDeduction.state.pantry, current.pantry);
+
+	const batchCompleted = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'recipe.complete',
+				id: 'tomato-butter-beans',
+				servings: 36,
+				deductPantry: false,
+				leftoverServings: 12
+			}
+		],
+		now
+	);
+	assert.equal(
+		batchCompleted.state.meals.find((meal) => meal.recipeId === 'tomato-butter-beans')?.servings,
+		36
+	);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(current, [
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'pantry-spinach',
+						name: 'baby spinach',
+						quantity: 1,
+						unit: 'cups',
+						category: 'Produce'
+					}
+				},
+				{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2, deductPantry: true }
+			]),
+		/already deducts recipe ingredients/
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 2 }
+		])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'tomato-butter-beans', servings: 1.5, deductPantry: false }
+		])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [
+			{ type: 'recipe.complete', id: 'nonexistent-recipe', deductPantry: false }
+		])
+	);
+
+	// Multi-command batch with meal.upsert into an initially covered week refreshes shopping regardless of order
+	const orderBase = structuredClone(current);
+	orderBase.meals = [];
+	orderBase.shopping = [];
+	const mealCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'friday-beans',
+			date: '2026-10-23',
+			slot: 'Dinner' as const,
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	};
+	const completeCmd = {
+		type: 'recipe.complete' as const,
+		id: 'tomato-butter-beans',
+		servings: 2,
+		deductPantry: true
+	};
+	const mealThenComplete = applyButlerCommands(orderBase, [mealCmd, completeCmd], now).state;
+	const completeThenMeal = applyButlerCommands(orderBase, [completeCmd, mealCmd], now).state;
+	assert.deepEqual(mealThenComplete.shopping, completeThenMeal.shopping);
+	assert.ok(
+		mealThenComplete.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'baby spinach'
+		)
+	);
+});
+
 test('standalone meal.upsert populates shopping for empty weeks and updates both weeks when moving a meal', () => {
 	const current = createInitialState();
 	const recipe = current.recipes[0];
@@ -1024,9 +1195,22 @@ test('ButlerResponseSchema JSON schema requires deductPantry on meal.complete an
 		/leftover/i
 	);
 
+	const recipeCompleteVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'recipe.complete'
+	);
+	assert.ok(recipeCompleteVariant);
+	assert.ok(recipeCompleteVariant.required?.includes('deductPantry'));
+	assert.match(
+		String(recipeCompleteVariant.properties?.deductPantry?.description ?? ''),
+		/pantry/i
+	);
+
 	const current = createInitialState();
 	assert.throws(() =>
 		applyButlerCommands(current, [{ type: 'meal.complete', id: current.meals[0].id }])
+	);
+	assert.throws(() =>
+		applyButlerCommands(current, [{ type: 'recipe.complete', id: current.recipes[0].id }])
 	);
 });
 
@@ -1458,6 +1642,132 @@ test('pantry.upsert and pantry.delete refresh touched and existing shopping scop
 			(item) => item.sourceKey === `recipe:${recipe.id}` && item.name === 'carrot'
 		)?.quantity,
 		4
+	);
+
+	// 45 retained week:* scopes: checked-only history stays intact, stale unchecked rows clear,
+	// unchecked rows precede checked rows, and p50 pantry reconciliation runs under 50 ms.
+	const multiWeekKitchen = structuredClone(base);
+	const extraRecipes = Array.from({ length: 40 }, (_, index) => ({
+		...structuredClone(recipe),
+		id: `recipe-${index}`,
+		title: `Weeknight Dish ${index}`,
+		ingredients: [
+			{ name: index === 0 ? 'carrot' : `spice-${index}`, quantity: 2, unit: 'each' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		]
+	}));
+	multiWeekKitchen.recipes = [recipe, ...extraRecipes];
+	multiWeekKitchen.pantry = Array.from({ length: 120 }, (_, index) => ({
+		id: `pantry-${index}`,
+		name: `staple-${index}`,
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry',
+		expires: '2027-03-15'
+	}));
+
+	const startMonday = new Date('2025-12-15T12:00:00Z');
+	for (let w = 0; w < 43; w++) {
+		const weekKey = new Date(startMonday.getTime() + w * 7 * 86_400_000).toISOString().slice(0, 10);
+		multiWeekKitchen.shopping.push({
+			id: `hist-checked-${w}`,
+			name: `bought-${w}`,
+			quantity: 1,
+			unit: 'each',
+			checked: true,
+			sourceKey: `week:${weekKey}`
+		});
+		multiWeekKitchen.meals.push({
+			id: `cooked-${w}`,
+			date: weekKey,
+			slot: 'Dinner',
+			recipeId: recipe.id,
+			servings: 2,
+			completedAt: `${weekKey}T19:00:00.000Z`
+		});
+	}
+	// Week 44: empty week with a stale unchecked deficit and a checked purchase
+	multiWeekKitchen.shopping.push(
+		{
+			id: 'stale-week-unchecked',
+			name: 'onion',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-12'
+		},
+		{
+			id: 'stale-week-checked',
+			name: 'onion',
+			quantity: 1,
+			unit: 'each',
+			checked: true,
+			sourceKey: 'week:2026-10-12'
+		}
+	);
+	// Week 45: active planned week + trailing manual unchecked item placed after checked history
+	multiWeekKitchen.meals.push({
+		id: 'active-friday',
+		date: '2026-10-23',
+		slot: 'Dinner',
+		recipeId: recipe.id,
+		servings: 2
+	});
+	multiWeekKitchen.shopping.push(
+		{
+			id: 'active-carrot',
+			name: 'carrot',
+			quantity: 4,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'manual-unchecked-after-checked',
+			name: 'coffee beans',
+			quantity: 1,
+			unit: 'lb',
+			checked: false
+		}
+	);
+
+	const reconciled45 = applyButlerCommands(multiWeekKitchen, [pantryCommand], now).state;
+	assert.equal(
+		reconciled45.shopping.some((item) => item.id === 'stale-week-unchecked'),
+		false
+	);
+	assert.equal(
+		reconciled45.shopping.some((item) => item.id === 'stale-week-checked' && item.checked),
+		true
+	);
+	assert.equal(
+		reconciled45.shopping.filter((item) => item.id.startsWith('hist-checked-')).length,
+		43
+	);
+	assert.equal(
+		reconciled45.shopping.find(
+			(item) => item.sourceKey === 'week:2026-10-19' && item.name === 'carrot'
+		)?.quantity,
+		1
+	);
+	const firstChecked = reconciled45.shopping.findIndex((item) => item.checked);
+	const lastUnchecked = reconciled45.shopping.findLastIndex((item) => !item.checked);
+	assert.ok(firstChecked > lastUnchecked);
+
+	for (let warmup = 0; warmup < 5; warmup++) {
+		applyButlerCommands(multiWeekKitchen, [pantryCommand], now);
+	}
+	const durationsMs: number[] = [];
+	for (let sample = 0; sample < 25; sample++) {
+		const startedAt = performance.now();
+		applyButlerCommands(multiWeekKitchen, [pantryCommand], now);
+		durationsMs.push(performance.now() - startedAt);
+	}
+	durationsMs.sort((a, b) => a - b);
+	const p50Ms = durationsMs[Math.floor(durationsMs.length / 2)];
+	assert.ok(
+		p50Ms < 50,
+		`Expected 45-week Butler pantry refresh p50 < 50ms, got ${p50Ms.toFixed(2)}ms`
 	);
 });
 
