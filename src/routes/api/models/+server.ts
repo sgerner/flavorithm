@@ -48,9 +48,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 					'chatgpt_account_not_found'
 				);
 			}
-			const catalogPromise = getPublicModelCatalog(globalThis.fetch, request?.signal).catch(
-				() => null
-			);
+			const catalogPromise = getPublicModelCatalog(fetch).catch(() => null);
 			const result = await withChatGPTConnection(
 				targetUserId,
 				targetAccountId,
@@ -59,7 +57,9 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 					resolveChatGPTModelCatalog(
 						connection.accessToken,
 						connection.fetcher,
-						() => catalogPromise
+						() => catalogPromise,
+						undefined,
+						request?.signal
 					),
 				{ sharedHost: usingHostAI }
 			);
@@ -72,7 +72,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 				headers: { 'cache-control': 'no-store' }
 			});
 		}
-		return Response.json(await getPublicModelCatalog(globalThis.fetch, request?.signal), {
+		return Response.json(await getPublicModelCatalog(fetch, request?.signal), {
 			headers: { 'cache-control': 'private, max-age=3600' }
 		});
 	} catch (error) {

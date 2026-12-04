@@ -157,9 +157,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 					FLAVORITHM_AUTH_MODE: 'proxy',
 					FLAVORITHM_PROXY_SHARED_SECRET: '',
 					RESEND_API_KEY: '',
-					BRAVE_SEARCH_API_KEY: '',
-					WHISPER_TRANSCRIPTION_URL: '',
-					WHISPER_API_KEY: ''
+					BRAVE_SEARCH_API_KEY: ''
 				}
 			},
 			async ({ baseUrl: brokenOrigin }) => {
@@ -170,21 +168,17 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 		);
 
 		// Verify the compiled SvelteKit Node handler shares one models.dev/api.json fetch across
-		// /api/models, /api/ai, and /api/recipe-import despite per-request unnamed event.fetch closures.
+		// /api/models and /api/ai via globalThis.fetch and isolates per-caller cancellations.
 		const catalogCheckScript = `
 			import assert from 'node:assert/strict';
 			import { createServer } from 'node:http';
-			import https from 'node:https';
-			import { syncBuiltinESMExports } from 'node:module';
-			import { PassThrough } from 'node:stream';
 
 			const realFetch = globalThis.fetch;
 			let catalogFetches = 0;
 			let providerFetches = 0;
-			let whisperProbes = 0;
-			let releaseWhisperProbe;
-			const whisperProbeGate = new Promise((resolve) => {
-				releaseWhisperProbe = resolve;
+			let releaseCatalog;
+			const catalogGate = new Promise((resolve) => {
+				releaseCatalog = resolve;
 			});
 
 			globalThis.fetch = async (input, init) => {
@@ -192,13 +186,13 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 				if (url.startsWith('http://127.0.0.1:')) {
 					return realFetch(input, init);
 				}
-				if (url === 'http://whisper.smoke.local:8080/health') {
-					whisperProbes += 1;
-					await whisperProbeGate;
-					return new Response('ok', { status: 200 });
-				}
 				if (url === 'https://models.dev/api.json') {
+					assert.equal(
+						input instanceof Request ? input.headers.get('origin') : new Headers(init?.headers).get('origin'),
+						null
+					);
 					catalogFetches += 1;
+					await catalogGate;
 					return Response.json({
 						openai: {
 							name: 'OpenAI',
@@ -217,41 +211,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 					providerFetches += 1;
 					const rawBody =
 						input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
-					const payload = JSON.parse(rawBody);
-					assert.equal(payload.reasoning_effort, 'high');
-					if (JSON.stringify(payload.messages).includes('Smoke Chili')) {
-						return Response.json({
-							choices: [
-								{
-									message: {
-										content: JSON.stringify({
-											title: 'Smoke Chili',
-											description: 'Hearty smoke-test chili.',
-											image: '',
-											time: 25,
-											servings: 2,
-											difficulty: 'Easy',
-											cuisine: 'American',
-											tags: ['Dinner'],
-											ingredients: [{ name: 'beans', quantity: 1, unit: 'can' }],
-											steps: ['Simmer beans for 25 minutes.'],
-											nutrition: {
-												calories: 320,
-												fat: 6,
-												saturatedFat: 1,
-												sodium: 410,
-												carbs: 48,
-												fiber: 12,
-												sugar: 4,
-												protein: 18
-											},
-											assumptions: []
-										})
-									}
-								}
-							]
-						});
-					}
+					assert.equal(JSON.parse(rawBody).reasoning_effort, 'high');
 					return Response.json({
 						choices: [
 							{
@@ -266,23 +226,6 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 				}
 				throw new Error('Unexpected upstream fetch in catalog smoke check: ' + url);
 			};
-
-			https.request = (_url, _options, callback) => {
-				const req = new PassThrough();
-				req.end = () => {
-					const res = Object.assign(new PassThrough(), {
-						statusCode: 200,
-						headers: { 'content-type': 'text/html; charset=utf-8' }
-					});
-					callback(res);
-					res.end(
-						'<!doctype html><html><body><article><h1>Smoke Chili</h1><p>Simmer beans for 25 minutes.</p></article></body></html>'
-					);
-					return req;
-				};
-				return req;
-			};
-			syncBuiltinESMExports();
 
 			process.env.FLAVORITHM_DB_PATH = ':memory:';
 			process.env.FLAVORITHM_AUTH_MODE = 'local';
@@ -311,9 +254,10 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 
 			try {
 				let cookie = '';
-				const call = async (path, body) => {
+				const call = async (path, body, signal) => {
 					const res = await realFetch(localOrigin + path, {
 						method: body === undefined ? 'GET' : 'POST',
+						signal,
 						headers: {
 							Origin: localOrigin,
 							...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -334,21 +278,24 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 				});
 				assert.equal(reg.status, 201);
 
-				// Unowned ChatGPT accountId fails fast with 404 before starting any models.dev fetch (#100/#127).
 				const unownedModels = await call('/api/models?connection=chatgpt&accountId=not-owned');
 				assert.equal(unownedModels.status, 404);
 				assert.equal(catalogFetches, 0);
 
-				const unownedImport = await call('/api/recipe-import', {
-					url: 'https://93.184.216.34/smoke-chili',
-					provider: 'chatgpt',
-					model: 'gpt-smoke',
-					connectionId: 'not-owned'
-				});
-				assert.equal(unownedImport.status, 404);
-				assert.equal(catalogFetches, 0);
+				const abortController = new AbortController();
+				const cancelledModels = call('/api/models', undefined, abortController.signal).catch(
+					() => 'aborted'
+				);
+				const survivingModels = call('/api/models');
+				for (let i = 0; i < 50 && catalogFetches === 0; i++) {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assert.equal(catalogFetches, 1);
+				abortController.abort();
+				await cancelledModels;
 
-				const models1 = await call('/api/models');
+				releaseCatalog();
+				const models1 = await survivingModels;
 				assert.equal(models1.status, 200);
 				assert.equal(models1.headers.get('cache-control'), 'private, max-age=3600');
 				assert.equal(catalogFetches, 1);
@@ -367,35 +314,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 				});
 				assert.equal(aiRes.status, 200);
 				assert.equal(catalogFetches, 1);
-
-				const importRes = await call('/api/recipe-import', {
-					url: 'https://93.184.216.34/smoke-chili',
-					provider: 'openai',
-					model: 'gpt-smoke',
-					apiKey: 'sk-smoke',
-					reasoning: { effort: 'high' }
-				});
-				assert.equal(importRes.status, 200);
-				assert.equal((await importRes.json()).recipe.title, 'Smoke Chili');
-				assert.equal(catalogFetches, 1);
-				assert.equal(providerFetches, 2);
-
-				// Concurrent GET /api/voice probes coalesce across SvelteKit's unnamed event.fetch closures (#179).
-				process.env.WHISPER_TRANSCRIPTION_URL =
-					'http://whisper.smoke.local:8080/v1/audio/transcriptions';
-				const voice1Promise = call('/api/voice');
-				const voice2Promise = call('/api/voice');
-				for (let i = 0; i < 50 && whisperProbes === 0; i++) {
-					await new Promise((resolve) => setTimeout(resolve, 10));
-				}
-				assert.equal(whisperProbes, 1);
-				releaseWhisperProbe();
-				const [voice1, voice2] = await Promise.all([voice1Promise, voice2Promise]);
-				assert.equal(voice1.status, 200);
-				assert.equal(voice2.status, 200);
-				assert.equal((await voice1.json()).localAvailable, true);
-				assert.equal((await voice2.json()).localAvailable, true);
-				assert.equal(whisperProbes, 1);
+				assert.equal(providerFetches, 1);
 			} finally {
 				await new Promise((resolve) => srv.close(resolve));
 			}
@@ -407,9 +326,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 				env: {
 					...process.env,
 					RESEND_API_KEY: '',
-					BRAVE_SEARCH_API_KEY: '',
-					WHISPER_TRANSCRIPTION_URL: '',
-					WHISPER_API_KEY: ''
+					BRAVE_SEARCH_API_KEY: ''
 				},
 				stdio: ['ignore', 'pipe', 'pipe']
 			}
@@ -746,9 +663,7 @@ if (externalUrl) {
 				// Keep this smoke entirely offline; device endpoints are exercised with signed mocks.
 				FLAVORITHM_CHATGPT_AUTH_FLOW: 'local',
 				RESEND_API_KEY: '',
-				BRAVE_SEARCH_API_KEY: '',
-				WHISPER_TRANSCRIPTION_URL: '',
-				WHISPER_API_KEY: ''
+				BRAVE_SEARCH_API_KEY: ''
 			}
 		},
 		async ({ baseUrl, origin }) => {

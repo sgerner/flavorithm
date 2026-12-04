@@ -133,10 +133,9 @@ export const POST: RequestHandler = async (event) => {
 						{
 							accessToken: resolved.accessToken,
 							codex: resolved.codex,
-							catalogFetcher: globalThis.fetch
+							catalogFetcher: event.fetch
 						},
 						event.request.signal,
-						globalThis.fetch,
 						consumeQuotaOnce
 					),
 				{ sharedHost: usingHostAI }
@@ -157,7 +156,6 @@ export const POST: RequestHandler = async (event) => {
 				undefined,
 				undefined,
 				event.request.signal,
-				globalThis.fetch,
 				consumeQuotaOnce
 			),
 			{
