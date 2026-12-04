@@ -1,4 +1,4 @@
-import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types';
+import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types';
 import {
 	buildShoppingList,
 	dateOrdinal,
@@ -12,6 +12,7 @@ import {
 } from './domain.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
+import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
 	normalizeName,
@@ -1667,6 +1668,30 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 	'protein'
 ];
 
+function withPreferencesRatings(
+	preferences: Preferences,
+	ratings: Record<string, number> | undefined
+): Preferences {
+	const { ratings: _prevRatings, ...rest } = preferences;
+	return ratings && Object.keys(ratings).length > 0 ? { ...rest, ratings } : rest;
+}
+
+function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
+	for (const key of [
+		'source',
+		'provenance',
+		'importNotes',
+		'nutritionStale',
+		'rating',
+		'saved',
+		'sampleSaved',
+		'hidden'
+	] as const) {
+		if (recipe[key] === undefined) delete recipe[key];
+	}
+	return recipe;
+}
+
 /**
  * Insert or update a recipe, track provenance, nutrition staleness, and ratings, and refresh
  * affected weekly and existing single-recipe shopping scopes.
@@ -1674,7 +1699,21 @@ const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
 export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Date()): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
-	const updated = promoteSampleBookmark(cloneRecipe(recipe));
+	const updated = stripUndefinedRecipeOptionals(promoteSampleBookmark(cloneRecipe(recipe)));
+	if (previous) {
+		if (recipe.saved === undefined && previous.saved !== undefined) {
+			updated.saved = previous.saved;
+		}
+		if (recipe.source === undefined && previous.source !== undefined) {
+			updated.source = previous.source;
+		}
+		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
+			updated.importNotes = [...previous.importNotes];
+		}
+		if (recipe.hidden === undefined && previous.hidden !== undefined) {
+			updated.hidden = previous.hidden;
+		}
+	}
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
@@ -1693,19 +1732,28 @@ export function upsertRecipe(state: AppState, recipe: Recipe, now: Date = new Da
 	} else if (previous?.nutritionStale) {
 		updated.nutritionStale = true;
 	}
+	let preferences = state.preferences;
+	if (recipe.rating !== undefined) {
+		const nextRatings = applyRecipeRating(
+			updated,
+			state.preferences.ratings,
+			recipe.rating > 0 ? recipe.rating : undefined
+		);
+		preferences = withPreferencesRatings(state.preferences, nextRatings);
+	} else if (previous) {
+		const existingRating = previous.rating ?? state.preferences.ratings?.[updated.id];
+		if (existingRating !== undefined && existingRating > 0) {
+			const nextRatings = applyRecipeRating(updated, state.preferences.ratings, existingRating);
+			preferences = withPreferencesRatings(state.preferences, nextRatings);
+		} else {
+			delete updated.rating;
+		}
+	} else {
+		delete updated.rating;
+	}
 	const recipes = previous
 		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
 		: [...state.recipes, updated];
-	const preferences =
-		updated.rating !== undefined
-			? {
-					...state.preferences,
-					ratings: {
-						...state.preferences.ratings,
-						[updated.id]: updated.rating
-					}
-				}
-			: state.preferences;
 
 	let next: AppState = { ...state, recipes, preferences };
 	const plannedMealDates = next.meals
@@ -1741,7 +1789,7 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 	if (state.preferences.ratings && recipeId in state.preferences.ratings) {
 		const ratings = { ...state.preferences.ratings };
 		delete ratings[recipeId];
-		preferences = { ...state.preferences, ratings };
+		preferences = withPreferencesRatings(state.preferences, ratings);
 	}
 	return refreshWeeks({ ...state, recipes, meals, shopping, preferences }, weeksToRefresh, safeNow);
 }
