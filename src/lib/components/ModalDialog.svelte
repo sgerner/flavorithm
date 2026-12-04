@@ -7,6 +7,7 @@
 
 	let {
 		onclose,
+		onescape,
 		label,
 		labelledBy,
 		closeLabel = CLOSE_DIALOG_LABEL,
@@ -20,6 +21,7 @@
 		children
 	}: {
 		onclose: () => void;
+		onescape?: (event: KeyboardEvent) => void;
 		label?: string;
 		labelledBy?: string;
 		closeLabel?: string;
@@ -36,6 +38,10 @@
 	function handleKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape' && !event.defaultPrevented) {
 			event.stopPropagation();
+			if (onescape) {
+				onescape(event);
+				return;
+			}
 			event.preventDefault();
 			onclose();
 		}

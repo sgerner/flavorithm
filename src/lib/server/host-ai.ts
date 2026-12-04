@@ -1,7 +1,7 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { CODEX_CLIENT_ID } from './codex-device.ts';
 import { ApiError, getDatabase } from '#lib/server/db.ts';
-import { getChatGPTAccount } from './oauth-storage.ts';
+import { canDecryptChatGPTCredentials, getChatGPTAccount } from './oauth-storage.ts';
 
 const db = getDatabase();
 db.exec(`CREATE TABLE IF NOT EXISTS host_ai (
@@ -31,7 +31,8 @@ export function getHostAI() {
 	if (
 		!account?.credentialEnvelope ||
 		account.clientId !== CODEX_CLIENT_ID ||
-		!account.scopes.includes('codex.subscription')
+		!account.scopes.includes('codex.subscription') ||
+		!canDecryptChatGPTCredentials(account)
 	)
 		return null;
 	return { userId: row.user_id, accountId: row.account_id, model: row.model };
@@ -46,7 +47,8 @@ export function configureHostAI(userId: string, accountId?: string, model?: stri
 	if (
 		!account?.credentialEnvelope ||
 		account.clientId !== CODEX_CLIENT_ID ||
-		!account.scopes.includes('codex.subscription')
+		!account.scopes.includes('codex.subscription') ||
+		!canDecryptChatGPTCredentials(account)
 	)
 		throw new ApiError(400, 'Connect a Codex device-code account first.');
 	if (!model?.trim() || model.length > 200) throw new ApiError(400, 'Choose a host model first.');

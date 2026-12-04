@@ -303,6 +303,12 @@ test('clearing a rating deletes keys across recipe, preferences, discovery, offl
 	assert.equal(target.id in (afterClear.preferences.ratings ?? {}), false);
 	assert.equal(afterClear.recipes[1]?.rating, 3);
 	assert.equal(afterClear.preferences.ratings?.[secondary.id], 3);
+
+	// Clearing the last remaining rating omits ratings map (returns undefined) and treats <= 0 as clear
+	const finalTarget = structuredClone(afterClear.recipes[1]!);
+	const emptiedRatings = applyRecipeRating(finalTarget, afterClear.preferences.ratings, 0);
+	assert.equal('rating' in finalTarget, false);
+	assert.equal(emptiedRatings, undefined);
 });
 
 test('parseNutritionEstimate validates all eight flat NutritionSchema fields and rejects nested or malformed values', () => {
@@ -401,6 +407,7 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 		{
 			...baseMods,
 			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
+			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopIcon },
 			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
 		}
 	);
