@@ -279,8 +279,10 @@ function isFastValidKitchenState(value: unknown): boolean {
 		}
 	}
 	if (!Array.isArray(value.recipes) || value.recipes.length > MAX_RECIPES) return false;
-	for (let i = 0; i < value.recipes.length; i += 1) {
-		if (!isFastValidRecipe(value.recipes[i])) return false;
+	if (!validatedImmutableRecipes.has(value.recipes)) {
+		for (let i = 0; i < value.recipes.length; i += 1) {
+			if (!isFastValidRecipe(value.recipes[i])) return false;
+		}
 	}
 	if (!Array.isArray(value.meals) || value.meals.length > 1_000) return false;
 	for (let i = 0; i < value.meals.length; i += 1) {
@@ -521,84 +523,86 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 		}
 	}
 	if (!Array.isArray(value.recipes) || value.recipes.length > MAX_RECIPES) return false;
-	for (let i = 0; i < value.recipes.length; i += 1) {
-		const recipe = value.recipes[i];
-		if (
-			!isPlainObject(recipe) ||
-			!hasExactOptionalKeys(recipe, RECIPE_REQ, RECIPE_OPT, cleanProto) ||
-			!isBoundedString(recipe.id, 1, 100) ||
-			!isAlreadyTrimmedString(recipe.title, 1, 200) ||
-			!isBoundedString(recipe.description, 0, 10_000) ||
-			typeof recipe.image !== 'string' ||
-			!(isFastPublicUrl(recipe.image) || COVER_PATH.test(recipe.image)) ||
-			!isBoundedNumber(recipe.time, 0, 100_000) ||
-			!isBoundedNumber(recipe.servings, 1, 10_000) ||
-			!isBoundedString(recipe.difficulty, 0, 80) ||
-			!isBoundedString(recipe.cuisine, 0, 100)
-		) {
-			return false;
-		}
-		if (!Array.isArray(recipe.tags) || recipe.tags.length > 100) return false;
-		for (let j = 0; j < recipe.tags.length; j += 1) {
-			if (!isBoundedString(recipe.tags[j], 0, 100)) return false;
-		}
-		if (!Array.isArray(recipe.ingredients) || recipe.ingredients.length > 250) return false;
-		for (let j = 0; j < recipe.ingredients.length; j += 1) {
-			const ing = recipe.ingredients[j];
+	if (!validatedImmutableRecipes.has(value.recipes)) {
+		for (let i = 0; i < value.recipes.length; i += 1) {
+			const recipe = value.recipes[i];
 			if (
-				!isPlainObject(ing) ||
-				!hasExactOptionalKeys(ing, ING_REQ, EMPTY_KEYS, cleanProto) ||
-				!isAlreadyTrimmedString(ing.name, 1, 200) ||
-				!isBoundedNumber(ing.quantity, 0, 1_000_000) ||
-				!isBoundedString(ing.unit, 0, 40)
+				!isPlainObject(recipe) ||
+				!hasExactOptionalKeys(recipe, RECIPE_REQ, RECIPE_OPT, cleanProto) ||
+				!isBoundedString(recipe.id, 1, 100) ||
+				!isAlreadyTrimmedString(recipe.title, 1, 200) ||
+				!isBoundedString(recipe.description, 0, 10_000) ||
+				typeof recipe.image !== 'string' ||
+				!(isFastPublicUrl(recipe.image) || COVER_PATH.test(recipe.image)) ||
+				!isBoundedNumber(recipe.time, 0, 100_000) ||
+				!isBoundedNumber(recipe.servings, 1, 10_000) ||
+				!isBoundedString(recipe.difficulty, 0, 80) ||
+				!isBoundedString(recipe.cuisine, 0, 100)
 			) {
 				return false;
 			}
-		}
-		if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
-		for (let j = 0; j < recipe.steps.length; j += 1) {
-			if (!isBoundedString(recipe.steps[j], 0, 10_000)) return false;
-		}
-		const n = recipe.nutrition;
-		if (
-			!isPlainObject(n) ||
-			!hasExactOptionalKeys(n, NUTRITION_REQ, EMPTY_KEYS, cleanProto) ||
-			!isBoundedNumber(n.calories, 0, 1_000_000) ||
-			!isBoundedNumber(n.fat, 0, 1_000_000) ||
-			!isBoundedNumber(n.saturatedFat, 0, 1_000_000) ||
-			!isBoundedNumber(n.sodium, 0, 1_000_000) ||
-			!isBoundedNumber(n.carbs, 0, 1_000_000) ||
-			!isBoundedNumber(n.fiber, 0, 1_000_000) ||
-			!isBoundedNumber(n.sugar, 0, 1_000_000) ||
-			!isBoundedNumber(n.protein, 0, 1_000_000)
-		) {
-			return false;
-		}
-		if (recipe.source !== undefined && !isFastPublicUrl(recipe.source)) return false;
-		if (recipe.sourceName !== undefined && !isAlreadyTrimmedString(recipe.sourceName, 1, 200)) {
-			return false;
-		}
-		if (
-			recipe.provenance !== undefined &&
-			recipe.provenance !== 'web-import' &&
-			recipe.provenance !== 'ai-generated' &&
-			recipe.provenance !== 'manual'
-		) {
-			return false;
-		}
-		if (recipe.importNotes !== undefined) {
-			if (!Array.isArray(recipe.importNotes) || recipe.importNotes.length > 30) return false;
-			for (let j = 0; j < recipe.importNotes.length; j += 1) {
-				if (!isAlreadyTrimmedString(recipe.importNotes[j], 1, 300)) return false;
+			if (!Array.isArray(recipe.tags) || recipe.tags.length > 100) return false;
+			for (let j = 0; j < recipe.tags.length; j += 1) {
+				if (!isBoundedString(recipe.tags[j], 0, 100)) return false;
 			}
+			if (!Array.isArray(recipe.ingredients) || recipe.ingredients.length > 250) return false;
+			for (let j = 0; j < recipe.ingredients.length; j += 1) {
+				const ing = recipe.ingredients[j];
+				if (
+					!isPlainObject(ing) ||
+					!hasExactOptionalKeys(ing, ING_REQ, EMPTY_KEYS, cleanProto) ||
+					!isAlreadyTrimmedString(ing.name, 1, 200) ||
+					!isBoundedNumber(ing.quantity, 0, 1_000_000) ||
+					!isBoundedString(ing.unit, 0, 40)
+				) {
+					return false;
+				}
+			}
+			if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
+			for (let j = 0; j < recipe.steps.length; j += 1) {
+				if (!isBoundedString(recipe.steps[j], 0, 10_000)) return false;
+			}
+			const n = recipe.nutrition;
+			if (
+				!isPlainObject(n) ||
+				!hasExactOptionalKeys(n, NUTRITION_REQ, EMPTY_KEYS, cleanProto) ||
+				!isBoundedNumber(n.calories, 0, 1_000_000) ||
+				!isBoundedNumber(n.fat, 0, 1_000_000) ||
+				!isBoundedNumber(n.saturatedFat, 0, 1_000_000) ||
+				!isBoundedNumber(n.sodium, 0, 1_000_000) ||
+				!isBoundedNumber(n.carbs, 0, 1_000_000) ||
+				!isBoundedNumber(n.fiber, 0, 1_000_000) ||
+				!isBoundedNumber(n.sugar, 0, 1_000_000) ||
+				!isBoundedNumber(n.protein, 0, 1_000_000)
+			) {
+				return false;
+			}
+			if (recipe.source !== undefined && !isFastPublicUrl(recipe.source)) return false;
+			if (recipe.sourceName !== undefined && !isAlreadyTrimmedString(recipe.sourceName, 1, 200)) {
+				return false;
+			}
+			if (
+				recipe.provenance !== undefined &&
+				recipe.provenance !== 'web-import' &&
+				recipe.provenance !== 'ai-generated' &&
+				recipe.provenance !== 'manual'
+			) {
+				return false;
+			}
+			if (recipe.importNotes !== undefined) {
+				if (!Array.isArray(recipe.importNotes) || recipe.importNotes.length > 30) return false;
+				for (let j = 0; j < recipe.importNotes.length; j += 1) {
+					if (!isAlreadyTrimmedString(recipe.importNotes[j], 1, 300)) return false;
+				}
+			}
+			if (recipe.nutritionStale !== undefined && typeof recipe.nutritionStale !== 'boolean') {
+				return false;
+			}
+			if (recipe.rating !== undefined && !isBoundedNumber(recipe.rating, 0, 5)) return false;
+			if (recipe.saved !== undefined && typeof recipe.saved !== 'boolean') return false;
+			if (recipe.sampleSaved !== undefined && typeof recipe.sampleSaved !== 'boolean') return false;
+			if (recipe.hidden !== undefined && typeof recipe.hidden !== 'boolean') return false;
 		}
-		if (recipe.nutritionStale !== undefined && typeof recipe.nutritionStale !== 'boolean') {
-			return false;
-		}
-		if (recipe.rating !== undefined && !isBoundedNumber(recipe.rating, 0, 5)) return false;
-		if (recipe.saved !== undefined && typeof recipe.saved !== 'boolean') return false;
-		if (recipe.sampleSaved !== undefined && typeof recipe.sampleSaved !== 'boolean') return false;
-		if (recipe.hidden !== undefined && typeof recipe.hidden !== 'boolean') return false;
 	}
 	if (!Array.isArray(value.meals) || value.meals.length > 1_000) return false;
 	for (let i = 0; i < value.meals.length; i += 1) {
@@ -742,6 +746,12 @@ function cloneNormalizedState(state: AppState): AppState {
 				: {})
 		}
 	};
+}
+
+export const validatedImmutableRecipes = new WeakSet<readonly unknown[]>();
+
+export function isStrictlyNormalizedKitchenState(value: unknown): value is AppState {
+	return !isKitchenValidationSpied() && isFastStrictlyNormalizedKitchenState(value);
 }
 
 const rawZodSafeParse = appStateSchema.safeParse.bind(appStateSchema);
