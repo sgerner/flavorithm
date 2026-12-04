@@ -204,9 +204,12 @@
 		type DietValue
 	} from '#lib/discovery.ts';
 	import {
+		buildRecipeFacetPickerOptions,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
+		createRecipeSortState,
 		DEFAULT_RECIPE_FILTER,
+		filterRecipes,
 		finalizeManualRecipe,
 		formatRecipeShareText,
 		hasActiveRecipeFilters,
@@ -214,11 +217,20 @@
 		insertRecipes,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
+		normalizeRecipeFacetKey,
 		observeFilterTabsOverflow,
+		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
 		resetRecipeFilterState,
 		scrollActiveFilterTab,
-		sharePlainText
+		sharePlainText,
+		sortRecipes,
+		toggleRecipeCuisineFilter,
+		toggleRecipeTagFilter,
+		visibleRecipesForView,
+		type RecipeSortMode,
+		type RecipeView,
+		type RecipeViewSortState
 	} from '#lib/recipe-collection.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import MobileDrawer from '#lib/components/MobileDrawer.svelte';
@@ -229,6 +241,7 @@
 	} from '#lib/aria-labels.ts';
 	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
+	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
 	import { applyButlerCommands } from '#lib/butler.ts';
 	import {
@@ -364,6 +377,9 @@
 	let showHiddenRecipes = $state(false);
 	let hasSearchedOnline = $state(false);
 	let hideConflictingRecipes = $state(false);
+	let selectedTags = $state<string[]>([]);
+	let selectedCuisine = $state('');
+	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
 	let lastActivePill = $state<'filter' | 'hidden' | 'hide-conflicts'>('filter');
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
@@ -373,6 +389,8 @@
 			filter,
 			query,
 			showHiddenRecipes,
+			tags: selectedTags,
+			cuisine: selectedCuisine,
 			hideConflictingRecipes:
 				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
 		})
@@ -428,8 +446,76 @@
 		filter = next.filter;
 		query = next.query;
 		showHiddenRecipes = next.showHiddenRecipes;
+		selectedTags = next.tags;
+		selectedCuisine = next.cuisine;
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		announceRecipeFilter(false);
+	}
+	function ensureRecipeBrowseView(fallbackView: RecipeView = 'discover') {
+		if (page !== 'discover' && page !== 'saved') {
+			page = fallbackView;
+		}
+	}
+	function selectFacetOption(optionId: string) {
+		if (optionId === 'all') {
+			selectedTags = [];
+			selectedCuisine = '';
+			announceRecipeFilter(false);
+			return;
+		}
+		const match = facetPickerOptions.find((item) => item.id === optionId);
+		if (!match) return;
+		if (optionId.startsWith('cuisine:')) {
+			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, match.label, true);
+		} else if (optionId.startsWith('tag:')) {
+			selectedTags = toggleRecipeTagFilter(selectedTags, match.label, true);
+		}
+		announceRecipeFilter(false);
+	}
+	function applyTagBadge(tag: string, fromDetail = false) {
+		const closingDetail = fromDetail || selected !== null;
+		const wasHidden = Boolean(selected?.hidden);
+		if (closingDetail) {
+			closeRecipeDetail();
+			ensureRecipeBrowseView('discover');
+			if (wasHidden) showHiddenRecipes = true;
+			selectedTags = toggleRecipeTagFilter(selectedTags, tag, false);
+			announceRecipeFilter(false);
+			return;
+		}
+		ensureRecipeBrowseView('discover');
+		selectedTags = toggleRecipeTagFilter(selectedTags, tag, true);
+		announceRecipeFilter(false);
+	}
+	function applyCuisineBadge(cuisine: string, fromDetail = false) {
+		const closingDetail = fromDetail || selected !== null;
+		const wasHidden = Boolean(selected?.hidden);
+		if (closingDetail) {
+			closeRecipeDetail();
+			ensureRecipeBrowseView('discover');
+			if (wasHidden) showHiddenRecipes = true;
+			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, false);
+			announceRecipeFilter(false);
+			return;
+		}
+		ensureRecipeBrowseView('discover');
+		selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, true);
+		announceRecipeFilter(false);
+	}
+	function removeTagFilter(tag: string) {
+		const targetKey = normalizeRecipeFacetKey(tag);
+		selectedTags = selectedTags.filter((entry) => normalizeRecipeFacetKey(entry) !== targetKey);
+		announceRecipeFilter(false);
+	}
+	function isTagActive(tag: string): boolean {
+		const targetKey = normalizeRecipeFacetKey(tag);
+		return Boolean(
+			targetKey && selectedTags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey)
+		);
+	}
+	function isCuisineActive(cuisine: string): boolean {
+		const targetKey = normalizeRecipeFacetKey(cuisine);
+		return Boolean(targetKey && normalizeRecipeFacetKey(selectedCuisine) === targetKey);
 	}
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
@@ -1309,6 +1395,28 @@
 				)
 			: []
 	);
+	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
+	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
+	let visibleViewRecipes = $derived(
+		visibleRecipesForView(kitchen.recipes, activeView, showHiddenRecipes)
+	);
+	let facetPickerOptions = $derived(
+		buildRecipeFacetPickerOptions(visibleViewRecipes, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
+	);
+	let activeFacetCount = $derived((selectedCuisine.trim() ? 1 : 0) + selectedTags.length);
+	let facetPickerValue = $derived(
+		activeFacetCount === 1
+			? selectedCuisine.trim()
+				? `cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`
+				: `tag:${normalizeRecipeFacetKey(selectedTags[0] ?? '')}`
+			: ''
+	);
+	let facetPickerFallback = $derived(
+		activeFacetCount > 1 ? `${activeFacetCount} filters active` : ''
+	);
 	let rankedPickerRecipes = $derived(
 		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences, new Date(), {
 			includeConflicts: true
@@ -1317,44 +1425,75 @@
 	let recipes = $derived.by(() => {
 		const shouldHideConflicts =
 			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
-		const matches = kitchen.recipes.filter(
-			(r) =>
-				(page !== 'saved' || r.saved) &&
-				(showHiddenRecipes || !r.hidden) &&
-				(!shouldHideConflicts || !evaluateRecipeConflicts(r, kitchen.preferences).hasConflict) &&
-				(!query ||
-					`${r.title} ${r.cuisine} ${r.tags.join(' ')}`
-						.toLowerCase()
-						.includes(query.toLowerCase())) &&
-				(filter !== 'Quick & easy' || r.time <= 30) &&
-				(filter !== 'Plant-powered' || r.tags.some((t) => /vegetarian|vegan|plant/i.test(t))) &&
-				(filter !== 'Comfort food' || r.tags.some((t) => /comfort/i.test(t))) &&
-				(filter !== 'High protein' || (!r.nutritionStale && r.nutrition.protein >= 25))
-		);
+		const baseMatches = filterRecipes(kitchen.recipes, activeView, {
+			filter,
+			query,
+			showHiddenRecipes,
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		});
+		const matches = shouldHideConflicts
+			? baseMatches.filter(
+					(recipe) => !evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
+				)
+			: baseMatches;
 		if (filter === PANTRY_FILTER) {
-			return rankPantryRecipes(
+			const rankedPantry = rankPantryRecipes(
 				matches,
 				kitchen.pantry,
 				kitchen.preferences,
 				activePriorityPantry.length ? activePriorityPantry : undefined
 			);
+			if (activeSort === 'recommended') return rankedPantry;
+			const pantryIds = new Set(rankedPantry.map((item) => item.id));
+			return sortRecipes(
+				matches.filter((item) => pantryIds.has(item.id)),
+				activeSort,
+				{ preferences: kitchen.preferences }
+			);
 		}
-		return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
-			includeConflicts: true
+		if (activeSort === 'recommended') {
+			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+				includeConflicts: true
+			});
+		}
+		return sortRecipes(matches, activeSort, {
+			preferences: kitchen.preferences
 		});
 	});
 	let recipeCardLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateSave = createLabelDisambiguator();
 		const disambiguateTitle = createLabelDisambiguator();
-		const map = new Map<string, { open: string; save: string; titleAria?: string }>();
+		const disambiguateCuisine = createLabelDisambiguator();
+		const disambiguateTag = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				open: string;
+				save: string;
+				titleAria?: string;
+				cuisine?: string;
+				tags: string[];
+			}
+		>();
 		for (const recipe of recipes) {
 			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
 			const titleLabel = disambiguateTitle(cleanTitle);
+			const cleanCuisine = normalizeLabelPart(recipe.cuisine);
 			map.set(recipe.id, {
 				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
 				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
-				titleAria: titleLabel === cleanTitle ? undefined : titleLabel
+				titleAria: titleLabel === cleanTitle ? undefined : titleLabel,
+				cuisine: cleanCuisine
+					? disambiguateCuisine(prefixSafeLabel(cleanCuisine, 'cuisine filter', cleanTitle))
+					: undefined,
+				tags: recipe.tags.map((tag) => {
+					const cleanTag = normalizeLabelPart(tag);
+					return cleanTag
+						? disambiguateTag(prefixSafeLabel(cleanTag, 'tag filter', cleanTitle))
+						: '';
+				})
 			});
 		}
 		return map;
@@ -3908,6 +4047,8 @@
 			page = 'discover';
 			priorityPantryIds = [];
 			filter = 'For you';
+			selectedTags = [];
+			selectedCuisine = '';
 			notify('Recipes generated.');
 		} catch (e) {
 			if (current.signal.aborted) {
@@ -4442,6 +4583,8 @@
 			priorityPantryIds = [];
 			query = '';
 			filter = 'For you';
+			selectedTags = [];
+			selectedCuisine = '';
 			notify(
 				saved.nutritionStale && !hasZeroNutrition(saved.nutrition)
 					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
@@ -5235,6 +5378,8 @@
 		prompt = `${prefix}${names.join(', ').slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
+		selectedTags = [];
+		selectedCuisine = '';
 		lastActivePill = 'filter';
 		filter = PANTRY_FILTER;
 		navigate('discover');
@@ -5263,6 +5408,8 @@
 		}
 		priorityPantryIds = [];
 		query = '';
+		selectedTags = [];
+		selectedCuisine = '';
 		lastActivePill = 'filter';
 		filter = PANTRY_FILTER;
 		navigate('discover');
@@ -5827,6 +5974,8 @@
 		const previousPage = page;
 		const previousQuery = query;
 		const previousFilter = filter;
+		const previousTags = [...selectedTags];
+		const previousCuisine = selectedCuisine;
 		const applied = applyImportedRecipeSave(
 			$state.snapshot(kitchen),
 			$state.snapshot(importSession),
@@ -5843,6 +5992,8 @@
 		page = 'saved';
 		query = '';
 		filter = 'For you';
+		selectedTags = [];
+		selectedCuisine = '';
 		notify(
 			applied.saved.nutritionStale
 				? 'Recipe saved to your collection. Refresh its nutrition estimate.'
@@ -5870,6 +6021,8 @@
 				page = previousPage;
 				query = previousQuery;
 				filter = previousFilter;
+				selectedTags = previousTags;
+				selectedCuisine = previousCuisine;
 				modal = 'import';
 			}
 		);
@@ -6723,25 +6876,97 @@
 								>
 							</div>
 						</div>
-						<div class="search-box" class:has-clear={query.length > 0}>
-							<Search size={17} aria-hidden="true" /><input
-								type="search"
-								aria-label="Search recipes"
-								placeholder="Search recipes"
-								bind:value={query}
-								oninput={() => announceRecipeFilter(true)}
-							/>{#if query}<button
-									type="button"
-									class="search-clear"
-									aria-label="Clear search"
-									use:focusHandoff={{ within: '.search-box', target: 'input' }}
-									onclick={() => {
-										query = '';
+						<div class="recipe-toolbar-controls">
+							<div class="search-box" class:has-clear={query.length > 0}>
+								<Search size={17} aria-hidden="true" /><input
+									type="search"
+									aria-label="Search recipes"
+									placeholder="Search recipes"
+									bind:value={query}
+									oninput={() => announceRecipeFilter(true)}
+								/>{#if query}<button
+										type="button"
+										class="search-clear"
+										aria-label="Clear search"
+										use:focusHandoff={{ within: '.search-box', target: 'input' }}
+										onclick={() => {
+											query = '';
+											announceRecipeFilter(false);
+										}}><X size={16} aria-hidden="true" /></button
+									>{/if}
+							</div>
+							<div class="recipe-facet-picker">
+								<SearchPicker
+									compact
+									label="Filter by tag or cuisine"
+									placeholder="Tag or cuisine…"
+									emptyMessage="No matching tags or cuisines."
+									options={facetPickerOptions}
+									value={facetPickerValue}
+									fallback={facetPickerFallback}
+									onselect={selectFacetOption}
+								/>
+							</div>
+							<div class="recipe-sort-control">
+								<label for="recipe-sort-select">Sort</label><select
+									id="recipe-sort-select"
+									aria-invalid="false"
+									value={activeSort}
+									onchange={(event) => {
+										sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
 										announceRecipeFilter(false);
-									}}><X size={16} aria-hidden="true" /></button
-								>{/if}
+									}}
+								>
+									{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
+											>{option.label}</option
+										>{/each}
+								</select>
+							</div>
 						</div>
 					</div>
+					{#if selectedCuisine.trim() || selectedTags.length}<div
+							class="active-recipe-filters"
+							role="group"
+							aria-label="Active tag and cuisine filters"
+						>
+							{#if selectedCuisine.trim()}<button
+									type="button"
+									class="active-filter-chip"
+									aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
+									use:focusHandoff={{
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
+											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+									}}
+									onclick={() => (selectedCuisine = '')}
+									><span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" /></button
+								>{/if}
+							{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
+									type="button"
+									class="active-filter-chip"
+									aria-label={`Tag: ${activeTag}, remove filter`}
+									use:focusHandoff={{
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
+											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+									}}
+									onclick={() => removeTagFilter(activeTag)}
+									><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
+								>{/each}
+							<button
+								type="button"
+								class="text-button clear-facet-filters"
+								aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
+								use:focusHandoff={{
+									within: '.recipe-section',
+									target:
+										'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+								}}
+								onclick={resetRecipeFilters}>Reset filters</button
+							>
+						</div>{/if}
 					{#if filter === PANTRY_FILTER}
 						<div class="discover-pantry-bar">
 							<span>
@@ -6810,9 +7035,15 @@
 								</div>
 								<div class="recipe-info">
 									<div class="recipe-kicker">
-										{recipe.cuisine}<span>
-											{recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span
-										>
+										{#if recipe.cuisine.trim()}<button
+												type="button"
+												class="cuisine-badge"
+												class:active={isCuisineActive(recipe.cuisine)}
+												aria-pressed={isCuisineActive(recipe.cuisine)}
+												aria-label={cardLabels?.cuisine ??
+													prefixSafeLabel(recipe.cuisine, 'cuisine filter', recipe.title)}
+												onclick={() => applyCuisineBadge(recipe.cuisine)}>{recipe.cuisine}</button
+											>{/if}<span> {recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span>
 									</div>
 									<button
 										class="recipe-title"
@@ -6833,7 +7064,17 @@
 									<p>{recipe.description}</p>
 									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-											{#each recipe.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+											{#each recipe.tags as tag, tagIndex}<li>
+													<button
+														type="button"
+														class="recipe-badge"
+														class:active={isTagActive(tag)}
+														aria-pressed={isTagActive(tag)}
+														aria-label={cardLabels?.tags[tagIndex] ||
+															prefixSafeLabel(tag, 'tag filter', recipe.title)}
+														onclick={() => applyTagBadge(tag)}>{tag}</button
+													>
+												</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
 										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
@@ -7959,6 +8200,10 @@
 		edit={() => openRecipeEditor(selected!)}
 		remove={() => askDeleteRecipe(selected!)}
 		toggleHidden={() => toggleRecipeHidden(selected!)}
+		filterByTag={(tag) => applyTagBadge(tag, true)}
+		filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
+		activeTags={selectedTags}
+		activeCuisine={selectedCuisine}
 		{busy}
 		rate={(n) => {
 			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
