@@ -1346,6 +1346,10 @@ const pageHookCode = `
 		set editingMealId(value: string) { editingMealId = value; },
 		get cookingMealId() { return cookingMealId; },
 		set cookingMealId(value: string) { cookingMealId = value; },
+		get cookingRecipeId() { return cookingRecipeId; },
+		set cookingRecipeId(value: string) { cookingRecipeId = value; },
+		get cookingServings() { return cookingServings; },
+		set cookingServings(value: number | null) { cookingServings = value; },
 		get leftoverServings() { return leftoverServings; },
 		set leftoverServings(value: number | null) { leftoverServings = value; },
 		get capabilities() { return capabilities; },
@@ -1365,7 +1369,8 @@ const pageHookCode = `
 		authenticate,
 		recover,
 		openOnboarding,
-		finishOnboarding
+		finishOnboarding,
+		openRecipeCookDialog
 	});
 `;
 
@@ -1408,6 +1413,8 @@ type PageFormApi = {
 	plannedServings: number | null;
 	editingMealId: string;
 	cookingMealId: string;
+	cookingRecipeId: string;
+	cookingServings: number | null;
 	leftoverServings: number | null;
 	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	profileName: string;
@@ -1425,6 +1432,7 @@ type PageFormApi = {
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
 	finishOnboarding: (event: SubmitEvent) => void;
+	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
 };
 
 function renderPageModal(setup: (api: PageFormApi) => void): string {
@@ -1572,6 +1580,50 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	assert.equal(
 		getTagById(cookTags, 'cook-leftovers')?.attrs['aria-describedby'],
 		'cook-leftovers-help cook-leftovers-error'
+	);
+
+	const directCookInvalidHtml = renderPageModal((api) => {
+		const todayMeal = api.kitchen.meals[0];
+		const now = new Date();
+		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
+		api.cookingServings = 0;
+		api.leftoverServings = 5;
+		api.formSubmitted = true;
+	});
+	const directCookTags = assertValidRenderedAccessibility(
+		directCookInvalidHtml,
+		'+page direct recipe cookMeal invalid'
+	);
+	assert.equal(
+		getTagById(directCookTags, 'cook-servings')?.attrs['aria-describedby'],
+		'cook-servings-help cook-servings-error'
+	);
+	assert.equal(getTagById(directCookTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(directCookTags, 'cook-deduct')?.attrs['aria-invalid'], 'false');
+
+	const stalePlanCookHtml = renderPageModal((api) => {
+		const todayMeal = api.kitchen.meals[0];
+		const now = new Date();
+		todayMeal.date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		const recipe = api.kitchen.recipes.find((entry) => entry.id === todayMeal.recipeId)!;
+		api.openRecipeCookDialog(recipe);
+		todayMeal.completedAt = '2026-11-29T12:00:00.000Z';
+		api.formSubmitted = true;
+	});
+	const stalePlanTags = assertValidRenderedAccessibility(
+		stalePlanCookHtml,
+		'+page direct recipe cookMeal stale plan'
+	);
+	assert.equal(getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
+		'cook-todays-plan-help cook-todays-plan-error'
+	);
+	assert.match(
+		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
+		/already marked cooked/i
 	);
 
 	const householdHtml = renderPageModal((api) => {
