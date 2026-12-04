@@ -38,6 +38,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
@@ -295,6 +296,22 @@ function injectPlannerHook(svelteSource: string): string {
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		get recipes() { return recipes; },
+		get facetPickerOptions() { return facetPickerOptions; },
+		get selectedTags() { return selectedTags; },
+		set selectedTags(value: string[]) { selectedTags = value; },
+		get selectedCuisine() { return selectedCuisine; },
+		set selectedCuisine(value: string) { selectedCuisine = value; },
+		get sortByView() { return sortByView; },
+		setViewSort: (view: 'discover' | 'saved', sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent') => {
+			sortByView[view] = sort;
+		},
+		get activeRecipeFilters() { return activeRecipeFilters; },
+		selectFacetOption,
+		applyTagBadge,
+		applyCuisineBadge,
+		removeTagFilter,
+		resetRecipeFilters,
 		adoptKitchen,
 		get shoppingRangeOpen() { return shoppingRangeOpen; },
 		set shoppingRangeOpen(value: boolean) { shoppingRangeOpen = value; },
@@ -521,6 +538,29 @@ type PlannerHarnessApi = {
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
+	readonly recipes: Recipe[];
+	readonly facetPickerOptions: Array<{
+		id: string;
+		label: string;
+		detail?: string;
+		selected?: boolean;
+	}>;
+	selectedTags: string[];
+	selectedCuisine: string;
+	readonly sortByView: Record<
+		'discover' | 'saved',
+		'recommended' | 'title' | 'time' | 'rating' | 'recent'
+	>;
+	setViewSort: (
+		view: 'discover' | 'saved',
+		sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent'
+	) => void;
+	readonly activeRecipeFilters: boolean;
+	selectFacetOption: (optionId: string) => void;
+	applyTagBadge: (tag: string, fromDetail?: boolean) => void;
+	applyCuisineBadge: (cuisine: string, fromDetail?: boolean) => void;
+	removeTagFilter: (tag: string) => void;
+	resetRecipeFilters: () => void;
 	adoptKitchen: (state: AppState) => void;
 	shoppingRangeOpen: boolean;
 	shoppingRangeStart: string;
@@ -593,6 +633,7 @@ function createModuleMap() {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/ModalDialog.svelte': noopComponentModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
@@ -601,6 +642,7 @@ function createModuleMap() {
 		'#lib/components/StatusRegion.svelte': noopComponentModule,
 		'./StatusRegion.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
+		'#lib/components/SearchPicker.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
@@ -3060,6 +3102,124 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		assert.equal(api.selected?.id, guardedDraft.id);
 		assert.equal(api.selected?.nutritionStale, true);
 		assert.notEqual(api.selected?.nutrition.calories, 999);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('recipe views default Discover to Recommended and Saved to Title (A-Z), keep Saved stable on pantry/rating edits, and preserve tag/cuisine/sort across view switches', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const ziti = {
+			...makeRecipe('ziti', 'Zesty Baked Ziti'),
+			cuisine: 'Italian',
+			tags: ['pasta', 'comfort'],
+			time: 45,
+			ingredients: [{ name: 'rigatoni', quantity: 1, unit: 'lb' }],
+			saved: true
+		};
+		const soup = {
+			...makeRecipe('soup', 'Coconut Lime Soup'),
+			cuisine: 'Thai',
+			tags: ['Soup', 'quick'],
+			time: 20,
+			ingredients: [{ name: 'coconut milk', quantity: 1, unit: 'can' }],
+			saved: true
+		};
+		const tacos = {
+			...makeRecipe('tacos', 'Black Bean Tacos'),
+			cuisine: 'Mexican',
+			tags: ['quick', 'vegan'],
+			time: 15,
+			ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }],
+			saved: false
+		};
+		api.kitchen.recipes = recipeCollectionMod.insertRecipes([ziti, soup], [tacos]);
+		api.kitchen.pantry = [
+			{ id: 'p-1', name: 'rigatoni', quantity: 2, unit: 'lb', category: 'Grains' }
+		];
+
+		// 1. Discover defaults to Recommended (stocked rigatoni boosts Zesty Baked Ziti first)
+		api.navigate('discover');
+		assert.equal(api.sortByView.discover, 'recommended');
+		assert.equal(api.sortByView.saved, 'title');
+		assert.equal(api.recipes[0]?.id, 'ziti');
+
+		// 2. Recipe collection defaults to alphabetical Title (A-Z) and never reshuffles on pantry or rating changes
+		api.navigate('saved');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.title),
+			['Coconut Lime Soup', 'Zesty Baked Ziti']
+		);
+		api.kitchen.pantry = [
+			{ id: 'p-1', name: 'rigatoni', quantity: 10, unit: 'lb', category: 'Grains' }
+		];
+		api.rateRecipe(ziti, 5);
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.title),
+			['Coconut Lime Soup', 'Zesty Baked Ziti']
+		);
+
+		// 3. Switching sort modes on Saved works across all 5 options and persists across view switches
+		api.setViewSort('saved', 'rating');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti', 'soup']
+		);
+		api.setViewSort('saved', 'time');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['soup', 'ziti']
+		);
+		api.setViewSort('saved', 'recent');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti', 'soup']
+		);
+
+		// 4. Picker selects custom tag/cuisine, preserves across view switches, and resets cleanly
+		api.navigate('discover');
+		assert.ok(api.facetPickerOptions.some((o) => o.id === 'cuisine:thai'));
+		assert.ok(api.facetPickerOptions.some((o) => o.id === 'tag:soup'));
+		api.selectFacetOption('tag:vegan');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['tacos']
+		);
+		assert.equal(api.activeRecipeFilters, true);
+
+		// Switch to Saved -> vegan has 0 saved matches (filtered empty state), sort choice 'recent' still preserved
+		api.navigate('saved');
+		assert.equal(api.sortByView.saved, 'recent');
+		assert.deepEqual(Array.from(api.selectedTags), ['vegan']);
+		assert.equal(api.recipes.length, 0);
+		assert.equal(api.activeRecipeFilters, true);
+
+		api.resetRecipeFilters();
+		assert.equal(api.activeRecipeFilters, false);
+		assert.equal(api.recipes.length, 2);
+
+		// 5. Clicking a badge in RecipeDetail closes the detail dialog and applies that filter
+		api.selected = soup;
+		api.applyCuisineBadge('Thai', true);
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedCuisine, 'Thai');
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['soup']
+		);
+
+		api.selected = ziti;
+		api.resetRecipeFilters();
+		api.selected = ziti;
+		api.applyTagBadge('pasta', true);
+		assert.equal(api.selected, null);
+		assert.deepEqual(Array.from(api.selectedTags), ['pasta']);
+		assert.deepEqual(
+			Array.from(api.recipes, (r) => r.id),
+			['ziti']
+		);
 	} finally {
 		harness.dispose();
 	}
