@@ -17,8 +17,11 @@ import {
 	listRecipeCuisines,
 	listRecipeTags,
 	MAX_RECIPES,
+	measureFilterTabsOverflow,
+	observeFilterTabsOverflow,
 	RECIPE_SORT_OPTIONS,
 	resetRecipeFilterState,
+	scrollActiveFilterTab,
 	sortRecipes,
 	toggleRecipeCuisineFilter,
 	toggleRecipeTagFilter,
@@ -102,6 +105,227 @@ test('filter tab overflow flags reflect left and right scrollable horizontal edg
 		left: true,
 		right: false
 	});
+});
+
+test('measureFilterTabsOverflow handles null containers and reads DOM scroll dimensions', () => {
+	assert.deepEqual(measureFilterTabsOverflow(null), { left: false, right: false });
+	assert.deepEqual(measureFilterTabsOverflow(undefined), { left: false, right: false });
+	assert.deepEqual(
+		measureFilterTabsOverflow({ scrollLeft: 0, clientWidth: 340, scrollWidth: 620 }),
+		{
+			left: false,
+			right: true
+		}
+	);
+	assert.deepEqual(
+		measureFilterTabsOverflow({ scrollLeft: 180, clientWidth: 340, scrollWidth: 620 }),
+		{
+			left: true,
+			right: true
+		}
+	);
+	assert.deepEqual(
+		measureFilterTabsOverflow({ scrollLeft: 280, clientWidth: 340, scrollWidth: 620 }),
+		{
+			left: true,
+			right: false
+		}
+	);
+});
+
+test('scrollActiveFilterTab centers matching pills with smooth or instant motion', () => {
+	assert.equal(
+		scrollActiveFilterTab(null, { datasetKey: 'filter', targetKey: 'High protein' }),
+		false
+	);
+
+	const scrollCalls: ScrollToOptions[] = [];
+	const containerLeft = 10;
+	let scrollLeft = 20;
+	const buttons = [
+		{
+			dataset: { filter: 'For you' },
+			getBoundingClientRect: () => ({ left: containerLeft + 0 - scrollLeft, width: 86 })
+		},
+		{
+			dataset: { filter: 'High protein' },
+			getBoundingClientRect: () => ({ left: containerLeft + 436 - scrollLeft, width: 104 })
+		}
+	];
+	const container = {
+		get scrollLeft() {
+			return scrollLeft;
+		},
+		clientWidth: 358,
+		scrollWidth: 701,
+		getBoundingClientRect: () => ({ left: containerLeft }),
+		querySelectorAll: (selector: 'button') => {
+			assert.equal(selector, 'button');
+			return buttons;
+		},
+		scrollTo: (options: ScrollToOptions) => {
+			scrollCalls.push(options);
+			if (typeof options.left === 'number') scrollLeft = options.left;
+		}
+	};
+
+	// Unmatched pill does not scroll
+	assert.equal(
+		scrollActiveFilterTab(container, {
+			datasetKey: 'filter',
+			targetKey: 'Missing',
+			reducedMotion: false
+		}),
+		false
+	);
+	assert.equal(scrollCalls.length, 0);
+
+	// Smooth scroll when reducedMotion is false
+	assert.equal(
+		scrollActiveFilterTab(container, {
+			datasetKey: 'filter',
+			targetKey: 'High protein',
+			reducedMotion: false
+		}),
+		true
+	);
+	assert.equal(scrollCalls.length, 1);
+	assert.equal(scrollCalls[0]?.behavior, 'smooth');
+	assert.equal(scrollCalls[0]?.left, 309);
+
+	// Already centered within 1px threshold skips redundant scrollTo
+	assert.equal(
+		scrollActiveFilterTab(container, {
+			datasetKey: 'filter',
+			targetKey: 'High protein',
+			reducedMotion: false
+		}),
+		false
+	);
+	assert.equal(scrollCalls.length, 1);
+
+	// Instant scroll when reducedMotion is true
+	assert.equal(
+		scrollActiveFilterTab(container, {
+			datasetKey: 'filter',
+			targetKey: 'For you',
+			reducedMotion: true
+		}),
+		true
+	);
+	assert.equal(scrollCalls.length, 2);
+	assert.equal(scrollCalls[1]?.behavior, 'instant');
+	assert.equal(scrollCalls[1]?.left, 0);
+});
+
+test('observeFilterTabsOverflow wires resize, ResizeObserver, font readiness, and cleanup', async () => {
+	let syncCount = 0;
+	let current = true;
+	let resizeListener: EventListenerOrEventListenerObject | null = null;
+	let removedListener: EventListenerOrEventListenerObject | null = null;
+	let observedTarget: Element | null = null;
+	let observerCallback: ResizeObserverCallback | null = null;
+	let disconnected = false;
+	let resolveFonts!: () => void;
+	const fontsReady = new Promise<void>((resolve) => {
+		resolveFonts = resolve;
+	});
+
+	class MockResizeObserver {
+		constructor(callback: ResizeObserverCallback) {
+			observerCallback = callback;
+		}
+		observe(target: Element) {
+			observedTarget = target;
+		}
+		disconnect() {
+			disconnected = true;
+		}
+	}
+
+	const mockContainer = {} as Element;
+	const disconnect = observeFilterTabsOverflow(
+		mockContainer,
+		() => {
+			syncCount++;
+		},
+		{
+			isCurrent: () => current,
+			env: {
+				ResizeObserver: MockResizeObserver,
+				window: {
+					addEventListener: ((type: string, listener: EventListenerOrEventListenerObject) => {
+						assert.equal(type, 'resize');
+						resizeListener = listener;
+					}) as Window['addEventListener'],
+					removeEventListener: ((type: string, listener: EventListenerOrEventListenerObject) => {
+						assert.equal(type, 'resize');
+						removedListener = listener;
+					}) as Window['removeEventListener']
+				},
+				document: {
+					fonts: { ready: fontsReady }
+				}
+			}
+		}
+	);
+
+	// Initial measurement runs immediately and registers observers
+	assert.equal(syncCount, 1);
+	assert.equal(observedTarget, mockContainer);
+	assert.ok(observerCallback);
+	assert.ok(resizeListener);
+
+	// ResizeObserver and window resize trigger sync while current
+	(observerCallback as () => void)();
+	assert.equal(syncCount, 2);
+	(resizeListener as () => void)();
+	assert.equal(syncCount, 3);
+
+	// Font readiness triggers sync while current
+	resolveFonts();
+	await fontsReady;
+	assert.equal(syncCount, 4);
+
+	// Stale container suppresses callbacks
+	current = false;
+	(observerCallback as () => void)();
+	(resizeListener as () => void)();
+	assert.equal(syncCount, 4);
+
+	// Cleanup disconnects ResizeObserver and removes window resize listener
+	current = true;
+	disconnect();
+	assert.equal(disconnected, true);
+	assert.equal(removedListener, resizeListener);
+	(observerCallback as () => void)();
+	(resizeListener as () => void)();
+	assert.equal(syncCount, 4);
+
+	// Late font readiness after disconnect or without ResizeObserver is safely ignored
+	let lateSyncCount = 0;
+	let resolveLateFonts!: () => void;
+	const lateFontsReady = new Promise<void>((resolve) => {
+		resolveLateFonts = resolve;
+	});
+	const disconnectWithoutObserver = observeFilterTabsOverflow(
+		mockContainer,
+		() => {
+			lateSyncCount++;
+		},
+		{
+			env: {
+				ResizeObserver: null,
+				window: null,
+				document: { fonts: { ready: lateFontsReady } }
+			}
+		}
+	);
+	assert.equal(lateSyncCount, 1);
+	disconnectWithoutObserver();
+	resolveLateFonts();
+	await lateFontsReady;
+	assert.equal(lateSyncCount, 1);
 });
 
 test('the last recipe slot is saveable under the actual household schema', () => {

@@ -1123,6 +1123,7 @@ function installGlobalDOM() {
 	(globalThis as any).Comment = MockComment;
 	(globalThis as any).DocumentFragment = MockDocumentFragment;
 	(globalThis as any).MutationObserver = MockMutationObserver;
+	(globalThis as any).customElements = { get: () => undefined };
 	(globalThis as any).window = mockWin;
 	(globalThis as any).document = mockDoc;
 	(globalThis as any).requestAnimationFrame = mockWin.requestAnimationFrame;
@@ -1134,6 +1135,7 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
+nodeRequire('svelte/internal/init-operations');
 
 function compileClientComponent(filePath: string, extraMods: Record<string, unknown> = {}) {
 	const source = readFileSync(filePath, 'utf8');
@@ -1147,6 +1149,7 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 	const modMap: Record<string, unknown> = {
 		svelte: svelteClientIndex,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -2408,6 +2411,7 @@ test(
 			},
 			'svelte/internal/client': svelteInternalClient,
 			'svelte/internal/disclose-version': {},
+			'svelte/internal/init-operations': {},
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
@@ -2580,6 +2584,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteInternalClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,

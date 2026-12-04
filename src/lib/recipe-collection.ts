@@ -1,3 +1,4 @@
+import { prefersReducedMotion } from '#lib/motion.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
 import type { Preferences, Recipe } from '#lib/types.ts';
 
@@ -40,6 +41,35 @@ export type RecipeFacetOption = {
 	key: string;
 	label: string;
 	count: number;
+};
+
+export type FilterTabsOverflowState = {
+	left: boolean;
+	right: boolean;
+};
+
+export type FilterTabButtonLike = {
+	dataset: { readonly [key: string]: string | undefined };
+	getBoundingClientRect: () => { left: number; width: number };
+};
+
+export type FilterTabsScrollContainer = {
+	scrollLeft: number;
+	clientWidth: number;
+	scrollWidth: number;
+	getBoundingClientRect: () => { left: number };
+	querySelectorAll: (
+		selector: 'button'
+	) => ArrayLike<FilterTabButtonLike> | Iterable<FilterTabButtonLike>;
+	scrollTo: (options: ScrollToOptions) => void;
+};
+
+export type FilterTabsObserverEnvironment = {
+	window?: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
+	document?: { fonts?: { ready?: PromiseLike<unknown> } | null } | null;
+	ResizeObserver?:
+		| (new (callback: ResizeObserverCallback) => Pick<ResizeObserver, 'observe' | 'disconnect'>)
+		| null;
 };
 
 export function normalizeRecipeFacetLabel(value: string): string {
@@ -307,12 +337,102 @@ export function filterTabsOverflow(metrics: {
 	scrollLeft: number;
 	clientWidth: number;
 	scrollWidth: number;
-}): { left: boolean; right: boolean } {
+}): FilterTabsOverflowState {
 	const maxScroll = metrics.scrollWidth - metrics.clientWidth;
 	if (maxScroll <= 1) return { left: false, right: false };
 	return {
 		left: metrics.scrollLeft > 1,
 		right: metrics.scrollLeft + metrics.clientWidth < metrics.scrollWidth - 1
+	};
+}
+
+export function measureFilterTabsOverflow(
+	container: Pick<HTMLElement, 'scrollLeft' | 'clientWidth' | 'scrollWidth'> | null | undefined
+): FilterTabsOverflowState {
+	if (!container) return { left: false, right: false };
+	return filterTabsOverflow({
+		scrollLeft: container.scrollLeft,
+		clientWidth: container.clientWidth,
+		scrollWidth: container.scrollWidth
+	});
+}
+
+export function scrollActiveFilterTab(
+	container: FilterTabsScrollContainer | null | undefined,
+	options: {
+		datasetKey: string;
+		targetKey: string;
+		reducedMotion?: boolean;
+	}
+): boolean {
+	if (!container) return false;
+	const buttons = Array.from(container.querySelectorAll('button'));
+	const pill = buttons.find((button) => button.dataset[options.datasetKey] === options.targetKey);
+	if (!pill) return false;
+	const containerRect = container.getBoundingClientRect();
+	const pillRect = pill.getBoundingClientRect();
+	const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
+	const left = filterTabScrollTarget({
+		clientWidth: container.clientWidth,
+		scrollWidth: container.scrollWidth,
+		pillLeft,
+		pillWidth: pillRect.width
+	});
+	if (Math.abs(container.scrollLeft - left) <= 1) return false;
+	const reducedMotion = options.reducedMotion ?? prefersReducedMotion();
+	container.scrollTo({
+		left,
+		behavior: reducedMotion ? 'instant' : 'smooth'
+	});
+	return true;
+}
+
+export function observeFilterTabsOverflow(
+	container: Element | null | undefined,
+	onSync: () => void,
+	options: {
+		isCurrent?: () => boolean;
+		env?: FilterTabsObserverEnvironment;
+	} = {}
+): () => void {
+	onSync();
+	if (!container) return () => {};
+	let disposed = false;
+	const syncIfCurrent = () => {
+		if (disposed) return;
+		if (options.isCurrent && !options.isCurrent()) return;
+		onSync();
+	};
+	const ResizeObserverCtor =
+		options.env && 'ResizeObserver' in options.env
+			? options.env.ResizeObserver
+			: typeof ResizeObserver !== 'undefined'
+				? ResizeObserver
+				: undefined;
+	const observer =
+		typeof ResizeObserverCtor === 'function' ? new ResizeObserverCtor(() => syncIfCurrent()) : null;
+	observer?.observe(container);
+	const win =
+		options.env && 'window' in options.env
+			? options.env.window
+			: typeof window !== 'undefined'
+				? window
+				: undefined;
+	const handleResize = () => syncIfCurrent();
+	win?.addEventListener('resize', handleResize);
+	const doc =
+		options.env && 'document' in options.env
+			? options.env.document
+			: typeof document !== 'undefined'
+				? document
+				: undefined;
+	void doc?.fonts?.ready?.then(() => {
+		syncIfCurrent();
+	});
+	return () => {
+		disposed = true;
+		observer?.disconnect();
+		win?.removeEventListener('resize', handleResize);
 	};
 }
 
