@@ -1559,6 +1559,49 @@ test('recipe.duplicate and recipe.share build non-destructive action cards and p
 	assert.equal(withShoppingRefresh.length, 2);
 });
 
+test('shopping.generate cards and previews summarize multi-day ranges, single-day spans, legacy weeks, and default refreshes', () => {
+	const kitchen = createInitialState();
+
+	const [rangeAction] = buildButlerActions(
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		kitchen
+	);
+	assert.equal(rangeAction.label, 'Update shopping list');
+	assert.equal(rangeAction.title, 'Shopping list');
+	assert.equal(rangeAction.summary, '2026-10-24 to 2026-10-29');
+	assert.equal(
+		previewButlerCommand(rangeAction.commands[0], kitchen, rangeAction.commands),
+		'Shopping list\nDates: 2026-10-24 to 2026-10-29'
+	);
+
+	const [singleDayAction] = buildButlerActions(
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-24' }],
+		kitchen
+	);
+	assert.equal(singleDayAction.summary, 'Meals on 2026-10-24');
+	assert.equal(
+		previewButlerCommand(singleDayAction.commands[0], kitchen, singleDayAction.commands),
+		'Shopping list\nDates: 2026-10-24'
+	);
+
+	const [weekAction] = buildButlerActions(
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		kitchen
+	);
+	assert.equal(weekAction.summary, 'Week of 2026-10-19');
+	assert.equal(
+		previewButlerCommand(weekAction.commands[0], kitchen, weekAction.commands),
+		'Shopping list\nWeek of: 2026-10-19'
+	);
+
+	const [defaultAction] = buildButlerActions([{ type: 'shopping.generate' }], kitchen);
+	assert.equal(defaultAction.summary, 'Refresh from your meal plan and pantry.');
+	assert.equal(
+		previewButlerCommand(defaultAction.commands[0], kitchen, defaultAction.commands),
+		'Shopping list\nRefresh from your meal plan and pantry'
+	);
+});
+
 test('pantry and shopping action summaries and previews format 6-decimal quantities while preserving stored values', () => {
 	const kitchen = createInitialState();
 	const actions = buildButlerActions(
@@ -2276,4 +2319,121 @@ test('cooking does not approve a surplus increase to an existing consumed pantry
 	);
 	const afterCook = applyButlerCommands(kitchen, actions[1].commands).state;
 	assert.equal(afterCook.pantry.find((item) => item.id === existingBeans.id)?.quantity, 0);
+});
+
+test('generated range:* shopping removals group with covering meal mutations without bridging opt-out completions and preserve remaining range demand in both command orders', () => {
+	const now = new Date('2026-10-24T12:00:00Z');
+	const base = createInitialState();
+	const carrotRecipe = {
+		...base.recipes[0],
+		id: 'glazed-carrots',
+		title: 'Glazed Carrots',
+		servings: 2,
+		ingredients: [{ name: 'carrot', quantity: 3, unit: 'each' }]
+	};
+	const oatsRecipe = {
+		...base.recipes[0],
+		id: 'berry-oats',
+		title: 'Berry Oats',
+		servings: 2,
+		ingredients: [{ name: 'rolled oats', quantity: 1, unit: 'cup' }]
+	};
+	base.recipes = [carrotRecipe, oatsRecipe];
+	base.pantry = [
+		{ id: 'p-carrot', name: 'carrot', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	base.meals = [
+		{
+			id: 'sat-dinner',
+			date: '2026-10-24',
+			slot: 'Dinner',
+			recipeId: carrotRecipe.id,
+			servings: 2
+		},
+		{
+			id: 'thu-dinner',
+			date: '2026-10-29',
+			slot: 'Dinner',
+			recipeId: carrotRecipe.id,
+			servings: 2
+		},
+		{ id: 'sun-oats', date: '2026-10-25', slot: 'Breakfast', recipeId: oatsRecipe.id, servings: 2 }
+	];
+	base.shopping = [];
+
+	const withRange = applyButlerCommands(
+		base,
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		now
+	).state;
+	const carrotRow = withRange.shopping.find(
+		(item) => item.sourceKey === 'range:2026-10-24..2026-10-29' && item.name === 'carrot'
+	)!;
+	assert.equal(carrotRow.quantity, 4);
+
+	const forwardCards = buildButlerActions(
+		[
+			{ type: 'meal.delete', id: 'sat-dinner' },
+			{ type: 'shopping.delete', id: carrotRow.id },
+			{ type: 'meal.delete', id: 'sun-oats' }
+		],
+		withRange,
+		now
+	);
+	const reverseCards = buildButlerActions(
+		[
+			{ type: 'shopping.delete', id: carrotRow.id },
+			{ type: 'meal.delete', id: 'sat-dinner' },
+			{ type: 'meal.delete', id: 'sun-oats' }
+		],
+		withRange,
+		now
+	);
+	assert.equal(forwardCards.length, 2);
+	assert.equal(reverseCards.length, 2);
+	assert.equal(forwardCards[0].commands.length, 2);
+	assert.equal(reverseCards[0].commands.length, 2);
+
+	const mealFirst = applyButlerCommands(withRange, forwardCards[0].commands, now).state;
+	const deleteFirst = applyButlerCommands(withRange, reverseCards[0].commands, now).state;
+	assert.deepEqual(deleteFirst, mealFirst);
+	assert.equal(
+		mealFirst.shopping.find(
+			(item) => item.sourceKey === 'range:2026-10-24..2026-10-29' && item.name === 'carrot'
+		)?.quantity,
+		1
+	);
+
+	// Opt-out completion on a covering range:* meal does not bridge pantry writes via range:* shopping.delete
+	const withCheckedRange: typeof withRange = {
+		...withRange,
+		shopping: [...withRange.shopping, { ...carrotRow, id: 'checked-range-carrot', checked: true }]
+	};
+	const mixedActions = buildButlerActions(
+		[
+			{ type: 'meal.complete', id: 'sat-dinner', deductPantry: false },
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-carrot', name: 'carrot', quantity: 5, unit: 'each', category: 'Produce' }
+			},
+			{ type: 'shopping.delete', id: carrotRow.id },
+			{ type: 'shopping.delete', id: 'checked-range-carrot' }
+		],
+		withCheckedRange,
+		now
+	);
+	assert.equal(mixedActions.length, 2);
+	const optOutCard = mixedActions.find((action) =>
+		action.commands.some((cmd) => cmd.type === 'meal.complete')
+	)!;
+	assert.equal(
+		optOutCard.commands.some((cmd) => cmd.type.startsWith('pantry.')),
+		false
+	);
+	assert.equal(
+		optOutCard.commands.some(
+			(cmd) => cmd.type === 'shopping.delete' && cmd.id === 'checked-range-carrot'
+		),
+		false
+	);
 });

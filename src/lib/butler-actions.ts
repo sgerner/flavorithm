@@ -10,7 +10,9 @@ import {
 	consumePantry,
 	convertCompatibleQuantity,
 	normalizeName,
-	promoteSampleIngredient
+	parseMealPlanScope,
+	promoteSampleIngredient,
+	scopeCoversDate
 } from './kitchen-workflows.ts';
 import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
 import type { AppState, Ingredient } from './types.ts';
@@ -24,13 +26,11 @@ export type ButlerAction = {
 	destructive: boolean;
 };
 
-function dateInWeek(date: string | undefined, weekStart: string): boolean {
-	if (!date) return false;
-	const end = new Date(`${weekStart}T12:00:00Z`);
-	if (Number.isNaN(end.getTime())) return false;
-	end.setUTCDate(end.getUTCDate() + 6);
-	const endKey = `${end.getUTCFullYear()}-${String(end.getUTCMonth() + 1).padStart(2, '0')}-${String(end.getUTCDate()).padStart(2, '0')}`;
-	return date >= weekStart && date <= endKey;
+function dateInMealPlanScope(
+	date: string | undefined,
+	scope: NonNullable<ReturnType<typeof parseMealPlanScope>>
+): boolean {
+	return Boolean(date && scopeCoversDate(scope, date));
 }
 
 function isOptInRecipeCompletion(command: ButlerCommand, recipeId: string): boolean {
@@ -253,13 +253,14 @@ export function buildButlerActions(
 			}
 		};
 
+		const mealPlanScope = parseMealPlanScope(sourceKey);
+
 		if (shoppingItem.checked) {
-			if (sourceKey.startsWith('week:')) {
-				const weekStart = sourceKey.slice('week:'.length);
+			if (mealPlanScope) {
 				commands.forEach((candidate, candidateIndex) => {
 					if (candidate.type !== 'meal.complete' || !candidate.deductPantry) return;
 					const existing = findMeal(candidate.id, kitchen, commands);
-					if (!dateInWeek(existing?.date, weekStart)) return;
+					if (!dateInMealPlanScope(existing?.date, mealPlanScope)) return;
 					if (recipeTouchesIngredient(existing?.recipeId)) {
 						addDependent(candidateIndex);
 					}
@@ -323,18 +324,20 @@ export function buildButlerActions(
 						addDependent(candidateIndex);
 				}
 			});
-		} else if (sourceKey.startsWith('week:')) {
-			const weekStart = sourceKey.slice('week:'.length);
-			const weekRecipeIds = new Set<string>();
+		} else if (mealPlanScope) {
+			const scopeRecipeIds = new Set<string>();
 			for (const meal of kitchen.meals) {
-				if (dateInWeek(meal.date, weekStart)) weekRecipeIds.add(meal.recipeId);
+				if (dateInMealPlanScope(meal.date, mealPlanScope)) scopeRecipeIds.add(meal.recipeId);
 			}
 			commands.forEach((candidate, candidateIndex) => {
 				if (candidate.type === 'meal.upsert') {
 					const existing = kitchen.meals.find((meal) => meal.id === candidate.meal.id);
-					if (dateInWeek(candidate.meal.date, weekStart) || dateInWeek(existing?.date, weekStart)) {
-						weekRecipeIds.add(candidate.meal.recipeId);
-						if (existing) weekRecipeIds.add(existing.recipeId);
+					if (
+						dateInMealPlanScope(candidate.meal.date, mealPlanScope) ||
+						dateInMealPlanScope(existing?.date, mealPlanScope)
+					) {
+						scopeRecipeIds.add(candidate.meal.recipeId);
+						if (existing) scopeRecipeIds.add(existing.recipeId);
 						if (
 							recipeTouchesIngredient(candidate.meal.recipeId) ||
 							recipeTouchesIngredient(existing?.recipeId)
@@ -344,8 +347,8 @@ export function buildButlerActions(
 					}
 				} else if (candidate.type === 'meal.delete' || candidate.type === 'meal.complete') {
 					const existing = kitchen.meals.find((meal) => meal.id === candidate.id);
-					if (dateInWeek(existing?.date, weekStart)) {
-						if (existing) weekRecipeIds.add(existing.recipeId);
+					if (dateInMealPlanScope(existing?.date, mealPlanScope)) {
+						if (existing) scopeRecipeIds.add(existing.recipeId);
 						if (recipeTouchesIngredient(existing?.recipeId)) {
 							addDependent(candidateIndex);
 						}
@@ -359,7 +362,7 @@ export function buildButlerActions(
 					if (
 						recipeCommand.type === 'recipe.complete'
 							? recipeCommand.deductPantry === true
-							: weekRecipeIds.has(recipeId)
+							: scopeRecipeIds.has(recipeId)
 					) {
 						addDependent(recipeIndex);
 					}
@@ -901,6 +904,20 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'shopping.generate') {
+		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
+		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
+		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
+		const rangeDetail =
+			startDate && endDate
+				? startDate === endDate
+					? `Dates: ${startDate}`
+					: `Dates: ${startDate} to ${endDate}`
+				: weekStart
+					? `Week of: ${weekStart}`
+					: 'Refresh from your meal plan and pantry';
+		return ['Shopping list', rangeDetail].join('\n');
+	}
 
 	const target = typeof record?.id === 'string' ? record.id : undefined;
 	const mealTarget = findMeal(target, kitchen, batch);
@@ -1012,9 +1029,14 @@ function describe(
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
-				summary: command.weekStart
-					? `Week of ${command.weekStart}`
-					: 'Refresh from your meal plan and pantry.'
+				summary:
+					command.startDate && command.endDate
+						? command.startDate === command.endDate
+							? `Meals on ${command.startDate}`
+							: `${command.startDate} to ${command.endDate}`
+						: command.weekStart
+							? `Week of ${command.weekStart}`
+							: 'Refresh from your meal plan and pantry.'
 			};
 		case 'preferences.update':
 			return {

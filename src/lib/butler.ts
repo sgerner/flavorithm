@@ -5,7 +5,9 @@ import { MAX_RECIPES } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { MAX_SERVINGS } from './recipe-draft.ts';
 import {
-	activeWeeklyScopes,
+	activeMealPlanScopes,
+	addDaysToCalendarKey,
+	affectedMealPlanScopes,
 	completeMeal,
 	completeRecipe,
 	convertCompatibleQuantity,
@@ -13,17 +15,20 @@ import {
 	deleteRecipe,
 	expiryStatus,
 	findPantryMergeDestination,
+	formatRangeScopeKey,
 	normalizeName,
+	parseMealPlanScope,
 	promoteSampleIngredient,
+	refreshMealPlanScope,
+	refreshMealPlanScopes,
 	refreshRecipeShopping,
-	refreshWeekShopping,
-	refreshWeeks,
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	transferPurchasedItemsToPantry,
 	unitInfo,
 	upsertMeal,
 	upsertRecipe,
+	validateShoppingDateRange,
 	weekStartForDate
 } from './kitchen-workflows.ts';
 
@@ -195,7 +200,50 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 		.describe('Mark an uncompleted planned meal cooked and optionally deduct pantry stock.'),
 	z.object({ type: z.literal('shopping.upsert'), item: shopping }),
 	z.object({ type: z.literal('shopping.delete'), id }),
-	z.object({ type: z.literal('shopping.generate'), weekStart: date.optional() }),
+	z
+		.object({
+			type: z.literal('shopping.generate'),
+			weekStart: date
+				.optional()
+				.describe('Legacy Monday YYYY-MM-DD start date for a 7-day weekly scope.'),
+			startDate: date
+				.optional()
+				.describe(
+					'Inclusive YYYY-MM-DD start date for a custom shopping date range (1 to 31 days).'
+				),
+			endDate: date
+				.optional()
+				.describe(
+					'Inclusive YYYY-MM-DD end date (>= startDate, up to 31 days) for a custom shopping date range.'
+				)
+		})
+		.superRefine((value, ctx) => {
+			const hasStart = value.startDate !== undefined;
+			const hasEnd = value.endDate !== undefined;
+			if (hasStart !== hasEnd) {
+				ctx.addIssue({
+					code: 'custom',
+					message: 'Provide both startDate and endDate for a custom shopping date range.'
+				});
+				return;
+			}
+			if (value.weekStart !== undefined && (hasStart || hasEnd)) {
+				ctx.addIssue({
+					code: 'custom',
+					message: 'Specify either weekStart or startDate and endDate, not both.'
+				});
+				return;
+			}
+			if (hasStart && hasEnd) {
+				const validated = validateShoppingDateRange(value.startDate, value.endDate);
+				if (!validated.ok) {
+					ctx.addIssue({
+						code: 'custom',
+						message: validated.error
+					});
+				}
+			}
+		}),
 	z.object({ type: z.literal('preferences.update'), preferences }),
 	z.object({
 		type: z.literal('navigate'),
@@ -516,6 +564,10 @@ function reducesIngredientStock(
 	return nextInBeforeUnit + 1e-9 < before.quantity;
 }
 
+function localDateKey(value: Date): string {
+	return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+}
+
 /** Validate and apply a complete proposal without mutating the caller's kitchen. */
 export function applyButlerCommands(
 	current: AppState,
@@ -529,8 +581,8 @@ export function applyButlerCommands(
 	recordGeneratedShoppingIds(state.shopping, knownGeneratedIds);
 	const { orderedCommands, deferredDeleteIds } = orderBatchCommands(commands, knownGeneratedIds);
 	const effects: ButlerEffect[] = [];
-	const touchedWeeks = new Set<string>(activeWeeklyScopes(state.shopping));
-	const mutatedWeeks = new Set<string>();
+	const touchedScopes = new Set<string>(activeMealPlanScopes(state.shopping));
+	const mutatedScopes = new Set<string>();
 	const touchedRecipes = new Set<string>();
 	const mutatedRecipes = new Set<string>();
 	const activeRecipeScopes = new Set<string>();
@@ -540,28 +592,16 @@ export function applyButlerCommands(
 	const deductedPantryIds = new Set<string>();
 	const pendingBatchRatings = new Map<string, number>();
 
-	const markMutatedDate = (currentState: AppState, dateStr: string | undefined) => {
-		if (!dateStr) return;
-		const monday = weekStartForDate(dateStr);
-		if (monday) {
-			touchedWeeks.add(monday);
-			mutatedWeeks.add(monday);
-		}
-		for (const week of activeWeeklyScopes(currentState.shopping)) {
-			const end = new Date(`${week}T12:00:00Z`);
-			if (Number.isNaN(end.getTime())) continue;
-			end.setUTCDate(end.getUTCDate() + 6);
-			const endKey = end.toISOString().slice(0, 10);
-			if (dateStr >= week && dateStr <= endKey) {
-				touchedWeeks.add(week);
-				mutatedWeeks.add(week);
-			}
+	const recordAffectedDates = (dates: Iterable<string>) => {
+		for (const scopeKey of affectedMealPlanScopes(state.shopping, dates)) {
+			touchedScopes.add(scopeKey);
+			mutatedScopes.add(scopeKey);
 		}
 	};
 
 	const recordShoppingScopes = (nextState: AppState) => {
 		recordGeneratedShoppingIds(nextState.shopping, knownGeneratedIds);
-		for (const week of activeWeeklyScopes(nextState.shopping)) touchedWeeks.add(week);
+		for (const scopeKey of activeMealPlanScopes(nextState.shopping)) touchedScopes.add(scopeKey);
 		for (const item of nextState.shopping) {
 			const recipeId = item.sourceKey?.match(/^recipe:(.+)$/)?.[1];
 			if (recipeId && nextState.recipes.some((recipe) => recipe.id === recipeId)) {
@@ -575,11 +615,11 @@ export function applyButlerCommands(
 	for (const command of orderedCommands) {
 		switch (command.type) {
 			case 'recipe.upsert': {
-				for (const meal of state.meals) {
-					if (!meal.completedAt && meal.recipeId === command.recipe.id) {
-						markMutatedDate(state, meal.date);
-					}
-				}
+				recordAffectedDates(
+					state.meals
+						.filter((meal) => !meal.completedAt && meal.recipeId === command.recipe.id)
+						.map((meal) => meal.date)
+				);
 				touchedRecipes.add(command.recipe.id);
 				mutatedRecipes.add(command.recipe.id);
 				const exists = state.recipes.some((item) => item.id === command.recipe.id);
@@ -599,11 +639,9 @@ export function applyButlerCommands(
 			case 'recipe.delete':
 				recordShoppingScopes(state);
 				requireId(state.recipes, command.id);
-				for (const meal of state.meals) {
-					if (meal.recipeId === command.id) {
-						markMutatedDate(state, meal.date);
-					}
-				}
+				recordAffectedDates(
+					state.meals.filter((meal) => meal.recipeId === command.id).map((meal) => meal.date)
+				);
 				touchedRecipes.delete(command.id);
 				mutatedRecipes.delete(command.id);
 				activeRecipeScopes.delete(command.id);
@@ -651,7 +689,7 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
-					state = refreshWeeks(state, touchedWeeks, safeNow);
+					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
@@ -707,8 +745,7 @@ export function applyButlerCommands(
 				requireId(state.recipes, command.meal.recipeId);
 				const previous = state.meals.find((item) => item.id === command.meal.id);
 				if (!previous?.completedAt) {
-					if (previous) markMutatedDate(state, previous.date);
-					markMutatedDate(state, command.meal.date);
+					recordAffectedDates(previous ? [previous.date, command.meal.date] : [command.meal.date]);
 				}
 				state = upsertMeal(state, command.meal, safeNow);
 				recordShoppingScopes(state);
@@ -717,7 +754,7 @@ export function applyButlerCommands(
 			case 'meal.delete': {
 				requireId(state.meals, command.id);
 				const removed = state.meals.find((item) => item.id === command.id);
-				if (removed && !removed.completedAt) markMutatedDate(state, removed.date);
+				if (removed && !removed.completedAt) recordAffectedDates([removed.date]);
 				state = deleteMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -726,7 +763,7 @@ export function applyButlerCommands(
 				requireId(state.meals, command.id);
 				recordShoppingScopes(state);
 				const targetMeal = state.meals.find((item) => item.id === command.id);
-				if (targetMeal) markMutatedDate(state, targetMeal.date);
+				if (targetMeal) recordAffectedDates([targetMeal.date]);
 				const beforePantry = state.pantry;
 				if (command.deductPantry && targetMeal && !targetMeal.completedAt) {
 					const recipe = state.recipes.find((item) => item.id === targetMeal.recipeId);
@@ -761,7 +798,7 @@ export function applyButlerCommands(
 						const prev = beforePantry.find((entry) => entry.id === item.id);
 						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
 					}
-					state = refreshWeeks(state, touchedWeeks, safeNow);
+					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 				}
 				recordShoppingScopes(state);
 				break;
@@ -775,12 +812,12 @@ export function applyButlerCommands(
 			case 'shopping.delete': {
 				const removed = state.shopping.find((item) => item.id === command.id);
 				if (removed) {
-					const week = removed.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/)?.[1];
+					const mealScope = parseMealPlanScope(removed.sourceKey);
 					const recipeId = removed.sourceKey?.match(/^recipe:(.+)$/)?.[1];
 					state = { ...state, shopping: state.shopping.filter((item) => item.id !== command.id) };
-					if (week && (removed.checked || mutatedWeeks.has(week))) {
-						touchedWeeks.add(week);
-						state = refreshWeekShopping(state, week, safeNow);
+					if (mealScope && (removed.checked || mutatedScopes.has(mealScope.sourceKey))) {
+						touchedScopes.add(mealScope.sourceKey);
+						state = refreshMealPlanScope(state, mealScope.sourceKey, safeNow);
 						recordShoppingScopes(state);
 					} else if (
 						recipeId &&
@@ -797,10 +834,38 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'shopping.generate': {
-				const startKey = command.weekStart ?? weekStartForDate(safeNow);
-				touchedWeeks.add(startKey);
-				mutatedWeeks.add(startKey);
-				state = refreshWeekShopping(state, startKey, safeNow);
+				if (command.startDate !== undefined || command.endDate !== undefined) {
+					if (command.weekStart !== undefined) {
+						throw new Error('Specify either weekStart or startDate and endDate, not both.');
+					}
+					const validated = validateShoppingDateRange(command.startDate, command.endDate);
+					if (!validated.ok) throw new Error(validated.error);
+					touchedScopes.add(validated.sourceKey);
+					mutatedScopes.add(validated.sourceKey);
+					state = refreshMealPlanScope(state, validated.sourceKey, safeNow);
+				} else if (command.weekStart !== undefined) {
+					const scopeKey = `week:${command.weekStart}`;
+					touchedScopes.add(scopeKey);
+					mutatedScopes.add(scopeKey);
+					state = refreshMealPlanScope(state, scopeKey, safeNow);
+				} else {
+					const activeScopes = activeMealPlanScopes(state.shopping);
+					if (activeScopes.length > 0) {
+						for (const scopeKey of activeScopes) {
+							touchedScopes.add(scopeKey);
+							mutatedScopes.add(scopeKey);
+						}
+						state = refreshMealPlanScopes(state, activeScopes, safeNow);
+					} else {
+						const todayKey = localDateKey(safeNow);
+						const mondayKey = weekStartForDate(todayKey);
+						const sundayKey = addDaysToCalendarKey(mondayKey, 6) || todayKey;
+						const scopeKey = formatRangeScopeKey(todayKey, sundayKey);
+						touchedScopes.add(scopeKey);
+						mutatedScopes.add(scopeKey);
+						state = refreshMealPlanScope(state, scopeKey, safeNow);
+					}
+				}
 				recordShoppingScopes(state);
 				break;
 			}
@@ -891,7 +956,7 @@ export function applyButlerCommands(
 	}
 	if (pantryChanged) {
 		recordShoppingScopes(state);
-		state = refreshWeeks(state, touchedWeeks, safeNow);
+		state = refreshMealPlanScopes(state, touchedScopes, safeNow);
 		for (const recipeId of touchedRecipes) {
 			if (state.recipes.some((item) => item.id === recipeId)) {
 				state = refreshRecipeShopping(state, recipeId, safeNow, {
