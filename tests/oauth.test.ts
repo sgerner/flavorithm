@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createHash, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import type { CompanionConfig } from '../src/lib/server/chatgpt-companion.ts';
 
 const tempDir = await mkdtemp(join(tmpdir(), 'flavorithm-oauth-test-'));
 process.env.FLAVORITHM_DB_PATH = join(tempDir, 'test.sqlite');
@@ -769,118 +768,11 @@ test('an older refresh failure cannot clear a newly reauthorized credential set'
 	assert.equal(await oauth.getChatGPTAccessToken(user.user.id, account.id), 'newly-authorized');
 });
 
-async function companionBundle(
-	user: Awaited<ReturnType<typeof createLocalUser>>,
-	options: { wrongNonce?: boolean; scopes?: string[] } = {}
-) {
-	const sessionBinding = backend.getSessionBinding(user.token)!;
-	const appUrl = new URL('https://flavorithm.example/');
-	const keyPath = join(tempDir, 'oauth.key');
-	try {
-		await writeFile(keyPath, randomBytes(32), { flag: 'wx', mode: 0o600 });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-	}
-	const localKey = await readFile(keyPath);
-	const setup: CompanionConfig = {
-		pairingId: randomBytes(32).toString('base64url'),
-		pairingKey: randomBytes(32).toString('base64url'),
-		nonce: randomBytes(32).toString('base64url'),
-		origin: appUrl.origin,
-		expiresAt: Date.now() + 10 * 60 * 1000,
-		clientId: 'dynamic_agent_client',
-		newRegistration: true,
-		reconsent: false
-	};
-	const pairingIv = randomBytes(12);
-	const pairingCipher = createCipheriv('aes-256-gcm', localKey, pairingIv);
-	pairingCipher.setAAD(
-		Buffer.from(`flavorithm:chatgpt:local-pending:${user.user.id}:${setup.pairingId}`)
-	);
-	const pairingData = Buffer.concat([
-		pairingCipher.update(JSON.stringify({ ...setup, sessionBinding }), 'utf8'),
-		pairingCipher.final()
-	]);
-	const envelope = JSON.stringify({
-		iv: pairingIv.toString('base64url'),
-		tag: pairingCipher.getAuthTag().toString('base64url'),
-		data: pairingData.toString('base64url')
-	});
-	backend
-		.getDatabase()
-		.prepare(
-			'INSERT INTO chatgpt_oauth_pairings(id, user_id, expires_at, envelope) VALUES (?, ?, ?, ?)'
-		)
-		.run(setup.pairingId, user.user.id, setup.expiresAt, envelope);
-	const token = {
-		access_token: 'sensitive-access',
-		refresh_token: 'sensitive-refresh',
-		expires_in: 3600,
-		id_token: await identityToken({
-			clientId: 'oaiapp_companion',
-			subject: 'companion-user',
-			nonce: setup.nonce,
-			challenge: 'unused',
-			scopes: requestedScopes,
-			wrongNonce: options.wrongNonce
-		}),
-		scope: (options.scopes ?? requestedScopes).join(' ')
-	};
-	const iv = randomBytes(12);
-	const cipher = createCipheriv('aes-256-gcm', Buffer.from(setup.pairingKey, 'base64url'), iv);
-	cipher.setAAD(Buffer.from(`flavorithm:companion:${setup.origin}:${setup.pairingId}`));
-	const data = Buffer.concat([
-		cipher.update(JSON.stringify({ clientId: 'oaiapp_companion', token, receivedAt: Date.now() })),
-		cipher.final()
-	]);
-	return {
-		userId: user.user.id,
-		sessionBinding,
-		appUrl,
-		bundle: {
-			version: 1 as const,
-			pairingId: setup.pairingId,
-			iv: iv.toString('base64url'),
-			tag: cipher.getAuthTag().toString('base64url'),
-			data: data.toString('base64url')
-		}
-	};
-}
-
-test('companion import rejects forged identity, session swaps, cross-user bundles, tampering, replays, and expired attempts', async () => {
-	const user = await createLocalUser('companion-validation@example.com');
-	await assert.rejects(
-		oauth.finishChatGPTCompanion(await companionBundle(user, { wrongNonce: true })),
-		{ code: 'chatgpt_identity_invalid' }
-	);
-	assert.equal(oauth.listChatGPTAccounts(user.user.id).length, 0);
-	const wrongSession = await companionBundle(user);
-	await assert.rejects(
-		oauth.finishChatGPTCompanion({ ...wrongSession, sessionBinding: 'another-session' }),
-		{ code: 'chatgpt_pairing_session_mismatch' }
-	);
-	const tampered = await companionBundle(user);
-	tampered.bundle.tag = randomBytes(16).toString('base64url');
-	await assert.rejects(oauth.finishChatGPTCompanion(tampered), (error: unknown) => {
-		return (
-			error instanceof oauth.ChatGPTOAuthError &&
-			error.status === 400 &&
-			error.code === 'chatgpt_pairing_invalid'
-		);
-	});
-	const missingField = await companionBundle(user);
-	missingField.bundle.data = '';
-	await assert.rejects(oauth.finishChatGPTCompanion(missingField), (error: unknown) => {
-		return (
-			error instanceof oauth.ChatGPTOAuthError &&
-			error.status === 400 &&
-			error.code === 'chatgpt_pairing_invalid'
-		);
-	});
+test('decipherOAuthEnvelope decrypts authenticated envelopes and rejects wrong AAD or missing fields', async () => {
 	const storage = await import('../src/lib/server/oauth-storage.ts');
 	const rawKey = randomBytes(32);
 	const rawIv = randomBytes(12);
-	const rawAad = Buffer.from('flavorithm:companion:https://flavorithm.example:pairing-check');
+	const rawAad = Buffer.from('flavorithm:chatgpt:local:user-check:account-check');
 	const rawCipher = createCipheriv('aes-256-gcm', rawKey, rawIv);
 	rawCipher.setAAD(rawAad);
 	const rawData = Buffer.concat([rawCipher.update('{"ok":true}', 'utf8'), rawCipher.final()]);
@@ -895,53 +787,17 @@ test('companion import rejects forged identity, session swaps, cross-user bundle
 		() => storage.decipherOAuthEnvelope({ ...rawEnvelope, iv: '' }, rawKey, rawAad),
 		/OAuth envelope is invalid\./
 	);
-	const expired = await companionBundle(user);
-	backend
-		.getDatabase()
-		.prepare('UPDATE chatgpt_oauth_pairings SET expires_at = ? WHERE id = ?')
-		.run(Date.now() - 1, expired.bundle.pairingId);
-	await assert.rejects(oauth.finishChatGPTCompanion(expired), { code: 'chatgpt_pairing_expired' });
-	assert.equal(oauth.listChatGPTAccounts(user.user.id).length, 0);
-
-	const valid = await companionBundle(user);
-	const stranger = await createLocalUser('companion-stranger@example.com');
-	await assert.rejects(
-		oauth.finishChatGPTCompanion({
-			...valid,
-			userId: stranger.user.id,
-			sessionBinding: backend.getSessionBinding(stranger.token)!
-		}),
-		{ code: 'chatgpt_pairing_expired' }
-	);
-	assert.equal(oauth.listChatGPTAccounts(stranger.user.id).length, 0);
-	const connected = await oauth.finishChatGPTCompanion(valid);
-	assert.equal(connected.connected, true);
-	assert.equal(connected.planEnabled, true);
-	assert.equal(
-		await oauth.getChatGPTAccessToken(user.user.id, connected.accountId),
-		'sensitive-access'
-	);
-	await assert.rejects(oauth.finishChatGPTCompanion(valid), { code: 'chatgpt_pairing_expired' });
 });
 
-test('companion import retains sign-in without claiming plan access when the provider declines plan scope', async () => {
-	const user = await createLocalUser('companion-scope@example.com');
-	await oauth.finishChatGPTCompanion(
-		await companionBundle(user, { scopes: ['openid', 'profile', 'email'] })
-	);
-	const account = oauth.listChatGPTAccounts(user.user.id)[0];
-	assert.equal(account.connected, true);
-	assert.equal(account.planEnabled, false);
-	await assert.rejects(oauth.getChatGPTAccessToken(user.user.id, account.id), {
-		code: 'chatgpt_plan_scope_missing'
-	});
-});
-
-test('connection API offers device auth, supports configured hosted OAuth, and finishes legacy imports', async () => {
+test('connection API offers device auth, supports configured hosted OAuth, enforces 4 KB body limits, and rejects import actions', async () => {
 	const route = await import('../src/routes/api/connections/chatgpt/+server.ts');
-	const user = await createLocalUser('companion-route@example.com');
+	const user = await createLocalUser('connection-route@example.com');
 	const url = new URL('https://flavorithm.example/api/connections/chatgpt');
-	const event = (body?: unknown, origin = url.origin) =>
+	const event = (
+		body?: unknown,
+		origin = url.origin,
+		options: { rawBody?: string; extraHeaders?: Record<string, string> } = {}
+	) =>
 		({
 			url,
 			locals: { user: user.user },
@@ -949,16 +805,17 @@ test('connection API offers device auth, supports configured hosted OAuth, and f
 			getClientAddress: () => '203.0.113.8',
 			request: new Request(
 				url,
-				body === undefined
+				body === undefined && options.rawBody === undefined
 					? {}
 					: {
 							method: 'POST',
 							headers: {
 								origin,
 								'content-type': 'application/json',
-								'sec-fetch-site': 'same-origin'
+								'sec-fetch-site': 'same-origin',
+								...options.extraHeaders
 							},
-							body: JSON.stringify(body)
+							body: options.rawBody ?? JSON.stringify(body)
 						}
 			)
 		}) as unknown as Parameters<typeof route.GET>[0];
@@ -1000,15 +857,48 @@ test('connection API offers device auth, supports configured hosted OAuth, and f
 		403
 	);
 	assert.equal(
-		(await route.POST(event({ action: 'start', oversized: 'x'.repeat(100_001) }))).status,
+		(await route.POST(event({ action: 'start', oversized: 'x'.repeat(4_097) }))).status,
 		413
 	);
-	assert.equal((await route.POST(event({ action: 'import', bundle: { version: 1 } }))).status, 400);
-	const input = await companionBundle(user);
-	const imported = await route.POST(event({ action: 'import', bundle: input.bundle }));
-	assert.equal(imported.status, 200);
-	assert.equal((await route.POST(event({ action: 'import', bundle: input.bundle }))).status, 400);
-	assert.equal(oauth.listChatGPTAccounts(user.user.id)[0].connected, true);
+	assert.equal(
+		(
+			await route.POST(
+				event(undefined, url.origin, {
+					rawBody: '{',
+					extraHeaders: { 'content-length': '4097' }
+				})
+			)
+		).status,
+		413
+	);
+	assert.equal(
+		(await route.POST(event(undefined, url.origin, { rawBody: '{' + 'x'.repeat(4_096) }))).status,
+		413
+	);
+	assert.equal(
+		(await route.POST(event(undefined, url.origin, { rawBody: '{' + 'x'.repeat(4_095) }))).status,
+		400
+	);
+	for (const importPayload of [
+		{ action: 'import', bundle: { version: 1 } },
+		{
+			action: 'import',
+			bundle: {
+				version: 1,
+				pairingId: 'a'.repeat(43),
+				iv: 'b'.repeat(16),
+				tag: 'c'.repeat(22),
+				data: 'd'.repeat(16)
+			}
+		}
+	]) {
+		const rejectedImport = await route.POST(event(importPayload));
+		assert.equal(rejectedImport.status, 400);
+		assert.deepEqual(await rejectedImport.json(), {
+			error: 'Please provide a valid ChatGPT connection action'
+		});
+	}
+	assert.deepEqual(oauth.listChatGPTAccounts(user.user.id), []);
 	const anonymous = { ...event(), locals: { user: null } };
 	assert.equal((await route.GET(anonymous as never)).status, 401);
 });
