@@ -1253,7 +1253,8 @@ main {
 	font-weight: 700;
 }
 .shopping-filters .filter-count,
-.expiry-filters .filter-count {
+.expiry-filters .filter-count,
+.pantry-categories .filter-count {
 	min-width: 22px;
 	padding: 2px 5px;
 	background: color-mix(in srgb, currentColor 12%, transparent);

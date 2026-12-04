@@ -1,14 +1,34 @@
 #!/bin/sh
 set -eu
 
+cleanup_runtime_dir() {
+	exit_status=$?
+	trap - EXIT INT TERM HUP
+	if [ "$exit_status" -ne 0 ] &&
+		[ -n "${FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR:-}" ] &&
+		[ "${FLAVORITHM_UPDATER_RUNTIME_SCRIPT:-}" = "${FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR}/update.sh" ] &&
+		[ ! -L "$FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR" ] &&
+		[ -d "$FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR" ]; then
+		rm -rf "$FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR"
+	fi
+	exit "$exit_status"
+}
+trap cleanup_runtime_dir EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 if [ -z "${FLAVORITHM_UPDATER_RUNTIME_SCRIPT:-}" ]; then
 	umask_prev="$(umask)"
 	umask 077
 	runtime_dir="$(mktemp -d "${TMPDIR:-/tmp}/flavorithm-updater.XXXXXX")"
+	FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR="$runtime_dir"
+	FLAVORITHM_UPDATER_RUNTIME_SCRIPT="$runtime_dir/update.sh"
+	export FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR FLAVORITHM_UPDATER_RUNTIME_SCRIPT
 	umask "$umask_prev"
 	chmod 0700 "$runtime_dir"
-	FLAVORITHM_UPDATER_RUNTIME_SCRIPT="$runtime_dir/update.sh"
-	export FLAVORITHM_UPDATER_RUNTIME_SCRIPT
+elif [ "${FLAVORITHM_UPDATER_RUNTIME_SCRIPT}" != "${FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR:-}/update.sh" ]; then
+	unset FLAVORITHM_UPDATER_AUTO_RUNTIME_DIR
 fi
 runtime_script="$FLAVORITHM_UPDATER_RUNTIME_SCRIPT"
 if [ "$0" != "$runtime_script" ]; then
@@ -29,9 +49,12 @@ if [ "$0" != "$runtime_script" ]; then
 	exec /bin/sh "$runtime_script" "$@"
 fi
 
-if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-	apk add --no-cache git curl jq >/dev/null
-fi
+for required_cmd in git docker; do
+	if ! command -v "$required_cmd" >/dev/null 2>&1; then
+		printf '%s\n' "[flavorithm-updater] Missing required command: $required_cmd" >&2
+		exit 1
+	fi
+done
 
 interval="${FLAVORITHM_UPDATE_INTERVAL_SECONDS:-900}"
 timeout_seconds="${FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS:-1800}"
@@ -464,6 +487,11 @@ poll_once() {
 
 	if [ -n "$failed_sha" ] && [ "$remote_sha" = "$failed_sha" ]; then
 		log "Skipping previously failed commit $remote_sha."
+		return 0
+	fi
+
+	if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+		log "Skipping $remote_sha: curl and jq are required to verify GitHub Actions push gates."
 		return 0
 	fi
 
