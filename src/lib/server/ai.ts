@@ -787,9 +787,15 @@ export async function resolveChatGPTModelCatalog(
 	accessToken: string,
 	accountFetcher: Fetcher,
 	loadPublicCatalog: () => Promise<SupportedModelResponse | null>,
-	targetModelId?: string
+	targetModelId?: string,
+	requestSignal?: AbortSignal
 ): Promise<Awaited<ReturnType<typeof listChatGPTModels>>> {
-	const accountCatalog = await listChatGPTModels(accessToken, accountFetcher);
+	assertRequestActive(requestSignal);
+	const accountCatalog = await awaitWithRequestSignal(
+		listChatGPTModels(accessToken, withRequestSignal(accountFetcher, requestSignal)),
+		requestSignal
+	);
+	assertRequestActive(requestSignal);
 	const models = accountCatalog.providers[0]?.models ?? [];
 	const needsEnrichment =
 		targetModelId !== undefined
@@ -799,7 +805,8 @@ export async function resolveChatGPTModelCatalog(
 				})()
 			: models.some((candidate) => !hasReasoningControls(candidate.reasoning));
 	if (!needsEnrichment) return accountCatalog;
-	const publicCatalog = await loadPublicCatalog();
+	const publicCatalog = await awaitWithRequestSignal(loadPublicCatalog(), requestSignal);
+	assertRequestActive(requestSignal);
 	return enrichChatGPTModelCatalog(accountCatalog, publicCatalog);
 }
 
@@ -841,17 +848,24 @@ async function validateProviderAndReasoning(
 		throw new AIRequestError('Turn thinking on before choosing a reasoning level or budget.');
 	}
 	if (reasoning && Object.keys(reasoning).length) {
+		assertRequestActive(requestSignal);
 		onBeforeCatalogFetch?.();
-		const baseCatalogFetcher = connection?.catalogFetcher ?? unwrapBaseFetcher(requestFetcher);
+		const baseCatalogFetcher = unwrapBaseFetcher(connection?.catalogFetcher ?? requestFetcher);
 		const catalog = await awaitWithRequestSignal(
 			provider === 'chatgpt'
 				? resolveChatGPTModelCatalog(
 						selectedApiKey,
 						requestFetcher,
-						() => getPublicModelCatalog(baseCatalogFetcher).catch(() => null),
-						selectedModel
+						() =>
+							getPublicModelCatalog(baseCatalogFetcher, requestSignal).catch((error) =>
+								error instanceof AIRequestError && error.status === 499
+									? Promise.reject(error)
+									: null
+							),
+						selectedModel,
+						requestSignal
 					)
-				: getPublicModelCatalog(baseCatalogFetcher),
+				: getPublicModelCatalog(baseCatalogFetcher, requestSignal),
 			requestSignal
 		);
 		assertRequestActive(requestSignal);
@@ -1050,7 +1064,10 @@ async function awaitWithRequestSignal<T>(
 	requestSignal?: AbortSignal
 ): Promise<T> {
 	if (!requestSignal) return pending;
-	assertRequestActive(requestSignal);
+	if (requestSignal.aborted) {
+		pending.catch(() => undefined);
+		assertRequestActive(requestSignal);
+	}
 	let onAbort: (() => void) | undefined;
 	const aborted = new Promise<never>((_, reject) => {
 		onAbort = () =>
@@ -4033,8 +4050,9 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 }
 
 const PUBLIC_MODEL_CATALOG_TTL_MS = 60 * 60 * 1000;
-type PublicCatalogCacheEntry = {
+export type PublicCatalogCacheEntry = {
 	pending: Promise<SupportedModelResponse>;
+	compactJson?: Promise<string>;
 	expiresAt: number;
 };
 let publicCatalogCache = new WeakMap<Fetcher, PublicCatalogCacheEntry>();
@@ -4070,23 +4088,48 @@ export async function getSupportedModels(
 	return transformModelCatalog(body);
 }
 
-export function getPublicModelCatalog(fetcher: Fetcher = fetch): Promise<SupportedModelResponse> {
+function getPublicModelCatalogEntry(fetcher: Fetcher = fetch): PublicCatalogCacheEntry {
 	const cache = publicCatalogCache;
 	const baseFetcher = unwrapBaseFetcher(fetcher);
 	const key = publicCatalogKey(baseFetcher);
 	const cached = cache.get(key);
 	const now = Date.now();
-	if (cached && now < cached.expiresAt) return cached.pending;
+	if (cached && now < cached.expiresAt) return cached;
 
 	const expiresAt = now + PUBLIC_MODEL_CATALOG_TTL_MS;
-	const pending = getSupportedModels(baseFetcher).catch((error) => {
-		if (cache.get(key)?.pending === pending) {
+	const pending = getSupportedModels(key).catch((error) => {
+		if (publicCatalogCache === cache && cache.get(key)?.pending === pending) {
 			cache.delete(key);
 		}
 		throw error;
 	});
-	cache.set(key, { pending, expiresAt });
-	return pending;
+	pending.catch(() => undefined);
+	const entry: PublicCatalogCacheEntry = { pending, expiresAt };
+	cache.set(key, entry);
+	return entry;
+}
+
+export function readPublicModelCatalogVariant<T>(
+	fetcher: Fetcher = fetch,
+	selectVariant: (entry: PublicCatalogCacheEntry) => Promise<T>,
+	requestSignal?: AbortSignal
+): Promise<T> {
+	try {
+		assertRequestActive(requestSignal);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	const entry = getPublicModelCatalogEntry(fetcher);
+	const variant = selectVariant(entry);
+	variant.catch(() => undefined);
+	return requestSignal ? awaitWithRequestSignal(variant, requestSignal) : variant;
+}
+
+export function getPublicModelCatalog(
+	fetcher: Fetcher = fetch,
+	requestSignal?: AbortSignal
+): Promise<SupportedModelResponse> {
+	return readPublicModelCatalogVariant(fetcher, (entry) => entry.pending, requestSignal);
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */

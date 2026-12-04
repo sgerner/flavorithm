@@ -12,6 +12,7 @@ import {
 	getSupportedModels,
 	normalizeAnthropicJsonSchema,
 	parseModelJson,
+	readPublicModelCatalogVariant,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -3305,13 +3306,19 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 			}
 		});
 	});
+	// SvelteKit server_fetch and unnamed create_fetch wrappers must normalize to globalThis.fetch
+	// and execute globalThis.fetch directly rather than calling the per-request wrapper closure.
 	const makeServerFetch = (): typeof fetch => {
-		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		const server_fetch: typeof fetch = async () => {
+			throw new Error('getPublicModelCatalog must call globalThis.fetch instead of server_fetch');
+		};
 		return server_fetch;
 	};
 	const makeAnonymousEventFetch = (): typeof fetch => {
 		const noop = () => {};
-		const server_fetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+		const server_fetch: typeof fetch = async () => {
+			throw new Error('getPublicModelCatalog must call globalThis.fetch instead of event.fetch');
+		};
 		return ((input, init) => {
 			const response = server_fetch(input, init);
 			response.catch(noop);
@@ -3325,6 +3332,137 @@ test('getPublicModelCatalog isolates custom fetchers while sharing cache across 
 	assert.equal(requestOneCatalog.providers[0]?.id, 'google');
 	assert.equal(requestTwoCatalog.providers[0]?.id, 'google');
 	assert.equal(directGlobalCatalog.providers[0]?.id, 'google');
+
+	// Full and compact catalog variants on PublicCatalogCacheEntry share one in-flight request,
+	// and cancelled callers detach with 499 without rejecting or poisoning either variant.
+	resetPublicModelCatalogCache();
+	let gatedCalls = 0;
+	let observedCatalogSignal: AbortSignal | null | undefined;
+	let releaseGatedCatalog!: (response: Response) => void;
+	let gatedCatalogStarted!: () => void;
+	let waitCatalogStarted = new Promise<void>((resolve) => {
+		gatedCatalogStarted = resolve;
+	});
+	t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		assert.equal(String(input), 'https://models.dev/api.json');
+		gatedCalls += 1;
+		observedCatalogSignal = init?.signal;
+		gatedCatalogStarted();
+		return new Promise<Response>((resolve) => {
+			releaseGatedCatalog = resolve;
+		});
+	});
+
+	const preAborted = new AbortController();
+	preAborted.abort();
+	const preAbortedPromise = getPublicModelCatalog(makeAnonymousEventFetch(), preAborted.signal);
+	await assert.rejects(
+		preAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(gatedCalls, 0);
+
+	const readCompactVariant = (fetcher: typeof fetch, signal?: AbortSignal) =>
+		readPublicModelCatalogVariant(
+			fetcher,
+			(entry) =>
+				(entry.compactJson ??= entry.pending.then((catalog) =>
+					JSON.stringify({
+						providers: catalog.providers.map((provider) => ({
+							id: provider.id,
+							supported: provider.supported
+						}))
+					})
+				)),
+			signal
+		);
+
+	// 1. All callers (full + compact) cancel before an upstream 503: no unhandled rejection, cache entry evicted.
+	const detachedCompactAbort = new AbortController();
+	const detachedFullAbort = new AbortController();
+	const detachedCompact = readCompactVariant(
+		makeAnonymousEventFetch(),
+		detachedCompactAbort.signal
+	);
+	const detachedFull = getPublicModelCatalog(makeServerFetch(), detachedFullAbort.signal);
+	await waitCatalogStarted;
+	assert.equal(gatedCalls, 1);
+	detachedCompactAbort.abort();
+	detachedFullAbort.abort();
+	await assert.rejects(
+		detachedCompact,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	await assert.rejects(
+		detachedFull,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+	releaseGatedCatalog(new Response('upstream outage', { status: 503 }));
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	// 2. Concurrent full and compact callers share one cold request; cancelling one compact and one full caller
+	// cannot reject the shared request or poison entry.compactJson for surviving and warm callers.
+	waitCatalogStarted = new Promise<void>((resolve) => {
+		gatedCatalogStarted = resolve;
+	});
+	const cancelledCompact = new AbortController();
+	const cancelledFull = new AbortController();
+	const survivingCompact = new AbortController();
+	const survivingFull = new AbortController();
+
+	const compactAbortedPromise = readCompactVariant(
+		makeAnonymousEventFetch(),
+		cancelledCompact.signal
+	);
+	const fullAbortedPromise = getPublicModelCatalog(makeAnonymousEventFetch(), cancelledFull.signal);
+	const compactSurvivingPromise = readCompactVariant(
+		makeAnonymousEventFetch(),
+		survivingCompact.signal
+	);
+	const fullSurvivingPromise = getPublicModelCatalog(makeServerFetch(), survivingFull.signal);
+
+	await waitCatalogStarted;
+	assert.equal(gatedCalls, 2);
+	cancelledCompact.abort();
+	cancelledFull.abort();
+	await assert.rejects(
+		compactAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	await assert.rejects(
+		fullAbortedPromise,
+		(error: unknown) =>
+			error instanceof AIRequestError && error.status === 499 && error.code === 'request_cancelled'
+	);
+	assert.equal(observedCatalogSignal?.aborted, false);
+
+	releaseGatedCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: { 'gpt-shared': { name: 'GPT Shared', modalities: { input: ['text'] } } }
+			}
+		})
+	);
+
+	const [compactPayload, fullPayload] = await Promise.all([
+		compactSurvivingPromise,
+		fullSurvivingPromise
+	]);
+	assert.deepEqual(JSON.parse(compactPayload), {
+		providers: [{ id: 'openai', supported: true }]
+	});
+	assert.equal(fullPayload.providers[0]?.id, 'openai');
+
+	// Warm compact and full reads reuse the same PublicCatalogCacheEntry without refetching.
+	assert.equal(await readCompactVariant(makeAnonymousEventFetch()), compactPayload);
+	assert.equal((await getPublicModelCatalog(makeAnonymousEventFetch())).providers[0]?.id, 'openai');
+	assert.equal(gatedCalls, 2);
 
 	// Aborting one caller during a cold reasoning catalog fetch returns 499 for that caller without poisoning concurrent callers.
 	let sharedCatalogCalls = 0;
