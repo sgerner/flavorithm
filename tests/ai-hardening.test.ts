@@ -763,3 +763,357 @@ test('/api/ai consumes quota once before token refresh/catalog fetches, maps pro
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
 });
+
+test('/api/ai parses AIRequestSchema and parseDataImage once across personal, Host AI, and 401 retry paths', async (t) => {
+	const ai = await import('../src/lib/server/ai.ts');
+	const oauthStorage = await import('../src/lib/server/oauth-storage.ts');
+	const hostAI = await import('../src/lib/server/host-ai.ts');
+
+	const admin = await backend.registerUser(
+		'Single Pass Admin',
+		'single-pass-admin@example.com',
+		'a secure single pass admin password'
+	);
+	const user = await backend.registerUser(
+		'Single Pass Chef',
+		'single-pass-chef@example.com',
+		'a secure single pass chef password'
+	);
+
+	const schemaSpy = t.mock.method(ai.AIRequestSchema, 'safeParse');
+	const imageSpy = t.mock.method(ai.aiValidation, 'parseDataImage');
+
+	const capturedDraft = {
+		...generatedRecipe,
+		image: '',
+		assumptions: []
+	};
+
+	// 1. Personal API-key vision and capture requests each parse schema once and image once.
+	const personalVisionRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'vision',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'personal-openai-key',
+				image: 'data:image/png;base64,aGVsbG8='
+			},
+			async () =>
+				Response.json({
+					choices: [
+						{
+							finish_reason: 'stop',
+							message: {
+								content: JSON.stringify({
+									ingredients: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }]
+								})
+							}
+						}
+					]
+				})
+		) as never
+	);
+	assert.equal(personalVisionRes.status, 200);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const personalCaptureRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'personal-openai-key',
+				image: 'data:image/jpeg;base64,aGVsbG8='
+			},
+			async () =>
+				Response.json({
+					choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(capturedDraft) } }]
+				})
+		) as never
+	);
+	assert.equal(personalCaptureRes.status, 200);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// 2. Missing ChatGPT account returns 404 before payload/image validation.
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const missingAccountRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'vision',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: 'missing-chatgpt-account',
+				image: 'data:image/png;base64,not-valid-base64'
+			},
+			async () => {
+				throw new Error('upstream fetch must not run for missing account');
+			}
+		) as never
+	);
+	assert.equal(missingAccountRes.status, 404);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 0);
+
+	// 3. Host AI fallback parses schema once and image once, strips personal fields, trims host.model, and checks signal cancellation.
+	const prevAdminId = process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+	const prevShared = process.env.FLAVORITHM_HOST_AI_SHARED;
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = admin.user.id;
+	process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+	try {
+		const hostGrant = oauthStorage.saveChatGPTAccount({
+			userId: admin.user.id,
+			mode: 'local',
+			clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+			subject: 'single-pass-host-subject:acct',
+			email: 'single-pass-admin@example.com',
+			scopes: ['codex.subscription'],
+			credentials: {
+				accessToken: 'host-single-pass-token',
+				refreshToken: 'host-single-pass-refresh',
+				idToken: 'host-single-pass-id',
+				codexAccountId: 'acct-host-single-pass'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		});
+		hostAI.configureHostAI(admin.user.id, hostGrant.id, 'gpt-5-codex');
+		// Simulate untrimmed legacy model row in SQLite to verify Host AI trims host.model without a second schema parse.
+		backend
+			.getDatabase()
+			.prepare('UPDATE host_ai SET model = ? WHERE id = 1')
+			.run('  gpt-5-codex  ');
+
+		schemaSpy.mock.resetCalls();
+		imageSpy.mock.resetCalls();
+
+		let observedHostPayload: Record<string, unknown> | undefined;
+		const hostCaptureRes = await aiRoute.POST(
+			makeAIEvent(
+				user.user,
+				{
+					action: 'capture',
+					usePersonalAI: false,
+					provider: 'anthropic',
+					model: 'claude-sonnet-4-6',
+					apiKey: '   ',
+					reasoning: { enabled: false, effort: 'high' },
+					image: 'data:image/webp;base64,aGVsbG8='
+				},
+				async (_input, init) => {
+					observedHostPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+					const sse =
+						`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(capturedDraft) })}\r\n\r\n` +
+						`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+						'data: [DONE]\r\n\r\n';
+					return new Response(sse, {
+						status: 200,
+						headers: { 'content-type': 'text/event-stream' }
+					});
+				}
+			) as never
+		);
+		assert.equal(hostCaptureRes.status, 200);
+		assert.equal(schemaSpy.mock.callCount(), 1);
+		assert.equal(imageSpy.mock.callCount(), 1);
+		assert.equal(observedHostPayload?.model, 'gpt-5-codex');
+		assert.equal(observedHostPayload?.reasoning, undefined);
+
+		// Aborting right before the Host AI override check returns 499 without validating images or consuming quota.
+		schemaSpy.mock.resetCalls();
+		imageSpy.mock.resetCalls();
+		const hostAbortController = new AbortController();
+		const baseEvent = makeAIEvent(
+			user.user,
+			{
+				action: 'vision',
+				usePersonalAI: false,
+				image: 'data:image/png;base64,aGVsbG8='
+			},
+			async () => {
+				throw new Error('upstream must not run on cancelled Host AI request');
+			},
+			{ signal: hostAbortController.signal }
+		);
+		let signalReads = 0;
+		const proxiedRequest = new Proxy(baseEvent.request, {
+			get(target, prop, receiver) {
+				if (prop === 'signal') {
+					signalReads += 1;
+					// Reads: 1 = route entry, 2 = readLimitedBody chunk loop, 3 = parseAIRequest, 4 = Host AI override check
+					if (signalReads === 4) {
+						hostAbortController.abort();
+					}
+					return target.signal;
+				}
+				const value = Reflect.get(target, prop, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			}
+		});
+		const hostCancelledRes = await aiRoute.POST({
+			...baseEvent,
+			request: proxiedRequest
+		} as never);
+		assert.equal(hostCancelledRes.status, 499);
+		assert.equal((await hostCancelledRes.json()).code, 'request_cancelled');
+		assert.equal(schemaSpy.mock.callCount(), 1);
+		assert.equal(imageSpy.mock.callCount(), 0);
+	} finally {
+		hostAI.configureHostAI(admin.user.id);
+		if (prevAdminId === undefined) delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		else process.env.FLAVORITHM_HOST_ADMIN_USER_ID = prevAdminId;
+		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
+	}
+
+	// 4. Mid-TTL 401 ChatGPT retry parses schema and image once, preserves reasoning across retries, and re-checks AbortSignal (499).
+	const personalGrant = oauthStorage.saveChatGPTAccount({
+		userId: user.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'single-pass-personal-subject:acct',
+		email: 'single-pass-chef@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'stale-personal-token-1',
+			refreshToken: 'personal-refresh-token-1',
+			idToken: 'personal-id-token-1',
+			codexAccountId: 'acct-personal-single-pass'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	t.mock.method(globalThis, 'fetch', async () =>
+		Response.json({
+			access_token: 'rotated-personal-token-2',
+			refresh_token: 'personal-refresh-token-2',
+			expires_in: 3600
+		})
+	);
+
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+
+	const observedReasoningEfforts: Array<unknown> = [];
+	let upstreamAttempts = 0;
+	const retryVisionRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'vision',
+				usePersonalAI: true,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: personalGrant.id,
+				reasoning: { effort: 'high' },
+				image: 'data:image/png;base64,aGVsbG8='
+			},
+			async (input, init) => {
+				const url =
+					typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				if (new URL(url).pathname.endsWith('/models')) {
+					return Response.json({
+						models: [
+							{
+								slug: 'gpt-5-codex',
+								display_name: 'GPT-5 Codex',
+								visibility: 'list',
+								input_modalities: ['text', 'image'],
+								supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }]
+							}
+						]
+					});
+				}
+				upstreamAttempts += 1;
+				const parsedBody = JSON.parse(String(init?.body)) as { reasoning?: { effort?: string } };
+				observedReasoningEfforts.push(parsedBody.reasoning?.effort);
+				if (upstreamAttempts === 1) {
+					return Response.json({ error: { message: 'Mid-TTL token revoked' } }, { status: 401 });
+				}
+				const sse =
+					`data: ${JSON.stringify({
+						type: 'response.output_text.delta',
+						delta: JSON.stringify({
+							ingredients: [{ name: 'Basil', quantity: 1, unit: 'bunch', category: 'Produce' }]
+						})
+					})}\r\n\r\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\r\n\r\n` +
+					'data: [DONE]\r\n\r\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { 'content-type': 'text/event-stream' }
+				});
+			}
+		) as never
+	);
+	assert.equal(retryVisionRes.status, 200);
+	assert.equal(upstreamAttempts, 2);
+	assert.deepEqual(observedReasoningEfforts, ['high', 'high']);
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+
+	// Aborting during the OAuth refresh after a 401 causes the retry runAIRequest entry check to return 499 immediately.
+	const abortRetryGrant = oauthStorage.saveChatGPTAccount({
+		userId: user.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'single-pass-abort-retry:acct',
+		email: 'single-pass-abort@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'stale-abort-token',
+			refreshToken: 'abort-refresh-token',
+			idToken: 'abort-id-token',
+			codexAccountId: 'acct-abort-retry'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	const retryAbortController = new AbortController();
+	t.mock.method(globalThis, 'fetch', async () => {
+		retryAbortController.abort();
+		return Response.json({
+			access_token: 'rotated-after-abort-token',
+			refresh_token: 'rotated-after-abort-refresh',
+			expires_in: 3600
+		});
+	});
+
+	schemaSpy.mock.resetCalls();
+	imageSpy.mock.resetCalls();
+	let abortRetryUpstreamCalls = 0;
+	const abortedRetryRes = await aiRoute.POST(
+		makeAIEvent(
+			user.user,
+			{
+				action: 'vision',
+				usePersonalAI: true,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: abortRetryGrant.id,
+				image: 'data:image/png;base64,aGVsbG8='
+			},
+			async () => {
+				abortRetryUpstreamCalls += 1;
+				return Response.json({ error: { message: 'Mid-TTL token revoked' } }, { status: 401 });
+			},
+			{ signal: retryAbortController.signal }
+		) as never
+	);
+	assert.equal(abortedRetryRes.status, 499);
+	assert.equal((await abortedRetryRes.json()).code, 'request_cancelled');
+	assert.equal(abortRetryUpstreamCalls, 1, 'second upstream attempt must not start after abort');
+	assert.equal(schemaSpy.mock.callCount(), 1);
+	assert.equal(imageSpy.mock.callCount(), 1);
+});

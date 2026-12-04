@@ -769,6 +769,49 @@ test('recipe.duplicate and recipe.share build non-destructive action cards and p
 	assert.equal(withShoppingRefresh.length, 2);
 });
 
+test('shopping.generate cards and previews summarize multi-day ranges, single-day spans, legacy weeks, and default refreshes', () => {
+	const kitchen = createInitialState();
+
+	const [rangeAction] = buildButlerActions(
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		kitchen
+	);
+	assert.equal(rangeAction.label, 'Update shopping list');
+	assert.equal(rangeAction.title, 'Shopping list');
+	assert.equal(rangeAction.summary, '2026-10-24 to 2026-10-29');
+	assert.equal(
+		previewButlerCommand(rangeAction.commands[0], kitchen, rangeAction.commands),
+		'Shopping list\nDates: 2026-10-24 to 2026-10-29'
+	);
+
+	const [singleDayAction] = buildButlerActions(
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-24' }],
+		kitchen
+	);
+	assert.equal(singleDayAction.summary, 'Meals on 2026-10-24');
+	assert.equal(
+		previewButlerCommand(singleDayAction.commands[0], kitchen, singleDayAction.commands),
+		'Shopping list\nDates: 2026-10-24'
+	);
+
+	const [weekAction] = buildButlerActions(
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		kitchen
+	);
+	assert.equal(weekAction.summary, 'Week of 2026-10-19');
+	assert.equal(
+		previewButlerCommand(weekAction.commands[0], kitchen, weekAction.commands),
+		'Shopping list\nWeek of: 2026-10-19'
+	);
+
+	const [defaultAction] = buildButlerActions([{ type: 'shopping.generate' }], kitchen);
+	assert.equal(defaultAction.summary, 'Refresh from your meal plan and pantry.');
+	assert.equal(
+		previewButlerCommand(defaultAction.commands[0], kitchen, defaultAction.commands),
+		'Shopping list\nRefresh from your meal plan and pantry'
+	);
+});
+
 test('pantry and shopping action summaries and previews format 6-decimal quantities while preserving stored values', () => {
 	const kitchen = createInitialState();
 	const actions = buildButlerActions(
