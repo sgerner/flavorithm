@@ -34,7 +34,7 @@
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
-		snapshotImportDraftForUndo,
+		snapshotImportForCaptureUndo,
 		type ImportSession,
 		type PreparedImportDraftApplication
 	} from '#lib/import-session.ts';
@@ -74,7 +74,10 @@
 		notify,
 		voiceBusy = false,
 		scanBusy = false,
-		canUploadCover = false
+		canUploadCover = false,
+		autoCapture = false,
+		onconsumeautocapture,
+		onbacktosearch
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -90,6 +93,9 @@
 		voiceBusy?: boolean;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		autoCapture?: boolean;
+		onconsumeautocapture?: () => void;
+		onbacktosearch?: () => void;
 	} = $props();
 	let busy = $state(false);
 	let reading = $state(false);
@@ -437,6 +443,7 @@
 	let alive = true;
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
+	let autoCapturedSession: ImportSession | null = null;
 	let observedOwner = untrack(() => owner);
 	function abortPhotoRead() {
 		photoGeneration++;
@@ -447,6 +454,7 @@
 	}
 	function resetForSessionReplacement(nextSession: ImportSession) {
 		observedSession = nextSession;
+		autoCapturedSession = null;
 		if (nextSession.draft !== null && nextSession.baseline === null) {
 			nextSession.baseline = createDraftBaseline(nextSession.draft);
 		}
@@ -480,6 +488,15 @@
 			observedDraft = session.draft;
 			syncDraftInputs(session.draft);
 			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		}
+		if (!autoCapture) {
+			autoCapturedSession = null;
+		} else if (autoCapturedSession !== session && !isReviewingImportDraft(session)) {
+			autoCapturedSession = session;
+			untrack(() => {
+				onconsumeautocapture?.();
+				void runCapture();
+			});
 		}
 	});
 	onDestroy(() => {
@@ -601,6 +618,9 @@
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
+		await runCapture();
+	}
+	async function runCapture() {
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
@@ -625,7 +645,7 @@
 		const generation = ++captureGeneration;
 		const targetSession = session;
 		const startedOwner = owner;
-		const previousSnapshot = snapshotImportDraftForUndo(targetSession);
+		const previousSnapshot = snapshotImportForCaptureUndo(targetSession, startedOwner);
 		const currentController = new AbortController();
 		controller = currentController;
 		try {
@@ -658,7 +678,7 @@
 				busy = false;
 				controller = undefined;
 				if (applied.canUndo) {
-					notify?.('Recipe draft updated. Undo to restore your previous draft.', () => {
+					notify?.('Recipe draft updated. Undo to restore your previous import.', () => {
 						if (session !== targetSession || (alive && hasUnappliedInput())) {
 							return false;
 						}
@@ -740,6 +760,16 @@
 		needsAISettings = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
+	}
+	function returnToSearch() {
+		if (busy) {
+			captureGeneration++;
+			controller?.abort();
+			controller = undefined;
+			busy = false;
+		}
+		needsAISettings = false;
+		onbacktosearch?.();
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
@@ -1018,6 +1048,9 @@
 					class="secondary full"
 					type="button"
 					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
+				>{/if}
+			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}
+					><ChevronLeft size={18} aria-hidden="true" />Back to search results</button
 				>{/if}
 			<button
 				class="primary full"

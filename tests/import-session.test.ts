@@ -15,6 +15,7 @@ import {
 	MAX_IMPORT_TEXT_LENGTH,
 	replaceImportSessionWithUrl,
 	snapshotImportDraftForUndo,
+	snapshotImportForCaptureUndo,
 	type ImportSession
 } from '#lib/import-session.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
@@ -538,5 +539,25 @@ test('applyPreparedImportDraft snapshots replaced drafts and scopes rollback aga
 	}
 	assert.deepEqual(replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-1' }), {
 		ok: false
+	});
+});
+
+test('automatic search capture carries the replaced import through to draft undo', () => {
+	const owner = 'cook:household';
+	const handwritten = { ...emptyImportSession(), text: 'Grandma’s recipe notes' };
+	const replaced = replaceImportSessionWithUrl(handwritten, 'https://example.com/soup', { owner });
+	assert.equal(snapshotImportForCaptureUndo(replaced.session, 'other:household'), null);
+
+	const previousSnapshot = snapshotImportForCaptureUndo(replaced.session, owner);
+	const applied = applyPreparedImportDraft(
+		replaced.session,
+		{ recipe: makeRecipe('soup'), assumptions: [] },
+		{ owner, previousSnapshot }
+	);
+	assert.equal(applied.canUndo, true);
+	assert.deepEqual(replaced.rollback(replaced.session, { currentOwner: owner }), { ok: false });
+	assert.deepEqual(applied.rollback(replaced.session, { currentOwner: owner }), {
+		ok: true,
+		session: handwritten
 	});
 });

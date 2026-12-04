@@ -68,11 +68,16 @@ export function hasUnsavedImportContent(session: ImportSession): boolean {
 	);
 }
 
-const activeSessionUndos = new WeakMap<ImportSession, { invalidate: () => void }>();
+type ImportSessionUndoHandle = {
+	invalidate: () => void;
+	previousForCapture?: (session: ImportSession, owner?: string) => ImportSession | null;
+};
+
+const activeSessionUndos = new WeakMap<ImportSession, ImportSessionUndoHandle>();
 
 export function registerImportSessionUndo(
 	session: ImportSession,
-	handle: { invalidate: () => void }
+	handle: ImportSessionUndoHandle
 ): void {
 	activeSessionUndos.set(session, handle);
 }
@@ -81,7 +86,7 @@ export function invalidateImportSessionUndo(session: ImportSession): void {
 	activeSessionUndos.get(session)?.invalidate();
 }
 
-export type ReplacedImportSession = {
+export type ReplacedImportSession = ImportSessionUndoHandle & {
 	session: ImportSession;
 	previous: ImportSession | null;
 	appliedSnapshot: string;
@@ -117,21 +122,19 @@ export function replaceImportSessionWithUrl(
 		invalidate() {
 			active = false;
 		},
-		rollback(currentSession: ImportSession, rollbackOptions?: { currentOwner?: string }) {
-			if (!active || !previous) {
-				return { ok: false };
-			}
-			if (expectedOwner !== undefined && rollbackOptions?.currentOwner !== expectedOwner) {
-				return { ok: false };
-			}
-			if (stableImportReplacementSnapshot(currentSession) !== appliedSnapshot) {
-				return { ok: false };
-			}
+		previousForCapture(currentSession, currentOwner) {
+			return active &&
+				previous &&
+				(expectedOwner === undefined || currentOwner === expectedOwner) &&
+				stableImportReplacementSnapshot(currentSession) === appliedSnapshot
+				? cloneImportSession(previous)
+				: null;
+		},
+		rollback(currentSession, rollbackOptions) {
+			const restored = handle.previousForCapture?.(currentSession, rollbackOptions?.currentOwner);
+			if (!restored) return { ok: false };
 			active = false;
-			return {
-				ok: true,
-				session: cloneImportSession(previous)
-			};
+			return { ok: true, session: restored };
 		}
 	};
 	if (active) {
@@ -206,6 +209,17 @@ export function snapshotImportDraftForUndo(session: ImportSession): ImportSessio
 	return snapshot;
 }
 
+export function snapshotImportForCaptureUndo(
+	session: ImportSession,
+	owner?: string
+): ImportSession | null {
+	return (
+		snapshotImportDraftForUndo(session) ??
+		activeSessionUndos.get(session)?.previousForCapture?.(session, owner) ??
+		null
+	);
+}
+
 export type PreparedImportDraftApplication = {
 	draft: Recipe;
 	baseline: RecipeDraftBaseline;
@@ -232,8 +246,9 @@ export function applyPreparedImportDraft(
 			? (options.previousSnapshot ?? null)
 			: snapshotImportDraftForUndo(target);
 	invalidateImportSessionUndo(target);
-	const restoredSession =
-		previous && previous.draft !== null ? snapshotImportDraftForUndo(previous) : null;
+	const restoredSession = previous
+		? (snapshotImportDraftForUndo(previous) ?? cloneImportSession(previous))
+		: null;
 	const nextDraft = deepClone(prepared.recipe);
 	const nextBaseline = createDraftBaseline(nextDraft);
 	const nextAssumptions = [...prepared.assumptions];
