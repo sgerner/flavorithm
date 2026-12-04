@@ -1,4 +1,5 @@
 import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -140,15 +141,17 @@ export function validateRecipeLink(value: string): string {
 	if (trimmed.length > 2_048) {
 		return 'Keep the recipe link under 2,048 characters.';
 	}
-	try {
-		const parsed = new URL(trimmed);
-		if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-			return '';
-		}
-	} catch {
-		// Fall through to validation error.
+	const extracted = extractRecipeUrlFromText(trimmed);
+	if (extracted.hasUnsupportedScheme || extracted.urlCount === 0) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
 	}
-	return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	if (extracted.urlCount > 1) {
+		return 'Enter a single http:// or https:// recipe link.';
+	}
+	if (!extracted.url) {
+		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+	}
+	return '';
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

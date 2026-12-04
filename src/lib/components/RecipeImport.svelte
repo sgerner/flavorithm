@@ -4,7 +4,17 @@
 
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
-	import { ArrowDown, ArrowUp, Camera, Mic, Plus, X, Check, ChevronLeft } from '@lucide/svelte';
+	import {
+		ArrowDown,
+		ArrowUp,
+		Camera,
+		Mic,
+		Plus,
+		Settings,
+		X,
+		Check,
+		ChevronLeft
+	} from '@lucide/svelte';
 	import { COVER_PATH, prepareAIPhoto, prepareCover } from '#lib/cover-upload.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
@@ -42,27 +52,28 @@
 		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
+	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
 		session = $bindable(),
 		visionSupported = true,
-		opensettings,
 		capture,
 		save,
 		dictate,
+		openSettings,
 		voiceBusy = false,
 		canUploadCover = false
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
-		opensettings?: () => void;
 		capture: (
 			input: { url?: string; prompt: string; image?: string },
 			signal: AbortSignal
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		openSettings?: () => void;
 		voiceBusy?: boolean;
 		canUploadCover?: boolean;
 	} = $props();
@@ -70,6 +81,7 @@
 	let reading = $state(false);
 	let uploadingCover = $state(false);
 	let retryAvailable = $state(false);
+	let needsAISettings = $state(false);
 	let error = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
@@ -122,8 +134,11 @@
 			error &&
 			visionSupported &&
 			!visionBlocked &&
-			(session.url.trim() || /^https?:\/\/\S+$/i.test(session.text.trim()))
+			(session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1)
 		)
+	);
+	let showSettingsRecovery = $derived(
+		Boolean(error && (needsAISettings || /connect a (?:personal )?model in settings/i.test(error)))
 	);
 	function syncDraftInputs(nextDraft: Recipe | null) {
 		tagsText = nextDraft ? nextDraft.tags.join(', ') : '';
@@ -364,6 +379,7 @@
 			syncDraftInputs(session.draft);
 			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
 			error = '';
+			needsAISettings = false;
 			retryAvailable = false;
 		} else if (session.draft !== observedDraft) {
 			observedDraft = session.draft;
@@ -381,6 +397,7 @@
 		if (busy || reading || voiceBusy) return;
 		if (!visionSupported) {
 			visionBlocked = true;
+			needsAISettings = false;
 			error = visionBlockedMessage;
 			return;
 		}
@@ -394,12 +411,14 @@
 		}
 		if (!visionSupported) {
 			visionBlocked = true;
+			needsAISettings = false;
 			error = visionBlockedMessage;
 			if (photoInput) photoInput.value = '';
 			return;
 		}
 		reading = true;
 		error = '';
+		needsAISettings = false;
 		const targetSession = session;
 		try {
 			const photo = await prepareAIPhoto(file, {
@@ -467,10 +486,12 @@
 			return;
 		if (session.photo && !visionSupported) {
 			visionBlocked = true;
+			needsAISettings = false;
 			error = visionBlockedMessage;
 			return;
 		}
 		error = '';
+		needsAISettings = false;
 		if (validateRecipeLink(session.url)) {
 			captureSubmitted = true;
 			await tick();
@@ -509,6 +530,18 @@
 			}
 		} catch (e) {
 			if (alive && generation === captureGeneration && session === targetSession) {
+				const errStatus = (e as { status?: unknown }).status;
+				const errCode = (e as { code?: unknown }).code;
+				needsAISettings =
+					!currentController.signal.aborted &&
+					e instanceof Error &&
+					((errStatus === 422 &&
+						errCode !== 'output_truncated' &&
+						!/does not contain readable recipe content/i.test(e.message)) ||
+						errCode === 'host_ai_unavailable' ||
+						errCode === 'chatgpt_reauth_required' ||
+						errCode === 'provider_auth' ||
+						/connect a (?:personal )?model in settings/i.test(e.message));
 				error = currentController.signal.aborted
 					? 'Request cancelled. Your input is still here; try again when you’re ready.'
 					: e instanceof Error
@@ -533,6 +566,7 @@
 		controller?.abort();
 		controller = undefined;
 		busy = false;
+		needsAISettings = false;
 		error = 'Request cancelled. Your input is still here; try again when you’re ready.';
 		retryAvailable = true;
 	}
@@ -638,7 +672,11 @@
 			>
 				{#snippet children(field)}
 					<input
-						type="url"
+						type="text"
+						inputmode="url"
+						autocapitalize="off"
+						autocorrect="off"
+						spellcheck="false"
 						bind:value={session.url}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
@@ -700,6 +738,7 @@
 							if (busy || reading || voiceBusy) return;
 							clearImportSourceInPlace(session);
 							error = '';
+							needsAISettings = false;
 							captureSubmitted = false;
 							draftSubmitted = false;
 							moreDetailsOpen = false;
@@ -725,17 +764,17 @@
 				</div>{/if}
 		</div>
 		{#if error}<p class="error" id="import-capture-error" role="alert">{error}</p>
-			{#if (visionBlocked || (session.photo && !visionSupported)) && opensettings}<button
+			{#if (visionBlocked || (session.photo && !visionSupported)) && openSettings}<button
 					class="secondary"
 					type="button"
-					onclick={opensettings}>Open AI settings</button
+					onclick={openSettings}>Open AI settings</button
 				>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
 					If a website can’t be read, copy its recipe text or attach a screenshot instead.
 				</p>{/if}{/if}
 		{#if !visionSupported && !error}<p class="field-help" role="status">
-				Your selected model accepts text only. Choose an image-capable model in{#if opensettings}
-					<button class="text-button" type="button" onclick={opensettings}>Settings</button>{:else}
+				Your selected model accepts text only. Choose an image-capable model in{#if openSettings}
+					<button class="text-button" type="button" onclick={openSettings}>Settings</button>{:else}
 					Settings{/if} to import photos.
 			</p>{/if}
 		<div class="capture-actions">
@@ -744,6 +783,11 @@
 					type="button"
 					use:focusHandoff={{ within: '.capture-actions', target: 'button[type="submit"]' }}
 					onclick={cancelPrepare}>Cancel</button
+				>{/if}
+			{#if showSettingsRecovery}<button
+					class="secondary full"
+					type="button"
+					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
 				>{/if}
 			<button
 				class="primary full"
@@ -764,6 +808,7 @@
 				onclick={() => {
 					if (voiceBusy) return;
 					error = '';
+					needsAISettings = false;
 					captureSubmitted = false;
 					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
@@ -1163,6 +1208,7 @@
 			onclick={() => {
 				session = emptyImportSession();
 				error = '';
+				needsAISettings = false;
 				uploadingCover = false;
 				captureSubmitted = false;
 				draftSubmitted = false;
@@ -1191,6 +1237,7 @@
 					session.reviewingDraft = false;
 					draftSubmitted = false;
 					error = '';
+					needsAISettings = false;
 				}}><ChevronLeft size={18} />Back</button
 			><button class="primary" type="submit" use:busyAction={voiceBusy || uploadingCover}
 				><Check size={18} />Save recipe</button

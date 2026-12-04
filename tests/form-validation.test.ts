@@ -142,8 +142,22 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
 	assert.equal(validateRecipeLink('http://example.com/recipe'), '');
-	assert.match(validateRecipeLink('ftp://example.com/recipe'), /http:\/\/ or https:\/\//);
+	assert.equal(
+		validateRecipeLink('Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'),
+		''
+	);
+	assert.equal(validateRecipeLink('[Lemon Pasta](https://recipes.example.com/lemon-pasta)'), '');
+	assert.match(validateRecipeLink('ftp://invalid.example/recipe'), /http:\/\/ or https:\/\//);
+	assert.match(validateRecipeLink('javascript:alert(1)'), /http:\/\/ or https:\/\//);
 	assert.match(validateRecipeLink('not-a-link'), /http:\/\/ or https:\/\//);
+	assert.match(
+		validateRecipeLink('https://example.com/one https://example.com/two'),
+		/single http:\/\/ or https:\/\/ recipe link/i
+	);
+	assert.match(
+		validateRecipeLink(`https://example.com/${'a'.repeat(2_040)}`),
+		/under 2,048 characters/
+	);
 
 	assert.equal(validateRegistrationName('Ada Lovelace'), '');
 	assert.match(validateRegistrationName('A'), /2 to 80/);
@@ -861,6 +875,11 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		rawImport,
 		`(globalThis as any).__onImportInit?.({
 			markCaptureInvalid() { captureSubmitted = true; error = 'Could not read that link.'; },
+			markCaptureSubmittedOnly() { captureSubmitted = true; error = ''; },
+			markMissingAI() {
+				needsAISettings = true;
+				error = 'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.';
+			},
 			markDraftInvalid() {
 				draftSubmitted = true;
 				moreDetailsOpen = true;
@@ -897,10 +916,68 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		1,
 		'expected exactly one #recipe-import-title in capture view'
 	);
+	const importUrlInput = getTagById(importCaptureTags, 'import-recipe-url');
+	assert.equal(importUrlInput?.attrs.type, 'text');
+	assert.equal(importUrlInput?.attrs.inputmode, 'url');
+	assert.equal(importUrlInput?.attrs.autocapitalize, 'off');
+	assert.equal(importUrlInput?.attrs.autocorrect, 'off');
+	assert.equal(importUrlInput?.attrs.spellcheck, 'false');
+	assert.equal(importUrlInput?.attrs['aria-invalid'], 'true');
 	assert.equal(
-		getTagById(importCaptureTags, 'import-recipe-url')?.attrs['aria-describedby'],
+		importUrlInput?.attrs['aria-describedby'],
 		'import-source-help import-link-help import-recipe-url-error'
 	);
+
+	importCompiled.sandbox.__onImportInit = (api: { markCaptureSubmittedOnly: () => void }) =>
+		api.markCaptureSubmittedOnly();
+	const shareStringHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const shareStringTags = assertValidRenderedAccessibility(
+		shareStringHtml,
+		'RecipeImport valid share string'
+	);
+	assert.equal(getTagById(shareStringTags, 'import-recipe-url')?.attrs['aria-invalid'], 'false');
+
+	importCompiled.sandbox.__onImportInit = (api: { markMissingAI: () => void }) =>
+		api.markMissingAI();
+	const missingAiHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://blog.example.com/unstructured-chili',
+				text: 'Halve the salt'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(missingAiHtml, 'RecipeImport HTTP 422 missing AI recovery');
+	assert.match(missingAiHtml, /class="secondary full"[^>]*>[\s\S]*Open Settings/);
+
+	importCompiled.sandbox.__onImportInit = undefined;
+	const visionDisabledHtml = render(importCompiled.exports.default, {
+		props: {
+			session: importCompiled.exports.emptyImportSession(),
+			visionSupported: false,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			openSettings: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(visionDisabledHtml, 'RecipeImport vision disabled');
+	assert.match(visionDisabledHtml, /class="text-button"[^>]*>Settings<\/button>/);
 
 	importCompiled.sandbox.__onImportInit = (api: { markDraftInvalid: () => void }) =>
 		api.markDraftInvalid();
