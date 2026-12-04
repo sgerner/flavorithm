@@ -57,7 +57,8 @@ const IngredientInputSchema = z.object({
 	unit: z.string().max(40),
 	category: z.string().max(100),
 	expires: z.string().max(50).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1_000_000).optional()
 });
 
 const PreferencesInputSchema = z.object({

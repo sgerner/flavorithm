@@ -146,11 +146,13 @@
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
 		refreshWeekShopping,
+		resolvePantryRestockBaseline,
 		resolveShoppingFilter,
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
 		saveEditedRecipe as applyEditedRecipe,
+		setShoppingItemChecked,
 		shopForScope,
 		snapshotShoppingItem,
 		unitInfo,
@@ -1354,8 +1356,10 @@
 				item.unit !== normalized.unit ||
 				currentCategory !== normalized.category ||
 				currentExpires !== normalized.expires;
+			if (!changed) return item;
+			const restockQuantity = resolvePantryRestockBaseline(normalized, item);
 			const updated: AppState['pantry'][number] = {
-				...(changed ? promoteSampleIngredient(item) : item),
+				...promoteSampleIngredient(item),
 				id: item.id,
 				name: normalized.name,
 				quantity: normalized.quantity,
@@ -1364,6 +1368,8 @@
 			};
 			if (normalized.expires) updated.expires = normalized.expires;
 			else delete updated.expires;
+			if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+			else delete updated.restockQuantity;
 			return updated;
 		});
 		const editedId = draft.id;
@@ -6390,7 +6396,7 @@
 								>{/if}
 						</div>
 						<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
-							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
+							{#each [{ id: 'all', label: 'All ingredients', count: kitchen.pantry.length }, { id: 'soon', label: 'Expiring soon', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'soon').length }, { id: 'expired', label: 'Expired', count: kitchen.pantry.filter((item) => item.quantity > 0 && expiryStatus(item.expires) === 'expired').length }] as option}<ToggleButton
 									class={{ active: pantryFilter === option.id }}
 									pressed={pantryFilter === option.id}
 									onclick={() => {
@@ -7012,7 +7018,7 @@
 										fallback: '.shopping-complete button'
 									}}
 									onclick={() => {
-										item.checked = !item.checked;
+										setShoppingItemChecked(item);
 										if (
 											shoppingFilter === 'unpurchased' &&
 											item.checked &&
@@ -7079,7 +7085,7 @@
 											type="button"
 											tabindex="-1"
 											class="shopping-name"
-											onclick={() => (item.checked = !item.checked)}>{item.name}</button
+											onclick={() => setShoppingItemChecked(item)}>{item.name}</button
 										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
