@@ -172,6 +172,7 @@ test('.gitignore blocks backups, databases, and key files while retaining .env.e
 	const gitignoreContents = readFileSync(gitignorePath, 'utf8');
 	const lines = gitignoreContents.split(/\r?\n/).map((line) => line.trim());
 	assert.ok(lines.includes('!.env.example'), '.gitignore must keep !.env.example');
+	assert.ok(lines.includes('codeql-svelte/'), '.gitignore must ignore codeql-svelte/');
 	assert.ok(lines.includes('backups/'), '.gitignore must ignore backups/');
 	assert.ok(lines.includes('oauth.key'), '.gitignore must ignore oauth.key');
 	assert.ok(lines.includes('*.key'), '.gitignore must ignore *.key');
@@ -194,6 +195,7 @@ test('.gitignore blocks backups, databases, and key files while retaining .env.e
 			{ path: '.env', shouldStage: false },
 			{ path: '.env.local', shouldStage: false },
 			{ path: '.env.production', shouldStage: false },
+			{ path: 'codeql-svelte/src/routes/+page.svelte.ts', shouldStage: false },
 			{ path: 'backups/flavorithm.sqlite', shouldStage: false },
 			{ path: 'backups/oauth.key', shouldStage: false },
 			{ path: 'backups/2026-11-28/snapshot.json', shouldStage: false },
@@ -292,6 +294,8 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'.svelte-kit/tsconfig.json',
 		'.vite/deps/_metadata.json',
 		'build/handler.js',
+		'codeql-svelte',
+		'codeql-svelte/src/routes/+page.svelte.ts',
 		'dist/index.js',
 		'coverage/lcov.info',
 		'node_modules/vite/package.json',
