@@ -2959,6 +2959,7 @@
 	}
 	async function openSettings(focusTarget: boolean | 'ai' | 'voice' = false) {
 		mobileNav = false;
+		if (modal === 'import') autoStartImport = false;
 		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
@@ -5652,6 +5653,7 @@
 		}
 	}
 	function openImportAISettings() {
+		autoStartImport = false;
 		void openSettings('ai');
 		recordAIContinuation({ kind: 'import' });
 	}
@@ -5659,6 +5661,7 @@
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) {
+		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
 		const extractedExplicit =
@@ -6178,7 +6181,6 @@
 		const currentQuery = searchQuery;
 		if (!user) {
 			if (installationAuthMode !== 'invalid') {
-				resumeDialog = 'search';
 				notify(
 					managedAuth
 						? 'Sign in through your organization to search recipes online.'

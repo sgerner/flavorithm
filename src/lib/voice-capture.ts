@@ -4,7 +4,7 @@ import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voic
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
-export type ResumeDialog = '' | VoiceDialog | 'search';
+export type ResumeDialog = '' | VoiceDialog;
 
 export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
@@ -274,7 +274,7 @@ export function resolveClosedDialog(
 	}
 	return {
 		modal: '',
-		resumeDialog: isVoiceDialog(currentModal) || currentModal === 'search' ? '' : resumeDialog
+		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
 	};
 }
 

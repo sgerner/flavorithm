@@ -1042,13 +1042,6 @@ test('isVoiceDialog and resolveClosedDialog classify pantry and import dialogs c
 	assert.deepEqual(resolveClosedDialog('import', 'import'), { modal: '', resumeDialog: '' });
 	assert.deepEqual(resolveClosedDialog('recover', 'import'), { modal: 'import', resumeDialog: '' });
 	assert.deepEqual(resolveClosedDialog('plan', 'pantry'), { modal: '', resumeDialog: 'pantry' });
-	assert.deepEqual(resolveClosedDialog('auth', 'search'), { modal: 'search', resumeDialog: '' });
-	assert.deepEqual(resolveClosedDialog('recover', 'search'), { modal: 'search', resumeDialog: '' });
-	assert.deepEqual(resolveClosedDialog('settings', 'search'), {
-		modal: 'search',
-		resumeDialog: ''
-	});
-	assert.deepEqual(resolveClosedDialog('search', 'search'), { modal: '', resumeDialog: '' });
 });
 
 test('planVoiceStart and planVoiceRetry preserve exact readiness, auth, and browser retry behavior across all 720 VoiceTarget combinations', async (t) => {

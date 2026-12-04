@@ -3178,6 +3178,14 @@ test('scanPantryPhoto wraps custom units, addIngredients counts rejected segment
 
 test('online search isolates query from pantry prompts, resumes after guest sign-in without AI setup, pairs results across close, resets on logout, and recovers from failed imports', async () => {
 	const searchCalls: Array<{ prompt: string }> = [];
+	const recipeImportCalls: Array<Record<string, unknown>> = [];
+	let failNextRecipeImportWith422 = false;
+	const importedEnchiladaDraft: Recipe = {
+		...dataMod.createInitialState().recipes[0],
+		id: 'imported-enchiladas',
+		title: 'Crispy Spinach Enchiladas',
+		source: 'https://recipes.example/enchiladas'
+	};
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
@@ -3229,6 +3237,27 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 					headers: { 'content-type': 'application/json', etag: '"v1"' }
 				});
 			}
+			if (url.endsWith('/api/recipe-import') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+				recipeImportCalls.push(body);
+				if (failNextRecipeImportWith422) {
+					failNextRecipeImportWith422 = false;
+					return new Response(
+						JSON.stringify({
+							error:
+								'This page does not publish structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.'
+						}),
+						{ status: 422, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response(
+					JSON.stringify({
+						recipe: importedEnchiladaDraft,
+						assumptions: body.notes ? [`User note: ${body.notes}`] : []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
 			if (url.endsWith('/api/ai')) {
 				const body = JSON.parse(String(init?.body ?? '{}'));
 				if (body.action === 'search') {
@@ -3266,11 +3295,124 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		}
 	});
 
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const importHook = `
+	(globalThis as any).__onSearchImportInit?.({
+		get showSettingsRecovery() { return needsAISettings && Boolean(openSettings); },
+		get hasBackToSearch() { return Boolean(onbacktosearch); },
+		prepare,
+		triggerOpenSettings: () => openSettings?.()
+	});
+`;
+	const importScriptCloseIdx = rawImport.lastIndexOf('</script>');
+	const hookedImportSource =
+		rawImport.slice(0, importScriptCloseIdx) + importHook + rawImport.slice(importScriptCloseIdx);
+	const importScriptStart = hookedImportSource.indexOf('<script lang="ts">');
+	const importClientJs = ts.transpileModule(
+		compile(
+			hookedImportSource.slice(importScriptStart, importScriptCloseIdx + importHook.length + 9),
+			{
+				filename: 'src/lib/components/RecipeImport.svelte',
+				generate: 'client'
+			}
+		).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let mountedImportApi!: {
+		readonly showSettingsRecovery: boolean;
+		readonly hasBackToSearch: boolean;
+		prepare: (event: SubmitEvent) => Promise<void>;
+		triggerOpenSettings: () => void;
+	};
+	const importDestroyers: Array<() => void> = [];
+	const mountedImportExports: { default?: any } = {};
+	const mountedImportSandbox: Record<string, unknown> = {
+		exports: mountedImportExports,
+		require: (id: string) => {
+			const map: Record<string, unknown> = {
+				svelte: {
+					...svelte,
+					onDestroy: (fn: () => void) => {
+						importDestroyers.push(fn);
+					}
+				},
+				'svelte/internal/client': svelteClient,
+				'svelte/internal/disclose-version': {},
+				'svelte/internal/init-operations': {},
+				'@lucide/svelte': iconProxy,
+				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+				'#lib/form-validation.ts': formValidationMod,
+				'#lib/import-session.ts': importSessionMod,
+				'#lib/motion.ts': { revealMotion: () => ({}) },
+				'#lib/recipe-cover.ts': coverMod,
+				'#lib/recipe-draft.ts': recipeDraftMod,
+				'#lib/recipe-scraper.ts': scraperMod,
+				'./FormField.svelte': { default: noopComponent }
+			};
+			if (id in map) return map[id];
+			throw new Error(`Unexpected RecipeImport dependency ${id}`);
+		},
+		AbortController,
+		Error,
+		URL,
+		Promise,
+		Object,
+		Array,
+		Boolean,
+		Number,
+		String,
+		Math,
+		RegExp,
+		console,
+		__onSearchImportInit: (value: typeof mountedImportApi) => {
+			mountedImportApi = value;
+		}
+	};
+	mountedImportSandbox.globalThis = mountedImportSandbox;
+	runInNewContext(importClientJs, mountedImportSandbox);
+
+	let disposeMountedImport = () => {};
+	const unmountImportModal = () => {
+		while (importDestroyers.length) importDestroyers.pop()?.();
+		disposeMountedImport();
+		disposeMountedImport = () => {};
+	};
+
 	try {
 		const { api } = harness;
+		const mountImportModal = () => {
+			unmountImportModal();
+			disposeMountedImport = svelteClient.effect_root(() => {
+				mountedImportExports.default(null, {
+					get session() {
+						return api.importSession;
+					},
+					set session(value) {
+						api.importSession = value;
+					},
+					capture: api.captureImport,
+					save: () => {},
+					dictate: () => {},
+					openSettings: api.openImportAISettings,
+					get autoCapture() {
+						return api.autoStartImport;
+					},
+					onconsumeautocapture: () => {
+						api.autoStartImport = false;
+					},
+					get onbacktosearch() {
+						return api.importFromSearch && api.searchResults.length > 0
+							? api.returnFromImportToSearch
+							: undefined;
+					}
+				});
+			});
+		};
 		api.capabilities = { emailDelivery: false, recipeSearch: true };
 
-		// 1. Pantry shortcuts populate AI generation prompt without altering online search query or results.
+		// 1. Pantry shortcuts and #210 temporary Generate draft overrides stay isolated from searchQuery and saved preferences.
 		const soonDate = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 		api.kitchen.pantry = [
 			{
@@ -3291,15 +3433,36 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.match(api.prompt, /^Build practical recipes around what is currently in my pantry/);
 		assert.equal(api.searchQuery, '');
 
+		const savedDietBefore = api.kitchen.preferences.diet;
+		const savedMaxTimeBefore = api.kitchen.preferences.maxTime;
+		const savedAllergiesBefore = api.kitchen.preferences.allergies;
+		api.openGenerate();
+		api.generateDiet = 'vegan';
+		api.generateMaxTime = 15;
+		api.generateAllergies = 'sesame';
+		assert.equal(api.kitchen.preferences.diet, savedDietBefore);
+		assert.equal(api.kitchen.preferences.maxTime, savedMaxTimeBefore);
+		assert.equal(api.kitchen.preferences.allergies, savedAllergiesBefore);
+		assert.equal(api.searchQuery, '');
+		api.closeDialog();
+		assert.equal(api.prompt, '');
+		assert.equal(api.kitchen.preferences.diet, savedDietBefore);
+		assert.equal(api.kitchen.preferences.allergies, savedAllergiesBefore);
+
+		api.cookFromPantry();
+		assert.match(api.prompt, /^Build practical recipes around what is currently in my pantry/);
+		assert.equal(api.searchQuery, '');
+
 		// 2. Filtered empty state carries over trimmed local query into online search.
 		api.query = '  crispy enchiladas  ';
 		api.openOnlineSearch(api.query.trim());
 		assert.equal(api.modal, 'search');
 		assert.equal(api.searchQuery, 'crispy enchiladas');
 
-		// 3. Guest search announces account requirement via toast, opens auth, and restores search query on cancel.
+		// 3. Guest search announces account requirement via toast, opens auth, and restores search query on cancel via PendingAIContinuation alone.
 		await api.internetSearch();
 		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, '');
 		assert.match(api.toastMessage, /Sign in or create an account to search recipes online/);
 		assert.equal(api.pendingAIContinuation?.kind, 'search');
 		assert.equal(
@@ -3347,7 +3510,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchQuery, 'crispy enchiladas');
 		assert.equal(api.searchResults.length, 1);
 
-		// 6. Import handoff preserves Undo for existing unsaved drafts, enables auto-capture, recovers link + notes through Settings without re-fetching, and falls back to search on error/cancel.
+		// 6. Import handoff preserves Undo for existing unsaved drafts, mounts RecipeImport for a single initial fetch, and recovers link + notes through #204's Settings continuation without a second fetch.
 		api.importSession = {
 			...importSessionMod.emptyImportSession(),
 			text: 'unsaved handwritten chili notes'
@@ -3366,25 +3529,75 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.importFromSearch, false);
 		assert.equal(api.autoStartImport, false);
 
-		// Re-importing from search, consuming auto-capture, adding notes, and recovering through Settings preserves link + notes + search back-link without triggering a second auto-fetch.
+		// Re-importing from search mounts RecipeImport, runs 1 initial /api/recipe-import fetch (422 missing AI), accepts notes, and recovers through Settings without a second fetch.
+		failNextRecipeImportWith422 = true;
 		api.openOnlineSearch();
 		api.importRecipe('https://recipes.example/enchiladas');
 		assert.equal(api.modal, 'import');
 		assert.equal(api.importFromSearch, true);
 		assert.equal(api.autoStartImport, true);
-		api.autoStartImport = false;
+		mountImportModal();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.autoStartImport, false);
+		assert.equal(recipeImportCalls.length, 1);
+		assert.deepEqual(recipeImportCalls[0], {
+			url: 'https://recipes.example/enchiladas',
+			usePersonalAI: true
+		});
+		assert.equal(mountedImportApi.showSettingsRecovery, true);
+		assert.equal(mountedImportApi.hasBackToSearch, true);
+
 		api.importSession.text = 'Halve the salt and crisp under broiler';
-		api.openImportAISettings();
+		mountedImportApi.triggerOpenSettings();
+		unmountImportModal();
+		await new Promise((resolve) => setTimeout(resolve, 0));
 		assert.equal(api.modal, 'settings');
-		assert.equal((api.pendingAIContinuation as PendingAIContinuation | null)?.kind, 'import');
+		assert.equal(api.resumeDialog, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'test-key';
+		assert.equal(api.isAIReady(), true);
+
 		api.closeDialog();
 		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://recipes.example/enchiladas');
 		assert.equal(api.importSession.text, 'Halve the salt and crisp under broiler');
 		assert.equal(api.importFromSearch, true);
 		assert.equal(api.autoStartImport, false);
 
+		// Remounting RecipeImport after Settings recovery preserves link, notes, and Back to search results without firing a second automatic fetch.
+		mountImportModal();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(recipeImportCalls.length, 1, 'Expected no second automatic fetch after Settings');
+		assert.equal(mountedImportApi.hasBackToSearch, true);
+
+		// Explicit retry after Settings recovery sends recovered link + notes together in one request.
+		await mountedImportApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportCalls.length, 2);
+		assert.deepEqual(recipeImportCalls[1], {
+			url: 'https://recipes.example/enchiladas',
+			notes: 'Halve the salt and crisp under broiler',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'test-key'
+		});
+		assert.equal(api.importSession.draft?.title, 'Crispy Spinach Enchiladas');
+		assert.deepEqual(api.importSession.assumptions, [
+			'User note: Halve the salt and crisp under broiler'
+		]);
+		unmountImportModal();
+		api.importSession = importSessionMod.emptyImportSession();
+
 		// Closing before draft review falls back to active search results.
+		api.openOnlineSearch();
+		api.importRecipe('https://recipes.example/enchiladas');
+		assert.equal(api.modal, 'import');
 		api.closeDialog();
 		assert.equal(api.modal, 'search');
 		assert.equal(api.searchResults.length, 1);
@@ -3447,6 +3660,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 	} finally {
+		unmountImportModal();
 		harness.dispose();
 	}
 });
