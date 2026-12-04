@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,6 +8,7 @@ import { test } from 'node:test';
 
 const seedScriptPath = resolve('scripts/seed-dev.mjs');
 const resetScriptPath = resolve('scripts/reset-password.mjs');
+const dockerfilePath = resolve('Dockerfile');
 
 function runReset(args: string[], input?: string) {
 	return spawnSync(process.execPath, [resetScriptPath, ...args], {
@@ -217,5 +218,95 @@ test('CLI password reset --password-stdin succeeds without printing secrets and 
 		assert.equal(verify.status, 0, verify.stderr);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test('scripts/reset-password.mjs runs standalone without src/ in a read-only script directory and is copied into Dockerfile runtime stage', () => {
+	const dockerfile = readFileSync(dockerfilePath, 'utf8');
+	const dockerignore = readFileSync(resolve('.dockerignore'), 'utf8');
+	const runtimeStage = dockerfile.slice(
+		dockerfile.indexOf('FROM node:26-bookworm-slim AS runtime')
+	);
+	assert.match(dockerignore, /^!scripts\/reset-password\.mjs$/m);
+	assert.match(
+		runtimeStage,
+		/COPY --chown=node:node scripts\/reset-password\.mjs \.\/scripts\/reset-password\.mjs/
+	);
+	assert.match(runtimeStage, /NPM_CONFIG_CACHE=\/tmp\/\.npm/);
+	assert.doesNotMatch(runtimeStage, /COPY [^\n]*\bsrc\b/);
+
+	const resetSource = readFileSync(resetScriptPath, 'utf8');
+	assert.doesNotMatch(resetSource, /src\/lib\/server\/db/);
+
+	const sandboxRoot = mkdtempSync(join(tmpdir(), 'flavorithm-reset-standalone-'));
+	const readOnlyAppDir = join(sandboxRoot, 'app');
+	const dataDir = join(sandboxRoot, 'data');
+	const databasePath = join(dataDir, 'flavorithm.sqlite');
+	const standaloneScript = join(readOnlyAppDir, 'reset-password.mjs');
+
+	try {
+		spawnSync('mkdir', ['-p', readOnlyAppDir, dataDir]);
+		copyFileSync(resetScriptPath, standaloneScript);
+		chmodSync(standaloneScript, 0o444);
+		chmodSync(readOnlyAppDir, 0o555);
+
+		const initialPassword = 'before-standalone-reset-pass';
+		const replacementPassword = 'after-standalone-reset-pass';
+		const setup = runInlineWithDb(
+			databasePath,
+			`
+			import assert from 'node:assert/strict';
+			import { registerUser, issuePasswordReset, getDatabase } from './src/lib/server/db.ts';
+			const created = await registerUser('Container Operator', 'operator@example.test', ${JSON.stringify(initialPassword)});
+			const reset = await issuePasswordReset('operator@example.test');
+			assert.ok(created.token);
+			assert.ok(reset?.token);
+			getDatabase().close();
+			`
+		);
+		assert.equal(setup.status, 0, setup.stderr);
+
+		const result = spawnSync(
+			process.execPath,
+			[
+				standaloneScript,
+				'--email',
+				'operator@example.test',
+				'--db',
+				databasePath,
+				'--password-stdin'
+			],
+			{
+				cwd: readOnlyAppDir,
+				encoding: 'utf8',
+				input: `${replacementPassword}\n`
+			}
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.match(result.stdout, /Reset local password for operator@example\.test/);
+
+		const verify = runInlineWithDb(
+			databasePath,
+			`
+			import assert from 'node:assert/strict';
+			import { loginUser, getDatabase } from './src/lib/server/db.ts';
+			const db = getDatabase();
+			assert.equal((db.prepare('SELECT COUNT(*) AS count FROM sessions').get()).count, 0);
+			assert.equal((db.prepare('SELECT COUNT(*) AS count FROM password_reset_tokens').get()).count, 0);
+			await assert.rejects(() => loginUser('operator@example.test', ${JSON.stringify(initialPassword)}), { status: 401 });
+			const fresh = await loginUser('operator@example.test', ${JSON.stringify(replacementPassword)});
+			assert.equal(fresh.user.email, 'operator@example.test');
+			db.close();
+			`
+		);
+		assert.equal(verify.status, 0, verify.stderr);
+	} finally {
+		try {
+			chmodSync(readOnlyAppDir, 0o755);
+			chmodSync(standaloneScript, 0o644);
+		} catch {
+			// Ignore cleanup permission errors if paths were never created.
+		}
+		rmSync(sandboxRoot, { recursive: true, force: true });
 	}
 });

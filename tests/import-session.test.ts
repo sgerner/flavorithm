@@ -18,7 +18,7 @@ import {
 	type ImportSession
 } from '#lib/import-session.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
-import { createDraftBaseline, syncDraftBaseline } from '#lib/recipe-draft.ts';
+import { createDraftBaseline } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -327,61 +327,93 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
 });
 
-test('re-preparing over an existing draft snapshots prior edits, baseline, tags, and assumptions for undo', () => {
-	const empty = emptyImportSession();
-	empty.url = 'https://example.com/first';
-	assert.equal(snapshotImportDraftForUndo(empty), null);
+test('applyPreparedImportDraft snapshots replaced drafts and scopes rollback against later imports, input edits, and household switches', () => {
+	// 1. Empty session does not offer replacement undo.
+	const initial = emptyImportSession();
+	initial.text = 'chickpeas, lemon, spinach';
+	assert.equal(snapshotImportDraftForUndo(initial), null);
 
-	const firstPrepared = makeRecipe('draft-1', {
-		title: 'Chickpea Skillet',
+	const firstDraft = makeRecipe('draft-a', {
+		title: 'Lemon Chickpea Skillet',
 		servings: 2,
-		tags: ['weeknight', 'vegetarian', 'comfort']
+		tags: ['weeknight', 'vegetarian']
 	});
-	const firstUndo = applyPreparedImportDraft(empty, {
-		recipe: firstPrepared,
-		assumptions: ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas']
-	});
-	assert.equal(firstUndo, null);
-	assert.equal(isReviewingImportDraft(empty), true);
-
-	// User customizes the reviewed draft, removes inaccurate tags, dismisses one note, and goes back.
-	empty.draft!.title = 'Smoky Chickpea Skillet';
-	empty.draft!.servings = 4;
-	empty.draft!.tags = ['weeknight'];
-	empty.baseline = syncDraftBaseline(empty.draft!, empty.baseline);
-	empty.assumptions = ['Assumed drained chickpeas'];
-	empty.reviewingDraft = false;
-	empty.text = 'try a soupier version instead';
-
-	const snapshot = snapshotImportDraftForUndo(empty);
-	assert.ok(snapshot);
-	assert.equal(snapshot.reviewingDraft, true);
-
-	const secondPrepared = makeRecipe('draft-2', {
-		title: 'Tomato Orzo Soup',
-		servings: 6,
-		tags: ['soup', 'comfort']
-	});
-	const replaced = applyPreparedImportDraft(
-		empty,
-		{ recipe: secondPrepared, assumptions: ['Estimated vegetable broth'] },
-		snapshot
+	const firstApplied = applyPreparedImportDraft(
+		initial,
+		{ recipe: firstDraft, assumptions: ['Assumed drained chickpeas'] },
+		{ owner: 'user-1:hh-1' }
 	);
-	assert.ok(replaced);
-	assert.equal(empty.draft?.title, 'Tomato Orzo Soup');
-	assert.deepEqual(empty.draft?.tags, ['soup', 'comfort']);
-	assert.equal(empty.baseline?.servings, 6);
-	assert.deepEqual(empty.assumptions, ['Estimated vegetable broth']);
-	assert.equal(empty.reviewingDraft, true);
+	assert.equal(firstApplied.canUndo, false);
+	assert.deepEqual(firstApplied.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
+	assert.equal(initial.draft?.title, 'Lemon Chickpea Skillet');
+	assert.equal(isReviewingImportDraft(initial), true);
 
-	// Mutating the new draft does not corrupt the undo snapshot.
-	empty.draft!.title = 'Mutated After Re-prepare';
-	const restored = cloneImportSession(replaced);
-	assert.equal(restored.draft?.title, 'Smoky Chickpea Skillet');
-	assert.equal(restored.draft?.servings, 4);
-	assert.deepEqual(restored.draft?.tags, ['weeknight']);
-	assert.equal(restored.baseline?.servings, 2);
-	assert.equal(restored.baseline?.staleAfterRecipeChange, true);
-	assert.deepEqual(restored.assumptions, ['Assumed drained chickpeas']);
-	assert.equal(restored.reviewingDraft, true);
+	// 2. User edits Draft A, navigates Back, updates prompt, and prepares Draft B -> undo restores Draft A.
+	initial.draft!.servings = 4;
+	initial.draft!.tags = ['weeknight', 'meal-prep'];
+	initial.reviewingDraft = false;
+	initial.text = 'creamy mushroom pasta';
+	const previousSnapshot = snapshotImportDraftForUndo(initial);
+	assert.ok(previousSnapshot);
+
+	const secondDraft = makeRecipe('draft-b', {
+		title: 'Creamy Mushroom Pasta',
+		servings: 3,
+		tags: ['comfort']
+	});
+	const secondApplied = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: ['Estimated 2 tbsp parmesan'] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	assert.equal(secondApplied.canUndo, true);
+	assert.equal(initial.draft?.title, 'Creamy Mushroom Pasta');
+
+	// Navigating Back without changing inputs still allows rolling back Draft B -> Draft A once.
+	const backView = { ...cloneImportSession(initial), reviewingDraft: false };
+	const restored = secondApplied.rollback(backView, { currentOwner: 'user-1:hh-1' });
+	assert.equal(restored.ok, true);
+	if (restored.ok) {
+		assert.equal(restored.session.draft?.title, 'Lemon Chickpea Skillet');
+		assert.equal(restored.session.draft?.servings, 4);
+		assert.deepEqual(restored.session.draft?.tags, ['weeknight', 'meal-prep']);
+		assert.equal(restored.session.baseline?.servings, 2);
+		assert.deepEqual(restored.session.assumptions, ['Assumed drained chickpeas']);
+		assert.equal(restored.session.reviewingDraft, true);
+	}
+	// Repeat rollback is rejected once consumed.
+	assert.deepEqual(secondApplied.rollback(initial, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	// 3. Household or account switch blocks rollback even if session snapshot matches.
+	const ownerScoped = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'user-1:hh-2' }), { ok: false });
+	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'guest:' }), { ok: false });
+
+	// 4. Editing the replacement draft, editing source inputs, discarding, or running a later import blocks rollback.
+	const editedDraftSession = cloneImportSession(initial);
+	editedDraftSession.draft!.title = 'Edited Mushroom Pasta';
+	assert.deepEqual(ownerScoped.rollback(editedDraftSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	const editedSourceSession = cloneImportSession(initial);
+	editedSourceSession.reviewingDraft = false;
+	editedSourceSession.text = 'fresh current input';
+	assert.deepEqual(ownerScoped.rollback(editedSourceSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	assert.deepEqual(ownerScoped.rollback(emptyImportSession(), { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+
+	// Invalidating (e.g. when a later import runs, even with identical recipe payload) blocks rollback.
+	ownerScoped.invalidate();
+	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
 });

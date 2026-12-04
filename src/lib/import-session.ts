@@ -84,31 +84,6 @@ export function replaceImportSessionWithUrl(
 	};
 }
 
-export function snapshotImportDraftForUndo(session: ImportSession): ImportSession | null {
-	if (session.draft === null && session.assumptions.length === 0) {
-		return null;
-	}
-	const snapshot = cloneImportSession(session);
-	if (snapshot.draft && !snapshot.baseline) {
-		snapshot.baseline = createDraftBaseline(snapshot.draft);
-	}
-	snapshot.reviewingDraft = snapshot.draft !== null;
-	return snapshot;
-}
-
-export function applyPreparedImportDraft(
-	target: ImportSession,
-	prepared: { recipe: Recipe; assumptions: string[] },
-	previousSnapshot: ImportSession | null = snapshotImportDraftForUndo(target)
-): ImportSession | null {
-	const nextDraft = deepClone(prepared.recipe);
-	target.draft = nextDraft;
-	target.baseline = createDraftBaseline(nextDraft);
-	target.assumptions = [...prepared.assumptions];
-	target.reviewingDraft = true;
-	return previousSnapshot ? cloneImportSession(previousSnapshot) : null;
-}
-
 export function clearImportSourceInPlace(session: ImportSession): void {
 	session.url = '';
 	session.text = '';
@@ -145,6 +120,98 @@ export function stableKitchenSnapshot(value: unknown): string {
 				.sort(([a], [b]) => a.localeCompare(b))
 		);
 	});
+}
+
+function stableImportReplacementSnapshot(session: ImportSession): string {
+	const cloned = cloneImportSession(session);
+	return stableKitchenSnapshot({
+		url: cloned.url,
+		text: cloned.text,
+		photo: cloned.photo,
+		photoName: cloned.photoName,
+		draft: cloned.draft,
+		assumptions: cloned.assumptions
+	});
+}
+
+export function snapshotImportDraftForUndo(session: ImportSession): ImportSession | null {
+	if (session.draft === null) {
+		return null;
+	}
+	const snapshot = cloneImportSession(session);
+	if (snapshot.draft && !snapshot.baseline) {
+		snapshot.baseline = createDraftBaseline(snapshot.draft);
+	}
+	snapshot.reviewingDraft = true;
+	return snapshot;
+}
+
+export type PreparedImportDraftApplication = {
+	draft: Recipe;
+	baseline: RecipeDraftBaseline;
+	assumptions: string[];
+	appliedSnapshot: string;
+	canUndo: boolean;
+	invalidate: () => void;
+	rollback: (
+		currentSession: ImportSession,
+		options?: { currentOwner?: string }
+	) => { ok: true; session: ImportSession } | { ok: false };
+};
+
+export function applyPreparedImportDraft(
+	target: ImportSession,
+	prepared: { recipe: Recipe; assumptions: string[] },
+	options?: {
+		previousSnapshot?: ImportSession | null;
+		owner?: string;
+	}
+): PreparedImportDraftApplication {
+	const previous =
+		options && 'previousSnapshot' in options
+			? (options.previousSnapshot ?? null)
+			: snapshotImportDraftForUndo(target);
+	const restoredSession =
+		previous && previous.draft !== null ? snapshotImportDraftForUndo(previous) : null;
+	const nextDraft = deepClone(prepared.recipe);
+	const nextBaseline = createDraftBaseline(nextDraft);
+	const nextAssumptions = [...prepared.assumptions];
+	target.draft = nextDraft;
+	target.baseline = nextBaseline;
+	target.assumptions = nextAssumptions;
+	target.reviewingDraft = true;
+	const appliedSnapshot = stableImportReplacementSnapshot(target);
+	const expectedOwner = options?.owner;
+	let active = restoredSession !== null;
+	return {
+		draft: nextDraft,
+		baseline: nextBaseline,
+		assumptions: nextAssumptions,
+		appliedSnapshot,
+		canUndo: active,
+		invalidate() {
+			active = false;
+		},
+		rollback(currentSession: ImportSession, rollbackOptions?: { currentOwner?: string }) {
+			if (!active || !restoredSession) {
+				return { ok: false };
+			}
+			if (expectedOwner !== undefined && rollbackOptions?.currentOwner !== expectedOwner) {
+				return { ok: false };
+			}
+			if (
+				currentSession.draft === null ||
+				stableImportReplacementSnapshot(currentSession) !== appliedSnapshot
+			) {
+				return { ok: false };
+			}
+			active = false;
+			return {
+				ok: true,
+				session: cloneImportSession(restoredSession)
+			};
+		}
+	};
 }
 
 export function applyImportedRecipeSave(

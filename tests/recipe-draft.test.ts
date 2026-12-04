@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { buildShoppingList } from '#lib/domain.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { reconcileShoppingList } from '#lib/kitchen-workflows.ts';
 import {
 	applyImportedRecipeSave,
@@ -9,31 +10,28 @@ import {
 	type ImportSession
 } from '#lib/import-session.ts';
 import {
+	applyPastedIngredientLines,
 	createDraftBaseline,
 	describeInvalidControl,
-	formatRecipeTags,
+	formatDraftQuantityInput,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
 	hasRecipeEditorChanges,
 	insertDraftItem,
 	isDraftNutritionStale,
+	isPublicHttpsUrl,
 	isValidNutrition,
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
-	MAX_IMPORT_NOTE_LENGTH,
-	MAX_IMPORT_NOTES,
-	MAX_RECIPE_TAG_LENGTH,
-	MAX_RECIPE_TAGS,
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
-	normalizeImportNotes,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
-	parseRecipeTags,
+	parseDraftIngredientLines,
+	parseDraftIngredientQuantity,
 	shouldOpenDraftNutrition,
-	syncDraftBaseline,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -463,112 +461,151 @@ test('shopping reconciliation clamps scaled high-yield totals to 1,000,000 for s
 	);
 });
 
-test('syncDraftBaseline tracks ordered macro vs serving/ingredient edits accurately', () => {
-	// Editing a macro BEFORE changing servings or ingredients marks nutritionStale true.
-	const macroFirst = sampleDraft();
-	let baseline = createDraftBaseline(macroFirst);
+test('parseDraftIngredientQuantity parses common fractions, mixed numbers, unicode fractions, and decimals while rejecting invalid inputs', () => {
+	assert.equal(parseDraftIngredientQuantity('1/2'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('3/4'), 0.75);
+	assert.equal(parseDraftIngredientQuantity('1 1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('1-1/2'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('½'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('1½'), 1.5);
+	assert.equal(parseDraftIngredientQuantity('2/3'), 0.666667);
+	assert.equal(parseDraftIngredientQuantity('.5'), 0.5);
+	assert.equal(parseDraftIngredientQuantity('2.25'), 2.25);
+	assert.equal(parseDraftIngredientQuantity(4), 4);
+	assert.equal(formatDraftQuantityInput(0.5), '0.5');
+	assert.equal(formatDraftQuantityInput(Number.NaN), '');
 
-	macroFirst.nutrition.protein = 32;
-	baseline = syncDraftBaseline(macroFirst, baseline);
-	assert.equal(isDraftNutritionStale(macroFirst, baseline), false);
-
-	macroFirst.servings = 6;
-	baseline = syncDraftBaseline(macroFirst, baseline);
-	assert.equal(isDraftNutritionStale(macroFirst, baseline), true);
-	const savedMacroFirst = validateRecipeDraft(macroFirst, { baseline });
-	assert.equal(savedMacroFirst.ok, true);
-	if (savedMacroFirst.ok) {
-		assert.equal(savedMacroFirst.recipe.nutritionStale, true);
+	for (const bad of ['', '   ', '0', '-1', '1/0', '1/', '/2', '2 cups', 'abc', 0, -2, Number.NaN]) {
+		assert.equal(parseDraftIngredientQuantity(bad), undefined);
 	}
-
-	// Updating complete non-zero macros AFTER changing servings or ingredients clears staleness.
-	for (const [key] of NUTRITION_FIELDS) {
-		macroFirst.nutrition[key] = Math.max(1, Math.round(macroFirst.nutrition[key] * (4 / 6)));
-	}
-	macroFirst.nutrition.protein = 28;
-	baseline = syncDraftBaseline(macroFirst, baseline);
-	assert.equal(isDraftNutritionStale(macroFirst, baseline), false);
-	const savedAfterMacroRefresh = validateRecipeDraft(macroFirst, { baseline });
-	assert.equal(savedAfterMacroRefresh.ok, true);
-	if (savedAfterMacroRefresh.ok) {
-		assert.equal(savedAfterMacroRefresh.recipe.nutritionStale, false);
-	}
-
-	// Zeroing all macros after an ingredient change keeps nutritionStale true.
-	const zeroed = sampleDraft();
-	let zeroBaseline = createDraftBaseline(zeroed);
-	zeroed.ingredients[0].quantity = 5;
-	zeroBaseline = syncDraftBaseline(zeroed, zeroBaseline);
-	for (const [key] of NUTRITION_FIELDS) {
-		zeroed.nutrition[key] = 0;
-	}
-	zeroBaseline = syncDraftBaseline(zeroed, zeroBaseline);
-	assert.equal(isDraftNutritionStale(zeroed, zeroBaseline), true);
-
-	// Reverting servings back to original baseline clears staleness when macros are valid.
-	const reverted = sampleDraft();
-	let revertBaseline = createDraftBaseline(reverted);
-	reverted.servings = 8;
-	revertBaseline = syncDraftBaseline(reverted, revertBaseline);
-	assert.equal(isDraftNutritionStale(reverted, revertBaseline), true);
-	reverted.servings = 4;
-	revertBaseline = syncDraftBaseline(reverted, revertBaseline);
-	assert.equal(isDraftNutritionStale(reverted, revertBaseline), false);
 });
 
-test('hasRecipeEditorChanges detects importNotes dismissals and tag/note helpers enforce schema bounds', () => {
-	const initialDraft = sampleDraft({
-		importNotes: ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas']
+test('parseDraftIngredientLines and applyPastedIngredientLines parse multi-line pastes, replace untouched blank rows, and enforce limits', () => {
+	const raw = '1/2 cup olive oil\n2 cloves garlic';
+	assert.deepEqual(parseDraftIngredientLines(raw), [
+		{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+		{ name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+
+	const fromBlank = applyPastedIngredientLines([{ name: '', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(fromBlank, {
+		ok: true,
+		ingredients: [
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		],
+		firstInsertedIndex: 0
 	});
-	const tagsText = formatRecipeTags(initialDraft.tags);
-	const currentDraft = structuredClone(initialDraft);
 
+	const appended = applyPastedIngredientLines([{ name: 'lemon', quantity: 1, unit: 'piece' }], raw);
+	assert.deepEqual(appended, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		],
+		firstInsertedIndex: 1
+	});
+
+	const replacedEmptyRow = applyPastedIngredientLines(
+		[
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: '', quantity: 1, unit: 'piece' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		raw,
+		{ replaceIndex: 1 }
+	);
+	assert.deepEqual(replacedEmptyRow, {
+		ok: true,
+		ingredients: [
+			{ name: 'lemon', quantity: 1, unit: 'piece' },
+			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'parsley', quantity: 0.25, unit: 'cup' }
+		],
+		firstInsertedIndex: 1
+	});
+
+	const emptyPaste = applyPastedIngredientLines([], '   \n , ; ');
+	assert.equal(emptyPaste.ok, false);
+
+	const zeroPaste = applyPastedIngredientLines([], '0 g salt');
+	assert.equal(zeroPaste.ok, false);
+
+	const fullExisting = Array.from({ length: MAX_DRAFT_INGREDIENTS - 1 }, (_, i) => ({
+		name: `item-${i}`,
+		quantity: 1,
+		unit: 'piece'
+	}));
+	const overLimit = applyPastedIngredientLines(fullExisting, raw);
+	assert.equal(overLimit.ok, false);
+	if (!overLimit.ok) assert.match(overLimit.error, /60 ingredients/);
+});
+
+test('isPublicHttpsUrl, hasRecipeEditorChanges, and validateRecipeDraft enforce HTTPS source, cover/URL images, and tag parity with persistence', () => {
+	assert.equal(isPublicHttpsUrl('https://example.com/recipes/soup'), true);
+	assert.equal(isPublicHttpsUrl('http://example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl('javascript:alert(1)'), false);
+	assert.equal(isPublicHttpsUrl('https://user:pass@example.com/recipes/soup'), false);
+	assert.equal(isPublicHttpsUrl(''), false);
+
+	const base = sampleDraft({ source: undefined });
+	const initial = { draft: structuredClone(base), tagsText: base.tags.join(', '), pasteText: '' };
 	assert.equal(
-		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: '' },
+			tagsText: initial.tagsText,
+			pasteText: '   '
+		}),
 		false
 	);
-
-	// Dismissing one note marks editor dirty.
-	currentDraft.importNotes = ['Assumed drained chickpeas'];
 	assert.equal(
-		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
+		hasRecipeEditorChanges(initial, {
+			draft: { ...structuredClone(base), source: 'https://example.com/original' },
+			tagsText: initial.tagsText
+		}),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initial, {
+			draft: structuredClone(base),
+			tagsText: initial.tagsText,
+			pasteText: '1/2 cup olive oil'
+		}),
 		true
 	);
 
-	// Clearing all notes marks editor dirty.
-	currentDraft.importNotes = [];
+	const coverPath = `/api/recipe-covers/${'a'.repeat(64)}`;
+	const edited = sampleDraft({
+		image: coverPath,
+		source: '  https://example.com/family-recipe  '
+	});
+	const saved = validateRecipeDraft(edited, {
+		baseline: createDraftBaseline(edited),
+		tagsText: ' weeknight, vegetarian, weeknight '
+	});
+	assert.equal(saved.ok, true);
+	if (!saved.ok) return;
+	assert.deepEqual(saved.recipe.tags, ['weeknight', 'vegetarian']);
+	assert.equal(saved.recipe.image, coverPath);
+	assert.equal(saved.recipe.source, 'https://example.com/family-recipe');
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [saved.recipe] }));
 	assert.equal(
-		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
-		true
+		sanitizeKitchenState({ ...createNewUserState(), recipes: [saved.recipe] }).recipes[0]?.source,
+		'https://example.com/family-recipe'
 	);
 
-	// Restoring original notes clears dirty flag.
-	currentDraft.importNotes = ['Estimated 1 tbsp olive oil', 'Assumed drained chickpeas'];
-	assert.equal(
-		hasRecipeEditorChanges({ draft: initialDraft, tagsText }, { draft: currentDraft, tagsText }),
-		false
-	);
+	const clearedSource = sampleDraft({ source: '   ' });
+	const clearedResult = validateRecipeDraft(clearedSource, {
+		baseline: createDraftBaseline(clearedSource)
+	});
+	assert.equal(clearedResult.ok, true);
+	if (!clearedResult.ok) return;
+	assert.equal('source' in clearedResult.recipe, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: [clearedResult.recipe] }));
 
-	assert.deepEqual(parseRecipeTags(' weeknight, vegetarian , weeknight , , quick '), [
-		'weeknight',
-		'vegetarian',
-		'quick'
-	]);
-	const tooManyTags = Array.from({ length: MAX_RECIPE_TAGS + 1 }, (_, i) => `tag-${i}`).join(', ');
-	const rejectedMany = validateRecipeDraft(sampleDraft(), { tagsText: tooManyTags });
-	assert.equal(rejectedMany.ok, false);
-
-	const overlongTag = 'x'.repeat(MAX_RECIPE_TAG_LENGTH + 1);
-	const rejectedLong = validateRecipeDraft(sampleDraft(), { tagsText: overlongTag });
-	assert.equal(rejectedLong.ok, false);
-
-	const normalizedNotes = normalizeImportNotes([
-		'  First note  ',
-		'',
-		'y'.repeat(MAX_IMPORT_NOTE_LENGTH + 25),
-		...Array.from({ length: MAX_IMPORT_NOTES + 5 }, (_, i) => `note-${i}`)
-	]);
-	assert.equal(normalizedNotes.length, MAX_IMPORT_NOTES);
-	assert.equal(normalizedNotes[0], 'First note');
-	assert.equal(normalizedNotes[1].length, MAX_IMPORT_NOTE_LENGTH);
+	const insecureSource = sampleDraft({ source: 'http://example.com/insecure' });
+	assert.equal(validateRecipeDraft(insecureSource).ok, false);
 });
