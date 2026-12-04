@@ -12,6 +12,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -1613,6 +1614,7 @@ test('VoiceSessionBanner renders accessible live status and recovery controls vi
 		svelte,
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'@lucide/svelte': iconProxy,
 		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
 		'#lib/motion.ts': { revealMotion: () => ({}) }
@@ -1947,6 +1949,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -1968,6 +1971,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,

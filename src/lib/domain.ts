@@ -117,6 +117,11 @@ export type ParsedIngredient = {
 	category: string;
 };
 
+export type ParsedIngredientBatch = {
+	items: ParsedIngredient[];
+	rejectedCount: number;
+};
+
 const ingredientAliases: Record<string, string> = {
 	avocadoes: 'avocado',
 	'garbanzo bean': 'chickpea',
@@ -260,18 +265,60 @@ function parseLeadingQuantity(text: string): { quantity: number; rest: string } 
 	return undefined;
 }
 
+function isBracketOnlySegment(value: string): boolean {
+	return (
+		value.startsWith('[') &&
+		value.endsWith(']') &&
+		value.indexOf('[', 1) === -1 &&
+		value.indexOf(']', 1) === value.length - 1
+	);
+}
+
+function isIngredientDelimiter(code: number): boolean {
+	return code === 44 || code === 59 || code === 10 || code === 13;
+}
+
+function stripTrailingIngredientPunctuation(value: string): string {
+	let end = value.length;
+	while (end > 0) {
+		const ch = value[end - 1];
+		if (ch !== '.' && ch !== ',' && ch !== ';' && ch !== ':') break;
+		end -= 1;
+	}
+	return end === value.length ? value : value.slice(0, end);
+}
+
+function extractTrailingBracketCategory(working: string): { working: string; category?: string } {
+	if (!working.endsWith(']')) return { working };
+	let openBracket = -1;
+	for (let i = working.length - 2; i >= 0; i -= 1) {
+		const ch = working[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return { working };
+	const itemText = working.slice(0, openBracket).trim();
+	if (!itemText) return { working };
+	const parsedCategory = working
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 60);
+	return {
+		working: stripTrailingIngredientPunctuation(itemText).trim(),
+		...(parsedCategory ? { category: parsedCategory } : {})
+	};
+}
+
 export function hasNonPositiveLeadingQuantity(raw: string): boolean {
 	let working = raw.trim().replace(/\s+/g, ' ');
 	working = working.replace(/^[-*•]\s+/, '').trim();
-	working = working.replace(/[.,;:]+$/, '').trim();
-	if (!working || /^\[[^\[\]]*\]$/.test(working)) return false;
-	const categoryMatch = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(working);
-	if (categoryMatch && categoryMatch[1].trim()) {
-		working = categoryMatch[1]
-			.trim()
-			.replace(/[.,;:]+$/, '')
-			.trim();
-	}
+	working = stripTrailingIngredientPunctuation(working).trim();
+	if (!working || isBracketOnlySegment(working)) return false;
+	working = extractTrailingBracketCategory(working).working;
 	if (!working) return false;
 	const leading = parseLeadingQuantity(working);
 	return leading !== undefined && !(leading.quantity > 0);
@@ -284,19 +331,12 @@ export function parseIngredientLine(
 	const maxNameLength = options?.maxNameLength ?? 100;
 	let working = raw.trim().replace(/\s+/g, ' ');
 	working = working.replace(/^[-*•]\s+/, '').trim();
-	working = working.replace(/[.,;:]+$/, '').trim();
-	if (!working || /^\[[^\[\]]*\]$/.test(working)) return undefined;
+	working = stripTrailingIngredientPunctuation(working).trim();
+	if (!working || isBracketOnlySegment(working)) return undefined;
 
-	let category = 'Pantry';
-	const categoryMatch = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(working);
-	if (categoryMatch && categoryMatch[1].trim()) {
-		working = categoryMatch[1]
-			.trim()
-			.replace(/[.,;:]+$/, '')
-			.trim();
-		const parsedCategory = categoryMatch[2].trim().replace(/\s+/g, ' ').slice(0, 60);
-		if (parsedCategory) category = parsedCategory;
-	}
+	const extracted = extractTrailingBracketCategory(working);
+	working = extracted.working;
+	const category = extracted.category ?? 'Pantry';
 	if (!working || /^[\d\s\/⁄.\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/.test(working)) return undefined;
 
 	const leading = parseLeadingQuantity(working);
@@ -315,8 +355,7 @@ export function parseIngredientLine(
 		let candidateName = afterAlias.replace(/^\.?\s+/, '').trim();
 		if (/^of$/i.test(candidateName)) candidateName = '';
 		else candidateName = candidateName.replace(/^of\s+/i, '').trim();
-		candidateName = candidateName
-			.replace(/[.,;:]+$/, '')
+		candidateName = stripTrailingIngredientPunctuation(candidateName)
 			.trim()
 			.slice(0, maxNameLength)
 			.trim();
@@ -330,27 +369,68 @@ export function parseIngredientLine(
 		}
 	}
 
-	const fallbackName = rest
-		.replace(/^of\s+/i, '')
-		.replace(/[.,;:]+$/, '')
+	const fallbackName = stripTrailingIngredientPunctuation(rest.replace(/^of\s+/i, ''))
 		.trim()
 		.slice(0, maxNameLength)
 		.trim();
 	return fallbackName ? { name: fallbackName, quantity, unit: 'each', category } : undefined;
 }
 
+export function splitIngredientSegments(input: string): string[] {
+	const segments: string[] = [];
+	const length = input.length;
+	let segmentStart = 0;
+	let bracketCursor = 0;
+	let i = 0;
+
+	while (i < length) {
+		if (!isIngredientDelimiter(input.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		let runEnd = i + 1;
+		while (runEnd < length && isIngredientDelimiter(input.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		if (bracketCursor < runEnd) bracketCursor = runEnd;
+		while (bracketCursor < length) {
+			const code = input.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
+			i = runEnd;
+			continue;
+		}
+		segments.push(input.slice(segmentStart, i));
+		segmentStart = runEnd;
+		i = runEnd;
+	}
+
+	segments.push(input.slice(segmentStart));
+	return segments;
+}
+
+export function parseIngredientBatch(input: string): ParsedIngredientBatch {
+	const items: ParsedIngredient[] = [];
+	let rejectedCount = 0;
+	const nonEmpty: string[] = [];
+	for (const segment of splitIngredientSegments(input)) {
+		const trimmed = segment.trim();
+		if (trimmed) nonEmpty.push(trimmed);
+	}
+	for (let i = 0; i < nonEmpty.length; i += 1) {
+		const normalized =
+			nonEmpty.length > 1 && i > 0 ? nonEmpty[i].replace(/^([-*•]\s+)?and\s+/i, '$1') : nonEmpty[i];
+		const parsed = parseIngredientLine(normalized);
+		if (parsed) items.push(parsed);
+		else rejectedCount += 1;
+	}
+	return { items, rejectedCount };
+}
+
 export function parseIngredientLines(input: string): ParsedIngredient[] {
-	const segments = input
-		.split(/[,;\r\n]+(?![^\[\]]*\])/)
-		.map((segment) => segment.trim())
-		.filter(Boolean);
-	return segments
-		.map((segment, index) =>
-			parseIngredientLine(
-				segments.length > 1 && index > 0 ? segment.replace(/^([-*•]\s+)?and\s+/i, '$1') : segment
-			)
-		)
-		.filter((item): item is ParsedIngredient => item !== undefined);
+	return parseIngredientBatch(input).items;
 }
 
 export function roundShoppingQuantity(value: number): number {
@@ -490,6 +570,7 @@ export function buildShoppingList(
 	meals?: Meal[],
 	now: Date = new Date()
 ): ShoppingItem[] {
+	if (recipes.length === 0 || meals?.length === 0) return [];
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const todayOrdinal = dateOrdinal(localCalendarDate(safeNow));
 	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
@@ -567,6 +648,7 @@ export function buildShoppingList(
 			buckets.set(key, bucket);
 		}
 	}
+	if (buckets.size === 0) return [];
 
 	const pantryByBucket = new Map<
 		string,
@@ -574,6 +656,11 @@ export function buildShoppingList(
 	>();
 	for (const item of pantry) {
 		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
+		const normalizedName = normalizeName(item.name);
+		const unit = unitInfo(item.unit);
+		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const bucket = buckets.get(key);
+		if (!bucket) continue;
 		const rawExpires = item.expires?.trim();
 		let expiryOrdinal: number | undefined;
 		if (rawExpires) {
@@ -581,11 +668,6 @@ export function buildShoppingList(
 			if (!parsedExpiry) continue;
 			expiryOrdinal = dateOrdinal(parsedExpiry);
 		}
-		const normalizedName = normalizeName(item.name);
-		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
-		const bucket = buckets.get(key);
-		if (!bucket) continue;
 		const lots = pantryByBucket.get(key) ?? [];
 		lots.push({
 			quantityBase: item.quantity * unit.factor,

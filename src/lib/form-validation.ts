@@ -1,4 +1,4 @@
-import { parseIngredientLines } from './domain.ts';
+import { parseIngredientLine, splitIngredientSegments } from './domain.ts';
 import {
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -190,13 +190,24 @@ export function validatePassword(
 
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
-	if (!/[^\s,;]+/.test(bounded)) {
+	const segments = splitIngredientSegments(bounded);
+	let nonEmptyCount = 0;
+	for (const segment of segments) {
+		if (segment.trim()) nonEmptyCount += 1;
+	}
+	if (nonEmptyCount === 0) {
 		return 'Enter at least one ingredient to add to your pantry.';
 	}
-	if (!parseIngredientLines(bounded).length) {
-		return 'Enter at least one valid ingredient with a quantity above zero.';
+	let index = 0;
+	for (const segment of segments) {
+		const trimmed = segment.trim();
+		if (!trimmed) continue;
+		const normalized =
+			nonEmptyCount > 1 && index > 0 ? trimmed.replace(/^([-*•]\s+)?and\s+/i, '$1') : trimmed;
+		index += 1;
+		if (parseIngredientLine(normalized)) return '';
 	}
-	return '';
+	return 'Enter at least one valid ingredient with a quantity above zero.';
 }
 
 export function validateInviteCode(value: string): string {
