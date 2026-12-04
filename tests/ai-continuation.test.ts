@@ -1433,7 +1433,7 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(api.modal, '');
 		assert.equal(api.toastMessage, 'Choose a photo under 20 MB.');
 
-		// 3. Valid photo when guest stages file, clears input immediately, and records scan continuation
+		// 3. Valid photo stages the local file without an auth detour until the user confirms
 		const validPhoto = new File([new Uint8Array([1, 2, 3])], 'groceries.png', {
 			type: 'image/png'
 		});
@@ -1444,10 +1444,14 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 		assert.equal(eventInput.value, '');
 		assert.equal(imageInputStub.value, '');
 		assert.equal(api.stagedScanFile, validPhoto);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.pendingAIContinuation, null);
+
+		await api.scanPantryPhoto(validPhoto);
 		assert.equal(api.modal, 'auth');
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
 			kind: 'scan',
-			returnToPantryModal: false
+			returnToPantryModal: true
 		});
 
 		// cancelScan clears stagedScanFile
