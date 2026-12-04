@@ -2,7 +2,7 @@
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
-	import type { FocusTrapOptions } from '#lib/focus.ts';
+	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import {
 		NUTRITION_FIELDS,
@@ -275,7 +275,6 @@
 <ModalDialog
 	dialogClass="flavor-dialog wide capture-dialog recipe-editor-dialog"
 	labelledBy="recipe-editor-title"
-	closeLabel="Close recipe editor"
 	{returnFocus}
 	{fallbackFocus}
 	onclose={() => void requestCancel()}
@@ -359,15 +358,22 @@
 						type="button"
 						class="secondary"
 						aria-describedby="editor-cover-help"
-						disabled={uploading}
-						onclick={() => photoInput?.click()}
-						>{uploading ? 'Uploading…' : 'Upload cover photo'}</button
+						use:busyAction={uploading}
+						onclick={() => {
+							if (!uploading) photoInput?.click();
+						}}>{uploading ? 'Uploading…' : 'Upload cover photo'}</button
 					>{/if}
 				{#if draft.image}<button
 						type="button"
 						class="text-button"
-						disabled={uploading}
+						use:busyAction={uploading}
+						use:focusHandoff={{
+							within: '.cover-picker',
+							target: 'button',
+							fallback: 'input[placeholder^="https://"], #recipe-editor-title'
+						}}
 						onclick={() => {
+							if (uploading) return;
 							confirmingDiscard = false;
 							draft.image = '';
 						}}>Remove cover</button
@@ -616,7 +622,7 @@
 					bind:this={cancelButton}
 					onclick={() => void requestCancel()}>Cancel</button
 				>
-				<button class="primary" type="submit" disabled={uploading}
+				<button class="primary" type="submit" use:busyAction={uploading}
 					><Check size={18} />{mode === 'create' ? 'Save recipe' : 'Save changes'}</button
 				>
 			{/if}
@@ -636,12 +642,15 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
+	#recipe-editor-title {
+		margin-right: 44px;
+	}
 	.draft-summary :global(.full-field) {
 		grid-column: 1 / -1;
 	}
 	@media (max-width: 650px) {
 		:global(.flavor-dialog.wide.recipe-editor-dialog) {
-			padding: 28px 16px 20px;
+			padding: 48px 16px max(20px, env(safe-area-inset-bottom));
 		}
 	}
 	@media (max-height: 500px) {
