@@ -1144,8 +1144,18 @@ button.recipe-badge.active,
 .empty-state button {
 	min-height: 44px;
 }
+.empty-state-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+}
 .empty-state svg {
 	color: var(--green);
+}
+.empty-state button svg {
+	color: currentColor;
 }
 .pantry-summary {
 	display: flex;
@@ -1824,11 +1834,15 @@ textarea[aria-invalid='true'] {
 	display: flex;
 	justify-content: space-between;
 	gap: 15px;
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 .web-results p {
 	font-size: 14px;
 	color: var(--muted);
 	margin-top: 9px;
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 .toast {
 	position: fixed;
@@ -4421,7 +4435,14 @@ textarea[aria-invalid='true'] {
 }
 
 .capture-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
 	margin-top: 12px;
+}
+
+.capture-actions > .secondary {
+	min-height: 44px;
 }
 
 .capture-actions .primary {
@@ -4665,6 +4686,7 @@ textarea[aria-invalid='true'] {
 		font-size: 14px;
 	}
 
+	.recipe-section .recipe-actions > .recipe-search-action,
 	.recipe-section .recipe-actions > .primary {
 		grid-column: 1 / -1;
 	}

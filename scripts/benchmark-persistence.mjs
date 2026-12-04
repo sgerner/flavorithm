@@ -467,9 +467,13 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 				window.__perfMetrics = {
 					setItems: [],
 					puts: [],
+					putsCompleted: [],
+					inFlight: 0,
+					connectionsCompleted: 0,
 					reset() {
 						this.setItems = [];
 						this.puts = [];
+						this.putsCompleted = [];
 					}
 				};
 				Storage.prototype.setItem = function(key, value) {
@@ -482,16 +486,28 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 				window.fetch = async function(input, init) {
 					const rawUrl = typeof input === 'string' ? input : input?.url || '';
 					const method = (init?.method || 'GET').toUpperCase();
-					if (rawUrl.includes('/api/models') && method === 'GET') {
-						return new Response(JSON.stringify({ providers: [] }), {
-							status: 200,
-							headers: { 'content-type': 'application/json' }
-						});
+					window.__perfMetrics.inFlight += 1;
+					try {
+						if (rawUrl.includes('/api/models') && method === 'GET') {
+							return new Response(JSON.stringify({ providers: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							});
+						}
+						if (rawUrl.includes('/api/state') && method === 'PUT') {
+							window.__perfMetrics.puts.push({ t: performance.now() });
+							const res = await origFetch.apply(this, arguments);
+							window.__perfMetrics.putsCompleted.push({ t: performance.now(), status: res.status });
+							return res;
+						}
+						const res = await origFetch.apply(this, arguments);
+						if (rawUrl.includes('/api/connections/chatgpt') && method === 'GET') {
+							window.__perfMetrics.connectionsCompleted += 1;
+						}
+						return res;
+					} finally {
+						window.__perfMetrics.inFlight -= 1;
 					}
-					if (rawUrl.includes('/api/state') && method === 'PUT') {
-						window.__perfMetrics.puts.push({ t: performance.now() });
-					}
-					return origFetch.apply(this, arguments);
 				};
 			})();`
 		});
@@ -516,9 +532,12 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		 */
 		const waitForPutCount = async (expected) => {
 			await pause(300);
-			for (let i = 0; i < 30; i += 1) {
-				const count = await evaluate(`window.__perfMetrics.puts.length`);
+			for (let i = 0; i < 60; i += 1) {
+				const count = await evaluate(`window.__perfMetrics.putsCompleted.length`);
 				if (count >= expected) return;
+				if (i === 59) {
+					throw new Error(`Expected ${expected} completed PUT /api/state call(s), saw ${count}`);
+				}
 				await pause(100);
 			}
 		};
@@ -656,13 +675,20 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		assert.equal(pantryAfterSync.puts, 1);
 
 		// 4. Live bound preference input 12-keystroke burst (synchronous per-edit journal + coalesced PUT)
-		await evaluate(`document.querySelector('button.top-avatar').click()`);
-		for (let i = 0; i < 40; i += 1) {
-			const hasManualModel = await evaluate(`Boolean(document.querySelector('#ai-manual-model'))`);
-			if (hasManualModel) break;
-			if (i === 39) throw new Error('Settings #ai-manual-model input did not render');
-			await pause(50);
-		}
+		/** @param {string} label */
+		const openSettingsAndWaitForManualModel = async (label) => {
+			const connectionsBefore = await evaluate(`window.__perfMetrics.connectionsCompleted`);
+			await evaluate(`document.querySelector('button.top-avatar').click()`);
+			for (let i = 0; i < 120; i += 1) {
+				const settled = await evaluate(
+					`window.__perfMetrics.connectionsCompleted > ${connectionsBefore} && window.__perfMetrics.inFlight === 0 && Boolean(document.querySelector('#ai-manual-model'))`
+				);
+				if (settled) return;
+				if (i === 119) throw new Error(`Settings #ai-manual-model input did not settle (${label})`);
+				await pause(50);
+			}
+		};
+		await openSettingsAndWaitForManualModel('initial');
 
 		const preferenceLiveBurst = await evaluate(`(async () => {
 			const input = document.querySelector('#ai-manual-model');
@@ -725,12 +751,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			await pause(100);
 		}
 		await pause(300);
-		await evaluate(`document.querySelector('button.top-avatar').click()`);
-		for (let i = 0; i < 40; i += 1) {
-			const hasManualModel = await evaluate(`Boolean(document.querySelector('#ai-manual-model'))`);
-			if (hasManualModel) break;
-			await pause(50);
-		}
+		await openSettingsAndWaitForManualModel('durability reload');
 		const restoredModel = await evaluate(`document.querySelector('#ai-manual-model')?.value || ''`);
 		assert.equal(restoredModel, 'gpt-5.4-pro');
 
