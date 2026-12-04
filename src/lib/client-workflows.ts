@@ -544,3 +544,80 @@ export function mergeKitchenUndo(
 	}
 	return null;
 }
+
+export const RESET_TOKEN_SESSION_KEY = 'flavorithm-reset-token';
+const MAX_RESET_TOKEN_LENGTH = 512;
+
+type ResetTokenSessionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** Store an active password reset token in tab-scoped sessionStorage only (never localStorage). */
+export function persistSessionResetToken(
+	sessionStorage: Pick<Storage, 'setItem'> | null | undefined,
+	token: string
+): boolean {
+	const trimmed = token.trim();
+	if (!trimmed || trimmed.length > MAX_RESET_TOKEN_LENGTH || !sessionStorage) return false;
+	try {
+		sessionStorage.setItem(RESET_TOKEN_SESSION_KEY, trimmed);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Read a tab-scoped password reset token from sessionStorage if valid. */
+export function readSessionResetToken(
+	sessionStorage: Pick<Storage, 'getItem'> | null | undefined
+): string {
+	if (!sessionStorage) return '';
+	try {
+		const raw = sessionStorage.getItem(RESET_TOKEN_SESSION_KEY);
+		const trimmed = typeof raw === 'string' ? raw.trim() : '';
+		return trimmed && trimmed.length <= MAX_RESET_TOKEN_LENGTH ? trimmed : '';
+	} catch {
+		return '';
+	}
+}
+
+/** Remove any tab-scoped password reset token from sessionStorage. */
+export function clearSessionResetToken(
+	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
+): void {
+	if (!sessionStorage) return;
+	try {
+		sessionStorage.removeItem(RESET_TOKEN_SESSION_KEY);
+	} catch {
+		// Ignore blocked or unavailable sessionStorage.
+	}
+}
+
+/**
+ * Resolve the active password reset token at page mount:
+ * - Managed-auth installations clear any stored token and never open local password reset.
+ * - A fresh `?reset=` query token is saved to tab-scoped sessionStorage and opens the reset dialog.
+ * - Reloading the tab after `?reset=` was scrubbed restores the token for one-click reopen in Sign in.
+ */
+export function resolveInitialResetToken(options: {
+	urlResetToken: string | null;
+	managedAuth: boolean;
+	sessionStorage?: ResetTokenSessionStorage | null;
+}): { resetToken: string; openResetModal: boolean } {
+	if (options.managedAuth) {
+		clearSessionResetToken(options.sessionStorage);
+		return { resetToken: '', openResetModal: false };
+	}
+	const incoming = options.urlResetToken?.trim() ?? '';
+	if (incoming && incoming.length <= MAX_RESET_TOKEN_LENGTH) {
+		persistSessionResetToken(options.sessionStorage, incoming);
+		return { resetToken: incoming, openResetModal: true };
+	}
+	const stored = readSessionResetToken(options.sessionStorage);
+	return { resetToken: stored, openResetModal: false };
+}
+
+/** True when a logout request failed because the network/server was unreachable rather than an HTTP response error. */
+export function isConnectivityLogoutError(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return true;
+	const status = (error as { status?: unknown }).status;
+	return typeof status !== 'number';
+}

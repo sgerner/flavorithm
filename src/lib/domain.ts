@@ -188,6 +188,419 @@ export function normalizeName(name: string): string {
 	return ingredientAliases[cleaned] ?? singulars[cleaned] ?? cleaned;
 }
 
+export const CANONICAL_PANTRY_CATEGORIES = [
+	'Produce',
+	'Dairy & eggs',
+	'Proteins',
+	'Grains',
+	'Canned goods',
+	'Oils & condiments',
+	'Spices',
+	'Pantry'
+] as const;
+
+const canonicalCategoryAliases: Record<string, string> = {
+	produce: 'Produce',
+	'fruits & vegetables': 'Produce',
+	vegetables: 'Produce',
+	fruit: 'Produce',
+	fruits: 'Produce',
+	dairy: 'Dairy & eggs',
+	eggs: 'Dairy & eggs',
+	'dairy & eggs': 'Dairy & eggs',
+	'dairy and eggs': 'Dairy & eggs',
+	protein: 'Proteins',
+	proteins: 'Proteins',
+	meat: 'Proteins',
+	seafood: 'Proteins',
+	'meat & seafood': 'Proteins',
+	grain: 'Grains',
+	grains: 'Grains',
+	'grains & pasta': 'Grains',
+	canned: 'Canned goods',
+	'canned goods': 'Canned goods',
+	oils: 'Oils & condiments',
+	'oils & condiments': 'Oils & condiments',
+	'oils and condiments': 'Oils & condiments',
+	condiments: 'Oils & condiments',
+	spice: 'Spices',
+	spices: 'Spices',
+	'spices & seasonings': 'Spices',
+	seasonings: 'Spices',
+	pantry: 'Pantry'
+};
+
+export function canonicalizePantryCategory(category: string): string {
+	const trimmed = category.trim().replace(/\s+/g, ' ').slice(0, 100);
+	if (!trimmed) return 'Pantry';
+	return canonicalCategoryAliases[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function extractIngredientCategoryTag(rawName: string): {
+	name: string;
+	category?: string;
+} {
+	const trimmed = rawName.trim().replace(/\s+/g, ' ');
+	const match = /^(.*?)\s*\[([^\[\]]*)\]\s*$/.exec(trimmed);
+	if (match && match[1].trim()) {
+		const name = match[1]
+			.trim()
+			.replace(/[.,;:]$/, '')
+			.trim()
+			.slice(0, 200);
+		const rawCategory = match[2].trim().replace(/\s+/g, ' ').slice(0, 100);
+		if (name) {
+			return rawCategory ? { name, category: canonicalizePantryCategory(rawCategory) } : { name };
+		}
+	}
+	return { name: trimmed.slice(0, 200) };
+}
+
+const exactCategoryByNormalizedName: Record<string, string> = {
+	// Produce
+	apple: 'Produce',
+	arugula: 'Produce',
+	asparagus: 'Produce',
+	avocado: 'Produce',
+	banana: 'Produce',
+	basil: 'Produce',
+	'bell pepper': 'Produce',
+	'red bell pepper': 'Produce',
+	blueberry: 'Produce',
+	blueberries: 'Produce',
+	'bok choy': 'Produce',
+	broccoli: 'Produce',
+	'broccoli floret': 'Produce',
+	'brussels sprouts': 'Produce',
+	'butternut squash': 'Produce',
+	cabbage: 'Produce',
+	carrot: 'Produce',
+	cauliflower: 'Produce',
+	celery: 'Produce',
+	'cherry tomato': 'Produce',
+	'cherry tomatoes': 'Produce',
+	chives: 'Produce',
+	cilantro: 'Produce',
+	cucumber: 'Produce',
+	dill: 'Produce',
+	eggplant: 'Produce',
+	garlic: 'Produce',
+	ginger: 'Produce',
+	'fresh ginger': 'Produce',
+	'green bean': 'Produce',
+	'green beans': 'Produce',
+	jalapeno: 'Produce',
+	kale: 'Produce',
+	'baby kale': 'Produce',
+	lemon: 'Produce',
+	'lemon juice': 'Produce',
+	lettuce: 'Produce',
+	lime: 'Produce',
+	'lime juice': 'Produce',
+	mango: 'Produce',
+	mint: 'Produce',
+	mushroom: 'Produce',
+	mushrooms: 'Produce',
+	onion: 'Produce',
+	'red onion': 'Produce',
+	'yellow onion': 'Produce',
+	'white onion': 'Produce',
+	orange: 'Produce',
+	parsley: 'Produce',
+	peach: 'Produce',
+	pear: 'Produce',
+	peas: 'Produce',
+	potato: 'Produce',
+	'sweet potato': 'Produce',
+	'sweet potatoes': 'Produce',
+	radish: 'Produce',
+	raspberry: 'Produce',
+	raspberries: 'Produce',
+	rosemary: 'Produce',
+	scallion: 'Produce',
+	shallot: 'Produce',
+	shallots: 'Produce',
+	spinach: 'Produce',
+	strawberry: 'Produce',
+	strawberries: 'Produce',
+	thyme: 'Produce',
+	tomato: 'Produce',
+	zucchini: 'Produce',
+
+	// Dairy & eggs
+	butter: 'Dairy & eggs',
+	'unsalted butter': 'Dairy & eggs',
+	'salted butter': 'Dairy & eggs',
+	buttermilk: 'Dairy & eggs',
+	cheddar: 'Dairy & eggs',
+	cheese: 'Dairy & eggs',
+	'cottage cheese': 'Dairy & eggs',
+	cream: 'Dairy & eggs',
+	'cream cheese': 'Dairy & eggs',
+	egg: 'Dairy & eggs',
+	feta: 'Dairy & eggs',
+	'goat cheese': 'Dairy & eggs',
+	'greek yogurt': 'Dairy & eggs',
+	gruyere: 'Dairy & eggs',
+	'half and half': 'Dairy & eggs',
+	'heavy cream': 'Dairy & eggs',
+	milk: 'Dairy & eggs',
+	'whole milk': 'Dairy & eggs',
+	'skim milk': 'Dairy & eggs',
+	'2% milk': 'Dairy & eggs',
+	'oat milk': 'Dairy & eggs',
+	'almond milk': 'Dairy & eggs',
+	'soy milk': 'Dairy & eggs',
+	mozzarella: 'Dairy & eggs',
+	parmesan: 'Dairy & eggs',
+	ricotta: 'Dairy & eggs',
+	'sour cream': 'Dairy & eggs',
+	yogurt: 'Dairy & eggs',
+
+	// Proteins
+	bacon: 'Proteins',
+	beef: 'Proteins',
+	'ground beef': 'Proteins',
+	chicken: 'Proteins',
+	'chicken breast': 'Proteins',
+	'chicken thigh': 'Proteins',
+	cod: 'Proteins',
+	fish: 'Proteins',
+	ham: 'Proteins',
+	lamb: 'Proteins',
+	pork: 'Proteins',
+	'ground pork': 'Proteins',
+	salmon: 'Proteins',
+	'salmon fillet': 'Proteins',
+	'salmon fillets': 'Proteins',
+	sausage: 'Proteins',
+	seitan: 'Proteins',
+	shrimp: 'Proteins',
+	steak: 'Proteins',
+	tempeh: 'Proteins',
+	tofu: 'Proteins',
+	'extra-firm tofu': 'Proteins',
+	'firm tofu': 'Proteins',
+	'silken tofu': 'Proteins',
+	turkey: 'Proteins',
+	'ground turkey': 'Proteins',
+
+	// Grains
+	bagel: 'Grains',
+	barley: 'Grains',
+	'basmati rice': 'Grains',
+	bread: 'Grains',
+	'sourdough bread': 'Grains',
+	'brown rice': 'Grains',
+	bulgur: 'Grains',
+	couscous: 'Grains',
+	farro: 'Grains',
+	flatbread: 'Grains',
+	'jasmine rice': 'Grains',
+	lentil: 'Grains',
+	lentils: 'Grains',
+	'red lentils': 'Grains',
+	'green lentils': 'Grains',
+	noodles: 'Grains',
+	'rice noodles': 'Grains',
+	oats: 'Grains',
+	'rolled oats': 'Grains',
+	orzo: 'Grains',
+	pasta: 'Grains',
+	penne: 'Grains',
+	pita: 'Grains',
+	polenta: 'Grains',
+	quinoa: 'Grains',
+	rice: 'Grains',
+	spaghetti: 'Grains',
+	tortilla: 'Grains',
+	tortillas: 'Grains',
+
+	// Canned goods
+	bean: 'Canned goods',
+	'black beans': 'Canned goods',
+	'cannellini beans': 'Canned goods',
+	'kidney beans': 'Canned goods',
+	'pinto beans': 'Canned goods',
+	'white beans': 'Canned goods',
+	broth: 'Canned goods',
+	'chicken broth': 'Canned goods',
+	'vegetable broth': 'Canned goods',
+	'beef broth': 'Canned goods',
+	'canned tomatoes': 'Canned goods',
+	'crushed tomatoes': 'Canned goods',
+	'diced tomatoes': 'Canned goods',
+	chickpea: 'Canned goods',
+	'coconut milk': 'Canned goods',
+	'light coconut milk': 'Canned goods',
+	stock: 'Canned goods',
+	'chicken stock': 'Canned goods',
+	'vegetable stock': 'Canned goods',
+	'tomato paste': 'Canned goods',
+	'tomato sauce': 'Canned goods',
+	tuna: 'Canned goods',
+
+	// Oils & condiments
+	'apple cider vinegar': 'Oils & condiments',
+	'balsamic vinegar': 'Oils & condiments',
+	'avocado oil': 'Oils & condiments',
+	'canola oil': 'Oils & condiments',
+	'chili crisp': 'Oils & condiments',
+	'coconut oil': 'Oils & condiments',
+	'dijon mustard': 'Oils & condiments',
+	'fish sauce': 'Oils & condiments',
+	honey: 'Oils & condiments',
+	'hot sauce': 'Oils & condiments',
+	ketchup: 'Oils & condiments',
+	'maple syrup': 'Oils & condiments',
+	mayonnaise: 'Oils & condiments',
+	miso: 'Oils & condiments',
+	mustard: 'Oils & condiments',
+	'olive oil': 'Oils & condiments',
+	'peanut butter': 'Oils & condiments',
+	'red wine vinegar': 'Oils & condiments',
+	'rice vinegar': 'Oils & condiments',
+	salsa: 'Oils & condiments',
+	'sesame oil': 'Oils & condiments',
+	'soy sauce': 'Oils & condiments',
+	'low-sodium soy sauce': 'Oils & condiments',
+	sriracha: 'Oils & condiments',
+	tahini: 'Oils & condiments',
+	tamari: 'Oils & condiments',
+	'vegetable oil': 'Oils & condiments',
+	vinegar: 'Oils & condiments',
+	'white wine vinegar': 'Oils & condiments',
+	'worcestershire sauce': 'Oils & condiments',
+
+	// Spices
+	allspice: 'Spices',
+	'bay leaf': 'Spices',
+	'bay leaves': 'Spices',
+	'black pepper': 'Spices',
+	cardamom: 'Spices',
+	cayenne: 'Spices',
+	'chili flakes': 'Spices',
+	'chili powder': 'Spices',
+	cinnamon: 'Spices',
+	coriander: 'Spices',
+	'ground coriander': 'Spices',
+	cumin: 'Spices',
+	'ground cumin': 'Spices',
+	'curry powder': 'Spices',
+	'garlic powder': 'Spices',
+	'kosher salt': 'Spices',
+	nutmeg: 'Spices',
+	'onion powder': 'Spices',
+	oregano: 'Spices',
+	'dried oregano': 'Spices',
+	paprika: 'Spices',
+	'smoked paprika': 'Spices',
+	pepper: 'Spices',
+	'red pepper flakes': 'Spices',
+	saffron: 'Spices',
+	salt: 'Spices',
+	'sea salt': 'Spices',
+	sumac: 'Spices',
+	turmeric: 'Spices'
+};
+
+export function inferIngredientCategory(rawName: string, unit?: string): string {
+	const extracted = extractIngredientCategoryTag(rawName);
+	if (extracted.category) return extracted.category;
+	const cleanedRaw = cleanText(extracted.name);
+	if (!cleanedRaw) return 'Pantry';
+	const normalized = normalizeName(extracted.name);
+	const cleanedUnit = unit ? cleanText(unit) : '';
+	const isCanUnit =
+		cleanedUnit === 'can' || cleanedUnit === 'cans' || cleanedUnit.startsWith('can ');
+
+	// Keep shelf-stable baking/dry staples in Pantry
+	if (
+		/\b(flour|cornstarch|baking powder|baking soda|yeast|sugar|cocoa|chocolate|vanilla extract|coffee|tea)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Pantry';
+	}
+
+	// Canned / jarred overrides before fresh produce/dairy keywords
+	if (/\bcoconuts?\s+milk\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\btomato\s+(?:paste|sauce|puree)\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\b(?:canned|diced|crushed|stewed)\s+tomatoes?\b/.test(cleanedRaw)) return 'Canned goods';
+	if (
+		isCanUnit &&
+		/\b(?:tomatoes?|beans?|chickpeas?|corn|lentils?|tuna|salmon)\b/.test(cleanedRaw)
+	) {
+		return 'Canned goods';
+	}
+	if (
+		/\b(?:dried|ground)\s+(?:thyme|rosemary|basil|parsley|dill|mint|oregano|sage|ginger)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Spices';
+	}
+
+	const direct =
+		exactCategoryByNormalizedName[normalized] ?? exactCategoryByNormalizedName[cleanedRaw];
+	if (direct) return direct;
+
+	if (/\b(?:broth|stock|chickpeas?|garbanzo)\b/.test(cleanedRaw)) return 'Canned goods';
+	if (/\bgreen\s+beans?\b|\bstring\s+beans?\b/.test(cleanedRaw)) return 'Produce';
+	if (/\b(?:cannellini|kidney|pinto|black|navy|white|refried)\s+beans?\b/.test(cleanedRaw)) {
+		return 'Canned goods';
+	}
+	if (
+		/\b(?:olive|sesame|avocado|canola|vegetable|coconut|peanut|sunflower)\s+oil\b/.test(cleanedRaw)
+	) {
+		return 'Oils & condiments';
+	}
+	if (
+		/\b(?:vinegar|soy sauce|tamari|fish sauce|hot sauce|worcestershire|mustard|mayonnaise|ketchup|sriracha|chili crisp|tahini|miso|maple syrup|honey)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Oils & condiments';
+	}
+	if (
+		/\b(?:milk|yogurt|yoghurt|butter|cream|cheddar|mozzarella|parmesan|feta|ricotta|gouda|brie|cheese|eggs?)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Dairy & eggs';
+	}
+	if (
+		/\b(?:chicken|turkey|beef|pork|lamb|bacon|sausage|steak|salmon|shrimp|prawns?|cod|halibut|tilapia|tofu|tempeh|seitan)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Proteins';
+	}
+	if (
+		/\b(?:rice|pasta|orzo|farro|quinoa|couscous|oats|oatmeal|barley|bulgur|polenta|noodles?|spaghetti|penne|rigatoni|fusilli|macaroni|bread|sourdough|flatbread|tortillas?|pita|bagels?|lentils?)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Grains';
+	}
+	if (
+		/\b(?:cumin|paprika|coriander|turmeric|cinnamon|nutmeg|cayenne|curry powder|chili powder|chili flakes|pepper flakes|garlic powder|onion powder|kosher salt|sea salt|black pepper|seasoning)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Spices';
+	}
+	if (
+		/\b(?:spinach|kale|arugula|lettuce|broccoli|cauliflower|cabbage|carrot|carrots|celery|cucumber|cucumbers|tomato|tomatoes|potato|potatoes|onion|onions|shallot|shallots|scallion|scallions|garlic|ginger|avocado|avocados|lemon|lemons|lime|limes|apple|apples|banana|bananas|berries|blueberries|strawberries|raspberries|zucchini|squash|mushroom|mushrooms|asparagus|eggplant|peppers?|bell pepper|jalapeno|cilantro|parsley|basil|mint|dill|rosemary|thyme|chives)\b/.test(
+			cleanedRaw
+		)
+	) {
+		return 'Produce';
+	}
+
+	return 'Pantry';
+}
+
 export function unitInfo(unit: string): UnitInfo {
 	const cleaned = cleanText(unit);
 	return (

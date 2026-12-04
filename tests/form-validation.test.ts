@@ -1969,7 +1969,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	assert.equal(getTagById(cliRecoverTags, 'cli-recover-email')?.attrs['aria-invalid'], 'false');
 	assert.match(
 		cliRecoverHtml,
-		/npm run auth:reset-password -- --email cook@example\.com --password-stdin/
+		/npm run auth:reset-password -- --email 'cook@example\.com' --password-stdin/
 	);
 
 	const cliRecoverInvalidHtml = renderPageModal((api) => {
@@ -1991,7 +1991,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	);
 	assert.match(
 		cliRecoverInvalidHtml,
-		/npm run auth:reset-password -- --email you@example\.com --password-stdin/
+		/npm run auth:reset-password -- --email 'you@example\.com' --password-stdin/
 	);
 
 	const settingsInvalidHtml = renderPageModal((api) => {
