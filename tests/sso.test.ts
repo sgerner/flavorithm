@@ -667,6 +667,7 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 			svelte,
 			'svelte/internal/server': svelteServer,
 			'svelte/internal/disclose-version': {},
+			'svelte/internal/init-operations': {},
 			'../app.css': {},
 			...extraModules
 		};
@@ -767,7 +768,8 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 		exports: clientExports,
 		require: (id: string) => {
 			if (id === 'svelte/internal/client') return clientStub;
-			if (id === 'svelte/internal/disclose-version') return {};
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+				return {};
 			throw new Error(`Unexpected client import ${id}`);
 		},
 		document: mockDoc,
