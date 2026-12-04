@@ -1178,3 +1178,150 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 		tab.dispose();
 	}
 });
+
+test('account exit flows preserve pending local edits and signed-in tab identity on 409 identity_mismatch until the server confirms an account transition', async () => {
+	const userA: User = {
+		id: 'chef-stale-a',
+		householdId: 'home-stale-a',
+		name: 'Ada Lovelace',
+		email: 'ada@example.test',
+		emailVerified: true
+	};
+	const userB: User = {
+		id: 'chef-active-b',
+		householdId: 'home-active-b',
+		name: 'Grace Hopper',
+		email: 'grace@example.test',
+		emailVerified: true
+	};
+	const stateA = createNewUserState();
+	const stateB = createNewUserState();
+	stateB.pantry = [
+		{ id: 'user-b-beans', name: 'Black beans', quantity: 2, unit: 'can', category: 'Canned goods' }
+	];
+
+	const localStorage = makeEnumerableStorage();
+	let activeServerUser: User = userA;
+	let holdAuthDiscovery = false;
+	let releaseAuthDiscovery: () => void = () => {};
+	const logoutAttempts: Array<{ userId: string | null }> = [];
+
+	const tab = mountClientPage({
+		localStorage,
+		fetchHandler: async (url, init) => {
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			if (url === '/api/auth' && method === 'GET') {
+				if (holdAuthDiscovery) {
+					await new Promise<void>((resolve) => {
+						releaseAuthDiscovery = resolve;
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						user: activeServerUser,
+						authMode: 'local',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/auth' && method === 'POST') {
+				const reqUserId = headers.get('X-Flavorithm-User-Id');
+				logoutAttempts.push({ userId: reqUserId });
+				if (reqUserId && reqUserId !== activeServerUser.id) {
+					return new Response(
+						JSON.stringify({
+							error: identityHeadersMod.IDENTITY_MISMATCH_MESSAGE,
+							code: identityHeadersMod.IDENTITY_MISMATCH_CODE
+						}),
+						{ status: 409, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				return new Response(JSON.stringify({ user: null }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				const reqUserId = headers.get('X-Flavorithm-User-Id');
+				const reqHouseholdId = headers.get('X-Flavorithm-Household-Id');
+				if (
+					(reqUserId && reqUserId !== activeServerUser.id) ||
+					(reqHouseholdId && reqHouseholdId !== activeServerUser.householdId)
+				) {
+					return new Response(
+						JSON.stringify({
+							error: identityHeadersMod.IDENTITY_MISMATCH_MESSAGE,
+							code: identityHeadersMod.IDENTITY_MISMATCH_CODE
+						}),
+						{ status: 409, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				const currentState = activeServerUser.id === userB.id ? stateB : stateA;
+				return new Response(
+					JSON.stringify({
+						state: currentState,
+						userId: activeServerUser.id,
+						householdId: activeServerUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"v1"' } }
+				);
+			}
+			return new Response(JSON.stringify({ accounts: [], providers: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		await flushAsync();
+		assert.equal(tab.api.user?.id, userA.id);
+
+		// Stage offline local edits for User A and verify they persist in User A's pending journal.
+		tab.setOnline(false);
+		tab.api.kitchen.pantry = [
+			{ id: 'unsynced-saffron', name: 'Saffron', quantity: 2, unit: 'g', category: 'Spices' }
+		];
+		await flushAsync();
+		const hasUserAPendingInStorage = () =>
+			[...localStorage.valuesMap.keys()].some(
+				(key) => key.startsWith('flavorithm-pending-journal:v1:') && key.includes(userA.id)
+			);
+		assert.equal(hasUserAPendingInStorage(), true);
+
+		// Another tab switches the server session to User B while Tab A comes back online and attempts
+		// "Discard changes and sign out". Hold GET /api/auth so we can inspect pre-confirmation state.
+		activeServerUser = userB;
+		holdAuthDiscovery = true;
+		tab.setOnline(true);
+
+		await tab.api.logout({ discardUnsynced: true });
+
+		// Before GET /api/auth confirms the server transition:
+		// 1) Tab A still holds User A's signed-in tab identity (not prematurely cleared to null).
+		// 2) User A's local pending edits were NOT discarded because the server rejected the stale exit.
+		// 3) User B was never targeted by a logout POST if flushKitchen already detected the mismatch.
+		assert.equal(tab.api.user?.id, userA.id);
+		assert.equal(hasUserAPendingInStorage(), true);
+		assert.equal(
+			logoutAttempts.some((attempt) => attempt.userId === userB.id),
+			false
+		);
+
+		// Once GET /api/auth responds with User B, Tab A transitions to User B's kitchen while still
+		// preserving User A's pending edits in localStorage for later sign-in.
+		holdAuthDiscovery = false;
+		releaseAuthDiscovery?.();
+		await flushAsync();
+
+		assert.equal(tab.api.user?.id, userB.id);
+		assert.equal(tab.api.kitchen.pantry[0]?.id, 'user-b-beans');
+		assert.equal(hasUserAPendingInStorage(), true);
+		assert.equal(tab.api.syncing, false);
+	} finally {
+		releaseAuthDiscovery?.();
+		tab.dispose();
+	}
+});

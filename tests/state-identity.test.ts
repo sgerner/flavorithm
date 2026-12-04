@@ -268,10 +268,11 @@ test('hooks.server.ts and route handlers reject stale-tab identity mismatches wi
 		assert.equal(backend.getUserFromSession(otherReg.token)?.name, otherReg.user.name);
 	}
 
-	// Verify rate-limit buckets for verify-request, delete-account, change-password, and account-profile were NOT touched
+	// Verify rate-limit buckets for auth-ip, email-verify-user, delete-account, change-password, and account-profile were NOT touched
 	// by 409 rejections (a limit=1 probe succeeds only when the bucket has 0 prior hits).
+	assert.doesNotThrow(() => backend.consumeRateLimit('auth-ip:198.51.100.77', 1, 60_000));
 	assert.doesNotThrow(() =>
-		backend.consumeRateLimit(`verify-email:${otherReg.user.id}`, 1, 60_000)
+		backend.consumeRateLimit(`email-verify-user:${otherReg.user.id}`, 1, 60_000)
 	);
 	assert.doesNotThrow(() =>
 		backend.consumeRateLimit(`delete-account:${otherReg.user.id}`, 1, 60_000)
@@ -449,12 +450,43 @@ test('AI, models, recipe-import, connections, voice, state, and cover endpoints 
 	// Limit=1 probes confirm zero rate-limit quota was consumed across AI, import, ChatGPT, and voice buckets.
 	for (const key of [
 		`ai-user:${userBReg.user.id}`,
-		`recipe-import:198.51.100.200:${userBReg.user.id}`,
-		`chatgpt:${userBReg.user.id}`,
+		'recipe-import-ip:198.51.100.200',
+		`recipe-import-user:${userBReg.user.id}`,
+		'chatgpt-connection-ip:198.51.100.200',
+		`chatgpt-disconnect:${userBReg.user.id}`,
 		`voice:${userBReg.user.id}`
 	]) {
 		assert.doesNotThrow(() => backend.consumeRateLimit(key, 1, 60_000));
 	}
+
+	// Direct POST /api/recipe-import keeps 409 identity_mismatch distinct from provider_auth / chatgpt_reauth_required / 503 host_ai_unavailable.
+	const directImportMismatch = await importRoute.POST({
+		locals: { user: userBReg.user },
+		url: new URL('https://flavorithm.example/api/recipe-import'),
+		getClientAddress: () => '198.51.100.201',
+		fetch: globalThis.fetch,
+		request: new Request('https://flavorithm.example/api/recipe-import', {
+			method: 'POST',
+			headers: {
+				Origin: 'https://flavorithm.example',
+				'Content-Type': 'application/json'
+			},
+			body: JSON.stringify({
+				url: 'https://example.com/recipe',
+				usePersonalAI: false,
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				connectionId: 'host',
+				expectedUserId: userAReg.user.id
+			})
+		})
+	} as never);
+	assert.equal(directImportMismatch.status, 409);
+	assert.deepEqual(await directImportMismatch.json(), {
+		error: 'Your account or household changed. Reload the latest kitchen and try again.',
+		code: IDENTITY_MISMATCH_CODE
+	});
+	assert.doesNotThrow(() => backend.consumeRateLimit('recipe-import-ip:198.51.100.201', 1, 60_000));
 
 	// Exempt OAuth callback and cover image downloads bypass tab-identity headers and preserve headers.
 	const callbackRes = await dispatchThroughHooks({

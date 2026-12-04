@@ -1577,6 +1577,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 	).outputText;
 
 	const recipeImportBodies: Record<string, unknown>[] = [];
+	const recipeImportHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
 	let importErrorResponse: { status: number; body: Record<string, unknown> } | null = null;
 	let hostReportedByConnections: { model: string } | null = null;
 	const structuredRecipe = makeRecipe('smashed-potatoes', 'Crispy Smashed Potatoes');
@@ -1611,6 +1612,11 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 				);
 			}
 			if (url.endsWith('/api/recipe-import')) {
+				const headers = new Headers(init?.headers);
+				recipeImportHeaders.push({
+					userId: headers.get('X-Flavorithm-User-Id'),
+					householdId: headers.get('X-Flavorithm-Household-Id')
+				});
 				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
 				recipeImportBodies.push(body);
 				if (importErrorResponse) {
@@ -1694,6 +1700,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		'svelte/internal/init-operations': {},
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/focus.ts': {
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -1965,6 +1972,36 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		};
 		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
 		assert.equal(importApi.showSettingsRecovery, true);
+
+		// 5b. 409 identity_mismatch attaches tab identity headers, stays distinct from provider_auth (no Open Settings),
+		// and does not retry personal AI when Host AI was active.
+		api.chatGPT = {
+			...api.chatGPT,
+			configured: true,
+			host: { model: 'gpt-5-codex' }
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		importErrorResponse = {
+			status: 409,
+			body: {
+				error: identityHeadersMod.IDENTITY_MISMATCH_MESSAGE,
+				code: identityHeadersMod.IDENTITY_MISMATCH_CODE
+			}
+		};
+		const beforeMismatchCount = recipeImportBodies.length;
+		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
+		assert.equal(recipeImportBodies.length, beforeMismatchCount + 1);
+		assert.deepEqual(recipeImportHeaders.at(-1), {
+			userId: userA.id,
+			householdId: userA.householdId
+		});
+		assert.equal(importApi.showSettingsRecovery, false);
+		api.chatGPT = {
+			...api.chatGPT,
+			configured: false,
+			host: null
+		};
+		api.kitchen.preferences.usePersonalAI = true;
 
 		// 6. Reasoning-capable models under Model default attach reasoning: {}, whereas empty-controls models omit reasoning.
 		api.kitchen.preferences.model = 'o3-mini';

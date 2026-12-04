@@ -304,6 +304,8 @@
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
 	import {
+		IDENTITY_MISMATCH_CODE,
+		IDENTITY_MISMATCH_MESSAGE,
 		identityHeaders,
 		isIdentityMismatch,
 		shouldAttachIdentityHeaders
@@ -2771,10 +2773,14 @@
 			'discardUnsynced' in eventOrOptions &&
 			eventOrOptions.discardUnsynced
 		);
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		try {
 			syncing = true;
 			clearTimeout(saveTimer);
 			await flushKitchen({ allowUnsynced: discardUnsynced });
+			if (departingUser && (!user || user.id !== departingUser.id)) {
+				return;
+			}
 			const hadBackedUpPending = Boolean(!discardUnsynced && kitchenSync?.snapshot());
 			let loggedOutOnServer = false;
 			if (online) {
@@ -2795,8 +2801,8 @@
 				scheduleAutoSyncIfReady();
 				return;
 			}
-			if (discardUnsynced && user) {
-				kitchenSync?.discardPending?.($state.snapshot(user));
+			if (discardUnsynced && departingUser) {
+				kitchenSync?.discardPending?.(departingUser);
 			}
 			clearSignedInBrowserState();
 			modal = '';
@@ -2817,8 +2823,15 @@
 				scheduleAutoSyncIfReady();
 				return;
 			}
-			scheduleAutoSyncIfReady();
-			notify((e as Error).message);
+			if (
+				!isIdentityMismatch(
+					(e as { status?: number })?.status ?? 0,
+					(e as { code?: unknown })?.code
+				)
+			) {
+				scheduleAutoSyncIfReady();
+				notify((e as Error).message);
+			}
 		} finally {
 			syncing = false;
 		}
@@ -5361,10 +5374,20 @@
 	) {
 		let mutated = false;
 		let rosterApplied = false;
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		syncing = true;
 		try {
 			clearTimeout(saveTimer);
 			await flushKitchen({ allowUnsynced: options?.allowUnsynced });
+			if (
+				departingUser &&
+				(!user || user.id !== departingUser.id || user.householdId !== departingUser.householdId)
+			) {
+				throw Object.assign(new Error(IDENTITY_MISMATCH_MESSAGE), {
+					status: 409,
+					code: IDENTITY_MISMATCH_CODE
+				});
+			}
 			pendingUnsyncedExit = null;
 			await runHouseholdTransition({
 				mutateHousehold,
