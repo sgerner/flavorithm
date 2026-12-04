@@ -24,5 +24,6 @@ Run checks in this order so build artifacts exist and stay current before smoke 
 ### Notes and edge cases
 
 - Rebuild after edits: editing build inputs (`src/`, `static/`, `package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig.json`, or `tsconfig.service-worker.json`) after `npm run build` leaves stale output in `build/`; local `npm run test:smoke` and `npm run test:sso` runs fail fast when `./build/handler.js` is missing or stale, so re-run `npm run build` first.
+- Catalog snapshot updates: running `npm run catalog:update` fetches `https://models.dev/api.json` and rewrites `src/lib/server/compatible-provider-endpoints.ts`; review the credential-destination diff and run `npm run format:check`, `npm run check`, and `npm test` (plus `npm run build` before smoke tests) to match CI.
 - Docker availability: environments without a running Docker daemon cannot run `docker build --tag flavorithm:ci .`.
-- Network availability: offline environments cannot reach the npm registry during `npm audit --audit-level=high`.
+- Network availability: offline environments cannot reach the npm registry during `npm audit --audit-level=high` or `models.dev` during `npm run catalog:update`.
