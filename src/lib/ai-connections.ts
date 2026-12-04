@@ -83,7 +83,7 @@ export function buildAIPayload(
 		selectedModel?: ConnectionModel;
 		hostModel?: string;
 		usePersonalAI?: boolean;
-		pantry?: Array<Omit<Ingredient, 'id'> & { id?: string }>;
+		pantry?: Ingredient[];
 		recipes?: Recipe[];
 		prompt?: string;
 		extra?: Record<string, unknown>;

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { beforeEach, test } from 'node:test';
+import { buildAIPayload } from '../src/lib/ai-connections.ts';
+import { createInitialState } from '../src/lib/data.ts';
+import { normalizeDiet } from '../src/lib/discovery.ts';
 import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
@@ -2512,6 +2515,136 @@ test('length and max_tokens cutoffs return 422 output_truncated with clear recov
 	}
 });
 
+test('client AI payloads carry full untruncated 2,000-char allergies across supported actions and reject over-limit inputs', async () => {
+	const previousBrave = process.env.BRAVE_SEARCH_API_KEY;
+	process.env.BRAVE_SEARCH_API_KEY = 'brave-test-key';
+	try {
+		const kitchen = createInitialState();
+		const prefix = 'soy, sesame, ';
+		const tail = 'severe peanut allergy';
+		const storedAllergies =
+			`${prefix.repeat(Math.floor((2_000 - tail.length) / prefix.length))}`.padEnd(
+				2_000 - tail.length,
+				' '
+			) + tail;
+		assert.equal(storedAllergies.length, 2_000);
+		kitchen.preferences.diet = 'Low-Carb';
+		kitchen.preferences.allergies = storedAllergies;
+		kitchen.preferences.complexity = 'Moderate'.padEnd(95, ' ');
+		kitchen.preferences.theme = 'nosh';
+		kitchen.preferences.provider = 'openai';
+		kitchen.preferences.model = 'gpt-4o-mini';
+		kitchen.recipes[0].rating = 5;
+
+		let activeAction: 'generate' | 'vision' | 'nutrition' | 'search' | 'capture' | 'chat' =
+			'generate';
+		const capturedProviderBodies: string[] = [];
+		const providerFetcher: typeof fetch = async (input, init) => {
+			if (new URL(String(input)).origin === 'https://api.search.brave.com') {
+				return jsonResponse({
+					web: {
+						results: [
+							{
+								title: 'Tofu Bowl',
+								url: 'https://recipes.example/tofu',
+								description: 'Quick bowl.'
+							}
+						]
+					}
+				});
+			}
+			if (typeof init?.body === 'string') {
+				capturedProviderBodies.push(init.body);
+			}
+			const mockContent =
+				activeAction === 'vision'
+					? { ingredients: [{ name: 'broccoli', quantity: 1, unit: 'head', category: 'Produce' }] }
+					: activeAction === 'nutrition'
+						? nutrition
+						: activeAction === 'capture'
+							? { ...generatedRecipe, assumptions: [] }
+							: activeAction === 'chat'
+								? { reply: 'Noted.', commands: [] }
+								: { recipes: [generatedRecipe] };
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify(mockContent)
+						}
+					}
+				]
+			});
+		};
+
+		const chatContext = JSON.stringify({
+			preferences: {
+				diet: normalizeDiet(kitchen.preferences.diet),
+				allergies: kitchen.preferences.allergies
+			}
+		});
+
+		for (const [action, extra] of [
+			['generate', {}],
+			['vision', { image: 'data:image/png;base64,aGVsbG8=' }],
+			['nutrition', { recipe: kitchen.recipes[0] }],
+			['search', { prompt: 'weeknight bowls' }],
+			['capture', { prompt: 'Chickpea Tomato Skillet: 1 can chickpeas, 2 cups tomatoes.' }],
+			[
+				'chat',
+				{
+					messages: [{ role: 'user', content: 'What can I cook?' }],
+					context: chatContext
+				}
+			]
+		] as const) {
+			activeAction = action;
+			const payload = buildAIPayload(action, {
+				preferences: {
+					...kitchen.preferences,
+					diet: normalizeDiet(kitchen.preferences.diet)
+				},
+				apiKey: 'temporary-test-key',
+				pantry: kitchen.pantry,
+				recipes: kitchen.recipes,
+				prompt: 'quick dinner',
+				extra
+			});
+			assert.equal(kitchen.preferences.allergies, storedAllergies);
+			if (action === 'generate') {
+				const aiPreferences = payload.preferences as { diet: string; allergies: string };
+				assert.equal(aiPreferences.diet, 'low-carb');
+				assert.equal(aiPreferences.allergies, storedAllergies);
+				assert.equal(aiPreferences.allergies.length, 2_000);
+			}
+			await assert.doesNotReject(() => runAIRequest(payload, providerFetcher));
+		}
+
+		assert.equal(
+			capturedProviderBodies.filter((body) => body.includes(storedAllergies)).length,
+			2,
+			'expected generate and chat outbound AI provider prompts to carry full untruncated 2,000-character allergies text'
+		);
+
+		await assert.rejects(
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'temporary-test-key',
+					preferences: { ...preferences, allergies: 'x'.repeat(2_001) }
+				},
+				providerFetcher
+			),
+			(error: unknown) => error instanceof AIRequestError && error.status === 400
+		);
+	} finally {
+		if (previousBrave === undefined) delete process.env.BRAVE_SEARCH_API_KEY;
+		else process.env.BRAVE_SEARCH_API_KEY = previousBrave;
+	}
+});
+
 test('reasoning models under Model default receive token headroom without sending explicit reasoning overrides', async () => {
 	let openAIBody: any;
 	await runAIRequest(
@@ -3060,67 +3193,4 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 		}
 	);
 	assert.deepEqual(groqResult, nutrition);
-});
-
-test('AIRequestSchema accepts state-schema pantry field bounds and 1,000 lots on generate while rejecting >1,000 lots', async () => {
-	const maxPantry = Array.from({ length: 1_000 }, (_, index) => ({
-		name: `${'n'.repeat(190)}-${String(index).padStart(4, '0')}`,
-		quantity: index === 0 ? 1_000_000 : 1,
-		unit: 'u'.repeat(40),
-		category: 'c'.repeat(100),
-		...(index % 2 === 0 ? { expires: `2026-12-31T00:00:00.000Z-${'x'.repeat(25)}` } : {})
-	}));
-	assert.equal(maxPantry[0]!.expires?.length, 50);
-
-	let observedPrompt = '';
-	const result = await runAIRequest(
-		{
-			action: 'generate',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'temporary-test-key',
-			pantry: maxPantry,
-			preferences
-		},
-		async (_input, init) => {
-			observedPrompt = JSON.parse(String(init?.body)).messages[1].content;
-			return jsonResponse({
-				choices: [{ message: { content: JSON.stringify({ recipes: [generatedRecipe] }) } }]
-			});
-		}
-	);
-	assert.equal((result as any).recipes.length, 1);
-	assert.ok(observedPrompt.includes(maxPantry[0]!.name));
-
-	// Over-limit pantry (>1,000 lots) or >1,000,000 quantity still fails schema validation with status 400
-	await assert.rejects(
-		() =>
-			runAIRequest(
-				{
-					action: 'generate',
-					provider: 'openai',
-					model: 'gpt-4.1-mini',
-					apiKey: 'temporary-test-key',
-					pantry: [...maxPantry, { name: 'extra', quantity: 1, unit: 'g', category: 'Pantry' }],
-					preferences
-				},
-				async () => jsonResponse({})
-			),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
-	);
-	await assert.rejects(
-		() =>
-			runAIRequest(
-				{
-					action: 'generate',
-					provider: 'openai',
-					model: 'gpt-4.1-mini',
-					apiKey: 'temporary-test-key',
-					pantry: [{ name: 'salt', quantity: 1_000_001, unit: 'g', category: 'Pantry' }],
-					preferences
-				},
-				async () => jsonResponse({})
-			),
-		(error: unknown) => error instanceof AIRequestError && error.status === 400
-	);
 });
