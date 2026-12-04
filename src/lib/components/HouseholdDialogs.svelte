@@ -254,6 +254,10 @@
 					type="button"
 					class="primary danger-action"
 					use:busyAction={householdBusy}
+					use:focusHandoff={{
+						target: 'form button[type="submit"]',
+						fallback: '#household-join-code, .dialog-close'
+					}}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndJoin();
 					}}>Discard changes and join</button
@@ -309,6 +313,7 @@
 					type="button"
 					class="primary danger-action"
 					use:busyAction={householdBusy}
+					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndConfirmJoin();
 					}}>Discard changes and replace</button
@@ -391,6 +396,7 @@
 					type="button"
 					class="primary danger-action"
 					use:busyAction={busy || householdBusy}
+					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!busy && !householdBusy) onDiscardAndLeave();
 					}}>Discard changes and leave</button

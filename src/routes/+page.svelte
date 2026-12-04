@@ -7867,7 +7867,7 @@
 					>
 				</div>
 			</form>
-		{:else if modal === 'auth'}
+		{:else if modal === 'auth' || ((modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth)}
 			<AccountDialogs
 				{modal}
 				{managedAuth}
@@ -7880,10 +7880,17 @@
 				{authEmailError}
 				{authPasswordError}
 				{authValidationSummary}
+				{deletePasswordError}
+				{resetPasswordError}
+				{recoverEmailError}
+				{cliRecoverEmailError}
+				{cliRecoverCommand}
+				{cliRecoverCopied}
 				bind:authMode
 				bind:name
 				bind:email
 				bind:password
+				bind:deletePassword
 				bind:formEl={dialogFormEl}
 				onAuthenticate={authenticate}
 				onDeleteAccount={deleteAccount}
@@ -7899,6 +7906,16 @@
 					error = '';
 				}}
 				onDismissReset={clearPendingResetToken}
+				onCliEmailInput={() => {
+					if (cliRecoverCopied) cliRecoverCopied = false;
+				}}
+				onCopyCliRecoverCommand={copyCliRecoverCommand}
+				onBackToLogin={() => {
+					modal = 'auth';
+					authMode = 'login';
+					formSubmitted = false;
+					error = '';
+				}}
 				onToggleAuthMode={() => {
 					authMode = authMode === 'register' ? 'login' : 'register';
 					formSubmitted = false;
@@ -8371,50 +8388,6 @@
 				onExportKitchen={() => {
 					if ((modal === 'leave' && busy) || householdBusy) return;
 					void exportKitchen();
-				}}
-			/>
-		{:else if (modal === 'delete' || modal === 'recover' || modal === 'reset') && !managedAuth}
-			<AccountDialogs
-				{modal}
-				{managedAuth}
-				{providerLoginUrl}
-				emailDelivery={capabilities.emailDelivery}
-				{busy}
-				{error}
-				{deletePasswordError}
-				{resetPasswordError}
-				{recoverEmailError}
-				{cliRecoverEmailError}
-				{cliRecoverCommand}
-				{cliRecoverCopied}
-				bind:authMode
-				bind:name
-				bind:email
-				bind:password
-				bind:deletePassword
-				bind:formEl={dialogFormEl}
-				onAuthenticate={authenticate}
-				onDeleteAccount={deleteAccount}
-				onRecover={recover}
-				onOpenRecover={() => {
-					modal = 'recover';
-					formSubmitted = false;
-					error = '';
-				}}
-				onCliEmailInput={() => {
-					if (cliRecoverCopied) cliRecoverCopied = false;
-				}}
-				onCopyCliRecoverCommand={copyCliRecoverCommand}
-				onBackToLogin={() => {
-					modal = 'auth';
-					authMode = 'login';
-					formSubmitted = false;
-					error = '';
-				}}
-				onToggleAuthMode={() => {
-					authMode = authMode === 'register' ? 'login' : 'register';
-					formSubmitted = false;
-					error = '';
 				}}
 			/>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>

@@ -186,7 +186,7 @@
 					: 'Sign in'}<ArrowRight size={17} /></button
 		>
 	</form>
-	<button class="text-button full" onclick={onToggleAuthMode}
+	<button type="button" class="text-button full" onclick={onToggleAuthMode}
 		>{authMode === 'register'
 			? 'Already have a kitchen? Sign in'
 			: 'New around here? Create an account'}</button
