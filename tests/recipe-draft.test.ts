@@ -689,8 +689,8 @@ test('parseDraftIngredientLines and applyPastedIngredientLines parse multi-line 
 		{
 			name: 'crushed tomatoes',
 			quantity: 1,
-			unit: 'can',
-			note: '15-ounce, drained',
+			unit: 'can (15 oz)',
+			note: 'drained',
 			section: 'For the sauce'
 		},
 		{

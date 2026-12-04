@@ -2457,7 +2457,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get apiKey() { return apiKey; },
 		set apiKey(v: string) { apiKey = v; },
 		get selected() { return selected; },
-		set selected(v: typeof selected) { selected = v; },
+		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
 		get selectedMealServings() { return selectedMealServings; },
 		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
 		get selectedDetailTab() { return selectedDetailTab; },
@@ -2471,7 +2471,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		get activeButlerRecipe() { return activeButlerRecipe; },
 		get cookingSteps() { return cookingSteps; },
 		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
-		set recipeToDelete(v: typeof recipeToDelete) { recipeToDelete = v; },
+		set recipeToDelete(v: typeof recipeToDelete) { recipeToDeleteId = v?.id ?? null; },
 		set deletePassword(v: string) { deletePassword = v; },
 		setButlerChat(v: any) { butlerChat = v; },
 		askBasilFromRecipe,
@@ -2539,6 +2539,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 			if (id === '@lucide/svelte') return iconProxy;
 			if (id === '#lib/focus.ts') {
 				return {
+					activeFocusedElement: () => null,
 					focusTrap: () => ({}),
 					busyAction: () => ({}),
 					focusHandoff: () => ({})
