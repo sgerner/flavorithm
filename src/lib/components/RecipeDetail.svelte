@@ -38,7 +38,8 @@
 		Star,
 		ArrowUpRight,
 		ChefHat,
-		Check
+		Check,
+		MessageSquare
 	} from '@lucide/svelte';
 	let {
 		recipe,
@@ -53,6 +54,7 @@
 		edit,
 		remove,
 		toggleHidden,
+		onaskbasil,
 		busy,
 		initialServings,
 		preferences,
@@ -73,6 +75,7 @@
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
+		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		initialServings?: number;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -218,6 +221,11 @@
 				onclick={() => {
 					if (isValidServings(servingCount)) shop(servingCount);
 				}}><ShoppingBasket size={17} /> Shopping list</button
+			><button
+				type="button"
+				class="secondary recipe-manage-button"
+				onclick={() => onaskbasil?.(activeServings)}
+				><MessageSquare size={17} aria-hidden="true" /> Ask Basil</button
 			><button
 				class:active={recipe.saved}
 				class="icon-button"
