@@ -28,6 +28,7 @@ export type RecipeFilterState = {
 	filter: string;
 	query: string;
 	showHiddenRecipes: boolean;
+	hideConflictingRecipes?: boolean;
 };
 
 export type FilterTabsOverflowState = {
@@ -61,7 +62,10 @@ export type FilterTabsObserverEnvironment = {
 
 export function hasActiveRecipeFilters(state: RecipeFilterState): boolean {
 	return (
-		state.filter !== DEFAULT_RECIPE_FILTER || state.query.length > 0 || state.showHiddenRecipes
+		state.filter !== DEFAULT_RECIPE_FILTER ||
+		state.query.length > 0 ||
+		state.showHiddenRecipes ||
+		Boolean(state.hideConflictingRecipes)
 	);
 }
 

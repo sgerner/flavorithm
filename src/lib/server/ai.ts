@@ -6,17 +6,20 @@ import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
 import {
 	buildStructuredRecipeDraft,
-	isStandaloneRecipeUrl,
+	extractRecipeUrlFromText,
 	parseRecipeServings,
+	stripDuplicateRecipeTitles,
 	type ScrapedRecipeMetadata
 } from '#lib/recipe-scraper.ts';
 import type { Ingredient, Preferences, Recipe } from '#lib/types.ts';
 import { getCompatibleCapabilities, PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
 import {
+	formatProviderSearchText,
 	formatRetryWait,
 	hasReasoningControls,
 	modelMetadata,
 	parseRetryAfter,
+	type CatalogProvider,
 	type ConnectionProvider,
 	type ConnectionModel,
 	type ReasoningSettings
@@ -54,7 +57,8 @@ const IngredientInputSchema = z.object({
 	unit: z.string().max(40),
 	category: z.string().max(100),
 	expires: z.string().max(50).optional(),
-	sample: z.boolean().optional()
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1_000_000).optional()
 });
 
 const PreferencesInputSchema = z.object({
@@ -617,9 +621,26 @@ export function validateAIRequest(
 			}
 		}
 		const promptText = request.prompt ?? '';
-		const detectedUrl = !explicitUrl && isStandaloneRecipeUrl(promptText) ? promptText : undefined;
-		const inputUrl = explicitUrl ?? detectedUrl;
-		if (inputUrl) validateCaptureRecipeUrl(inputUrl);
+		if (explicitUrl) {
+			const extractedExplicit = extractRecipeUrlFromText(explicitUrl);
+			if (
+				extractedExplicit.hasUnsupportedScheme ||
+				extractedExplicit.urlCount !== 1 ||
+				!extractedExplicit.url
+			) {
+				throw new AIRequestError('Choose a valid recipe page URL.', 400);
+			}
+			validateCaptureRecipeUrl(extractedExplicit.url);
+		} else {
+			const extractedPrompt = extractRecipeUrlFromText(promptText);
+			if (
+				!extractedPrompt.hasUnsupportedScheme &&
+				extractedPrompt.urlCount === 1 &&
+				extractedPrompt.url
+			) {
+				validateCaptureRecipeUrl(extractedPrompt.url);
+			}
+		}
 	}
 
 	const { provider, model, apiKey } = request;
@@ -2193,10 +2214,31 @@ async function captureRecipe(
 	}
 
 	const promptText = request.prompt ?? '';
-	const explicitUrl = request.url?.trim() || undefined;
-	const detectedUrl = !explicitUrl && isStandaloneRecipeUrl(promptText) ? promptText : undefined;
-	const inputUrl = explicitUrl ?? detectedUrl;
-	const userText = (detectedUrl ? '' : promptText).trim();
+	const rawExplicitUrl = request.url?.trim() || undefined;
+	let inputUrl: string | undefined;
+	let userText = promptText.trim();
+	if (rawExplicitUrl) {
+		const extractedExplicit = extractRecipeUrlFromText(rawExplicitUrl);
+		if (
+			extractedExplicit.hasUnsupportedScheme ||
+			extractedExplicit.urlCount !== 1 ||
+			!extractedExplicit.url
+		) {
+			throw new AIRequestError('Choose a valid recipe page URL.', 400);
+		}
+		inputUrl = extractedExplicit.url;
+		userText = [extractedExplicit.notes, userText].filter(Boolean).join('\n');
+	} else {
+		const extractedPrompt = extractRecipeUrlFromText(promptText);
+		if (
+			!extractedPrompt.hasUnsupportedScheme &&
+			extractedPrompt.urlCount === 1 &&
+			extractedPrompt.url
+		) {
+			inputUrl = extractedPrompt.url;
+			userText = extractedPrompt.notes;
+		}
+	}
 	let sourceUrl: string | undefined;
 	let sourceRecipe: ImportedRecipeData | undefined;
 	let pageText: string | undefined;
@@ -2216,6 +2258,12 @@ async function captureRecipe(
 		const html = await decodeRecipePageHtml(response, contentType, requestSignal);
 		sourceRecipe = extractJsonLdRecipe(html);
 		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+		if (userText) {
+			userText = stripDuplicateRecipeTitles(userText, [
+				sourceRecipe?.title ?? '',
+				...extractHtmlPageTitles(html)
+			]).join('\n');
+		}
 		if (!sourceRecipe) {
 			pageText = htmlToRecipeText(html);
 			if (!pageText) {
@@ -2366,15 +2414,24 @@ async function decodeRecipePageHtml(
 export async function importRecipeFromUrl(
 	input: {
 		url: string;
+		notes?: string;
 		authenticated?: boolean;
 		resolveFallback?: () => Promise<RecipeUrlImportFallback | null>;
+		runFallback?: <T>(
+			execute: (fallback: RecipeUrlImportFallback, onValidated?: () => void) => Promise<T>
+		) => Promise<{ handled: true; value: T } | { handled: false }>;
 	},
 	pageFetcher: SecureRecipePageFetcher = secureRecipePageFetcher,
 	requestSignal?: AbortSignal
 ): Promise<{ recipe: Recipe; assumptions: string[] }> {
 	const rawUrl = input.url?.trim() ?? '';
 	if (!rawUrl) throw new AIRequestError('A recipe URL is required to import a recipe.', 400);
-	const selectedUrl = validateCaptureRecipeUrl(rawUrl);
+	const extractedUrl = extractRecipeUrlFromText(rawUrl);
+	if (extractedUrl.hasUnsupportedScheme || extractedUrl.urlCount !== 1 || !extractedUrl.url) {
+		throw new AIRequestError('Choose a valid recipe page URL.', 400);
+	}
+	const combinedNotes = [extractedUrl.notes, input.notes?.trim() ?? ''].filter(Boolean).join('\n');
+	const selectedUrl = validateCaptureRecipeUrl(extractedUrl.url);
 	assertRequestActive(requestSignal);
 	const response = await pageFetcher(selectedUrl.href, requestSignal);
 	assertRequestActive(requestSignal);
@@ -2388,9 +2445,16 @@ export async function importRecipeFromUrl(
 	const html = await decodeRecipePageHtml(response, contentType, requestSignal);
 
 	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+	const pageTitles = combinedNotes ? extractHtmlPageTitles(html) : [];
 	const structured = extractScrapedRecipe(html);
 	if (structured) {
-		return buildStructuredRecipeDraft(structured, sourceUrl);
+		const result = buildStructuredRecipeDraft(structured, sourceUrl);
+		const userNotes = combinedNotes
+			? stripDuplicateRecipeTitles(combinedNotes, [result.recipe.title, ...pageTitles])
+			: [];
+		return userNotes.length
+			? { ...result, assumptions: mergeCaptureAssumptions(result.assumptions, userNotes) }
+			: result;
 	}
 
 	const pageText = htmlToRecipeText(html);
@@ -2398,71 +2462,92 @@ export async function importRecipeFromUrl(
 		throw new AIRequestError('The selected page does not contain readable recipe content.', 422);
 	}
 
-	const fallback = input.resolveFallback ? await input.resolveFallback() : null;
-	if (!fallback) {
-		throw new AIRequestError(
-			input.authenticated === false
-				? 'This page does not include structured recipe data. Sign in and connect a model in Settings to extract it, or paste the recipe text.'
-				: 'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
-			422
-		);
-	}
-
-	assertRequestActive(requestSignal);
-	const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
-	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
-		await validateProviderAndReasoning(
-			{
-				provider: fallback.provider,
-				model: fallback.model,
-				apiKey: fallback.apiKey,
-				reasoning: fallback.reasoning
-			},
-			fallback.connection,
-			requestFetcher,
-			requestSignal
-		);
-
+	const userNotes = combinedNotes
+		? stripDuplicateRecipeTitles(combinedNotes, pageTitles).join('\n')
+		: '';
 	const prompt = buildCapturePrompt({
-		userText: '',
+		userText: userNotes,
 		pageText,
 		sourceUrl
 	});
-	assertRequestActive(requestSignal);
-	const modelResult = await callProvider(
-		provider,
-		selectedModel,
-		selectedApiKey,
-		'capture',
-		prompt,
-		undefined,
-		requestFetcher,
-		reasoning,
-		reasoningActive,
-		requestSignal
-	);
-	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-	if (!parsed.success) throw invalidProviderResult();
-	const { assumptions: modelAssumptions, ...draft } = parsed.data;
-	const serverAssumptions: string[] = [];
-	const ingredients = draft.ingredients.map((ingredient) => {
-		const coerced = coerceCaptureIngredient(ingredient);
-		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-		return coerced.ingredient;
-	});
-	return {
-		recipe: {
-			id: crypto.randomUUID(),
-			...draft,
-			ingredients,
-			...(isAllZeroNutrition(draft.nutrition) ? { nutritionStale: true } : {}),
-			image: '',
-			...(sourceUrl ? { source: sourceUrl } : {}),
-			saved: false,
-			provenance: 'web-import'
-		},
-		assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions)
+	const executeFallback = async (
+		fallback: RecipeUrlImportFallback,
+		onValidated?: () => void
+	): Promise<{ recipe: Recipe; assumptions: string[] }> => {
+		let validatedNotified = false;
+		const notifyValidated = () => {
+			if (validatedNotified) return;
+			validatedNotified = true;
+			onValidated?.();
+		};
+		assertRequestActive(requestSignal);
+		const requestFetcher = withRequestSignal(fallback.fetcher ?? fetch, requestSignal);
+		const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } =
+			await validateProviderAndReasoning(
+				{
+					provider: fallback.provider,
+					model: fallback.model,
+					apiKey: fallback.apiKey,
+					reasoning: fallback.reasoning
+				},
+				fallback.connection,
+				requestFetcher,
+				requestSignal,
+				notifyValidated
+			);
+
+		assertRequestActive(requestSignal);
+		notifyValidated();
+		const modelResult = await callProvider(
+			provider,
+			selectedModel,
+			selectedApiKey,
+			'capture',
+			prompt,
+			undefined,
+			requestFetcher,
+			reasoning,
+			reasoningActive,
+			requestSignal
+		);
+		const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
+		if (!parsed.success) throw invalidProviderResult();
+		const { assumptions: modelAssumptions, ...draft } = parsed.data;
+		const serverAssumptions: string[] = [];
+		const ingredients = draft.ingredients.map((ingredient) => {
+			const coerced = coerceCaptureIngredient(ingredient);
+			if (coerced.assumption) serverAssumptions.push(coerced.assumption);
+			return coerced.ingredient;
+		});
+		return {
+			recipe: {
+				id: crypto.randomUUID(),
+				...draft,
+				ingredients,
+				...(isAllZeroNutrition(draft.nutrition) ? { nutritionStale: true } : {}),
+				image: '',
+				...(sourceUrl ? { source: sourceUrl } : {}),
+				saved: false,
+				provenance: 'web-import'
+			},
+			assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions)
+		};
 	};
+
+	if (input.runFallback) {
+		const outcome = await input.runFallback(executeFallback);
+		if (outcome.handled) return outcome.value;
+	} else if (input.resolveFallback) {
+		const fallback = await input.resolveFallback();
+		if (fallback) return executeFallback(fallback);
+	}
+
+	throw new AIRequestError(
+		input.authenticated === false
+			? 'This page does not include structured recipe data. Sign in and connect a model in Settings to extract it, or paste the recipe text.'
+			: 'This page does not include structured recipe data. Connect a model in Settings to extract it, or paste the recipe text.',
+		422
+	);
 }
 
 const MAX_CAPTURE_ASSUMPTIONS = 30;
@@ -2608,7 +2693,7 @@ function mergeCaptureAssumptions(
 }
 
 function containsRecipeUrl(value: string): boolean {
-	return /\bhttps?:\/\/[a-z0-9[\]]/i.test(value);
+	return extractRecipeUrlFromText(value).urlCount > 0;
 }
 
 function buildCapturePrompt(input: {
@@ -2996,59 +3081,7 @@ function decodeHtmlCodePoint(codePoint: number): string | undefined {
 }
 
 function extractJsonLdRecipe(html: string): ImportedRecipeData | undefined {
-	const candidates: unknown[] = [];
-	let scripts = 0;
-	let jsonLdScript = false;
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind === 'tag' && token.name === 'script') {
-			if (token.closing) {
-				jsonLdScript = false;
-			} else if (!token.selfClosing) {
-				scripts += 1;
-				const type = readHtmlAttribute(token.attributes, 'type')
-					?.split(';')[0]
-					.trim()
-					.toLowerCase();
-				jsonLdScript = scripts <= 50 && type === 'application/ld+json';
-			}
-			continue;
-		}
-		if (token.kind !== 'raw-text' || token.tag !== 'script' || !jsonLdScript) continue;
-		const source = trimJsonLdSource(token.text);
-		try {
-			candidates.push(JSON.parse(source));
-		} catch {
-			// Ignore invalid JSON-LD blocks and continue looking for a valid Recipe node.
-		}
-	}
-
-	const stack = [...candidates];
-	let visited = 0;
-	let enqueued = stack.length;
-	while (stack.length && visited < 10_000) {
-		const value = stack.pop();
-		visited += 1;
-		if (Array.isArray(value)) {
-			for (let index = Math.min(value.length, 10_000 - enqueued) - 1; index >= 0; index -= 1) {
-				stack.push(value[index]);
-				enqueued += 1;
-			}
-			continue;
-		}
-		if (!value || typeof value !== 'object') continue;
-		const record = value as Record<string, unknown>;
-		if (isRecipeNode(record)) {
-			const parsed = normalizeStructuredRecipe(record);
-			if (parsed) return parsed;
-		}
-		for (const child of Object.values(record).slice(0, 100)) {
-			if (child && typeof child === 'object' && enqueued < 10_000) {
-				stack.push(child);
-				enqueued += 1;
-			}
-		}
-	}
-	return undefined;
+	return findStructuredRecipeRecord(html)?.base;
 }
 
 function trimJsonLdSource(source: string) {
@@ -3123,10 +3156,9 @@ function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedReci
 }
 
 function extractScrapedRecipe(html: string): ScrapedRecipeMetadata | undefined {
-	const record = findJsonLdRecipeRecord(html);
-	if (!record) return undefined;
-	const base = normalizeStructuredRecipe(record);
-	if (!base) return undefined;
+	const found = findStructuredRecipeRecord(html);
+	if (!found) return undefined;
+	const { record, base } = found;
 	const { servings } = parseRecipeServings(base.yield);
 	const mergeNutrition = canMergeSourceNutrition(base, servings);
 	const nutritionNote = skippedScrapedNutritionNote(base, servings, mergeNutrition);
@@ -3141,6 +3173,12 @@ function extractScrapedRecipe(html: string): ScrapedRecipeMetadata | undefined {
 		...(cuisine ? { cuisine } : {}),
 		...(tags.length ? { tags } : {})
 	};
+}
+
+function findStructuredRecipeRecord(
+	html: string
+): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
+	return findJsonLdRecipeRecord(html) ?? findMicrodataRecipeRecord(html);
 }
 
 function skippedScrapedNutritionNote(
@@ -3172,7 +3210,9 @@ function skippedScrapedNutritionNote(
 	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
 }
 
-function findJsonLdRecipeRecord(html: string): Record<string, unknown> | undefined {
+function findJsonLdRecipeRecord(
+	html: string
+): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
 	const candidates: unknown[] = [];
 	let scripts = 0;
 	let jsonLdScript = false;
@@ -3214,8 +3254,9 @@ function findJsonLdRecipeRecord(html: string): Record<string, unknown> | undefin
 		}
 		if (!value || typeof value !== 'object') continue;
 		const record = value as Record<string, unknown>;
-		if (isRecipeNode(record) && normalizeStructuredRecipe(record)) {
-			return record;
+		if (isRecipeNode(record)) {
+			const base = normalizeStructuredRecipe(record);
+			if (base) return { record, base };
 		}
 		for (const child of Object.values(record).slice(0, 100)) {
 			if (child && typeof child === 'object' && enqueued < 10_000) {
@@ -3224,6 +3265,473 @@ function findJsonLdRecipeRecord(html: string): Record<string, unknown> | undefin
 			}
 		}
 	}
+	return undefined;
+}
+
+const HTML_VOID_ELEMENTS = new Set([
+	'area',
+	'base',
+	'br',
+	'col',
+	'embed',
+	'hr',
+	'img',
+	'input',
+	'link',
+	'meta',
+	'param',
+	'source',
+	'track',
+	'wbr'
+]);
+
+const MICRODATA_IGNORED_ELEMENTS = new Set(['script', 'style', 'template', 'noscript', 'svg']);
+const LIST_CONTAINER_ELEMENTS = new Set(['ul', 'ol', 'menu']);
+
+type MicrodataScope = {
+	record: Record<string, unknown>;
+	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
+	propNames: string[];
+	parentScope?: MicrodataScope;
+	parentInstructionCapture?: MicrodataPropCapture;
+};
+
+type MicrodataPropCapture = {
+	targetScope: MicrodataScope;
+	propNames: string[];
+	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
+	nestedItems: unknown[];
+};
+
+type OpenMicrodataElement = {
+	tag: string;
+	scope?: MicrodataScope;
+	propCapture?: MicrodataPropCapture;
+};
+
+function extractHtmlPageTitles(html: string): string[] {
+	let docTitle = '';
+	let h1Depth = 0;
+	let seenH1 = false;
+	const h1Buffer = createHtmlTextBuffer();
+	const ignoredDepth = new Map<string, number>();
+
+	for (const token of scanHtmlTokens(html)) {
+		if (token.kind === 'raw-text') {
+			if (token.tag === 'title' && !docTitle && !hasHiddenHtmlAncestor(ignoredDepth)) {
+				docTitle = decodeHtmlEntities(token.text).replace(/\s+/g, ' ').trim();
+			}
+			if (docTitle && seenH1 && h1Depth === 0) break;
+			continue;
+		}
+		if (token.kind === 'text') {
+			if (h1Depth > 0 && !hasHiddenHtmlAncestor(ignoredDepth)) {
+				appendHtmlText(h1Buffer, decodeHtmlEntities(token.text));
+			}
+			continue;
+		}
+		if (MICRODATA_IGNORED_ELEMENTS.has(token.name)) {
+			if (token.closing) {
+				const depth = ignoredDepth.get(token.name) ?? 0;
+				if (depth <= 1) ignoredDepth.delete(token.name);
+				else ignoredDepth.set(token.name, depth - 1);
+			} else if (!token.selfClosing && !HTML_VOID_ELEMENTS.has(token.name)) {
+				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
+			}
+			continue;
+		}
+		if (token.name === 'h1') {
+			if (token.closing) {
+				if (h1Depth > 0) h1Depth -= 1;
+				if (h1Depth === 0 && docTitle && seenH1) break;
+			} else if (!seenH1 && !token.selfClosing) {
+				seenH1 = true;
+				h1Depth = 1;
+			} else if (h1Depth > 0 && !token.selfClosing) {
+				h1Depth += 1;
+			}
+		}
+	}
+
+	const h1Title = normalizeHtmlText(h1Buffer).replace(/\s+/g, ' ').trim();
+	return [docTitle, h1Title].filter(Boolean);
+}
+
+function parseSchemaOrgType(rawType: string): string | undefined {
+	try {
+		const parsed = new URL(rawType);
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+		const host = parsed.hostname.toLowerCase();
+		if (host !== 'schema.org' && host !== 'www.schema.org') return undefined;
+		const segment = parsed.pathname.replace(/^\/+|\/+$/g, '');
+		return segment || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseMicrodataPropNames(rawItemProp: string): string[] {
+	const names: string[] = [];
+	for (const token of rawItemProp.split(/\s+/)) {
+		const trimmed = token.trim();
+		if (!trimmed) continue;
+		const normalized = parseSchemaOrgType(trimmed) ?? trimmed;
+		if (normalized && !names.includes(normalized)) {
+			names.push(normalized);
+		}
+	}
+	return names.slice(0, 16);
+}
+
+function addMicrodataProperty(
+	record: Record<string, unknown>,
+	propNames: readonly string[],
+	value: unknown
+): void {
+	if (value === undefined || value === '') return;
+	for (const rawProp of propNames) {
+		const prop = rawProp === 'ingredients' ? 'recipeIngredient' : rawProp;
+		if (Object.keys(record).length >= 200 && !(prop in record)) continue;
+		const alwaysArray =
+			prop === 'recipeIngredient' ||
+			prop === 'recipeInstructions' ||
+			prop === 'instructions' ||
+			prop === 'itemListElement' ||
+			prop === 'step';
+		const existing = record[prop];
+		if (existing === undefined) {
+			record[prop] = alwaysArray ? [value] : value;
+		} else if (Array.isArray(existing)) {
+			if (existing.length < 100) existing.push(value);
+		} else {
+			record[prop] = [existing, value];
+		}
+	}
+}
+
+function readMicrodataElementAttributeValue(
+	tagName: string,
+	attributes: string
+): string | undefined {
+	const content = readHtmlAttribute(attributes, 'content');
+	if (content !== undefined) return decodeHtmlEntities(content).trim();
+
+	if (
+		tagName === 'img' ||
+		tagName === 'audio' ||
+		tagName === 'embed' ||
+		tagName === 'iframe' ||
+		tagName === 'source' ||
+		tagName === 'track' ||
+		tagName === 'video'
+	) {
+		const src = readHtmlAttribute(attributes, 'src');
+		if (src !== undefined) return decodeHtmlEntities(src).trim();
+	}
+
+	if (tagName === 'a' || tagName === 'area' || tagName === 'link') {
+		const href = readHtmlAttribute(attributes, 'href');
+		if (href !== undefined) return decodeHtmlEntities(href).trim();
+	}
+
+	if (tagName === 'time') {
+		const datetime = readHtmlAttribute(attributes, 'datetime');
+		if (datetime !== undefined && datetime.trim()) return decodeHtmlEntities(datetime).trim();
+	}
+
+	if (tagName === 'data' || tagName === 'meter' || tagName === 'input') {
+		const val = readHtmlAttribute(attributes, 'value');
+		if (val !== undefined) return decodeHtmlEntities(val).trim();
+	}
+
+	return undefined;
+}
+
+function isInstructionPropList(propNames: readonly string[]): boolean {
+	return propNames.includes('recipeInstructions') || propNames.includes('instructions');
+}
+
+function isStepLikeScope(scope: MicrodataScope): boolean {
+	const rawTypes = Array.isArray(scope.record['@type'])
+		? scope.record['@type']
+		: [scope.record['@type']];
+	if (
+		rawTypes.some(
+			(type) => typeof type === 'string' && /^(?:HowToStep|HowToDirection)$/i.test(type)
+		)
+	) {
+		return true;
+	}
+	return (
+		scope.propNames.includes('recipeInstructions') ||
+		scope.propNames.includes('instructions') ||
+		scope.propNames.includes('itemListElement') ||
+		scope.propNames.includes('step')
+	);
+}
+
+function finalizeMicrodataRecipeCandidate(
+	record: Record<string, unknown>
+): Record<string, unknown> {
+	const prepared: Record<string, unknown> = { ...record };
+	if (prepared.recipeIngredient === undefined && prepared.ingredients !== undefined) {
+		prepared.recipeIngredient = prepared.ingredients;
+	}
+	if (typeof prepared.recipeIngredient === 'string') {
+		prepared.recipeIngredient = [prepared.recipeIngredient];
+	}
+	if (prepared.recipeInstructions === undefined) {
+		prepared.recipeInstructions =
+			prepared.instructions ?? prepared.step ?? prepared.itemListElement;
+	}
+	if (prepared.recipeYield === undefined && prepared.yield !== undefined) {
+		prepared.recipeYield = prepared.yield;
+	}
+	if (Array.isArray(prepared.nutrition) && prepared.nutrition.length > 0) {
+		prepared.nutrition = prepared.nutrition[0];
+	}
+	return prepared;
+}
+
+function findMicrodataRecipeRecord(
+	html: string
+): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
+	if (!/itemscope/i.test(html)) return undefined;
+
+	const allScopes: MicrodataScope[] = [];
+	const scopeStack: MicrodataScope[] = [];
+	const activePropCaptures: MicrodataPropCapture[] = [];
+	const openElements: OpenMicrodataElement[] = [];
+	const ignoredDepth = new Map<string, number>();
+
+	const appendToActiveBuffers = (text: string) => {
+		for (const capture of activePropCaptures) {
+			appendHtmlText(capture.textBuffer, text);
+		}
+		const topScope = scopeStack.at(-1);
+		if (topScope) appendHtmlText(topScope.textBuffer, text);
+	};
+
+	const closeElementEntry = (entry: OpenMicrodataElement) => {
+		if (entry.propCapture) {
+			const captureIndex = activePropCaptures.lastIndexOf(entry.propCapture);
+			if (captureIndex >= 0) activePropCaptures.splice(captureIndex, 1);
+
+			if (entry.propCapture.nestedItems.length > 0) {
+				for (const item of entry.propCapture.nestedItems) {
+					addMicrodataProperty(
+						entry.propCapture.targetScope.record,
+						entry.propCapture.propNames,
+						item
+					);
+				}
+			} else {
+				const text = normalizeHtmlText(entry.propCapture.textBuffer);
+				if (text) {
+					const enclosingInstructionCapture = activePropCaptures.findLast(
+						(candidate) =>
+							candidate.targetScope === entry.propCapture!.targetScope &&
+							isInstructionPropList(candidate.propNames)
+					);
+					const isChildInstructionProp =
+						entry.propCapture.propNames.includes('recipeInstructions') ||
+						entry.propCapture.propNames.includes('instructions') ||
+						entry.propCapture.propNames.includes('itemListElement') ||
+						entry.propCapture.propNames.includes('step');
+					if (enclosingInstructionCapture && isChildInstructionProp) {
+						enclosingInstructionCapture.nestedItems.push(text);
+					} else if (isInstructionPropList(entry.propCapture.propNames) && text.includes('\n')) {
+						for (const stepLine of text.split(/\n+/)) {
+							const cleaned = stepLine.trim();
+							if (cleaned) {
+								addMicrodataProperty(
+									entry.propCapture.targetScope.record,
+									entry.propCapture.propNames,
+									cleaned
+								);
+							}
+						}
+					} else {
+						addMicrodataProperty(
+							entry.propCapture.targetScope.record,
+							entry.propCapture.propNames,
+							text
+						);
+					}
+				}
+			}
+		}
+
+		if (entry.scope) {
+			const scopeIndex = scopeStack.lastIndexOf(entry.scope);
+			if (scopeIndex >= 0) scopeStack.splice(scopeIndex, 1);
+			finalizeScope(entry.scope);
+		}
+	};
+
+	const finalizeScope = (scope: MicrodataScope) => {
+		if (
+			isStepLikeScope(scope) &&
+			scope.record.text === undefined &&
+			scope.record.itemListElement === undefined &&
+			scope.record.name === undefined
+		) {
+			const ownText = normalizeHtmlText(scope.textBuffer);
+			if (ownText) scope.record.text = ownText;
+		}
+		const isInstructionChild =
+			scope.propNames.includes('itemListElement') ||
+			scope.propNames.includes('step') ||
+			scope.propNames.includes('recipeInstructions') ||
+			scope.propNames.includes('instructions');
+		if (scope.parentInstructionCapture && isInstructionChild) {
+			scope.parentInstructionCapture.nestedItems.push(scope.record);
+		} else if (scope.parentScope && scope.propNames.length > 0) {
+			addMicrodataProperty(scope.parentScope.record, scope.propNames, scope.record);
+		}
+	};
+
+	for (const token of scanHtmlTokens(html)) {
+		if (token.kind === 'tag' && MICRODATA_IGNORED_ELEMENTS.has(token.name)) {
+			if (token.closing) {
+				const depth = ignoredDepth.get(token.name) ?? 0;
+				if (depth <= 1) ignoredDepth.delete(token.name);
+				else ignoredDepth.set(token.name, depth - 1);
+			} else if (!token.selfClosing && !HTML_VOID_ELEMENTS.has(token.name)) {
+				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
+			}
+			continue;
+		}
+		if (hasHiddenHtmlAncestor(ignoredDepth)) continue;
+
+		if (token.kind === 'raw-text') {
+			if (
+				(token.tag === 'title' || token.tag === 'textarea') &&
+				(activePropCaptures.length > 0 || scopeStack.length > 0)
+			) {
+				appendToActiveBuffers(decodeHtmlEntities(token.text));
+			}
+			continue;
+		}
+
+		if (token.kind === 'text') {
+			if (activePropCaptures.length > 0 || scopeStack.length > 0) {
+				appendToActiveBuffers(decodeHtmlEntities(token.text));
+			}
+			continue;
+		}
+
+		if (token.closing) {
+			if (HTML_BLOCK_ELEMENTS.has(token.name)) appendToActiveBuffers('\n');
+			let matchIndex = -1;
+			for (let i = openElements.length - 1; i >= 0; i -= 1) {
+				if (openElements[i].tag === token.name) {
+					matchIndex = i;
+					break;
+				}
+			}
+			if (matchIndex >= 0) {
+				while (openElements.length > matchIndex) {
+					closeElementEntry(openElements.pop()!);
+				}
+			}
+			continue;
+		}
+
+		if (token.name === 'li') {
+			for (let i = openElements.length - 1; i >= 0; i -= 1) {
+				if (LIST_CONTAINER_ELEMENTS.has(openElements[i].tag)) break;
+				if (openElements[i].tag === 'li') {
+					while (openElements.length > i) {
+						closeElementEntry(openElements.pop()!);
+					}
+					break;
+				}
+			}
+		} else if (token.name === 'p' && openElements.at(-1)?.tag === 'p') {
+			closeElementEntry(openElements.pop()!);
+		}
+
+		if (HTML_BLOCK_ELEMENTS.has(token.name)) appendToActiveBuffers('\n');
+
+		const isVoid = token.selfClosing || HTML_VOID_ELEMENTS.has(token.name);
+		const hasItemScope =
+			readHtmlAttribute(token.attributes, 'itemscope') !== undefined && allScopes.length < 500;
+		const rawItemProp = readHtmlAttribute(token.attributes, 'itemprop');
+		const propNames = rawItemProp ? parseMicrodataPropNames(rawItemProp) : [];
+		const parentScope = scopeStack.at(-1);
+
+		if (hasItemScope) {
+			const rawItemType = readHtmlAttribute(token.attributes, 'itemtype') ?? '';
+			const types = rawItemType
+				.split(/\s+/)
+				.map((entry) => parseSchemaOrgType(entry.trim()))
+				.filter((entry): entry is string => Boolean(entry));
+			const record: Record<string, unknown> = {};
+			if (types.length === 1) record['@type'] = types[0];
+			else if (types.length > 1) record['@type'] = types;
+
+			const parentInstructionCapture = parentScope
+				? activePropCaptures.findLast(
+						(candidate) =>
+							candidate.targetScope === parentScope && isInstructionPropList(candidate.propNames)
+					)
+				: undefined;
+
+			const newScope: MicrodataScope = {
+				record,
+				textBuffer: createHtmlTextBuffer(),
+				propNames,
+				parentScope,
+				parentInstructionCapture
+			};
+			allScopes.push(newScope);
+
+			if (isVoid) {
+				finalizeScope(newScope);
+			} else {
+				scopeStack.push(newScope);
+				openElements.push({ tag: token.name, scope: newScope });
+			}
+			continue;
+		}
+
+		if (propNames.length > 0 && parentScope) {
+			const immediateValue = readMicrodataElementAttributeValue(token.name, token.attributes);
+			if (immediateValue !== undefined) {
+				addMicrodataProperty(parentScope.record, propNames, immediateValue);
+				if (!isVoid && openElements.length < 2_000) {
+					openElements.push({ tag: token.name });
+				}
+			} else if (!isVoid && activePropCaptures.length < 64) {
+				const propCapture: MicrodataPropCapture = {
+					targetScope: parentScope,
+					propNames,
+					textBuffer: createHtmlTextBuffer(),
+					nestedItems: []
+				};
+				activePropCaptures.push(propCapture);
+				openElements.push({ tag: token.name, propCapture });
+			}
+			continue;
+		}
+
+		if (!isVoid && openElements.length < 2_000) {
+			openElements.push({ tag: token.name });
+		}
+	}
+
+	while (openElements.length > 0) {
+		closeElementEntry(openElements.pop()!);
+	}
+
+	for (const scope of allScopes) {
+		if (!isRecipeNode(scope.record)) continue;
+		const prepared = finalizeMicrodataRecipeCandidate(scope.record);
+		const base = normalizeStructuredRecipe(prepared);
+		if (base) return { record: prepared, base };
+	}
+
 	return undefined;
 }
 
@@ -4052,6 +4560,7 @@ export function transformModelCatalog(catalog: unknown): SupportedModelResponse 
 }
 
 const PUBLIC_MODEL_CATALOG_TTL_MS = 60 * 60 * 1000;
+export type CompactModelResponse = { providers: CatalogProvider[] };
 export type PublicCatalogCacheEntry = {
 	pending: Promise<SupportedModelResponse>;
 	compactJson?: Promise<string>;
@@ -4069,6 +4578,22 @@ function isSvelteKitServerFetch(fetcher: Fetcher): boolean {
 function publicCatalogKey(fetcher: Fetcher): Fetcher {
 	const baseFetcher = unwrapBaseFetcher(fetcher);
 	return isSvelteKitServerFetch(baseFetcher) ? globalThis.fetch : baseFetcher;
+}
+
+export function compactModelCatalog(catalog: SupportedModelResponse): CompactModelResponse {
+	return {
+		providers: catalog.providers.map((provider) => {
+			if (Object.hasOwn(PROVIDER_ENDPOINTS, provider.id)) {
+				return { ...provider, supported: true };
+			}
+			const { models: _models, ...rest } = provider;
+			return {
+				...rest,
+				supported: false,
+				searchText: formatProviderSearchText(provider)
+			};
+		})
+	};
 }
 
 export async function getSupportedModels(
@@ -4132,6 +4657,20 @@ export function getPublicModelCatalog(
 	requestSignal?: AbortSignal
 ): Promise<SupportedModelResponse> {
 	return readPublicModelCatalogVariant(fetcher, (entry) => entry.pending, requestSignal);
+}
+
+export function getCompactPublicModelCatalogJson(
+	fetcher: Fetcher = fetch,
+	requestSignal?: AbortSignal
+): Promise<string> {
+	return readPublicModelCatalogVariant(
+		fetcher,
+		(entry) =>
+			(entry.compactJson ??= entry.pending.then((catalog) =>
+				JSON.stringify(compactModelCatalog(catalog))
+			)),
+		requestSignal
+	);
 }
 
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */
