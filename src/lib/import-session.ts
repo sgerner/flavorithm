@@ -66,10 +66,36 @@ export function hasUnsavedImportContent(session: ImportSession): boolean {
 	);
 }
 
+const activeSessionUndos = new WeakMap<ImportSession, { invalidate: () => void }>();
+
+export function registerImportSessionUndo(
+	session: ImportSession,
+	handle: { invalidate: () => void }
+): void {
+	activeSessionUndos.set(session, handle);
+}
+
+export function invalidateImportSessionUndo(session: ImportSession): void {
+	activeSessionUndos.get(session)?.invalidate();
+}
+
+export type ReplacedImportSession = {
+	session: ImportSession;
+	previous: ImportSession | null;
+	appliedSnapshot: string;
+	invalidate: () => void;
+	rollback: (
+		currentSession: ImportSession,
+		options?: { currentOwner?: string }
+	) => { ok: true; session: ImportSession } | { ok: false };
+};
+
 export function replaceImportSessionWithUrl(
 	current: ImportSession,
-	url: string
-): { session: ImportSession; previous: ImportSession | null } {
+	url: string,
+	options?: { owner?: string }
+): ReplacedImportSession {
+	invalidateImportSessionUndo(current);
 	const session: ImportSession = { ...emptyImportSession(), url };
 	const replacedContent =
 		hasUnsavedImportContent(current) &&
@@ -78,13 +104,42 @@ export function replaceImportSessionWithUrl(
 			Boolean(current.photo) ||
 			current.draft !== null ||
 			current.assumptions.length > 0);
-	return {
+	const previous = replacedContent ? cloneImportSession(current) : null;
+	const appliedSnapshot = stableImportReplacementSnapshot(session);
+	const expectedOwner = options?.owner;
+	let active = previous !== null;
+	const handle: ReplacedImportSession = {
 		session,
-		previous: replacedContent ? cloneImportSession(current) : null
+		previous,
+		appliedSnapshot,
+		invalidate() {
+			active = false;
+		},
+		rollback(currentSession: ImportSession, rollbackOptions?: { currentOwner?: string }) {
+			if (!active || !previous) {
+				return { ok: false };
+			}
+			if (expectedOwner !== undefined && rollbackOptions?.currentOwner !== expectedOwner) {
+				return { ok: false };
+			}
+			if (stableImportReplacementSnapshot(currentSession) !== appliedSnapshot) {
+				return { ok: false };
+			}
+			active = false;
+			return {
+				ok: true,
+				session: cloneImportSession(previous)
+			};
+		}
 	};
+	if (active) {
+		registerImportSessionUndo(session, handle);
+	}
+	return handle;
 }
 
 export function clearImportSourceInPlace(session: ImportSession): void {
+	invalidateImportSessionUndo(session);
 	session.url = '';
 	session.text = '';
 	session.photo = '';
@@ -171,6 +226,7 @@ export function applyPreparedImportDraft(
 		options && 'previousSnapshot' in options
 			? (options.previousSnapshot ?? null)
 			: snapshotImportDraftForUndo(target);
+	invalidateImportSessionUndo(target);
 	const restoredSession =
 		previous && previous.draft !== null ? snapshotImportDraftForUndo(previous) : null;
 	const nextDraft = deepClone(prepared.recipe);
@@ -183,7 +239,7 @@ export function applyPreparedImportDraft(
 	const appliedSnapshot = stableImportReplacementSnapshot(target);
 	const expectedOwner = options?.owner;
 	let active = restoredSession !== null;
-	return {
+	const application: PreparedImportDraftApplication = {
 		draft: nextDraft,
 		baseline: nextBaseline,
 		assumptions: nextAssumptions,
@@ -212,6 +268,10 @@ export function applyPreparedImportDraft(
 			};
 		}
 	};
+	if (active) {
+		registerImportSessionUndo(target, application);
+	}
+	return application;
 }
 
 export function applyImportedRecipeSave(

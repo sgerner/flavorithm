@@ -414,6 +414,52 @@ test('applyPreparedImportDraft snapshots replaced drafts and scopes rollback aga
 	});
 
 	// Invalidating (e.g. when a later import runs, even with identical recipe payload) blocks rollback.
-	ownerScoped.invalidate();
-	assert.deepEqual(ownerScoped.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
+	const repeatedFirst = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	const repeatedSecond = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ owner: 'user-1:hh-1' }
+	);
+	assert.deepEqual(
+		repeatedFirst.rollback(initial, { currentOwner: 'user-1:hh-1' }),
+		{ ok: false },
+		'later import on same session must invalidate earlier undo even with identical recipe payload'
+	);
+	assert.equal(repeatedSecond.rollback(initial, { currentOwner: 'user-1:hh-1' }).ok, true);
+
+	// Clearing source in place invalidates active undo even if source fields are restored.
+	const beforeClear = applyPreparedImportDraft(
+		initial,
+		{ recipe: secondDraft, assumptions: [] },
+		{ previousSnapshot, owner: 'user-1:hh-1' }
+	);
+	const savedText = initial.text;
+	clearImportSourceInPlace(initial);
+	initial.text = savedText;
+	assert.deepEqual(beforeClear.rollback(initial, { currentOwner: 'user-1:hh-1' }), { ok: false });
+
+	// replaceImportSessionWithUrl rollback is also scoped to owner, untouched session, and single use.
+	const replacedUrl = replaceImportSessionWithUrl(initial, 'https://example.com/fresh-pasta', {
+		owner: 'user-1:hh-1'
+	});
+	assert.ok(replacedUrl.previous);
+	assert.deepEqual(replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-2' }), {
+		ok: false
+	});
+	const editedUrlSession = { ...cloneImportSession(replacedUrl.session), text: 'added notes' };
+	assert.deepEqual(replacedUrl.rollback(editedUrlSession, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
+	const urlRolledBack = replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-1' });
+	assert.equal(urlRolledBack.ok, true);
+	if (urlRolledBack.ok) {
+		assert.equal(urlRolledBack.session.draft?.title, 'Creamy Mushroom Pasta');
+	}
+	assert.deepEqual(replacedUrl.rollback(replacedUrl.session, { currentOwner: 'user-1:hh-1' }), {
+		ok: false
+	});
 });

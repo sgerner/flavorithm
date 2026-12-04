@@ -3876,11 +3876,16 @@ test('RecipeImport supports cancellable photo preparation and scopes draft repla
 		assert.equal(api.tagsText, 'soup');
 		assert.equal(api.nutritionOpen, false);
 
-		// Unapplied #211 pasteIngredientsText counts as current input and blocks stale undo.
+		// Unapplied #211 pasteIngredientsText or unnormalized tagsText counts as current input and blocks stale undo.
 		api.pasteIngredientsText = '1/2 cup fresh basil';
 		assert.equal(notifications[0].undo?.(), false);
 		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
 		api.pasteIngredientsText = '';
+
+		api.updateTagsText('soup, ');
+		assert.equal(notifications[0].undo?.(), false);
+		assert.equal(api.session.draft?.title, 'Roasted Tomato Soup');
+		api.updateTagsText('soup');
 
 		// Undo while Draft 2 is untouched restores Draft 1, its #211 tagsText, assumptions, and #177 nutritionOpen.
 		assert.equal(notifications[0].undo?.(), true);
@@ -3980,5 +3985,132 @@ test('RecipeImport supports cancellable photo preparation and scopes draft repla
 	} finally {
 		dispose();
 		importCompiled.clearTimers();
+	}
+
+	// 3. +page.svelte importRecipe(url) scopes undo against later imports, Clear, unapplied RecipeImport input, and household switches.
+	type PageImportUndoApi = {
+		user: User | null;
+		importSession: importSessionMod.ImportSession;
+		recipeImport: { hasUnappliedInput: () => boolean } | undefined;
+		readonly toast: string;
+		readonly toastUndo: (() => void) | null;
+		importRecipe: (url: string) => void;
+	};
+	let pageApi!: PageImportUndoApi;
+	const pageCompiled = compileClientScriptModule(
+		'src/routes/+page.svelte',
+		rawPageSource,
+		`(globalThis as any).__onPageImportUndoInit?.({
+			get user() { return user; },
+			set user(v: User | null) { user = v; },
+			get importSession() { return importSession; },
+			set importSession(v: ImportSession) { importSession = v; },
+			get recipeImport() { return recipeImport; },
+			set recipeImport(v: any) { recipeImport = v; },
+			get toast() { return statusStore.state.toast?.message ?? ''; },
+			get toastUndo() { return statusStore.state.toast?.undo ?? null; },
+			importRecipe
+		});`
+	);
+	pageCompiled.sandbox.__onPageImportUndoInit = (captured: PageImportUndoApi) => {
+		pageApi = captured;
+	};
+	const disposePage = svelteClient.effect_root(() => {
+		pageCompiled.exports.default(
+			{},
+			{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		);
+	});
+	try {
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-1'
+		};
+		const priorDraft = {
+			...structuredClone(createInitialState().recipes[0]),
+			id: 'prior-draft',
+			title: 'Golden Lentil Soup'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'lentils, turmeric',
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			assumptions: ['Assumed red lentils'],
+			reviewingDraft: true
+		};
+
+		// Untouched replacement restores prior draft.
+		pageApi.importRecipe('https://example.com/pasta');
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.equal(pageApi.importSession.draft, null);
+		const firstUndo = pageApi.toastUndo!;
+		assert.ok(firstUndo);
+
+		// Unapplied RecipeImport input blocks stale undo and surfaces review notice.
+		pageApi.recipeImport = { hasUnappliedInput: () => true };
+		firstUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/pasta');
+		assert.match(pageApi.toast, /Your import changed again/);
+		pageApi.recipeImport = { hasUnappliedInput: () => false };
+
+		// Untouched undo succeeds once.
+		firstUndo();
+		const restoredAfterUrlUndo: importSessionMod.ImportSession = pageApi.importSession;
+		assert.equal(restoredAfterUrlUndo.draft?.title, 'Golden Lentil Soup');
+
+		// Later import invalidates earlier importRecipe undo.
+		pageApi.importRecipe('https://example.com/one');
+		const staleUrlUndo = pageApi.toastUndo!;
+		pageApi.importRecipe('https://example.com/two');
+		staleUrlUndo();
+		assert.equal(pageApi.importSession.url, 'https://example.com/two');
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Clearing in place and re-entering the same URL still rejects stale undo via session registration.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/same');
+		const undoBeforeClear = pageApi.toastUndo!;
+		importSessionMod.clearImportSourceInPlace(pageApi.importSession);
+		pageApi.importSession.url = 'https://example.com/same';
+		undoBeforeClear();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.match(pageApi.toast, /Your import changed again/);
+
+		// Household switch clears prior owner's toast and rejects stale undo so earlier household draft never overwrites current input.
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			draft: priorDraft,
+			baseline: recipeDraftMod.createDraftBaseline(priorDraft),
+			reviewingDraft: true
+		};
+		pageApi.importRecipe('https://example.com/before-switch');
+		const undoBeforeSwitch = pageApi.toastUndo!;
+		pageApi.user = {
+			id: 'u-1',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'hh-2'
+		};
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'cabin pancake batter'
+		};
+		await flushAll();
+		assert.equal(pageApi.toastUndo, null);
+		undoBeforeSwitch();
+		assert.equal(pageApi.importSession.draft, null);
+		assert.equal(pageApi.importSession.text, 'cabin pancake batter');
+		assert.equal(pageApi.toast, '');
+	} finally {
+		disposePage();
+		pageCompiled.clearTimers();
 	}
 });

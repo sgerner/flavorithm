@@ -313,8 +313,9 @@
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
-		cloneImportSession,
+		invalidateImportSessionUndo,
 		isReviewingImportDraft,
+		registerImportSessionUndo,
 		replaceImportSessionWithUrl
 	} from '#lib/import-session.ts';
 	import {
@@ -5406,6 +5407,7 @@
 		}
 	}
 	let recipeEditor = $state<RecipeEditor>();
+	let recipeImport = $state<RecipeImport>();
 	function closeRecipeDetail() {
 		if (busy) cancelAIRequest();
 		selected = null;
@@ -5531,6 +5533,7 @@
 		resumeDialog = '';
 		if (text !== undefined) {
 			if (voiceTarget === 'import') clearVoiceSession();
+			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
 		if (user && !usingHostAI && !connectionModel.catalogLoaded && !catalogLoading)
@@ -5541,13 +5544,36 @@
 	}
 	function importRecipe(url: string) {
 		if (voiceTarget === 'import') clearVoiceSession();
-		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
-		importSession = session;
+		const replacedOwner = statusOwner;
+		invalidateImportSessionUndo(importSession);
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
+			owner: replacedOwner
+		});
+		importSession = replaced.session;
+		const replacedSession = importSession;
+		if (replaced.previous) {
+			registerImportSessionUndo(replacedSession, replaced);
+		}
 		openImport();
-		if (previous) {
+		if (replaced.previous) {
 			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+				if (
+					statusOwner !== replacedOwner ||
+					importSession !== replacedSession ||
+					recipeImport?.hasUnappliedInput?.()
+				) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				const rolledBack = replaced.rollback($state.snapshot(importSession), {
+					currentOwner: statusOwner
+				});
+				if (!rolledBack.ok) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
 				if (voiceTarget === 'import') clearVoiceSession();
-				importSession = cloneImportSession(previous);
+				importSession = rolledBack.session;
 				resumeDialog = '';
 				error = '';
 				modal = 'import';
@@ -5672,6 +5698,7 @@
 		);
 		kitchen.recipes = applied.nextRecipes;
 		if (voiceTarget === 'import') clearVoiceSession();
+		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
 		resumeDialog = '';
@@ -7727,6 +7754,7 @@
 			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
 		{/snippet}
 		{#if modal === 'import'}<RecipeImport
+				bind:this={recipeImport}
 				bind:session={importSession}
 				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
 				owner={statusOwner}
@@ -7744,6 +7772,7 @@
 									if (
 										statusOwner !== replacedOwner ||
 										importSession !== replacedSession ||
+										recipeImport?.hasUnappliedInput?.() ||
 										undo() === false
 									) {
 										notify(

@@ -156,6 +156,22 @@
 		pasteIngredientsText = '';
 		pasteIngredientsError = '';
 	}
+	export function hasUnappliedInput(): boolean {
+		if (busy || reading || uploadingCover) return true;
+		if (pasteIngredientsText.trim() !== '') return true;
+		if (session.draft) {
+			if (tagsText !== session.draft.tags.join(', ')) return true;
+			if (
+				quantityInputs.length !== session.draft.ingredients.length ||
+				session.draft.ingredients.some(
+					(item, index) => (quantityInputs[index] ?? '') !== formatDraftQuantityInput(item.quantity)
+				)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
 	function updateTagsText(raw: string) {
 		tagsText = raw;
 		if (session.draft) {
@@ -502,6 +518,7 @@
 		}
 	}
 	function paste(event: ClipboardEvent) {
+		if (busy || reading || voiceBusy) return;
 		const photo = [...(event.clipboardData?.files ?? [])].find((file) =>
 			file.type.startsWith('image/')
 		);
@@ -598,13 +615,15 @@
 				moreDetailsOpen = false;
 				syncDraftInputs(targetSession.draft);
 				nutritionOpen = shouldOpenDraftNutrition(targetSession.draft, targetSession.baseline);
+				busy = false;
+				controller = undefined;
 				if (applied.canUndo) {
 					notify?.('Recipe draft updated. Undo to restore your previous draft.', () => {
-						if (alive && (session !== targetSession || pasteIngredientsText.trim() !== '')) {
+						if (session !== targetSession || (alive && hasUnappliedInput())) {
 							return false;
 						}
 						const rolledBack = applied.rollback(session, {
-							currentOwner: alive ? owner : startedOwner
+							currentOwner: owner
 						});
 						if (!rolledBack.ok) return false;
 						activeDraftUndo = null;
@@ -924,10 +943,10 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				use:busyAction={voiceBusy}
+				use:busyAction={busy || reading || voiceBusy}
 				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
-					if (voiceBusy) return;
+					if (busy || reading || voiceBusy) return;
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
