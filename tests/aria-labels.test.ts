@@ -1135,12 +1135,15 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		'Cooked history'
 	);
 	assert.deepEqual(historyNames, [
+		`Weeknight Chili ${expectedHistoryDate} · 4 servings · 2 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate}`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate}`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate}`,
+		`Weeknight Chili ${expectedHistoryDate} · 2 servings · 1 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Mushroom Risotto ${expectedHistoryDate} · 2 servings`,
 		`View rating Mushroom Risotto, ${expectedHistoryDate}`
 	]);
 
