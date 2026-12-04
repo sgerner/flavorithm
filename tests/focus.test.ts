@@ -2,20 +2,54 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
 import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
+import * as butlerMod from '../src/lib/butler.ts';
+import * as syncMod from '../src/lib/client-sync.ts';
+import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
+import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import * as dataMod from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
+import * as domainMod from '../src/lib/domain.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as guestMod from '../src/lib/guest-storage.ts';
+import * as importSessionMod from '../src/lib/import-session.ts';
+import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import * as plannerMod from '../src/lib/planner.ts';
+import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import type { Recipe } from '../src/lib/types.ts';
+import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import type { AppState, Recipe } from '../src/lib/types.ts';
+import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
+import * as voiceConfigMod from '../src/lib/voice-config.ts';
 
-const { activeFocusedElement, focusableControls, focusTrap } = focusMod;
+const {
+	HANDOFF_FOCUSABLE_SELECTOR,
+	activeFocusedElement,
+	busyAction,
+	focusHandoff,
+	focusTrap,
+	focusableControls,
+	getFocusableControls,
+	isFocusable
+} = focusMod;
 const nodeRequire = createRequire(import.meta.url);
 const svelteInternalClient = nodeRequire('svelte/internal/client');
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 const svelteClientIndex = nodeRequire(
 	'../node_modules/svelte/src/index-client.js'
 ) as typeof import('svelte');
@@ -30,6 +64,64 @@ type ObserverTarget = {
 	target: MockNode;
 	attributeFilter?: string[];
 };
+
+type SelectorStep = {
+	combinator: 'descendant' | 'child';
+	compound: string;
+};
+
+function splitTopLevelCommas(selector: string): string[] {
+	const parts: string[] = [];
+	let depth = 0;
+	let start = 0;
+	for (let i = 0; i < selector.length; i++) {
+		const ch = selector[i];
+		if (ch === '(' || ch === '[') depth += 1;
+		else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+		else if (ch === ',' && depth === 0) {
+			parts.push(selector.slice(start, i).trim());
+			start = i + 1;
+		}
+	}
+	parts.push(selector.slice(start).trim());
+	return parts.filter(Boolean);
+}
+
+function tokenizeSelectorSteps(singleSelector: string): SelectorStep[] {
+	const steps: SelectorStep[] = [];
+	let depth = 0;
+	let buf = '';
+	let nextCombinator: 'descendant' | 'child' = 'descendant';
+
+	const flush = () => {
+		const trimmed = buf.trim();
+		if (trimmed) {
+			steps.push({ combinator: nextCombinator, compound: trimmed });
+			nextCombinator = 'descendant';
+		}
+		buf = '';
+	};
+
+	for (let i = 0; i < singleSelector.length; i++) {
+		const ch = singleSelector[i];
+		if (ch === '(' || ch === '[') {
+			depth += 1;
+			buf += ch;
+		} else if (ch === ')' || ch === ']') {
+			depth = Math.max(0, depth - 1);
+			buf += ch;
+		} else if (depth === 0 && ch === '>') {
+			flush();
+			nextCombinator = 'child';
+		} else if (depth === 0 && /\s/.test(ch)) {
+			flush();
+		} else {
+			buf += ch;
+		}
+	}
+	flush();
+	return steps;
+}
 
 const activeObservers = new Set<MockMutationObserver>();
 
@@ -117,11 +209,17 @@ class MockEventTarget {
 		if (idx !== -1) list.splice(idx, 1);
 	}
 
-	invokeListeners(type: string, event: any, capturePhase: boolean) {
+	invokeListeners(
+		type: string,
+		event: any,
+		capturePhase: boolean,
+		isImmediateStopped?: () => boolean
+	) {
 		const list = [...(this.listeners.get(type) ?? [])];
 		for (const entry of list) {
 			if (entry.capture === capturePhase) {
 				entry.listener.call(this, event);
+				if (isImmediateStopped?.()) break;
 			}
 		}
 	}
@@ -135,6 +233,7 @@ class MockEventTarget {
 		const bubbles = Boolean(rawEvent.bubbles);
 		if (!bubbles) {
 			let prevented = Boolean(rawEvent.defaultPrevented);
+			let immediateStopped = false;
 			if (!rawEvent.target) {
 				Object.defineProperty(rawEvent, 'target', {
 					configurable: true,
@@ -157,10 +256,21 @@ class MockEventTarget {
 			if (typeof rawEvent.stopPropagation !== 'function') {
 				rawEvent.stopPropagation = () => {};
 			}
-			this.invokeListeners(rawEvent.type, rawEvent, false);
+			if (typeof rawEvent.stopImmediatePropagation !== 'function') {
+				rawEvent.stopImmediatePropagation = () => {
+					immediateStopped = true;
+				};
+			}
+			this.invokeListeners(rawEvent.type, rawEvent, false, () => immediateStopped);
 			return !rawEvent.defaultPrevented;
 		}
 		return dispatchBubbling(this, rawEvent);
+	}
+
+	dispatch(init: { type: string; bubbles?: boolean; [key: string]: any }) {
+		const event: Record<string, any> = { ...init };
+		const allowed = this.dispatchEvent(event as { type: string; bubbles?: boolean });
+		return { ...event, defaultPrevented: !allowed };
 	}
 }
 
@@ -265,6 +375,14 @@ class MockNode extends MockEventTarget {
 	removeChild<T extends MockNode>(node: T): T {
 		const idx = this.childNodes.indexOf(node);
 		if (idx !== -1) {
+			const active = this.ownerDocument?.activeElement;
+			const removingActive = Boolean(
+				active && active !== this.ownerDocument.body && node.contains(active)
+			);
+			if (removingActive && active) {
+				this.ownerDocument.activeElement = this.ownerDocument.body;
+				dispatchBubbling(active, { type: 'focusout', relatedTarget: null, bubbles: true });
+			}
 			this.childNodes.splice(idx, 1);
 			node.parentNode = null;
 		}
@@ -374,6 +492,42 @@ class MockElement extends MockNode {
 		}
 	}
 
+	get id(): string {
+		return this.attributes.get('id') ?? '';
+	}
+
+	set id(value: string) {
+		if (value) this.setAttribute('id', value);
+		else this.removeAttribute('id');
+	}
+
+	get type(): string {
+		return this.attributes.get('type') ?? (this.tagName === 'BUTTON' ? 'submit' : '');
+	}
+
+	set type(value: string) {
+		if (value) this.setAttribute('type', value);
+		else this.removeAttribute('type');
+	}
+
+	get tabIndex(): number {
+		if (this.attributes.has('tabindex')) return Number(this.attributes.get('tabindex'));
+		if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(this.tagName)) return 0;
+		if (this.tagName === 'A' && this.attributes.has('href')) return 0;
+		if (
+			this.tagName === 'SUMMARY' &&
+			this.parentElement?.tagName === 'DETAILS' &&
+			this.parentElement.children.find((child) => child.tagName === 'SUMMARY') === this
+		) {
+			return 0;
+		}
+		return -1;
+	}
+
+	set tabIndex(value: number) {
+		this.setAttribute('tabindex', String(value));
+	}
+
 	get children(): MockElement[] {
 		return this.childNodes.filter((child): child is MockElement => child instanceof MockElement);
 	}
@@ -394,6 +548,13 @@ class MockElement extends MockNode {
 				.map((part) => part.trim())
 				.filter(Boolean);
 		return {
+			get length() {
+				return tokens().length;
+			},
+			get [0]() {
+				return tokens()[0];
+			},
+			item: (index: number) => tokens()[index] ?? null,
 			contains: (cls: string) => tokens().includes(cls),
 			add: (...names: string[]) => {
 				const set = new Set([...tokens(), ...names]);
@@ -456,11 +617,26 @@ class MockElement extends MockNode {
 		return this;
 	}
 
+	getClientRects() {
+		return this.offsetParent !== null || this.style.position === 'fixed' ? [{}] : [];
+	}
+
 	focus(options?: { preventScroll?: boolean }) {
-		if (!this.isConnected || this.closest('[inert], [hidden]')) return;
+		if (!this.isConnected || this.disabled || this.closest('[inert], [hidden]')) return;
+		if (this.tagName === 'SUMMARY' && !this.attributes.has('tabindex')) {
+			const firstSummary =
+				this.parentElement?.tagName === 'DETAILS'
+					? this.parentElement.children.find((child) => child.tagName === 'SUMMARY')
+					: null;
+			if (firstSummary !== this) return;
+		}
 		this.lastFocusOptions = options;
+		const previous = this.ownerDocument.activeElement;
 		this.ownerDocument.activeElement = this;
-		dispatchBubbling(this, { type: 'focusin', bubbles: true });
+		if (previous && previous !== this && previous !== this.ownerDocument.body) {
+			dispatchBubbling(previous, { type: 'focusout', relatedTarget: this, bubbles: true });
+		}
+		dispatchBubbling(this, { type: 'focusin', relatedTarget: previous, bubbles: true });
 	}
 
 	blur() {
@@ -470,56 +646,107 @@ class MockElement extends MockNode {
 	}
 
 	closest(selector: string): MockElement | null {
-		const parts = selector.split(',').map((s) => s.trim());
 		let cur: MockElement | null = this;
 		while (cur) {
-			if (parts.some((part) => cur!.matches(part))) return cur;
+			if (cur.matches(selector)) return cur;
 			cur = cur.parentElement;
 		}
 		return null;
 	}
 
-	matches(selector: string): boolean {
-		const notTabIndexMinusOne = this.attributes.get('tabindex') !== '-1';
-		if (selector === '[inert]') return this._inert || this.attributes.has('inert');
-		if (selector === '[hidden]') return this._hidden || this.attributes.has('hidden');
-		if (selector === '[data-focus-backdrop]') return this.attributes.has('data-focus-backdrop');
-		if (selector === '[aria-modal="true"]') return this.attributes.get('aria-modal') === 'true';
-		if (selector === '[role="dialog"]') return this.attributes.get('role') === 'dialog';
-		if (selector === '[role="main"]') return this.attributes.get('role') === 'main';
-		if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
-		if (selector.startsWith('#')) return this.attributes.get('id') === selector.slice(1);
-		if (selector === 'button:not([disabled])') return this.tagName === 'BUTTON' && !this.disabled;
-		if (selector === 'button:not([disabled]):not([tabindex="-1"])')
-			return this.tagName === 'BUTTON' && !this.disabled && notTabIndexMinusOne;
-		if (selector === 'a[href]') return this.tagName === 'A' && this.attributes.has('href');
-		if (selector === 'a[href]:not([tabindex="-1"])')
-			return this.tagName === 'A' && this.attributes.has('href') && notTabIndexMinusOne;
-		if (selector === 'input:not([disabled])') return this.tagName === 'INPUT' && !this.disabled;
-		if (selector === 'input:not([disabled]):not([tabindex="-1"])')
-			return this.tagName === 'INPUT' && !this.disabled && notTabIndexMinusOne;
-		if (selector === 'select:not([disabled])') return this.tagName === 'SELECT' && !this.disabled;
-		if (selector === 'select:not([disabled]):not([tabindex="-1"])')
-			return this.tagName === 'SELECT' && !this.disabled && notTabIndexMinusOne;
-		if (selector === 'textarea:not([disabled])')
-			return this.tagName === 'TEXTAREA' && !this.disabled;
-		if (selector === 'textarea:not([disabled]):not([tabindex="-1"])')
-			return this.tagName === 'TEXTAREA' && !this.disabled && notTabIndexMinusOne;
-		if (selector === '[tabindex="0"]') return this.attributes.get('tabindex') === '0';
-		if (selector === '[tabindex]:not([tabindex="-1"])')
-			return this.attributes.has('tabindex') && notTabIndexMinusOne;
-		if (
-			selector === 'details > summary:first-of-type' ||
-			selector === 'details > summary:first-of-type:not([tabindex="-1"])'
-		) {
-			if (this.tagName !== 'SUMMARY' || this.parentElement?.tagName !== 'DETAILS') return false;
-			if (selector.endsWith(':not([tabindex="-1"])') && !notTabIndexMinusOne) return false;
-			const firstSummary = this.parentElement.children.find((child) => child.tagName === 'SUMMARY');
-			return firstSummary === this;
+	matches(selector: string, scopeRoot?: MockElement): boolean {
+		return splitTopLevelCommas(selector).some((part) => this.matchesChain(part, scopeRoot));
+	}
+
+	private matchesChain(selector: string, scopeRoot?: MockElement): boolean {
+		const steps = tokenizeSelectorSteps(selector);
+		if (!steps.length) return false;
+		return this.matchStepIndex(steps, steps.length - 1, scopeRoot);
+	}
+
+	private matchStepIndex(steps: SelectorStep[], index: number, scopeRoot?: MockElement): boolean {
+		const step = steps[index];
+		if (!this.matchesCompound(step.compound, scopeRoot)) return false;
+		if (index === 0) return true;
+		const prevCombinator = step.combinator;
+		if (prevCombinator === 'child') {
+			return Boolean(
+				this.parentElement && this.parentElement.matchStepIndex(steps, index - 1, scopeRoot)
+			);
 		}
-		const ariaLabelMatch = selector.match(/^\[aria-label="([^"]+)"\]$/);
-		if (ariaLabelMatch) return this.attributes.get('aria-label') === ariaLabelMatch[1];
-		return this.tagName === selector.toUpperCase();
+		let ancestor = this.parentElement;
+		while (ancestor) {
+			if (ancestor.matchStepIndex(steps, index - 1, scopeRoot)) return true;
+			ancestor = ancestor.parentElement;
+		}
+		return false;
+	}
+
+	private matchesCompound(raw: string, scopeRoot?: MockElement): boolean {
+		let sel = raw.trim();
+		if (!sel) return false;
+		if (sel === ':scope') return scopeRoot ? this === scopeRoot : true;
+
+		while (sel.includes(':not(')) {
+			const start = sel.indexOf(':not(');
+			let depth = 1;
+			let end = start + 5;
+			while (end < sel.length && depth > 0) {
+				if (sel[end] === '(') depth += 1;
+				else if (sel[end] === ')') depth -= 1;
+				end += 1;
+			}
+			const inner = sel.slice(start + 5, end - 1);
+			if (this.matches(inner, scopeRoot)) return false;
+			sel = sel.slice(0, start) + sel.slice(end);
+		}
+
+		if (sel.includes(':first-of-type')) {
+			if (!this.parentElement) return false;
+			const firstSameTag = this.parentElement.children.find((c) => c.tagName === this.tagName);
+			if (firstSameTag !== this) return false;
+			sel = sel.replaceAll(':first-of-type', '');
+		}
+
+		const nthChildMatch = sel.match(/:nth-child\((\d+)\)/);
+		if (nthChildMatch) {
+			if (!this.parentElement) return false;
+			const expectedIdx = Number(nthChildMatch[1]) - 1;
+			if (this.parentElement.children.indexOf(this) !== expectedIdx) return false;
+			sel = sel.replace(/:nth-child\(\d+\)/g, '');
+		}
+
+		const attrRegex = /\[([^\]^=]+)(\^=|=)?"?([^"\]]*)"?\]/g;
+		let attrMatch: RegExpExecArray | null;
+		while ((attrMatch = attrRegex.exec(sel)) !== null) {
+			const [, attrName, op, attrVal] = attrMatch;
+			if (attrName === 'tabindex') {
+				const explicit = this.attributes.get('tabindex');
+				if (explicit === undefined) return false;
+				if (op === '=' && explicit !== attrVal) return false;
+			} else if (op === '^=') {
+				const current = this.getAttribute(attrName);
+				if (!current || !current.startsWith(attrVal)) return false;
+			} else if (op === '=') {
+				if (this.getAttribute(attrName) !== attrVal) return false;
+			} else if (!this.hasAttribute(attrName)) {
+				return false;
+			}
+		}
+		sel = sel.replace(/\[[^\]]+\]/g, '');
+		if (!sel) return true;
+		if (sel.startsWith('#')) {
+			return this.id === sel.slice(1);
+		}
+		const [tagPart, ...classes] = sel.split('.');
+		if (tagPart && tagPart !== '*' && this.tagName !== tagPart.toUpperCase()) {
+			return false;
+		}
+		for (const cls of classes) {
+			const unescaped = cls.replace(/\\/g, '');
+			if (unescaped && !this.classList.contains(unescaped)) return false;
+		}
+		return true;
 	}
 
 	querySelector(selector: string): MockElement | null {
@@ -527,11 +754,10 @@ class MockElement extends MockNode {
 	}
 
 	querySelectorAll(selector: string): MockElement[] {
-		const parts = selector.split(',').map((s) => s.trim());
 		const results: MockElement[] = [];
 		const visit = (el: MockElement) => {
 			for (const child of el.children) {
-				if (parts.some((part) => child.matches(part))) results.push(child);
+				if (child.matches(selector, this)) results.push(child);
 				visit(child);
 			}
 		};
@@ -557,6 +783,10 @@ class MockElement extends MockNode {
 	}
 
 	hasAttribute(name: string): boolean {
+		if (name === 'inert' && this._inert) return true;
+		if (name === 'hidden' && this._hidden) return true;
+		if (name === 'open' && this.open) return true;
+		if (name === 'disabled' && this.disabled) return true;
 		return this.attributes.has(name);
 	}
 
@@ -745,6 +975,7 @@ function dispatchBubbling(startTarget: MockEventTarget, rawEvent: Record<string,
 
 	let prevented = Boolean(rawEvent.defaultPrevented);
 	let stopped = Boolean(rawEvent.cancelBubble);
+	let immediateStopped = false;
 	const event: Record<string, any> = {
 		...rawEvent,
 		bubbles: true,
@@ -761,16 +992,20 @@ function dispatchBubbling(startTarget: MockEventTarget, rawEvent: Record<string,
 		},
 		stopPropagation() {
 			stopped = true;
+		},
+		stopImmediatePropagation() {
+			stopped = true;
+			immediateStopped = true;
 		}
 	};
 
-	for (let i = path.length - 1; i >= 1 && !stopped; i--) {
+	for (let i = path.length - 1; i >= 0 && !stopped; i--) {
 		Object.defineProperty(event, 'currentTarget', { configurable: true, value: path[i] });
-		path[i].invokeListeners(event.type, event, true);
+		path[i].invokeListeners(event.type, event, true, () => immediateStopped);
 	}
 	for (let i = 0; i < path.length && !stopped; i++) {
 		Object.defineProperty(event, 'currentTarget', { configurable: true, value: path[i] });
-		path[i].invokeListeners(event.type, event, false);
+		path[i].invokeListeners(event.type, event, false, () => immediateStopped);
 	}
 	return !prevented;
 }
@@ -778,11 +1013,17 @@ function dispatchBubbling(startTarget: MockEventTarget, rawEvent: Record<string,
 class MockWindow extends MockEventTarget {
 	document!: MockDocument;
 	navigator = { userAgent: 'NodeMockDOM' };
+	computedStyleCalls = 0;
 	private nextRafId = 1;
 	private rafCallbacks = new Map<number, () => void>();
 
 	getComputedStyle(el: MockElement) {
+		this.computedStyleCalls += 1;
 		return el.style;
+	}
+
+	resetComputedStyleCalls() {
+		this.computedStyleCalls = 0;
 	}
 
 	requestAnimationFrame = (cb: () => void): number => {
@@ -804,6 +1045,7 @@ class MockWindow extends MockEventTarget {
 	reset() {
 		this.listeners.clear();
 		this.rafCallbacks.clear();
+		this.computedStyleCalls = 0;
 	}
 }
 
@@ -1321,19 +1563,15 @@ test(
 			hidden: false,
 			trigger: menuBtn as unknown as HTMLElement,
 			onclose: () => {
-				// Simulate <main inert> still remaining set when MobileDrawer closes and initial restore microtask runs:
-				// drawer closes now, while main.inert stays true through the initial microtask before clearing!
 				drawerProps.open = false;
 				drawerProps.modal = false;
 				drawerProps.hidden = true;
 				flushSync();
 				if (closeReason === 'backdrop' || closeReason === 'dismiss') {
-					// Clear main.inert via delayed attribute mutation (after initial microtasks) to exercise MutationObserver path
 					setTimeout(() => {
 						main.inert = false;
 					}, 0);
 				} else {
-					// Clear main.inert after the initial restore microtask has already fired
 					queueMicrotask(() => {
 						queueMicrotask(() => {
 							main.inert = false;
@@ -1346,7 +1584,6 @@ test(
 			}))
 		});
 
-		// Window-level Escape fallback listener matching +page.svelte
 		win.addEventListener('keydown', (event) => {
 			if (event.key === 'Escape' && !event.defaultPrevented && drawerProps.open) {
 				event.preventDefault();
@@ -1362,12 +1599,10 @@ test(
 
 		const sidebar = drawerRoot.querySelector('#kitchen-sidebar')!;
 		assert.ok(sidebar);
-		// Desktop (>650px): non-modal, not inert
 		assert.equal(sidebar.getAttribute('role'), null);
 		assert.equal(sidebar.getAttribute('aria-modal'), null);
 		assert.equal(sidebar.inert, false);
 
-		// Narrow closed state: inert and non-modal
 		drawerProps.hidden = true;
 		flushSync();
 		assert.equal(sidebar.inert, true);
@@ -1397,11 +1632,9 @@ test(
 		const navItem = sidebar.querySelector('.nav-item')!;
 		navItem.focus();
 		navItem.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
-		// Immediately after first microtask, main.inert is STILL true
 		await Promise.resolve();
 		assert.equal(main.inert, true);
 		assert.equal(sidebar.getAttribute('aria-modal'), null);
-		// Once <main inert> clears on subsequent microtasks, focus lands on .mobile-menu
 		await flushMicrotasks(8);
 		assert.equal(main.inert, false);
 		assert.equal(doc.activeElement, menuBtn);
@@ -1438,7 +1671,6 @@ test(
 		assert.equal(pointerDownAllowed, false);
 		backdrop.dispatchEvent({ type: 'click', bubbles: true });
 		await flushMicrotasks(8);
-		// main.inert is STILL true across all microtasks until macrotask clears it
 		assert.equal(main.inert, true);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		await flushMicrotasks(4);
@@ -1446,7 +1678,6 @@ test(
 		assert.equal(doc.activeElement, menuBtn);
 
 		// 4. Close via assistive-technology activation of [aria-label="Dismiss navigation"] ("Dismiss")
-		// even when the Dismiss button itself holds document.activeElement and <main inert> clears asynchronously
 		closeReason = 'dismiss';
 		await openMobileDrawer();
 		const dismissBtn = drawerRoot.querySelector('[aria-label="Dismiss navigation"]')!;
@@ -1493,7 +1724,6 @@ test(
 		await flushMicrotasks();
 		assert.equal(doc.activeElement, hideBtn);
 
-		// Trigger unmounts while dialog is closing and .app-shell is still inert on initial microtask
 		cardTrigger.remove();
 		assert.equal(cardTrigger.isConnected, false);
 		detailDialog.dispatchEvent({ type: 'outrostart', target: detailDialog });
@@ -1504,7 +1734,6 @@ test(
 		});
 
 		await Promise.resolve();
-		// Focus must never remain trapped inside the closing dialog while waiting for shell.inert to clear
 		assert.equal(detailDialog.contains(doc.activeElement), false);
 
 		await flushMicrotasks(8);
@@ -1650,7 +1879,6 @@ test(
 		assert.equal(stepButtons[0]!.classList.contains('done'), true);
 		assert.equal(stepButtons[0]!.querySelector('.visually-hidden')?.textContent, 'Step 01');
 
-		// Clicking Hide unmounts cardTrigger in main and starts closing RecipeDetail while shell clears inert asynchronously
 		const manageButtons = dialog.querySelectorAll('.recipe-manage-button');
 		const hideButton = manageButtons.find((btn) => btn.textContent.trim() === 'Hide')!;
 		assert.ok(hideButton);
@@ -1691,7 +1919,6 @@ test(
 		const capturedCardTrigger = activeFocusedElement();
 		assert.equal(capturedCardTrigger, cardTrigger);
 
-		// Simulate inert blurring document.activeElement before parent ModalDialog mounts
 		shell.inert = true;
 		cardTrigger.blur();
 		assert.equal(activeFocusedElement(), null);
@@ -1719,7 +1946,6 @@ test(
 		assert.equal(doc.body.style.overflow, 'hidden');
 		assert.equal(doc.activeElement, parentDialog.querySelector('.dialog-close'));
 
-		// 1. Open child ModalDialog (e.g. RecipeEditor) while parent stays mounted inside an inert wrapper
 		editBtn.focus();
 		const capturedEditBtn = activeFocusedElement();
 		assert.equal(capturedEditBtn, editBtn);
@@ -1748,19 +1974,16 @@ test(
 		const childSave = childDialog.querySelector('.save-edit')!;
 		assert.equal(doc.activeElement, childClose);
 
-		// Parent trap ignores Tab while child trap is on top
 		const parentTab = tabEvent(false);
 		parentDialog.dispatchEvent(parentTab);
 		assert.equal(parentTab.defaultPrevented, false);
 
-		// Child trap wraps Tab cleanly between its own controls
 		childSave.focus();
 		const childWrap = tabEvent(false);
 		childDialog.dispatchEvent(childWrap);
 		assert.equal(childWrap.defaultPrevented, true);
 		assert.equal(doc.activeElement, childClose);
 
-		// Closing child while parentWrap clears inert asynchronously restores focus to editBtn and keeps scroll locked
 		childDialog.dispatchEvent({ type: 'outrostart', target: childDialog });
 		queueMicrotask(() => {
 			parentWrap.inert = false;
@@ -1772,7 +1995,6 @@ test(
 		assert.equal(doc.body.style.overflow, 'hidden');
 		await unmount(childInstance);
 
-		// 2. Open delete confirmation child over parent, then unmount parent underneath (confirming delete)
 		deleteBtn.focus();
 		const capturedDeleteBtn = activeFocusedElement();
 		parentWrap.inert = true;
@@ -1794,7 +2016,6 @@ test(
 		flushSync();
 		await flushMicrotasks();
 
-		// Recipe deletion removes cardTrigger, unmounts parent RecipeDetail, and closes confirmation dialog
 		cardTrigger.remove();
 		await unmount(parentInstance);
 		parentWrap.remove();
@@ -1811,3 +2032,726 @@ test(
 		await unmount(confirmInstance);
 	})
 );
+
+test(
+	'getFocusableControls matches details > summary:first-of-type and excludes bare, secondary, or closed-details controls',
+	withMockDOM(async (doc) => {
+		assert.ok(
+			HANDOFF_FOCUSABLE_SELECTOR.includes('details > summary:first-of-type:not([tabindex="-1"])')
+		);
+		assert.equal(/(?:^|,)summary:not/.test(HANDOFF_FOCUSABLE_SELECTOR), false);
+
+		const container = doc.el('div', { tabindex: '-1' });
+		const closeBtn = doc.el('button');
+		const bareSummary = doc.el('summary');
+
+		const details = doc.el('details');
+		const firstSummary = doc.el('summary');
+		const secondSummary = doc.el('summary');
+		const hiddenInput = doc.el('input');
+		details.append(firstSummary, secondSummary, hiddenInput);
+
+		const customTab = doc.el('div', { tabindex: '0' });
+		const skippedOption = doc.el('button', { tabindex: '-1' });
+
+		container.append(closeBtn, bareSummary, details, customTab, skippedOption);
+		doc.body.append(container);
+
+		assert.equal(isFocusable(bareSummary as unknown as Element), false);
+		assert.equal(isFocusable(secondSummary as unknown as Element), false);
+		assert.equal(isFocusable(firstSummary as unknown as Element), true);
+
+		assert.deepEqual(getFocusableControls(container as unknown as ParentNode), [
+			closeBtn,
+			firstSummary,
+			customTab
+		]);
+
+		details.setAttribute('open', '');
+		assert.deepEqual(getFocusableControls(container as unknown as ParentNode), [
+			closeBtn,
+			firstSummary,
+			hiddenInput,
+			customTab
+		]);
+	})
+);
+
+test(
+	'busyAction toggles aria-disabled and blocks duplicate click, keydown, and form submit',
+	withMockDOM(async (doc) => {
+		const form = doc.el('form');
+		const submitBtn = doc.el('button', { type: 'submit' });
+		form.append(submitBtn);
+		doc.body.append(form);
+
+		let clicks = 0;
+		let submits = 0;
+		submitBtn.addEventListener('click', () => {
+			clicks++;
+		});
+		form.addEventListener('submit', () => {
+			submits++;
+		});
+
+		const guard = busyAction(submitBtn as unknown as HTMLElement, false);
+		assert.equal(submitBtn.getAttribute('aria-disabled'), null);
+
+		submitBtn.dispatch({ type: 'click', bubbles: true });
+		form.dispatch({ type: 'submit', submitter: submitBtn, bubbles: true });
+		assert.equal(clicks, 1);
+		assert.equal(submits, 1);
+
+		guard.update(true);
+		assert.equal(submitBtn.getAttribute('aria-disabled'), 'true');
+
+		const blockedClick = submitBtn.dispatch({ type: 'click', bubbles: true });
+		const blockedEnter = submitBtn.dispatch({ type: 'keydown', key: 'Enter', bubbles: true });
+		const allowedTab = submitBtn.dispatch({ type: 'keydown', key: 'Tab', bubbles: true });
+		const blockedSubmit = form.dispatch({ type: 'submit', submitter: submitBtn, bubbles: true });
+
+		assert.equal(blockedClick.defaultPrevented, true);
+		assert.equal(blockedEnter.defaultPrevented, true);
+		assert.equal(allowedTab.defaultPrevented, false);
+		assert.equal(blockedSubmit.defaultPrevented, true);
+		assert.equal(clicks, 1);
+		assert.equal(submits, 1);
+
+		guard.update(false);
+		assert.equal(submitBtn.getAttribute('aria-disabled'), null);
+		submitBtn.dispatch({ type: 'click', bubbles: true });
+		assert.equal(clicks, 2);
+
+		guard.destroy();
+	})
+);
+
+test(
+	'focusHandoff computes neighbors lazily at unmount with zero getComputedStyle calls on focusin/click across 85 sites',
+	withMockDOM(async (doc, win) => {
+		const main = doc.el('main', { id: 'kitchen-content', tabindex: '-1' });
+		doc.body.append(main);
+
+		const list = doc.el('div', { class: 'pantry-list' });
+		main.append(list);
+		const handoffs: Array<{ destroy: () => void }> = [];
+		const removeButtons: MockElement[] = [];
+
+		for (let i = 0; i < 85; i++) {
+			const row = doc.el('div', { class: 'pantry-row' });
+			const edit = doc.el('button', { class: 'pantry-edit-button' });
+			const restock = doc.el('button', { class: 'restock-item' });
+			const remove = doc.el('button', { class: 'pantry-remove-button' });
+			row.append(edit, restock, remove);
+			list.append(row);
+			removeButtons.push(remove);
+			handoffs.push(
+				focusHandoff(remove as unknown as HTMLElement, {
+					row: '.pantry-row',
+					target: '.pantry-remove-button',
+					fallback: '#kitchen-content'
+				})
+			);
+		}
+
+		win.resetComputedStyleCalls();
+		const startMs = performance.now();
+		for (const btn of removeButtons) {
+			btn.focus();
+			btn.dispatch({ type: 'click', bubbles: true });
+		}
+		const elapsedMs = performance.now() - startMs;
+
+		assert.equal(win.computedStyleCalls, 0);
+		assert.ok(elapsedMs < 100, `Expected <100ms for 85 focusin+click cycles, took ${elapsedMs}ms`);
+		await flushMicrotasks();
+
+		win.resetComputedStyleCalls();
+		const targetBtn = removeButtons[10];
+		targetBtn.focus();
+		targetBtn.dispatch({ type: 'click', bubbles: true });
+		assert.equal(win.computedStyleCalls, 0);
+
+		targetBtn.parentElement!.remove();
+		handoffs[10].destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, removeButtons[11]);
+		assert.ok(
+			win.computedStyleCalls <= 6,
+			`Expected lazy neighbor check (<= 6 style reads), got ${win.computedStyleCalls}`
+		);
+
+		const toolbar = doc.el('div', { class: 'toolbar' });
+		const beforeBtn = doc.el('button', { class: 'before-btn' });
+		const transientWrap = doc.el('span');
+		const transientBtn = doc.el('button', { class: 'transient-btn' });
+		transientWrap.append(transientBtn);
+		const afterBtn = doc.el('button', { class: 'after-btn' });
+		toolbar.append(beforeBtn, transientWrap, afterBtn);
+		main.append(toolbar);
+
+		const transientHandoff = focusHandoff(transientBtn as unknown as HTMLElement);
+		transientBtn.focus();
+		transientBtn.dispatch({ type: 'click', bubbles: true });
+		transientWrap.remove();
+		transientHandoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, afterBtn);
+
+		const tailWrap = doc.el('span');
+		const tailBtn = doc.el('button', { class: 'tail-btn' });
+		tailWrap.append(tailBtn);
+		toolbar.append(tailWrap);
+		const tailHandoff = focusHandoff(tailBtn as unknown as HTMLElement);
+		tailBtn.focus();
+		tailWrap.remove();
+		tailHandoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, afterBtn);
+
+		const midBtn = doc.el('button', { class: 'mid-btn' });
+		toolbar.insertBefore(midBtn, toolbar.children[1] ?? null);
+		const midHandoff = focusHandoff(midBtn as unknown as HTMLElement);
+		midBtn.focus();
+		midBtn.dispatch({ type: 'click', bubbles: true });
+		const replacementBtn = doc.el('button', { class: 'replacement-btn' });
+		const midIdx = toolbar.children.indexOf(midBtn);
+		midBtn.remove();
+		midHandoff.destroy();
+		toolbar.insertBefore(replacementBtn, toolbar.children[midIdx] ?? null);
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, replacementBtn);
+
+		for (const h of handoffs) h.destroy();
+	})
+);
+
+test(
+	'focusHandoff moves focus on paired Edit/Done toggle, inert row deletion, and async unmount',
+	withMockDOM(async (doc) => {
+		const main = doc.el('main', { id: 'kitchen-content', tabindex: '-1' });
+		const list = doc.el('div');
+		const addInput = doc.el('input', { class: 'add-shopping' });
+		main.append(list, addInput);
+		doc.body.append(main);
+
+		// 1. Shopping Edit -> input.shopping-name
+		const row1 = doc.el('div', { class: 'shopping-row' });
+		const editBtn = doc.el('button', { class: 'edit-btn' });
+		const remove1 = doc.el('button', { class: 'icon-button' });
+		row1.append(editBtn, remove1);
+
+		const row2 = doc.el('div', { class: 'shopping-row' });
+		const remove2 = doc.el('button', { class: 'icon-button' });
+		row2.append(remove2);
+		list.append(row1, row2);
+
+		const editHandoff = focusHandoff(editBtn as unknown as HTMLElement, {
+			within: '.shopping-row',
+			target: 'input.shopping-name'
+		});
+		editBtn.focus();
+		editBtn.dispatch({ type: 'click', bubbles: true });
+		editBtn.remove();
+		editHandoff.destroy();
+		const nameInput = doc.el('input', { class: 'shopping-name' });
+		row1.insertBefore(nameInput, row1.firstChild);
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, nameInput);
+
+		// 2. Outgoing animation setting row1.inert = true focuses neighbor row2 remove button
+		const remove1Handoff = focusHandoff(remove1 as unknown as HTMLElement, {
+			row: '.shopping-row',
+			target: ':scope > .icon-button',
+			fallback: 'input.add-shopping'
+		});
+		remove1.focus();
+		remove1.dispatch({ type: 'click', bubbles: true });
+		row1.inert = true;
+		doc.activeElement = doc.body;
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, remove2);
+		remove1Handoff.destroy();
+
+		// 3. Deleting last row2 focuses fallback addInput
+		row1.remove();
+		const remove2Handoff = focusHandoff(remove2 as unknown as HTMLElement, {
+			row: '.shopping-row',
+			target: ':scope > .icon-button',
+			fallback: 'input.add-shopping'
+		});
+		remove2.focus();
+		remove2.dispatch({ type: 'click', bubbles: true });
+		row2.remove();
+		remove2Handoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, addInput);
+
+		// 4. Async unmount without click (e.g., ButlerChat Stop reply finishing) focuses #butler-message
+		const chatDialog = doc.el('div', { id: 'butler-panel', tabindex: '-1', role: 'dialog' });
+		const messageBox = doc.el('textarea', { id: 'butler-message' });
+		const stopBtn = doc.el('button');
+		chatDialog.append(messageBox, stopBtn);
+		doc.body.append(chatDialog);
+
+		const stopHandoff = focusHandoff(stopBtn as unknown as HTMLElement, {
+			target: '#butler-message'
+		});
+		stopBtn.focus();
+		stopBtn.remove();
+		stopHandoff.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, messageBox);
+	})
+);
+
+test(
+	'compiled ButlerChat.svelte restores launcher focus across close/toggle and skips inert wrappers',
+	withMockDOM(async (doc) => {
+		const rawButler = readFileSync('src/lib/components/ButlerChat.svelte', 'utf8');
+		const scriptStart = rawButler.indexOf('<script lang="ts">');
+		const scriptEnd = rawButler.indexOf('</script>', scriptStart);
+		const hookedButlerScript =
+			rawButler.slice(scriptStart, scriptEnd) +
+			`
+	(globalThis as any).__onButlerInit?.({
+		get open() { return open; },
+		set open(value: boolean) { open = value; },
+		set launcher(el: HTMLButtonElement | undefined) { launcher = el; },
+		set input(el: HTMLTextAreaElement | undefined) { input = el; },
+		close,
+		toggle
+	});
+</script>`;
+		const butlerJs = ts.transpileModule(
+			compile(hookedButlerScript, {
+				filename: 'src/lib/components/ButlerChat.svelte',
+				generate: 'client'
+			}).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+
+		const noop = () => {};
+		const iconProxy = new Proxy({}, { get: () => noop });
+		const modMap: Record<string, unknown> = {
+			svelte: {
+				...svelte,
+				onDestroy: () => {},
+				tick: () => new Promise<void>((resolve) => queueMicrotask(resolve))
+			},
+			'svelte/internal/client': svelteInternalClient,
+			'svelte/internal/disclose-version': {},
+			'@lucide/svelte': iconProxy,
+			'./BasilAvatar.svelte': { default: noop },
+			'./ChatMarkdown.svelte': { default: noop },
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/components/DialogCloseButton.svelte': { default: noop },
+			'#lib/components/ToggleButton.svelte': { default: noop },
+			'#lib/ai-continuation.ts': aiContinuationMod,
+			'#lib/butler-actions.ts': butlerActionsMod,
+			'#lib/butler-chat.ts': butlerChatMod,
+			'#lib/focus.ts': focusMod
+		};
+
+		let butlerApi!: {
+			open: boolean;
+			launcher: HTMLButtonElement | undefined;
+			input: HTMLTextAreaElement | undefined;
+			close: () => Promise<void>;
+			toggle: () => Promise<void>;
+		};
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected ButlerChat dependency ${id}`);
+			},
+			window: globalThis.window,
+			document: globalThis.document,
+			AbortController,
+			Object,
+			Array,
+			Error,
+			Map,
+			Set,
+			Math,
+			JSON,
+			String,
+			Boolean,
+			Promise,
+			setTimeout,
+			clearTimeout
+		};
+		sandbox.globalThis = sandbox;
+		sandbox.__onButlerInit = (api: typeof butlerApi) => {
+			butlerApi = api;
+		};
+		runInNewContext(butlerJs, sandbox);
+
+		const kitchen = dataMod.createNewUserState();
+		const dispose = svelteInternalClient.effect_root(() => {
+			exports.default(null, {
+				get kitchen() {
+					return kitchen;
+				},
+				owner: 'u1:h1',
+				request: async () => ({ reply: 'Hello', commands: [] }),
+				apply: () => JSON.stringify(kitchen)
+			});
+		});
+		try {
+			await flushMicrotasks();
+
+			const wrapper = doc.el('div');
+			const launcher = doc.el('button', { class: 'butler-launcher' });
+			const input = doc.el('textarea', { id: 'butler-message' });
+			wrapper.append(launcher);
+			doc.body.append(wrapper);
+
+			butlerApi.launcher = launcher as unknown as HTMLButtonElement;
+			butlerApi.input = input as unknown as HTMLTextAreaElement;
+
+			// 1. toggle() opens panel and focuses #butler-message
+			const panel1 = doc.el('div', { id: 'butler-panel', tabindex: '-1' });
+			panel1.append(input);
+			doc.body.append(panel1);
+			await butlerApi.toggle();
+			assert.equal(butlerApi.open, true);
+			assert.equal(doc.activeElement, input);
+
+			// 2. close() explicitly restores focus to launcher even if opened while focus was elsewhere
+			const trap1 = focusTrap(panel1 as unknown as HTMLElement, {
+				returnFocus: () => launcher as unknown as HTMLElement
+			});
+			await flushMicrotasks();
+			await butlerApi.close();
+			panel1.remove();
+			trap1.destroy();
+			await flushMicrotasks();
+			assert.equal(butlerApi.open, false);
+			assert.equal(doc.activeElement, launcher);
+			assert.equal(launcher.lastFocusOptions?.preventScroll, true);
+
+			// 3. toggle() while open delegates to close() and restores launcher focus
+			doc.body.append(panel1);
+			await butlerApi.toggle();
+			assert.equal(butlerApi.open, true);
+			await butlerApi.toggle();
+			assert.equal(butlerApi.open, false);
+			assert.equal(doc.activeElement, launcher);
+
+			// 4. Chained modal setting wrapper.inert = true prevents close() from stealing focus
+			await butlerApi.toggle();
+			const modalInput = doc.el('input', { id: 'auth-email' });
+			const authDialog = doc.el('div', { tabindex: '-1' });
+			authDialog.append(modalInput);
+			doc.body.append(authDialog);
+			wrapper.inert = true;
+			modalInput.focus();
+			await butlerApi.close();
+			await flushMicrotasks();
+			assert.equal(doc.activeElement, modalInput);
+		} finally {
+			dispose();
+		}
+	})
+);
+
+test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a time across overlays, mobileNav, and inline edits', async () => {
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedScript =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+	(globalThis as any).__onPageEscapeInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: AppState) { kitchen = v; },
+		get page() { return page; },
+		set page(v: string) { page = v; },
+		get modal() { return modal; },
+		set modal(v: string) { modal = v; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(v: string) { resumeDialog = v; },
+		get editingRecipe() { return editingRecipe; },
+		set editingRecipe(v: Recipe | null) { editingRecipe = v; },
+		get editingRecipeMode() { return editingRecipeMode; },
+		set editingRecipeMode(v: 'create' | 'edit') { editingRecipeMode = v; },
+		get selected() { return selected; },
+		set selected(v: Recipe | null) { selected = v; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
+		set butlerChat(v: any) { butlerChat = v; },
+		get mobileNav() { return mobileNav; },
+		set mobileNav(v: boolean) { mobileNav = v; },
+		get pantryDraft() { return pantryDraft; },
+		set pantryDraft(v: any) { pantryDraft = v; },
+		get editingShoppingId() { return editingShoppingId; },
+		set editingShoppingId(v: string) { editingShoppingId = v; },
+		handleWindowKeydown
+	});
+</script>`;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedScript, { filename: 'src/routes/+page.svelte', generate: 'client' }).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const noop = () => {};
+	const iconProxy = new Proxy({}, { get: () => noop });
+	const store = new Map<string, string>();
+	const storage = {
+		getItem: (k: string) => store.get(k) ?? null,
+		setItem: (k: string, v: string) => void store.set(k, v),
+		removeItem: (k: string) => void store.delete(k),
+		clear: () => store.clear()
+	};
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteInternalClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/components/ModalDialog.svelte': { default: noop },
+		'#lib/components/DialogCloseButton.svelte': { default: noop },
+		'#lib/components/BasilAvatar.svelte': { default: noop },
+		'#lib/components/MobileDrawer.svelte': { default: noop },
+		'#lib/components/FormField.svelte': { default: noop },
+		'#lib/components/RecipeDetail.svelte': { default: noop },
+		'#lib/components/ButlerChat.svelte': { default: noop },
+		'#lib/components/RecipeEditor.svelte': { default: noop },
+		'#lib/components/SyncStatus.svelte': { default: noop },
+		'#lib/components/ToggleButton.svelte': { default: noop },
+		'#lib/components/DisclosureButton.svelte': { default: noop },
+		'#lib/components/AIConnection.svelte': { default: noop },
+		'#lib/components/VoiceSettings.svelte': { default: noop },
+		'#lib/components/RecipeImport.svelte': {
+			default: noop,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+
+	let api!: {
+		kitchen: AppState;
+		page: string;
+		modal: string;
+		resumeDialog: string;
+		editingRecipe: Recipe | null;
+		editingRecipeMode: 'create' | 'edit';
+		selected: Recipe | null;
+		selectedMealServings: number | undefined;
+		butlerOpen: boolean;
+		butlerChat: { close: () => Promise<void> } | undefined;
+		mobileNav: boolean;
+		pantryDraft: unknown;
+		editingShoppingId: string;
+		handleWindowKeydown: (e: KeyboardEvent) => void;
+	};
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected +page dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		CSS: { escape: (v: string) => String(v) },
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: storage,
+		navigator: { onLine: true },
+		document: { querySelector: () => null },
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {}
+		},
+		fetch: async () =>
+			new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPageEscapeInit = (instance: typeof api) => {
+		api = instance;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+	const dispose = svelteInternalClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	const pressEscape = (defaultPrevented = false) => {
+		let prevented = defaultPrevented;
+		const event = {
+			key: 'Escape',
+			get defaultPrevented() {
+				return prevented;
+			},
+			preventDefault() {
+				prevented = true;
+			}
+		} as unknown as KeyboardEvent;
+		api.handleWindowKeydown(event);
+		return prevented;
+	};
+
+	try {
+		const sampleRecipe = dataMod.seedRecipes[0];
+
+		// 1. defaultPrevented Escape (e.g. open SearchPicker listbox) leaves modal and mobileNav untouched.
+		api.mobileNav = true;
+		api.modal = 'settings';
+		pressEscape(true);
+		assert.equal(api.mobileNav, true);
+		assert.equal(api.modal, 'settings');
+
+		// 2. Window Escape steps modal through resumeDialog ('settings' -> 'import' -> '') one layer at a time while preserving underlying mobileNav.
+		api.resumeDialog = 'import';
+		api.modal = 'settings';
+		api.mobileNav = true;
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.mobileNav, true);
+
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.modal, '');
+		assert.equal(api.mobileNav, true);
+
+		// 3. Window Escape with modal layered over editingRecipe + mobileNav dismisses modal first, then editingRecipe, then mobileNav.
+		api.modal = 'settings';
+		api.editingRecipe = structuredClone(sampleRecipe);
+		api.editingRecipeMode = 'create';
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.modal, '');
+		assert.equal(api.editingRecipe?.id, sampleRecipe.id);
+		assert.equal(api.editingRecipeMode, 'create');
+		assert.equal(api.mobileNav, true);
+
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.editingRecipe, null);
+		assert.equal(api.editingRecipeMode, 'edit');
+		assert.equal(api.mobileNav, true);
+
+		// 4. Window Escape with selected + mobileNav dismisses selected first and resets selectedMealServings.
+		api.selected = structuredClone(sampleRecipe);
+		api.selectedMealServings = 6;
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.selected, null);
+		assert.equal(api.selectedMealServings, undefined);
+		assert.equal(api.mobileNav, true);
+
+		// 5. Window Escape with butlerOpen + mobileNav closes ButlerChat first while keeping mobileNav open.
+		let butlerClosed = 0;
+		api.butlerChat = {
+			close: async () => {
+				butlerClosed += 1;
+				api.butlerOpen = false;
+			}
+		};
+		api.butlerOpen = true;
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(butlerClosed, 1);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+
+		// 5b. Window Escape before ButlerChat loads dismisses the fallback Basil panel while keeping mobileNav open.
+		api.butlerChat = undefined;
+		api.butlerOpen = true;
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+
+		// 6. Window Escape with mobileNav + pantryDraft clears mobileNav first; next Escape cancels pantryDraft.
+		const pantryItem = api.kitchen.pantry[0];
+		api.pantryDraft = {
+			id: pantryItem.id,
+			quantity: pantryItem.quantity,
+			unit: pantryItem.unit,
+			category: pantryItem.category,
+			expires: pantryItem.expires ?? ''
+		};
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.mobileNav, false);
+		assert.notEqual(api.pantryDraft, null);
+
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.pantryDraft, null);
+
+		// 7. Window Escape on shopping page cancels active inline shopping edit and calls preventDefault().
+		api.page = 'shopping';
+		api.editingShoppingId = 'shop-1';
+		const prevented = pressEscape();
+		await flushMicrotasks();
+		assert.equal(prevented, true);
+		assert.equal(api.editingShoppingId, '');
+	} finally {
+		dispose();
+	}
+});
