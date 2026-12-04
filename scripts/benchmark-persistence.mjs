@@ -527,7 +527,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		for (let i = 0; i < 80; i += 1) {
 			try {
 				const ready = await evaluate(
-					`Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme)`
+					`Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme === 'Saffron')`
 				);
 				if (ready) break;
 			} catch (err) {
@@ -716,7 +716,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		for (let i = 0; i < 80; i += 1) {
 			try {
 				const ready = await evaluate(
-					`!window.__beforeReload && Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme)`
+					`!window.__beforeReload && Boolean(document.querySelector('button.top-avatar')?.textContent?.includes('Account settings') && document.documentElement.dataset.theme === 'Saffron')`
 				);
 				if (ready) break;
 			} catch {}

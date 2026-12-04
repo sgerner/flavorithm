@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
+import * as svelte from 'svelte';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
 import {
 	createKitchenPersistence,
@@ -8,9 +14,14 @@ import {
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
 import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
-import { validateKitchenState } from '../src/lib/state-schema.ts';
+import { appStateSchema, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
-import { jsonEqual, mergeKitchenStates, type KitchenTransport } from '../src/lib/offline-sync.ts';
+import {
+	jsonEqual,
+	mergeKitchenStates,
+	writePendingJournal,
+	type KitchenTransport
+} from '../src/lib/offline-sync.ts';
 
 function requireValidState(state: AppState): AppState {
 	const parsed = validateKitchenState(state);
@@ -1922,6 +1933,1393 @@ test('visibilitychange and pageshow re-stage when a woken peer durable slot is g
 	onPageShow();
 	assert.equal(storage.getItem(journalKeyA), null);
 	assert.equal(tabA.statuses.at(-1)?.pending, false);
+});
+
+function measureRefreshWork(fn: () => void): {
+	safeParses: number;
+	clones: number;
+	elapsedMs: number;
+} {
+	const originalSafeParse = appStateSchema.safeParse;
+	const originalStructuredClone = globalThis.structuredClone;
+	let safeParses = 0;
+	let clones = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
+		safeParses += 1;
+		return originalSafeParse.apply(appStateSchema, args);
+	}) as typeof originalSafeParse;
+	globalThis.structuredClone = (<T>(value: T, options?: StructuredSerializeOptions): T => {
+		clones += 1;
+		return originalStructuredClone(value, options);
+	}) as typeof structuredClone;
+	const start = performance.now();
+	try {
+		fn();
+	} finally {
+		appStateSchema.safeParse = originalSafeParse;
+		globalThis.structuredClone = originalStructuredClone;
+	}
+	return { safeParses, clones, elapsedMs: performance.now() - start };
+}
+
+test('idle refreshLease ticks run zero safeParse and structuredClone calls across single-writer, multi-writer, and foldedFrom states', () => {
+	let clock = 10_000;
+	const user = makeUser('idle-u', 'idle-h');
+	const largeBase = createNewUserState();
+	largeBase.recipes = Array.from({ length: MAX_RECIPES }, (_, index) => ({
+		...structuredClone(seedRecipes[index % seedRecipes.length]),
+		id: `bench-r-${index}`
+	}));
+	largeBase.pantry = [
+		{ id: 'flour', name: 'flour', quantity: 10, unit: 'cup', category: 'Pantry' }
+	];
+	const storage = memoryStorage();
+
+	// 1. Single-writer idle ticks across 66 session checks (33 minutes at 30s intervals).
+	const tabA = harness({
+		user,
+		storage,
+		writerId: 'writer-single',
+		now: () => clock,
+		leaseTtlMs: 120_000,
+		initial: largeBase
+	});
+	tabA.controller.initialize(user, largeBase, 'v1');
+	const editA = structuredClone(largeBase);
+	editA.shopping.push({
+		id: 's-a',
+		name: 'olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		checked: false
+	});
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+	// Verify stage shares the cloned record between rememberRecord and trackOwnDurable (no duplicate PendingJournalRecord clone).
+	const editA2 = structuredClone(editA);
+	editA2.shopping[0].quantity = 2;
+	tabA.state = editA2;
+	let recordCloneCount = 0;
+	const origClone = globalThis.structuredClone;
+	globalThis.structuredClone = (<T>(value: T, options?: StructuredSerializeOptions): T => {
+		if (
+			value &&
+			typeof value === 'object' &&
+			'writerId' in value &&
+			'pending' in value &&
+			'keys' in value &&
+			(value as { pending?: AppState & { local?: AppState } }).pending?.local?.shopping?.[0]
+				?.quantity === 2
+		) {
+			recordCloneCount += 1;
+		}
+		return origClone(value, options);
+	}) as typeof structuredClone;
+	try {
+		tabA.controller.stage(editA2);
+	} finally {
+		globalThis.structuredClone = origClone;
+	}
+	// 1 clone in rememberRecord (shared with trackOwnDurable) + 1 clone in after loadJournal = 2 total (down from 3).
+	assert.equal(recordCloneCount, 2);
+
+	const singleTickLatencies: number[] = [];
+	const singleIdle = measureRefreshWork(() => {
+		for (let tick = 0; tick < 66; tick += 1) {
+			clock += 30_000;
+			const t0 = performance.now();
+			tabA.controller.refreshLease();
+			singleTickLatencies.push(performance.now() - t0);
+		}
+	});
+	assert.equal(singleIdle.safeParses, 0);
+	assert.equal(singleIdle.clones, 0);
+	singleTickLatencies.sort((a, b) => a - b);
+	assert.ok(singleTickLatencies[Math.floor(singleTickLatencies.length / 2)] < 5);
+	const singleLease = JSON.parse(
+		storage.getItem('flavorithm-writer-lease:v1:writer-single') || 'null'
+	);
+	assert.equal(singleLease?.expiresAt, clock + 120_000);
+
+	tabA.controller.invalidateStorageSnapshot('unrelated-preference');
+	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
+	tabA.controller.invalidateStorageSnapshot(null);
+	assert.ok(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses > 0);
+	assert.equal(measureRefreshWork(() => tabA.controller.refreshLease()).safeParses, 0);
+
+	// If confirmedKey raw JSON changes without acknowledging tabA (same etag, disjoint baseline rewrite),
+	// refreshLease revalidates once via unfolded and refreshes confirmedRaw/verifiedKeys for subsequent idle ticks.
+	const confirmedStorageKey = `flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`;
+	storage.setItem(
+		confirmedStorageKey,
+		JSON.stringify({
+			userId: user.id,
+			householdId: user.householdId,
+			state: largeBase,
+			etag: 'v1',
+			updatedAt: clock + 1
+		})
+	);
+	const unfoldedRefreshOnce = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(unfoldedRefreshOnce.safeParses > 0);
+	const afterUnfoldedRefresh = measureRefreshWork(() => {
+		for (let tick = 0; tick < 10; tick += 1) {
+			clock += 30_000;
+			tabA.controller.refreshLease();
+		}
+	});
+	assert.equal(afterUnfoldedRefresh.safeParses, 0);
+	assert.equal(afterUnfoldedRefresh.clones, 0);
+
+	// 2. Multi-writer state: 8 concurrent writers holding 250-recipe snapshots and active foreign leases.
+	for (let peerIdx = 1; peerIdx <= 7; peerIdx += 1) {
+		const peerWriterId = `writer-peer-${peerIdx}`;
+		const peerLocal = structuredClone(largeBase);
+		peerLocal.shopping.push({
+			id: `s-peer-${peerIdx}`,
+			name: `item-${peerIdx}`,
+			quantity: peerIdx,
+			unit: 'bag',
+			checked: false
+		});
+		writePendingJournal(storage, {
+			userId: user.id,
+			householdId: user.householdId,
+			base: largeBase,
+			local: peerLocal,
+			etag: 'v1',
+			createdAt: clock + peerIdx,
+			updatedAt: clock + peerIdx,
+			writerId: peerWriterId,
+			writeId: `w-peer-${peerIdx}`
+		});
+		storage.setItem(
+			`flavorithm-writer-lease:v1:${peerWriterId}`,
+			JSON.stringify({
+				ownerId: `foreign-owner-${peerIdx}`,
+				updatedAt: clock,
+				expiresAt: clock + 10_000_000
+			})
+		);
+	}
+	// First tick after sibling slots appear invalidates the fast path once and reconciles all 7 sibling writes;
+	// subsequent 66 idle ticks (even as foreign writer leases renew) run 0 safeParse and 0 structuredClone calls.
+	const initialMultiReconcile = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(initialMultiReconcile.safeParses > 0);
+	assert.equal(tabA.controller.snapshot()?.local.shopping.length, 8);
+
+	const multiIdle = measureRefreshWork(() => {
+		for (let tick = 0; tick < 66; tick += 1) {
+			clock += 30_000;
+			storage.setItem(
+				'flavorithm-writer-lease:v1:writer-peer-1',
+				JSON.stringify({
+					ownerId: 'foreign-owner-1',
+					updatedAt: clock,
+					expiresAt: clock + 10_000_000
+				})
+			);
+			tabA.controller.refreshLease();
+		}
+	});
+	assert.equal(multiIdle.safeParses, 0);
+	assert.equal(multiIdle.clones, 0);
+
+	// 3. Multi-hop foldedFrom state (tabFoldA -> tabFoldB -> tabFoldC) plus unflattened intermediate chain.
+	const foldStorage = memoryStorage();
+	let foldClock = 5_000;
+	const base = createNewUserState();
+	const tabFoldA = harness({
+		user,
+		storage: foldStorage,
+		writerId: 'fold-a',
+		now: () => foldClock,
+		leaseTtlMs: 120_000
+	});
+	tabFoldA.controller.initialize(user, base, 'v1');
+	const foldEditA = structuredClone(base);
+	foldEditA.shopping.push({ id: 'fa', name: 'apples', quantity: 3, unit: 'piece', checked: false });
+	tabFoldA.state = foldEditA;
+	tabFoldA.controller.stage(foldEditA);
+
+	foldClock += 150_000;
+	const tabFoldB = harness({
+		user,
+		storage: foldStorage,
+		writerId: 'fold-b',
+		now: () => foldClock,
+		leaseTtlMs: 120_000
+	});
+	assert.equal(tabFoldB.controller.restore(user), true);
+	const foldEditB = structuredClone(tabFoldB.state);
+	foldEditB.shopping.push({ id: 'fb', name: 'berries', quantity: 1, unit: 'box', checked: false });
+	tabFoldB.state = foldEditB;
+	tabFoldB.controller.stage(foldEditB);
+	tabFoldB.controller.releaseLease();
+
+	foldClock += 1_000;
+	const tabFoldC = harness({
+		user,
+		storage: foldStorage,
+		writerId: 'fold-c',
+		now: () => foldClock,
+		leaseTtlMs: 120_000
+	});
+	assert.equal(tabFoldC.controller.restore(user), true);
+	const foldEditC = structuredClone(tabFoldC.state);
+	foldEditC.shopping.push({
+		id: 'fc',
+		name: 'carrots',
+		quantity: 2,
+		unit: 'bunch',
+		checked: false
+	});
+	tabFoldC.state = foldEditC;
+	tabFoldC.controller.stage(foldEditC);
+
+	// First wake refreshLease after compaction parses once and caches carrier slot 'fold-c'.
+	const firstFoldWake = measureRefreshWork(() => {
+		tabFoldA.controller.refreshLease();
+	});
+	assert.ok(firstFoldWake.safeParses > 0);
+	assert.equal(
+		foldStorage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:fold-a`
+		),
+		null
+	);
+
+	// Subsequent idle ticks on folded state run zero safeParse and zero structuredClone calls,
+	// even when foreign leases renew or a different household writes to storage.
+	const otherHouseholdTemplate = structuredClone(base);
+	otherHouseholdTemplate.pantry.push({
+		id: 'unrel',
+		name: 'salt',
+		quantity: 1,
+		unit: 'tsp',
+		category: 'Pantry'
+	});
+	const foldedIdle = measureRefreshWork(() => {
+		for (let tick = 0; tick < 66; tick += 1) {
+			foldClock += 30_000;
+			otherHouseholdTemplate.pantry[0].quantity = tick + 1;
+			foldStorage.setItem(
+				`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:other-household:peer`,
+				JSON.stringify({
+					userId: user.id,
+					householdId: 'other-household',
+					base,
+					local: otherHouseholdTemplate,
+					etag: 'v1',
+					createdAt: foldClock,
+					updatedAt: foldClock,
+					writerId: 'peer',
+					writeId: `w-other-${tick}`
+				})
+			);
+			tabFoldA.controller.refreshLease();
+		}
+	});
+	assert.equal(foldedIdle.safeParses, 0);
+	assert.equal(foldedIdle.clones, 0);
+
+	// Conversely, when a same-household sibling writes a pending slot, storage invalidates the fast path,
+	// reconciles the pending sibling write alongside the folded carrier, and re-caches for subsequent idle ticks.
+	writePendingJournal(foldStorage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local: otherHouseholdTemplate,
+		etag: 'v1',
+		createdAt: foldClock + 5,
+		updatedAt: foldClock + 5,
+		writerId: 'same-household-sibling',
+		writeId: 'w-sib-1'
+	});
+	const siblingInvalidated = measureRefreshWork(() => {
+		tabFoldA.controller.refreshLease();
+	});
+	assert.ok(siblingInvalidated.safeParses > 0);
+	assert.deepEqual(
+		tabFoldA.controller
+			.snapshot()
+			?.local.shopping.map((item) => item.id)
+			.sort(),
+		['fa', 'fb', 'fc']
+	);
+	assert.equal(tabFoldA.controller.snapshot()?.local.pantry[0]?.id, 'unrel');
+	const postSiblingIdle = measureRefreshWork(() => {
+		for (let tick = 0; tick < 10; tick += 1) {
+			foldClock += 30_000;
+			tabFoldA.controller.refreshLease();
+		}
+	});
+	assert.equal(postSiblingIdle.safeParses, 0);
+	assert.equal(postSiblingIdle.clones, 0);
+
+	// Unflattened multi-hop foldedFrom chain (unflat-a <- unflat-b <- unflat-c where unflat-c only lists unflat-b)
+	// caches [unflat-b, unflat-c] and skips parsing on subsequent idle ticks.
+	const unflatStorage = memoryStorage();
+	const tabUnflatA = harness({
+		user,
+		storage: unflatStorage,
+		writerId: 'unflat-a',
+		now: () => foldClock,
+		leaseTtlMs: 120_000
+	});
+	tabUnflatA.controller.initialize(user, base, 'v1');
+	tabUnflatA.state = foldEditA;
+	tabUnflatA.controller.stage(foldEditA);
+	const rawSlotUnflatA = JSON.parse(
+		unflatStorage.getItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:unflat-a`
+		)!
+	);
+	unflatStorage.removeItem(
+		`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:unflat-a`
+	);
+	writePendingJournal(unflatStorage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local: foldEditB,
+		etag: 'v1',
+		createdAt: foldClock + 10,
+		updatedAt: foldClock + 10,
+		writerId: 'unflat-b',
+		writeId: 'w-ub',
+		foldedFrom: [
+			{
+				writerId: 'unflat-a',
+				writeId: rawSlotUnflatA.writeId,
+				updatedAt: rawSlotUnflatA.updatedAt,
+				createdAt: rawSlotUnflatA.createdAt
+			}
+		]
+	});
+	writePendingJournal(unflatStorage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local: foldEditC,
+		etag: 'v1',
+		createdAt: foldClock + 20,
+		updatedAt: foldClock + 20,
+		writerId: 'unflat-c',
+		writeId: 'w-uc',
+		foldedFrom: [
+			{
+				writerId: 'unflat-b',
+				writeId: 'w-ub',
+				updatedAt: foldClock + 10,
+				createdAt: foldClock + 10
+			}
+		]
+	});
+	tabUnflatA.controller.refreshLease();
+	const unflatSubsequent = measureRefreshWork(() => {
+		for (let tick = 0; tick < 10; tick += 1) {
+			foldClock += 30_000;
+			tabUnflatA.controller.refreshLease();
+		}
+	});
+	assert.equal(unflatSubsequent.safeParses, 0);
+	assert.equal(unflatSubsequent.clones, 0);
+});
+
+test('guest isolation, hidden reconcileDurable false renewal, confirmedRaw acknowledgement, and vanished-slot fallbacks', async () => {
+	let clock = 20_000;
+	const user = makeUser('edge-u', 'edge-h');
+	const base = createNewUserState();
+	const guestStorage = memoryStorage();
+
+	// 1. Guest isolation: no writer lease acquired on startup, refreshLease, releaseLease, or clearContext.
+	const guest = harness({
+		user: null,
+		storage: guestStorage,
+		writerId: 'guest-slot',
+		now: () => clock,
+		leaseTtlMs: 120_000
+	});
+	assert.equal(
+		[...guestStorage.values.keys()].filter((key) => key.startsWith('flavorithm-writer-lease:'))
+			.length,
+		0
+	);
+	const guestRefreshWork = measureRefreshWork(() => {
+		guest.controller.refreshLease();
+		guest.controller.refreshLease({ reconcileDurable: false });
+		guest.controller.releaseLease();
+		guest.controller.clearContext();
+	});
+	assert.equal(guestRefreshWork.safeParses, 0);
+	assert.equal(guestRefreshWork.clones, 0);
+	assert.equal(guestStorage.values.size, 0);
+
+	// Signing in acquires a lease; if getUser() subsequently returns null, refreshLease releases the held lease.
+	guest.user = user;
+	guest.controller.initialize(user, base, 'v1');
+	assert.equal(
+		[...guestStorage.values.keys()].filter((key) => key.startsWith('flavorithm-writer-lease:'))
+			.length,
+		1
+	);
+	guest.user = null;
+	guest.controller.refreshLease();
+	assert.equal(
+		[...guestStorage.values.keys()].filter((key) => key.startsWith('flavorithm-writer-lease:'))
+			.length,
+		0
+	);
+
+	// 2. Hidden tab { reconcileDurable: false } renews lease with zero parses/clones and defers vanished-slot recovery.
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	let currentEtag = 'v1';
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(server),
+			etag: currentEtag,
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (state: AppState) => {
+			server = requireValidState(state);
+			currentEtag = currentEtag === 'v1' ? 'v2' : 'v3';
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+	const hiddenTab = harness({
+		user,
+		storage,
+		writerId: 'hidden-writer',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	hiddenTab.controller.initialize(user, base, 'v1');
+	const hiddenEdit = structuredClone(base);
+	hiddenEdit.pantry.push({
+		id: 'lentils',
+		name: 'lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	hiddenTab.state = hiddenEdit;
+	hiddenTab.controller.stage(hiddenEdit);
+	const hiddenSlotKey = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:hidden-writer`;
+	assert.ok(storage.getItem(hiddenSlotKey));
+
+	// Keep hiddenTab alive across 3 intervals (90s > 60s TTL) while another live peer tries to compact.
+	for (let i = 0; i < 3; i += 1) {
+		clock += 30_000;
+		const work = measureRefreshWork(() => {
+			hiddenTab.controller.refreshLease({ reconcileDurable: false });
+		});
+		assert.equal(work.safeParses, 0);
+		assert.equal(work.clones, 0);
+	}
+	const peerWhileHidden = harness({
+		user,
+		storage,
+		writerId: 'peer-while-hidden',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	assert.equal(peerWhileHidden.controller.restore(user), true);
+	const peerEdit = structuredClone(peerWhileHidden.state);
+	peerEdit.shopping.push({ id: 'rice', name: 'rice', quantity: 1, unit: 'bag', checked: false });
+	peerWhileHidden.state = peerEdit;
+	peerWhileHidden.controller.stage(peerEdit);
+	assert.ok(
+		storage.getItem(hiddenSlotKey),
+		'renewed hidden-tab lease must protect its journal slot from peer compaction'
+	);
+	peerWhileHidden.controller.clearContext();
+
+	// Even if hiddenSlotKey vanishes while hidden, { reconcileDurable: false } defers re-staging until visible.
+	storage.removeItem(hiddenSlotKey);
+	clock += 30_000;
+	const deferredWork = measureRefreshWork(() => {
+		hiddenTab.controller.refreshLease({ reconcileDurable: false });
+	});
+	assert.equal(deferredWork.safeParses, 0);
+	assert.equal(deferredWork.clones, 0);
+	assert.equal(storage.getItem(hiddenSlotKey), null);
+
+	hiddenTab.controller.refreshLease({ reconcileDurable: true });
+	assert.ok(storage.getItem(hiddenSlotKey), 'visible refreshLease must re-stage vanished slot');
+
+	// 3. pagehide (releaseLease) -> pageshow (refreshLease) re-acquires lease and recovers vanished folded carrier,
+	//    while confirmedRaw mismatch acknowledges peer online sync and clears pending.
+	hiddenTab.controller.releaseLease();
+	assert.equal(storage.getItem('flavorithm-writer-lease:v1:hidden-writer'), null);
+	const pageShowIntact = measureRefreshWork(() => {
+		hiddenTab.controller.refreshLease();
+	});
+	assert.equal(pageShowIntact.safeParses, 0);
+	assert.equal(pageShowIntact.clones, 0);
+	assert.ok(storage.getItem('flavorithm-writer-lease:v1:hidden-writer'));
+
+	// Expire hiddenTab lease so folderPeer compacts it into folderPeer's carrier slot.
+	clock += 120_000;
+	const folderPeer = harness({
+		user,
+		storage,
+		writerId: 'folder-carrier',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	assert.equal(folderPeer.controller.restore(user), true);
+	const carrierState = structuredClone(folderPeer.state);
+	carrierState.shopping.push({
+		id: 'cumin',
+		name: 'cumin',
+		quantity: 1,
+		unit: 'jar',
+		checked: false
+	});
+	folderPeer.state = carrierState;
+	folderPeer.controller.stage(carrierState);
+	const carrierKey = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:folder-carrier`;
+	assert.equal(storage.getItem(hiddenSlotKey), null);
+	assert.ok(storage.getItem(carrierKey));
+
+	// Cache carrierKey on hiddenTab, then simulate carrierKey vanishing before sync: hiddenTab recovers lentils!
+	hiddenTab.controller.refreshLease();
+	const savedCarrierRaw = storage.getItem(carrierKey)!;
+	storage.removeItem(carrierKey);
+	hiddenTab.controller.releaseLease();
+	hiddenTab.controller.refreshLease();
+	assert.ok(storage.getItem('flavorithm-writer-lease:v1:hidden-writer'));
+	assert.ok(storage.getItem(hiddenSlotKey), 'vanished carrier slot must trigger re-stage on wake');
+
+	// Restore carrier state, let hiddenTab cache carrierKey again, then sync online via folderPeer:
+	// confirmedRaw mismatch triggers baseline acknowledgement and clears pending!
+	storage.removeItem(hiddenSlotKey);
+	storage.setItem(carrierKey, savedCarrierRaw);
+	hiddenTab.controller.refreshLease();
+	await folderPeer.controller.sync();
+	assert.equal(currentEtag, 'v2');
+	hiddenTab.controller.refreshLease();
+	assert.equal(storage.getItem(hiddenSlotKey), null);
+	assert.equal(hiddenTab.statuses.at(-1)?.pending, false);
+	const postAckIdle = measureRefreshWork(() => {
+		hiddenTab.controller.refreshLease();
+	});
+	assert.equal(postAckIdle.safeParses, 0);
+	assert.equal(postAckIdle.clones, 0);
+
+	// 4. Non-enumerable storage and throwing getItem fall back safely to full journal validation.
+	const backing = new Map<string, string>();
+	let throwReads = false;
+	const nonEnumerableStorage = {
+		getItem: (key: string) => {
+			if (throwReads) throw new Error('Simulated SecurityError on getItem');
+			return backing.get(key) ?? null;
+		},
+		setItem: (key: string, value: string) => {
+			backing.set(key, value);
+		},
+		removeItem: (key: string) => {
+			backing.delete(key);
+		}
+	};
+	const fallbackTab = createKitchenSync({
+		storage: nonEnumerableStorage,
+		writerId: 'non-enum',
+		now: () => clock,
+		getUser: () => user,
+		getState: () => hiddenEdit,
+		setState: () => {},
+		onStatus: () => {},
+		transport
+	});
+	fallbackTab.initialize(user, base, 'v1');
+	fallbackTab.stage(hiddenEdit);
+	const legacyPendingKey = `flavorithm-pending:${user.id}:${user.householdId}`;
+	assert.ok(backing.get(legacyPendingKey));
+
+	throwReads = true;
+	assert.doesNotThrow(() => fallbackTab.refreshLease());
+	throwReads = false;
+
+	backing.delete(legacyPendingKey);
+	fallbackTab.refreshLease();
+	assert.ok(
+		backing.get(legacyPendingKey),
+		'non-enumerable storage must fall back to full journal check and re-stage vanished legacy slot'
+	);
+});
+
+test('visibility and storage changes invalidate the fast path and reconcile pending sibling writes', async () => {
+	let clock = 5_000;
+	const user = makeUser('sib-reconcile-u', 'sib-reconcile-h');
+	const base = createNewUserState();
+	const storage = memoryStorage();
+	let server = structuredClone(base);
+	let currentEtag = 'v1';
+	let putCount = 0;
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(server),
+			etag: currentEtag,
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (state: AppState) => {
+			putCount += 1;
+			server = requireValidState(state);
+			currentEtag = `v${putCount + 1}`;
+			return { state: structuredClone(server), etag: currentEtag };
+		}
+	});
+
+	// 1. Clean signed-in tab (ownDurable === null): hidden ticks skip reconciliation, then visibilitychange -> visible
+	//    invalidates the fast path when a sibling staged a pending write and reconciles it.
+	const tabA = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-a',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	const tabB = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-b',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	tabA.controller.initialize(user, base, 'v1');
+	tabB.controller.initialize(user, base, 'v1');
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	const cleanIdle = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.equal(cleanIdle.safeParses, 0);
+	assert.equal(cleanIdle.clones, 0);
+
+	// Sibling Tab B stages an offline write while Tab A is hidden.
+	clock += 10_000;
+	const editB = structuredClone(base);
+	editB.shopping.push({
+		id: 'sib-ginger',
+		name: 'ginger',
+		quantity: 1,
+		unit: 'root',
+		checked: false
+	});
+	tabB.state = editB;
+	tabB.controller.stage(editB);
+
+	const hiddenWhileSiblingPending = measureRefreshWork(() => {
+		tabA.controller.refreshLease({ reconcileDurable: false });
+	});
+	assert.equal(hiddenWhileSiblingPending.safeParses, 0);
+	assert.equal(hiddenWhileSiblingPending.clones, 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// Becoming visible invalidates the fast path and reconciles Tab B's pending write into Tab A's status.
+	const wakeReconcileClean = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(wakeReconcileClean.safeParses > 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
+
+	// Subsequent idle ticks with Tab B's pending slot unchanged run 0 safeParse / 0 structuredClone.
+	const postSiblingCleanIdle = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.equal(postSiblingCleanIdle.safeParses, 0);
+	assert.equal(postSiblingCleanIdle.clones, 0);
+
+	// When Tab B reverts its pending write, storage change invalidates the fast path and clears Tab A's pending status.
+	clock += 5_000;
+	tabB.state = structuredClone(base);
+	tabB.controller.stage(structuredClone(base));
+	tabA.controller.refreshLease();
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// 2. Active ownDurable tab + sibling write/update + baseline acknowledgement with surviving sibling write.
+	const editA = structuredClone(base);
+	editA.pantry.push({
+		id: 'sib-chickpeas',
+		name: 'chickpeas',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	tabA.state = editA;
+	tabA.controller.stage(editA);
+
+	// Sibling Tab B stages a disjoint shopping item while Tab A is on the fast path.
+	clock += 5_000;
+	tabB.state = editB;
+	tabB.controller.stage(editB);
+	const storageChangedWithOwn = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(storageChangedWithOwn.safeParses > 0);
+	assert.equal(tabA.statuses.at(-1)?.pending, true);
+	assert.equal(tabA.controller.snapshot()?.local.pantry[0]?.id, 'sib-chickpeas');
+	assert.equal(tabA.controller.snapshot()?.local.shopping[0]?.id, 'sib-ginger');
+
+	// Sync chickpeas + ginger via Tab B, then have Tab C stage a new offline sibling write ('sib-lime')
+	// BEFORE Tab A wakes from hidden: Tab A acknowledges its own write AND still reconciles 'sib-lime'!
+	await tabB.controller.sync();
+	assert.equal(currentEtag, 'v2');
+	clock += 5_000;
+	const tabC = harness({
+		user,
+		storage,
+		writerId: 'sib-tab-c',
+		now: () => clock,
+		leaseTtlMs: 60_000,
+		transport
+	});
+	assert.equal(tabC.controller.restore(user), true);
+	const editC = structuredClone(tabC.state);
+	editC.shopping.push({
+		id: 'sib-lime',
+		name: 'lime',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	tabC.state = editC;
+	tabC.controller.stage(editC);
+
+	tabA.controller.refreshLease({ reconcileDurable: false });
+	const ackWithSurvivingSibling = measureRefreshWork(() => {
+		tabA.controller.refreshLease();
+	});
+	assert.ok(ackWithSurvivingSibling.safeParses > 0);
+	assert.equal(
+		tabA.statuses.at(-1)?.pending,
+		true,
+		'acknowledging ownDurable must still keep pending true when a sibling slot remains unsynced'
+	);
+	await tabA.controller.sync();
+	assert.deepEqual(server.shopping.map((item) => item.id).sort(), ['sib-ginger', 'sib-lime']);
+	assert.equal(tabA.statuses.at(-1)?.pending, false);
+
+	// 3. Evicted ownDurable slot while a sibling write is also pending reconciles both on wake.
+	tabB.controller.initialize(user, server, currentEtag);
+	const editA2 = structuredClone(server);
+	editA2.pantry.push({
+		id: 'sib-tahini',
+		name: 'tahini',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	tabA.state = editA2;
+	tabA.controller.stage(editA2);
+
+	clock += 5_000;
+	const editB2 = structuredClone(server);
+	editB2.shopping.push({
+		id: 'sib-parsley',
+		name: 'parsley',
+		quantity: 1,
+		unit: 'bunch',
+		checked: false
+	});
+	tabB.state = editB2;
+	tabB.controller.stage(editB2);
+
+	const slotAKey = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:sib-tab-a`;
+	storage.removeItem(slotAKey);
+	tabA.controller.refreshLease();
+	assert.ok(
+		storage.getItem(slotAKey),
+		'vanished ownDurable slot must be re-staged alongside sibling'
+	);
+	await tabA.controller.sync();
+	assert.deepEqual(server.pantry.map((item) => item.id).sort(), ['sib-chickpeas', 'sib-tahini']);
+	assert.deepEqual(server.shopping.map((item) => item.id).sort(), [
+		'sib-ginger',
+		'sib-lime',
+		'sib-parsley'
+	]);
+});
+
+test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recovery untouched, and reconciles sibling writes on visibility change', async () => {
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const scriptEnd =
+		rawPageSource.indexOf('</script>', rawPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
+	const hookedScript =
+		rawPageSource.slice(0, instanceEnd) +
+		`\n;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });\n` +
+		rawPageSource.slice(instanceEnd, scriptEnd);
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedScript, {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const noopComponent = Object.assign(() => {}, { __esModule: true, default: () => {} });
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	function mountPageHarness(opts: {
+		onLine: boolean;
+		fetch: typeof fetch;
+		initialVisibility?: 'visible' | 'hidden';
+	}) {
+		const storage = memoryStorage();
+		const sessionStore = memoryStorage();
+		const windowListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+		const documentListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+		const intervals: Array<() => void> = [];
+		const mountCallbacks: Array<() => void | (() => void)> = [];
+		let visibilityState: 'visible' | 'hidden' = opts.initialVisibility ?? 'visible';
+		let pageApi!: {
+			readonly user: User | null;
+			readonly syncReady: boolean;
+			readonly pendingSync: boolean;
+			seedVerifiedTab: (nextUser: User, nextState: AppState) => void;
+			stageOffline: (next: AppState) => void;
+		};
+
+		const customSvelte = {
+			...svelte,
+			onMount: (fn: () => void | (() => void)) => {
+				mountCallbacks.push(fn);
+			}
+		};
+		const exports: { default?: (...args: unknown[]) => unknown } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id === 'svelte') return customSvelte;
+				if (id === 'svelte/internal/client') return svelteClient;
+				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations') {
+					return {};
+				}
+				if (id === '@lucide/svelte') return iconProxy;
+				if (id === '#lib/focus.ts') {
+					return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
+				}
+				if (id === '#lib/motion.ts') {
+					return {
+						backdropMotion: () => ({}),
+						dialogMotion: () => ({}),
+						revealMotion: () => ({}),
+						fadeMotion: () => ({}),
+						motionDuration: () => 0,
+						prefersReducedMotion: () => true
+					};
+				}
+				if (id === '#lib/components/RecipeImport.svelte') {
+					const importMod = nodeRequire('#lib/import-session.ts');
+					return {
+						__esModule: true,
+						default: noopComponent,
+						emptyImportSession: importMod.emptyImportSession
+					};
+				}
+				if (id.endsWith('.svelte')) return noopComponent;
+				return nodeRequire(id);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			Promise,
+			URL,
+			Response,
+			Request,
+			Headers,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			queueMicrotask,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval: (fn: () => void) => {
+				intervals.push(fn);
+				return intervals.length;
+			},
+			clearInterval: () => {},
+			localStorage: storage,
+			sessionStorage: sessionStore,
+			navigator: { onLine: opts.onLine },
+			document: {
+				get visibilityState() {
+					return visibilityState;
+				},
+				documentElement: { dataset: {}, classList: { toggle: () => {} } },
+				querySelector: () => null,
+				getElementById: () => null,
+				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+					documentListeners.get(type)!.add(fn);
+				},
+				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					documentListeners.get(type)?.delete(fn);
+				}
+			},
+			window: {
+				localStorage: storage,
+				sessionStorage: sessionStore,
+				location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
+				history: { replaceState: () => {} },
+				scrollTo: () => {},
+				setInterval: (fn: () => void) => {
+					intervals.push(fn);
+					return intervals.length;
+				},
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				}),
+				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+					windowListeners.get(type)!.add(fn);
+				},
+				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					windowListeners.get(type)?.delete(fn);
+				}
+			},
+			fetch: opts.fetch
+		};
+		sandbox.globalThis = sandbox;
+		sandbox.__capturePageSync = (captured: typeof pageApi) => {
+			pageApi = captured;
+		};
+		runInNewContext(clientScriptJs, sandbox);
+		const cleanups: Array<() => void> = [];
+		const dispose = svelteClient.effect_root(() => {
+			exports.default!(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+			for (const fn of mountCallbacks) {
+				const cleanup = fn();
+				if (typeof cleanup === 'function') cleanups.push(cleanup);
+			}
+		});
+		return {
+			storage,
+			intervals,
+			pageApi,
+			setVisibility: (next: 'visible' | 'hidden') => {
+				visibilityState = next;
+			},
+			emitWindow: (type: string) => {
+				for (const fn of windowListeners.get(type) ?? []) fn({ preventDefault: () => {} });
+			},
+			emitDocument: (type: string) => {
+				for (const fn of documentListeners.get(type) ?? []) fn();
+			},
+			cleanup: () => {
+				for (const fn of cleanups) fn();
+				dispose();
+			}
+		};
+	}
+
+	// Case 1: Uncached offline guest fails /api/auth, calls clearContext(), and never acquires or refreshes leases.
+	const guestMount = mountPageHarness({
+		onLine: false,
+		fetch: async () => {
+			throw new Error('Offline');
+		}
+	});
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(guestMount.pageApi.user, null);
+		assert.equal(
+			[...guestMount.storage.values.keys()].filter((k) => k.startsWith('flavorithm-writer-lease:'))
+				.length,
+			0
+		);
+		assert.equal(guestMount.intervals.length, 1);
+		const guestTickWork = measureRefreshWork(() => {
+			guestMount.intervals[0]();
+			guestMount.emitDocument('visibilitychange');
+			guestMount.emitWindow('pageshow');
+		});
+		assert.equal(guestTickWork.safeParses, 0);
+		assert.equal(guestTickWork.clones, 0);
+		assert.equal(
+			[...guestMount.storage.values.keys()].filter((k) => k.startsWith('flavorithm-writer-lease:'))
+				.length,
+			0
+		);
+	} finally {
+		guestMount.cleanup();
+	}
+
+	// Case 2: Signed-in mount passes { reconcileDurable: false } while hidden and reconciles when visible.
+	const user = makeUser('page-u', 'page-h');
+	const base = createNewUserState();
+	const authedMount = mountPageHarness({
+		onLine: true,
+		fetch: async (input) => {
+			const pathname =
+				input instanceof URL
+					? input.pathname
+					: new URL(typeof input === 'string' ? input : input.url, 'http://127.0.0.1:5173')
+							.pathname;
+			if (pathname === '/api/auth') {
+				return new Response(JSON.stringify({ user, authMode: 'local', capabilities: {} }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (pathname === '/api/state') {
+				return new Response(
+					JSON.stringify({ state: base, userId: user.id, householdId: user.householdId }),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: '"v1"' } }
+				);
+			}
+			return new Response(JSON.stringify({ available: false, connected: false, accounts: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(authedMount.pageApi.user?.id, user.id);
+		assert.equal(authedMount.pageApi.syncReady, true);
+
+		const edited = structuredClone(base);
+		edited.shopping.push({
+			id: 'page-s1',
+			name: 'basil',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false
+		});
+		authedMount.pageApi.stageOffline(edited);
+
+		const journalKeys = [...authedMount.storage.values.keys()].filter((k) =>
+			k.startsWith('flavorithm-pending-journal:')
+		);
+		assert.equal(journalKeys.length, 1);
+		const slotKey = journalKeys[0];
+
+		// Remove own slot and add a pending sibling slot while hidden: 30s timer renews lease with { reconcileDurable: false }
+		// and defers re-staging and sibling reconciliation until visible.
+		authedMount.setVisibility('hidden');
+		authedMount.storage.removeItem(slotKey);
+		const siblingState = structuredClone(base);
+		siblingState.pantry.push({
+			id: 'page-sib-p1',
+			name: 'oregano',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry'
+		});
+		writePendingJournal(authedMount.storage, {
+			userId: user.id,
+			householdId: user.householdId,
+			base,
+			local: siblingState,
+			etag: 'v1',
+			createdAt: Date.now() + 10,
+			updatedAt: Date.now() + 10,
+			writerId: 'page-sibling-writer',
+			writeId: 'w-page-sib-1'
+		});
+		const hiddenTimerWork = measureRefreshWork(() => {
+			authedMount.intervals[0]();
+		});
+		assert.equal(hiddenTimerWork.safeParses, 0);
+		assert.equal(hiddenTimerWork.clones, 0);
+		assert.equal(authedMount.storage.getItem(slotKey), null);
+
+		// visibilitychange -> visible invalidates the deferred fast path, re-stages the vanished slot,
+		// and reconciles the pending sibling write; subsequent visible timer tick is 0-parse/0-clone.
+		authedMount.setVisibility('visible');
+		authedMount.emitDocument('visibilitychange');
+		assert.ok(authedMount.storage.getItem(slotKey));
+		assert.equal(authedMount.pageApi.pendingSync, true);
+		const visibleIdleWork = measureRefreshWork(() => {
+			authedMount.intervals[0]();
+		});
+		assert.equal(visibleIdleWork.safeParses, 0);
+		assert.equal(visibleIdleWork.clones, 0);
+
+		// Clear own slot cleanly, go hidden while only a sibling write appears, then verify visibilitychange
+		// reconciles the sibling write into pendingSync even when ownDurable is null.
+		authedMount.pageApi.stageOffline(structuredClone(base));
+		authedMount.storage.removeItem(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:page-sibling-writer`
+		);
+		authedMount.emitDocument('visibilitychange');
+		assert.equal(authedMount.pageApi.pendingSync, false);
+
+		authedMount.setVisibility('hidden');
+		writePendingJournal(authedMount.storage, {
+			userId: user.id,
+			householdId: user.householdId,
+			base,
+			local: siblingState,
+			etag: 'v1',
+			createdAt: Date.now() + 20,
+			updatedAt: Date.now() + 20,
+			writerId: 'page-sibling-writer-2',
+			writeId: 'w-page-sib-2'
+		});
+		authedMount.intervals[0]();
+		assert.equal(authedMount.pageApi.pendingSync, false);
+		authedMount.setVisibility('visible');
+		authedMount.emitDocument('visibilitychange');
+		assert.equal(authedMount.pageApi.pendingSync, true);
+
+		// pagehide releases lease and pageshow re-acquires it cleanly.
+		authedMount.emitWindow('pagehide');
+		assert.equal(
+			[...authedMount.storage.values.keys()].filter((k) => k.startsWith('flavorithm-writer-lease:'))
+				.length,
+			0
+		);
+		authedMount.emitWindow('pageshow');
+		assert.equal(
+			[...authedMount.storage.values.keys()].filter((k) => k.startsWith('flavorithm-writer-lease:'))
+				.length,
+			1
+		);
+	} finally {
+		authedMount.cleanup();
+	}
+
+	// Case 3: A verified tab retains its user and sync context when a startup /api/auth request fails
+	// without flavorithm-last-account (startup auth recovery left untouched for #107/#203/#209).
+	const delayedAuth = deferred<Response>();
+	const verifiedMount = mountPageHarness({
+		onLine: true,
+		fetch: () => delayedAuth.promise
+	});
+	try {
+		verifiedMount.pageApi.seedVerifiedTab(user, structuredClone(base));
+		const verifiedEdit = structuredClone(base);
+		verifiedEdit.shopping.push({
+			id: 'verified-keep',
+			name: 'rosemary',
+			quantity: 1,
+			unit: 'sprig',
+			checked: false
+		});
+		verifiedMount.pageApi.stageOffline(verifiedEdit);
+		assert.equal(verifiedMount.pageApi.user?.id, user.id);
+		assert.equal(verifiedMount.pageApi.syncReady, true);
+		assert.equal(verifiedMount.pageApi.pendingSync, true);
+
+		delayedAuth.reject(new Error('Transient auth failure'));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(verifiedMount.pageApi.user?.id, user.id);
+		assert.equal(verifiedMount.pageApi.syncReady, true);
+		assert.equal(verifiedMount.pageApi.pendingSync, true);
+	} finally {
+		verifiedMount.cleanup();
+	}
+});
+
+test('property: refreshLease raw slot caching preserves idle zero-parse invariant and durability across 200 seeds', async () => {
+	for (let seed = 1; seed <= 200; seed += 1) {
+		let rngState = (seed * 2654435761) >>> 0;
+		const nextRand = () => {
+			rngState = (1664525 * rngState + 1013904223) >>> 0;
+			return rngState / 0x1_0000_0000;
+		};
+
+		let clock = 1_000;
+		const user = makeUser(`lease-prop-u-${seed}`, `lease-prop-h-${seed}`);
+		const starter = createInitialState();
+		const base = createNewUserState();
+		base.recipes = [0, 1].map((idx) => ({
+			...structuredClone(starter.recipes[idx]),
+			id: `lp-r-${idx}`,
+			saved: true,
+			sampleSaved: false
+		}));
+		const storage = memoryStorage();
+		let server = structuredClone(base);
+		let serverEtag = 'etag-1';
+		const transport = () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: serverEtag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state: AppState) => {
+				server = requireValidState(state);
+				serverEtag = `${serverEtag}-next`;
+				return { state: structuredClone(server), etag: serverEtag };
+			}
+		});
+
+		const tabA = harness({
+			user,
+			storage,
+			writerId: 'prop-tab-a',
+			now: () => clock,
+			leaseTtlMs: 60_000,
+			transport
+		});
+		tabA.controller.initialize(user, base, serverEtag);
+		const slotA = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:prop-tab-a`;
+
+		let expectedA = structuredClone(base);
+		expectedA.shopping.push({
+			id: 'prop-item-a',
+			name: 'garlic',
+			quantity: 1 + (seed % 5),
+			unit: 'bulb',
+			checked: false
+		});
+		tabA.state = expectedA;
+		tabA.controller.stage(expectedA);
+		let snapshotClean = true;
+		let acknowledgedOnline = false;
+		let peerExpected: AppState | null = null;
+
+		const steps = 5 + Math.floor(nextRand() * 4);
+		for (let step = 0; step < steps; step += 1) {
+			const action = Math.floor(nextRand() * 6);
+			if (action === 0) {
+				// Visible idle refreshLease tick: must be 0 safeParse / 0 structuredClone when snapshotClean or acknowledged.
+				clock += 15_000;
+				const work = measureRefreshWork(() => {
+					tabA.controller.refreshLease({ reconcileDurable: true });
+				});
+				if (snapshotClean || acknowledgedOnline) {
+					assert.equal(work.safeParses, 0, `seed ${seed} step ${step}: expected 0 safeParses`);
+					assert.equal(work.clones, 0, `seed ${seed} step ${step}: expected 0 clones`);
+				}
+				snapshotClean = true;
+			} else if (action === 1) {
+				// Hidden timer tick: always 0 safeParse / 0 structuredClone.
+				clock += 15_000;
+				const work = measureRefreshWork(() => {
+					tabA.controller.refreshLease({ reconcileDurable: false });
+				});
+				assert.equal(work.safeParses, 0);
+				assert.equal(work.clones, 0);
+			} else if (action === 2) {
+				// pagehide -> pageshow cycle.
+				tabA.controller.releaseLease();
+				clock += 1_000;
+				const work = measureRefreshWork(() => {
+					tabA.controller.refreshLease();
+				});
+				if (snapshotClean || acknowledgedOnline) {
+					assert.equal(work.safeParses, 0);
+					assert.equal(work.clones, 0);
+				}
+				snapshotClean = true;
+			} else if (action === 3 && !acknowledgedOnline && !peerExpected) {
+				// Freeze tabA past lease TTL and let tabB fold tabA's slot.
+				clock += 120_000;
+				const tabB = harness({
+					user,
+					storage,
+					writerId: `prop-tab-b-${step}`,
+					now: () => clock,
+					leaseTtlMs: 60_000,
+					transport
+				});
+				assert.equal(tabB.controller.restore(user), true);
+				const nextB = structuredClone(tabB.state);
+				nextB.pantry.push({
+					id: `prop-pantry-${step}`,
+					name: 'thyme',
+					quantity: 2,
+					unit: 'sprig',
+					category: 'Produce'
+				});
+				tabB.state = nextB;
+				tabB.controller.stage(nextB);
+				tabB.controller.releaseLease();
+				peerExpected = nextB;
+				snapshotClean = false;
+				// Wake tabA once to cache folded carrier, then verify immediate idle tick is 0-parse/0-clone.
+				tabA.controller.refreshLease();
+				snapshotClean = true;
+				const followUp = measureRefreshWork(() => {
+					tabA.controller.refreshLease();
+				});
+				assert.equal(followUp.safeParses, 0);
+				assert.equal(followUp.clones, 0);
+			} else if (action === 4 && !acknowledgedOnline && !peerExpected) {
+				// Unexpected eviction of tabA's own slot without baseline change: visible refreshLease must recover it.
+				storage.removeItem(slotA);
+				snapshotClean = false;
+				tabA.controller.refreshLease();
+				assert.ok(
+					storage.getItem(slotA),
+					`seed ${seed} step ${step}: expected vanished slot recovery`
+				);
+				snapshotClean = true;
+			} else if (action === 5 && !acknowledgedOnline) {
+				// Peer tab syncs everything online and updates confirmedKey.
+				clock += 120_000;
+				const syncPeer = harness({
+					user,
+					storage,
+					writerId: `prop-sync-${step}`,
+					now: () => clock,
+					leaseTtlMs: 60_000,
+					transport
+				});
+				assert.equal(syncPeer.controller.restore(user), true);
+				await syncPeer.controller.sync();
+				syncPeer.controller.clearContext();
+				acknowledgedOnline = true;
+				snapshotClean = false;
+				tabA.controller.refreshLease();
+				assert.equal(tabA.statuses.at(-1)?.pending, false);
+				snapshotClean = true;
+			}
+		}
+
+		if (!acknowledgedOnline) {
+			tabA.controller.refreshLease();
+			await tabA.controller.sync();
+		}
+		const targetState = peerExpected ?? expectedA;
+		assert.deepEqual(server.shopping, targetState.shopping, `seed ${seed}: shopping mismatch`);
+		assert.deepEqual(server.pantry, targetState.pantry, `seed ${seed}: pantry mismatch`);
+	}
 });
 
 test('compacted reverts remove the writer journal entry when matching baseline and sync cleanly against household changes', async () => {
