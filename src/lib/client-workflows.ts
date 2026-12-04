@@ -6,6 +6,7 @@ import {
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
 import { parseIngredientLines } from '#lib/domain.ts';
 import {
+	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
 	validatePantryInput,
@@ -1581,4 +1582,289 @@ export function runMovePurchasedToPantryWorkflow(options: {
 		}
 	);
 	return true;
+}
+
+export type HouseholdMemberSummary = { id: string; name: string; email: string; role: string };
+export type HouseholdInviteSummary = { inviteId: string; expiresAt: number };
+export type HouseholdRosterPayload = {
+	members?: HouseholdMemberSummary[];
+	invites?: HouseholdInviteSummary[];
+	canManage?: boolean;
+};
+
+export function createHouseholdController<TState = { state?: AppState | null }>(options: {
+	getUser: () => User | null;
+	getModal: () => string;
+	setModal: (next: string) => void;
+	setMobileNav: (next: boolean) => void;
+	openAuthentication: () => void;
+	isBusy: () => boolean;
+	setBusy: (next: boolean) => void;
+	isHouseholdBusy: () => boolean;
+	setHouseholdBusy: (next: boolean) => void;
+	setSyncing: (next: boolean) => void;
+	setError: (next: string) => void;
+	setFormSubmitted: (next: boolean) => void;
+	setMembers: (next: HouseholdMemberSummary[]) => void;
+	setHouseholdInvites: (next: HouseholdInviteSummary[]) => void;
+	getCanManageHousehold: () => boolean;
+	setCanManageHousehold: (next: boolean) => void;
+	getMemberToRemove: () => HouseholdMemberSummary | null;
+	setMemberToRemove: (next: HouseholdMemberSummary | null) => void;
+	setInviteCode: (next: string) => void;
+	getCurrentInviteId: () => string;
+	setCurrentInviteId: (next: string) => void;
+	getJoinCode: () => string;
+	setJoinCode: (next: string) => void;
+	fetchHousehold: () => Promise<HouseholdRosterPayload>;
+	createInviteRequest: () => Promise<{ inviteCode: string; inviteId: string }>;
+	revokeInviteRequest: (inviteId: string) => Promise<unknown>;
+	removeMemberRequest: (memberId: string) => Promise<unknown>;
+	joinRequest: (params: {
+		code: string;
+		confirmReplace: boolean;
+	}) => Promise<HouseholdRosterPayload>;
+	leaveRequest: () => Promise<HouseholdRosterPayload>;
+	cancelSaveTimer: () => void;
+	flushKitchen: () => Promise<void>;
+	resetKitchenForHouseholdChange: () => void;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	fetchState: () => Promise<TState>;
+	adoptState: (state: TState) => void;
+	afterUiChange: () => Promise<void>;
+	focusInvalidField: () => void;
+	notify: (message: string) => void;
+}) {
+	function clearActiveInvite() {
+		options.setCurrentInviteId('');
+		options.setInviteCode('');
+	}
+
+	function applyHouseholdRoster(data: HouseholdRosterPayload) {
+		const nextMembers = data.members ?? [];
+		const nextInvites = data.invites ?? [];
+		options.setMembers(nextMembers);
+		options.setHouseholdInvites(nextInvites);
+		options.setCanManageHousehold(Boolean(data.canManage));
+		const activeId = options.getCurrentInviteId();
+		if (activeId && !nextInvites.some((entry) => entry.inviteId === activeId)) {
+			clearActiveInvite();
+		}
+	}
+
+	async function refreshHousehold() {
+		const data = await options.fetchHousehold();
+		applyHouseholdRoster(data);
+		return data;
+	}
+
+	async function runHouseholdMutation(action: () => Promise<unknown>) {
+		options.setHouseholdBusy(true);
+		options.setError('');
+		try {
+			await action();
+		} catch (e) {
+			options.setError((e as Error).message);
+		} finally {
+			options.setHouseholdBusy(false);
+		}
+	}
+
+	async function household() {
+		options.setMobileNav(false);
+		if (!options.getUser()) {
+			options.openAuthentication();
+			return;
+		}
+		options.setModal('household');
+		await runHouseholdMutation(refreshHousehold);
+	}
+
+	async function invite() {
+		if (!options.getCanManageHousehold() || options.isHouseholdBusy()) return;
+		await runHouseholdMutation(async () => {
+			const result = await options.createInviteRequest();
+			options.setInviteCode(result.inviteCode);
+			options.setCurrentInviteId(result.inviteId);
+			await refreshHousehold();
+			options.notify('Invite ready. Share it with someone you cook with.');
+		});
+	}
+
+	async function revokeInvite(inviteId: string) {
+		if (!options.getCanManageHousehold() || options.isHouseholdBusy()) return;
+		await runHouseholdMutation(async () => {
+			await options.revokeInviteRequest(inviteId);
+			if (options.getCurrentInviteId() === inviteId) {
+				clearActiveInvite();
+			}
+			await refreshHousehold();
+			options.notify('Invitation revoked.');
+		});
+	}
+
+	function askRemoveMember(member: HouseholdMemberSummary) {
+		if (
+			options.isHouseholdBusy() ||
+			!options.getCanManageHousehold() ||
+			member.role === 'owner' ||
+			member.id === options.getUser()?.id
+		) {
+			return;
+		}
+		options.setMemberToRemove(member);
+		options.setModal('removeMember');
+		options.setError('');
+	}
+
+	async function confirmRemoveMember() {
+		const target = options.getMemberToRemove();
+		if (options.isHouseholdBusy() || !options.getCanManageHousehold() || !target) return;
+		const memberId = target.id;
+		await runHouseholdMutation(async () => {
+			await options.removeMemberRequest(memberId);
+			await refreshHousehold();
+			options.setModal('household');
+			options.setMemberToRemove(null);
+			options.notify('Member removed from the household.');
+		});
+	}
+
+	async function openLeaveHousehold() {
+		if (options.isHouseholdBusy()) return;
+		options.setMobileNav(false);
+		if (!options.getUser()) {
+			options.openAuthentication();
+			return;
+		}
+		options.setError('');
+		options.setHouseholdBusy(true);
+		try {
+			const data = await refreshHousehold();
+			if ((data.members ?? []).length <= 1) {
+				options.setModal('household');
+				options.notify('You already have your own personal kitchen.');
+			} else {
+				options.setModal('leave');
+			}
+		} catch (e) {
+			options.setModal('household');
+			options.setError((e as Error).message);
+		} finally {
+			options.setHouseholdBusy(false);
+		}
+	}
+
+	async function executeHouseholdTransition(
+		mutateHousehold: () => Promise<HouseholdRosterPayload>,
+		afterMutated?: () => void
+	) {
+		let mutated = false;
+		options.setSyncing(true);
+		try {
+			options.cancelSaveTimer();
+			await options.flushKitchen();
+			await runHouseholdTransition({
+				mutateHousehold,
+				onMutated: () => {
+					mutated = true;
+					options.resetKitchenForHouseholdChange();
+					options.setJoinCode('');
+					clearActiveInvite();
+					afterMutated?.();
+				},
+				refreshAuth: options.refreshAuth,
+				fetchState: options.fetchState,
+				adoptState: options.adoptState,
+				applyRoster: applyHouseholdRoster
+			});
+		} catch (e) {
+			if (mutated) options.setModal('household');
+			throw e;
+		} finally {
+			options.setSyncing(false);
+		}
+	}
+
+	async function join(eventOrConfirm?: SubmitEvent | boolean) {
+		if (
+			eventOrConfirm &&
+			typeof eventOrConfirm === 'object' &&
+			'preventDefault' in eventOrConfirm
+		) {
+			eventOrConfirm.preventDefault();
+		}
+		if (options.isHouseholdBusy()) return;
+		const confirmed = eventOrConfirm === true;
+		options.setError('');
+		const currentCode = options.getJoinCode();
+		if (validateInviteCode(currentCode)) {
+			if (options.getModal() !== 'household') options.setModal('household');
+			options.setFormSubmitted(true);
+			await options.afterUiChange();
+			options.focusInvalidField();
+			return;
+		}
+		options.setFormSubmitted(false);
+		options.setHouseholdBusy(true);
+		try {
+			await executeHouseholdTransition(() =>
+				options.joinRequest({
+					code: currentCode.trim(),
+					confirmReplace: confirmed
+				})
+			);
+			options.setModal('household');
+			options.notify('Welcome to your shared kitchen.');
+		} catch (e) {
+			const err = e as Error & { status?: number; code?: string };
+			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
+				options.setError('');
+				options.setModal('confirmJoin');
+				return;
+			}
+			options.setError(err.message);
+			if (options.getModal() === 'household') {
+				await options.afterUiChange();
+				options.focusInvalidField();
+			}
+		} finally {
+			options.setHouseholdBusy(false);
+		}
+	}
+
+	async function leaveHousehold() {
+		if (options.isBusy() || options.isHouseholdBusy()) return;
+		options.setBusy(true);
+		options.setHouseholdBusy(true);
+		options.setError('');
+		try {
+			await executeHouseholdTransition(options.leaveRequest, () => {
+				options.setMemberToRemove(null);
+			});
+			options.setModal('');
+			options.notify('You now have your own kitchen.');
+		} catch (e) {
+			options.setError((e as Error).message);
+		} finally {
+			options.setBusy(false);
+			options.setHouseholdBusy(false);
+		}
+	}
+
+	return {
+		clearActiveInvite,
+		applyHouseholdRoster,
+		refreshHousehold,
+		runHouseholdMutation,
+		household,
+		invite,
+		revokeInvite,
+		askRemoveMember,
+		confirmRemoveMember,
+		openLeaveHousehold,
+		executeHouseholdTransition,
+		join,
+		leaveHousehold
+	};
 }

@@ -683,7 +683,10 @@ export function createHarnessSandbox(options: HarnessOptions = {}): HarnessSandb
 		if (specifier === '@lucide/svelte') {
 			return directOverride ? { ...iconProxy, ...directOverride } : iconProxy;
 		}
-		if (specifier === 'svelte/internal/disclose-version') {
+		if (
+			specifier === 'svelte/internal/disclose-version' ||
+			specifier === 'svelte/internal/init-operations'
+		) {
 			return {};
 		}
 		const repoPath = resolveRepoModulePath(specifier, fromDir);

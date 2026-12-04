@@ -15,7 +15,11 @@
 		type PantryDraft
 	} from '#lib/kitchen-workflows.ts';
 	import { fadeMotion, motionDuration, prefersReducedMotion, revealMotion } from '#lib/motion.ts';
-	import { filterTabsOverflow, scrollActiveFilterTabIntoView } from '#lib/recipe-collection.ts';
+	import {
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		scrollActiveFilterTabIntoView
+	} from '#lib/recipe-collection.ts';
 	import type { Ingredient } from '#lib/types.ts';
 
 	interface Props {
@@ -85,18 +89,10 @@
 	);
 
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
-	let pantryCategoryOverflow = $state({ left: false, right: false });
+	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 
 	export function syncPantryCategoryOverflow() {
-		if (!pantryCategoryTabs) {
-			pantryCategoryOverflow = { left: false, right: false };
-			return;
-		}
-		pantryCategoryOverflow = filterTabsOverflow({
-			scrollLeft: pantryCategoryTabs.scrollLeft,
-			clientWidth: pantryCategoryTabs.clientWidth,
-			scrollWidth: pantryCategoryTabs.scrollWidth
-		});
+		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
 	}
 
 	export function setPantryCategoryTabsForTest(el: HTMLDivElement | null) {
@@ -134,23 +130,17 @@
 	$effect(() => {
 		const container = pantryCategoryTabs;
 		if (!container || typeof window === 'undefined') {
-			pantryCategoryOverflow = { left: false, right: false };
+			pantryCategoryOverflow = measureFilterTabsOverflow(null);
 			return;
 		}
-		syncPantryCategoryOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined'
-				? new ResizeObserver(() => syncPantryCategoryOverflow())
-				: null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncPantryCategoryOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (pantryCategoryTabs === container) syncPantryCategoryOverflow();
+		return observeFilterTabsOverflow(container, syncPantryCategoryOverflow, {
+			isCurrent: () => pantryCategoryTabs === container,
+			env: {
+				window,
+				document: typeof document !== 'undefined' ? document : undefined,
+				ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+			}
 		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncPantryCategoryOverflow);
-		};
 	});
 
 	$effect(() => {
@@ -311,7 +301,7 @@
 							(pantryCategory =
 								pantryCategory.toLowerCase() === category.key ? 'all' : category.label)}
 						><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-							class="category-count"
+							class="filter-count"
 							>{category.count}<span class="visually-hidden"
 								>{` ${category.count === 1 ? 'item' : 'items'}`}</span
 							></span
@@ -625,12 +615,6 @@
 	.pantry-categories :global(button) {
 		min-width: 44px;
 		min-height: 44px;
-	}
-	.pantry-categories .category-count {
-		min-width: 22px;
-		padding: 2px 5px;
-		background: color-mix(in srgb, currentColor 12%, transparent);
-		text-align: center;
 	}
 	.pantry-summary-meta {
 		display: flex;

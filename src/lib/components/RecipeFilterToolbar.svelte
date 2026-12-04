@@ -6,8 +6,9 @@
 	import { prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		DEFAULT_RECIPE_FILTER,
-		filterTabScrollTarget,
-		filterTabsOverflow
+		measureFilterTabsOverflow,
+		observeFilterTabsOverflow,
+		scrollActiveFilterTab
 	} from '#lib/recipe-collection.ts';
 
 	const PANTRY_FILTER = 'From my pantry';
@@ -31,18 +32,10 @@
 	}: Props = $props();
 
 	let filterTabs = $state<HTMLDivElement | null>(null);
-	let filterOverflow = $state({ left: false, right: false });
+	let filterOverflow = $state(measureFilterTabsOverflow(null));
 
 	function syncFilterOverflow() {
-		if (!filterTabs) {
-			filterOverflow = { left: false, right: false };
-			return;
-		}
-		filterOverflow = filterTabsOverflow({
-			scrollLeft: filterTabs.scrollLeft,
-			clientWidth: filterTabs.clientWidth,
-			scrollWidth: filterTabs.scrollWidth
-		});
+		filterOverflow = measureFilterTabsOverflow(filterTabs);
 	}
 
 	$effect(() => {
@@ -63,25 +56,11 @@
 						: currentHidden
 							? 'hidden'
 							: DEFAULT_RECIPE_FILTER;
-			const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-			const pill = buttons.find((button) => button.dataset.filter === targetKey);
-			if (pill) {
-				const containerRect = container.getBoundingClientRect();
-				const pillRect = pill.getBoundingClientRect();
-				const pillLeft = pillRect.left - containerRect.left + container.scrollLeft;
-				const left = filterTabScrollTarget({
-					clientWidth: container.clientWidth,
-					scrollWidth: container.scrollWidth,
-					pillLeft,
-					pillWidth: pillRect.width
-				});
-				if (Math.abs(container.scrollLeft - left) > 1) {
-					container.scrollTo({
-						left,
-						behavior: prefersReducedMotion() ? 'instant' : 'smooth'
-					});
-				}
-			}
+			scrollActiveFilterTab(container, {
+				datasetKey: 'filter',
+				targetKey,
+				reducedMotion: prefersReducedMotion()
+			});
 			syncFilterOverflow();
 		});
 		return () => {
@@ -91,19 +70,18 @@
 
 	$effect(() => {
 		const container = filterTabs;
-		if (!container || typeof window === 'undefined') return;
-		syncFilterOverflow();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncFilterOverflow()) : null;
-		observer?.observe(container);
-		window.addEventListener('resize', syncFilterOverflow);
-		void document.fonts?.ready?.then(() => {
-			if (filterTabs === container) syncFilterOverflow();
+		if (!container || typeof window === 'undefined') {
+			filterOverflow = measureFilterTabsOverflow(null);
+			return;
+		}
+		return observeFilterTabsOverflow(container, syncFilterOverflow, {
+			isCurrent: () => filterTabs === container,
+			env: {
+				window,
+				document: typeof document !== 'undefined' ? document : undefined,
+				ResizeObserver: typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+			}
 		});
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncFilterOverflow);
-		};
 	});
 </script>
 

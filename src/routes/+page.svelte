@@ -7,7 +7,6 @@
 	import {
 		focusFirstInvalid,
 		validateEmail,
-		validateInviteCode,
 		validatePassword,
 		validateRegistrationName
 	} from '#lib/form-validation.ts';
@@ -156,6 +155,7 @@
 	import {
 		applyOnboardingPreferences,
 		consumeHostAIDefaultNotice,
+		createHouseholdController,
 		createToastController,
 		entitledChatGPTAccountId,
 		isFocusManagedByVoiceUi,
@@ -171,7 +171,6 @@
 		runConsumeLeftoverWorkflow,
 		runDiscardVoiceRecordingWorkflow,
 		runEscapeKeydownWorkflow,
-		runHouseholdTransition,
 		runIdentityResetWorkflow,
 		runLocalAuthenticateWorkflow,
 		runMarkMealCookedWorkflow,
@@ -3406,199 +3405,102 @@
 			notify
 		});
 	}
-	function applyHouseholdRoster(data: {
-		members?: HouseholdMember[];
-		invites?: HouseholdInvite[];
-		canManage?: boolean;
-	}) {
-		members = data.members ?? [];
-		householdInvites = data.invites ?? [];
-		canManageHousehold = Boolean(data.canManage);
-		if (
-			currentInviteId &&
-			!householdInvites.some((invite) => invite.inviteId === currentInviteId)
-		) {
-			currentInviteId = '';
-			inviteCode = '';
-		}
-	}
-	async function refreshHousehold() {
-		const data = await request('/api/household');
-		applyHouseholdRoster(data);
-		return data;
-	}
-	async function household() {
-		mobileNav = false;
-		if (!user) {
-			openAuthentication();
-			return;
-		}
-		modal = 'household';
-		error = '';
-		householdBusy = true;
-		try {
-			await refreshHousehold();
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
-	}
-	async function invite() {
-		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
-			const result = await request('/api/household', { action: 'createInvite' });
-			inviteCode = result.inviteCode;
-			currentInviteId = result.inviteId;
-			await refreshHousehold();
-			notify('Invite ready. Share it with someone you cook with.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
-	}
-	async function revokeInvite(inviteId: string) {
-		if (!canManageHousehold || householdBusy) return;
-		householdBusy = true;
-		error = '';
-		try {
-			await request('/api/household', { action: 'revokeInvite', inviteId });
-			if (currentInviteId === inviteId) {
-				currentInviteId = '';
-				inviteCode = '';
-			}
-			await refreshHousehold();
-			notify('Invitation revoked.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
-	}
-	function askRemoveMember(member: HouseholdMember) {
-		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
-			return;
-		memberToRemove = member;
-		modal = 'removeMember';
-		error = '';
-	}
-	async function confirmRemoveMember() {
-		if (householdBusy || !canManageHousehold || !memberToRemove) return;
-		householdBusy = true;
-		error = '';
-		try {
-			await request('/api/household', {
-				action: 'removeMember',
-				memberId: memberToRemove.id
-			});
-			await refreshHousehold();
-			modal = 'household';
-			memberToRemove = null;
-			notify('Member removed from the household.');
-		} catch (e) {
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
-	}
-	async function openLeaveHousehold() {
-		if (householdBusy) return;
-		mobileNav = false;
-		if (!user) {
-			openAuthentication();
-			return;
-		}
-		error = '';
-		householdBusy = true;
-		try {
-			const data = await refreshHousehold();
-			if ((data.members ?? []).length <= 1) {
-				modal = 'household';
-				notify('You already have your own personal kitchen.');
-			} else {
-				modal = 'leave';
-			}
-		} catch (e) {
-			modal = 'household';
-			error = (e as Error).message;
-		} finally {
-			householdBusy = false;
-		}
-	}
-	async function join(eventOrConfirm?: SubmitEvent | boolean) {
-		if (
-			eventOrConfirm &&
-			typeof eventOrConfirm === 'object' &&
-			'preventDefault' in eventOrConfirm
-		) {
-			eventOrConfirm.preventDefault();
-		}
-		if (householdBusy) return;
-		const confirmed = eventOrConfirm === true;
-		error = '';
-		if (validateInviteCode(joinCode)) {
-			if (modal !== 'household') modal = 'household';
-			formSubmitted = true;
-			await tick();
-			focusFirstInvalid(dialogFormEl);
-			return;
-		}
-		formSubmitted = false;
-		householdBusy = true;
-		let joinedHousehold = false;
-		try {
-			syncing = true;
+	const {
+		clearActiveInvite,
+		household,
+		invite,
+		revokeInvite,
+		askRemoveMember,
+		confirmRemoveMember,
+		openLeaveHousehold,
+		join,
+		leaveHousehold
+	} = createHouseholdController({
+		getUser: () => user,
+		getModal: () => modal,
+		setModal: (next) => {
+			modal = next;
+		},
+		setMobileNav: (next) => {
+			mobileNav = next;
+		},
+		openAuthentication,
+		isBusy: () => busy,
+		setBusy: (next) => {
+			busy = next;
+		},
+		isHouseholdBusy: () => householdBusy,
+		setHouseholdBusy: (next) => {
+			householdBusy = next;
+		},
+		setSyncing: (next) => {
+			syncing = next;
+		},
+		setError: (next) => {
+			error = next;
+		},
+		setFormSubmitted: (next) => {
+			formSubmitted = next;
+		},
+		setMembers: (next) => {
+			members = next;
+		},
+		setHouseholdInvites: (next) => {
+			householdInvites = next;
+		},
+		getCanManageHousehold: () => canManageHousehold,
+		setCanManageHousehold: (next) => {
+			canManageHousehold = next;
+		},
+		getMemberToRemove: () => memberToRemove,
+		setMemberToRemove: (next) => {
+			memberToRemove = next;
+		},
+		setInviteCode: (next) => {
+			inviteCode = next;
+		},
+		getCurrentInviteId: () => currentInviteId,
+		setCurrentInviteId: (next) => {
+			currentInviteId = next;
+		},
+		getJoinCode: () => joinCode,
+		setJoinCode: (next) => {
+			joinCode = next;
+		},
+		fetchHousehold: () => request('/api/household'),
+		createInviteRequest: () => request('/api/household', { action: 'createInvite' }),
+		revokeInviteRequest: (inviteId) =>
+			request('/api/household', { action: 'revokeInvite', inviteId }),
+		removeMemberRequest: (memberId) =>
+			request('/api/household', { action: 'removeMember', memberId }),
+		joinRequest: ({ code, confirmReplace }) =>
+			request('/api/household', {
+				action: 'join',
+				code,
+				...(confirmReplace ? { confirmReplace: true } : {})
+			}),
+		leaveRequest: () => request('/api/household', { action: 'leave' }),
+		cancelSaveTimer: () => {
 			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () =>
-					request('/api/household', {
-						action: 'join',
-						code: joinCode.trim(),
-						...(confirmed ? { confirmReplace: true } : {})
-					}),
-				onMutated: () => {
-					joinedHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
-			modal = 'household';
-			syncing = false;
-			notify('Welcome to your shared kitchen.');
-		} catch (e) {
-			syncing = false;
-			const err = e as Error & { status?: number; code?: string };
-			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
-				error = '';
-				modal = 'confirmJoin';
-				return;
-			}
-			if (joinedHousehold) modal = 'household';
-			error = err.message;
-			if (modal === 'household') {
-				await tick();
-				focusFirstInvalid(dialogFormEl);
-			}
-		} finally {
-			syncing = false;
-			householdBusy = false;
-		}
-	}
+		},
+		flushKitchen,
+		resetKitchenForHouseholdChange: () => {
+			kitchenSync?.clearContext();
+			clearPendingAIState();
+			clearAIConnectionState();
+			clearHouseholdViewState();
+			stateEtag = null;
+			kitchen = createNewUserState();
+		},
+		refreshAuth,
+		fetchState: () => request('/api/state'),
+		adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+		afterUiChange: () => tick(),
+		focusInvalidField: () => {
+			focusFirstInvalid(dialogFormEl);
+		},
+		notify
+	});
 	async function refreshNutrition() {
 		if (busy || !selected) return;
 		const targetId = selected.id;
@@ -3673,10 +3575,7 @@
 		}
 		if (modal === 'deleteRecipe') recipeToDelete = null;
 		if (modal === 'removeMember') memberToRemove = null;
-		if (modal === 'household') {
-			inviteCode = '';
-			currentInviteId = '';
-		}
+		if (modal === 'household') clearActiveInvite();
 		if (modal === 'settings') resetAccountForms(user);
 		if (isVoiceDialog(modal) && voiceTarget === modal) {
 			clearVoiceSession(false);
@@ -4085,49 +3984,6 @@
 			focusFirstInvalid(dialogFormEl);
 		} finally {
 			busy = false;
-		}
-	}
-	async function leaveHousehold() {
-		if (busy || householdBusy) return;
-		busy = true;
-		householdBusy = true;
-		error = '';
-		let leftHousehold = false;
-		try {
-			syncing = true;
-			clearTimeout(saveTimer);
-			await flushKitchen();
-			await runHouseholdTransition({
-				mutateHousehold: () => request('/api/household', { action: 'leave' }),
-				onMutated: () => {
-					leftHousehold = true;
-					kitchenSync?.clearContext();
-					clearPendingAIState();
-					clearAIConnectionState();
-					clearHouseholdViewState();
-					stateEtag = null;
-					kitchen = createNewUserState();
-					joinCode = '';
-					inviteCode = '';
-					currentInviteId = '';
-					memberToRemove = null;
-				},
-				refreshAuth,
-				fetchState: () => request('/api/state'),
-				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
-				applyRoster: applyHouseholdRoster
-			});
-			syncing = false;
-			modal = '';
-			notify('You now have your own kitchen.');
-		} catch (e) {
-			syncing = false;
-			if (leftHousehold) modal = 'household';
-			error = (e as Error).message;
-		} finally {
-			syncing = false;
-			busy = false;
-			householdBusy = false;
 		}
 	}
 
