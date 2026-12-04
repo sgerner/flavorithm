@@ -30,10 +30,13 @@
 		validateRecipeLink
 	} from '#lib/form-validation.ts';
 	import {
+		applyPreparedImportDraft,
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
-		type ImportSession
+		snapshotImportForCaptureUndo,
+		type ImportSession,
+		type PreparedImportDraftApplication
 	} from '#lib/import-session.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
@@ -64,10 +67,12 @@
 	let {
 		session = $bindable(),
 		visionSupported = true,
+		owner = '',
 		capture,
 		save,
 		dictate,
 		openSettings,
+		notify,
 		voiceBusy = false,
 		scanBusy = false,
 		canUploadCover = false,
@@ -77,6 +82,7 @@
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
+		owner?: string;
 		capture: (
 			input: { url?: string; prompt: string; image?: string },
 			signal: AbortSignal
@@ -84,6 +90,7 @@
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
 		openSettings?: () => void;
+		notify?: (message: string, undo?: () => boolean | void) => void;
 		voiceBusy?: boolean;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
@@ -175,6 +182,22 @@
 		pasteIngredientsText = '';
 		pasteIngredientsError = '';
 	}
+	export function hasUnappliedInput(): boolean {
+		if (busy || reading || uploadingCover) return true;
+		if (pasteIngredientsText.trim() !== '') return true;
+		if (session.draft) {
+			if (tagsText !== session.draft.tags.join(', ')) return true;
+			if (
+				quantityInputs.length !== session.draft.ingredients.length ||
+				session.draft.ingredients.some(
+					(item, index) => (quantityInputs[index] ?? '') !== formatDraftQuantityInput(item.quantity)
+				)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
 	function updateTagsText(raw: string) {
 		tagsText = raw;
 		if (session.draft) {
@@ -257,6 +280,7 @@
 		const file = input.files?.[0];
 		const targetSession = session;
 		const targetDraft = session.draft;
+		const startedOwner = owner;
 		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBusy) {
 			input.value = '';
 			return;
@@ -265,13 +289,24 @@
 		error = '';
 		try {
 			const body = await prepareCover(file);
+			if (!alive || session !== targetSession || owner !== startedOwner) return;
 			const image = await postCoverBlob(body);
-			if (alive && session === targetSession && session.draft === targetDraft) {
+			if (
+				alive &&
+				session === targetSession &&
+				session.draft === targetDraft &&
+				owner === startedOwner
+			) {
 				targetDraft.image = image;
 				if (targetSession.photo) targetSession.skipPhotoCover = true;
 			}
 		} catch (cause) {
-			if (alive && session === targetSession && session.draft === targetDraft) {
+			if (
+				alive &&
+				session === targetSession &&
+				session.draft === targetDraft &&
+				owner === startedOwner
+			) {
 				error = cause instanceof Error ? cause.message : 'Could not read that photo.';
 			}
 		} finally {
@@ -403,31 +438,53 @@
 	}
 	let controller: AbortController | undefined;
 	let captureGeneration = 0;
+	let photoController: AbortController | undefined;
+	let photoGeneration = 0;
+	let activeDraftUndo: PreparedImportDraftApplication | null = null;
 	let alive = true;
 	let observedSession = untrack(() => session);
 	let observedDraft = untrack(() => session.draft);
 	let autoCapturedSession: ImportSession | null = null;
+	let observedOwner = untrack(() => owner);
+	function abortPhotoRead() {
+		photoGeneration++;
+		photoController?.abort();
+		photoController = undefined;
+		reading = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function resetForSessionReplacement(nextSession: ImportSession) {
+		observedSession = nextSession;
+		autoCapturedSession = null;
+		if (nextSession.draft !== null && nextSession.baseline === null) {
+			nextSession.baseline = createDraftBaseline(nextSession.draft);
+		}
+		observedDraft = nextSession.draft;
+		observedOwner = owner;
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		captureGeneration++;
+		controller?.abort();
+		controller = undefined;
+		abortPhotoRead();
+		busy = false;
+		uploadingCover = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = shouldOpenDraftMoreDetails(nextSession, canUploadCover);
+		syncDraftInputs(nextSession.draft);
+		nutritionOpen = shouldOpenDraftNutrition(nextSession.draft, nextSession.baseline);
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		retryAvailable = false;
+	}
 	$effect(() => {
 		if (session.draft !== null && session.baseline === null) {
 			session.baseline = createDraftBaseline(session.draft);
 		}
-		if (session !== observedSession) {
-			observedSession = session;
-			observedDraft = session.draft;
-			autoCapturedSession = null;
-			captureGeneration++;
-			controller?.abort();
-			controller = undefined;
-			busy = false;
-			uploadingCover = false;
-			captureSubmitted = false;
-			draftSubmitted = false;
-			moreDetailsOpen = shouldOpenDraftMoreDetails(session, canUploadCover);
-			syncDraftInputs(session.draft);
-			nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
-			error = '';
-			needsAISettings = false;
-			retryAvailable = false;
+		if (session !== observedSession || owner !== observedOwner) {
+			resetForSessionReplacement(session);
 		} else if (session.draft !== observedDraft) {
 			observedDraft = session.draft;
 			syncDraftInputs(session.draft);
@@ -447,6 +504,9 @@
 		alive = false;
 		captureGeneration++;
 		controller?.abort();
+		controller = undefined;
+		abortPhotoRead();
+		busy = false;
 	});
 
 	function openPhotoPicker() {
@@ -461,7 +521,7 @@
 	}
 
 	async function attachPhoto(file?: File) {
-		if (!file || busy || reading || voiceBusy) {
+		if (!file || busy || reading || voiceBusy || !alive) {
 			if (photoInput) photoInput.value = '';
 			return;
 		}
@@ -472,30 +532,51 @@
 			if (photoInput) photoInput.value = '';
 			return;
 		}
+		const generation = ++photoGeneration;
+		const currentController = new AbortController();
+		photoController = currentController;
 		reading = true;
 		error = '';
 		needsAISettings = false;
 		const targetSession = session;
+		const startedOwner = owner;
 		try {
 			const photo = await prepareAIPhoto(file, {
+				signal: currentController.signal,
 				unsupportedMessage:
 					'Choose a JPG, PNG, or WebP photo. For other files, paste their recipe text.'
 			});
-			if (alive && session === targetSession) {
+			if (
+				alive &&
+				generation === photoGeneration &&
+				!currentController.signal.aborted &&
+				session === targetSession &&
+				owner === startedOwner
+			) {
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
 				delete targetSession.skipPhotoCover;
 			}
 		} catch (e) {
-			if (alive && session === targetSession) {
+			if (
+				alive &&
+				generation === photoGeneration &&
+				!currentController.signal.aborted &&
+				session === targetSession &&
+				owner === startedOwner
+			) {
 				error = e instanceof Error ? e.message : 'Could not read that photo. Try another file.';
 			}
 		} finally {
-			if (alive) reading = false;
+			if (generation === photoGeneration) {
+				reading = false;
+				photoController = undefined;
+			}
 			if (photoInput) photoInput.value = '';
 		}
 	}
 	function paste(event: ClipboardEvent) {
+		if (busy || reading || voiceBusy) return;
 		const photo = [...(event.clipboardData?.files ?? [])].find((file) =>
 			file.type.startsWith('image/')
 		);
@@ -550,6 +631,7 @@
 			error = visionBlockedMessage;
 			return;
 		}
+		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
 		if (validateRecipeLink(session.url)) {
@@ -563,6 +645,8 @@
 		busy = true;
 		const generation = ++captureGeneration;
 		const targetSession = session;
+		const startedOwner = owner;
+		const previousSnapshot = snapshotImportForCaptureUndo(targetSession, startedOwner);
 		const currentController = new AbortController();
 		controller = currentController;
 		try {
@@ -574,23 +658,59 @@
 				},
 				currentController.signal
 			);
-			if (alive && generation === captureGeneration && session === targetSession && result) {
-				targetSession.draft = result.recipe;
+			if (
+				alive &&
+				generation === captureGeneration &&
+				session === targetSession &&
+				owner === startedOwner &&
+				result
+			) {
+				activeDraftUndo?.invalidate();
+				const applied = applyPreparedImportDraft(targetSession, result, {
+					previousSnapshot,
+					owner: startedOwner
+				});
+				activeDraftUndo = applied.canUndo ? applied : null;
 				observedDraft = targetSession.draft;
-				targetSession.baseline = createDraftBaseline(result.recipe);
-				targetSession.assumptions = result.assumptions;
-				delete targetSession.skipPhotoCover;
-				targetSession.reviewingDraft = true;
 				draftSubmitted = false;
 				moreDetailsOpen = shouldOpenDraftMoreDetails(targetSession, canUploadCover);
 				syncDraftInputs(targetSession.draft);
-				nutritionOpen = shouldOpenDraftNutrition(result.recipe, targetSession.baseline);
+				nutritionOpen = shouldOpenDraftNutrition(targetSession.draft, targetSession.baseline);
+				busy = false;
+				controller = undefined;
+				if (applied.canUndo) {
+					notify?.('Recipe draft updated. Undo to restore your previous import.', () => {
+						if (session !== targetSession || (alive && hasUnappliedInput())) {
+							return false;
+						}
+						const rolledBack = applied.rollback(session, {
+							currentOwner: owner
+						});
+						if (!rolledBack.ok) return false;
+						activeDraftUndo = null;
+						session = rolledBack.session;
+						if (alive) {
+							resetForSessionReplacement(rolledBack.session);
+						}
+						return true;
+					});
+				}
 				await tick();
-				if (alive && generation === captureGeneration && session === targetSession)
+				if (
+					alive &&
+					generation === captureGeneration &&
+					session === targetSession &&
+					owner === startedOwner
+				)
 					heading?.focus();
 			}
 		} catch (e) {
-			if (alive && generation === captureGeneration && session === targetSession) {
+			if (
+				alive &&
+				generation === captureGeneration &&
+				session === targetSession &&
+				owner === startedOwner
+			) {
 				const errStatus = (e as { status?: unknown }).status;
 				const errCode = (e as { code?: unknown }).code;
 				needsAISettings =
@@ -610,7 +730,12 @@
 						: 'Could not create a recipe draft. Please try again.';
 				retryAvailable = true;
 				await tick();
-				if (alive && generation === captureGeneration && session === targetSession) {
+				if (
+					alive &&
+					generation === captureGeneration &&
+					session === targetSession &&
+					owner === startedOwner
+				) {
 					focusFirstInvalid(captureFormEl);
 				}
 			}
@@ -622,6 +747,12 @@
 		}
 	}
 	function cancelPrepare() {
+		if (reading) {
+			abortPhotoRead();
+			error = '';
+			needsAISettings = false;
+			return;
+		}
 		if (!busy) return;
 		captureGeneration++;
 		controller?.abort();
@@ -707,16 +838,19 @@
 			!targetSession.skipPhotoCover
 		) {
 			const photo = targetSession.photo;
+			const startedOwner = owner;
 			const draftInputs = () =>
 				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText]);
 			const submittedInputs = draftInputs();
 			uploadingCover = true;
 			try {
 				const body = await prepareCoverFromDataUrl(photo);
+				if (!alive || session !== targetSession || owner !== startedOwner) return;
 				const image = await postCoverBlob(body);
 				if (
 					!alive ||
 					session !== targetSession ||
+					owner !== startedOwner ||
 					session.draft !== draft ||
 					!isReviewingImportDraft(session) ||
 					session.photo !== photo
@@ -730,7 +864,12 @@
 				}
 				validation.recipe.image = image;
 			} catch (cause) {
-				if (alive && session === targetSession && session.draft === draft) {
+				if (
+					alive &&
+					session === targetSession &&
+					session.draft === draft &&
+					owner === startedOwner
+				) {
 					moreDetailsOpen = true;
 					error = cause instanceof Error ? cause.message : 'Could not upload the cover photo.';
 				}
@@ -742,6 +881,8 @@
 		draftSubmitted = false;
 		try {
 			save(validation.recipe);
+			activeDraftUndo?.invalidate();
+			activeDraftUndo = null;
 		} catch (e) {
 			error = (e as Error).message;
 		}
@@ -848,7 +989,10 @@
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
 						onclick={() => {
 							if (busy || reading || voiceBusy) return;
+							activeDraftUndo?.invalidate();
+							activeDraftUndo = null;
 							clearImportSourceInPlace(session);
+							visionBlocked = false;
 							error = '';
 							needsAISettings = false;
 							captureSubmitted = false;
@@ -865,10 +1009,10 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						use:busyAction={busy || voiceBusy}
+						use:busyAction={busy || reading || voiceBusy}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: '.capture-tools button' }}
 						onclick={() => {
-							if (busy || voiceBusy) return;
+							if (busy || reading || voiceBusy) return;
 							session.photo = '';
 							session.photoName = '';
 							delete session.skipPhotoCover;
@@ -892,10 +1036,14 @@
 					Settings{/if} to import photos.
 			</p>{/if}
 		<div class="capture-actions">
-			{#if busy}<button
+			{#if busy || reading}<button
 					class="secondary"
 					type="button"
-					use:focusHandoff={{ within: '.capture-actions', target: 'button[type="submit"]' }}
+					use:focusHandoff={{
+						within: '.capture-actions',
+						target: 'button[type="submit"]',
+						fallback: '.capture-tools button, #import-recipe-url'
+					}}
 					onclick={cancelPrepare}>Cancel</button
 				>{/if}
 			{#if showSettingsRecovery}<button
@@ -920,10 +1068,10 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				use:busyAction={voiceBusy}
+				use:busyAction={busy || reading || voiceBusy}
 				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
-					if (voiceBusy) return;
+					if (busy || reading || voiceBusy) return;
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
@@ -1368,7 +1516,10 @@
 			type="button"
 			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
 			onclick={() => {
+				activeDraftUndo?.invalidate();
+				activeDraftUndo = null;
 				session = emptyImportSession();
+				visionBlocked = false;
 				error = '';
 				needsAISettings = false;
 				uploadingCover = false;
