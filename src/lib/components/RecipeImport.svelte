@@ -99,12 +99,14 @@
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
 	} = $props();
+	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
 	let busy = $state(false);
 	let reading = $state(false);
 	let uploadingCover = $state(false);
 	let retryAvailable = $state(false);
 	let needsAISettings = $state(false);
 	let error = $state('');
+	let dropUrlError = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
@@ -148,7 +150,22 @@
 	let heading = $state<HTMLHeadingElement>();
 	let captureFormEl = $state<HTMLFormElement>();
 	let draftFormEl = $state<HTMLFormElement>();
-	let urlError = $derived(captureSubmitted ? validateRecipeLink(session.url) : '');
+	let standaloneTextLink = $derived.by(() => {
+		if (session.url.trim() || session.photo) return '';
+		const trimmed = session.text.trim();
+		if (!trimmed) return '';
+		if (STANDALONE_LINK_PATTERN.test(trimmed)) return trimmed;
+		const extracted = extractRecipeUrlFromText(trimmed);
+		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url
+			? extracted.url
+			: '';
+	});
+	let urlError = $derived(
+		(captureSubmitted ? validateRecipeLink(session.url) : '') || dropUrlError
+	);
+	let textError = $derived(
+		captureSubmitted && standaloneTextLink ? validateRecipeLink(standaloneTextLink) : ''
+	);
 	let draftValidation = $derived(
 		draftSubmitted && session.draft
 			? validateRecipeDraftFields(session.draft, {
@@ -167,14 +184,21 @@
 			!session.skipPhotoCover
 		)
 	);
-	let showLinkFallbackHelp = $derived(
-		Boolean(
-			error &&
-			visionSupported &&
-			!visionBlocked &&
-			(session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1)
-		)
-	);
+	let showLinkFallbackHelp = $derived.by(() => {
+		if (!error || !visionSupported || visionBlocked) return false;
+		const trimmedUrl = session.url.trim();
+		if (trimmedUrl) return !validateRecipeLink(trimmedUrl);
+		const trimmedText = session.text.trim();
+		if (!trimmedText) return false;
+		if (STANDALONE_LINK_PATTERN.test(trimmedText)) return !validateRecipeLink(trimmedText);
+		const extracted = extractRecipeUrlFromText(trimmedText);
+		return (
+			!extracted.hasUnsupportedScheme &&
+			extracted.urlCount === 1 &&
+			Boolean(extracted.url) &&
+			!validateRecipeLink(extracted.url!)
+		);
+	});
 	let showSettingsRecovery = $derived(
 		Boolean(error && (needsAISettings || /connect a (?:personal )?model in settings/i.test(error)))
 	);
@@ -522,6 +546,7 @@
 		nutritionOpen = shouldOpenDraftNutrition(nextSession.draft, nextSession.baseline);
 		visionBlocked = false;
 		error = '';
+		dropUrlError = '';
 		needsAISettings = false;
 		retryAvailable = false;
 	}
@@ -631,20 +656,21 @@
 			void attachPhoto(photo);
 		}
 	}
-	function firstDroppedUrl(uriList: string): string {
+	function parseDroppedUriList(uriList: string): { url: string; error: string } {
+		let firstError = '';
 		for (const rawLine of uriList.split(/\r?\n/)) {
 			const line = rawLine.trim();
 			if (!line || line.startsWith('#')) continue;
-			try {
-				const parsed = new URL(line);
-				if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-					return line.slice(0, 2048);
-				}
-			} catch {
-				// Ignore invalid lines in text/uri-list payloads.
+			const validationError = validateRecipeLink(line);
+			if (!validationError) {
+				return { url: line, error: '' };
 			}
+			if (!firstError) firstError = validationError;
 		}
-		return '';
+		return { url: '', error: firstError };
+	}
+	function firstDroppedUrl(uriList: string): string {
+		return parseDroppedUriList(uriList).url;
 	}
 	function drop(event: DragEvent) {
 		event.preventDefault();
@@ -655,13 +681,44 @@
 			void attachPhoto(file);
 			return;
 		}
-		const droppedUrl = firstDroppedUrl(event.dataTransfer?.getData('text/uri-list') ?? '');
-		if (droppedUrl) {
-			session.url = droppedUrl;
+		const dropped = parseDroppedUriList(event.dataTransfer?.getData('text/uri-list') ?? '');
+		if (dropped.url) {
+			session.url = dropped.url;
+			dropUrlError = '';
+			error = '';
+			captureSubmitted = false;
+			return;
+		}
+		if (dropped.error) {
+			dropUrlError = dropped.error;
+			error = '';
+			void tick().then(() => {
+				if (alive) focusFirstInvalid(captureFormEl);
+			});
 			return;
 		}
 		const text = event.dataTransfer?.getData('text/plain') || '';
-		if (text) session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		const trimmedText = text.trim();
+		if (trimmedText && STANDALONE_LINK_PATTERN.test(trimmedText)) {
+			const linkError = validateRecipeLink(trimmedText);
+			if (!linkError) {
+				session.url = trimmedText;
+				dropUrlError = '';
+				error = '';
+				captureSubmitted = false;
+			} else {
+				dropUrlError = linkError;
+				error = '';
+				void tick().then(() => {
+					if (alive) focusFirstInvalid(captureFormEl);
+				});
+			}
+			return;
+		}
+		if (text) {
+			error = '';
+			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		}
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
@@ -671,6 +728,7 @@
 		const url = session.url.trim();
 		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
 			return;
+		dropUrlError = '';
 		if (session.photo && !visionSupported) {
 			visionBlocked = true;
 			needsAISettings = false;
@@ -680,7 +738,10 @@
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
-		if (validateRecipeLink(session.url)) {
+		if (
+			validateRecipeLink(session.url) ||
+			(standaloneTextLink && validateRecipeLink(standaloneTextLink))
+		) {
 			captureSubmitted = true;
 			await tick();
 			focusFirstInvalid(captureFormEl);
@@ -968,7 +1029,14 @@
 	<p class="muted capture-help">
 		Add an optional recipe link to fetch, or paste a recipe and notes.
 	</p>
-	<form novalidate bind:this={captureFormEl} onsubmit={prepare}>
+	<form
+		novalidate
+		bind:this={captureFormEl}
+		onsubmit={prepare}
+		oninput={() => {
+			if (error) error = '';
+		}}
+	>
 		<div
 			class="recipe-dropzone"
 			class:dragging
@@ -1000,6 +1068,10 @@
 						autocorrect="off"
 						spellcheck="false"
 						bind:value={session.url}
+						oninput={() => {
+							dropUrlError = '';
+							if (error) error = '';
+						}}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
 						readonly={busy}
@@ -1011,12 +1083,17 @@
 				id="import-recipe-text"
 				label="Recipe text or notes"
 				helpIds={['import-source-help', showLinkFallbackHelp ? 'import-link-help' : undefined]}
-				errorId={error && !session.url.trim() ? 'import-capture-error' : undefined}
-				invalid={Boolean(error && !session.url.trim())}
+				error={textError}
+				errorId={!textError && error && !session.url.trim() ? 'import-capture-error' : undefined}
+				invalid={Boolean(textError || (error && !session.url.trim()))}
+				alert={!error && !urlError}
 			>
 				{#snippet children(field)}
 					<textarea
 						bind:value={session.text}
+						oninput={() => {
+							if (error) error = '';
+						}}
 						onpaste={paste}
 						maxlength="20000"
 						rows="6"
@@ -1064,6 +1141,7 @@
 							clearImportSourceInPlace(session);
 							visionBlocked = false;
 							error = '';
+							dropUrlError = '';
 							needsAISettings = false;
 							captureSubmitted = false;
 							draftSubmitted = false;
@@ -1163,7 +1241,18 @@
 		typeof draft.sourceName === 'string'
 			? draft.sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH)
 			: ''}
-	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
+	<form
+		novalidate
+		bind:this={draftFormEl}
+		onsubmit={saveDraft}
+		oninput={() => {
+			if (error) error = '';
+		}}
+		onchange={() => {
+			if (error) error = '';
+		}}
+		in:revealMotion
+	>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
 				{#snippet children(field)}
@@ -1594,6 +1683,7 @@
 				session = emptyImportSession();
 				visionBlocked = false;
 				error = '';
+				dropUrlError = '';
 				needsAISettings = false;
 				uploadingCover = false;
 				captureSubmitted = false;
