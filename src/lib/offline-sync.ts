@@ -48,7 +48,6 @@ const detachedRecoveryIndexKey = (userId: string) =>
 	`flavorithm-detached-recovery-index:v1:${encodeURIComponent(userId)}:list`;
 export const MAX_PENDING_JOURNAL_ENTRIES = 64;
 export const MAX_QUARANTINED_JOURNAL_ENTRIES = 8;
-export const MAX_DETACHED_HOUSEHOLD_RECOVERIES = 8;
 export type JournalParseCacheEntry = {
 	raw: string;
 	pending: PendingKitchen;
@@ -681,10 +680,6 @@ export function detachHouseholdStorage(
 	);
 	let persisted = false;
 	try {
-		while (currentEntries.length >= MAX_DETACHED_HOUSEHOLD_RECOVERIES) {
-			const oldest = currentEntries.shift()!;
-			storage.removeItem(detachedRecoveryKey({ id: former.id, householdId: oldest.householdId }));
-		}
 		storage.setItem(targetKey, serialized);
 		writeDetachedIndex(storage, former.id, [
 			...currentEntries.map((entry) => entry.householdId),

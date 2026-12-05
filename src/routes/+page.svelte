@@ -6738,43 +6738,7 @@
 				fetcher: currentUser ? fetch : undefined
 			});
 			download(result.json, result.filename, 'application/json');
-			let backupToRecord = exportedBackupPayload;
-			if (currentUser && result.envelope.detachedHouseholds?.length) {
-				const exportedIds = result.envelope.detachedHouseholds.map((entry) => entry.householdId);
-				kitchenSync?.clearDetachedRecovery?.(
-					exportedIds,
-					result.envelope.detachedHouseholds,
-					currentUser
-				);
-				const store = safeBrowserStorage('localStorage');
-				if (store) {
-					clearDetachedHouseholdRecovery(
-						store,
-						currentUser,
-						exportedIds,
-						result.envelope.detachedHouseholds
-					);
-				}
-				refreshDetachedRecoveryFlag(currentUser);
-				if (
-					backupToRecord &&
-					typeof backupToRecord === 'object' &&
-					'quarantined' in backupToRecord
-				) {
-					const exportedIdSet = new Set(exportedIds);
-					const remainingDetached = (backupToRecord.detachedHouseholds ?? []).filter(
-						(entry) => !exportedIdSet.has(entry.householdId)
-					);
-					backupToRecord = remainingDetached.length
-						? { ...backupToRecord, detachedHouseholds: remainingDetached }
-						: backupToRecord.quarantined.length
-							? {
-									...(backupToRecord.pending ? { pending: backupToRecord.pending } : {}),
-									quarantined: backupToRecord.quarantined
-								}
-							: (backupToRecord.pending ?? null);
-				}
-			}
+			const backupToRecord = exportedBackupPayload;
 			if (
 				currentUser &&
 				user?.id === currentUser.id &&

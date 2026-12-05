@@ -14,7 +14,8 @@ const { createInitialState, createNewUserState, createUnhydratedState } =
 	await import('../src/lib/data.ts');
 const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
-const { detachHouseholdStorage, writePendingJournal } = await import('../src/lib/offline-sync.ts');
+const { detachHouseholdStorage, readDetachedHouseholdRecovery, writePendingJournal } =
+	await import('../src/lib/offline-sync.ts');
 const {
 	ACCOUNT_EXPORT_MAX_ATTEMPTS,
 	ACCOUNT_EXPORT_TIMEOUT_MS,
@@ -1288,4 +1289,32 @@ test('SyncStatus preserves full stored precision for scalar and object quantity 
 	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
 	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
 	assert.match(reviewHtml, /Your value: 4<\/div>/);
+});
+
+test('detaching a ninth household retains every detached recovery entry', () => {
+	const user: User = {
+		id: 'recovery-retention-cook',
+		name: 'Recovery Retention Cook',
+		email: 'recovery-retention@example.test',
+		householdId: ''
+	};
+	const storage = memoryStorage();
+	const householdIds = Array.from({ length: 9 }, (_, index) => `home-recovery-${index + 1}`);
+
+	for (const [index, householdId] of householdIds.entries()) {
+		const former = { ...user, householdId };
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(householdId)}:corrupt`,
+			`{"recovery":${index}}`
+		);
+		assert.ok(detachHouseholdStorage(storage, former, { now: index + 1 }));
+	}
+
+	const recoveries = readDetachedHouseholdRecovery(storage, user);
+	assert.deepEqual(
+		recoveries.map((entry) => entry.householdId),
+		householdIds,
+		'Adding a new recovery must not silently discard the oldest saved household'
+	);
+	assert.equal(recoveries[0]?.quarantined[0]?.raw, '{"recovery":0}');
 });
