@@ -2724,9 +2724,23 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 
 	const fractionalMealState = createInitialState();
 	fractionalMealState.meals[0].servings = 1.5;
-	fractionalMealState.meals[0].leftoverServings = 0;
+	fractionalMealState.meals[0].leftoverServings = 0.5;
 	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), true);
 	assert.ok(validateAppState(fractionalMealState));
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'meal-fractional-leftovers',
+				date: '2026-11-18',
+				slot: 'Dinner',
+				recipeId: 'lemon-herb-chicken',
+				servings: 2,
+				leftoverServings: 1.5
+			}
+		}).success,
+		true
+	);
 	assert.equal(
 		ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
@@ -2739,7 +2753,7 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 				leftoverServings: 0
 			}
 		}).success,
-		true
+		false
 	);
 
 	// Guest schedules a real meal in the starter week and generates that week's shopping list.

@@ -1415,6 +1415,19 @@ function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boo
 	return !item.sample && !item.expires?.trim();
 }
 
+/** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
+export function findPantryMergeDestination(
+	pantry: readonly Ingredient[],
+	name: string,
+	unit: string
+): Ingredient | undefined {
+	if (!name.trim() || !unit.trim()) return undefined;
+	const key = bucketKey(name, unit);
+	return pantry.find(
+		(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
+	);
+}
+
 /**
  * Resolve a transferred shopping item's pantry category:
  * 1. Explicit non-empty item.category on the ShoppingItem
@@ -1515,13 +1528,19 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 /** Move checked purchases into pantry stock, merging aliases and compatible units safely. */
 export function transferPurchasedItemsToPantry(
 	pantry: Ingredient[],
-	purchases: ShoppingItem[],
+	purchases: Array<ShoppingItem & { category?: string }>,
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): Ingredient[] {
 	let result = pantry.map((item) => ({ ...item }));
 	const buckets = new Map<
 		string,
-		{ name: string; unit: ReturnType<typeof unitInfo>; quantityBase: number; category?: string }
+		{
+			rawUnit: string;
+			name: string;
+			unit: ReturnType<typeof unitInfo>;
+			quantityBase: number;
+			category?: string;
+		}
 	>();
 	for (const item of purchases) {
 		const tagged = extractIngredientCategoryTag(item.name);
@@ -1537,6 +1556,7 @@ export function transferPurchasedItemsToPantry(
 		const unit = unitInfo(item.unit);
 		const key = bucketKey(cleanName, item.unit);
 		const bucket = buckets.get(key) ?? {
+			rawUnit: item.unit,
 			name: cleanName,
 			unit,
 			quantityBase: 0
@@ -1561,9 +1581,7 @@ export function transferPurchasedItemsToPantry(
 		);
 		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
-		const destination = result.find(
-			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
-		);
+		const destination = findPantryMergeDestination(result, bucket.name, bucket.rawUnit);
 		let inheritedCategory = specificCategory(bucket.category);
 		if (!inheritedCategory) {
 			for (const item of result) {
