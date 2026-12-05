@@ -11,7 +11,6 @@ import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -4249,7 +4248,6 @@ function createShoppingPageHarness() {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
@@ -4352,6 +4350,8 @@ function createShoppingPageHarness() {
 			URL,
 			Response,
 			Request,
+			AbortController,
+			AbortSignal,
 			crypto,
 			console,
 			setTimeout,
@@ -4442,6 +4442,7 @@ function createShoppingPageHarness() {
 			TypeError,
 			RangeError,
 			DOMException,
+			AbortController,
 			AbortSignal,
 			Blob: RecordedBlob,
 			CSS: { escape: (value: string) => value },

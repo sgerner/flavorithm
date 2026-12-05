@@ -2375,6 +2375,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
 		get editingRecipe() { return editingRecipe; },
 		get busy() { return busy; },
+		get nutritionBusy() { return nutritionBusy; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(v: boolean) { butlerOpen = v; },
 		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
@@ -2668,15 +2669,17 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.selectedMealServings, 6);
 		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
 
-		// 1b. In-flight RecipeDetail nutrition AI request (#127) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
+		// 1b. In-flight RecipeDetail nutrition AI request (#127/#222) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
 		holdNextNutritionRequest = true;
 		const pendingNutrition = api.refreshNutrition();
 		await Promise.resolve();
 		await Promise.resolve();
-		assert.equal(api.busy, true);
+		assert.equal(api.nutritionBusy, true);
+		assert.equal(api.busy, false);
 		api.askBasilFromRecipe(api.selected, 6);
 		await pendingNutrition;
 		assert.equal(abortedSignals, 1);
+		assert.equal(api.nutritionBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.selected, null);
 		assert.equal(api.butlerOpen, true);

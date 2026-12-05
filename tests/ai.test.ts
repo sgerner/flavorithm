@@ -2238,7 +2238,8 @@ test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed
 	assert.notEqual(validatedVision, originalVision);
 	assert.equal(Object.isFrozen(validatedVision), true);
 	assert.equal(Object.isFrozen(validatedVision.reasoning), true);
-	assert.equal('pantry' in validatedVision, false);
+	assert.equal(Object.isFrozen(validatedVision.pantry), true);
+	assert.equal(Object.isFrozen(validatedVision.pantry[0]), true);
 	assert.ok(validatedVision.parsedImage);
 	assert.equal(Object.isFrozen(validatedVision.parsedImage), true);
 	assert.deepEqual(validatedVision.parsedImage, {
@@ -2259,6 +2260,9 @@ test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed
 	}, TypeError);
 	assert.throws(() => {
 		(validatedVision.reasoning as { effort?: string }).effort = 'high';
+	}, TypeError);
+	assert.throws(() => {
+		(validatedVision.pantry[0] as { name: string }).name = 'Arsenic';
 	}, TypeError);
 
 	// Mutate the caller's original request after validation (including changing the image to an invalid/different payload,
@@ -2317,21 +2321,6 @@ test('validateAIRequest returns a deeply frozen snapshot carrying its own parsed
 	assert.equal(sentImageUrl, 'data:image/png;base64,aGVsbG8=');
 	assert.equal(schemaSpy.mock.callCount(), 1);
 	assert.equal(imageSpy.mock.callCount(), 1);
-
-	// Verify nested array snapshots (such as generate pantry items) are also deeply frozen.
-	const validatedGenerate = validateAIRequest({
-		action: 'generate' as const,
-		provider: 'openai',
-		model: 'gpt-5',
-		apiKey: 'key-1',
-		preferences: createInitialState().preferences,
-		pantry: [{ name: 'Garlic', quantity: 3, unit: 'each', category: 'Produce' }]
-	});
-	assert.equal(Object.isFrozen(validatedGenerate.pantry), true);
-	assert.equal(Object.isFrozen(validatedGenerate.pantry[0]), true);
-	assert.throws(() => {
-		(validatedGenerate.pantry[0] as { name: string }).name = 'Arsenic';
-	}, TypeError);
 
 	// Also verify capture + chat + Host AI override snapshots isolate nested prompt/messages/image mutations.
 	schemaSpy.mock.resetCalls();

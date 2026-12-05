@@ -11,7 +11,6 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -195,7 +194,6 @@ function compileServerModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -410,7 +408,6 @@ function mountClientPage(options: {
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,

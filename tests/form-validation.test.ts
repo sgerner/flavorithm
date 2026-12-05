@@ -11,7 +11,6 @@ import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -390,7 +389,6 @@ function compileServerModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -1533,10 +1531,6 @@ const pageHookCode = `
 		set query(value: string) { query = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
-		get generationPrompt() { return generationPrompt; },
-		set generationPrompt(value: string) { generationPrompt = value; },
-		get searchQuery() { return searchQuery; },
-		set searchQuery(value: string) { searchQuery = value; },
 		get authMode() { return authMode; },
 		set authMode(value: string) { authMode = value; },
 		get name() { return name; },
@@ -1674,8 +1668,6 @@ type PageFormApi = {
 	user: User | null;
 	query: string;
 	modal: string;
-	generationPrompt: string;
-	searchQuery: string;
 	authMode: string;
 	name: string;
 	email: string;
@@ -2163,7 +2155,6 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -2394,70 +2385,6 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		dispose();
 		statusMod.resetStatus();
 	}
-});
-
-test('Generate recipes and Find recipes online modals enforce maxlength="2000", bind separate prompts, and mark #generate-allergies invalid with an edit prompt above 2,000 chars', () => {
-	// 1. Generate recipes with <=2,000-char allergies has maxlength="2000", aria-invalid="false", and no field error
-	const generateNormalHtml = renderPageModal((api) => {
-		api.kitchen.preferences.allergies = 'peanuts, shellfish';
-		api.openGenerate();
-		api.generationPrompt = 'Use expiring spinach first';
-		api.searchQuery = '';
-	});
-	const generateNormalTags = assertValidRenderedAccessibility(
-		generateNormalHtml,
-		'+page generate normal allergies'
-	);
-	assert.equal(getTagById(generateNormalTags, 'generate-prompt')?.attrs.maxlength, '2000');
-	assert.match(
-		findElementTextById(generateNormalHtml, 'generate-prompt') ?? '',
-		/Use expiring spinach first/
-	);
-	assert.equal(getTagById(generateNormalTags, 'generate-allergies-error'), undefined);
-	assert.equal(
-		getTagById(generateNormalTags, 'generate-allergies')?.attrs['aria-invalid'],
-		'false'
-	);
-	assert.equal(
-		getTagById(generateNormalTags, 'generate-allergies')?.attrs['aria-describedby'],
-		'generate-allergies-help'
-	);
-
-	// 2. Generate recipes with 2,500-char allergies marks #generate-allergies invalid and renders #generate-allergies-error
-	const generateOversizedHtml = renderPageModal((api) => {
-		api.kitchen.preferences.allergies = 'tree nuts, sesame, '.repeat(140).slice(0, 2_500);
-		api.openGenerate();
-		api.generationPrompt = 'Use expiring spinach first';
-	});
-	const generateOversizedTags = assertValidRenderedAccessibility(
-		generateOversizedHtml,
-		'+page generate oversized allergies'
-	);
-	assert.equal(
-		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-invalid'],
-		'true'
-	);
-	assert.equal(
-		getTagById(generateOversizedTags, 'generate-allergies')?.attrs['aria-describedby'],
-		'generate-allergies-help generate-allergies-error'
-	);
-	assert.equal(getTagById(generateOversizedTags, 'generate-allergies-error')?.attrs.role, 'alert');
-	assert.match(
-		findElementTextById(generateOversizedHtml, 'generate-allergies-error') ?? '',
-		/2,500 characters.*Edit them to 2,000 characters or fewer/
-	);
-
-	// 3. Find recipes online binds #search-query (maxlength="2000") independently from generationPrompt
-	const searchHtml = renderPageModal((api) => {
-		api.capabilities = { emailDelivery: true, recipeSearch: true };
-		api.modal = 'search';
-		api.generationPrompt = 'Use expiring spinach first';
-		api.searchQuery = '';
-	});
-	const searchTags = assertValidRenderedAccessibility(searchHtml, '+page search independent query');
-	const searchInput = getTagById(searchTags, 'search-query');
-	assert.equal(searchInput?.attrs.maxlength, '2000');
-	assert.equal(searchInput?.attrs.value ?? '', '');
 });
 
 test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source URL, open collapsed details on focusFirstInvalid, and guard href/XSS rendering', async () => {
@@ -2931,7 +2858,6 @@ function compileClientScriptModule(
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
@@ -3787,7 +3713,6 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,

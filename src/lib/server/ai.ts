@@ -118,7 +118,6 @@ const RecipeInputSchema = z.object({
 		protein: z.number().nonnegative().max(1_000_000)
 	}),
 	source: z.string().max(4_000).optional(),
-	sourceName: z.string().max(200).optional(),
 	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
 	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
 	nutritionStale: z.boolean().optional(),
@@ -128,61 +127,35 @@ const RecipeInputSchema = z.object({
 	hidden: z.boolean().optional()
 });
 
-const ProviderFields = {
-	provider: z
-		.string()
-		.regex(/^[a-z0-9-]{1,100}$/)
-		.optional(),
-	model: z.string().trim().max(200).optional(),
-	reasoning: z
-		.object({
-			effort: z
-				.string()
-				.regex(/^[a-z_]{1,24}$/)
-				.optional(),
-			enabled: z.boolean().optional(),
-			budgetTokens: z.number().int().min(0).max(32_768).optional()
-		})
-		.optional(),
-	apiKey: z.string().max(1_000).optional(),
-	connectionId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional()
-};
-
-export const AIRequestSchema = z.discriminatedUnion('action', [
-	z.object({
-		action: z.literal('generate'),
-		...ProviderFields,
+export const AIRequestSchema = z
+	.object({
+		action: z.enum(['generate', 'vision', 'nutrition', 'search', 'capture', 'chat']),
+		provider: z
+			.string()
+			.regex(/^[a-z0-9-]{1,100}$/)
+			.optional(),
+		model: z.string().trim().max(200).optional(),
+		reasoning: z
+			.object({
+				effort: z
+					.string()
+					.regex(/^[a-z_]{1,24}$/)
+					.optional(),
+				enabled: z.boolean().optional(),
+				budgetTokens: z.number().int().min(0).max(32_768).optional()
+			})
+			.optional(),
+		apiKey: z.string().max(1_000).optional(),
+		connectionId: z.string().max(100).optional(),
+		usePersonalAI: z.boolean().optional(),
 		pantry: z.array(IngredientInputSchema).max(1_000).optional().default([]),
 		preferences: PreferencesInputSchema.optional(),
 		recipes: z.array(RecipeInputSchema).max(250).optional().default([]),
-		prompt: z.string().trim().max(2_000).optional()
-	}),
-	z.object({
-		action: z.literal('vision'),
-		...ProviderFields,
-		image: z.string().max(MAX_IMAGE_DATA_LENGTH).optional()
-	}),
-	z.object({
-		action: z.literal('nutrition'),
-		...ProviderFields,
-		recipe: RecipeInputSchema.optional()
-	}),
-	z.object({
-		action: z.literal('search'),
-		prompt: z.string().trim().max(2_000).optional()
-	}),
-	z.object({
-		action: z.literal('capture'),
-		...ProviderFields,
 		prompt: z.string().trim().max(20_000).optional(),
 		image: z.string().max(MAX_IMAGE_DATA_LENGTH).optional(),
+		recipe: RecipeInputSchema.optional(),
 		url: z.string().trim().max(2_048).optional(),
-		sourceUrl: z.string().trim().max(2_048).optional()
-	}),
-	z.object({
-		action: z.literal('chat'),
-		...ProviderFields,
+		sourceUrl: z.string().trim().max(2_048).optional(),
 		messages: z
 			.array(
 				z.object({
@@ -195,7 +168,11 @@ export const AIRequestSchema = z.discriminatedUnion('action', [
 			.optional(),
 		context: z.string().max(1_200_000).optional()
 	})
-]);
+	.superRefine((request, context) => {
+		if (request.action !== 'capture' && request.prompt && request.prompt.length > 2_000) {
+			context.addIssue({ code: 'custom', path: ['prompt'], message: 'Prompt is too long.' });
+		}
+	});
 
 const NutritionSchema = z.object({
 	calories: z.number().nonnegative().max(1_000_000),
@@ -659,11 +636,6 @@ function deepFreeze<T>(value: T): DeepReadonly<T> {
 	return Object.freeze(value) as DeepReadonly<T>;
 }
 
-export function parseAIRequest<A extends AIRequest['action']>(
-	input: { readonly action: A } & Record<string, unknown>,
-	signal?: AbortSignal
-): Extract<ParsedAIRequest, { action: A }>;
-export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRequest;
 export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRequest {
 	if (isParsedAIRequest(input)) {
 		assertRequestActive(signal);
@@ -684,27 +656,13 @@ export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRe
 	return frozen;
 }
 
-export function withHostAIOverride<A extends Exclude<AIRequest['action'], 'search'>>(
-	input: { readonly action: A } & Record<string, unknown>,
-	host: { model: string; accountId: string },
-	signal?: AbortSignal
-): Extract<ParsedAIRequest, { action: A }>;
 export function withHostAIOverride(
 	input: unknown,
 	host: { model: string; accountId: string },
 	signal?: AbortSignal
-): Exclude<ParsedAIRequest, { action: 'search' }>;
-export function withHostAIOverride(
-	input: unknown,
-	host: { model: string; accountId: string },
-	signal?: AbortSignal
-): Exclude<ParsedAIRequest, { action: 'search' }> {
+): ParsedAIRequest {
 	const base = parseAIRequest(input, signal);
-	if (
-		base.action === 'search' ||
-		typeof host?.model !== 'string' ||
-		typeof host?.accountId !== 'string'
-	) {
+	if (typeof host?.model !== 'string' || typeof host?.accountId !== 'string') {
 		throw new AIRequestError('Invalid AI request.');
 	}
 	const model = host.model.trim();
@@ -713,24 +671,16 @@ export function withHostAIOverride(
 	}
 	assertRequestActive(signal);
 	const { reasoning: _reasoning, apiKey: _apiKey, usePersonalAI: _usePersonalAI, ...rest } = base;
-	const overridden = Object.freeze({
+	const overridden: ParsedAIRequest = Object.freeze({
 		...rest,
 		provider: 'chatgpt',
 		model,
 		connectionId: host.accountId
-	}) as Exclude<ParsedAIRequest, { action: 'search' }>;
+	});
 	parsedAIRequests.add(overridden);
 	return overridden;
 }
 
-export function validateAIRequest<A extends AIRequest['action']>(
-	input: { readonly action: A } & Record<string, unknown>,
-	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
-): Extract<ValidatedAIRequest, { action: A }>;
-export function validateAIRequest(
-	input: unknown,
-	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
-): ValidatedAIRequest;
 export function validateAIRequest(
 	input: unknown,
 	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
@@ -2569,7 +2519,7 @@ export function shouldFallbackFromRecipeWebpageFailure(
 }
 
 async function captureRecipe(
-	request: Extract<ValidatedAIRequest, { action: 'capture' }>,
+	request: ValidatedAIRequest,
 	pageFetcher: SecureRecipePageFetcher,
 	executeModelCall: (
 		prompt: string,

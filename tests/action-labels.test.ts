@@ -27,7 +27,6 @@ import {
 } from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
@@ -812,6 +811,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		set page(v: string) { page = v; },
 		set user(v: User | null) { user = v; },
 		set scanBusy(v: boolean) { scanBusy = v; },
+		set generateBusy(v: boolean) { generateBusy = v; },
 		set busy(v: boolean) { busy = v; },
 		set stagedScanFile(v: File | null) { stagedScanFile = v; },
 		set selectedCuisine(v: string) { selectedCuisine = v; },
@@ -830,6 +830,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		page: string;
 		user: User | null;
 		scanBusy: boolean;
+		generateBusy: boolean;
 		busy: boolean;
 		stagedScanFile: File | null;
 		selectedCuisine: string;
@@ -865,7 +866,6 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
 				'#lib/ai-connections.ts': aiConnectionsMod,
-				'#lib/ai-requests.ts': aiRequestsMod,
 				'#lib/client-workflows.ts': clientWorkflowsMod,
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,
@@ -1012,7 +1012,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		const { doc, idMap } = renderPage((api) => {
 			api.page = 'discover';
 			api.modal = 'generate';
-			api.busy = busy;
+			api.generateBusy = busy;
 		});
 		assertLabelInName(doc, idMap);
 		const dialog = queryAll(doc, (el) => hasClass(el, 'flavor-dialog'))[0]!;

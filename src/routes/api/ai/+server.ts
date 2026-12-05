@@ -55,9 +55,10 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 		}
 
 		let request = parseAIRequest(body, event.request.signal);
-		const host = request.action === 'search' ? null : getHostAIFor(currentUser.id);
+		const isSearch = request.action === 'search';
+		const host = isSearch ? null : getHostAIFor(currentUser.id);
 
-		if (request.action !== 'search') {
+		if (!isSearch) {
 			const explicitPersonal = request.usePersonalAI === true;
 			const explicitHost =
 				request.usePersonalAI === false || request.connectionId === HOST_CONNECTION_ID;
@@ -90,9 +91,9 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 			consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 		};
 
-		isChatGPTProvider = request.action !== 'search' && request.provider === 'chatgpt';
+		isChatGPTProvider = request.provider === 'chatgpt' && !isSearch;
 
-		if (isChatGPTProvider && request.action !== 'search') {
+		if (isChatGPTProvider) {
 			const accountId = request.connectionId?.trim() ?? '';
 			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');
 			if (!usingHostAI && accountId === HOST_CONNECTION_ID) {

@@ -11,7 +11,6 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
@@ -391,15 +390,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set modal(value: string) { modal = value; },
 		get mobileNav() { return mobileNav; },
 		set mobileNav(value: boolean) { mobileNav = value; },
-		get prompt() { return generationPrompt; },
-		set prompt(value: string) { generationPrompt = value; },
-		get generationPrompt() { return generationPrompt; },
-		set generationPrompt(value: string) { generationPrompt = value; },
-		get generateAllergiesError() { return generateAllergiesError; },
-		get dialogFormEl() { return dialogFormEl; },
-		set dialogFormEl(value: any) { dialogFormEl = value; },
-		get quizAllergies() { return quizAllergies; },
-		set quizAllergies(value: string) { quizAllergies = value; },
+		get prompt() { return prompt; },
+		set prompt(value: string) { prompt = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
 		get chatGPT() { return chatGPT; },
@@ -425,18 +417,14 @@ function injectContinuationHook(svelteSource: string): string {
 		get searchResults() { return searchResults; },
 		set searchResults(value: { title: string; url: string; description: string }[]) { searchResults = value; },
 		get capabilities() { return capabilities; },
-		set capabilities(value: { emailDelivery?: boolean; recipeSearch: boolean }) {
-			capabilities = { emailDelivery: false, ...value };
-		},
+		set capabilities(value: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = value; },
 		get importFromSearch() { return importFromSearch; },
 		get autoStartImport() { return autoStartImport; },
 		set autoStartImport(value: boolean) { autoStartImport = value; },
 		get authMode() { return authMode; },
-		set authMode(value: 'login' | 'register' | string) { authMode = value as any; },
+		set authMode(value: 'login' | 'register') { authMode = value; },
 		set name(value: string) { name = value; },
-		get email() { return email; },
 		set email(value: string) { email = value; },
-		get password() { return password; },
 		set password(value: string) { password = value; },
 		get selected() { return selected; },
 		set selected(value: Recipe | null) { selectedId = value?.id ?? null; },
@@ -505,12 +493,11 @@ function injectContinuationHook(svelteSource: string): string {
 		cookFromPantry,
 		openOnlineSearch,
 		clearSearchDialog,
+		authenticate,
 		openImport,
 		importRecipe,
 		returnFromImportToSearch,
 		openOnboarding,
-		finishOnboarding,
-		authenticate,
 		openGenerate,
 		get generateMaxTime() { return generateMaxTime; },
 		set generateMaxTime(value: number) { generateMaxTime = value as any; },
@@ -587,10 +574,6 @@ type PageContinuationApi = {
 	modal: string;
 	mobileNav: boolean;
 	prompt: string;
-	generationPrompt: string;
-	readonly generateAllergiesError: string;
-	dialogFormEl: unknown;
-	quizAllergies: string;
 	apiKey: string;
 	chatGPT: {
 		hostAdmin?: boolean;
@@ -610,10 +593,10 @@ type PageContinuationApi = {
 	searchQuery: string;
 	searchedQuery: string;
 	searchResults: { title: string; url: string; description: string }[];
-	capabilities: { emailDelivery?: boolean; recipeSearch: boolean };
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
 	readonly importFromSearch: boolean;
 	autoStartImport: boolean;
-	authMode: 'login' | 'register' | string;
+	authMode: 'login' | 'register';
 	name: string;
 	email: string;
 	password: string;
@@ -670,17 +653,16 @@ type PageContinuationApi = {
 	cookFromPantry: () => void;
 	openOnlineSearch: (initialQuery?: string) => void;
 	clearSearchDialog: () => void;
+	authenticate: (event: SubmitEvent) => Promise<void>;
 	openImport: (text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) => void;
 	importRecipe: (url: string) => void;
 	returnFromImportToSearch: () => void;
 	openOnboarding: () => void;
-	finishOnboarding: (event: SubmitEvent) => void;
-	authenticate: (event: SubmitEvent) => Promise<void>;
 	openGenerate: () => void;
 	generateMaxTime: number;
 	generateDiet: string;
 	generateAllergies: string;
-	generate: (event?: SubmitEvent) => Promise<void>;
+	generate: () => Promise<void>;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	askButler: (
 		message: string,
@@ -836,7 +818,6 @@ function createReactivePage(options?: {
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
@@ -2318,407 +2299,6 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 	}
 });
 
-test('+page.svelte scopes vision, nutrition, search, and generate payloads and keeps searchQuery separate from generationPrompt', async () => {
-	const aiPayloads: Array<Record<string, unknown>> = [];
-	const harness = createReactivePage({
-		fetchImpl: async (url, init) => {
-			if (url === '/api/ai') {
-				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-				aiPayloads.push(body);
-				if (body.action === 'vision') {
-					return Response.json({
-						ingredients: [{ name: 'Spinach', quantity: 1, unit: 'bunch', category: 'Produce' }]
-					});
-				}
-				if (body.action === 'nutrition') {
-					return Response.json({
-						nutrition: {
-							calories: 290,
-							fat: 10,
-							saturatedFat: 2,
-							sodium: 310,
-							carbs: 34,
-							fiber: 5,
-							sugar: 3,
-							protein: 13
-						}
-					});
-				}
-				if (body.action === 'search') {
-					return Response.json({
-						results: [
-							{
-								title: 'Weeknight Greens',
-								url: 'https://recipes.example/greens',
-								description: 'Fast greens.'
-							}
-						]
-					});
-				}
-				if (body.action === 'generate') {
-					return Response.json({ recipes: [makeRecipe('gen-1', 'Spinach Bowl')] });
-				}
-			}
-			return Response.json({
-				ok: true,
-				providers: [],
-				accounts: [],
-				configured: false,
-				mode: 'unavailable'
-			});
-		}
-	});
-
-	try {
-		const { api } = harness;
-		api.user = { ...userA };
-		api.apiKey = 'sk-personal-test';
-		api.capabilities = { recipeSearch: true };
-		api.kitchen.preferences.provider = 'openai';
-		api.kitchen.preferences.model = 'gpt-4.1-mini';
-		api.kitchen.preferences.usePersonalAI = true;
-		api.kitchen.preferences.allergies = 'peanuts, shellfish, sesame, '.repeat(95).slice(0, 2_500);
-
-		const soonDate = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-		const freshDate = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-		const longCategory = 'Produce & Farmers Market Specials '.repeat(3).slice(0, 90);
-		api.kitchen.pantry = Array.from({ length: 500 }, (_, index) => ({
-			id: index === 0 ? 'expiring-spinach' : `item-${index}`,
-			name: index === 0 ? 'Baby Spinach' : `Pantry Item ${index} ${'X'.repeat(130)}`.slice(0, 160),
-			quantity: 1,
-			unit: 'pack',
-			category: longCategory,
-			expires: index === 0 ? soonDate : freshDate
-		}));
-		const targetRecipe = makeRecipe('lentil-stew', 'Lentil Stew');
-		api.kitchen.recipes = [targetRecipe];
-
-		// 1. Use first populates generationPrompt ONLY; searchQuery remains empty
-		api.useFirstIngredients([api.kitchen.pantry[0]]);
-		assert.match(api.generationPrompt, /Baby Spinach/);
-		assert.equal(api.searchQuery, '');
-
-		// 2. Web search sends only { action: 'search', prompt } with default query since searchQuery is ''
-		await api.internetSearch();
-		assert.deepEqual(aiPayloads.at(-1), {
-			action: 'search',
-			prompt: 'seasonal weeknight recipes'
-		});
-
-		// 3. Cook from pantry updates generationPrompt without touching searchQuery
-		api.searchQuery = 'lemon risotto';
-		api.cookFromPantry();
-		assert.match(
-			api.generationPrompt,
-			/Build practical recipes around what is currently in my pantry/
-		);
-		assert.equal(api.searchQuery, 'lemon risotto');
-
-		await api.internetSearch();
-		assert.deepEqual(aiPayloads.at(-1), {
-			action: 'search',
-			prompt: 'lemon risotto'
-		});
-
-		// 4. Vision sends only image + provider fields (no pantry, preferences, recipes, or prompt)
-		const file = new File([new Uint8Array([1, 2, 3])], 'groceries.jpg', { type: 'image/jpeg' });
-		await api.scanPantryPhoto(file);
-		const visionPayload = aiPayloads.at(-1)!;
-		assert.equal(visionPayload.action, 'vision');
-		assert.equal(visionPayload.image, 'data:image/jpeg;base64,dGVzdA==');
-		assert.equal('pantry' in visionPayload, false);
-		assert.equal('preferences' in visionPayload, false);
-		assert.equal('recipes' in visionPayload, false);
-		assert.equal('prompt' in visionPayload, false);
-
-		// 5. Nutrition sends only recipe + provider fields (no pantry, preferences, recipes, or prompt)
-		api.selected = targetRecipe;
-		await api.refreshNutrition();
-		const nutritionPayload = aiPayloads.at(-1)!;
-		assert.equal(nutritionPayload.action, 'nutrition');
-		assert.ok(nutritionPayload.recipe);
-		assert.equal('pantry' in nutritionPayload, false);
-		assert.equal('preferences' in nutritionPayload, false);
-		assert.equal('recipes' in nutritionPayload, false);
-		assert.equal('prompt' in nutritionPayload, false);
-
-		// 6. Generate blocks when stored allergy notes exceed 2,000 chars instead of slicing them,
-		//    prompts the user to edit #generate-allergies, and sends the full notes once <= 2,000 chars
-		let focusedControlId = '';
-		const mockAllergiesInput = {
-			id: 'generate-allergies',
-			closest: () => null,
-			scrollIntoView: () => {},
-			focus: () => {
-				focusedControlId = 'generate-allergies';
-			}
-		};
-		api.dialogFormEl = {
-			querySelector: () => mockAllergiesInput
-		};
-
-		const aiCallsBeforeBlockedGenerate = aiPayloads.length;
-		await api.generate();
-		assert.equal(aiPayloads.length, aiCallsBeforeBlockedGenerate);
-		assert.equal(api.modal, 'generate');
-		assert.match(api.generateAllergiesError, /2,500 characters.*Edit them to 2,000 characters/);
-		assert.equal(api.toastMessage, api.generateAllergiesError);
-		assert.equal(focusedControlId, 'generate-allergies');
-		assert.equal(api.kitchen.preferences.allergies.length, 2_500);
-
-		const fullEditedAllergies =
-			`${'peanuts, shellfish, sesame, mustard, '.repeat(54)}lupin, celery`.slice(0, 2_000);
-		assert.equal(fullEditedAllergies.length, 2_000);
-		api.generateAllergies = fullEditedAllergies;
-		assert.equal(api.generateAllergiesError, '');
-
-		await api.generate();
-		const generatePayload = aiPayloads.at(-1)!;
-		assert.equal(generatePayload.action, 'generate');
-		const sentPantry = generatePayload.pantry as Array<{ name: string; category: string }>;
-		const sentPrefs = generatePayload.preferences as { allergies: string };
-		assert.equal(sentPantry.length, 300);
-		assert.ok(sentPantry.every((item) => item.category.length <= 60 && item.name.length <= 100));
-		assert.equal(sentPrefs.allergies, fullEditedAllergies);
-		assert.equal(api.kitchen.preferences.allergies.length, 2_500);
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('oversized allergy notes block direct guest/unconfigured generate and resumed generation after sign-in, Onboarding, or Settings until edited', async () => {
-	const aiPayloads: Array<Record<string, unknown>> = [];
-	let remoteState: AppState = dataMod.createInitialState();
-	let hostAvailable = true;
-	let currentUser: User | null = null;
-
-	const harness = createReactivePage({
-		fetchImpl: async (input, init) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-				aiPayloads.push(body);
-				return Response.json({ recipes: [makeRecipe('gen-resumed', 'Tofu Skillet')] });
-			}
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
-				const body = JSON.parse(String(init?.body ?? '{}')) as { action?: string };
-				if (body.action === 'logout') {
-					currentUser = null;
-					return Response.json({ ok: true });
-				}
-				currentUser = { ...userA };
-				return Response.json({ user: currentUser });
-			}
-			if (url.endsWith('/api/auth')) {
-				return Response.json({
-					user: currentUser,
-					authMode: 'local',
-					loginUrl: null,
-					logoutUrl: null,
-					capabilities: { emailDelivery: false, recipeSearch: false }
-				});
-			}
-			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
-				return Response.json({
-					state: structuredClone(remoteState),
-					etag: 'etag-1',
-					userId: userA.id,
-					householdId: userA.householdId
-				});
-			}
-			if (url.endsWith('/api/state') && init?.method === 'PUT') {
-				return Response.json({ state: remoteState, etag: 'etag-2' });
-			}
-			if (url.endsWith('/api/connections/chatgpt')) {
-				return Response.json(
-					hostAvailable
-						? {
-								ok: true,
-								configured: true,
-								mode: 'host',
-								providers: [],
-								accounts: [],
-								host: {
-									id: '__host__',
-									label: 'Shared host AI',
-									provider: 'openai',
-									model: 'gpt-4.1-mini'
-								}
-							}
-						: {
-								ok: true,
-								configured: false,
-								mode: 'unavailable',
-								providers: [],
-								accounts: []
-							}
-				);
-			}
-			return Response.json({ ok: true, providers: [], accounts: [] });
-		}
-	});
-
-	try {
-		const { api } = harness;
-		let focusCount = 0;
-		const mockAllergiesInput = {
-			id: 'generate-allergies',
-			closest: () => null,
-			scrollIntoView: () => {},
-			focus: () => {
-				focusCount += 1;
-			}
-		};
-		api.dialogFormEl = {
-			querySelector: () => mockAllergiesInput
-		};
-		const submitEvent = { preventDefault: () => {} } as unknown as SubmitEvent;
-		const storedOversizedAllergies = 'peanuts, tree nuts, sesame, shellfish, '.repeat(60).trim();
-		assert.ok(storedOversizedAllergies.length > 2_000);
-
-		// 1. Direct guest submission with >2,000-char allergy notes blocks immediately in Generate recipes
-		//    without opening Sign-in or recording a continuation
-		api.user = null;
-		api.kitchen.preferences.allergies = storedOversizedAllergies;
-		api.openGenerate();
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		assert.equal(focusCount, 1);
-		api.generationPrompt = 'Spicy sesame noodles';
-		await api.generate(submitEvent);
-		assert.equal(api.modal, 'generate');
-		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(aiPayloads.length, 0);
-		assert.equal(focusCount, 2);
-		assert.match(api.generateAllergiesError, /Edit them to 2,000 characters or fewer/);
-		assert.equal(api.toastMessage, api.generateAllergiesError);
-
-		// 2. Resumed generation after sign-in (with AI ready via host AI) when the pending continuation's
-		//    allergy notes exceed 2,000 chars reopens Generate recipes, prompts edit, focuses input, and blocks submit
-		api.kitchen.preferences.allergies = '';
-		api.openGenerate();
-		api.generationPrompt = 'Quick herb tofu bowl';
-		await api.generate(submitEvent);
-		assert.equal(api.modal, 'auth');
-		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
-			kind: 'generate',
-			prompt: 'Quick herb tofu bowl'
-		});
-		api.pendingAIContinuation = {
-			kind: 'generate',
-			prompt: 'Quick herb tofu bowl',
-			guestFilters: { allergies: storedOversizedAllergies }
-		};
-
-		remoteState = {
-			...dataMod.createInitialState(),
-			preferences: {
-				...dataMod.createInitialState().preferences,
-				allergies: 'sesame',
-				usePersonalAI: false
-			}
-		};
-		hostAvailable = true;
-		api.authMode = 'login';
-		api.email = userA.email;
-		api.password = 'ValidPass123!';
-		await api.authenticate(submitEvent);
-		await new Promise((resolve) => setTimeout(resolve, 0));
-
-		assert.equal(api.modal, 'generate');
-		assert.equal(api.generationPrompt, 'Quick herb tofu bowl');
-		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(aiPayloads.length, 0);
-		assert.match(api.generateAllergiesError, /Edit them to 2,000 characters or fewer/);
-		assert.equal(api.toastMessage, api.generateAllergiesError);
-		assert.equal(focusCount, 3);
-
-		// Submitting while still >2,000 chars remains blocked
-		await api.generate(submitEvent);
-		assert.equal(aiPayloads.length, 0);
-		assert.equal(api.modal, 'generate');
-		assert.equal(focusCount, 4);
-
-		// Editing notes to <=2,000 chars unblocks generation and sends the entire value
-		api.generateAllergies = 'peanuts, tree nuts, sesame, shellfish, lupin';
-		assert.equal(api.generateAllergiesError, '');
-		await api.generate(submitEvent);
-		assert.equal(aiPayloads.length, 1);
-		assert.equal(
-			(aiPayloads[0].preferences as { allergies: string }).allergies,
-			'peanuts, tree nuts, sesame, shellfish, lupin'
-		);
-
-		// 3. Resumed generation after Settings (Sign-in -> Settings -> connect API key -> closeDialog)
-		//    when allergy notes exceed 2,000 chars prompts edit, focuses input, and blocks submit
-		await api.logout();
-		hostAvailable = false;
-		remoteState = {
-			...dataMod.createInitialState(),
-			preferences: {
-				...dataMod.createInitialState().preferences,
-				allergies: 'sesame',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				usePersonalAI: true
-			}
-		};
-		api.kitchen.preferences.allergies = '';
-		api.openGenerate();
-		api.generationPrompt = 'Crisp lentil tacos';
-		await api.generate(submitEvent);
-		assert.equal(api.modal, 'auth');
-
-		api.authMode = 'login';
-		api.email = userA.email;
-		api.password = 'ValidPass123!';
-		await api.authenticate(submitEvent);
-		assert.equal(api.modal, 'settings');
-		assert.ok(api.pendingAIContinuation);
-
-		// User connects personal API key in Settings while kitchen allergies exceed 2,000 chars, then closes Settings
-		api.kitchen.preferences.allergies = storedOversizedAllergies;
-		api.apiKey = 'sk-personal-ready';
-		assert.equal(api.isAIReady(), true);
-		api.closeDialog();
-		await new Promise((resolve) => setTimeout(resolve, 0));
-
-		assert.equal(api.modal, 'generate');
-		assert.equal(api.generationPrompt, 'Crisp lentil tacos');
-		assert.equal(aiPayloads.length, 1);
-		assert.match(api.generateAllergiesError, /Edit them to 2,000 characters or fewer/);
-		assert.equal(api.toastMessage, api.generateAllergiesError);
-		assert.equal(focusCount, 5);
-
-		// Attempting submit before shortening is still blocked
-		await api.generate(submitEvent);
-		assert.equal(aiPayloads.length, 1);
-		assert.equal(focusCount, 6);
-
-		// Shortening notes sends the entire edited value
-		const shortenedNotes = 'shellfish, sesame, mustard seed';
-		api.generateAllergies = shortenedNotes;
-		await api.generate(submitEvent);
-		assert.equal(aiPayloads.length, 2);
-		assert.equal((aiPayloads[1].preferences as { allergies: string }).allergies, shortenedNotes);
-
-		// 4. Resumed generation after Onboarding saves >2,000-char notes also prompts edit and blocks submit
-		api.openOnboarding();
-		api.pendingAIContinuation = { kind: 'generate', prompt: 'Warm mushroom soup' };
-		api.quizAllergies = storedOversizedAllergies;
-		api.finishOnboarding(submitEvent);
-		await new Promise((resolve) => setTimeout(resolve, 0));
-
-		assert.equal(api.modal, 'generate');
-		assert.equal(api.generationPrompt, 'Warm mushroom soup');
-		assert.equal(aiPayloads.length, 2);
-		assert.match(api.generateAllergiesError, /Edit them to 2,000 characters or fewer/);
-		assert.equal(api.toastMessage, api.generateAllergiesError);
-		assert.equal(focusCount, 7);
-	} finally {
-		harness.dispose();
-	}
-});
-
 test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-flight sync, and partial-failure modal recovery', async () => {
 	const events: string[] = [];
 	let currentAuthUser: User | null = { ...userA };
@@ -3715,7 +3295,6 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 			prefersReducedMotion: () => true
 		},
 		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/ai-requests.ts': aiRequestsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
@@ -4712,6 +4291,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4723,6 +4303,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4731,6 +4312,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4740,6 +4322,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4748,6 +4331,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);

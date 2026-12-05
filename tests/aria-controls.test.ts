@@ -10,7 +10,6 @@ import { render } from 'svelte/server';
 import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiRequestsMod from '../src/lib/ai-requests.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -870,7 +869,6 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
 				'#lib/ai-connections.ts': aiConnectionsMod,
-				'#lib/ai-requests.ts': aiRequestsMod,
 				'#lib/client-workflows.ts': clientWorkflowsMod,
 				'#lib/guest-storage.ts': guestMod,
 				'#lib/client-sync.ts': syncMod,
