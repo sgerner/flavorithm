@@ -39,7 +39,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import type { PantryDraft, StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -400,6 +400,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get stagedScanItems() { return stagedScanItems; },
+		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryDraft() { return pantryDraft; },
@@ -585,6 +587,7 @@ type PageContinuationApi = {
 	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
+	stagedScanItems: StagedPantryItem[];
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
 	importSession: importSessionMod.ImportSession;
@@ -1076,11 +1079,12 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.pendingAIContinuation, null);
 		api.butlerOpen = false;
 
-		// 4. scan continuation auto-runs vision recognition and populates pantryInput
+		// 4. scan continuation auto-runs vision recognition and stages structured items
 		const photo = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
 			type: 'image/jpeg'
 		});
 		api.stagedScanFile = photo;
+		api.stagedScanItems = [];
 		api.pantryInput = '';
 		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
 		api.modal = 'settings';
@@ -1090,7 +1094,13 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
 		assert.equal(api.pendingAIContinuation, null);
-		assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
+		assert.equal(api.pantryInput, '');
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.stagedScanItems)).map(
+				({ id: _id, ...rest }: Record<string, unknown>) => rest
+			),
+			[{ name: 'Roma tomatoes', quantity: 4, unit: 'each', category: 'Produce' }]
+		);
 
 		// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab
 		api.selected = null;
@@ -1434,6 +1444,9 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		api.stagedScanFile = new File([new Uint8Array([1, 2])], 'private-receipt.jpg', {
 			type: 'image/jpeg'
 		});
+		api.stagedScanItems = [
+			{ id: 'scan-private', name: 'Private truffles', quantity: 2, unit: 'oz', category: 'Produce' }
+		];
 		imageInputStub.value = 'C:\\fakepath\\private-receipt.jpg';
 		api.selected = recipe;
 		api.selectedMealServings = 5;
@@ -1453,6 +1466,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.apiKey, '');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.stagedScanFile, null);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.stagedScanItems)), []);
 		assert.equal(imageInputStub.value, '');
 		assert.equal(api.selected, null);
 		assert.equal(api.selectedMealServings, undefined);
@@ -3167,12 +3181,18 @@ test('scanPantryPhoto wraps custom units, addIngredients counts rejected segment
 			}
 		];
 
-		// 1. Vision scan wraps custom unit in parentheses while keeping registered units unwrapped
+		// 1. Vision scan stages custom and canonicalized units cleanly as structured rows
 		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.png', { type: 'image/png' });
 		await api.scanPantryPhoto(photo);
-		assert.equal(
-			api.pantryInput,
-			'2 (punnet) strawberries [Produce]\n3 jar marinara sauce [Pantry]'
+		assert.equal(api.pantryInput, '');
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.stagedScanItems)).map(
+				({ id: _id, ...rest }: Record<string, unknown>) => rest
+			),
+			[
+				{ name: 'strawberries', quantity: 2, unit: 'punnet', category: 'Produce' },
+				{ name: 'marinara sauce', quantity: 3, unit: 'jar', category: 'Pantry' }
+			]
 		);
 		await api.addIngredients();
 		const berries = api.kitchen.pantry.find((item) => item.name === 'strawberries');
@@ -3593,7 +3613,13 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 		await api.scanPantryPhoto(photo);
 		assert.equal(api.modal, '');
 		assert.equal(api.editingRecipe?.id, 'ramen');
-		assert.equal(api.pantryInput, '250 g shiitake mushrooms [Produce]');
+		assert.equal(api.pantryInput, '');
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.stagedScanItems)).map(
+				({ id: _id, ...rest }: Record<string, unknown>) => rest
+			),
+			[{ name: 'shiitake mushrooms', quantity: 250, unit: 'g', category: 'Produce' }]
+		);
 		assert.equal(api.scanReviewReady, true);
 		assert.equal(api.toastMessage, 'Ingredients spotted. Review them when you’re ready.');
 		assert.equal(api.toastActionLabel, 'Review ingredients');
@@ -3635,6 +3661,7 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 		assert.equal(api.editingRecipe?.id, 'ramen');
 		api.editingRecipe = null;
 		api.pantryInput = '';
+		api.stagedScanItems = [];
 
 		// 2. Scan finishes behind RecipeDetail (selected) and behind import modal (preserving importSession)
 		api.selected = draftRecipe;
@@ -3650,6 +3677,7 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 		assert.equal(api.selected?.id, 'ramen');
 		api.selected = null;
 		api.pantryInput = '';
+		api.stagedScanItems = [];
 
 		api.modal = 'import';
 		api.importSession = { ...api.importSession, text: '2 cups broth' };
@@ -3662,6 +3690,7 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 		assert.equal(api.importSession.text, '2 cups broth');
 		api.closeDialog();
 		api.pantryInput = '';
+		api.stagedScanItems = [];
 
 		// 3. Scan finishes while a blocking Undo toast is active: preserves Undo toast untouched and exposes scanReviewReady
 		let undoRan = 0;
@@ -3795,18 +3824,25 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		await inFlight;
 		assert.equal(api.user?.householdId, 'house-b');
 		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 		assert.notEqual(api.toastActionLabel, 'Review ingredients');
 
 		// 2. Completed background scan in house-b (behind butlerOpen) stages Review ingredients for house-b,
-		//    and joining house-joined wipes pantryInput, scanReviewReady, and any stale Review ingredients callback
+		//    and joining house-joined wipes stagedScanItems, pantryInput, scanReviewReady, and any stale Review ingredients callback
 		holdVision = false;
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = 'sk-ready';
 		api.butlerOpen = true;
 		await api.scanPantryPhoto(photo);
-		assert.equal(api.pantryInput, '5 each heirloom carrots [Produce]');
+		assert.equal(api.pantryInput, '');
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.stagedScanItems)).map(
+				({ id: _id, ...rest }: Record<string, unknown>) => rest
+			),
+			[{ name: 'heirloom carrots', quantity: 5, unit: 'each', category: 'Produce' }]
+		);
 		assert.equal(api.scanReviewReady, true);
 		assert.equal(api.toastActionLabel, 'Review ingredients');
 		const staleReviewCallback = api.toastUndo;
@@ -3816,6 +3852,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		await api.join(true);
 		assert.equal(api.user?.householdId, 'house-joined');
 		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 		assert.notEqual(api.toastActionLabel, 'Review ingredients');
 
@@ -3824,6 +3861,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		api.openScanReview(`${userA.id}:house-b`);
 		assert.notEqual(api.modal, 'pantry');
 		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 
 		// 3. Leaving household and signing out also clear completed background scan review state
 		api.kitchen.preferences.provider = 'openai';
@@ -3835,6 +3873,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		await api.leaveHousehold();
 		assert.equal(api.user?.householdId, 'house-solo');
 		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 
 		api.kitchen.preferences.provider = 'openai';
@@ -3846,6 +3885,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		await api.logout();
 		assert.equal(api.user, null);
 		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 	} finally {
 		harness.dispose();
