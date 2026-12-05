@@ -260,6 +260,8 @@ export type IngredientFieldErrors = {
 
 export type RecipeDraftValidation = {
 	title: string;
+	prepTime: string;
+	cookTime: string;
 	time: string;
 	servings: string;
 	cuisine: string;
@@ -284,6 +286,8 @@ export type RecipeDraftValidation = {
 export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 	return {
 		title: '',
+		prepTime: '',
+		cookTime: '',
 		time: '',
 		servings: '',
 		cuisine: '',
@@ -330,6 +334,52 @@ export function validateRecipeDraftFields(
 		record('Title');
 	}
 
+	const rawPrep = draft.prepTime as unknown;
+	const hasPrep = rawPrep !== undefined && rawPrep !== null && rawPrep !== '';
+	let validPrep = 0;
+	if (hasPrep) {
+		if (
+			typeof rawPrep !== 'number' ||
+			!Number.isInteger(rawPrep) ||
+			rawPrep < 0 ||
+			rawPrep > MAX_COOKING_TIME
+		) {
+			result.prepTime = 'Enter a whole prep time between 0 and 100,000 minutes.';
+			record('Prep time (minutes)');
+		} else {
+			validPrep = rawPrep;
+		}
+	}
+
+	const rawCook = draft.cookTime as unknown;
+	const hasCook = rawCook !== undefined && rawCook !== null && rawCook !== '';
+	let validCook = 0;
+	if (hasCook) {
+		if (
+			typeof rawCook !== 'number' ||
+			!Number.isInteger(rawCook) ||
+			rawCook < 0 ||
+			rawCook > MAX_COOKING_TIME
+		) {
+			result.cookTime = 'Enter a whole cook time between 0 and 100,000 minutes.';
+			record('Cook time (minutes)');
+		} else {
+			validCook = rawCook;
+		}
+	}
+
+	const combinedSubTimes = validPrep + validCook;
+	if (!result.prepTime && !result.cookTime && combinedSubTimes > MAX_COOKING_TIME) {
+		const combinedError = 'Keep combined prep and cook time at or under 100,000 minutes.';
+		if (hasPrep) {
+			result.prepTime = combinedError;
+			record('Prep time (minutes)');
+		}
+		if (hasCook) {
+			result.cookTime = combinedError;
+			record('Cook time (minutes)');
+		}
+	}
 	if (
 		typeof draft.time !== 'number' ||
 		!Number.isInteger(draft.time) ||
@@ -337,6 +387,9 @@ export function validateRecipeDraftFields(
 		draft.time > MAX_COOKING_TIME
 	) {
 		result.time = 'Enter a whole cooking time between 1 and 100,000 minutes.';
+		record('Time (minutes)');
+	} else if (!result.prepTime && !result.cookTime && draft.time < combinedSubTimes) {
+		result.time = `Enter a total cooking time of at least ${combinedSubTimes} minutes to cover prep and cook time.`;
 		record('Time (minutes)');
 	}
 

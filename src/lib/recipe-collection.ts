@@ -9,12 +9,16 @@ import {
 	scaleIngredientQuantity
 } from '#lib/recipe-detail.ts';
 import {
+	clampSubTimesWithinMax,
 	isDraftNutritionStale,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
 	MAX_INGREDIENT_QUANTITY,
 	MIN_INGREDIENT_QUANTITY,
+	normalizeOptionalMinutes,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
@@ -268,7 +272,7 @@ export function filterRecipes(
 			const recipeTagKeys = new Set(recipe.tags.map(normalizeRecipeFacetKey));
 			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
 		}
-		if (state.filter === 'Quick & easy' && recipe.time > 30) return false;
+		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
 		if (
 			state.filter === 'Plant-powered' &&
 			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
@@ -608,15 +612,20 @@ export function createDuplicateRecipeDraft(
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
 		.slice(0, 30);
-	const time =
+	const subTimes = clampSubTimesWithinMax(recipe.prepTime, recipe.cookTime, MAX_COOKING_TIME);
+	const minTotalTime = Math.max(1, (subTimes.prepTime ?? 0) + (subTimes.cookTime ?? 0));
+	const baseTime =
 		typeof recipe.time === 'number' && Number.isFinite(recipe.time) && recipe.time >= 1
 			? Math.min(MAX_COOKING_TIME, Math.round(recipe.time))
 			: 30;
+	const time = Math.min(MAX_COOKING_TIME, Math.max(baseTime, minTotalTime));
 	return {
 		id,
 		title: formatDuplicateRecipeTitle(recipe.title),
 		description: recipe.description.trim().slice(0, 10_000),
 		image,
+		...(subTimes.prepTime !== undefined ? { prepTime: subTimes.prepTime } : {}),
+		...(subTimes.cookTime !== undefined ? { cookTime: subTimes.cookTime } : {}),
 		time,
 		servings: targetServings,
 		difficulty: recipe.difficulty.trim().slice(0, 80),
@@ -649,10 +658,14 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		rating: _rating,
 		hidden: _hidden,
 		sampleSaved: _sampleSaved,
+		prepTime: rawPrep,
+		cookTime: rawCook,
 		source: rawSource,
 		sourceName: rawSourceName,
 		...clean
 	} = draft;
+	const prepTime = normalizeOptionalMinutes(rawPrep);
+	const cookTime = normalizeOptionalMinutes(rawCook);
 	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
 	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 	const ingredients = draft.ingredients.map((item) => ({
@@ -663,6 +676,8 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 	return {
 		...clean,
+		...(prepTime !== undefined ? { prepTime } : {}),
+		...(cookTime !== undefined ? { cookTime } : {}),
 		...(source ? { source } : {}),
 		...(sourceName ? { sourceName } : {}),
 		title: draft.title.trim(),
@@ -727,8 +742,20 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	const description = recipe.description.trim();
 	if (description) sections.push(description);
 
+	const hasSubTimes =
+		(typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime)) ||
+		(typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime));
+	const timeParts = hasSubTimes
+		? recipeDetailTimeBadges({
+				prepTime: recipe.prepTime,
+				cookTime: recipe.cookTime,
+				time: Number.isFinite(recipe.time) && recipe.time > 0 ? Math.round(recipe.time) : 0
+			})
+		: Number.isFinite(recipe.time) && recipe.time > 0
+			? [`${Math.round(recipe.time)} min`]
+			: [];
 	const metaParts = [
-		Number.isFinite(recipe.time) && recipe.time > 0 ? `${Math.round(recipe.time)} min` : '',
+		...timeParts,
 		`${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}`,
 		recipe.cuisine.trim(),
 		recipe.difficulty.trim()

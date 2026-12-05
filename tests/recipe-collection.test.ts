@@ -702,6 +702,23 @@ test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingred
 	assert.equal(finalized.provenance, 'manual');
 	assert.equal(finalized.nutritionStale, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: [source, finalized] }));
+
+	// Duplicating and sharing a recipe with prepTime and cookTime preserves and formats breakdown
+	const timedCopy = createDuplicateRecipeDraft(
+		{ ...source, prepTime: 10, cookTime: 0, time: 490 },
+		{ id: 'dup-timed' }
+	);
+	assert.equal(timedCopy.prepTime, 10);
+	assert.equal(timedCopy.cookTime, 0);
+	assert.equal(timedCopy.time, 490);
+	const finalizedTimed = finalizeManualRecipe(timedCopy, createDraftBaseline(timedCopy));
+	assert.equal(finalizedTimed.prepTime, 10);
+	assert.equal(finalizedTimed.cookTime, 0);
+	assert.equal(finalizedTimed.time, 490);
+	assert.match(
+		formatRecipeShareText(finalizedTimed),
+		/Prep 10 min · Cook 0 min · Total 8 hr 10 min · 2 servings/
+	);
 });
 
 test('duplicating a valid source whose scaled quantity exceeds editor bounds does not silently clip, blocks unreviewed saves, and marks nutritionStale after review', () => {

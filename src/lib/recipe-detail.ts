@@ -1,13 +1,23 @@
 import { formatRecipeQuantity } from './domain.ts';
 import {
+	formatCompactRecipeTime,
+	formatDurationMinutes,
+	isPublicHttpsSourceUrl,
+	isValidServings,
 	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_SERVINGS,
-	isPublicHttpsSourceUrl,
-	isValidServings
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
-export { isValidServings };
+export {
+	formatCompactRecipeTime,
+	formatDurationMinutes,
+	isValidServings,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
+};
 
 export const MIN_RECIPE_SERVINGS = 1;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;

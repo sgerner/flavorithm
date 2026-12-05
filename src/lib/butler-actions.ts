@@ -8,6 +8,7 @@ import {
 	promoteSampleIngredient
 } from './kitchen-workflows.ts';
 import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
+import { formatCompactRecipeTime } from './recipe-draft.ts';
 import type { AppState, Ingredient } from './types.ts';
 
 export type ButlerAction = {
@@ -694,7 +695,7 @@ function describe(
 			return {
 				label: exists ? 'Save recipe' : 'Add recipe',
 				title: recipe.title,
-				summary: `${recipe.time} min · ${recipe.servings} servings`
+				summary: `${formatCompactRecipeTime(recipe)} · ${recipe.servings} servings`
 			};
 		}
 		case 'recipe.delete': {

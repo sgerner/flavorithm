@@ -249,7 +249,7 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
-	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
+	import { applyRecipeRating, bookmarkLabel, formatCompactRecipeTime } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
@@ -7743,8 +7743,8 @@
 												</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
-										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
-												><ChefHat size={14} />{recipe.difficulty}</span
+										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
+										>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
 											>{/if}<span class="pantry-match"
 											><Leaf size={13} />{recipe.ingredients.filter((i) =>
 												availablePantryNames.has(normalizeName(i.name))
@@ -8482,7 +8482,7 @@
 																loading="lazy"
 																decoding="async"
 															/>{/if}<b>{recipe.title}</b><small
-															>{recipe.time} min · {meal.servings} servings</small
+															>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
 														></button
 													>
 													<div class="calendar-meal-actions">
@@ -10259,7 +10259,8 @@
 							loading="lazy"
 							decoding="async"
 						/><span
-							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							><b>{recipe.title}</b><small
+								>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}</small
 							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
 									><span class="conflict-pill">{conflict.badge}</span>
 									{conflict.summary} · Check labels</small
