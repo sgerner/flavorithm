@@ -759,7 +759,7 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 				quantity: 1,
 				unit: 'bag',
 				category: 'Produce',
-				expires: '2026-12-10',
+				expires: '2099-12-10',
 				sample: true
 			},
 			{
@@ -778,14 +778,14 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		api.pantryDraft.quantity = 4;
 		api.pantryDraft.unit = 'bunches';
 		api.pantryDraft.category = 'Greens';
-		api.pantryDraft.expires = '2026-12-20';
+		api.pantryDraft.expires = '2099-12-20';
 		await api.startPantryEdit(api.kitchen.pantry[1]);
 
 		assert.equal(api.pantryDraft?.id, 'p-2');
 		assert.equal(api.kitchen.pantry[0].quantity, 4);
 		assert.equal(api.kitchen.pantry[0].unit, 'bunches');
 		assert.equal(api.kitchen.pantry[0].category, 'Greens');
-		assert.equal(api.kitchen.pantry[0].expires, '2026-12-20');
+		assert.equal(api.kitchen.pantry[0].expires, '2099-12-20');
 		assert.equal(api.kitchen.pantry[0].sample, undefined);
 
 		// 2. askButler commits active pantryDraft before building context snapshot
@@ -797,14 +797,19 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		const chatContext = JSON.parse(aiBodies[0].context);
 		assert.equal(chatContext.pantry.find((item: Ingredient) => item.id === 'p-2')?.quantity, 7);
 
-		// 3. generate commits active pantryDraft before building /api/ai pantry payload
+		// 3. generate commits active pantryDraft before building normalized /api/ai pantry payload (#183)
 		await api.startPantryEdit(api.kitchen.pantry[0]);
 		const nextDraft = api.pantryDraft as PantryDraft | null;
 		assert.ok(nextDraft);
 		nextDraft.quantity = 9;
 		await api.generate();
 		assert.equal(api.pantryDraft, null);
-		assert.equal(aiBodies[1].pantry.find((item: Ingredient) => item.id === 'p-1')?.quantity, 9);
+		assert.equal(api.kitchen.pantry[0].quantity, 9);
+		const generatedSpinach = aiBodies[1].pantry.find(
+			(item: { name: string }) => item.name === 'Spinach'
+		);
+		assert.equal(generatedSpinach?.quantity, 9);
+		assert.equal('id' in (generatedSpinach ?? {}), false);
 	} finally {
 		cleanup();
 	}

@@ -826,11 +826,18 @@ try {
 	);
 	assert.equal(generatePayloads.length, 1, 'Expected Generate /api/ai request');
 	assert.equal(generatePayloads[0].action, 'generate');
+	const generatedSpinach = generatePayloads[0].pantry.find(
+		(/** @type {{ name: string }} */ i) => i.name === 'Baby spinach'
+	);
 	assert.equal(
-		generatePayloads[0].pantry.find((/** @type {{ id: string }} */ i) => i.id === 'p-ai-1')
-			?.quantity,
+		generatedSpinach?.quantity,
 		14,
 		'Generate /api/ai payload must include committed inline pantry quantity'
+	);
+	assert.equal(
+		'id' in (generatedSpinach ?? {}),
+		false,
+		'Generate /api/ai payload must strip client-internal pantry id (#183)'
 	);
 
 	// =========================================================================

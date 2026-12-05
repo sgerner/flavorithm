@@ -815,6 +815,8 @@ test('rendered components resolve every aria-describedby and label[for] without 
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
 				pasteIngredientsOpen = true;
 				pasteIngredientsError = 'Enter at least one valid ingredient with a quantity above zero.';
+				pasteStepsOpen = true;
+				pasteStepsError = 'Enter at least one cooking step.';
 			}
 		});`
 	);
@@ -869,6 +871,10 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'editor-paste-ingredients-help editor-paste-ingredients-error'
 	);
 	assert.equal(
+		getTagById(editorInvalidTags, 'editor-paste-steps')?.attrs['aria-describedby'],
+		'editor-paste-steps-help editor-paste-steps-error'
+	);
+	assert.equal(
 		getTagById(editorInvalidTags, 'editor-tags')?.attrs['aria-describedby'],
 		'editor-tags-help editor-tags-error'
 	);
@@ -899,6 +905,8 @@ test('rendered components resolve every aria-describedby and label[for] without 
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
 				pasteIngredientsOpen = true;
 				pasteIngredientsError = 'Enter at least one ingredient line to add.';
+				pasteStepsOpen = true;
+				pasteStepsError = 'Enter at least one cooking step.';
 			}
 		});`
 	);
@@ -4715,5 +4723,255 @@ test('RecipeImport supports cancellable photo preparation and scopes draft repla
 	} finally {
 		disposePage();
 		pageCompiled.clearTimers();
+	}
+});
+
+test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit unapplied Paste steps on save, surface >40-step paste errors, and preserve six-decimal quantities', async () => {
+	const rawEditorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	type StepEditorApi = {
+		readonly draft: Recipe;
+		readonly quantityInputs: string[];
+		pasteStepsText: string;
+		readonly pasteStepsOpen: boolean;
+		readonly pasteStepsError: string;
+		readonly confirmingDiscard: boolean;
+		requestCancel: () => Promise<void>;
+		keepEditing: () => Promise<void>;
+		updateIngredientQuantity: (index: number, raw: string) => void;
+		normalizeIngredientQuantity: (index: number) => void;
+		commitPastedSteps: () => Promise<void>;
+		handleStepPaste: (event: ClipboardEvent, index: number) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const editorCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeEditor.svelte',
+		rawEditorSource,
+		`(globalThis as any).__onStepEditorMount?.({
+			get draft() { return draft; },
+			get quantityInputs() { return quantityInputs; },
+			get pasteStepsText() { return pasteStepsText; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			get pasteStepsOpen() { return pasteStepsOpen; },
+			get pasteStepsError() { return pasteStepsError; },
+			get confirmingDiscard() { return confirmingDiscard; },
+			requestCancel,
+			keepEditing,
+			updateIngredientQuantity,
+			normalizeIngredientQuantity,
+			commitPastedSteps,
+			handleStepPaste,
+			saveDraft
+		});`
+	);
+
+	const preciseQuantities = [0.5, 0.333, 0.1254, 0.577325, 0.005, 0.000001];
+	const baseRecipe = structuredClone(createInitialState().recipes[0]);
+	delete baseRecipe.nutritionStale;
+	baseRecipe.ingredients = preciseQuantities.map((quantity, i) => ({
+		name: `spice-${i + 1}`,
+		quantity,
+		unit: 'tsp'
+	}));
+	baseRecipe.steps = [''];
+
+	let cancelledCount = 0;
+	const savedEditorRecipes: Recipe[] = [];
+	let editorApi!: StepEditorApi;
+	editorCompiled.sandbox.__onStepEditorMount = (captured: StepEditorApi) => {
+		editorApi = captured;
+	};
+
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorCompiled.exports.default(
+			{},
+			{
+				recipe: baseRecipe,
+				mode: 'edit',
+				canUploadCover: false,
+				cancel: () => {
+					cancelledCount += 1;
+				},
+				save: (updated: Recipe) => {
+					savedEditorRecipes.push(updated);
+				}
+			}
+		);
+	});
+
+	try {
+		// 1. Typing equivalent '1/2' over 0.5 does not dirty the editor on cancel, whereas unapplied pasteStepsText prompts discard confirmation.
+		editorApi.updateIngredientQuantity(0, '1/2');
+		editorApi.normalizeIngredientQuantity(0);
+		assert.equal(editorApi.quantityInputs[0], '0.5');
+		await editorApi.requestCancel();
+		assert.equal(editorApi.confirmingDiscard, false);
+		assert.equal(cancelledCount, 1);
+
+		editorApi.pasteStepsText = '1. Toast spices.';
+		await editorApi.requestCancel();
+		assert.equal(editorApi.confirmingDiscard, true);
+		assert.equal(cancelledCount, 1);
+		await editorApi.keepEditing();
+		editorApi.pasteStepsText = '';
+
+		// 2. Direct multi-line paste onto a blank step textarea splits into discrete step rows.
+		let stepPastePrevented = false;
+		await editorApi.handleStepPaste(
+			{
+				clipboardData: {
+					getData: (type: string) =>
+						type === 'text/plain'
+							? 'Instructions:\n1. Toast whole spices.\n2) Grind and stir into warm oil.'
+							: ''
+				},
+				preventDefault: () => {
+					stepPastePrevented = true;
+				}
+			} as unknown as ClipboardEvent,
+			0
+		);
+		assert.equal(stepPastePrevented, true);
+		assert.deepEqual(editorApi.draft.steps, [
+			'Toast whole spices.',
+			'Grind and stir into warm oil.'
+		]);
+
+		// 3. Over-40 pasted steps in Paste steps disclosure blocks saveDraft and surfaces explicit error.
+		editorApi.pasteStepsText = Array.from(
+			{ length: 40 },
+			(_, i) => `${i + 1}. Extra ${i + 1}`
+		).join('\n');
+		await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedEditorRecipes.length, 0);
+		assert.equal(editorApi.pasteStepsOpen, true);
+		assert.equal(editorApi.pasteStepsError, 'Use 40 steps or fewer.');
+
+		// 4. Valid unapplied pasteStepsText auto-commits on saveDraft while preserving exact six-decimal quantities and non-stale nutrition.
+		editorApi.pasteStepsText = '3. Garnish with cilantro.';
+		await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedEditorRecipes.length, 1);
+		assert.equal(Boolean(savedEditorRecipes[0].nutritionStale), false);
+		assert.deepEqual(
+			savedEditorRecipes[0].ingredients.map((item) => item.quantity),
+			preciseQuantities
+		);
+		assert.deepEqual(savedEditorRecipes[0].steps, [
+			'Toast whole spices.',
+			'Grind and stir into warm oil.',
+			'Garnish with cilantro.'
+		]);
+	} finally {
+		disposeEditor();
+		editorCompiled.clearTimers();
+	}
+
+	// 5. RecipeImport review supports direct multi-line step paste and commitPastedSteps.
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	type StepImportApi = {
+		pasteStepsText: string;
+		readonly pasteStepsOpen: boolean;
+		readonly pasteStepsError: string;
+		hasUnappliedInput: () => boolean;
+		setDraftFormEl: (el: HTMLFormElement) => void;
+		commitPastedSteps: () => Promise<void>;
+		handleStepPaste: (event: ClipboardEvent, index: number) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+	const importCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onStepImportMount?.({
+			get pasteStepsText() { return pasteStepsText; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			get pasteStepsOpen() { return pasteStepsOpen; },
+			get pasteStepsError() { return pasteStepsError; },
+			hasUnappliedInput,
+			setDraftFormEl: (el: HTMLFormElement) => { draftFormEl = el; },
+			commitPastedSteps,
+			handleStepPaste,
+			saveDraft
+		});`
+	);
+
+	const importDraft = structuredClone(createInitialState().recipes[0]);
+	importDraft.steps = [''];
+	const session: importSessionMod.ImportSession = {
+		...importSessionMod.emptyImportSession(),
+		draft: importDraft,
+		baseline: recipeDraftMod.createDraftBaseline(importDraft),
+		reviewingDraft: true
+	};
+	const savedImportRecipes: Recipe[] = [];
+	let importApi!: StepImportApi;
+	importCompiled.sandbox.__onStepImportMount = (captured: StepImportApi) => {
+		importApi = captured;
+	};
+	const disposeImport = svelteClient.effect_root(() => {
+		importCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: false,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedImportRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		const focusedStepIndices: number[] = [];
+		importApi.setDraftFormEl({
+			querySelectorAll: (selector: string) =>
+				selector === '.draft-step'
+					? Array.from({ length: 5 }, (_, rowIdx) => ({
+							scrollIntoView: () => {},
+							querySelector: (inner: string) =>
+								inner === 'textarea'
+									? {
+											scrollIntoView: () => {},
+											focus: () => {
+												focusedStepIndices.push(rowIdx);
+											}
+										}
+									: null
+						}))
+					: []
+		} as unknown as HTMLFormElement);
+
+		await importApi.handleStepPaste(
+			{
+				clipboardData: {
+					getData: (type: string) =>
+						type === 'text/plain' ? '[Method]\n1. Whisk marinade.\n2. Bake 20 minutes.' : ''
+				},
+				preventDefault: () => {}
+			} as unknown as ClipboardEvent,
+			0
+		);
+		assert.deepEqual(session.draft?.steps, ['Whisk marinade.', 'Bake 20 minutes.']);
+		assert.deepEqual(focusedStepIndices, [0]);
+
+		assert.equal(importApi.hasUnappliedInput(), false);
+		importApi.pasteStepsText = '3. Rest 5 minutes.';
+		assert.equal(importApi.hasUnappliedInput(), true);
+		await importApi.commitPastedSteps();
+		assert.equal(importApi.hasUnappliedInput(), false);
+		assert.deepEqual(focusedStepIndices, [0, 2]);
+
+		importApi.pasteStepsText = '4. Slice and serve.';
+		await importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedImportRecipes.length, 1);
+		assert.deepEqual(savedImportRecipes[0].steps, [
+			'Whisk marinade.',
+			'Bake 20 minutes.',
+			'Rest 5 minutes.',
+			'Slice and serve.'
+		]);
+	} finally {
+		disposeImport();
+		importCompiled.clearTimers();
 	}
 });
