@@ -434,6 +434,14 @@ const ToggleButtonServer = loadServerComponent(
 	primitiveModMap
 );
 
+const DisclosureButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/DisclosureButton.svelte'),
+		'src/lib/components/DisclosureButton.svelte'
+	),
+	primitiveModMap
+);
+
 const FormFieldServer = loadServerComponent(
 	compileServerComponent(
 		readRepoFile('src/lib/components/FormField.svelte'),
@@ -467,6 +475,7 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
+	'#lib/components/DisclosureButton.svelte': { __esModule: true, default: DisclosureButtonServer },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
 	'#lib/components/RecipeImport.svelte': {
 		__esModule: true,
@@ -645,11 +654,34 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		freshKitchen: () => void;
 	};
 
+	const PantryViewServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		baseModMap
+	);
+	const ShoppingViewServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		baseModMap
+	);
+
 	const baseModMapWithClose: Record<string, unknown> = {
 		...baseModMap,
 		'#lib/components/DialogCloseButton.svelte': {
 			__esModule: true,
 			default: DialogCloseButtonServer
+		},
+		'#lib/components/PantryView.svelte': {
+			__esModule: true,
+			default: PantryViewServer
+		},
+		'#lib/components/ShoppingView.svelte': {
+			__esModule: true,
+			default: ShoppingViewServer
 		}
 	};
 

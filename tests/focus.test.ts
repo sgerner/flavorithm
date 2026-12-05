@@ -27,6 +27,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -2740,6 +2741,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -2769,6 +2771,8 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
 		'#lib/components/AIConnection.svelte': { default: noop },
+		'#lib/components/PantryView.svelte': { default: noop },
+		'#lib/components/ShoppingView.svelte': { default: noop },
 		'#lib/components/VoiceSettings.svelte': { default: noop },
 		'#lib/components/RecipeImport.svelte': {
 			default: noop,

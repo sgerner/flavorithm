@@ -20,11 +20,13 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
@@ -405,6 +407,24 @@ const serverJs = ts.transpileModule(
 	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 
+const rawPantryViewSource = readFileSync('src/lib/components/PantryView.svelte', 'utf8');
+const pantryViewServerJs = ts.transpileModule(
+	compile(rawPantryViewSource, {
+		filename: 'src/lib/components/PantryView.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
+const rawShoppingViewSource = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
+const shoppingViewServerJs = ts.transpileModule(
+	compile(rawShoppingViewSource, {
+		filename: 'src/lib/components/ShoppingView.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
 const scriptEnd =
 	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
 	'</script>'.length;
@@ -534,7 +554,7 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	setPantryDraftFields: (patch: Record<string, unknown>) => void;
 	pantryQuery: string;
@@ -750,6 +770,7 @@ function createModuleMap() {
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => {
 				const doc = (
 					globalThis as {
@@ -782,6 +803,7 @@ function createModuleMap() {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -819,6 +841,8 @@ function createModuleMap() {
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
 		'#lib/components/AIConnection.svelte': noopComponentModule,
+		'#lib/components/PantryView.svelte': noopComponentModule,
+		'#lib/components/ShoppingView.svelte': noopComponentModule,
 		'#lib/components/VoiceSettings.svelte': noopComponentModule,
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
@@ -878,8 +902,50 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 	};
 }
 
+function loadChildViewServer(compiledJs: string, label: string) {
+	const modMap = createModuleMap();
+	const exports: { default?: unknown } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected ${label} SSR dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		encodeURIComponent
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(compiledJs, sandbox);
+	return exports.default;
+}
+
+const pantryViewServer = loadChildViewServer(pantryViewServerJs, 'PantryView');
+const shoppingViewServer = loadChildViewServer(shoppingViewServerJs, 'ShoppingView');
+
 function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?: unknown) {
 	const modMap = createModuleMap();
+	modMap['#lib/components/PantryView.svelte'] = {
+		__esModule: true,
+		default: pantryViewServer
+	};
+	modMap['#lib/components/ShoppingView.svelte'] = {
+		__esModule: true,
+		default: shoppingViewServer
+	};
 	const exports: { default?: any } = {};
 	let captured!: PlannerHarnessApi;
 	const sandbox: Record<string, unknown> = {
@@ -979,6 +1045,7 @@ function createReactivePlanner(options?: {
 	};
 	mockDocument.activeElement = mockDocument.body;
 	modMap['#lib/focus.ts'] = {
+		...focusMod,
 		activeFocusedElement: () => {
 			const active = mockDocument.activeElement;
 			if (!active || active === mockDocument.body || active === mockDocument.documentElement) {

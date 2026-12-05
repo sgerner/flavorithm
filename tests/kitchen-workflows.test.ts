@@ -34,11 +34,13 @@ import {
 	normalizeName as normalizeDomainName,
 	unitInfo as domainUnitInfo
 } from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import {
 	activeMealPlanScopes,
 	activeWeeklyScopes,
@@ -3318,6 +3320,21 @@ test('normalizeShoppingItem trims, bounds lengths, preserves sub-cent quantities
 	normalizeShoppingItem(sevenDecimals);
 	assert.equal(sevenDecimals.quantity, 0.123457);
 
+	const fine = shopping('fine', 'salt', 0.005, 'tsp', false, 'recipe:soup');
+	const fineDraft = { name: 'salt', quantity: 0.005, unit: 'tsp' };
+	normalizeShoppingItem(fine, fineDraft);
+	assert.equal(fine.quantity, 0.005);
+	assert.equal(fineDraft.quantity, 0.005);
+
+	const clearedFineDraft = { name: 'salt', quantity: null, unit: 'tsp' };
+	normalizeShoppingItem(fine, clearedFineDraft);
+	assert.equal(fine.quantity, 0.005);
+	assert.equal(clearedFineDraft.quantity, 0.005);
+
+	const vanillaPrecise = shopping('vanilla', 'vanilla extract', 0.1250004, 'cup', false);
+	normalizeShoppingItem(vanillaPrecise);
+	assert.equal(vanillaPrecise.quantity, 0.125);
+
 	const saffronDraftItem = shopping('saffron', 'saffron', 1, 'tsp', false);
 	const subCentDraft = { name: 'saffron', quantity: 0.005, unit: 'tsp' };
 	normalizeShoppingItem(saffronDraftItem, subCentDraft);
@@ -3383,6 +3400,12 @@ test('snapshotShoppingItem and revertShoppingItem restore pre-edit fields while 
 	assert.equal(item.unit, 'tbsp');
 	assert.equal(item.checked, true);
 	assert.equal(item.sourceKey, 'week:2026-10-19');
+
+	const fractional = shopping('row-2', 'Kosher salt', 0.005, 'tsp', false, 'recipe:broth');
+	const fractionalSnapshot = snapshotShoppingItem(fractional);
+	fractional.quantity = 3;
+	revertShoppingItem(fractional, fractionalSnapshot);
+	assert.equal(fractional.quantity, 0.005);
 
 	const tinyItem = shopping('row-tiny', 'Saffron', 0.005, 'tsp', false);
 	const tinySnapshot = snapshotShoppingItem(tinyItem);
@@ -4320,6 +4343,7 @@ function createShoppingPageHarness() {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -4341,6 +4365,7 @@ function createShoppingPageHarness() {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
@@ -4391,6 +4416,9 @@ function createShoppingPageHarness() {
 	};
 	ssrModMap['#lib/components/DialogCloseButton.svelte'] = compileSsrChild(
 		'src/lib/components/DialogCloseButton.svelte'
+	);
+	ssrModMap['#lib/components/ShoppingView.svelte'] = compileSsrChild(
+		'src/lib/components/ShoppingView.svelte'
 	);
 	ssrModMap['#lib/components/MobileDrawer.svelte'] = compileSsrChild(
 		'src/lib/components/MobileDrawer.svelte'

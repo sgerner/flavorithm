@@ -107,6 +107,10 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 	const pageRules = parseCssRules(
 		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
 	);
+	const pantryRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/PantryView.svelte', 'utf8'))
+	);
+	const combinedPageAndPantryRules = [...pageRules, ...pantryRules];
 	const pickerRules = parseCssRules(
 		extractSvelteStyle(readFileSync('src/lib/components/SearchPicker.svelte', 'utf8'))
 	);
@@ -154,9 +158,13 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 		);
 	}
 
-	const coarsePageInputs = ['.pantry-search input', '.pantry-field input'];
+	const coarsePageInputs = ['.pantry-search input', '.pantry-name-input', '.pantry-field input'];
 	for (const selector of coarsePageInputs) {
-		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		const decls = mergedMediaDeclarations(
+			combinedPageAndPantryRules,
+			'@media (pointer: coarse)',
+			selector
+		);
 		assert.equal(
 			decls.get('font-size'),
 			'16px',
@@ -207,7 +215,11 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 		'.calendar-meal-actions .remove-meal'
 	];
 	for (const selector of coarsePageTargets) {
-		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		const decls = mergedMediaDeclarations(
+			combinedPageAndPantryRules,
+			'@media (pointer: coarse)',
+			selector
+		);
 		assert.ok(parsePx(decls.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
 		assert.ok(
 			parsePx(decls.get('min-height')) >= 44,

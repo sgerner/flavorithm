@@ -37,10 +37,12 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -443,12 +445,19 @@ const baseModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/aria-labels.ts': ariaLabelsMod,
+	'#lib/domain.ts': domainMod,
 	'#lib/focus.ts': {
+		...focusMod,
 		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
 	},
+	'#lib/form-validation.ts': formValidationMod,
+	'#lib/kitchen-workflows.ts': workflowsMod,
+	'#lib/list-editors.ts': listEditorsMod,
+	'#lib/recipe-collection.ts': recipeCollectionMod,
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -521,6 +530,24 @@ baseModMap['#lib/components/FormField.svelte'] = {
 baseModMap['./FormField.svelte'] = {
 	__esModule: true,
 	default: FormFieldServer
+};
+
+const PantryViewServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/PantryView.svelte'), 'PantryView.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/PantryView.svelte'] = {
+	__esModule: true,
+	default: PantryViewServer
+};
+
+const ShoppingViewServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/ShoppingView.svelte'), 'ShoppingView.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/ShoppingView.svelte'] = {
+	__esModule: true,
+	default: ShoppingViewServer
 };
 
 test('action-labels exports canonical labels and state helpers', () => {
